@@ -197,7 +197,8 @@ export const FREE_MODELS: readonly FreeModel[] = [
     reasoning: true,
     line: "deepseek",
     firstChoice: [
-      // Open Relay, before Luminal while `providerModels.openrelay` lists it. Its prices
+      // Open Relay, before Luminal while `providerModels.openrelay` lists it, for the people in
+      // `firstChoicePercent.openrelay.deepseek-v4.1-flash-1017` (providers.ts firstChoiceFor). Its prices
       // (https://openrelay.inc/models/deepseek-v4.1-flash, matched against `cost_nano_usd` on
       // live requests 2026-11-26); it reports its cost, these count only when it doesn't. Its
       // context is 384K: a longer prompt goes on to Luminal (a 400 context_length_exceeded).

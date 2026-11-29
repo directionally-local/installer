@@ -4,7 +4,7 @@ import { isEmailBlocklistEntry } from "./email-guard.js";
 import { BROADCAST_EMAIL_PROVIDERS } from "./email-budget.js";
 import { MAX_TRIAL_DAYS } from "./trials.js";
 import { FREE_PLAN_MODES } from "./free-plan.js";
-import { isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES } from "./providers.js";
+import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES } from "./providers.js";
 import { isProviderSlugList, isQuantizationList } from "./routing.js";
 
 /**
@@ -181,15 +181,24 @@ export const RUNTIME_SETTINGS = {
   "providerPlans.openrelay": { kind: "providerPlans", env: "OPENRELAY_PLANS" },
   /** The Open Relay models that are on, by id; [] for none. */
   /**
-   * The Open Relay models that are on, by id; [] for none. DeepSeek (deepseek/deepseek-v4.1-flash-1017)
-   * and Kimi K3.1 Pro (moonshotai/kimi-k3.1-pro) listed here are served by Open Relay first, then by
-   * their own provider (models.ts `firstChoice`).
+   * The Open Relay models that are on, by id; [] for none. Kimi K3.1 Pro (moonshotai/kimi-k3.1-pro)
+   * listed here is served by Open Relay first, then by Liquid (models.ts `firstChoice`); DeepSeek
+   * (deepseek/deepseek-v4.1-flash-1017) by Open Relay first only for the people in its
+   * `firstChoicePercent` split, and by it as Luminal's backup for everyone else.
    */
   "providerModels.openrelay": { kind: "models", env: "OPENRELAY_MODELS" },
   /** The most of Open Relay's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves DeepSeek. "none": no share of its own. */
   "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": { kind: "usd", env: "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
   /** The most of Open Relay's weekly budget Kimi K3.1 Pro may use (everyone but admins), USD; past it Liquid serves Kimi. "none": no share of its own. */
   "modelWeeklyCredit.openrelay.kimi-k3.1-pro": { kind: "usd", env: "OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO" },
+  /**
+   * The share of people, a whole percent 0 to 100, served DeepSeek by Open Relay first; everyone
+   * else gets Luminal first, and each is the other's backup. Sticky: a person's place in the split
+   * is a hash of their id, so they stay on one upstream. Needs DeepSeek in `providerModels.openrelay`
+   * and Open Relay on; past Open Relay's credit, its week or DeepSeek's share of it, Luminal serves
+   * everyone. 0 (the default): nobody goes to Open Relay first. Kimi's routing doesn't read it.
+   */
+  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
   /** The speed probes (probes.ts): one tiny request per model every 10 minutes; false stops them. */
   speedProbes: { kind: "flag", env: "SPEED_PROBES" },
   /** Emails to users (user-emails.ts) on or off; they also need the USER_EMAIL binding or RESEND_API_KEY. */
@@ -451,6 +460,8 @@ export function validateValue(kind: Kind, value: unknown): OverrideValue | "inva
     case "couponId":
       if (value === null || (typeof value === "string" && ["none", "off"].includes(value.toLowerCase()))) return null;
       return typeof value === "string" && COUPON_ID.test(value) ? value : "invalid";
+    case "firstChoicePercent":
+      return isFirstChoicePercent(value) ? value : "invalid";
     case "percent":
       return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 100 ? value : "invalid";
     case "trialDays":
@@ -497,6 +508,7 @@ const RULES: Record<Kind, string> = {
   githubIds: 'a list of up to 500 numeric GitHub ids, e.g. [12345, 67890], or [] for none',
   couponId: 'a Stripe coupon id (letters, digits, - and _), or "none" to turn the offer off',
   percent: 'a whole percent, 1 to 100',
+  firstChoicePercent: "a whole percent, 0 to 100 (the share of people served by that provider first)",
   trialDays: `a whole number of days, 1 to ${MAX_TRIAL_DAYS}`,
   label: 'a line of text, 1 to 80 characters',
   instant: 'an ISO time with its zone, e.g. "2026-11-20T00:00:00Z", Unix ms, or "none" to turn it off',

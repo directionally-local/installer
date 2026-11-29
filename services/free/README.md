@@ -247,8 +247,8 @@ leaves them out) and `providerStatus.openrelay` is `"on"`:
 POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay": ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro"]}
 ```
 
-(GLM 5.3 Flash stays off on Open Relay unless it is in the list too.) Then Open Relay serves them
-first; the model's usual upstream (DeepSeek: Luminal, or OpenRouter when that is the primary;
+(GLM 5.3 Flash stays off on Open Relay unless it is in the list too.) Then Open Relay serves Kimi
+first, and DeepSeek first for the people in its split (below); the model's usual upstream (DeepSeek: Luminal, or OpenRouter when that is the primary;
 Kimi: Liquid) serves on a failure before anything reaches the client (429, 5xx, a timeout, a 401,
 402 or 403, or a 400 `context_length_exceeded` for a prompt longer than Open Relay takes), and
 whenever Open Relay is past its credit, `providerWeeklyCredit.openrelay` or the model's own share
@@ -263,6 +263,20 @@ its reported cost, else the usage at the prices above (cached tokens at the cach
 `cacheHitRate` (cached ÷ all prompt tokens), `creditUsd`, and `atPrices` (the same split into
 fresh, cached and output dollars at that upstream's prices, and `cacheSavedUsd`). Compare the
 `openrelay` and `luminal` rows of DeepSeek, or `openrelay` and `liquid` of Kimi.
+
+DeepSeek is split by person: once it is listed and Open Relay is on, Open Relay serves it first
+only for the share of people in `firstChoicePercent.openrelay.deepseek-v4.1-flash-1017` (a whole
+percent, 0 to 100; env `OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH`; default 0). Everyone
+else gets Luminal first, with Open Relay as the backup on a failure before anything reaches the
+client. A person's place in the split is a hash of their GitHub id, so they always land on the
+same upstream (and keep its prompt cache), and raising the percent only adds people. Past Open
+Relay's credit, its week or DeepSeek's share of it, everyone gets Luminal. Kimi isn't split. For 10%:
+
+```
+POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay": [..., "deepseek/deepseek-v4.1-flash-1017"], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 10}
+```
+
+`/v1/admin/providers` shows it as `firstChoicePercent` on DeepSeek under Open Relay.
 
 ### Adding a provider
 

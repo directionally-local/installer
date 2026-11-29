@@ -105,6 +105,7 @@ describe("runtime settings (units)", () => {
       "providerModels.openrelay": ["z-ai/glm-5.3-flash"],
       "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": null,
       "modelWeeklyCredit.openrelay.kimi-k3.1-pro": null,
+      "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 0,
       speedProbes: true,
       userEmails: true,
       weeklyResetEmail: true,

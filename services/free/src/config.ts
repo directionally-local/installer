@@ -7,7 +7,7 @@
 import { ALLOCATOR_MODES, type AllocatorMode } from "./allocator.js";
 import { detectionRulesFrom, type DetectionRules, type DetectionRulesStatus, type ThresholdKey } from "./detection-rules.js";
 import { DEFAULT_WEB_API_URL, DEFAULT_WEB_SIGNUP_URL } from "./web-signup.js";
-import { isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
+import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
 import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type DataCollection, type Quantization } from "./routing.js";
 
 import { PLAN_DEFAULTS, PLAN_SETTING_ENV, type PlanSettingsConfig } from "./plans.js";
@@ -874,6 +874,13 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     if (!(PROVIDER_PLANS as readonly string[]).includes(raw)) throw new ConfigError(`${name} must be "pro" or "all" (got "${raw}").`);
     return raw as ProviderPlans;
   };
+  const share = (name: string, fallback: number): number => {
+    const raw = text(env[name]);
+    if (raw === undefined) return fallback;
+    const value = Number(raw);
+    if (!isFirstChoicePercent(value)) throw new ConfigError(`${name} must be a whole percent, 0 to 100 (got "${raw}").`);
+    return value;
+  };
   const sellers = "a comma-separated list of up to 10 seller handles";
   return {
     "providerStatus.liquid": status("LIQUID_STATUS", d["providerStatus.liquid"]),
@@ -901,6 +908,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerModels.openrelay": list("OPENRELAY_MODELS", d["providerModels.openrelay"], isRegistryModelList, "a comma-separated list of Open Relay model ids"),
     "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": usd(env.OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017"]!, "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
     "modelWeeklyCredit.openrelay.kimi-k3.1-pro": usd(env.OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.openrelay.kimi-k3.1-pro"]!, "OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
+    "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": share("OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.openrelay.deepseek-v4.1-flash-1017"]),
   };
 }
 

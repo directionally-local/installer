@@ -13,7 +13,7 @@ import { degenerate, DegenerateWatch, guardStream } from "../src/degenerate.js";
 
 const JUNK = "<|place_holder_mm_span_0442|>";
 const KEY = "or_test_secret";
-const FIRST = { OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on", OPENRELAY_MODELS: MODEL };
+const FIRST = { OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on", OPENRELAY_MODELS: MODEL, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" };
 
 let ips = 0;
 const ip = () => `10.21.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
