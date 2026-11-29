@@ -14,7 +14,7 @@ import { autopilotAuth, autopilotOnPath, findAutopilot, installedAutopilotVersio
 import { withAutopilotKey } from "./laptop/autopilot-key.js";
 import { FREE_TIER_PROVIDER, freeTierAccount, freeTierLine, freeTierProPrompt, type FreeTierAccount } from "./laptop/free-tier.js";
 import { freeModelStatus, modelsCommand } from "./laptop/free-providers.js";
-import { claudeCodeCommand } from "./laptop/claude-code-hook.js";
+import { claudeCodeCommand, offerHookOnFirstRun } from "./laptop/claude-code-hook.js";
 import { claudeCommand } from "./laptop/claude.js";
 import { freeTierModels, opencodeCommand } from "./laptop/opencode.js";
 import { piCommand } from "./laptop/pi.js";
@@ -27,7 +27,7 @@ import { loadRemotes, resolveTarget } from "./laptop/config.js";
 import { dlUpdate } from "./laptop/self-update.js";
 import { PAIRED_NAME } from "./local/layout.js";
 import { provider as providerCommand } from "./laptop/provider.js";
-import { model } from "./laptop/settings.js";
+import { loadSettings, model, saveSettings } from "./laptop/settings.js";
 import { modelCommand as gpuModelCommand, runLogDir } from "./model-command.js";
 import { planCommand } from "./model-plan.js";
 import { evalsCommand } from "./model-evals.js";
@@ -321,6 +321,11 @@ export interface MainOptions {
   reportAgent?: (request: AgentRequest, key: DlKey) => Promise<unknown>;
   /** The one-time first-tokens line after the first agent run (onboarding.ts firstTokens) unless replaced. */
   firstTokens?: (key: DlKey) => Promise<{ text?: string; done: boolean }>;
+  /**
+   * The router's one-time offer of the Claude Code limit note (claude-code-hook.ts) unless
+   * replaced; with `detectAgents` replaced (tests) and this not, it's never offered.
+   */
+  claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"];
 }
 
 export async function main(
@@ -1083,9 +1088,20 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
     codex: options.codex ?? codexCommand,
     t3: options.t3 ?? t3Command,
   };
+  const prompter = options.prompter ?? new TtyPrompter({ color: io.color === true });
+  // Asked only with a person at both ends of the terminal, and never in CI or a background run.
+  const interactive = (options.terminal ?? process.stdout.isTTY === true) && (options.stdin ?? process.stdin).isTTY === true && !process.env.CI && !process.env.DL_NO_START;
   return {
     io,
-    prompter: options.prompter ?? new TtyPrompter({ color: io.color === true }),
+    prompter,
+    claudeCodeLimitNote: options.claudeCodeLimitNote ?? (options.detectAgents ? undefined : (claudeCodeInstalled) => offerHookOnFirstRun({
+      io,
+      interactive,
+      claudeCodeInstalled,
+      answered: async () => (await loadSettings()).claudeCodeHookOffer,
+      remember: (answer) => saveSettings({ claudeCodeHookOffer: answer }),
+      ask: (question) => prompter.text(question),
+    })),
     signIn: () => options.dlKey
       ? options.dlKey().then(async (key) => key ?? (options.signIn ? options.signIn(io) : undefined))
       : dlKeyOrSignIn(io, { migrate: () => dlKeyFromFreeTier(io) }),

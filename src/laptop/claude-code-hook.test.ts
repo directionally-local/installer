@@ -4,14 +4,18 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { PromptCancelled } from "../prompt.js";
+import { loadSettings, saveSettings } from "./settings.js";
 import {
   HOOK_COMMAND,
   LIMIT_LINE,
+  OFFER_QUESTION,
   UNKNOWN_FORMAT_LINE,
   claudeCodeCommand,
   claudeSettingsPath,
   hookEntry,
   hookOutput,
+  offerHookOnFirstRun,
   terminalSequence,
   withHook,
   withoutHook,
@@ -186,5 +190,100 @@ describe("dl claude-code hook notify (what Claude Code runs)", () => {
     const io = capture();
     assert.equal(await claudeCodeCommand(["hook", "notify"], { io: io.io, stdin: Readable.from([payload({})]) }), 0);
     assert.match(JSON.parse(io.out()).terminalSequence, /Continue in dl: dl --from-claude-code/);
+  });
+});
+
+describe("dl's first run: the one-time offer of the hook", () => {
+  /** An offer wired to a real dl settings file in the temporary folder, answering `reply`. */
+  function offer(reply: string | (() => Promise<string>), overrides: { interactive?: boolean; claudeCodeInstalled?: boolean } = {}) {
+    const io = capture();
+    const asked: string[] = [];
+    const settingsFile = join(root, "dl", "config.json");
+    const run = () => offerHookOnFirstRun({
+      io: io.io,
+      interactive: overrides.interactive ?? true,
+      claudeCodeInstalled: overrides.claudeCodeInstalled ?? true,
+      answered: async () => (await loadSettings(settingsFile)).claudeCodeHookOffer,
+      remember: (answer) => saveSettings({ claudeCodeHookOffer: answer }, settingsFile),
+      ask: async (question) => { asked.push(question); return typeof reply === "string" ? reply : reply(); },
+      file,
+      now: NOW,
+    });
+    return { run, io, asked, kept: async () => (await loadSettings(settingsFile)).claudeCodeHookOffer };
+  }
+
+  it("asks one line; Enter installs the hook (no second question), says how to undo, and isn't asked again", async () => {
+    await writeFile(file, JSON.stringify(EXISTING));
+    const o = offer("");
+    assert.equal(await o.run(), "installed");
+    assert.deepEqual(o.asked, [`\n  ${OFFER_QUESTION} `]);
+    assert.equal(OFFER_QUESTION, "When Claude Code hits its usage limit, show a note so you can keep going on dl? (Y/n)");
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), withHook(structuredClone(EXISTING)).settings);
+    assert.ok((await readdir(claudeDir)).includes("settings.json.dl-backup-2026-11-03T10-15-00-000Z"), "backed up first");
+    assert.equal(o.io.out(), "  ✓ Claude Code will show the note at its limit. Undo: dl claude-code hook remove\n");
+    assert.equal(await o.kept(), "yes");
+    assert.equal(await o.run(), "skipped");
+    assert.equal(o.asked.length, 1);
+  });
+
+  it("y installs too; the hook's line stays dl --from-claude-code", async () => {
+    assert.equal(await offer("y").run(), "installed");
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { hooks: { StopFailure: [hookEntry()] } });
+    assert.match(LIMIT_LINE, /Continue in dl: dl --from-claude-code$/);
+  });
+
+  it("no: nothing changes, the no is kept, and it isn't asked again", async () => {
+    const original = JSON.stringify(EXISTING);
+    await writeFile(file, original);
+    const o = offer("n");
+    assert.equal(await o.run(), "declined");
+    assert.equal(await readFile(file, "utf8"), original);
+    assert.deepEqual(await readdir(claudeDir), ["settings.json"]);
+    assert.equal(o.io.out() + o.io.err(), "");
+    assert.equal(await o.kept(), "no");
+    assert.equal(await o.run(), "skipped");
+    assert.equal(o.asked.length, 1);
+    // dl claude-code hook install still works afterwards.
+    const install = capture();
+    assert.equal(await claudeCodeCommand(["hook", "install"], { io: install.io, file, now: NOW, confirm: async () => true }), 0);
+    assert.match(install.out(), /✓ Added to/);
+  });
+
+  it("isn't asked when the hook is already there, Claude Code isn't here, or there's no terminal", async () => {
+    await writeFile(file, JSON.stringify(withHook({}).settings));
+    const installed = offer(async () => assert.fail("not asked"));
+    assert.equal(await installed.run(), "skipped");
+    await writeFile(file, "{}");
+    const noClaude = offer(async () => assert.fail("not asked"), { claudeCodeInstalled: false });
+    assert.equal(await noClaude.run(), "skipped");
+    const noTerminal = offer(async () => assert.fail("not asked"), { interactive: false });
+    assert.equal(await noTerminal.run(), "skipped");
+    assert.equal(await readFile(file, "utf8"), "{}", "nothing installed");
+    assert.equal(await noTerminal.kept(), undefined, "nothing kept, so a later run at a terminal can ask");
+  });
+
+  it("isn't asked when Claude Code's settings can't be used or ~/.claude doesn't exist yet", async () => {
+    await writeFile(file, "not json");
+    assert.equal(await offer(async () => assert.fail("not asked")).run(), "skipped");
+    await rm(claudeDir, { recursive: true });
+    assert.equal(await offer(async () => assert.fail("not asked")).run(), "skipped");
+  });
+
+  it("an error while installing is one short line and doesn't stop the first run", async () => {
+    await writeFile(file, "{}");
+    // The temporary file's name taken by a folder: writing the settings fails.
+    await mkdir(`${file}.dl-${process.pid}.tmp`);
+    const o = offer("");
+    assert.equal(await o.run(), "failed");
+    assert.match(o.io.err(), /^  ! Couldn't add the Claude Code limit note \(.+\)\. Try later: dl claude-code hook install\n$/);
+    assert.equal(o.io.err().split("\n").length, 2, "one line");
+    assert.equal(await readFile(file, "utf8"), "{}");
+    assert.equal(await o.kept(), "yes", "the answer is still kept");
+  });
+
+  it("Esc or Ctrl-C at the question is passed on, and nothing is kept", async () => {
+    const o = offer(async () => { throw new PromptCancelled(); });
+    await assert.rejects(o.run(), PromptCancelled);
+    assert.equal(await o.kept(), undefined);
   });
 });
