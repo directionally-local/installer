@@ -431,6 +431,28 @@ export class AuthObject extends DurableObject {
     return deleted;
   }
 
+  /**
+   * Deletes everything sign-in holds for these accounts (`POST /admin/people/:githubId/delete`):
+   * refresh tokens, device codes, web and account handoffs, install codes and CLI logins. Returns
+   * the refresh-token families (session ids) to revoke and the rows removed per table.
+   */
+  async purgePerson(ids: number[]): Promise<{ sids: string[]; removed: Record<string, number> }> {
+    const sql = this.ctx.storage.sql;
+    const marks = ids.map(() => "?").join(", ");
+    return this.ctx.storage.transactionSync(() => {
+      const sids = sql
+        .exec<{ family: string }>(`SELECT DISTINCT family FROM refresh_tokens WHERE github_id IN (${marks})`, ...ids)
+        .toArray()
+        .map((row) => row.family);
+      const removed: Record<string, number> = {};
+      for (const [table, column] of [["refresh_tokens", "github_id"], ["device_codes", "github_id"], ["web_handoffs", "github_id"], ["install_codes", "github_id"], ["account_handoffs", "github_id"], ["cli_logins", "account"]] as const) {
+        const n = sql.exec(`DELETE FROM ${table} WHERE ${column} IN (${marks}) RETURNING 1`, ...ids).toArray().length;
+        if (n > 0) removed[table] = n;
+      }
+      return { sids, removed };
+    });
+  }
+
   /** Deletes all of one person's refresh tokens; returns the families they belonged to. */
   async revokeAllFor(githubId: number): Promise<string[]> {
     const families = this.ctx.storage.sql
