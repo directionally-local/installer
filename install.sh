@@ -36,7 +36,9 @@
 # Install only (the laptop's setup, which then runs `dl up` itself over SSH): DL_INSTALL_ONLY=1.
 # Pin a version: DL_VERSION=0.1.0. Install from a local tarball: DL_PACKAGE=/path/to.tgz.
 # Laptop: Autopilot isn't installed with dl: dl downloads it into $DL_HOME/autopilot only when
-# it's picked. DL_HOME=DIR installs somewhere else; DL_NO_START=1 doesn't start dl at the end;
+# it's picked. DL_HOME=DIR installs somewhere else. The install ends with how to start each
+# coding agent found on this computer on dl (dl claude, dl codex…) instead of starting dl:
+# DL_START=1 starts dl at the end (at a terminal); DL_NO_START=1 prints only the line to start dl;
 # DL_NO_MODIFY_PATH=1 leaves your shell's startup file alone; DL_NO_BUNDLE=1 installs dl with
 # npm instead of the prebuilt bundle (one download from dl.new/dl/, checked
 # against its SHA-256; npm is also what's used when there's no bundle for this computer).
@@ -578,7 +580,11 @@ on_path() {
 # into a directory of the user's own that this shell already has on PATH: ~/.local/bin (which
 # Ubuntu's ~/.profile adds when it exists) or ~/bin. Never replaces a dl that isn't ours.
 link_on_path() {
-  for linkdir in "$HOME/.local/bin" "$HOME/bin"; do
+  # Homebrew's folders too, which are on PATH on most developers' Macs when ~/.local/bin isn't:
+  # only when they're the user's own to write to (Homebrew's), never as root.
+  linkdirs="$HOME/.local/bin $HOME/bin"
+  if [ "$(id -u)" != 0 ]; then linkdirs="$linkdirs /opt/homebrew/bin /usr/local/bin"; fi
+  for linkdir in $linkdirs; do
     if ! { on_path "$linkdir" && [ -d "$linkdir" ] && [ -w "$linkdir" ]; }; then continue; fi
     linked=""
     for name in dl directionallylocal; do
@@ -830,12 +836,13 @@ laptop_main() {
       case $rc in */.profile) fix=". $(tilde "$rc")" ;; *) fix="source $(tilde "$rc")" ;; esac
     fi
   fi
-  # Interactive: go straight into dl in this folder: sign in at dl.new, then pick the coding
-  # agent dl found on this computer (Autopilot only when it's picked).
-  # (DL_TTY stands in for the terminal in tests.)
+  # dl isn't started here: the install ends with `dl claude`, `dl codex`… for the coding agents
+  # found on this computer (start_lines), so the first thing typed is what starts it every time.
+  # DL_START=1, at a terminal: straight into dl in this folder as before (sign in at dl.new,
+  # then pick the agent). (DL_TTY stands in for the terminal in tests.)
   tty="${DL_TTY:-/dev/tty}"
   start=""
-  if [ "${DL_NO_START:-}" != "1" ] && (exec <"$tty") 2>/dev/null; then start=1; fi
+  if [ "${DL_START:-}" = "1" ] && [ "${DL_NO_START:-}" != "1" ] && (exec <"$tty") 2>/dev/null; then start=1; fi
   # When dl isn't started here, the "Then run: … && dl" line at the end says the same as
   # "Next time, …", so only one of the two is printed.
   if [ -n "$fix" ]; then
@@ -862,8 +869,31 @@ laptop_main() {
     if [ -n "$fix" ]; then remind "To use dl in this terminal, run: $fix"; fi
     return "$code"
   fi
+  # DL_NO_START=1 (dl.new/continue, which starts dl itself next): just the one line.
+  if [ "${DL_NO_START:-}" != "1" ] && start_lines "$fix"; then return 0; fi
   if [ -n "$fix" ]; then remind "Then run: $fix && dl"; else say "  Then type: dl"; fi
   tip "dl signs you in at dl.new, then opens your own coding agent (Claude Code, OpenCode, Cursor…) on your plan."
+}
+
+# The install's last lines: `dl claude`, `dl codex`… for each coding agent found here, from
+# `dl agents --plain` ("dl claude<TAB>use your tokens in Claude Code"). $1 is the line that puts dl
+# on this terminal's PATH, if one's needed. Fails (prints nothing) when dl lists nothing.
+start_lines() {
+  lines=$("$DL_HOME/bin/dl" agents --plain </dev/null 2>/dev/null) || lines=""
+  case $lines in "dl"*) ;; *) return 1 ;; esac
+  say ""
+  if [ -n "$1" ] && [ "${DL_NO_MODIFY_PATH:-}" != "1" ]; then
+    remind "First, in this terminal: $1"
+    tip "New terminals don't need it."
+    say ""
+  fi
+  say "  To start, type:"
+  tab=$(printf '\t')
+  printf '%s\n' "$lines" | while IFS="$tab" read -r cmd label; do
+    [ -n "$cmd" ] || continue
+    if [ -n "$FANCY" ]; then printf '    \033[1m%-15s\033[0m%s\n' "$cmd" "$label"; else printf '    %-15s%s\n' "$cmd" "$label"; fi
+  done
+  tip "The first one signs you in at dl.new."
 }
 
 # dl from npm (no bundle for this computer, or it didn't work). Uses $package, $npm, $node and

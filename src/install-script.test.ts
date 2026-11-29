@@ -165,7 +165,7 @@ describe("install.sh", () => {
  * is on PATH or under any directory it may write to, checked before it starts. `envIn` gives
  * variables that name paths inside that root (it isn't known before the run).
  */
-function laptopInstall(options: { os?: "Darwin" | "Linux"; machine?: string; android?: boolean; getconf?: { LONG_BIT?: string; GNU_LIBC_VERSION?: string }; uid?: number; nodePatched?: boolean; shell?: string; env?: Record<string, string>; envIn?: (root: string) => Record<string, string>; dist?: (dir: string) => void; npmFails?: boolean; npmOutput?: string; terminal?: boolean; ttyInput?: string; ivm?: "loads" | "builds"; extraPath?: string | ((home: string) => string); home?: (home: string) => void; dlExit?: number } = {}) {
+function laptopInstall(options: { os?: "Darwin" | "Linux"; machine?: string; android?: boolean; getconf?: { LONG_BIT?: string; GNU_LIBC_VERSION?: string }; uid?: number; nodePatched?: boolean; shell?: string; env?: Record<string, string>; envIn?: (root: string) => Record<string, string>; dist?: (dir: string) => void; npmFails?: boolean; npmOutput?: string; terminal?: boolean; ttyInput?: string; ivm?: "loads" | "builds"; agents?: string; extraPath?: string | ((home: string) => string); home?: (home: string) => void; dlExit?: number } = {}) {
   const box = createScriptSandbox("dl-install-laptop-");
   const dir = box.root;
   const bin = box.stubs;
@@ -180,7 +180,7 @@ function laptopInstall(options: { os?: "Darwin" | "Linux"; machine?: string; and
   stub("getconf", `case "$1" in LONG_BIT) echo ${getconf.LONG_BIT} ;; GNU_LIBC_VERSION) echo "${getconf.GNU_LIBC_VERSION}" ;; *) exit 1 ;; esac`);
   // A Node: -e is the CVE check; anything else runs dl's entry, which answers --version.
   // With options.ivm, npm installs an isolated-vm that loads only after its own install script ran.
-  const node = (patched: boolean) => `case "$1" in -e) case "$3" in *isolated-vm) [ -f "$3/built" ] || ${options.ivm === "loads" ? "true" : "false"}; exit $? ;; esac; exit ${patched ? 0 : 1} ;; -v) echo v24.22.1 ;; *) [ "$2" = --version ] && echo 0.10.0 || { echo "dl $* in $(pwd)" >> "${dir}/started.log"; echo "\${DL_REFERRAL-unset}" >> "${dir}/referral.log"; echo "\${DL_INSTALL_CODE-unset}" >> "${dir}/install-code.log"; exit ${options.dlExit ?? 0}; } ;; esac`;
+  const node = (patched: boolean) => `case "$1" in -e) case "$3" in *isolated-vm) [ -f "$3/built" ] || ${options.ivm === "loads" ? "true" : "false"}; exit $? ;; esac; exit ${patched ? 0 : 1} ;; -v) echo v24.22.1 ;; *) if [ "$2" = --version ]; then echo 0.10.0; elif [ "$2 $3" = "agents --plain" ]; then echo "$*" >> "${dir}/agents.log"; printf '${(options.agents ?? "").replace(/\t/g, "\\t").replace(/\n/g, "\\n")}'; else echo "dl $* in $(pwd)" >> "${dir}/started.log"; echo "\${DL_REFERRAL-unset}" >> "${dir}/referral.log"; echo "\${DL_INSTALL_CODE-unset}" >> "${dir}/install-code.log"; exit ${options.dlExit ?? 0}; fi ;; esac`;
   stub("node", node(options.nodePatched ?? true));
   // npm: records its arguments and installs a dl entry point under --prefix (or npm_config_prefix,
   // as the server path's `npm install -g` uses), refusing a prefix that's empty or outside `dir`.
@@ -207,7 +207,7 @@ if [ -n "$head" ]; then printf 'HTTP/2 200\\r\\ncontent-length: %s\\r\\n\\r\\n' 
   const tty = join(dir, "terminal");
   if (options.terminal) writeFileSync(tty, options.ttyInput ?? "");
   {
-    const env = { ...box.env, DL_NO_TELEMETRY: "1", SHELL: options.shell ?? "/bin/zsh", DL_NODE_DIST: "https://nodejs.example/dist", DL_TTY: options.terminal ? tty : join(dir, "no-terminal"), DL_SERVER_STATE: join(dir, "no-server-state"), ...options.env, ...options.envIn?.(dir), ...(extraPath ? { PATH: `${extraPath}:${box.env.PATH}` } : {}) };
+    const env = { ...box.env, DL_NO_TELEMETRY: "1", SHELL: options.shell ?? "/bin/zsh", DL_NODE_DIST: "https://nodejs.example/dist", DL_TTY: options.terminal ? tty : join(dir, "no-terminal"), ...(options.terminal ? { DL_START: "1" } : {}), DL_SERVER_STATE: join(dir, "no-server-state"), ...options.env, ...options.envIn?.(dir), ...(extraPath ? { PATH: `${extraPath}:${box.env.PATH}` } : {}) };
     assertConfined(dir, env, home);
     const result = spawnSync("sh", [SCRIPT], { cwd: home, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const read = (path: string) => existsSync(path) ? readFileSync(path, "utf8") : undefined;
@@ -387,7 +387,28 @@ describe("install.sh on a laptop", () => {
     }
   });
 
-  it("at a terminal, ends by starting dl in the folder it ran from", () => {
+  it("ends with dl claude, dl codex… for the agents found, without starting dl", () => {
+    const agents = "dl claude\tuse your tokens in Claude Code\ndl autopilot\tuse your tokens in Autopilot, our own coding agent\n";
+    const result = laptopInstall({ terminal: true, agents, env: { DL_START: "" } });
+    cleanup.push(result.dir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.read(join(result.dir, "started.log")), undefined, "dl isn't started");
+    assert.match(result.read(join(result.dir, "agents.log")) ?? "", /agents --plain\n$/);
+    assert.match(result.stdout, /\n\n {2}First, in this terminal: source ~\/\.zshrc\n {2}New terminals don't need it\.\n\n {2}To start, type:\n {4}dl claude {6}use your tokens in Claude Code\n {4}dl autopilot {3}use your tokens in Autopilot, our own coding agent\n {2}The first one signs you in at dl\.new\.\n$/);
+    assert.doesNotMatch(result.stdout, /Then run:|Then type:|Next time/);
+    // Already on PATH: no extra line first.
+    const onPath = laptopInstall({ agents, env: { DL_START: "" }, extraPath: (home) => join(home, ".directionallylocal", "bin") });
+    cleanup.push(onPath.dir);
+    assert.match(onPath.stdout, /\n\n {2}To start, type:\n {4}dl claude/);
+    assert.doesNotMatch(onPath.stdout, /First, in this terminal/);
+    // DL_NO_START=1 (dl.new/continue starts dl itself): the one line, not the list.
+    const continued = laptopInstall({ agents, env: { DL_NO_START: "1" } });
+    cleanup.push(continued.dir);
+    assert.equal(continued.read(join(continued.dir, "agents.log")), undefined);
+    assert.match(continued.stdout, /Then run: source ~\/\.zshrc && dl\n/);
+  });
+
+  it("with DL_START=1 at a terminal, ends by starting dl in the folder it ran from", () => {
     const result = laptopInstall({ terminal: true });
     cleanup.push(result.dir);
     assert.equal(result.status, 0, result.stderr);

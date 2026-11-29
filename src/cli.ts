@@ -40,6 +40,7 @@ import { AUTOPILOT_ID, detectAgents, type DetectedAgent } from "./laptop/agent-c
 import { ensureAutopilot } from "./laptop/autopilot-install.js";
 import { browserSignIn, dlKeyOrSignIn, forgetDlKey, maskKey, planName, readDlKey, reportAgentRequest, type AgentRequest, type DlKey } from "./laptop/dl-key.js";
 import { firstTokens } from "./laptop/onboarding.js";
+import { plainStartLines, startLines, startLinesText } from "./laptop/start-lines.js";
 import { notePick, sendAgentPick, type AgentPickReport } from "./laptop/agent-pick.js";
 import { autopilotKeyEnv, autopilotProvider, orderAgents, readAgentHistory, recordAgentUse, routerHome, type RouterDeps } from "./laptop/router.js";
 import { autopilotConfigFile } from "./laptop/free-tier.js";
@@ -81,6 +82,7 @@ On your laptop:
                           from the pushed commit, send no patch); anywhere else, a chat
   dl autopilot [ARGS]     Autopilot here, downloaded the first time (dl -- ARGS also passes ARGS
                           to it); on your plan unless you've given it a provider of your own
+  dl agents               how to start each coding agent found here on dl: dl claude, dl codex…
   dl login                sign in to dl.new again (dl logout forgets the key on this computer)
   dl agent                the coding agent plain dl opens on a GPU box, on its own model, and a
                           menu to change it: Autopilot (default), Claude Code, OpenCode or Pi.
@@ -349,7 +351,15 @@ export async function main(
       // Dropped.
     }
   };
-  if (argv[0] === "claude") return (await used("claude-code"), await (options.claude ?? claudeCommand)(argv.slice(1), io));
+  if (argv[0] === "claude") {
+    await used("claude-code");
+    // The one-time offer of the Claude Code limit note, as the router makes it: the install now
+    // ends with "dl claude", so this is where most people start (asked once, here or there).
+    // Only once signed in, as the router asks it after the sign-in: a first dl claude signs in
+    // and opens Claude Code; the question comes on a later one.
+    if (!options.claude) await offerClaudeCodeLimitNote(io, options).catch(() => undefined);
+    return await (options.claude ?? claudeCommand)(argv.slice(1), io);
+  }
   // `dl opencode ARGS`: the same for OpenCode.
   if (argv[0] === "opencode") return (await used("opencode"), await (options.opencode ?? opencodeCommand)(argv.slice(1), io));
   // `dl pi ARGS`: the same for Pi.
@@ -361,6 +371,21 @@ export async function main(
     await used(AUTOPILOT_ID);
     const color = (options.terminal ?? process.stdout.isTTY === true) && !process.env.NO_COLOR && process.env.TERM !== "dumb";
     return await autopilotOnKey({ cwd: process.cwd(), ...(argv.length > 1 ? { args: argv.slice(1) } : {}), forceAutopilot: true, ...options.session }, { out: io.out, err: io.err, color });
+  }
+  // `dl agents`: how to start each coding agent found here on dl (`dl claude`, …); --plain is
+  // for the install script, which ends with these lines instead of starting dl.
+  if (argv[0] === "agents" && (argv.length === 1 || (argv.length === 2 && argv[1] === "--plain"))) {
+    const [found, history] = await Promise.all([
+      (options.detectAgents ?? (() => detectAgents()))().catch(() => [] as DetectedAgent[]),
+      readAgentHistory().catch(() => ({ used: {} })),
+    ]);
+    const lines = startLines(found, history);
+    if (argv[1] === "--plain") io.out(plainStartLines(lines));
+    else {
+      const color = (options.terminal ?? process.stdout.isTTY === true) && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+      io.out(startLinesText(lines, palette(color).bold));
+    }
+    return 0;
   }
   // `dl login`: sign in to dl.new again (another account, or a new key); `dl logout` forgets the key here.
   if (argv[0] === "login" && argv.length === 1) {
@@ -1118,6 +1143,24 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
     firstTokens: options.firstTokens ?? ((key) => firstTokens(key)),
     models: options.agentModels ?? (async (key) => (await freeTierModels((url, init) => fetch(url, init), key.baseUrl, key.key)).map((model) => model.id)),
   };
+}
+
+/** `dl claude`: the router's one-time Claude Code limit note offer, only with a person at the terminal. */
+async function offerClaudeCodeLimitNote(io: { out: (text: string) => void; err: (text: string) => void }, options: MainOptions): Promise<void> {
+  const terminal = options.terminal ?? process.stdout.isTTY === true;
+  const interactive = terminal && (options.stdin ?? process.stdin).isTTY === true && !process.env.CI && !process.env.DL_NO_START;
+  if (!interactive) return;
+  if (!(await (options.dlKey ?? (() => readDlKey()))().catch(() => undefined))) return;
+  const color = !process.env.NO_COLOR && process.env.TERM !== "dumb";
+  const prompter = options.prompter ?? new TtyPrompter({ color });
+  await offerHookOnFirstRun({
+    io: { ...io, color },
+    interactive,
+    claudeCodeInstalled: true,
+    answered: async () => (await loadSettings()).claudeCodeHookOffer,
+    remember: (answer) => saveSettings({ claudeCodeHookOffer: answer }),
+    ask: (question) => prompter.text(question),
+  });
 }
 
 /** What autopilotOnKey reads and runs; the real ones unless replaced (tests). */

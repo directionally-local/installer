@@ -8,7 +8,7 @@
  *   - stops agents running on this computer (`dl local`), when they were set up
  *   - dl's hook in Claude Code's settings, when `dl claude-code hook install` added it
  *   - the lines the install script added to shell startup files (each edited file keeps a backup)
- *   - links to dl in ~/.local/bin and ~/bin, only those that point into DL_HOME
+ *   - links to dl in ~/.local/bin, ~/bin, /opt/homebrew/bin and /usr/local/bin, only those that point into DL_HOME
  *   - ~/.config/directionallylocal (dl's own settings)
  *   - DL_HOME (~/.directionallylocal): dl, its Node.js and Autopilot. Last, as dl runs from it
  *   - --purge: Autopilot's own settings, sign-ins, sessions and history (its config, data and
@@ -164,7 +164,7 @@ export function laptopUninstallPlan(options: Pick<LaptopUninstallOptions, "env" 
   const home = options.home ?? env.HOME ?? homedir();
   const dlHome = dlHomeFor(env, home, options.packageRoot ?? packageRoot());
   const links: string[] = [];
-  for (const dir of [join(home, ".local", "bin"), join(home, "bin")]) {
+  for (const dir of [join(home, ".local", "bin"), join(home, "bin"), "/opt/homebrew/bin", "/usr/local/bin"]) {
     for (const name of LINK_NAMES) {
       const link = join(dir, name);
       try {
