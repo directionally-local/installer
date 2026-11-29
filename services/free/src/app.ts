@@ -186,6 +186,8 @@ import type { ModerationLimits } from "./directory-object.js";
  * `{refresh_token}` ends that sign-in session: its refresh tokens are deleted and its access
  * tokens stop working at once. Admins: `POST /admin/people/:id/revoke-tokens` ends every
  * session and deletes every server key of one person.
+ * `POST /admin/people/:githubId/delete {confirmLogin}` deletes one person altogether, so the
+ * GitHub account signs up again from scratch (see deletePerson).
  *
  * Server keys, for machines that run unattended (an access token lives an hour, and a server
  * shouldn't hold a refresh token chain). All three need a signed-in access token:
@@ -6063,7 +6065,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ people: rows, nextCursor, total: ordered.length });
   }
 
-  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan))?$/.exec(rest);
+  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|delete))?$/.exec(rest);
   if (match) {
     const githubId = Number(match[1]);
     const action = match[2];
@@ -6090,6 +6092,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       if (!(await directory(c).getPerson(githubId))) return apiError(404, "not_found", "No such person.");
       return json({ githubId, ...(await revokeTokens(c, githubId, now)) });
     }
+    if (action === "delete" && method === "POST") return deletePerson(c, githubId, (await readJson(c)) ?? {}, actor);
     if ((action === "suspend" || action === "unsuspend") && method === "POST") {
       const status = action === "suspend" ? "suspended" : "active";
       if (!(await directory(c).setPersonStatus(githubId, status))) return apiError(404, "not_found", "No such person.");
@@ -6481,6 +6484,53 @@ async function revokeTokens(c: Ctx, githubId: number, now: number): Promise<{ se
   await account(c, githubId).revokeSessions({ sids: sessions, until: now + REVOKED_SESSION_TTL_MS, notBefore: Math.floor(now / 1000), now });
   const serverKeys = await account(c, githubId).revokeAllKeys();
   return { sessions: sessions.length, serverKeys };
+}
+
+/**
+ * POST /admin/people/:githubId/delete {confirmLogin}: deletes one person so the GitHub account
+ * signs up again from scratch (sign-in, admission checks, plan pick, onboarding emails, the agent
+ * picker's first run). `confirmLogin` must be their stored GitHub login (any case, a leading @ is
+ * fine), against typos. Refused (409) for an admin and for a Stripe subscription that is active
+ * or past due: money and admin access are never wiped this way. Sign-in's records go first (so
+ * no refresh works), then the account objects (keys, usage, billing, trial; their session
+ * revocations stay, so every token issued before stops at once), then the Directory, which logs
+ * who deleted whom in the config log. Safe to run again if it stops part way.
+ */
+async function deletePerson(c: Ctx, githubId: number, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }): Promise<Response> {
+  const confirmLogin = typeof body.confirmLogin === "string" ? body.confirmLogin.trim().replace(/^@/, "") : "";
+  if (confirmLogin === "") return apiError(400, "invalid_request", 'Send {confirmLogin: "<their GitHub login>"} to confirm who is deleted.');
+  const found = await directory(c).personToDelete(githubId);
+  if (!found) return apiError(404, "not_found", "No such person.");
+  if (!found.logins.some((login) => login.toLowerCase() === confirmLogin.toLowerCase())) {
+    return apiError(400, "login_mismatch", `confirmLogin isn't the login of GitHub id ${githubId}; check it with GET /admin/people/${githubId}. Nothing was deleted.`);
+  }
+  const login = found.logins.at(-1)!;
+  if (c.config.adminGithubIds.has(githubId) || found.accounts.some((id) => c.config.adminGithubIds.has(id))) {
+    return apiError(409, "is_admin", "This person is an admin (ADMIN_GITHUB_IDS). Take them off the list first. Nothing was deleted.");
+  }
+  const paying = (state: string) => state === "active" || state === "past_due";
+  for (const id of found.accounts) {
+    const billing = await account(c, id).billing();
+    // A complimentary plan (POST /admin/people/:id/plan) is no Stripe subscription: no money to keep.
+    if (paying(billing.proState) && !billing.subscriptionId?.startsWith("complimentary_")) found.subscriptions.push(billing.proState);
+  }
+  if (found.subscriptions.some(paying)) {
+    return apiError(409, "active_subscription", "This person has a Stripe subscription that is active or past due. Cancel it in Stripe first. Nothing was deleted.");
+  }
+  const ids = [...new Set([githubId, ...found.accounts])];
+  const signIn = await auth(c).purgePerson(ids);
+  const removed: Record<string, number> = { ...prefixedCounts("auth", signIn.removed) };
+  for (const id of found.accounts) {
+    const purged = await account(c, id).purge({ sids: signIn.sids, until: actor.now + REVOKED_SESSION_TTL_MS, notBefore: Math.floor(actor.now / 1000) });
+    for (const [table, n] of Object.entries(prefixedCounts("account", purged))) removed[table] = (removed[table] ?? 0) + n;
+  }
+  const directoryRemoved = await directory(c).deletePerson({ githubId, accounts: found.accounts, login, audit: removed, actor });
+  return json({ deleted: true, githubId, login, removed: { ...removed, ...prefixedCounts("directory", directoryRemoved) } });
+}
+
+/** `{table: n}` as `{"<prefix>.table": n}`, for deletePerson's counts. */
+function prefixedCounts(prefix: string, counts: Record<string, number>): Record<string, number> {
+  return Object.fromEntries(Object.entries(counts).map(([table, n]) => [`${prefix}.${table}`, n]));
 }
 
 function nullableWhole(value: unknown): number | null | undefined | "invalid" {

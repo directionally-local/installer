@@ -2516,6 +2516,69 @@ export class DirectoryObject extends DurableObject {
     this.#log(`person_plan:${githubId}:${login}`, { plan: from }, { plan: to, until }, actor);
   }
 
+  /**
+   * Who `POST /admin/people/:githubId/delete` would delete: the GitHub id's own people row and the
+   * account its GitHub identity points at (a dl.new account number, or the GitHub id itself), the
+   * logins the admin may confirm with (the people row's, and the GitHub login on the identity),
+   * and the Stripe subscription states mirrored here. Undefined when there is neither.
+   */
+  async personToDelete(githubId: number): Promise<{ accounts: number[]; logins: string[]; subscriptions: string[] } | undefined> {
+    const sql = this.ctx.storage.sql;
+    const accounts = new Set<number>();
+    const logins: string[] = [];
+    const own = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", githubId).toArray()[0];
+    if (own) {
+      accounts.add(githubId);
+      logins.push(own.login);
+    }
+    const identity = sql.exec<{ account: number; label: string | null }>("SELECT account, label FROM identities WHERE kind = 'github' AND subject = ?", String(githubId)).toArray()[0];
+    if (identity) {
+      accounts.add(identity.account);
+      if (identity.label) logins.push(identity.label);
+    }
+    if (accounts.size === 0) return undefined;
+    const ids = [...accounts];
+    const subscriptions = sql
+      .exec<{ state: string }>(`SELECT state FROM subscriptions WHERE github_id IN (${ids.map(() => "?").join(", ")})`, ...ids)
+      .toArray()
+      .map((row) => row.state);
+    return { accounts: ids, logins, subscriptions };
+  }
+
+  /**
+   * Deletes one person from the Directory (`POST /admin/people/:githubId/delete`), so the GitHub
+   * account signs up again as someone new: every row of every table with a `github_id` column for
+   * the GitHub id or its accounts (people, devices, queue, referral code, event code uses, user
+   * emails, agent picks, usage rollups, trust, moderation, ...), except the money records in
+   * PERSON_DELETE_KEEPS; their identities, Free plan and trial records; the referral they signed
+   * up with (a referral they gave stays, without them as referrer) and their per-person alert
+   * marks. Invites they used stay used. One config log line records who deleted whom; `audit`
+   * (what the account and auth objects removed) goes in it. Returns rows removed per table.
+   */
+  async deletePerson(input: { githubId: number; accounts: number[]; login: string; audit: Record<string, number>; actor: { githubId: number; login: string; now: number } }): Promise<Record<string, number>> {
+    const sql = this.ctx.storage.sql;
+    const ids = [...new Set([input.githubId, ...input.accounts])];
+    const marks = ids.map(() => "?").join(", ");
+    return this.ctx.storage.transactionSync(() => {
+      const removed: Record<string, number> = {};
+      const count = (table: string, n: number) => {
+        if (n > 0) removed[table] = (removed[table] ?? 0) + n;
+      };
+      const remove = (table: string, where: string, ...bindings: unknown[]) => count(table, sql.exec(`DELETE FROM "${table}" WHERE ${where} RETURNING 1`, ...bindings).toArray().length);
+      for (const table of personTables(sql)) {
+        if (!PERSON_DELETE_KEEPS.has(table)) remove(table, `github_id IN (${marks})`, ...ids);
+      }
+      remove("identities", `account IN (${marks}) OR (kind = 'github' AND subject = ?)`, ...ids, String(input.githubId));
+      remove("free_plans", `account IN (${marks})`, ...ids);
+      remove("trials", `account IN (${marks})`, ...ids);
+      remove("referrals", `referred_id IN (${marks})`, ...ids);
+      count("referrals_unlinked", sql.exec(`UPDATE referrals SET referrer_id = NULL WHERE referrer_id IN (${marks}) RETURNING 1`, ...ids).toArray().length);
+      for (const id of ids) remove("alerts_sent", "key LIKE ?", `use-high:${id}:%`);
+      this.#log(`person_delete:${input.githubId}:${input.login}`, { accounts: input.accounts }, { deleted: true, removed: { ...input.audit, ...prefixed("directory", removed) } }, input.actor);
+      return removed;
+    });
+  }
+
   async setLevel(githubId: number, level: Level, actor: { githubId: number; login: string; now: number }): Promise<boolean> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
@@ -5274,6 +5337,27 @@ const STORAGE_TABLES = [
   "moderation_decisions",
   "config_log",
 ] as const;
+
+/**
+ * Tables with a `github_id` column that deleting a person leaves alone: money. `payments` is the
+ * revenue record and `customers` maps a Stripe customer to whose it was, so a late refund or
+ * dispute webhook still finds its account.
+ */
+export const PERSON_DELETE_KEEPS: ReadonlySet<string> = new Set(["payments", "customers"]);
+
+/** Every table of this database with a `github_id` column (the person-keyed ones). */
+function personTables(sql: Sql): string[] {
+  return sql
+    .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_' AND substr(name, 1, 4) != '_cf_' ORDER BY name")
+    .toArray()
+    .map((row) => row.name)
+    .filter((table) => sql.exec<{ name: string }>("SELECT name FROM pragma_table_info(?) WHERE name = 'github_id'", table).toArray().length > 0);
+}
+
+/** `{table: n}` as `{"<prefix>.table": n}`. */
+function prefixed(prefix: string, counts: Record<string, number>): Record<string, number> {
+  return Object.fromEntries(Object.entries(counts).map(([table, n]) => [`${prefix}.${table}`, n]));
+}
 
 /** The database's size in bytes: `databaseSize` where the runtime has it (Cloudflare), else null. */
 function databaseSize(sql: unknown): number | null {

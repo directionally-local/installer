@@ -1296,6 +1296,39 @@ export class AccountObject extends DurableObject<AccountEnv> {
     });
   }
 
+  /**
+   * Deletes everything the account holds (`POST /admin/people/:githubId/delete`): the account row,
+   * every key, usage, meters, billing, trial, top-ups, settings and notices. Only the session
+   * revocations stay (`revoked_sessions` and meta's `not_before`), with `sids` and `notBefore`
+   * added, so access tokens issued before stop working at once and a new sign-in starts clean.
+   * Returns rows removed per table.
+   */
+  async purge(input: { sids: string[]; until: number; notBefore: number }): Promise<Record<string, number>> {
+    const sql = this.ctx.storage.sql;
+    const removed = this.ctx.storage.transactionSync(() => {
+      const removed: Record<string, number> = {};
+      const tables = sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_' AND substr(name, 1, 4) != '_cf_' ORDER BY name")
+        .toArray()
+        .map((row) => row.name);
+      for (const table of tables) {
+        if (table === "revoked_sessions") continue;
+        const n = sql.exec(`DELETE FROM "${table}"${table === "meta" ? " WHERE key != 'not_before'" : ""} RETURNING 1`).toArray().length;
+        if (n > 0) removed[table] = n;
+      }
+      for (const sid of input.sids) {
+        sql.exec("INSERT INTO revoked_sessions (sid, expires_at) VALUES (?, ?) ON CONFLICT(sid) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)", sid, input.until);
+      }
+      sql.exec(
+        "INSERT INTO meta (key, value) VALUES ('not_before', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
+        String(input.notBefore),
+      );
+      return removed;
+    });
+    await this.ctx.storage.deleteAlarm();
+    return removed;
+  }
+
   /** Whether an access token from session `sid`, issued at `iat` (Unix seconds), still counts. */
   async sessionAllowed(sid: string | undefined, iat: number): Promise<boolean> {
     if (sid !== undefined) return this.ctx.storage.sql.exec("SELECT 1 FROM revoked_sessions WHERE sid = ?", sid).toArray().length === 0;

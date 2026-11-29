@@ -2268,6 +2268,22 @@ values from being used for another, and leave room to give one purpose a key of 
   working. An unknown refresh token still gets a 200.
 - **Admin, revoke everything for one person:** `POST /admin/people/:id/revoke-tokens`. This ends
   every session and deletes every key, server and tool. The person can sign in again.
+- **Admin, delete one person:** `POST /admin/people/:githubId/delete` with
+  `{"confirmLogin": "<their GitHub login>"}` (any case; a mismatch is a 400 `login_mismatch`).
+  The GitHub account can then sign up again as someone new: sign-in, admission checks, plan pick,
+  onboarding emails and the agent picker's first run all happen as the first time. Deleted: every
+  Directory row keyed by the GitHub id or the dl.new account its GitHub identity points at (every
+  table with a `github_id` column but `payments` and `customers`), its identities, Free plan and
+  trial records, the referral they signed up with; the account object's storage (keys, usage,
+  meters, billing, trial, top-ups, settings); sign-in's refresh tokens, device codes, handoffs,
+  install codes and CLI logins. Every session and key stops at once: the account object keeps
+  only its session revocations. Kept: `payments` and `customers` (money), invites they used (stay
+  used), event codes' use counts, a referral they gave (without them as referrer), sign-ins
+  refused because their device held the grant, the config log, and the counts with no person in
+  them (`spend_weeks`, `upstream_daily`, `refusals_daily`, the funnels). Refused with 409
+  `is_admin` for an admin and `active_subscription` for an active or past-due Stripe
+  subscription (a complimentary plan doesn't count). The config log gets `person_delete:<id>:<login>`
+  with what was removed. Answers `{deleted: true, githubId, login, removed: {"<object>.<table>": rows}}`.
 - **Server keys:** long-lived, named and revocable keys for a server that runs agents
   unattended. All three endpoints need a signed-in access token; a server key can't call them.
 
