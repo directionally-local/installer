@@ -536,7 +536,7 @@ install_own_node() {
   rm -f "$LOG.node"
   REASON=unpatched
   node_is_patched "$DL_HOME/node/bin/node" || fail "the Node.js from nodejs.org ($own_version) is missing the CVE-2026-111497 fix"
-  step_done "Installed Node.js" "$("$DL_HOME/node/bin/node" -v) · in $DL_HOME/node"
+  step_done "Installed Node.js" "$("$DL_HOME/node/bin/node" -v) · in $(tilde "$DL_HOME/node")"
 }
 
 # The startup file of the user's shell ($1: darwin or linux).
@@ -551,8 +551,19 @@ shell_rc() {
 
 # A path as the person would type it, with ~ for the home directory.
 tilde() {
-  case $1 in
-    "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+  case ${HOME:-/}:$1 in
+    /:*) printf '%s' "$1" ;;
+    *:"$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# The same for a command to paste: $HOME, as ~ isn't expanded inside the command's quotes.
+# shellcheck disable=SC2016
+home_var() {
+  case ${HOME:-/}:$1 in
+    /:*) printf '%s' "$1" ;;
+    *:"$HOME"/*) printf '$HOME%s' "${1#"$HOME"}" ;;
     *) printf '%s' "$1" ;;
   esac
 }
@@ -601,7 +612,7 @@ add_to_path() {
     *) line=$(printf 'export PATH="%s:$PATH"' "$DL_HOME/bin") ;;
   esac
   if { mkdir -p "$(dirname "$rc")" && printf '\n# Directionally Local (dl)\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
-    step_done "Added dl to your PATH" "in $rc"
+    step_done "Added dl to your PATH" "in $(tilde "$rc")"
     return 0
   fi
   # A startup file that can't be written (read-only, or managed by Nix or home-manager) doesn't
@@ -609,7 +620,12 @@ add_to_path() {
   # DL_NO_MODIFY_PATH=1, so the end says how to use dl in this terminal too.
   if [ -n "$FANCY" ]; then printf '\r\033[2K'; fi
   say "  Couldn't write to $(tilde "$rc"), so dl isn't on your PATH in new terminals yet."
-  remind "Add this to your shell startup file yourself: $line"
+  # shellcheck disable=SC2016
+  case $rc in
+    *.fish) shown=$(printf 'set -gx PATH "%s" $PATH' "$(home_var "$DL_HOME/bin")") ;;
+    *) shown=$(printf 'export PATH="%s:$PATH"' "$(home_var "$DL_HOME/bin")") ;;
+  esac
+  remind "Add this to your shell startup file yourself: $shown"
   DL_NO_MODIFY_PATH=1
 }
 
@@ -796,7 +812,7 @@ laptop_main() {
     chmod 755 "$DL_HOME/bin/$name"
   done
   COUNT_VERSION=$("$DL_HOME/bin/dl" --version 2>/dev/null || echo "")
-  step_done "Installed dl" "dl $COUNT_VERSION · in $DL_HOME · $(clock $(($(date +%s) - dl_started)))"
+  step_done "Installed dl" "dl $COUNT_VERSION · in $(tilde "$DL_HOME") · $(clock $(($(date +%s) - dl_started)))"
 
   STAGE=path
   REASON=""
@@ -807,7 +823,7 @@ laptop_main() {
   fix=""
   if ! on_path "$DL_HOME/bin" && ! link_on_path; then
     if [ "${DL_NO_MODIFY_PATH:-}" = "1" ]; then
-      fix="export PATH=\"$DL_HOME/bin:\$PATH\""
+      fix="export PATH=\"$(home_var "$DL_HOME/bin"):\$PATH\""
     else
       rc=$(shell_rc "$os")
       # sh and dash have no `source`.
@@ -1025,7 +1041,7 @@ sudo_without_mode() {
 # install goes on. (DL_TTY stands in for the terminal in tests.)
 wants_server() {
   ws_tty="${DL_TTY:-/dev/tty}"
-  say "  Running as root through sudo: this installs the coding agent for root, in $DL_HOME, not a server."
+  say "  Running as root through sudo: this installs the coding agent for root, in $(tilde "$DL_HOME"), not a server."
   say "  For a server, run: curl -fsSL https://dl.new/install.sh | sudo DL_MODE=server sh"
   if ! (exec <"$ws_tty") 2>/dev/null; then
     say ""

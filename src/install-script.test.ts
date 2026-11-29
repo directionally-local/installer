@@ -286,7 +286,7 @@ describe("install.sh on a laptop", () => {
     assert.doesNotMatch(wrapper, /export PATH/, "the user's own Node: nothing added to PATH");
     assert.ok(existsSync(join(root, "bin", "directionallylocal")));
     assert.equal(result.read(join(result.home, ".zshrc")), `\n# Directionally Local (dl)\nexport PATH="${root}/bin:$PATH"\n`);
-    assert.match(result.stdout, /ok Installing dl: dl 0\.10\.0 · in .*\.directionallylocal · 0:0\d\n\.\. Adding dl to your PATH\nok Adding dl to your PATH: in .*\/\.zshrc\n/);
+    assert.match(result.stdout, /ok Installing dl: dl 0\.10\.0 · in ~\/\.directionallylocal · 0:0\d\n\.\. Adding dl to your PATH\nok Adding dl to your PATH: in ~\/\.zshrc\n/);
     assert.match(result.stdout, /\n\n {2}Then run: source ~\/\.zshrc && dl\n {2}dl signs you in at dl\.new, then opens your own coding agent \(Claude Code, OpenCode, Cursor…\) on your plan\.\n$/, "no terminal: dl isn't started; this shell's PATH can't change: the one line that fixes it");
     assert.doesNotMatch(result.stdout, /Next time/, "not also the same advice a second way");
     assert.doesNotMatch(result.stdout, /sudo sh/, "the server hint is for Linux");
@@ -326,7 +326,7 @@ describe("install.sh on a laptop", () => {
     assert.match(result.curl ?? "", /nodejs\.example\/dist\/SHASUMS256\.txt[\s\S]*-o \S*\.directionallylocal\/node-v24\.22\.1-darwin-arm64\.tar\.xz\.download nodejs\.example\/dist\/node-v24\.22\.1-darwin-arm64\.tar\.xz|nodejs\.example\/dist\/node-v24\.22\.1-darwin-arm64\.tar\.xz -o/, "the .tar.xz, half the download");
     assert.doesNotMatch(result.curl ?? "", /\.tar\.gz/);
     assert.match(result.stdout, /\.\. Downloading Node\.js 24 \(1 MB\)\n/, "its size, from the download's Content-Length");
-    assert.match(result.stdout, /ok Installing Node\.js 24: v24\.22\.1 · in .*\.directionallylocal\/node/);
+    assert.match(result.stdout, /ok Installing Node\.js 24: v24\.22\.1 · in ~\/\.directionallylocal\/node\n/);
     assert.match(result.npm ?? "", /^own install -g --prefix .*\.directionallylocal\/dl /m, "dl installed with its own Node's npm");
     const wrapper = result.read(join(root, "bin", "dl"))!;
     assert.match(wrapper, new RegExp(`export PATH="${root}/node/bin:\\$PATH"\nexec "${root}/node/bin/node" `), "its own Node, on PATH for dl only");
@@ -371,7 +371,8 @@ describe("install.sh on a laptop", () => {
     const blocked = run({ envIn: (root) => ({ ZDOTDIR: join(root, "not-a-directory") }), home: (home) => writeFileSync(join(home, "..", "not-a-directory"), "") });
     assert.equal(blocked.status, 0, blocked.stderr);
     assert.ok(existsSync(join(blocked.home, ".directionallylocal", "bin", "dl")), "dl is installed");
-    const line = `export PATH="${join(blocked.home, ".directionallylocal", "bin")}:$PATH"`;
+    // The lines to paste say $HOME, not the home directory itself (~ isn't expanded in quotes).
+    const line = 'export PATH="$HOME/.directionallylocal/bin:$PATH"';
     assert.ok(blocked.stdout.includes(`Couldn't write to ${join(blocked.dir, "not-a-directory", ".zshrc")}`), blocked.stdout);
     assert.ok(blocked.stdout.includes(`Add this to your shell startup file yourself: ${line}\n`), blocked.stdout);
     assert.ok(blocked.stdout.includes(`dl isn't on your PATH. To use it, run: ${line}\n`), "and how to use it in this terminal, not a source of a file it never wrote");
@@ -560,7 +561,7 @@ describe("install.sh on a laptop", () => {
     assert.equal(result.read(join(root, "dl", "lib", "node_modules", "directionallylocal", "bin", "directionallylocal.mjs")), "// dl from the bundle\n");
     assert.match(result.read(join(root, "bin", "dl")) ?? "", /directionallylocal\.mjs" "\$@"/);
     assert.deepEqual(readdirSync(root).sort(), ["bin", "dl"], "no download or unpacking directory left");
-    assert.match(result.stdout, /\.\. Installing dl\n\.\. Downloading dl \(1 MB\)\n(.*\n)*\.\. Unpacking dl\nok Installing dl: dl 0\.10\.0 · in .*\.directionallylocal · 0:0\d\n/);
+    assert.match(result.stdout, /\.\. Installing dl\n\.\. Downloading dl \(1 MB\)\n(.*\n)*\.\. Unpacking dl\nok Installing dl: dl 0\.10\.0 · in ~\/\.directionallylocal · 0:0\d\n/);
 
     // DL_VERSION picks that version's list.
     const pinned = run({ dist: (dist) => bundleDist(dist), env: { DL_VERSION: "0.14.0" } });
@@ -807,7 +808,7 @@ describe("install.sh: server or laptop", () => {
     const result = laptopInstall({ os: "Linux", uid: 0, env: { SUDO_USER: "alice" } });
     try {
       assert.equal(result.status, 0, result.stderr);
-      assert.match(result.stdout, /Running as root through sudo: this installs the coding agent for root, in .*\.directionallylocal, not a server\.\n {2}For a server, run: curl -fsSL https:\/\/dl\.new\/install\.sh \| sudo DL_MODE=server sh\n/);
+      assert.match(result.stdout, /Running as root through sudo: this installs the coding agent for root, in ~\/\.directionallylocal, not a server\.\n {2}For a server, run: curl -fsSL https:\/\/dl\.new\/install\.sh \| sudo DL_MODE=server sh\n/);
       assert.doesNotMatch(result.stdout, /\[y\/N\]/, "no terminal: no question");
       assert.match(result.npm ?? "", /^install -g --prefix /m, "the laptop install");
     } finally {
