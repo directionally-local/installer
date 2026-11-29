@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import type { ChildProcess } from "node:child_process";
 import type { ModelDeployment } from "../state.js";
+import type { TerminalProbe } from "./agent-stdio.js";
 import {
   agentSupport, CLAUDE_CONFLICTING_ENV, claudeCodeLaunch, installedAgents, launchLocalAgent, launchSpec, LOCAL_KEY, LOCAL_PROVIDER, localModelFrom,
   majorVersion, openCodeConfig, openCodeLaunch, outputLimit, parseAgent, piExtension, piLaunch, PI_EXTENSION, type LocalModel,
@@ -189,6 +190,31 @@ describe("launchLocalAgent", () => {
     assert.equal(call!.args.at(-1), "-c");
     assert.deepEqual(await readdir(tmp), [], "the extension's directory is gone");
     assert.equal(out.err(), "");
+  });
+
+  it("on macOS, stdin opened through /dev/tty reaches the agent as the terminal's real device", async () => {
+    const opened: string[] = [];
+    let stdio: unknown;
+    const spawn = (_command: string, _args: string[], options: { stdio?: unknown }) => {
+      stdio = options.stdio;
+      const child = new EventEmitter() as EventEmitter & { kill: () => boolean };
+      child.kill = () => true;
+      setImmediate(() => child.emit("exit", 0, null));
+      return child as unknown as ChildProcess;
+    };
+    const terminalProbe = {
+      platform: "darwin",
+      deviceOf: (fd: number) => (fd === 0 ? 1 : 2),
+      deviceAt: (path: string) => ({ "/dev/tty": 1, "/dev/ttys003": 2 } as Record<string, number>)[path],
+      isatty: () => true,
+      devices: () => ["tty", "ttys003"],
+      controllingTerminal: () => "ttys003",
+      open: (path: string) => { opened.push(path); return 42; },
+      close: (fd: number) => { opened.push(`closed ${fd}`); },
+    } satisfies TerminalProbe;
+    assert.equal(await launchLocalAgent("claude-code", MODEL, {}, io().io, { env: { HOME: tmp }, cwd: tmp, find: async () => "/opt/bin/claude", fetch: answering, spawn, onSignal: noSignals, terminalProbe }), 0);
+    assert.deepEqual(stdio, [42, "inherit", "inherit"]);
+    assert.deepEqual(opened, ["/dev/ttys003", "closed 42"]);
   });
 
   it("a signal's exit is 128 + its number", async () => {

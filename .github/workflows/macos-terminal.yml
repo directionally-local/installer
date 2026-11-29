@@ -1,0 +1,70 @@
+name: macOS terminal handoff
+# A coding agent dl starts must get a terminal it can watch. On macOS, kqueue refuses
+# /dev/tty (the alias the installer starts dl with: `dl </dev/tty`), and Claude Code runs on
+# Bun, which dies at launch with "EINVAL: invalid argument, kqueue" (ENG-71). This starts a
+# Bun program, and Claude Code itself, through dl's real launch path under a pseudo-terminal
+# with stdin from /dev/tty: first with main's code (expected to fail), then with this branch.
+on:
+  pull_request:
+    paths:
+      - "src/laptop/agent-stdio.ts"
+      - "src/laptop/harness-launch.ts"
+      - "src/laptop/local-agents.ts"
+      - "scripts/macos-terminal/**"
+      - ".github/workflows/macos-terminal.yml"
+  workflow_dispatch:
+jobs:
+  handoff:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          check-latest: true
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Build this branch and main
+        run: |
+          npm ci
+          npm run build
+          git worktree add ../main origin/main
+          (cd ../main && npm ci --no-audit --no-fund && npm run build)
+      - name: A Bun agent that watches stdin
+        run: |
+          bun --version
+          bun build --compile scripts/macos-terminal/agent.ts --outfile "$RUNNER_TEMP/bun-agent"
+      - name: Claude Code
+        continue-on-error: true
+        run: |
+          npm i -g @anthropic-ai/claude-code
+          claude --version
+      - name: main, Bun agent (expected to fail with kqueue EINVAL)
+        run: |
+          set +e
+          python3 scripts/macos-terminal/pty-run.py 10 node scripts/macos-terminal/launch.mjs ../main/dist "$RUNNER_TEMP/bun-agent" | tee main-bun.log
+          grep -q "kqueue" main-bun.log && echo "REPRODUCED on main" || { echo "::warning::main did not reproduce"; }
+      - name: branch, Bun agent
+        run: |
+          python3 scripts/macos-terminal/pty-run.py 10 node scripts/macos-terminal/launch.mjs dist "$RUNNER_TEMP/bun-agent" | tee branch-bun.log
+          ! grep -q "kqueue" branch-bun.log
+          grep -q "AGENT_OK" branch-bun.log
+      - name: main, Claude Code (expected to fail with kqueue EINVAL)
+        if: always()
+        run: |
+          set +e
+          command -v claude || exit 0
+          python3 scripts/macos-terminal/pty-run.py 12 node scripts/macos-terminal/launch.mjs ../main/dist "$(command -v claude)" | tee main-claude.log
+          grep -q "kqueue" main-claude.log && echo "REPRODUCED on main" || echo "::warning::main did not reproduce with Claude Code"
+      - name: branch, Claude Code
+        if: always()
+        run: |
+          command -v claude || exit 0
+          python3 scripts/macos-terminal/pty-run.py 12 node scripts/macos-terminal/launch.mjs dist "$(command -v claude)" | tee branch-claude.log
+          ! grep -q "kqueue" branch-claude.log
+          grep -q "STILL_RUNNING" branch-claude.log

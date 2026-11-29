@@ -1,4 +1,5 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
+import { spawnAgent } from "./agent-stdio.js";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -112,7 +113,7 @@ export interface SessionInput {
   launchAgent?: (agent: OtherAgent, model: LocalModel, options: { continue?: boolean; args?: readonly string[] }, io: LaptopIO) => Promise<number>;
 }
 
-const realSpawn: SessionSpawner = (command, args, env, options = {}) => spawn(command, args, { stdio: "inherit", env, ...(options.cwd ? { cwd: options.cwd } : {}) });
+const realSpawn: SessionSpawner = (command, args, env, options = {}) => spawnAgent(command, args, { stdio: "inherit", env, ...(options.cwd ? { cwd: options.cwd } : {}) });
 
 const FORWARDED: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 
