@@ -175,11 +175,11 @@ const formatContext = (tokens?: number) => (!tokens ? "" : tokens >= 1_000_000 ?
 
 const STATUS_TEXT: Record<ModelStatus, string> = { on: "on", paused: "paused", out_of_credit: "out of credit" };
 
-/** The Access column: "Pro" for a dl Pro only model (Kimi K3.1 Pro), which free accounts can't use. */
-const ACCESS_TEXT: Record<ModelAccess, string> = { free: "free", trusted: "trusted", "opt-in": "opt-in", pro: "Pro" };
+/** The Access column: "Plus/Max" for a model only the Plus and Max plans include (Kimi K3.1 Pro), which free and Starter accounts can't use. */
+const ACCESS_TEXT: Record<ModelAccess, string> = { free: "free", trusted: "trusted", "opt-in": "opt-in", pro: "Plus/Max" };
 
-/** Where dl Pro is bought (dl.new's account page). */
-export const PRO_UPGRADE_URL = "https://dl.new/account";
+/** Where the paid plans are bought (dl.new's upgrade page). */
+export const PRO_UPGRADE_URL = "https://dl.new/upgrade";
 
 /**
  * `dl status`'s free model line: "DeepSeek V4.1 Flash · Luminal · ~85 tok/s" (the speed left
@@ -193,7 +193,7 @@ export function freeModelLine(id: string | undefined, list: FreeProviders): stri
   const parts = [`${found.model.name}${suffix}`, found.provider.name];
   const speed = formatSpeed(found.model);
   if (speed) parts.push(speed);
-  if (found.model.access === "pro") parts.push("Pro");
+  if (found.model.access === "pro") parts.push("Plus/Max");
   if (found.model.status !== "on") parts.push(STATUS_TEXT[found.model.status]);
   return parts.join(" · ");
 }
@@ -224,9 +224,9 @@ export function formatProvidersTable(list: FreeProviders, options: { color?: boo
   else if (list.updatedAt) out += `  ${c.dim(`Updated ${list.updatedAt}`)}\n`;
   const links = list.providers.filter((provider) => provider.url || provider.website);
   for (const provider of links) out += `  ${c.dim(`${provider.name}: ${provider.url ?? provider.website}`)}\n`;
-  // Pro-only models are listed so people know they exist, but free accounts can't use them.
+  // Plus/Max-only models are listed so people know they exist, but free and Starter accounts can't use them.
   if (rows.length > 0 && list.providers.some((provider) => provider.models.some((model) => model.access === "pro"))) {
-    out += `  ${c.dim(`Pro: dl Pro only, a small weekly allowance, then DeepSeek. Upgrade: ${PRO_UPGRADE_URL}`)}\n`;
+    out += `  ${c.dim(`Plus/Max: on Plus and Max plans, a weekly allowance, then DeepSeek. Upgrade: ${PRO_UPGRADE_URL}`)}\n`;
   }
   out += `  ${c.dim("Choose one in Autopilot with /model.")}\n\n`;
   return out;
