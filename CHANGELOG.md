@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.54.1](https://github.com/directionally-local/installer/compare/v0.54.0...v0.54.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **deps:** install Autopilot 3.37.1 ([#509](https://github.com/directionally-local/installer/issues/509)) ([fced6b0](https://github.com/directionally-local/installer/commit/fced6b0d0c1da9aac39f48f2998c31c6c05a6955))
+
 ## [0.54.0](https://github.com/directionally-local/installer/compare/v0.53.1...v0.54.0) (2026-11-28)
 
 
