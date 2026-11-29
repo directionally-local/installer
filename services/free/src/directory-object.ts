@@ -790,6 +790,12 @@ const SCHEMA = [
      n        INTEGER NOT NULL,
      PRIMARY KEY (day, campaign, source, medium, ref, step)
    ) WITHOUT ROWID`,
+  // Campaign steps counted at most once (countCampaignStepOnce): `paid:<subscription>`,
+  // `trial:<checkout session>`. Stripe ids only, so a retried webhook doesn't count twice.
+  `CREATE TABLE IF NOT EXISTS web_campaign_once (
+     key TEXT PRIMARY KEY,
+     at  INTEGER NOT NULL
+   ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS download_daily (
      day       INTEGER NOT NULL,
      route     TEXT NOT NULL,
@@ -1162,6 +1168,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["paid_checkouts", "promo_percent_off", "INTEGER"],
   ["paid_checkouts", "trial", "INTEGER NOT NULL DEFAULT 0"],
   ["paid_checkouts", "promo_eligible", "TEXT"],
+  // The link campaign a dl.new plan Checkout came from (web-signup.ts Campaign JSON), for its first payment.
+  ["paid_checkouts", "campaign", "TEXT"],
   // Error events per person per day (the metrics' errorEvents), so they outlive the raw events.
   ["daily_activity", "error_events", "INTEGER NOT NULL DEFAULT 0"],
 ];
@@ -3261,7 +3269,7 @@ export class DirectoryObject extends DurableObject {
     });
   }
 
-  async recordPaidCheckout(input: { sessionId: string; plan: PlanId; customerId: string | null; subscriptionId: string | null; email: string | null; amountCents: number; paidAt: number; termsAcceptedAt?: number | null; promo?: CheckoutPromo | null; trial?: boolean; promoEligible?: string | null }): Promise<PaidCheckoutRow> {
+  async recordPaidCheckout(input: { sessionId: string; plan: PlanId; customerId: string | null; subscriptionId: string | null; email: string | null; amountCents: number; paidAt: number; termsAcceptedAt?: number | null; promo?: CheckoutPromo | null; trial?: boolean; promoEligible?: string | null; campaign?: string | null }): Promise<PaidCheckoutRow> {
     return recordPaidCheckout(this.ctx.storage.sql, input);
   }
 
@@ -4638,6 +4646,22 @@ export class DirectoryObject extends DurableObject {
    * CAMPAIGN_KEYS_PER_DAY different tag combinations; any more are counted under `_other`.
    */
   async countCampaignStep(campaign: Campaign, step: CampaignStep, day: number): Promise<void> {
+    this.#countCampaignStep(campaign, step, day);
+  }
+
+  /**
+   * countCampaignStep, but only the first time for `key` (a Stripe id: a retried webhook, or the
+   * same payment seen by two events, counts once). Whether it counted.
+   */
+  async countCampaignStepOnce(key: string, campaign: Campaign, step: CampaignStep, day: number, now: number): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => {
+      const fresh = this.ctx.storage.sql.exec("INSERT INTO web_campaign_once (key, at) VALUES (?, ?) ON CONFLICT (key) DO NOTHING RETURNING key", key, now).toArray().length > 0;
+      if (fresh) this.#countCampaignStep(campaign, step, day);
+      return fresh;
+    });
+  }
+
+  #countCampaignStep(campaign: Campaign, step: CampaignStep, day: number): void {
     const sql = this.ctx.storage.sql;
     let { source, medium, campaign: name, ref } = campaign;
     const known = sql.exec("SELECT 1 FROM web_campaign_daily WHERE day = ? AND campaign = ? AND source = ? AND medium = ? AND ref = ? LIMIT 1", day, name, source, medium, ref).toArray().length > 0;

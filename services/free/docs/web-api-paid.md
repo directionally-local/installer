@@ -99,7 +99,7 @@ error (treated as signed out).
   paid checkout (`promo` in the admin list) and drives the welcome email's offer line.
 - `success_url = https://dl.new/account?session_id={CHECKOUT_SESSION_ID}`,
   `cancel_url = https://dl.new/?plan=<plan>` (back to the plan step with the card selected).
-- `campaign` (optional): the first-touch link tags, as `/v1/telemetry/web` takes them.
+- `campaign` (optional): the first-touch link tags, as `/v1/telemetry/web` takes them. They go on the Session and subscription metadata (`campaign`, `utm_source`, `utm_medium`, `utm_ref`) and count as the campaign's `checkout_started`; the webhook counts `trial_started` and `paid` (README, Link campaigns). Attribution only: nothing else about the Checkout changes.
 - **Terms consent with the EU/UK withdrawal waiver** (runtime setting `checkoutTermsConsent`,
   default on): `consent_collection[terms_of_service]=required` and the checkbox text
   (`custom_text[terms_of_service_acceptance][message]`): "I want my dl.new plan to start right

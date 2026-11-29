@@ -130,9 +130,13 @@ export function webFunnelCsv(rows: readonly WebFunnelRow[]): string {
  * `blog`, `post`, the post's slug). The dl.new Worker counts a tagged visit, the page counts an
  * install or sign-in click under the visit's first-touch campaign, and a web sign-in started with
  * one (`/web/signin?...&utm_campaign=…`) counts as `signed_in` and, for a new account,
- * `signed_up`. Counts per UTC day and tags only: nothing about who.
+ * `signed_up`. A plan Checkout started from dl.new with the first-touch campaign counts as
+ * `checkout_started` (the tags go on the Checkout Session's metadata, campaignMetadata); when
+ * Stripe confirms it (webhook), a card trial counts as `trial_started` and the subscription's
+ * first real payment (at Checkout, or a card trial's first charge) as `paid`, once per subscription.
+ * Counts per UTC day and tags only: nothing about who.
  */
-export const CAMPAIGN_STEPS = ["visited", "install_click", "signup_started", "signed_in", "signed_up"] as const;
+export const CAMPAIGN_STEPS = ["visited", "install_click", "signup_started", "signed_in", "signed_up", "checkout_started", "trial_started", "paid"] as const;
 export type CampaignStep = (typeof CAMPAIGN_STEPS)[number];
 /** The steps the dl.new Worker and page may send (the others are counted by the service itself). */
 export const CAMPAIGN_CLIENT_STEPS: ReadonlySet<string> = new Set<CampaignStep>(["visited", "install_click", "signup_started"]);
@@ -183,6 +187,26 @@ export function parseCampaign(raw: unknown): Campaign | undefined {
 /** The campaign on a `/web/signin` link: `utm_source`, `utm_medium`, `utm_campaign`, `utm_ref`. */
 export function campaignFromParams(params: URLSearchParams): Campaign | undefined {
   return parseCampaign({ source: params.get("utm_source"), medium: params.get("utm_medium"), campaign: params.get("utm_campaign"), ref: params.get("utm_ref") });
+}
+
+/**
+ * A campaign as Checkout Session metadata: `campaign` plus `utm_source`, `utm_medium`, `utm_ref`
+ * when set. Plain tags only (parseCampaign), well inside Stripe's metadata limits.
+ */
+export function campaignMetadata(campaign: Campaign): Record<string, string> {
+  return {
+    campaign: campaign.campaign,
+    ...(campaign.source ? { utm_source: campaign.source } : {}),
+    ...(campaign.medium ? { utm_medium: campaign.medium } : {}),
+    ...(campaign.ref ? { utm_ref: campaign.ref } : {}),
+  };
+}
+
+/** The campaign campaignMetadata put on a Checkout Session or subscription, or undefined. */
+export function campaignFromMetadata(metadata: unknown): Campaign | undefined {
+  if (!metadata || typeof metadata !== "object") return undefined;
+  const value = metadata as Record<string, unknown>;
+  return parseCampaign({ source: value.utm_source, medium: value.utm_medium, campaign: value.campaign, ref: value.utm_ref });
 }
 
 export interface CampaignTotals extends Campaign, Record<CampaignStep, number> {}
