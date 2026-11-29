@@ -106,7 +106,7 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, configuredUpstreams, contextTooLong, firstChoiceUpstreams, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, configuredUpstreams, contextTooLong, firstChoiceFor, firstChoiceUpstreams, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { measureKey } from "./provider-store.js";
 import { isResponse, toChatCompletion, toChatStream, toResponsesRequest } from "./openai-responses.js";
@@ -1237,15 +1237,17 @@ function providerCredit(provider: Upstream, config: FreeConfig): number {
  * A registry model is served by the first of its upstreams that can (GLM 5.3 Flash: Liquid, then
  * Open Relay), `model` being it as that upstream serves it (models.ts onUpstream); `backups` are
  * the others that can, in order, for a failure before anything reaches the client. A model with
- * `firstChoice` upstreams is served by the first that can (DeepSeek: Open Relay, when on), with
- * its usual provider as the backup.
+ * `firstChoice` upstreams is served by the first that can (DeepSeek: Open Relay, when on) for the
+ * people in its `firstChoicePercent` split (`personId`, the caller's stable id), with its usual
+ * provider as the backup; everyone else gets the usual provider first and those upstreams as backups.
  */
 function servingModel(
   requested: FreeModel,
   gate: ProviderGate,
   config: FreeConfig,
+  personId?: number,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
-  return withoutCooledDown(requested, routeServing(requested, gate, config), gate.cooledDown ?? []);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId), gate.cooledDown ?? []);
 }
 
 /**
@@ -1263,19 +1265,30 @@ export function withoutCooledDown<S extends { model: FreeModel; provider: Upstre
 }
 
 /** servingModel before cooling-down upstreams are skipped. */
-function routeServing(
+export function routeServing(
   requested: FreeModel,
   gate: ProviderGate,
   config: FreeConfig,
+  personId?: number,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   if (!isRegistryProvider(requested.provider) && requested.firstChoice) {
-    const [first, ...others] = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} });
+    // The first-choice upstreams that can serve now (on, listed, inside their credit and weekly
+    // budgets), split into the ones this person is sent to first and the rest.
+    const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} });
+    const chosen = ready.filter((provider) => firstChoiceFor(config, requested, provider, personId));
+    const rest = ready.filter((provider) => !chosen.includes(provider));
     const usual = usualServing(requested, gate, config);
+    // The usual provider is a backup only when it serves the same model (not the model's fallback).
+    const same = usual && !usual.fallback ? usual : undefined;
+    const [first, ...others] = chosen;
     if (first) {
-      // The usual provider is the last backup, unless it is the model's fallback (another model).
-      const backups: Upstream[] = [...others, ...(usual && !usual.fallback ? [usual.provider] : [])];
+      const backups: Upstream[] = [...others, ...(same ? [same.provider] : []), ...rest];
       return { model: onUpstream(requested, first), provider: first, fallback: false, backups };
     }
+    if (same) return rest.length > 0 ? { ...same, backups: [...(same.backups ?? []), ...rest] } : same;
+    // The usual provider can't serve this model: a first-choice upstream does, whatever the split.
+    const [next, ...after] = rest;
+    if (next) return { model: onUpstream(requested, next), provider: next, fallback: false, backups: after };
     return usual;
   }
   return usualServing(requested, gate, config);
@@ -4455,7 +4468,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (gate.paused) return pausedError(await headers());
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId);
   if (!serving) {
     if (providerExhausted(requested.provider, gate.config, gate)) {
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
@@ -4564,7 +4577,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const next = afterMeterFull({ plan: paidPlan, state: planState, served: planServe, deepseekAvailable: deepseekAvailable(), config: gate.config, now: c.now() });
     if (next.kind === "refuse") return apiError(next.status, next.code, next.message, next.details, quotaHeaders(reservation.allowance));
     const nextModel = modelById(next.model)!;
-    const nextServing = servingModel(nextModel, gate, gate.config);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId);
     if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     planServe = next;
     requested = nextModel;
@@ -4832,7 +4845,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return liquidChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId: sessionId ?? sessionKey ?? undefined, started, settle: settleFor, timeoutSeconds: gate.config.liquidFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "luminal") {
-      return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.luminalFirstByteTimeoutSeconds, reservedAllowance: res.allowance });
+      return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.luminalFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance: res.allowance, failingHosts });
   };
@@ -4855,8 +4868,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       historyRepair = { added: repaired.added, dropped: repaired.dropped };
     }
   }
-  // OpenAI's models and registry models retry on what nextSteps gives; Luminal and OpenRouter don't.
-  const retries = serving.provider === "openai" || isRegistryProvider(serving.provider) ? nextSteps(serving.model, serving.backups ?? []) : [];
+  // OpenAI's models and registry models retry on what nextSteps gives; Luminal only on its backups
+  // (DeepSeek: Open Relay, for people outside its first-choice split); OpenRouter doesn't.
+  const retries =
+    serving.provider === "openai" || isRegistryProvider(serving.provider)
+      ? nextSteps(serving.model, serving.backups ?? [])
+      : serving.provider === "luminal"
+        ? (serving.backups ?? []).map((provider) => ({ model: onUpstream(modelById(serving!.model.id)!, provider), provider, fallback: false }))
+        : [];
   const answered = await unknownRefusalAfterRepair(
     await attempt(serving.model, serving.provider, reservation, retries),
     { model: serving.model.id, provider: serving.provider, messages: Array.isArray(body.messages) ? body.messages.length : 0, repair: historyRepair },
@@ -5381,6 +5400,7 @@ async function luminalChat(
     settle: Settle;
     timeoutSeconds: number;
     reservedAllowance: Allowance;
+    retry?: () => Promise<Response>;
   },
 ): Promise<Response> {
   const { body, stream } = input;

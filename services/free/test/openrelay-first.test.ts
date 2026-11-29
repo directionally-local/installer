@@ -18,8 +18,8 @@ const KIMI = "moonshotai/kimi-k3.1-pro";
 const GLM_FLASH = "z-ai/glm-5.3-flash";
 const KEY = "or_test_secret";
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
-/** Open Relay on for DeepSeek and Kimi only (GLM 5.3 Flash off), as the owner would switch it on. */
-const FIRST = { OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on", OPENRELAY_MODELS: `${MODEL},${KIMI}` };
+/** Open Relay on for DeepSeek and Kimi only (GLM 5.3 Flash off), first for everyone on DeepSeek. */
+const FIRST = { OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on", OPENRELAY_MODELS: `${MODEL},${KIMI}`, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" };
 const LIQUID = { LIQUID_INFERENCE_API_KEY: "sk-architect-test-secret", LIQUID_STATUS: "on" };
 
 let ips = 0;
@@ -109,7 +109,7 @@ describe("Open Relay first: settings", () => {
     const { service, token, admin } = await member({ OPENRELAY_API_KEY: KEY });
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.openrelay.length, 0);
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.openrelay": "on", "providerModels.openrelay": [MODEL, KIMI] } });
+    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.openrelay": "on", "providerModels.openrelay": [MODEL, KIMI], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100 } });
     assert.equal(set.status, 200, await set.clone().text());
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.openrelay.length, 1);

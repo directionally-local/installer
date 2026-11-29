@@ -19,7 +19,7 @@ import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
-import { isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, REGISTRY_CREDIT_ALERT_SHARE, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
+import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, REGISTRY_CREDIT_ALERT_SHARE, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 import { DEEPSEEK_MODEL, familyOf, FREE_MODELS, isFirstChoice, upstreamsOf, type Family } from "./models.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
@@ -421,7 +421,7 @@ export interface ProviderAdminView {
    * Open Relay), whether they're on there, this week's spend on each (everyone,
    * and everyone but admins) and the model's weekly share of this provider (`modelWeeklyCredit`).
    */
-  models?: Array<{ id: string; name: string; role: "primary" | "first" | "backup"; on: boolean; weekUsd: number; userWeekUsd: number; weeklyShareUsd: number | null }>;
+  models?: Array<{ id: string; name: string; role: "primary" | "first" | "backup"; on: boolean; weekUsd: number; userWeekUsd: number; weeklyShareUsd: number | null; firstChoicePercent?: number }>;
 }
 
 /** One Monday's admission from the queue. */
@@ -3150,6 +3150,8 @@ export class DirectoryObject extends DurableObject {
                 weekUsd: byModel.get(model.id)?.weekUsd ?? 0,
                 userWeekUsd: byModel.get(model.id)?.userWeekUsd ?? 0,
                 weeklyShareUsd: modelWeeklyCap(policy as unknown as ProviderConfig, model, spec.id) ?? null,
+                // The share of people it serves first (DeepSeek on Open Relay; firstChoicePercent).
+                ...(isFirstChoice(model, spec.id) && !isRegistryProvider(model.provider) ? { firstChoicePercent: firstChoicePercent(policy as unknown as ProviderConfig, model, spec.id) } : {}),
               })),
             }
           : {}),

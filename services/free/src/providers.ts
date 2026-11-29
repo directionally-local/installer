@@ -168,6 +168,11 @@ export type RegistrySettingsConfig = {
   /** The most of Open Relay's weekly budget one model may use (everyone but admins), USD; undefined: no share of its own. */
   "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": number | undefined;
   "modelWeeklyCredit.openrelay.kimi-k3.1-pro": number | undefined;
+  /**
+   * The share of people, 0 to 100, served DeepSeek by Open Relay first (firstChoiceFor); the rest
+   * get Luminal first. Only while `providerModels.openrelay` lists DeepSeek and Open Relay can serve.
+   */
+  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": number;
 };
 
 /**
@@ -212,6 +217,8 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
     .map((model) => model.id),
   "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": undefined,
   "modelWeeklyCredit.openrelay.kimi-k3.1-pro": undefined,
+  // Nobody is sent to Open Relay first until a share is set.
+  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 0,
 };
 
 function exchangeDefaults(upstreamModel: string): { allow: readonly string[]; maxPrices: Prices } {
@@ -393,6 +400,44 @@ export function firstChoiceUpstreams(config: ProviderConfig & ProviderKeys, mode
   return (model.firstChoice ?? [])
     .map((upstream) => upstream.provider)
     .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && upstreamBlock(config, model, provider, spend) === undefined);
+}
+
+/** A `firstChoicePercent` value: a whole percent, 0 to 100. */
+export function isFirstChoicePercent(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100;
+}
+
+/** The share of people, 0 to 100, `provider` serves `model` first for (`firstChoicePercent.<provider>.<key>`); 0 when unset. */
+export function firstChoicePercent(config: Partial<RegistrySettingsConfig>, model: FreeModel, provider: ProviderId): number {
+  const value = (config as Record<string, unknown>)[`firstChoicePercent.${provider}.${modelKey(model)}`];
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
+}
+
+/**
+ * A person's fixed place, 0 to 99, in the split of `model` on `provider` (FNV-1a of the three). The
+ * same person always gets the same place, so they stay on one upstream (and its prompt cache), and
+ * raising the share only adds people: everyone already on it stays.
+ */
+export function splitBucket(personId: string | number, provider: string, modelId: string): number {
+  const text = `${provider}:${modelId}:${personId}`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) % 100;
+}
+
+/**
+ * Whether `provider`, a `firstChoice` upstream of `model` (DeepSeek: Open Relay), is tried first
+ * for this person: their place in the split is under `firstChoicePercent` (100: everyone; 0:
+ * nobody). A caller without an id (availability checks) is outside the split unless it is 100.
+ */
+export function firstChoiceFor(config: Partial<RegistrySettingsConfig>, model: FreeModel, provider: ProviderId, personId: string | number | undefined): boolean {
+  const percent = firstChoicePercent(config, model, provider);
+  if (percent >= 100) return true;
+  if (percent <= 0 || personId === undefined) return false;
+  return splitBucket(personId, provider, model.id) < percent;
 }
 
 /**
