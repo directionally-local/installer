@@ -2284,6 +2284,18 @@ values from being used for another, and leave room to give one purpose a key of 
   `is_admin` for an admin and `active_subscription` for an active or past-due Stripe
   subscription (a complimentary plan doesn't count). The config log gets `person_delete:<id>:<login>`
   with what was removed. Answers `{deleted: true, githubId, login, removed: {"<object>.<table>": rows}}`.
+- **Admin, reset one person, Stripe included:** `POST /admin/people/:githubId/reset` with
+  `{"confirmLogin": "<their GitHub login>"}`, for test people (demo recordings): the person as if
+  they had never existed. First, in Stripe, for every customer of their accounts (the account's
+  billing, `customers`, their claimed `paid_checkouts`, and the customers of their `payments`):
+  every subscription canceled now, every succeeded charge refunded in what is left of it, then the
+  customer deleted (an already canceled subscription, a refunded charge or a deleted customer is
+  fine). Then the delete above, with no `active_subscription` refusal and the money too: their
+  `payments`, `customers`, `paid_checkouts`, `refund_requests` and card `trials` rows. A Stripe
+  refusal stops it before any data is deleted: 502 `billing_error` with `stripe` (what was done
+  so far); run it again to finish. Same guards otherwise (`login_mismatch`, `is_admin`, 404 for
+  nobody). The config log gets `person_reset:<id>:<login>`. Answers `{reset: true, githubId,
+  login, stripe: {subscriptionsCanceled, refunds, refundedCents, customersDeleted}, removed}`.
 - **Server keys:** long-lived, named and revocable keys for a server that runs agents
   unattended. All three endpoints need a signed-in access token; a server key can't call them.
 
