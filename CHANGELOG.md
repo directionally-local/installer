@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.55.0](https://github.com/directionally-local/installer/compare/v0.54.1...v0.55.0) (2026-11-29)
+
+
+### Features
+
+* **free:** admin can delete one person so they can sign up from scratch ([#514](https://github.com/directionally-local/installer/issues/514)) ([9153021](https://github.com/directionally-local/installer/commit/9153021181bdf4f20a0424aee021ae9531336eca))
+
+
+### Bug Fixes
+
+* **install:** show the install dir as ~/.directionallylocal ([#512](https://github.com/directionally-local/installer/issues/512)) ([eadb55b](https://github.com/directionally-local/installer/commit/eadb55be99cad44f31b6b747111af96d87d62fda))
+* **laptop:** hand the terminal back cleanly before starting the agent (macOS kqueue EINVAL) ([#516](https://github.com/directionally-local/installer/issues/516)) ([7560f61](https://github.com/directionally-local/installer/commit/7560f616ad6f03be2fae5c6cd500b14f8e1ea4b6))
+
 ## [0.54.1](https://github.com/directionally-local/installer/compare/v0.54.0...v0.54.1) (2026-11-29)
 
 
