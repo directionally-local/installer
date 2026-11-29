@@ -311,8 +311,10 @@ export async function stripeRequest(
  * (trial-web.ts) puts it back if the subscription has no discount left by then.
  * `trial.offerText`: Checkout's line above the button (`custom_text.submit`) explaining when.
  */
-export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; campaign?: string; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string } }): Record<string, unknown> {
-  const metadata: Record<string, string> = { product: "plan", plan: input.plan, ...(input.campaign ? { campaign: input.campaign } : {}) };
+export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string } }): Record<string, unknown> {
+  // `attribution`: the link campaign's tags (web-signup.ts campaignMetadata), metadata only. It
+  // goes first so it can never stand in for `product` or `plan`.
+  const metadata: Record<string, string> = { ...(input.attribution ?? {}), product: "plan", plan: input.plan };
   if (input.trial) {
     const trialMeta = { ...metadata, trial: "card", ...(input.trial.promoEligible ? { promo_eligible: input.trial.promoEligible } : {}) };
     return {
@@ -388,7 +390,7 @@ export function termsAccepted(session: Record<string, any>): boolean {
   return session.consent?.terms_of_service === "accepted";
 }
 
-export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; campaign?: string; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; idempotencyKey: string }): Promise<{ id: string; url: string }> {
+export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; idempotencyKey: string }): Promise<{ id: string; url: string }> {
   const session = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/checkout/sessions", planCheckoutParams(input), input.idempotencyKey);
   if (typeof session.url !== "string" || typeof session.id !== "string") throw new StripeError("Stripe didn't return a Checkout URL.", 502);
   return { id: session.id, url: session.url };

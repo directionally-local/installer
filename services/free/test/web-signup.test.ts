@@ -420,7 +420,7 @@ describe("link campaigns", () => {
     // Without tags nothing is counted per campaign.
     handoffCode(await webSignIn(service, { id: 541, login: "direct" }));
     const totals = campaignTotals(await service.directory().campaignRows());
-    assert.deepEqual(totals, [{ ...POST, visited: 2, install_click: 1, signup_started: 1, signed_in: 2, signed_up: 1 }]);
+    assert.deepEqual(totals, [{ ...POST, visited: 2, install_click: 1, signup_started: 1, signed_in: 2, signed_up: 1, checkout_started: 0, trial_started: 0, paid: 0 }]);
 
     const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
     const metrics = (await (await service.request("GET", "/v1/admin/metrics", { token: admin.access_token })).json()) as {

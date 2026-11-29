@@ -61,6 +61,7 @@ import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialChe
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, checkoutPromo, createPlanCheckout, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import { sendPlainEmail } from "./user-email-send.js";
+import { campaignFromMetadata, campaignMetadata, parseCampaign } from "./web-signup.js";
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
 import { DAY_MS, weekEnd, weekStart, WEEK_MS } from "./week.js";
 
@@ -254,6 +255,9 @@ async function optionalAccount(c: Ctx): Promise<number | undefined> {
 /**
  * POST /web/checkout/plan {plan, campaign?} → {url, sessionId, trial}: Stripe Checkout, no account
  * needed. With a web session (Authorization: Bearer), an account that had a card trial gets none.
+ * `campaign`: dl.new's first-touch link campaign ({source, medium, campaign, ref}, web-signup.ts):
+ * its tags go on the Checkout's metadata and it counts as `checkout_started`. Attribution only:
+ * the price, coupon and trial are the same with or without it.
  */
 async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const retry = await limited(c, `paid:checkout:ip:${c.ipNet}`, PAID_LIMITS.checkoutIp);
@@ -263,7 +267,10 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const price = planPrice(c, body.plan);
   if (!billingOn(c) || !price) return billingUnavailable();
   const site = webOrigin(c);
-  const campaign = typeof body.campaign === "string" && /^[\x20-\x7e]{1,200}$/.test(body.campaign) ? body.campaign : undefined;
+  const campaign = parseCampaign(body.campaign);
+  // An older page's free-form string: kept as metadata as before, not counted.
+  const legacyCampaign = !campaign && typeof body.campaign === "string" && /^[\x20-\x7e]{1,200}$/.test(body.campaign) ? body.campaign : undefined;
+  const attribution = campaign ? campaignMetadata(campaign) : legacyCampaign ? { campaign: legacyCampaign } : undefined;
   const plan = body.plan;
   const { config } = await runtime(c);
   // The launch offer: inside its window the coupon goes on the Checkout, no code to type.
@@ -286,7 +293,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       price,
       successUrl: `${site}/account?session_id={CHECKOUT_SESSION_ID}`,
       cancelUrl: `${site}/?plan=${plan}`,
-      ...(campaign ? { campaign } : {}),
+      ...(attribution ? { attribution } : {}),
       ...(termsConsent ? { termsConsent } : {}),
       ...(withCoupon ? { coupon: withCoupon } : {}),
       ...(trial ? { trial } : {}),
@@ -323,10 +330,20 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
         session = await start(undefined);
       }
     }
+    if (campaign) await countCampaign(c, () => directory(c).countCampaignStep(campaign, "checkout_started", Math.floor(c.now() / DAY_MS)));
     return json({ url: session.url, sessionId: session.id, trial: trial !== undefined });
   } catch (error) {
     if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't start the checkout. Try again in a minute.");
     throw error;
+  }
+}
+
+/** Counts a link campaign step (web-signup.ts); never fails the request or the webhook for it. */
+async function countCampaign(c: Ctx, count: () => Promise<unknown>): Promise<void> {
+  try {
+    await count();
+  } catch (error) {
+    console.error("campaigns: count failed", error instanceof Error ? error.name : "error");
   }
 }
 
@@ -1713,6 +1730,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       if (object.payment_status !== "paid" && !trialCheckout) return "plan_unpaid";
       const plan: PlanId | undefined = isPlanId(object.metadata?.plan) ? object.metadata.plan : undefined;
       if (!plan || typeof object.id !== "string") return "ignored";
+      const campaign = campaignFromMetadata(object.metadata);
       const row = await dir.recordPaidCheckout({
         sessionId: object.id,
         plan,
@@ -1724,7 +1742,17 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         termsAcceptedAt: termsAccepted(object) ? event.created * 1000 : null,
         promo: checkoutPromo(object),
         ...(trialCheckout ? { trial: true, promoEligible: promoEligible(object) ?? null } : {}),
+        ...(campaign ? { campaign: JSON.stringify(campaign) } : {}),
       });
+      // A link campaign's Checkout (web-signup.ts): a card trial, or the first real payment.
+      if (campaign) {
+        const day = Math.floor((event.created * 1000) / DAY_MS);
+        const subscription = idOf(object.subscription);
+        if (trialCheckout) await countCampaign(c, () => dir.countCampaignStepOnce(`trial:${object.id}`, campaign, "trial_started", day, c.now()));
+        else if (object.payment_status === "paid" && typeof object.amount_total === "number" && object.amount_total > 0) {
+          await countCampaign(c, () => dir.countCampaignStepOnce(`paid:${subscription ?? object.id}`, campaign, "paid", day, c.now()));
+        }
+      }
       // A card trial (trials.ts) is on the trial budget from now, whoever claims it.
       const { config: trialConfig } = await runtime(c);
       const subscriptionId = idOf(object.subscription);
@@ -1748,6 +1776,15 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
           const done = await cancelOrphan(c, { subscriptionId, sessionId: row.session_id, reason: "renewal", email: row.email, refundInvoice: object.id });
           if (done) return "plan_orphan_canceled";
         }
+      }
+      // A link campaign's subscription's first real payment (a card trial's first charge; a paid
+      // Checkout counted it already, once per subscription), claimed or not.
+      if (event.type === "invoice.paid" && invoiceAmount(object) > 0) {
+        await countCampaign(c, async () => {
+          const checkout = await dir.paidCheckoutBySubscription(subscriptionId);
+          const campaign = checkout?.campaign ? parseCampaign(JSON.parse(checkout.campaign)) : undefined;
+          if (campaign) await dir.countCampaignStepOnce(`paid:${subscriptionId}`, campaign, "paid", Math.floor((event.created * 1000) / DAY_MS), c.now());
+        });
       }
       if (owner === undefined) return "plan_unclaimed";
       const person = account(c, owner);
