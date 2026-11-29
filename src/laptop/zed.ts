@@ -2,7 +2,8 @@ import { copyFile, mkdir, readFile, realpath, rename, writeFile } from "node:fs/
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
+import { spawnAgent } from "./agent-stdio.js";
 import { promisify } from "node:util";
 import { autopilotAuth, type AutopilotAuth, type AutopilotCommand } from "./autopilot.js";
 import { ensureAutopilot } from "./autopilot-install.js";
@@ -46,7 +47,7 @@ export interface AcpDeps {
 
 const realRun = (command: string, args: string[], env: Env): Promise<number> =>
   new Promise((resolve) => {
-    const child = spawn(command, args, { stdio: "inherit", env: env as NodeJS.ProcessEnv });
+    const child = spawnAgent(command, args, { stdio: "inherit", env: env as NodeJS.ProcessEnv });
     const forward = (signal: NodeJS.Signals) => () => child.kill(signal);
     const handlers = (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((s) => [s, forward(s)] as const);
     for (const [s, h] of handlers) process.on(s, h);

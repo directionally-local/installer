@@ -1,4 +1,5 @@
 import { execFile, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { spawnAgent, type TerminalProbe } from "./agent-stdio.js";
 import { constants } from "node:fs";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
@@ -346,6 +347,8 @@ export interface LaunchDeps {
   find?: (name: string, env: Env) => Promise<string | undefined>;
   fetch?: FetchModel;
   spawn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
+  /** How the terminal is looked at before the agent gets it (agent-stdio.ts); the real one unless replaced (tests). */
+  terminalProbe?: TerminalProbe;
   /** `BINARY --version`'s output (OpenCode 1 or 2); runs it unless replaced. */
   version?: (binary: string) => Promise<string | undefined>;
   /** Signals passed on to the agent; process.on unless replaced. */
@@ -395,7 +398,7 @@ export async function launchLocalAgent(agent: Exclude<AgentId, "autopilot">, mod
       await writeFile(join(dir, spec.file.name), spec.file.contents, { mode: 0o600 });
     }
     const args = spec.args.map((arg) => dir ? arg.replace("{dir}", dir) : arg);
-    const child = (deps.spawn ?? nodeSpawn)(binary, args, { stdio: "inherit", env: spec.env as NodeJS.ProcessEnv, ...(deps.cwd ? { cwd: deps.cwd } : {}) });
+    const child = spawnAgent(binary, args, { stdio: "inherit", env: spec.env as NodeJS.ProcessEnv, ...(deps.cwd ? { cwd: deps.cwd } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
     // Ctrl-C reaches the agent from the terminal itself; dl just mustn't die of it.
     const onSignal = deps.onSignal ?? ((signal: NodeJS.Signals, handler: () => void) => {
       process.on(signal, handler);

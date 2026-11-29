@@ -4,6 +4,7 @@ import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { platform } from "node:os";
 import { delimiter, join } from "node:path";
+import { spawnAgent, type TerminalProbe } from "./agent-stdio.js";
 import { findAutopilot, type AutopilotCommand } from "./autopilot.js";
 import { freeTierAccessToken, type FreeTierToken } from "./free-tier-token.js";
 import { browserSignIn, dlKeyPlan, readDlKey, type DlKey } from "./dl-key.js";
@@ -104,6 +105,8 @@ export interface LaunchDeps {
   find?: (env: Env) => Promise<string | undefined>;
   fetch?: Fetch;
   spawn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
+  /** How the terminal is looked at before the agent gets it (agent-stdio.ts); the real one unless replaced (tests). */
+  terminalProbe?: TerminalProbe;
   setInterval?: (fn: () => void, ms: number) => { unref?: () => void };
   clearInterval?: (timer: unknown) => void;
   /** Signals dl forwards to the agent; process.on unless replaced. */
@@ -197,7 +200,7 @@ export async function autopilotSignIn(io: LaunchIO, command: string, find: () =>
     io.err(`  ${command} needs the free tier sign-in, and Autopilot (which signs in) isn't installed. Reinstall dl: curl -fsSL https://dl.new | sh\n`);
     return false;
   }
-  const child = nodeSpawn(autopilot.command, [...autopilot.args, "auth", "directionally-local"], { stdio: "inherit" });
+  const child = spawnAgent(autopilot.command, [...autopilot.args, "auth", "directionally-local"], { stdio: "inherit" });
   const code = await new Promise<number>((resolve) => {
     child.on("error", () => resolve(1));
     child.on("exit", (status) => resolve(status ?? 1));
@@ -335,7 +338,7 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
 
   const diagnostics = spec.stdoutDiagnostics;
   const divert = diagnostics?.when(prepared.args, deps.stdoutIsTerminal ?? process.stdout.isTTY === true) === true;
-  const child = (deps.spawn ?? nodeSpawn)(binary, prepared.args, { stdio: divert ? ["inherit", "pipe", "inherit"] : "inherit", env: prepared.env as NodeJS.ProcessEnv });
+  const child = spawnAgent(binary, prepared.args, { stdio: divert ? ["inherit", "pipe", "inherit"] : "inherit", env: prepared.env as NodeJS.ProcessEnv }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
   let drained: Promise<void> = Promise.resolve();
   if (divert && diagnostics && child.stdout) {
     const lines = diverter(diagnostics.prefix, io.out, io.err);

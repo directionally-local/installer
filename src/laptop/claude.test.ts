@@ -11,6 +11,7 @@ import { FREE_TIER_MODELS } from "./opencode.js";
 import { diverter } from "./harness-launch.js";
 import { freeTierAccessToken } from "./free-tier-token.js";
 import { main } from "../cli.js";
+import type { TerminalProbe } from "./agent-stdio.js";
 
 const ORIGIN = "https://free.test";
 const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
@@ -179,6 +180,24 @@ describe("dl claude", () => {
     );
     assert.equal(env.HOME, "/home/alice", "the rest of the environment passes through");
     assert.ok(!run!.args.some((arg) => arg.includes(KEY)), "the key is never on the command line");
+  });
+
+  it("started by the installer on macOS (stdin is /dev/tty), Claude Code gets the terminal by its real name: Bun can't watch /dev/tty", async () => {
+    const child = fakeSpawn({ code: 0 });
+    const opened: string[] = [];
+    const terminalProbe = {
+      platform: "darwin",
+      deviceOf: (fd: number) => (fd === 0 ? 1 : 2),
+      deviceAt: (path: string) => ({ "/dev/tty": 1, "/dev/ttys003": 2 } as Record<string, number>)[path],
+      isatty: () => true,
+      devices: () => ["tty", "ttys003"],
+      controllingTerminal: () => "ttys003",
+      open: (path: string) => { opened.push(path); return 42; },
+      close: (fd: number) => { opened.push(`closed ${fd}`); },
+    } satisfies TerminalProbe;
+    assert.equal(await claudeCommand([], capture().io, deps({ fetch: fakeService().fetch, spawn: child.spawn, terminalProbe, stdoutIsTerminal: true })), 0);
+    assert.deepEqual(child.started[0]!.options.stdio, [42, "inherit", "inherit"]);
+    assert.deepEqual(opened, ["/dev/ttys003", "closed 42"], "dl's copy is closed once Claude Code has its own");
   });
 
   it("passes Claude Code's exit code through, and 128+n for a signal", async () => {

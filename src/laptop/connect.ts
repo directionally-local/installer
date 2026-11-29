@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawnAgent } from "./agent-stdio.js";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,7 +39,7 @@ export class ConnectCancelled extends Error {
 
 
 const realSpawn: ConnectSpawner = (command, args, env) => new Promise((resolve, reject) => {
-  const child = spawn(command, args, { stdio: "inherit", env });
+  const child = spawnAgent(command, args, { stdio: "inherit", env });
   child.on("error", reject);
   child.on("exit", (code, signal) => resolve(code ?? (signal === "SIGINT" ? 1 : 1)));
 });
