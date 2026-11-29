@@ -2555,7 +2555,19 @@ export class DirectoryObject extends DurableObject {
    * marks. Invites they used stay used. One config log line records who deleted whom; `audit`
    * (what the account and auth objects removed) goes in it. Returns rows removed per table.
    */
-  async deletePerson(input: { githubId: number; accounts: number[]; login: string; audit: Record<string, number>; actor: { githubId: number; login: string; now: number } }): Promise<Record<string, number>> {
+  async deletePerson(input: {
+    githubId: number;
+    accounts: number[];
+    login: string;
+    audit: Record<string, number>;
+    actor: { githubId: number; login: string; now: number };
+    /**
+     * `POST /admin/people/:githubId/reset` (after its Stripe wipe): the money records go too, so
+     * nothing is left: PERSON_DELETE_KEEPS, their paid Checkouts and refund requests, and the
+     * rows of these Stripe customers and subscriptions (personStripeRefs). Logged as person_reset.
+     */
+    money?: { customers: string[]; subscriptions: string[]; stripe: Record<string, number> };
+  }): Promise<Record<string, number>> {
     const sql = this.ctx.storage.sql;
     const ids = [...new Set([input.githubId, ...input.accounts])];
     const marks = ids.map(() => "?").join(", ");
@@ -2566,7 +2578,15 @@ export class DirectoryObject extends DurableObject {
       };
       const remove = (table: string, where: string, ...bindings: unknown[]) => count(table, sql.exec(`DELETE FROM "${table}" WHERE ${where} RETURNING 1`, ...bindings).toArray().length);
       for (const table of personTables(sql)) {
-        if (!PERSON_DELETE_KEEPS.has(table)) remove(table, `github_id IN (${marks})`, ...ids);
+        if (input.money || !PERSON_DELETE_KEEPS.has(table)) remove(table, `github_id IN (${marks})`, ...ids);
+      }
+      if (input.money) {
+        const { customers, subscriptions } = input.money;
+        const list = (values: string[]) => (values.length > 0 ? values.map(() => "?").join(", ") : "NULL");
+        remove("customers", `customer_id IN (${list(customers)})`, ...customers);
+        remove("paid_checkouts", `claimed_by IN (${marks}) OR customer_id IN (${list(customers)}) OR subscription_id IN (${list(subscriptions)})`, ...ids, ...customers, ...subscriptions);
+        remove("refund_requests", `account IN (${marks})`, ...ids);
+        remove("trials", `id IN (${list(subscriptions)})`, ...subscriptions);
       }
       remove("identities", `account IN (${marks}) OR (kind = 'github' AND subject = ?)`, ...ids, String(input.githubId));
       remove("free_plans", `account IN (${marks})`, ...ids);
@@ -2574,9 +2594,28 @@ export class DirectoryObject extends DurableObject {
       remove("referrals", `referred_id IN (${marks})`, ...ids);
       count("referrals_unlinked", sql.exec(`UPDATE referrals SET referrer_id = NULL WHERE referrer_id IN (${marks}) RETURNING 1`, ...ids).toArray().length);
       for (const id of ids) remove("alerts_sent", "key LIKE ?", `use-high:${id}:%`);
-      this.#log(`person_delete:${input.githubId}:${input.login}`, { accounts: input.accounts }, { deleted: true, removed: { ...input.audit, ...prefixed("directory", removed) } }, input.actor);
+      const all = { ...input.audit, ...prefixed("directory", removed) };
+      if (input.money) this.#log(`person_reset:${input.githubId}:${input.login}`, { accounts: input.accounts }, { reset: true, stripe: input.money.stripe, removed: all }, input.actor);
+      else this.#log(`person_delete:${input.githubId}:${input.login}`, { accounts: input.accounts }, { deleted: true, removed: all }, input.actor);
       return removed;
     });
+  }
+
+  /**
+   * The Stripe objects a person's accounts are known by here, for the reset's Stripe wipe: the
+   * customers mapped to them and on their claimed Checkouts, those Checkouts' subscriptions, and
+   * their payment ids (invoices, Checkout Sessions). The account objects' billing adds its own.
+   */
+  async personStripeRefs(accounts: number[]): Promise<{ customers: string[]; subscriptions: string[]; payments: string[] }> {
+    const sql = this.ctx.storage.sql;
+    if (accounts.length === 0) return { customers: [], subscriptions: [], payments: [] };
+    const marks = accounts.map(() => "?").join(", ");
+    const values = (query: string) => [...new Set(sql.exec<{ v: string | null }>(query, ...accounts).toArray().flatMap((row) => (row.v ? [row.v] : [])))];
+    return {
+      customers: [...new Set([...values(`SELECT customer_id AS v FROM customers WHERE github_id IN (${marks})`), ...values(`SELECT customer_id AS v FROM paid_checkouts WHERE claimed_by IN (${marks})`)])],
+      subscriptions: values(`SELECT subscription_id AS v FROM paid_checkouts WHERE claimed_by IN (${marks})`),
+      payments: values(`SELECT id AS v FROM payments WHERE github_id IN (${marks})`),
+    };
   }
 
   async setLevel(githubId: number, level: Level, actor: { githubId: number; login: string; now: number }): Promise<boolean> {
@@ -5341,7 +5380,7 @@ const STORAGE_TABLES = [
 /**
  * Tables with a `github_id` column that deleting a person leaves alone: money. `payments` is the
  * revenue record and `customers` maps a Stripe customer to whose it was, so a late refund or
- * dispute webhook still finds its account.
+ * dispute webhook still finds its account. The admin reset (deletePerson's `money`) removes them too.
  */
 export const PERSON_DELETE_KEEPS: ReadonlySet<string> = new Set(["payments", "customers"]);
 

@@ -27,6 +27,7 @@ import { networkOf, rateLimitNetwork } from "./network.js";
 import { feedbackEmail, MAX_FEEDBACK_BYTES, parseFeedback, publicGithubEmail, type Sender } from "./feedback.js";
 import { queueSlackFeedback } from "./slack-feedback.js";
 import { apiError, json } from "./errors.js";
+import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
 import { dashboardCsv, deniedPage, earlyAccessCsv, healthCsv, isCsvTable, isHealthCsvTable, noGithubCsv, signedInPage, signInPage, toolsPage, type SpendView, type ToolsState } from "./dashboard-page.js";
 import { AGENT_PICK_MAX_BYTES, AGENT_PICK_PATH, parseAgentPick, requestAgent } from "./agent-picks.js";
@@ -6065,7 +6066,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ people: rows, nextCursor, total: ordered.length });
   }
 
-  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|delete))?$/.exec(rest);
+  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|delete|reset))?$/.exec(rest);
   if (match) {
     const githubId = Number(match[1]);
     const action = match[2];
@@ -6092,7 +6093,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       if (!(await directory(c).getPerson(githubId))) return apiError(404, "not_found", "No such person.");
       return json({ githubId, ...(await revokeTokens(c, githubId, now)) });
     }
-    if (action === "delete" && method === "POST") return deletePerson(c, githubId, (await readJson(c)) ?? {}, actor);
+    if ((action === "delete" || action === "reset") && method === "POST") return deletePerson(c, githubId, (await readJson(c)) ?? {}, actor, action === "reset");
     if ((action === "suspend" || action === "unsuspend") && method === "POST") {
       const status = action === "suspend" ? "suspended" : "active";
       if (!(await directory(c).setPersonStatus(githubId, status))) return apiError(404, "not_found", "No such person.");
@@ -6495,27 +6496,59 @@ async function revokeTokens(c: Ctx, githubId: number, now: number): Promise<{ se
  * no refresh works), then the account objects (keys, usage, billing, trial; their session
  * revocations stay, so every token issued before stops at once), then the Directory, which logs
  * who deleted whom in the config log. Safe to run again if it stops part way.
+ *
+ * POST /admin/people/:githubId/reset {confirmLogin} (`reset`): the same, money included, for test
+ * people (demos): first, in Stripe, every subscription of their customers canceled now, every
+ * succeeded charge refunded in full and the customers deleted (person-reset.ts); then the delete
+ * above, plus their payments, customer mappings, paid Checkouts and refund requests. A Stripe
+ * refusal stops it (502, with what was done) before any data is deleted; run it again to finish.
  */
-async function deletePerson(c: Ctx, githubId: number, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }): Promise<Response> {
+async function deletePerson(c: Ctx, githubId: number, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }, reset = false): Promise<Response> {
+  const nothing = reset ? "Nothing was reset." : "Nothing was deleted.";
   const confirmLogin = typeof body.confirmLogin === "string" ? body.confirmLogin.trim().replace(/^@/, "") : "";
-  if (confirmLogin === "") return apiError(400, "invalid_request", 'Send {confirmLogin: "<their GitHub login>"} to confirm who is deleted.');
+  if (confirmLogin === "") return apiError(400, "invalid_request", `Send {confirmLogin: "<their GitHub login>"} to confirm who is ${reset ? "reset" : "deleted"}.`);
   const found = await directory(c).personToDelete(githubId);
   if (!found) return apiError(404, "not_found", "No such person.");
   if (!found.logins.some((login) => login.toLowerCase() === confirmLogin.toLowerCase())) {
-    return apiError(400, "login_mismatch", `confirmLogin isn't the login of GitHub id ${githubId}; check it with GET /admin/people/${githubId}. Nothing was deleted.`);
+    return apiError(400, "login_mismatch", `confirmLogin isn't the login of GitHub id ${githubId}; check it with GET /admin/people/${githubId}. ${nothing}`);
   }
   const login = found.logins.at(-1)!;
   if (c.config.adminGithubIds.has(githubId) || found.accounts.some((id) => c.config.adminGithubIds.has(id))) {
-    return apiError(409, "is_admin", "This person is an admin (ADMIN_GITHUB_IDS). Take them off the list first. Nothing was deleted.");
+    return apiError(409, "is_admin", `This person is an admin (ADMIN_GITHUB_IDS). Take them off the list first. ${nothing}`);
   }
-  const paying = (state: string) => state === "active" || state === "past_due";
-  for (const id of found.accounts) {
-    const billing = await account(c, id).billing();
-    // A complimentary plan (POST /admin/people/:id/plan) is no Stripe subscription: no money to keep.
-    if (paying(billing.proState) && !billing.subscriptionId?.startsWith("complimentary_")) found.subscriptions.push(billing.proState);
-  }
-  if (found.subscriptions.some(paying)) {
-    return apiError(409, "active_subscription", "This person has a Stripe subscription that is active or past due. Cancel it in Stripe first. Nothing was deleted.");
+  let money: { customers: string[]; subscriptions: string[]; stripe: StripeWipe } | undefined;
+  if (reset) {
+    // Stripe first, for every account of theirs: nothing is deleted unless it all went through.
+    const refs = await directory(c).personStripeRefs(found.accounts);
+    const customers = new Set(refs.customers);
+    const subscriptions = new Set(refs.subscriptions);
+    for (const id of found.accounts) {
+      const billing = await account(c, id).billing();
+      if (billing.customerId) customers.add(billing.customerId);
+      if (billing.subscriptionId && !billing.subscriptionId.startsWith("complimentary_")) subscriptions.add(billing.subscriptionId);
+    }
+    const stripe = emptyWipe();
+    money = { customers: [...customers], subscriptions: [...subscriptions], stripe };
+    if (customers.size > 0 || subscriptions.size > 0 || refs.payments.length > 0) {
+      const key = c.config.stripe.secretKey;
+      if (!key) return apiError(503, "billing_unavailable", `This person has Stripe records but Stripe isn't configured. ${nothing}`);
+      try {
+        await wipeStripe(c.fetch, key, { customers: money.customers, subscriptions: money.subscriptions, payments: refs.payments }, stripe);
+      } catch (error) {
+        if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}. No data was deleted; run the reset again to finish.`, { stripe });
+        throw error;
+      }
+    }
+  } else {
+    const paying = (state: string) => state === "active" || state === "past_due";
+    for (const id of found.accounts) {
+      const billing = await account(c, id).billing();
+      // A complimentary plan (POST /admin/people/:id/plan) is no Stripe subscription: no money to keep.
+      if (paying(billing.proState) && !billing.subscriptionId?.startsWith("complimentary_")) found.subscriptions.push(billing.proState);
+    }
+    if (found.subscriptions.some(paying)) {
+      return apiError(409, "active_subscription", "This person has a Stripe subscription that is active or past due. Cancel it in Stripe first. Nothing was deleted.");
+    }
   }
   const ids = [...new Set([githubId, ...found.accounts])];
   const signIn = await auth(c).purgePerson(ids);
@@ -6524,8 +6557,10 @@ async function deletePerson(c: Ctx, githubId: number, body: Record<string, unkno
     const purged = await account(c, id).purge({ sids: signIn.sids, until: actor.now + REVOKED_SESSION_TTL_MS, notBefore: Math.floor(actor.now / 1000) });
     for (const [table, n] of Object.entries(prefixedCounts("account", purged))) removed[table] = (removed[table] ?? 0) + n;
   }
-  const directoryRemoved = await directory(c).deletePerson({ githubId, accounts: found.accounts, login, audit: removed, actor });
-  return json({ deleted: true, githubId, login, removed: { ...removed, ...prefixedCounts("directory", directoryRemoved) } });
+  const directoryRemoved = await directory(c).deletePerson({ githubId, accounts: found.accounts, login, audit: removed, actor, ...(money ? { money: { ...money, stripe: { ...money.stripe } } } : {}) });
+  const all = { ...removed, ...prefixedCounts("directory", directoryRemoved) };
+  if (money) return json({ reset: true, githubId, login, stripe: money.stripe, removed: all });
+  return json({ deleted: true, githubId, login, removed: all });
 }
 
 /** `{table: n}` as `{"<prefix>.table": n}`, for deletePerson's counts. */
