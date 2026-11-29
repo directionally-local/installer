@@ -174,6 +174,12 @@ export interface RouterDeps {
   firstTokens?: (key: DlKey) => Promise<{ text?: string; done: boolean }>;
   /** The model ids the key may use (its GET /v1/models), for the by-hand steps; DeepSeek only when not given or unreadable. Never throws. */
   models?: (key: DlKey) => Promise<readonly string[]>;
+  /**
+   * The one-time offer of the Claude Code limit note (claude-code-hook.ts offerHookOnFirstRun),
+   * after the sign-in and before the picker; told whether Claude Code was found. It decides
+   * whether to ask. Esc or Ctrl-C at its question ends dl (130); any other error is ignored.
+   */
+  claudeCodeLimitNote?: (claudeCodeInstalled: boolean) => Promise<unknown>;
 }
 
 /** `dl -c`: what continuing means for each CLI (its own latest session in this folder). */
@@ -190,6 +196,14 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
     deps.autopilotInstalled().catch(() => false),
     readAgentHistory(deps.historyPath),
   ]);
+  // Once, before the picker: whether Claude Code should say how to keep going on dl at its limit.
+  if (deps.claudeCodeLimitNote) {
+    try {
+      await deps.claudeCodeLimitNote(found.some((one) => one.id === "claude-code"));
+    } catch (error) {
+      if (error instanceof PromptCancelled) return 130;
+    }
+  }
   const record = (id: string) => recordAgentUse(id, deps.historyPath, deps.now).catch(() => undefined);
   const models = () => keyModels(deps, key);
   // Router tracking: the pick, whether it's the first here, and the agents found. Never waited on.

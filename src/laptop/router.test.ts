@@ -3,7 +3,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { ScriptedPrompter, type Prompter, type SelectOption } from "../prompt.js";
+import { PromptCancelled, ScriptedPrompter, type Prompter, type SelectOption } from "../prompt.js";
 import { AGENT_CATALOG, type DetectedAgent } from "./agent-catalog.js";
 import type { AgentRequest, DlKey } from "./dl-key.js";
 import type { AgentPickReport } from "./agent-pick.js";
@@ -32,7 +32,7 @@ class Recording implements Prompter {
   }
 }
 
-async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"] } = {}) {
+async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"]; claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "dl-router-"));
   let out = "";
   const launched: Array<[string, string[]]> = [];
@@ -55,6 +55,7 @@ async function world(found: DetectedAgent[], answers: Record<string, string>, op
     historyPath: join(dir, "agents.json"),
     now: () => new Date(clock += 1000),
     ...(options.firstTokens ? { firstTokens: options.firstTokens } : {}),
+    ...(options.claudeCodeLimitNote ? { claudeCodeLimitNote: options.claudeCodeLimitNote } : {}),
   };
   return { deps, prompter, launched, autopilot, reports, picks, text: () => out, path: deps.historyPath! };
 }
@@ -374,5 +375,34 @@ describe("agent history and Autopilot's key", () => {
       assert.notEqual(AGENT_CATALOG.find((spec) => spec.id === id)!.noCustomModels, true, id);
       assert.match(steps(id), /https:\/\/api\.dl\.new\/v1/, id);
     }
+  });
+});
+
+describe("bare dl: the Claude Code limit note, offered before the picker", () => {
+  it("is offered after the sign-in and before the picker, told whether Claude Code is here", async () => {
+    const order: string[] = [];
+    const seen: boolean[] = [];
+    const w = await world([CLAUDE, CURSOR], { [FIRST_QUESTION]: "Cursor" }, { claudeCodeLimitNote: async (installed) => { seen.push(installed); order.push(`offer, picker shown ${w.prompter.shown.length}`); } });
+    assert.equal(await routerHome(w.deps), 0);
+    assert.deepEqual(seen, [true]);
+    assert.deepEqual(order, ["offer, picker shown 0"]);
+    assert.equal(w.prompter.shown.length, 1, "then the picker");
+    const without = await world([CURSOR], { [FIRST_QUESTION]: "Cursor" }, { claudeCodeLimitNote: async (installed) => void seen.push(installed) });
+    await routerHome(without.deps);
+    assert.deepEqual(seen, [true, false]);
+  });
+
+  it("isn't offered when the sign-in didn't finish", async () => {
+    const w = await world([CLAUDE], {}, { signedIn: false, claudeCodeLimitNote: async () => assert.fail("not offered") });
+    assert.equal(await routerHome(w.deps), 1);
+  });
+
+  it("an error in it never blocks the first run; Esc or Ctrl-C at its question ends dl", async () => {
+    const failing = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code" }, { claudeCodeLimitNote: async () => { throw new Error("disk full"); } });
+    assert.equal(await routerHome(failing.deps), 0);
+    assert.deepEqual(failing.launched, [["claude", []]]);
+    const cancelled = await world([CLAUDE], {}, { claudeCodeLimitNote: async () => { throw new PromptCancelled(); } });
+    assert.equal(await routerHome(cancelled.deps), 130);
+    assert.equal(cancelled.prompter.shown.length, 0);
   });
 });

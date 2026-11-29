@@ -10,7 +10,8 @@
  * itself: we use it for a terminal notification and the window title, both carrying the line.
  *
  * Nothing here edits ~/.claude/settings.json without asking: install shows the exact entry and
- * asks, backs the file up first, and merges into what's there; remove takes out only dl's entry.
+ * asks (dl's first run asks one line instead: offerHookOnFirstRun), backs the file up first, and
+ * merges into what's there; remove takes out only dl's entry.
  */
 import { copyFile, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -150,38 +151,55 @@ function indent(text: string): string {
   return text.split("\n").map((line) => `    ${line}`).join("\n");
 }
 
+/** What adding the hook to `file` would do, or why it can't: the check install and the first run share. */
+type InstallPlan =
+  | { ok: true; current: { settings: Record<string, unknown>; exists: boolean }; next: { settings: Record<string, unknown>; added: boolean } }
+  | { ok: false; message: string };
+
+async function planInstall(file: string): Promise<InstallPlan> {
+  const shown = display(file);
+  if (!(await stat(dirname(file)).then((info) => info.isDirectory()).catch(() => false))) {
+    return { ok: false, message: `${display(dirname(file))} doesn't exist, so Claude Code doesn't seem to be set up for this user` };
+  }
+  let current;
+  try {
+    current = await readSettings(file);
+  } catch (error) {
+    return { ok: false, message: `Couldn't use ${shown}: ${(error as Error).message}` };
+  }
+  try {
+    return { ok: true, current, next: withHook(current.settings) };
+  } catch (error) {
+    return { ok: false, message: `${shown} isn't the shape Claude Code documents: ${(error as Error).message}` };
+  }
+}
+
+/** Backs the file up (when there is one) and writes the merged settings; the backup's path. */
+async function applyInstall(file: string, plan: Extract<InstallPlan, { ok: true }>, now: () => Date): Promise<string | undefined> {
+  const backup = plan.current.exists ? await backUp(file, now()) : undefined;
+  await writeSettings(file, plan.next.settings);
+  return backup;
+}
+
 /** `dl claude-code hook install`. */
 export async function installHook(deps: HookCommandDeps): Promise<number> {
   const { io } = deps;
   const c = palette(io.color === true);
   const file = deps.file ?? claudeSettingsPath();
   const shown = display(file);
-  if (!(await stat(dirname(file)).then((info) => info.isDirectory()).catch(() => false))) {
-    io.err(`  ${c.red("✗")} ${display(dirname(file))} doesn't exist, so Claude Code doesn't seem to be set up for this user. Nothing was changed.\n`);
+  const plan = await planInstall(file);
+  if (!plan.ok) {
+    io.err(`  ${c.red("✗")} ${plan.message}. Nothing was changed.\n`);
     return 1;
   }
-  let current;
-  try {
-    current = await readSettings(file);
-  } catch (error) {
-    io.err(`  ${c.red("✗")} Couldn't use ${shown}: ${(error as Error).message}. Nothing was changed.\n`);
-    return 1;
-  }
-  let next;
-  try {
-    next = withHook(current.settings);
-  } catch (error) {
-    io.err(`  ${c.red("✗")} ${shown} isn't the shape Claude Code documents: ${(error as Error).message}. Nothing was changed.\n`);
-    return 1;
-  }
-  if (!next.added) {
+  if (!plan.next.added) {
     io.out(`  ${c.green("✓")} The hook is already in ${shown}. Remove it with ${c.bold("dl claude-code hook remove")}\n`);
     return 0;
   }
   io.out(
     `  When Claude Code stops on a usage or rate limit, this hook shows:\n    ${LIMIT_LINE}\n` +
       `  ${c.dim("(as a terminal notification and the window title: Claude Code doesn't let hooks print in the conversation)")}\n\n` +
-      `  It adds this to ${shown}${current.exists ? ", after backing it up" : ""}:\n\n${indent(snippet())}\n\n`,
+      `  It adds this to ${shown}${plan.current.exists ? ", after backing it up" : ""}:\n\n${indent(snippet())}\n\n`,
   );
   if (!deps.confirm) {
     io.err(`  ${c.red("✗")} dl asks before changing Claude Code's settings; run this in a terminal. Nothing was changed.\n`);
@@ -191,14 +209,66 @@ export async function installHook(deps: HookCommandDeps): Promise<number> {
     io.out("  Not added; nothing was changed.\n");
     return 0;
   }
-  const backup = current.exists ? await backUp(file, (deps.now ?? (() => new Date()))()) : undefined;
-  await writeSettings(file, next.settings);
+  const backup = await applyInstall(file, plan, deps.now ?? (() => new Date()));
   io.out(
     `  ${c.green("✓")} Added to ${shown}: under hooks.${HOOK_EVENT}, ${JSON.stringify(hookEntry())}\n` +
       (backup ? `    ${c.dim(`Backup: ${display(backup)}`)}\n` : "") +
       `    Remove it with ${c.bold("dl claude-code hook remove")}\n`,
   );
   return 0;
+}
+
+/** Asked once on dl's first run, after the sign-in and before the agent picker. */
+export const OFFER_QUESTION = "When Claude Code hits its usage limit, show a note so you can keep going on dl? (Y/n)";
+
+/** The kept answer to OFFER_QUESTION. */
+export type HookOfferAnswer = "yes" | "no";
+
+export interface HookOfferDeps {
+  io: LaptopIO;
+  /** stdin and stdout are a terminal, and this isn't CI or a run in the background (DL_NO_START). */
+  interactive: boolean;
+  /** Claude Code was found on this computer. */
+  claudeCodeInstalled: boolean;
+  /** The answer given before, if any (dl's settings). */
+  answered: () => Promise<HookOfferAnswer | undefined>;
+  /** Keeps the answer so the question isn't asked again. */
+  remember: (answer: HookOfferAnswer) => Promise<void>;
+  /** Asks one line and returns what was typed; PromptCancelled on Esc or Ctrl-C. */
+  ask: (question: string) => Promise<string>;
+  /** Claude Code's settings file; claudeSettingsPath() unless replaced. */
+  file?: string;
+  now?: () => Date;
+}
+
+export type HookOfferResult = "skipped" | "installed" | "declined" | "failed";
+
+/**
+ * The first run's one-time offer of the hook. Asked only at a terminal, with Claude Code here, the
+ * hook not in its settings yet and no answer kept. The answer is the consent, so nothing asks
+ * again before installing; yes and no are both kept in dl's settings. Anything that goes wrong is
+ * one line and never stops the first run; only Esc or Ctrl-C at the question is passed on.
+ */
+export async function offerHookOnFirstRun(deps: HookOfferDeps): Promise<HookOfferResult> {
+  const { io } = deps;
+  const c = palette(io.color === true);
+  if (!deps.interactive || !deps.claudeCodeInstalled) return "skipped";
+  if ((await deps.answered().catch(() => undefined)) !== undefined) return "skipped";
+  const file = deps.file ?? claudeSettingsPath();
+  // Already there, or settings dl can't use (or no ~/.claude yet): not asked, so maybe on a later run.
+  const plan = await planInstall(file).catch(() => undefined);
+  if (!plan?.ok || !plan.next.added) return "skipped";
+  const yes = !/^n/i.test((await deps.ask(`\n  ${OFFER_QUESTION} `)).trim());
+  await deps.remember(yes ? "yes" : "no").catch(() => undefined);
+  if (!yes) return "declined";
+  try {
+    await applyInstall(file, plan, deps.now ?? (() => new Date()));
+  } catch (error) {
+    io.err(`  ${c.yellow("!")} Couldn't add the Claude Code limit note (${(error as Error).message}). Try later: dl claude-code hook install\n`);
+    return "failed";
+  }
+  io.out(`  ${c.green("✓")} Claude Code will show the note at its limit. Undo: ${c.bold("dl claude-code hook remove")}\n`);
+  return "installed";
 }
 
 /**

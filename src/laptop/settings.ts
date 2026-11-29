@@ -25,6 +25,8 @@ export interface Settings {
   placeModels?: Record<string, string>;
   /** Setup asked once whether this computer should be the default place; it doesn't ask again. */
   askedLocalDefault?: boolean;
+  /** The first run's answer to adding the Claude Code limit note (claude-code-hook.ts); it isn't asked again. */
+  claudeCodeHookOffer?: "yes" | "no";
 }
 
 export function settingsPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -41,7 +43,7 @@ export async function loadSettings(path = settingsPath()): Promise<Settings> {
     throw error;
   }
   try {
-    const parsed = JSON.parse(raw) as { model?: unknown; placeModels?: unknown; askedLocalDefault?: unknown };
+    const parsed = JSON.parse(raw) as { model?: unknown; placeModels?: unknown; askedLocalDefault?: unknown; claudeCodeHookOffer?: unknown };
     const placeModels = typeof parsed.placeModels === "object" && parsed.placeModels !== null && !Array.isArray(parsed.placeModels)
       ? Object.fromEntries(Object.entries(parsed.placeModels as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].trim() !== ""))
       : {};
@@ -49,6 +51,7 @@ export async function loadSettings(path = settingsPath()): Promise<Settings> {
       ...(typeof parsed.model === "string" && parsed.model.trim() ? { model: parsed.model.trim() } : {}),
       ...(Object.keys(placeModels).length > 0 ? { placeModels } : {}),
       ...(parsed.askedLocalDefault === true ? { askedLocalDefault: true } : {}),
+      ...(parsed.claudeCodeHookOffer === "yes" || parsed.claudeCodeHookOffer === "no" ? { claudeCodeHookOffer: parsed.claudeCodeHookOffer } : {}),
     };
   } catch {
     // A damaged file only loses the saved model; the next save rewrites it.
