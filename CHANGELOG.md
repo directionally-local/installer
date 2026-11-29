@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.56.0](https://github.com/directionally-local/installer/compare/v0.55.0...v0.56.0) (2026-11-29)
+
+
+### Features
+
+* **free:** admin reset of one person, Stripe included ([#519](https://github.com/directionally-local/installer/issues/519)) ([4f45865](https://github.com/directionally-local/installer/commit/4f45865682eb78548667a623947784b47d380ad7))
+* **laptop:** end the install with dl claude, dl codex… instead of starting dl ([#520](https://github.com/directionally-local/installer/issues/520)) ([3978dbe](https://github.com/directionally-local/installer/commit/3978dbe2a87e88e6af2c714e2714a1983af923c3))
+* **laptop:** offer the Claude Code limit note on first run ([#517](https://github.com/directionally-local/installer/issues/517)) ([398b5ae](https://github.com/directionally-local/installer/commit/398b5aeff325831acbadf0b7d08c8b22ef520c29))
+
 ## [0.55.0](https://github.com/directionally-local/installer/compare/v0.54.1...v0.55.0) (2026-11-29)
 
 
