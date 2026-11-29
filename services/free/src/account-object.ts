@@ -22,6 +22,7 @@ import {
 } from "./quota.js";
 import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
+import { userTables } from "./account-delete.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { META, METER_SCHEMA, bonusUsdThisWeek, claimNotice, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, pruneMeters, readMeta, recordMeter, tierOf, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import {
@@ -1358,6 +1359,32 @@ export class AccountObject extends DurableObject<AccountEnv> {
       this.ctx.storage.sql.exec("DELETE FROM autopilot_keys WHERE parent = ?", id);
     }
     return found;
+  }
+
+  /**
+   * Deleting an account (POST /admin/people/:id/delete): empties every table of this object and
+   * drops its alarm, so the account reads as never signed in and a new sign-in starts it fresh.
+   * Kept: `revoked_sessions` and the `not_before` line in `meta` (revokeSessions), so an access
+   * token from before can't work for the account made by signing in again. Returns the Stripe
+   * customer id it held (cancelling it is done by hand) and how many rows went per table.
+   */
+  async wipe(): Promise<{ stripeCustomerId: string | null; deleted: Record<string, number> }> {
+    const sql = this.ctx.storage.sql;
+    const result = this.ctx.storage.transactionSync(() => {
+      const stripeCustomerId = sql.exec<{ customer_id: string | null }>("SELECT customer_id FROM billing WHERE k = 1").toArray()[0]?.customer_id ?? null;
+      const deleted: Record<string, number> = {};
+      for (const table of userTables(sql)) {
+        if (table === "revoked_sessions") continue;
+        const keep = table === "meta" ? " WHERE key <> 'not_before'" : "";
+        const count = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM "${table}"${keep}`).toArray()[0]?.n ?? 0;
+        if (count === 0) continue;
+        sql.exec(`DELETE FROM "${table}"${keep}`);
+        deleted[table] = count;
+      }
+      return { stripeCustomerId, deleted };
+    });
+    await this.ctx.storage.deleteAlarm();
+    return result;
   }
 
   /** Deletes every key, server and tool (and every harness and Autopilot key); returns how many there were. */

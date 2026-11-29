@@ -1,6 +1,7 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { newUserCode } from "./codes.js";
+import { deleteAccountRows } from "./account-delete.js";
 import { parseCampaign, type Campaign } from "./web-signup.js";
 import {
   beginAccountOAuth,
@@ -429,6 +430,15 @@ export class AuthObject extends DurableObject {
       deleted += this.ctx.storage.sql.exec("DELETE FROM refresh_tokens WHERE family = ? RETURNING token_hash", family).toArray().length;
     }
     return deleted;
+  }
+
+  /**
+   * Deleting an account (account-delete.ts): its refresh tokens, device codes, web and install
+   * handoffs and CLI logins, every row here with its number. Call revokeAllFor first for the
+   * families. Returns how many rows went per table.
+   */
+  async forgetAccount(githubId: number): Promise<Record<string, number>> {
+    return this.ctx.storage.transactionSync(() => deleteAccountRows(this.ctx.storage.sql, githubId));
   }
 
   /** Deletes all of one person's refresh tokens; returns the families they belonged to. */

@@ -2268,6 +2268,12 @@ values from being used for another, and leave room to give one purpose a key of 
   working. An unknown refresh token still gets a 200.
 - **Admin, revoke everything for one person:** `POST /admin/people/:id/revoke-tokens`. This ends
   every session and deletes every key, server and tool. The person can sign in again.
+- **Admin, delete an account:** `POST /admin/people/:id/delete {"confirm": "<login>"}`. Revokes
+  every session and key, empties the Account object, deletes every Directory and Auth row with the
+  account's number (people, request log, usage, picks, identities, payments) and replaces the id
+  and login in the config log with a keyed hash. One `account_deleted:<hash>` line keeps who did
+  it and when. Refused (409 `is_admin`) for an id in `ADMIN_GITHUB_IDS`. Stripe isn't touched: the
+  response's `stripeCustomerIds` are cancelled by hand. The person can sign up again.
 - **Server keys:** long-lived, named and revocable keys for a server that runs agents
   unattended. All three endpoints need a signed-in access token; a server key can't call them.
 

@@ -6063,7 +6063,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ people: rows, nextCursor, total: ordered.length });
   }
 
-  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan))?$/.exec(rest);
+  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|delete))?$/.exec(rest);
   if (match) {
     const githubId = Number(match[1]);
     const action = match[2];
@@ -6085,6 +6085,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         toolKeys: await account(c, githubId).keyCount("tool"),
       });
     }
+    if (action === "delete" && method === "POST") return adminDeleteAccount(c, githubId, actor);
     if (action === "revoke-tokens" && method === "POST") {
       // Ends every sign-in session and deletes every server key; the person can sign in again.
       if (!(await directory(c).getPerson(githubId))) return apiError(404, "not_found", "No such person.");
@@ -6476,6 +6477,48 @@ async function setBlocked(c: Ctx, githubId: number, blocked: boolean, actor: { g
 }
 
 /** Ends every sign-in session of a person and deletes every key, server and tool (they can sign in again unless blocked). */
+/**
+ * POST /admin/people/:id/delete {confirm: "<login>"} (ENG-69): deletes an account. Refused for an
+ * id in ADMIN_GITHUB_IDS (take it off the list first) and unless `confirm` is the account's login.
+ * In order: every session and key is revoked, the Account object is emptied (account-object.ts
+ * wipe), the Auth object's rows for it go, then the Directory's (people, request log, usage,
+ * picks, identities, payments…; directory-object.ts deleteAccount), which also leaves the one
+ * audit line: `account_deleted:<hash>` in the config log with the admin and the time. The person
+ * row goes last, so a call that fails part way can be sent again. The person can sign up afresh.
+ */
+async function adminDeleteAccount(c: Ctx, githubId: number, actor: { githubId: number; login: string; now: number }): Promise<Response> {
+  if (c.config.adminGithubIds.has(githubId)) return apiError(409, "is_admin", "This account is in ADMIN_GITHUB_IDS: take it off the list first.");
+  const person = await directory(c).getPerson(githubId);
+  if (!person) return apiError(404, "not_found", "No such person.");
+  const body = (await readJson(c)) ?? {};
+  if (typeof body.confirm !== "string" || body.confirm.trim().toLowerCase() !== person.login.toLowerCase()) {
+    return apiError(400, "invalid_request", 'Send {confirm: "<their login>"} to delete this account.');
+  }
+  const revoked = await revokeTokens(c, githubId, actor.now);
+  const wiped = await account(c, githubId).wipe();
+  const auth_ = await auth(c).forgetAccount(githubId);
+  const hash = await deletedAccountHash(c.config, githubId);
+  const removed = await directory(c).deleteAccount(githubId, hash, actor);
+  if (!removed) return apiError(404, "not_found", "No such person.");
+  // TODO(ENG-69): cancel the subscription and delete the Stripe customer. Out of scope here:
+  // done by hand in Stripe with the ids below.
+  const stripeCustomerIds = [...new Set([...(wiped.stripeCustomerId ? [wiped.stripeCustomerId] : []), ...removed.stripeCustomerIds])];
+  return json({
+    githubId,
+    deleted: true,
+    auditHash: hash,
+    sessions: revoked.sessions,
+    serverKeys: revoked.serverKeys,
+    rows: { account: wiped.deleted, auth: auth_, directory: removed.deleted, configLogAnonymised: removed.logLines },
+    stripeCustomerIds,
+  });
+}
+
+/** What the audit line names a deleted account by: a keyed hash of its id (the ip-hash subkey), 32 hex characters. */
+export async function deletedAccountHash(config: FreeConfig, githubId: number): Promise<string> {
+  return (await hmacHex((await serviceKeys(config)).ipHash, `deleted-account:${githubId}`)).slice(0, 32);
+}
+
 async function revokeTokens(c: Ctx, githubId: number, now: number): Promise<{ sessions: number; serverKeys: number }> {
   const sessions = await auth(c).revokeAllFor(githubId);
   await account(c, githubId).revokeSessions({ sids: sessions, until: now + REVOKED_SESSION_TTL_MS, notBefore: Math.floor(now / 1000), now });

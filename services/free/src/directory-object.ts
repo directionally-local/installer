@@ -68,6 +68,7 @@ import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
 import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudget, type EmailBudget, type EmailClass, type EmailCounts } from "./email-budget.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
+import { deleteAccountRows } from "./account-delete.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
 import {
   endTrialRow,
@@ -2514,6 +2515,32 @@ export class DirectoryObject extends DurableObject {
    */
   async logComplimentaryPlan(githubId: number, login: string, actor: { githubId: number; login: string; now: number }, from: string | null, to: string | null, until: number | null): Promise<void> {
     this.#log(`person_plan:${githubId}:${login}`, { plan: from }, { plan: to, until }, actor);
+  }
+
+  /**
+   * Deletes one account's rows (account-delete.ts: every table with its number in `github_id`,
+   * `account` or `claimed_by`) and takes its id and login out of the config log's keys, leaving
+   * `<kind>:deleted:<hash>`. One `account_deleted:<hash>` line records who did it and when;
+   * `hash` is a keyed hash of the id (app.ts deletedAccountHash), so the log never names the
+   * account again. Returns the Stripe customer ids it knew (for cancelling by hand), or undefined
+   * when there is no such person.
+   */
+  async deleteAccount(githubId: number, hash: string, actor: { githubId: number; login: string; now: number }): Promise<{ login: string; deleted: Record<string, number>; stripeCustomerIds: string[]; logLines: number } | undefined> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const person = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", githubId).toArray()[0];
+      if (!person) return undefined;
+      const customers = sql
+        .exec<{ customer_id: string }>("SELECT customer_id FROM customers WHERE github_id = ? UNION SELECT customer_id FROM paid_checkouts WHERE claimed_by = ? AND customer_id IS NOT NULL", githubId, githubId)
+        .toArray()
+        .map((row) => row.customer_id);
+      const deleted = deleteAccountRows(sql, githubId);
+      const marker = `:${githubId}:`;
+      const lines = sql.exec<{ id: number; key: string }>("SELECT id, key FROM config_log WHERE instr(key, ?) > 0", marker).toArray();
+      for (const line of lines) sql.exec("UPDATE config_log SET key = ? WHERE id = ?", `${line.key.slice(0, line.key.indexOf(marker))}:deleted:${hash}`, line.id);
+      this.#log(`account_deleted:${hash}`, null, { tables: deleted }, actor);
+      return { login: person.login, deleted, stripeCustomerIds: [...new Set(customers)], logLines: lines.length };
+    });
   }
 
   async setLevel(githubId: number, level: Level, actor: { githubId: number; login: string; now: number }): Promise<boolean> {
