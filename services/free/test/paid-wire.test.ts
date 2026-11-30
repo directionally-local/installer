@@ -45,8 +45,8 @@ async function apiKey(service: Service, token: string): Promise<string> {
 const chat = (service: Service, token: string, model: string, headers: Record<string, string> = {}) =>
   service.request("POST", "/v1/chat/completions", { token, headers, body: { model, messages: [{ role: "user", content: "hello" }] } });
 
-function emailsTo(service: Service, to: string): Array<{ subject: string; text: string }> {
-  return service.calls.userEmail.filter((entry) => entry.to === to).map((entry) => ({ subject: String(entry.subject), text: String(entry.text) }));
+function emailsTo(service: Service, to: string): Array<{ subject: string; text: string; from: unknown; replyTo: unknown }> {
+  return service.calls.userEmail.filter((entry) => entry.to === to).map((entry) => ({ subject: String(entry.subject), text: String(entry.text), from: entry.from, replyTo: entry.replyTo }));
 }
 
 /** A dl.new account's Account object (named `acct:<n>`, accounts.ts accountObjectName). */
@@ -163,12 +163,13 @@ describe("the GPT-6 launch bonus for paying accounts", () => {
     assert.ok(service.calls.openRouter.some((call) => call.body.model === SAFEGUARD_MODEL));
   });
 
-  it("is granted on claim and named in the welcome email, and shown on the account", async () => {
+  it("is granted on claim and shown on the account", async () => {
     const { service, stripe } = await bonusWorld();
     const { token } = await paidAccount(service, stripe, "starter", "bea@example.com");
-    const [welcome] = emailsTo(service, "bea@example.com").filter((email) => email.subject === "you're all set on dl.new");
+    const [welcome] = emailsTo(service, "bea@example.com").filter((email) => email.subject === "thanks for backing dl");
     assert.ok(welcome);
-    assert.match(welcome.text, /\nplus \$2\/week of GPT-6\.1 Sol usage in dl, launch bonus through 31 Jan 2027\.\n/);
+    // Sina's own welcome copy (ENG-89) doesn't name the bonus; the grant and the account view do.
+    assert.doesNotMatch(welcome.text, /GPT-6/, "no bonus line in the welcome copy");
     const me = (await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as any;
     assert.equal(me.gpt6Bonus.usdPerWeek, 2);
     assert.equal(me.gpt6Bonus.label, "launch bonus, through 31 Jan 2027");
@@ -176,40 +177,58 @@ describe("the GPT-6 launch bonus for paying accounts", () => {
 });
 
 describe("the welcome email", () => {
-  it("goes once on claim: the commands, sign-in, each limit with its caching label, no refund promise", async () => {
+  it("goes once on claim, from sina, with his copy for every paid plan and never the free text", async () => {
     const { service, stripe } = await world();
     const { session } = await paidAccount(service, stripe, "plus", "ann@example.com");
-    const welcomes = emailsTo(service, "ann@example.com").filter((email) => email.subject === "you're all set on dl.new");
+    const welcomes = emailsTo(service, "ann@example.com").filter((email) => email.subject === "thanks for backing dl");
     assert.equal(welcomes.length, 1);
-    const text = welcomes[0]!.text;
+    const welcome = welcomes[0]!;
+    const text = welcome.text;
     for (const part of [
-      "thanks for subscribing to dl.new Plus.",
-      "https://dl.new/connect",
-      "    curl -fsSL https://dl.new | sh\n",
-      "    dl\n",
+      "sina here, i built dl.new. thanks for subscribing, it means a lot this early.",
+      "curl -fsSL https://dl.new | sh",
       "dl claude",
-      "https://api.dl.new/v1",
-      "https://dl.new/keys",
-      "https://dl.new/signin",
-      "- DeepSeek V4.1 Flash ~150M/week (95.5% caching applied)\n- Kimi K3.1 ~1.5M/week (95.5% caching applied)\n",
-      "\nsina\n",
+      "or on kimi if you're on plus or max.",
+      "tell me how you found dl and what you're building.",
     ]) {
       assert.ok(text.includes(part), `missing ${JSON.stringify(part)}`);
     }
-    assert.doesNotMatch(text, /GPT-6/, "no bonus line while the bonus is off");
+    assert.deepEqual(welcome.from, { email: "sina.m@directionallylocal.com", name: "Sina" });
+    assert.equal(welcome.replyTo, "sina.m@directionallylocal.com");
+    assert.doesNotMatch(text, /free plan|free tier|10M tokens/, "a paid account never reads the free text");
     assert.doesNotMatch(text, /refund/i, "no refund promise");
     assert.doesNotMatch(text, /first month was/, "no offer line on a full-price payment");
     // Signing in again with the same payment doesn't send it again.
     service.clock.now += 60_000;
     await emailSignIn(service, "ann@example.com", session.id);
     await service.settle();
-    assert.equal(emailsTo(service, "ann@example.com").filter((email) => email.subject === "you're all set on dl.new").length, 1);
+    assert.equal(emailsTo(service, "ann@example.com").filter((email) => email.subject === "thanks for backing dl").length, 1);
+  });
+
+  it("is the same paid copy for starter, plus and max, and kimi is only ever a plus or max thing", async () => {
+    const texts = new Map<string, string>();
+    for (const plan of ["starter", "plus", "max"] as const) {
+      const { service, stripe } = await world();
+      await paidAccount(service, stripe, plan, `${plan}@example.com`);
+      const [welcome] = emailsTo(service, `${plan}@example.com`).filter((email) => email.subject === "thanks for backing dl");
+      assert.ok(welcome, `${plan} got no welcome`);
+      // Without the footer's per-account stop link, which differs by design.
+      texts.set(plan, welcome.text.split("\n\ndon't want these?")[0]!);
+      // One placeholder-free paragraph, the same for every paid plan.
+      assert.doesNotMatch(welcome.text, /\{\w+\}/);
+      assert.doesNotMatch(welcome.text, /free plan|free tier|a week tokens/i, `${plan} reads the free tier`);
+    }
+    assert.equal(texts.get("starter"), texts.get("plus"));
+    assert.equal(texts.get("plus"), texts.get("max"));
+    // kimi is named only in the "if you're on plus or max" clause.
+    assert.match(texts.get("starter")!, /or on kimi if you're on plus or max\./);
+    assert.doesNotMatch(texts.get("starter")!, /you get .*kimi/);
   });
 
   it("goes even when the day's bulk share is used up (transactional reserve)", async () => {
     const { service, stripe } = await world({ USER_EMAILS_DAILY_MAX: "1", USER_EMAILS_TRANSACTIONAL_RESERVE: "1" });
     await paidAccount(service, stripe, "starter", "tia@example.com");
-    assert.equal(emailsTo(service, "tia@example.com").filter((email) => email.subject === "you're all set on dl.new").length, 1);
+    assert.equal(emailsTo(service, "tia@example.com").filter((email) => email.subject === "thanks for backing dl").length, 1);
   });
 });
 
