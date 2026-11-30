@@ -1,6 +1,6 @@
 import { base64urlDecode, base64urlEncode } from "../../shared/src/auth.js";
 import type { FreeConfig } from "./config.js";
-import { renderUserEmail, resetsText, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type TipsEmailValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { classOfKind, emailBudgetOf, type EmailBudget, type EmailClass } from "./email-budget.js";
 import { DAY_MS, weekEnd, weekStart } from "./week.js";
 
@@ -30,6 +30,10 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
  *                Tuesday when the daily limit leaves some for the next day): "{tokens} tokens,
  *                reset." to active free-allowance people who used dl in the last 28 days
  *                (weeklyResetTokens; app.ts scheduledWeeklyReset), once per week
+ *   tips_d0      every 10-minute tick: new dl.new accounts 60 to 240 minutes old, once per
+ *                person, from Nicole (USER_EMAIL_SENDERS) and through Resend when it is set,
+ *                with the plan line of the plan the account is on at send time (app.ts
+ *                scheduledTips); not held by the one-a-day rule
  *
  * Only to people with an email who haven't pressed stop, never to admins (unless
  * USER_EMAILS_TO_ADMINS, for testing), at most one a day per person, each kind once per person
@@ -49,6 +53,23 @@ export const WEEK_EMAIL_SHARE = 0.8;
 const RESEND_TIMEOUT_MS = 5000;
 /** How long a send through the Email Service binding may take before it counts as failed. */
 const BINDING_TIMEOUT_MS = 10_000;
+/** tips_d0 goes to an account 60 minutes after it was made (TIPS_AFTER_MS), inside a 4-hour window. */
+export const TIPS_AFTER_MS = 60 * 60_000;
+export const TIPS_WINDOW_MS = 4 * 60 * 60_000;
+
+/**
+ * Per-kind sender overrides, beside config.emailFrom/emailReplyTo: tips_d0 comes from Nicole (its
+ * copy signs her name) and its replies go to her inbox. directionallylocal.com is verified on
+ * Resend, which is where tips_d0 goes whenever it is set (userEmailRoute).
+ */
+export const USER_EMAIL_SENDERS: Partial<Record<UserEmailKind, { from: string; replyTo: string }>> = {
+  tips_d0: { from: "Nicole <nicole.l@directionallylocal.com>", replyTo: "nicole.l@directionallylocal.com" },
+};
+
+/** The sender for one kind: its own override, else the service's (config.emailFrom/emailReplyTo). */
+export function userEmailSender(config: Pick<FreeConfig, "emailFrom" | "emailReplyTo">, kind: UserEmailKind): { from: string; replyTo: string } {
+  return USER_EMAIL_SENDERS[kind] ?? { from: config.emailFrom, replyTo: config.emailReplyTo };
+}
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -106,20 +127,26 @@ export interface UserEmailRoutes {
   transactional: UserEmailTransport | undefined;
   bulk: UserEmailTransport | undefined;
   bulkClass: "bulk" | "resend_bulk";
+  /** The Resend transport when RESEND_API_KEY is set, whatever class bulk mail takes (tips_d0's sender is known there). */
+  resend: UserEmailTransport | undefined;
 }
 
 /** Bulk mail goes through Resend when the key is set beside the binding and `broadcastEmailProvider` is "resend". */
 export function userEmailRoutes(binding: UserEmailBinding | undefined, config: Pick<FreeConfig, "resendApiKey" | "broadcastEmailProvider">, fetcher: Fetch): UserEmailRoutes {
   const transactional = userEmailTransport(binding, config, fetcher);
-  if (transactional?.provider === "cloudflare" && config.resendApiKey !== undefined && config.broadcastEmailProvider === "resend") {
-    return { transactional, bulk: { provider: "resend", apiKey: config.resendApiKey, fetch: fetcher }, bulkClass: "resend_bulk" };
-  }
-  return { transactional, bulk: transactional, bulkClass: "bulk" };
+  const resend: UserEmailTransport | undefined = config.resendApiKey !== undefined ? { provider: "resend", apiKey: config.resendApiKey, fetch: fetcher } : undefined;
+  if (transactional?.provider === "cloudflare" && resend && config.broadcastEmailProvider === "resend") return { transactional, bulk: resend, bulkClass: "resend_bulk", resend };
+  return { transactional, bulk: transactional, bulkClass: "bulk", resend };
 }
 
-/** The transport and budget class for one email of `kind` ("broadcast" is bulk). */
+/**
+ * The transport and budget class for one email of `kind` ("broadcast" is bulk). tips_d0 takes
+ * Resend whenever it is set, even while other bulk mail stays on the binding: its sender
+ * (nicole.l@directionallylocal.com, USER_EMAIL_SENDERS) is known to be accepted there.
+ */
 export function userEmailRoute(routes: UserEmailRoutes | undefined, kind: UserEmailKind | "broadcast"): { transport: UserEmailTransport | undefined; budgetClass: EmailClass } {
   if (classOfKind(kind) === "transactional") return { transport: routes?.transactional, budgetClass: "transactional" };
+  if (kind === "tips_d0" && routes?.resend) return { transport: routes.resend, budgetClass: routes.transactional?.provider === "cloudflare" ? "resend_bulk" : routes.bulkClass };
   return { transport: routes?.bulk, budgetClass: routes?.bulkClass ?? "bulk" };
 }
 
@@ -251,15 +278,16 @@ export interface SendOutcome {
 }
 
 /**
- * Sends one plain-text email from `config.emailFrom`, Reply-To `config.emailReplyTo`, with the
- * List-Unsubscribe headers, through either provider. Never throws.
+ * Sends one plain-text email from `input.from` (else `config.emailFrom`), Reply-To `input.replyTo`
+ * (else `config.emailReplyTo`), with the List-Unsubscribe headers, through either provider. Never
+ * throws.
  */
 export async function sendPlainEmail(
   transport: UserEmailTransport,
   config: Pick<FreeConfig, "emailFrom" | "emailReplyTo">,
-  input: { to: string; subject: string; text: string; unsubscribeUrl?: string; idempotencyKey: string },
+  input: { to: string; subject: string; text: string; unsubscribeUrl?: string; idempotencyKey: string; from?: string; replyTo?: string },
 ): Promise<SendOutcome> {
-  const fields = { from: config.emailFrom, replyTo: config.emailReplyTo, to: input.to, subject: input.subject, text: input.text, unsubscribeUrl: input.unsubscribeUrl };
+  const fields = { from: input.from ?? config.emailFrom, replyTo: input.replyTo ?? config.emailReplyTo, to: input.to, subject: input.subject, text: input.text, unsubscribeUrl: input.unsubscribeUrl };
   if (transport.provider === "cloudflare") return sendThroughBinding(transport.binding, bindingMessage(fields));
   return post(transport.fetch, resendRequest({ ...fields, apiKey: transport.apiKey, idempotencyKey: input.idempotencyKey }));
 }
@@ -291,6 +319,8 @@ export async function deliverUserEmail(input: {
   planReset?: PlanResetValues;
   /** The trial emails' values (trials.ts). */
   trial?: TrialEmailValues;
+  /** tips_d0's values (its plan line, app.ts scheduledTips). */
+  tips?: TipsEmailValues;
   /** Claim only while fewer than this many emails to users were claimed today (every kind). */
   dailyLimit?: number;
 }): Promise<"sent" | "failed" | "skipped"> {
@@ -316,13 +346,16 @@ export async function deliverUserEmail(input: {
   }
   if (!claim) return "skipped";
   const unsubscribeUrl = await stopUrl(input.base, input.unsubscribeKey, claim.githubId);
-  const email = renderUserEmail(claim.kind, { resets: resetsText(weekEnd(input.now)), unsubscribeUrl, proOffered: config.proOffered, ...(input.weeklyReset ? { weeklyReset: input.weeklyReset } : {}), ...(input.planWarning ? { planWarning: input.planWarning } : {}), ...(input.planWelcome ? { planWelcome: input.planWelcome } : {}), ...(input.planReset ? { planReset: input.planReset } : {}), ...(input.trial ? { trial: input.trial } : {}) });
+  const email = renderUserEmail(claim.kind, { resets: resetsText(weekEnd(input.now)), unsubscribeUrl, proOffered: config.proOffered, ...(input.weeklyReset ? { weeklyReset: input.weeklyReset } : {}), ...(input.planWarning ? { planWarning: input.planWarning } : {}), ...(input.planWelcome ? { planWelcome: input.planWelcome } : {}), ...(input.planReset ? { planReset: input.planReset } : {}), ...(input.trial ? { trial: input.trial } : {}), ...(input.tips ? { tips: input.tips } : {}) });
+  const sender = userEmailSender(config, claim.kind);
   const { ok } = await sendPlainEmail(transport, config, {
     to: claim.email,
     subject: email.subject,
     text: email.body,
     unsubscribeUrl,
     idempotencyKey: `dl-user-email-${claim.kind}-${claim.githubId}-${claim.period || "once"}`,
+    from: sender.from,
+    replyTo: sender.replyTo,
   });
   try {
     await input.store.finishUserEmail({ githubId: claim.githubId, kind: claim.kind, period: claim.period, ok, now: input.now });

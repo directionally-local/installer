@@ -205,6 +205,8 @@ export const RUNTIME_SETTINGS = {
   userEmails: { kind: "flag", env: "USER_EMAILS" },
   /** The Monday "tokens reset" emails on or off: weekly_reset (free tokens) and plan_reset (paying, after freeEndsAt); userEmails off stops them too. */
   weeklyResetEmail: { kind: "flag", env: "WEEKLY_RESET_EMAIL" },
+  /** Nicole's day-0 tips email to new dl.new accounts an hour in (tips_d0); off until switched on. userEmails off stops it too. */
+  onboardingTips: { kind: "flag", env: "ONBOARDING_TIPS" },
   /** Emails to users a UTC day at most, every kind but codes (email-budget.ts; default 300). */
   userEmailsDailyMax: { kind: "count", env: "USER_EMAILS_DAILY_MAX" },
   /** Of userEmailsDailyMax, kept for transactional mail (claim, paid welcome, plan_80): bulk and lifecycle mail stop short of it (default 100). */

@@ -109,6 +109,7 @@ describe("runtime settings (units)", () => {
       speedProbes: true,
       userEmails: true,
       weeklyResetEmail: true,
+      onboardingTips: false,
       dlOnly: false,
       allowOtherHarnesses: true,
       otherHarnessShare: 1,

@@ -15,11 +15,14 @@
  * dl.new's paid plans have their own: welcome_paid (on claiming a payment), plan_80 and
  * plan_reset (Mondays, paying accounts only). Its free trials (trials.ts): welcome_trial_card,
  * welcome_trial_nocard, trial_card_80 and trial_converted. Its Free plan (free-plan.ts): welcome_free,
- * free_80 and free_100 (once per week each). The one capitalised line is plan_reset's subject,
- * "Your ~62M tokens reset.", as the owner wrote it.
+ * free_80 and free_100 (once per week each). tips_d0 is Nicole's day-0 tips email, to every new
+ * dl.new account an hour in, with one line that depends on the plan the account is on (tipsPlanLine).
+ * The one capitalised line is plan_reset's subject, "Your ~62M tokens reset.", as the owner wrote it.
  *
  * When each one goes out is in user-email-send.ts.
  */
+
+import { approxTokens, planLimits, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
 
 export type UserEmailKind =
   | "welcome"
@@ -43,7 +46,8 @@ export type UserEmailKind =
   | "trial_converted"
   | "welcome_free"
   | "free_80"
-  | "free_100";
+  | "free_100"
+  | "tips_d0";
 
 /** The welcome kinds: held back while the person waits in line for free tokens. */
 export const WELCOME_KINDS: readonly UserEmailKind[] = ["welcome", "welcome_basic", "welcome_starter", "welcome_starter_small", "welcome_trial"];
@@ -418,6 +422,26 @@ your usage: https://dl.new/usage
 sina`,
   },
 
+  // 3k. dl.new: about an hour after a new account is made (app.ts scheduledTips), from Nicole, with
+  // the plan the account is on at send time ({planline}, tipsPlanLine): a paid account never reads
+  // the Free line. Replies go to Nicole's inbox (user-email-send.ts USER_EMAIL_SENDERS).
+  tips_d0: {
+    subject: "getting the most out of dl",
+    body: `hey,
+
+i'm nicole, i look after dl users.
+
+a few things that help in your first week:
+
+- dl claude starts claude code on dl. it also works with opencode, cline and other coding agents.
+- dl update keeps you on the latest version.
+- {planline}
+
+if anything gets stuck during install or your first session, you can reply to this email directly and i'll help.
+
+nicole / customer success at dl`,
+  },
+
   // 5b. dl.new: every Monday, to paying accounts only, once free tokens have ended (freeEndsAt)
   // and while weeklyResetEmail is on (app.ts scheduledPlanReset). {tokens} is the plan's main
   // model's weekly limit ("~62M"), {plan} its name, {models} last week per model with the
@@ -481,6 +505,28 @@ export function shortTokens(tokens: number): string {
   return String(whole);
 }
 
+/** tips_d0's plan: the Free plan, or one of the paid plans. */
+export type TipsPlan = PaidPlan | "free";
+
+/** tips_d0's values (app.ts scheduledTips): its one plan line. */
+export interface TipsEmailValues {
+  /** The plan's weekly numbers, one line: see tipsPlanLine. */
+  planline: string;
+}
+
+/**
+ * tips_d0's plan line, the one that changes with the account's plan. Built from the live limits
+ * (planLimits; real tokens at the plan mix, every number labelled "(95.5% caching applied)") so it
+ * never drifts from the plans, and a paid account never reads the Free line.
+ */
+export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cachedTokenWeight: number; freePlanWeeklyRealTokens: number }): string {
+  if (plan === "free") return `your free plan has ${shortTokens(config.freePlanWeeklyRealTokens)} tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week.`;
+  const parts = planLimits(plan, config).map((limit) => `${approxTokens(limit.realTokens)} tokens of ${limit.name.toLowerCase()}`);
+  if (parts.length === 0) return `your ${plan} plan is active, and your weekly tokens reset every week.`;
+  const list = parts.length === 1 ? parts[0]! : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]!}`;
+  return `your ${plan} plan has ${list} a week (95.5% caching applied), and it resets every week.`;
+}
+
 /** weekly_reset's own values: the person's weekly tokens, Full's, and their invite code. */
 export interface WeeklyResetValues {
   tokens: number;
@@ -540,7 +586,7 @@ const PRO_OR_TOPUP = /dl pro or a top up/g;
  */
 export function renderUserEmail(
   kind: UserEmailKind,
-  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues },
+  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues; tips?: TipsEmailValues },
 ): UserEmailCopy {
   const reset = values.weeklyReset;
   const named: Record<string, string> = {
@@ -557,6 +603,7 @@ export function renderUserEmail(
     ...(values.planWelcome ?? {}),
     ...(values.planReset ?? {}),
     ...(values.trial ?? {}),
+    ...(values.tips ?? {}),
   };
   const fill = (text: string) => {
     const filled = text.replace(/\{(\w+)\}/g, (match, name: string) => named[name] ?? match);
