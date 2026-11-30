@@ -117,7 +117,7 @@ import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { convertTrial, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { countedLimit, displayName as planDisplayName, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
@@ -324,6 +324,8 @@ export interface Env {
   QUEUE_REFERRAL_PLACES?: string;
   REFERRAL_BONUS_TOKENS?: string;
   REFERRAL_BONUS_CAP?: string;
+  REFERRAL_REWARD_REAL_TOKENS?: string;
+  REFERRAL_REWARD_MAX?: string;
   REFERRAL_LINK_BASE?: string;
   PRO_PRICE_USD_MONTHLY?: string;
   PRO_TOKENS_PER_WEEK?: string;
@@ -1353,6 +1355,8 @@ async function deliver(c: Pick<Ctx, "config" | "env" | "fetch" | "base" | "now">
 
 /** The old token top-up lasted 30 days; a late webhook for one still grants it that long. */
 const LEGACY_TOPUP_DAYS = 30;
+/** A referral reward's expiry, in days (ENG-99). */
+const REFERRAL_REWARD_DAYS = 30;
 
 /** Usage dollars a dollar top-up adds: the paid amount (cents, before tax) times the multiplier, to the cent. */
 export function topupUsage(paidCents: number, multiplier: number): number {
@@ -4260,6 +4264,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   let limits: Limits = agent ? { ...fullLimits, harnessShare: gate.config.otherHarnessShare } : fullLimits;
   const allocatorOn = gate.config.allocator === "on" && !unmetered && !trial && gate.person !== undefined && !gate.person.blocked;
   const link = linkFor(gate.config, gate.person);
+  // Path E (ENG-99): the invite line a Free limit message adds, when the reward is on and this
+  // person has their own link. The amount is the configured reward, never a hardcoded one.
+  const referralLine = referralRewardOn(gate.config) && link ? referralInviteLine(link, gate.config.referralRewardRealTokens) : undefined;
   const headers = async () => quotaHeaders(await person.allowance(c.now(), limits));
 
   const guarded = await apiGuard(c, identity, headers, internal);
@@ -4304,7 +4311,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (c.background) c.background(task);
       else await task;
     }
-    return apiError(402, "free_plan_limit", freePlanLimitMessage(gate.config.freePlanWeeklyRealTokens, gate.config), { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, extraHeaders);
+    return apiError(402, "free_plan_limit", freePlanLimitMessage(gate.config.freePlanWeeklyRealTokens, gate.config, referralLine), { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, extraHeaders);
   };
   let freeMeter: { limit: number; counted: number } | undefined;
   // Set when this request's automatic top-up serves it (Path E, ENG-104): the notice below.
@@ -4338,7 +4345,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
           });
           if (grant.created) {
             console.log(`auto top-up: github ${identity.githubId} granted ${grant.tokens} counted tokens once, until ${new Date(grant.expiresAt).toISOString()}`);
-            freeAutoTopupNotice = autoTopupNotice(gate.config.autoTopupRealTokens);
+            freeAutoTopupNotice = autoTopupNotice(gate.config.autoTopupRealTokens) + (referralLine ? ` ${referralLine}` : "");
           }
           grantLeft = await person.grantTokensLeft(c.now());
         }
@@ -4857,6 +4864,30 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}) };
     const settled = await person.settle({ reservationId, charged, costUsd: cost, ...(rawTokens !== undefined ? { rawTokens } : {}), ...(usage && !chargeNothing ? { usage } : {}), ...(noUsage ? { noUsage } : {}), meter, limits, now: c.now() });
     const estimated = settled.estimate?.usage;
+    // Path E (ENG-99): a referred account's first served request pays the referrer 100M and the
+    // new account 100M, once, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off unless
+    // referralRewardRealTokens is set; never for a blocked, suspended or internal side, and never
+    // when DeepSeek's family budget is exactly zero (ENG-52: off, a scoped grant can't serve it).
+    if (!chargeNothing && referralRewardOn(gate.config) && !unmetered && gate.person) {
+      await bestEffort("referral reward", async () => {
+        const forId = identity.githubId;
+        const pending = await directory(c).pendingReferralReward({ forId, max: gate.config.referralRewardMax });
+        const referredOff = settled.allowance.status === "blocked" || settled.allowance.status === "suspended" || (settled.allowance.budgets.deepseek.usdPerWeek !== null && settled.allowance.budgets.deepseek.usdPerWeek <= 0);
+        if (pending && !referredOff) {
+          const referrerLimits = await personLimits(c, gate.config, pending.referrerId, c.now());
+          const referrer = await account(c, pending.referrerId).allowance(c.now(), referrerLimits.limits);
+          const referrerOff = referrer.status === "blocked" || referrer.status === "suspended" || (referrer.budgets.deepseek.usdPerWeek !== null && referrer.budgets.deepseek.usdPerWeek <= 0);
+          if (!referrerOff && (await directory(c).claimReferralReward({ forId, referrerId: pending.referrerId, now: c.now(), max: gate.config.referralRewardMax }))) {
+            const tokens = referralRewardCounted(gate.config);
+            const createdAt = c.now();
+            const expiresAt = createdAt + REFERRAL_REWARD_DAYS * DAY_MS;
+            await account(c, pending.referrerId).grantTopup({ id: `ref-${forId}`, tokens, createdAt, expiresAt, model: DEEPSEEK_MODEL });
+            await account(c, forId).grantTopup({ id: `ref-welcome-${forId}`, tokens, createdAt, expiresAt, model: DEEPSEEK_MODEL });
+            console.log(`referral reward: github ${forId} referred by ${pending.referrerId}: ${tokens} counted tokens each, until ${new Date(expiresAt).toISOString()}`);
+          }
+        }
+      });
+    }
     // A card trial just used up: its plan starts now (Stripe's first real charge), beside the request.
     if (trialMeter?.kind === "card" && settled.trial?.active && settled.trial.usedUp) {
       const task = convertTrial(c, identity.githubId).catch(() => "failed");
@@ -6237,8 +6268,11 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       const own = await personLimits(c, config, githubId, now);
       const allowance = await account(c, githubId).allowance(now, own.limits);
       const personalCap = (await directory(c).personalCaps()).get(githubId) ?? null;
+      // The person's invite link and how many referral rewards have paid out to them (ENG-99).
+      const referral = detail.referral as { code: string; joined: number; rewards: number };
       return json({
         ...detail,
+        referral: { ...referral, link: referralLink(config.referralLinkBase, referral.code), rewardMax: config.referralRewardMax },
         level: own.level,
         freeForever: config.freeForever.includes(githubId),
         access: own.limits.trialTokens !== undefined ? "trial" : "grandfathered",

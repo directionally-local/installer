@@ -674,6 +674,14 @@ const SCHEMA = [
      outcome     TEXT NOT NULL
    )`,
   `CREATE INDEX IF NOT EXISTS referrals_referrer ON referrals (referrer_id)`,
+  // Referral rewards already paid (ENG-99): one row per referred account, so each friend's first
+  // request pays out once, and a referrer's total is capped at `referralRewardMax`.
+  `CREATE TABLE IF NOT EXISTS referral_rewards (
+     referred_id INTEGER PRIMARY KEY,
+     referrer_id INTEGER NOT NULL,
+     at          INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS referral_rewards_referrer ON referral_rewards (referrer_id)`,
   // Keyed hashes of the networks each person signed in from, for referral anti-abuse only.
   `CREATE TABLE IF NOT EXISTS person_networks (
      github_id INTEGER NOT NULL,
@@ -1764,6 +1772,47 @@ export class DirectoryObject extends DurableObject {
       )
       .toArray()[0];
     return row ? { login: row.login } : undefined;
+  }
+
+  /**
+   * The referrer a first-request reward would pay right now (ENG-99), without claiming it:
+   * `forId` has made no request yet, signed up with an `ok` referral, the referrer is not
+   * blocked, suspended or internal (nor is `forId`), and the referrer is under `max` rewards.
+   * `undefined` when there is nothing to reward. The caller checks the budgets and then claims
+   * with `claimReferralReward`, which is what records it once.
+   */
+  async pendingReferralReward(input: { forId: number; max: number }): Promise<{ referrerId: number } | undefined> {
+    const sql = this.ctx.storage.sql;
+    if (input.max <= 0) return undefined;
+    if (sql.exec("SELECT 1 FROM person_totals WHERE github_id = ?", input.forId).toArray().length > 0) return undefined;
+    if (sql.exec("SELECT 1 FROM referral_rewards WHERE referred_id = ?", input.forId).toArray().length > 0) return undefined;
+    const row = sql.exec<{ referrer_id: number }>("SELECT referrer_id FROM referrals WHERE referred_id = ? AND outcome = 'ok' AND referrer_id IS NOT NULL", input.forId).toArray()[0];
+    if (!row) return undefined;
+    const referrer = sql.exec<{ status: string }>("SELECT status FROM people WHERE github_id = ?", row.referrer_id).toArray()[0];
+    if (!referrer || referrer.status === "blocked" || referrer.status === "suspended") return undefined;
+    if (internalAmong(sql, [row.referrer_id]).length > 0 || internalAmong(sql, [input.forId]).length > 0) return undefined;
+    const rewards = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM referral_rewards WHERE referrer_id = ?", row.referrer_id).toArray()[0]?.n ?? 0;
+    return rewards >= input.max ? undefined : { referrerId: row.referrer_id };
+  }
+
+  /**
+   * Claims the first-request referral reward once (ENG-99): true only for the call that recorded
+   * it, so the grant happens once even on a retry. Re-checks the first request and the cap.
+   */
+  async claimReferralReward(input: { forId: number; referrerId: number; now: number; max: number }): Promise<boolean> {
+    if (input.max <= 0) return false;
+    let won = false;
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      if (sql.exec("SELECT 1 FROM person_totals WHERE github_id = ?", input.forId).toArray().length > 0) return;
+      const rewards = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM referral_rewards WHERE referrer_id = ?", input.referrerId).toArray()[0]?.n ?? 0;
+      if (rewards >= input.max) return;
+      won =
+        sql
+          .exec("INSERT INTO referral_rewards (referred_id, referrer_id, at) VALUES (?, ?, ?) ON CONFLICT(referred_id) DO NOTHING RETURNING referred_id", input.forId, input.referrerId, input.now)
+          .toArray().length > 0;
+    });
+    return won;
   }
 
   // ─── The queue ────────────────────────────────────────────────────────────
@@ -5442,12 +5491,21 @@ export class DirectoryObject extends DurableObject {
       .toArray()
       .map((row) => ({ id: row.id, type: row.type, sessionId: row.session_id, at: new Date(row.at).toISOString(), props: JSON.parse(row.props) as unknown }));
 
+    // The invite code, how many friends signed up with it, and how many referral rewards paid out
+    // to this person (ENG-99). The link itself is built by the caller, which has the base URL.
+    const referral = {
+      code: this.#ensureCode(githubId, person.login, now),
+      joined: sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM referrals WHERE referrer_id = ? AND outcome = 'ok'", githubId).toArray()[0]?.n ?? 0,
+      rewards: sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM referral_rewards WHERE referrer_id = ?", githubId).toArray()[0]?.n ?? 0,
+    };
+
     return {
       githubId: person.github_id,
       login: person.login,
       status: person.status,
       admittedAt: new Date(person.admitted_at).toISOString(),
       admittedVia: person.admitted_via,
+      referral,
       weekly,
       sessions: {
         count: totals?.sessions ?? 0,
