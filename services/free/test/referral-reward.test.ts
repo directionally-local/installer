@@ -1,0 +1,232 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { ADMIN_ID, allowServerKeys, authorize, completion, createService, errorCode, luminalUsage, MODEL, usage, submitDetails, type Service, type Tokens } from "./harness.js";
+import { countedLimit } from "../src/plans.js";
+import { FREE_PLAN_DEFAULTS, freePlanLimitMessage, referralInviteLine, referralRewardCounted, referralRewardOn } from "../src/free-plan.js";
+import { parseSettingsUpdate } from "../src/runtime-config.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+
+/**
+ * Path E (ENG-99): "give a friend 100M, you get 100M". A referred account's first request grants
+ * the referrer 100M real tokens (id `ref-<referredId>`) and the new account 100M (`ref-welcome-
+ * <referredId>`), once each, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off while
+ * `referralRewardRealTokens` is 0; capped at `referralRewardMax` per referrer; skipped when either
+ * side is blocked, suspended or internal, or when DeepSeek's family budget is exactly zero
+ * (ENG-52 stays). The Free limit refusal and the auto top-up notice carry the invite line.
+ */
+
+const OLD = "2015-01-01T00:00:00Z";
+const REWARD = 100_000_000;
+// 100M real at the plan mix (95.5% cached, 3.8% fresh, 0.7% output): 100M x 0.0641 counted.
+const REWARD_COUNTED = countedLimit(REWARD, 0.02);
+
+type Request = Service["request"];
+const from = (service: Service, ip: string): Request => (method, path, options = {}) => service.request(method, path, { ...options, ip });
+
+let keys = 0;
+
+interface SignUpOptions {
+  ip?: string;
+  referral?: string;
+}
+
+/** Device sign-in from one network, optionally with a referral code, then a server key (from launch.test.ts). */
+async function signUp(service: Service, who: { id: number; login: string } & SignUpOptions): Promise<{ token: string }> {
+  const { ip, referral, ...user } = who;
+  const request = from(service, ip ?? `198.51.100.${user.id % 250}`);
+  const body: Record<string, unknown> = {};
+  if (referral) body.referral_code = referral;
+  const issued = (await (await request("POST", "/v1/device/code", { body })).json()) as { device_code: string; user_code: string };
+  const { state, cookie } = await authorize(request, issued.user_code);
+  const callback = await request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ createdAt: OLD, ...user }))}&state=${encodeURIComponent(state)}`, { headers: { cookie } });
+  let page = await callback.text();
+  if (page.includes('action="/device/details"')) ({ page } = await submitDetails(request, page));
+  const token = await request("POST", "/v1/device/token", { body: { device_code: issued.device_code } });
+  assert.equal(token.status, 200, `${user.login}: ${page}`);
+  const tokens = (await token.json()) as Tokens;
+  allowServerKeys(service, user.id);
+  const key = await request("POST", "/v1/keys", { token: tokens.access_token, body: { name: `ref-${user.id}-${++keys}` } });
+  assert.equal(key.status, 201, await key.clone().text());
+  return { token: ((await key.json()) as { key: string }).key };
+}
+
+async function openService(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
+  const service = await createService({ OPEN_ADMISSION: "true", OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", ...vars });
+  service.setOpenRouter(() => completion(usage(10, 10)));
+  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  return { service, admin };
+}
+
+async function setConfig(service: Service, admin: string, body: Record<string, unknown>): Promise<void> {
+  const response = await service.request("POST", "/admin/config", { token: admin, body });
+  assert.equal(response.status, 200, await response.clone().text());
+}
+
+const chat = (service: Service, key: string) => service.request("POST", "/v1/chat/completions", { token: key, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } });
+
+const grants = async (service: Service, githubId: number) => service.account(githubId).tokenGrants(service.clock.now) as Array<{ id: string; tokens: number; left: number; model: string | null }>;
+
+const adminView = async (service: Service, admin: string, githubId: number) =>
+  (await (await service.request("GET", `/admin/people/${githubId}`, { token: admin })).json()) as Record<string, any>;
+
+describe("the referral reward: settings and copy", () => {
+  it("is off by default, 100M a side and 10 rewards, both runtime settings", () => {
+    assert.equal(FREE_PLAN_DEFAULTS.referralRewardRealTokens, 0);
+    assert.equal(FREE_PLAN_DEFAULTS.referralRewardMax, 10);
+    assert.deepEqual(parseSettingsUpdate({ referralRewardRealTokens: REWARD, referralRewardMax: 10 }), {
+      changes: [
+        { key: "referralRewardRealTokens", value: REWARD },
+        { key: "referralRewardMax", value: 10 },
+      ],
+    });
+    assert.ok("error" in parseSettingsUpdate({ referralRewardRealTokens: -1 }));
+    assert.equal(referralRewardOn({ referralRewardRealTokens: 0 }), false);
+    assert.equal(referralRewardOn({ referralRewardRealTokens: REWARD }), true);
+    assert.equal(referralRewardCounted({ referralRewardRealTokens: REWARD, cachedTokenWeight: 0.02 }), REWARD_COUNTED);
+    assert.equal(referralInviteLine("https://dl.new/r/ref", REWARD), "invite a friend: https://dl.new/r/ref. you both get 100M tokens.");
+  });
+
+  it("adds the invite line to the Free limit message only when given one", () => {
+    const config = { "planTokens.starter.deepseek": 7_700_000 } as never;
+    const line = referralInviteLine("https://dl.new/r/ref", REWARD);
+    assert.ok(freePlanLimitMessage(10_000_000, config).includes("Upgrade at https://dl.new"));
+    assert.ok(!freePlanLimitMessage(10_000_000, config).includes("invite a friend"));
+    assert.ok(freePlanLimitMessage(10_000_000, config, line).endsWith(` ${line}`));
+  });
+});
+
+describe("the referral reward: first request", () => {
+  it("grants both sides once on the referred account's first request, and not again", async () => {
+    const { service, admin } = await openService();
+    await setConfig(service, admin, { referralRewardRealTokens: REWARD });
+    await signUp(service, { id: 9001, login: "ref", ip: "198.51.100.1" });
+    const referred = await signUp(service, { id: 9002, login: "pal", ip: "198.51.100.2", referral: "ref" });
+    // No grants before the friend's first request; the referrer has never requested.
+    assert.equal((await grants(service, 9001)).length, 0);
+    assert.equal((await grants(service, 9002)).length, 0);
+
+    assert.equal((await chat(service, referred.token)).status, 200);
+    const toReferrer = await grants(service, 9001);
+    const toReferred = await grants(service, 9002);
+    assert.deepEqual(toReferrer.map((grant) => grant.id), ["ref-9002"]);
+    assert.deepEqual(toReferred.map((grant) => grant.id), ["ref-welcome-9002"]);
+    for (const grant of [...toReferrer, ...toReferred]) {
+      assert.equal(grant.tokens, REWARD_COUNTED, "real 100M at the plan mix, counted");
+      assert.equal(grant.model, MODEL, "scoped to DeepSeek, never Kimi");
+      assert.equal(grant.left, REWARD_COUNTED);
+    }
+
+    // A second request grants nothing more.
+    assert.equal((await chat(service, referred.token)).status, 200);
+    assert.equal((await grants(service, 9001)).length, 1);
+    assert.equal((await grants(service, 9002)).length, 1);
+    // The admin view shows the link and the rewards earned.
+    const view = await adminView(service, admin, 9001);
+    assert.equal(view.referral.link, "https://dl.new/r/ref");
+    assert.equal(view.referral.joined, 1);
+    assert.equal(view.referral.rewards, 1);
+  });
+
+  it("pays nothing when the reward is off", async () => {
+    const { service } = await openService();
+    await signUp(service, { id: 9011, login: "refoff", ip: "198.51.100.11" });
+    const pal = await signUp(service, { id: 9012, login: "paloff", ip: "198.51.100.12", referral: "refoff" });
+    assert.equal((await chat(service, pal.token)).status, 200);
+    assert.equal((await grants(service, 9011)).length, 0);
+    assert.equal((await grants(service, 9012)).length, 0);
+  });
+
+  it("holds the cap at referralRewardMax rewards per referrer", async () => {
+    const { service, admin } = await openService();
+    await setConfig(service, admin, { referralRewardRealTokens: REWARD, referralRewardMax: 1 });
+    await signUp(service, { id: 9021, login: "capref", ip: "198.51.100.21" });
+    const first = await signUp(service, { id: 9022, login: "capfirst", ip: "198.51.100.22", referral: "capref" });
+    const second = await signUp(service, { id: 9023, login: "capsecond", ip: "198.51.100.23", referral: "capref" });
+    assert.equal((await chat(service, first.token)).status, 200);
+    assert.equal((await chat(service, second.token)).status, 200);
+    const toReferrer = await grants(service, 9021);
+    assert.equal(toReferrer.length, 1, JSON.stringify(toReferrer));
+    assert.equal(toReferrer[0]!.id, "ref-9022");
+    assert.equal((await grants(service, 9022)).length, 1);
+    assert.equal((await grants(service, 9023)).length, 0, "the second friend past the cap pays nothing");
+  });
+
+  it("pays nothing when the referrer is blocked", async () => {
+    const { service, admin } = await openService();
+    await setConfig(service, admin, { referralRewardRealTokens: REWARD });
+    await signUp(service, { id: 9031, login: "blockedref", ip: "198.51.100.31" });
+    const pal = await signUp(service, { id: 9032, login: "blockedpal", ip: "198.51.100.32", referral: "blockedref" });
+    const blocked = await service.request("POST", "/admin/people/9031/block", { token: admin });
+    assert.equal(blocked.status, 200, await blocked.clone().text());
+    assert.equal((await chat(service, pal.token)).status, 200);
+    assert.equal((await grants(service, 9031)).length, 0);
+    assert.equal((await grants(service, 9032)).length, 0);
+  });
+});
+
+// ─── The Free plan: the invite line in the limit refusal ───────────────────────
+
+const KEYS = { LUMINAL_API_KEY: "lum-test" };
+// One request of luminalUsage(4000, 10, 3800) counts 286; a 5,000 real-token week is 321 counted.
+const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
+
+async function freeWorld(): Promise<{ service: Service; admin: string }> {
+  const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...SMALL }, { userEmail: true, email: true });
+  service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  return { service, admin };
+}
+
+async function freeAccount(service: Service, user: { id: number; login: string; email?: string }) {
+  const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
+  assert.match(fragment, /^signin=/);
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  assert.equal(response.status, 200, await response.clone().text());
+  const body = (await response.json()) as any;
+  const made = await service.request("POST", "/web/api-keys", { token: body.token, body: { name: "cc" }, headers: DL });
+  assert.equal(made.status, 201, await made.clone().text());
+  return { key: ((await made.json()) as { key: string }).key };
+}
+
+async function pastTheWeek(service: Service, user: { id: number; login: string; email?: string }) {
+  const { key } = await freeAccount(service, user);
+  assert.equal((await chat(service, key)).status, 200);
+  await service.settle();
+  assert.equal((await chat(service, key)).status, 200);
+  await service.settle();
+  return { key };
+}
+
+describe("the Free plan: the invite line", () => {
+  it("shows the person's own link in the limit refusal when the reward is on", async () => {
+    const { service, admin } = await freeWorld();
+    await setConfig(service, admin, { freePlan: "on", referralRewardRealTokens: REWARD });
+    const { key } = await pastTheWeek(service, { id: 9041, login: "invite", email: "invite@example.com" });
+    const refused = await chat(service, key);
+    assert.equal(refused.status, 402, await refused.clone().text());
+    assert.equal(await errorCode(refused.clone()), "free_plan_limit");
+    const body = (await refused.json()) as { error: { message: string } };
+    assert.match(body.error.message, /invite a friend: https:\/\/dl\.new\/r\/\S+\. you both get 100M tokens\.$/);
+  });
+
+  it("adds the invite line to the auto top-up notice", async () => {
+    const { service, admin } = await freeWorld();
+    await setConfig(service, admin, { freePlan: "on", autoTopupOn: true, referralRewardRealTokens: REWARD });
+    const { key } = await pastTheWeek(service, { id: 9043, login: "topup", email: "topup@example.com" });
+    const served = await chat(service, key);
+    assert.equal(served.status, 200, await served.clone().text());
+    const body = (await served.json()) as { choices: Array<{ message: { content: string } }> };
+    const first = body.choices[0]!.message.content.split("\n")[0]!;
+    assert.match(first, /You hit this week's limit.*invite a friend: https:\/\/dl\.new\/r\/\S+\. you both get 100M tokens\.$/);
+  });
+
+  it("leaves the line out while the reward is off", async () => {
+    const { service, admin } = await freeWorld();
+    await setConfig(service, admin, { freePlan: "on" });
+    const { key } = await pastTheWeek(service, { id: 9042, login: "nolink", email: "nolink@example.com" });
+    const refused = await chat(service, key);
+    assert.equal(refused.status, 402);
+    const body = (await refused.json()) as { error: { message: string } };
+    assert.ok(!body.error.message.includes("invite a friend"), body.error.message);
+  });
+});

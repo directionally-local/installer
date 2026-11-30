@@ -157,6 +157,8 @@ describe("runtime settings (units)", () => {
       freePlanWeeklyUsdCap: 150,
       autoTopupOn: false,
       autoTopupRealTokens: 50_000_000,
+      referralRewardRealTokens: 0,
+      referralRewardMax: 10,
       promoCouponId: "dlnew-bf-2026",
       promoStartsAt: Date.UTC(2026, 10, 27),
       promoEndsAt: Date.UTC(2026, 11, 1),

@@ -342,6 +342,10 @@ export const RUNTIME_SETTINGS = {
   autoTopupOn: { kind: "flag", env: "AUTO_TOPUP" },
   /** Real tokens (95.5% caching applied) the automatic top-up gives, once per account (default 50M; enforced as counted). */
   autoTopupRealTokens: { kind: "tokens", env: "AUTO_TOPUP_REAL_TOKENS" },
+  /** Real tokens (95.5% caching applied) a referral gives each side, once (default 0 = off; enforced as counted; ENG-99). */
+  referralRewardRealTokens: { kind: "tokens", env: "REFERRAL_REWARD_REAL_TOKENS" },
+  /** The most referral rewards one referrer gets (default 10). */
+  referralRewardMax: { kind: "count", env: "REFERRAL_REWARD_MAX" },
   /** The GPT-6 launch bonus for paying accounts (gpt6-bonus.ts); default off. */
   gpt6Bonus: { kind: "flag", env: "GPT6_BONUS" },
   /** The bonus a paying account gets a week, USD of GPT-6.1 Sol usage (default 2). */

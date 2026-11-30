@@ -45,6 +45,13 @@ export type FreePlanSettingsConfig = {
   autoTopupOn: boolean;
   /** Real tokens (95.5% caching applied) the automatic top-up gives, once per account (default 50M). */
   autoTopupRealTokens: number;
+  /**
+   * Real tokens (95.5% caching applied) a referral gives each side once, when a referred account
+   * makes its first request (default 0 = off; ENG-99).
+   */
+  referralRewardRealTokens: number;
+  /** The most referral rewards one referrer gets (default 10). */
+  referralRewardMax: number;
 };
 
 export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
@@ -54,6 +61,8 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   freePlanMinAccountAgeDays: 90,
   autoTopupOn: false,
   autoTopupRealTokens: 50_000_000,
+  referralRewardRealTokens: 0,
+  referralRewardMax: 10,
 };
 
 export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig, string>> = {
@@ -63,6 +72,8 @@ export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig
   freePlanMinAccountAgeDays: "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS",
   autoTopupOn: "AUTO_TOPUP",
   autoTopupRealTokens: "AUTO_TOPUP_REAL_TOKENS",
+  referralRewardRealTokens: "REFERRAL_REWARD_REAL_TOKENS",
+  referralRewardMax: "REFERRAL_REWARD_MAX",
 };
 
 /** The share of the week's cap that sends the 80% notice and email. */
@@ -91,6 +102,21 @@ export function autoTopupCounted(config: Pick<FreePlanSettingsConfig, "autoTopup
  */
 export function autoTopupNotice(realTokens: number): string {
   return `You hit this week's limit, so here's +${exact(realTokens)} tokens on us. Keep going.`;
+}
+
+/** Whether referrals pay out (ENG-99): off while the reward's amount is 0. */
+export function referralRewardOn(config: Pick<FreePlanSettingsConfig, "referralRewardRealTokens">): boolean {
+  return config.referralRewardRealTokens > 0;
+}
+
+/** The referral reward as the counted tokens it is granted at (the plan mix, like a top-up). */
+export function referralRewardCounted(config: Pick<FreePlanSettingsConfig, "referralRewardRealTokens"> & { cachedTokenWeight: number }): number {
+  return countedLimit(config.referralRewardRealTokens, config.cachedTokenWeight);
+}
+
+/** The line a Free limit message adds: "invite a friend: <link>. you both get 100M tokens." */
+export function referralInviteLine(link: string, realTokens: number): string {
+  return `invite a friend: ${link}. you both get ${exact(realTokens)} tokens.`;
 }
 
 /** Counted tokens used as real tokens at the plan mix, scaled to the week's real cap. */
@@ -128,9 +154,14 @@ export function freePlanWarning(input: { counted: number; limit: number; realLim
   return `Free plan: ${share}% of this week used (${approxTokens(used)} of ${exact(input.realLimit)} at 95.5% caching), ${approxTokens(Math.max(0, input.realLimit - used))} left until Mon 00:00 UTC. ${upgradeLine(input.config)}`;
 }
 
-/** 402 free_plan_limit: "Your Free plan's 10M tokens this week (95.5% caching applied) are used. They reset Mon 00:00 UTC. Upgrade at https://dl.new: ..." */
-export function freePlanLimitMessage(realLimit: number, config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek">): string {
-  return `Your Free plan's ${exact(realLimit)} tokens this week ${CACHING} are used. They reset Mon 00:00 UTC. ${upgradeLine(config)}`;
+/**
+ * 402 free_plan_limit: "Your Free plan's 10M tokens this week (95.5% caching applied) are used.
+ * They reset Mon 00:00 UTC. Upgrade at https://dl.new: ...", plus the referral invite line when
+ * the reward is on and this person has a link (ENG-99).
+ */
+export function freePlanLimitMessage(realLimit: number, config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek">, referralLine?: string): string {
+  const base = `Your Free plan's ${exact(realLimit)} tokens this week ${CACHING} are used. They reset Mon 00:00 UTC. ${upgradeLine(config)}`;
+  return referralLine ? `${base} ${referralLine}` : base;
 }
 
 /** 402 free_capacity_full: the global weekly cap is reached. */
