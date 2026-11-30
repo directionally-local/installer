@@ -69,8 +69,8 @@ async function content(response: Response): Promise<string> {
   return ((await response.json()) as any).choices[0].message.content as string;
 }
 
-function emailsTo(service: Service, to: string): Array<{ subject: string; text: string }> {
-  return service.calls.userEmail.filter((entry) => entry.to === to).map((entry) => ({ subject: String(entry.subject), text: String(entry.text) }));
+function emailsTo(service: Service, to: string): Array<{ subject: string; text: string; from: unknown; replyTo: unknown }> {
+  return service.calls.userEmail.filter((entry) => entry.to === to).map((entry) => ({ subject: String(entry.subject), text: String(entry.text), from: entry.from, replyTo: entry.replyTo }));
 }
 
 describe("the Free plan: settings, math and copy", () => {
@@ -103,10 +103,16 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(freePlanLimitMessage(10_000_000, config), `Your Free plan's 10M tokens this week (95.5% caching applied) are used. They reset Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
     assert.equal(freePlanWarning({ counted: 520_000, limit: 641_000, realLimit: 10_000_000, config }), `Free plan: 81% of this week used (~8.1M of 10M at 95.5% caching), ~1.9M left until Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
     assert.equal(freeCapacityFullMessage(config), `Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $7/mo: Upgrade at https://dl.new: ${STARTER}.`);
-    for (const kind of ["free_80", "free_100", "welcome_free"] as const) {
+    for (const kind of ["free_80", "free_100"] as const) {
       const email = renderUserEmail(kind, { resets: "monday 30 nov", unsubscribeUrl: "https://x/stop", trial: { share: "81", used: "~8.1M", tokens: "10M", left: "~1.9M", upgrade: STARTER } });
       assert.ok(email.body.includes("https://dl.new\n" + STARTER), `${kind}: ${email.body}`);
     }
+    // welcome_free is Sina's own copy now (ENG-89): the live allowance, no upgrade pitch, no kimi.
+    const welcome = renderUserEmail("welcome_free", { resets: "monday 30 nov", unsubscribeUrl: "https://x/stop", trial: { tokens: "10M" } });
+    assert.equal(welcome.subject, "welcome to dl");
+    assert.ok(welcome.body.includes("you get 10M tokens a week (95.5% caching applied) and it resets every week."), welcome.body);
+    assert.doesNotMatch(welcome.body, /kimi|Starter|upgrade/i, "the free copy pitches nothing and names no paid-model");
+
   });
 
   it("checks the GitHub account's age and the global cap", () => {
@@ -168,6 +174,20 @@ describe("the Free plan: switched on", () => {
     );
   });
 
+  it("writes the live weekly allowance in the free welcome, not a hardcoded 10M", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on", freePlanWeeklyRealTokens: 12_000_000 });
+    await freeAccount(service, { id: 8011, login: "twelve", email: "twelve@example.com" });
+    await service.settle();
+    const welcome = emailsTo(service, "twelve@example.com").find((m) => m.subject === "welcome to dl");
+    assert.ok(welcome, JSON.stringify(emailsTo(service, "twelve@example.com")));
+    assert.match(welcome!.text, /you get 12M tokens a week \(95\.5% caching applied\)/);
+    assert.doesNotMatch(welcome!.text, /10M/);
+    // From Sina, replies to him.
+    assert.deepEqual(welcome!.from, { email: "sina.m@directionallylocal.com", name: "Sina" });
+    assert.equal(welcome!.replyTo, "sina.m@directionallylocal.com");
+  });
+
   it("makes a Free account at a GitHub sign-in with no account: its welcome, a key, DeepSeek only, the week's meter", async () => {
     const service = await world();
     await setConfig(service, { freePlan: "on" });
@@ -180,10 +200,10 @@ describe("the Free plan: switched on", () => {
     assert.equal(body.account.freePlan.tokensPerWeek, 10_000_000);
     assert.equal(body.account.freePlan.state, "ok");
     await service.settle();
-    const welcome = emailsTo(service, "freebie@example.com").find((m) => m.subject === "you're all set on dl.new");
+    const welcome = emailsTo(service, "freebie@example.com").find((m) => m.subject === "welcome to dl");
     assert.ok(welcome, JSON.stringify(emailsTo(service, "freebie@example.com")));
-    assert.match(welcome!.text, /10M tokens of deepseek v4\.1 flash every week \(95\.5% caching applied\), no card needed/);
-    assert.ok(welcome!.text.includes(STARTER));
+    assert.match(welcome!.text, /you get 10M tokens a week \(95\.5% caching applied\) and it resets every week/);
+    assert.doesNotMatch(welcome!.text, /kimi|starter/i, "the free welcome never promises a paid model or plan");
 
     const kimi = await chat(service, key, KIMI);
     assert.equal(kimi.status, 200, await kimi.clone().text());

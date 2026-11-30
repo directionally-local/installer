@@ -42,7 +42,7 @@ async function checkoutForm(service: Service, stripe: FakeStripe, plan = "plus")
 }
 
 function welcomeTo(service: Service, to: string): string {
-  const message = service.calls.userEmail.find((entry) => entry.to === to && entry.subject === "you're all set on dl.new");
+  const message = service.calls.userEmail.find((entry) => entry.to === to && entry.subject === "thanks for backing dl");
   assert.ok(message, `no welcome to ${to}`);
   return String(message.text);
 }
@@ -198,14 +198,14 @@ describe("the launch offer: Checkout", () => {
 });
 
 describe("the launch offer: after paying", () => {
-  it("records the discount on the payment, shows it to the admin and says it in the welcome email", async () => {
+  it("records the discount on the payment and shows it to the admin", async () => {
     const { service, stripe } = await world();
     const session = await buy(service, stripe, "plus", "bf@example.com");
     assert.equal(session.amount_total, 1000);
     await emailSignIn(service, "bf@example.com", session.id);
     await service.settle();
-    const text = welcomeTo(service, "bf@example.com");
-    assert.ok(text.includes("thanks for subscribing to dl.new Plus. Your first month was 50% off. It renews at $20/mo.\n"), text);
+    // Sina's welcome copy (ENG-89) is the same for a discounted and a full-price first month.
+    assert.doesNotMatch(welcomeTo(service, "bf@example.com"), /first month|renews/);
     const owner = await admin(service);
     const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { token: owner })).json()) as any;
     assert.deepEqual(claimed.checkouts[0].promo, { coupon: "dlnew-bf-2026", discountCents: 1000, percentOff: 50 });
@@ -223,13 +223,14 @@ describe("the launch offer: after paying", () => {
     assert.equal(claimed.checkouts[0].promo, null);
   });
 
-  it("keys the welcome line to the checkout, not the clock: paid in the window, claimed after it", async () => {
+  it("keys the recorded discount to the checkout, not the clock: paid in the window, claimed after it", async () => {
     const { service, stripe } = await world({}, END - 60_000);
     const session = await buy(service, stripe, "starter", "late@example.com");
     service.clock.now = END + 3 * 3_600_000;
     await emailSignIn(service, "late@example.com", session.id);
     await service.settle();
-    assert.ok(welcomeTo(service, "late@example.com").includes("Your first month was 50% off. It renews at $7/mo."));
+    const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { token: await admin(service) })).json()) as any;
+    assert.deepEqual(claimed.checkouts[0].promo, { coupon: "dlnew-bf-2026", discountCents: 350, percentOff: 50 });
   });
 
   it("records the discount from the webhook on an unclaimed payment, in the claim email and the owner's alert", async () => {

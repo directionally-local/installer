@@ -240,33 +240,16 @@ what made you stop? one line is plenty, just hit reply.
 sina`,
   },
 
-  // 3c. dl.new: right after a payment is claimed onto an account (paid-web.ts). {plan} is the
-  // plan's name, {limits} one line per model ("- DeepSeek V4.1 Flash ~62M/week (95.5% caching
-  // applied)"), {bonus} the GPT-6 launch bonus paragraph when the account holds it, else nothing,
-  // {promo} the launch offer's sentence when the first payment had it, else nothing. No refund line.
+  // 3c. dl.new: right after a payment is claimed onto an account (paid-web.ts). Sina's own copy,
+  // approved 30 Nov 10:49 SGT (dl-brain: agents/joe/content/onboarding-retention-plan.md section 7),
+  // used verbatim: one lowercase paragraph, no sign-off, the same for Starter, Plus and Max. It
+  // names kimi only as a plus or max thing, so a Starter account is never told it has kimi. It does
+  // not read {plan}, {limits}, {bonus} or {promo}; sendPlanWelcome still grants the launch bonus.
   welcome_paid: {
-    subject: "you're all set on dl.new",
+    subject: "thanks for backing dl",
     body: `hey,
 
-sina here, i build dl.new. thanks for subscribing to {plan}.{promo}
-
-you're all set. run this once:
-    curl -fsSL https://dl.new | sh
-then, in a project folder:
-    dl
-it signs you in through your browser and opens the agent you pick (claude code, opencode, pi…). or go straight to claude code with dl claude. setup steps: https://dl.new/connect
-
-other tools (opencode, cline, cursor, any openai sdk): use the base url https://api.dl.new/v1 and a key from https://dl.new/keys
-
-to sign in again, go to https://dl.new/signin and use github or a code we email you.
-
-your plan's weekly limits, reset every monday 00:00 utc:
-{limits}
-{bonus}
-
-if anything breaks or feels off, just reply. it comes straight to me.
-
-sina`,
+sina here, i built dl.new. thanks for subscribing, it means a lot this early. your key is ready: if you skipped the connect step, run curl -fsSL https://dl.new | sh then dl claude and you're coding in claude code on deepseek, or on kimi if you're on plus or max. it also works in opencode, cline and other agents on the same key. one favour: hit reply and tell me how you found dl and what you're building. i read every reply.`,
   },
 
   // 3d. dl.new's card trial (trials.ts): right after a trial Checkout is claimed. {plan} the plan's
@@ -304,29 +287,14 @@ sina`,
   },
 
   // 3h. dl.new's Free plan (free-plan.ts): right after the GitHub sign-in that made the account.
-  // {tokens} "10M" (real tokens a week at 95.5% caching), {upgrade} the cheapest plan's line.
+  // Sina's own copy, approved 30 Nov 10:49 SGT (dl-brain section 7), verbatim. {tokens} is the live
+  // weekly allowance ("10M", freePlanWeeklyRealTokens) and never a hardcoded number; {upgrade} is
+  // still passed by trial-web.ts but this copy doesn't read it.
   welcome_free: {
-    subject: "you're all set on dl.new",
+    subject: "welcome to dl",
     body: `hey,
 
-sina here, i build dl.new. you're on the free plan: {tokens} tokens of deepseek v4.1 flash every week (95.5% caching applied), no card needed. it resets every monday at 00:00 utc.
-
-you're all set. run this once:
-    curl -fsSL https://dl.new | sh
-then, in a project folder:
-    dl
-it signs you in through your browser and opens the agent you pick (claude code, opencode, pi…). or go straight to claude code with dl claude. setup steps: https://dl.new/connect
-
-other tools (opencode, cline, cursor, any openai sdk): use the base url https://api.dl.new/v1 and a key from https://dl.new/keys
-
-want more every week, or kimi? https://dl.new
-{upgrade}
-
-your usage: https://dl.new/usage
-
-if anything breaks or feels off, just reply. it comes straight to me.
-
-sina`,
+sina here, i built dl.new. thanks for signing up. if you skipped the connect step it's 2 commands: curl -fsSL https://dl.new | sh then dl claude, and you're coding in claude code on deepseek. it also works with opencode, cline and other agents on the same key. you get {tokens} tokens a week (95.5% caching applied) and it resets every week. one favour: hit reply and tell me how you found dl and what you're building. i read every reply.`,
   },
 
   // 3i. The Free plan at 80% of the week (once per week). {share} the percent, {used} "~8.1M",

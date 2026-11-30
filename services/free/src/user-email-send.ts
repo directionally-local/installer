@@ -60,10 +60,16 @@ export const TIPS_WINDOW_MS = 4 * 60 * 60_000;
 /**
  * Per-kind sender overrides, beside config.emailFrom/emailReplyTo: tips_d0 comes from Nicole (its
  * copy signs her name) and its replies go to her inbox. directionallylocal.com is verified on
- * Resend, which is where tips_d0 goes whenever it is set (userEmailRoute).
+ * Resend, which is where tips_d0 goes whenever it is set (userEmailRoute). The two welcome emails
+ * come from Sina (its copy signs his name), replies to him. All three are the same domain the
+ * service already sends transactional mail from (config.emailFrom), so the binding carries them.
  */
+const SINA_SENDER = { from: "Sina <sina.m@directionallylocal.com>", replyTo: "sina.m@directionallylocal.com" };
+
 export const USER_EMAIL_SENDERS: Partial<Record<UserEmailKind, { from: string; replyTo: string }>> = {
   tips_d0: { from: "Nicole <nicole.l@directionallylocal.com>", replyTo: "nicole.l@directionallylocal.com" },
+  welcome_paid: SINA_SENDER,
+  welcome_free: SINA_SENDER,
 };
 
 /** The sender for one kind: its own override, else the service's (config.emailFrom/emailReplyTo). */
