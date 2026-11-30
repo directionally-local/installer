@@ -217,6 +217,18 @@ describe("tool keys: using them", () => {
     const usage = (await (await service.request("GET", "/admin/tool-usage", { token: admin })).json()) as { tools: Array<{ tool: string; requests: number; people: number }> };
     assert.deepEqual(usage.tools.map((row) => [row.tool, row.requests, row.people]).sort(), [["aider", 1, 1], ["cline", 1, 1], ["cursor", 1, 1]]);
   });
+
+  it("records dl's x-dl-harness as a tool key's tool, ahead of the User-Agent", async () => {
+    const { service, admin, token } = await world();
+    const { key } = await makeKey(service, token);
+    await chat(service, key, {}, { "user-agent": "openai/Python 1.99.0", "x-dl-harness": "pi" });
+    await chat(service, key, {}, { "user-agent": "openai/Python 1.99.0", "x-dl-harness": "codex" });
+    await chat(service, key, {}, { "user-agent": "openai/Python 1.99.0", "x-dl-harness": "made-up" });
+    const rows = service.directory().ctx.storage.sql.exec("SELECT harness FROM requests WHERE github_id = 100 ORDER BY id").toArray().map((row: { harness: string }) => row.harness);
+    assert.deepEqual(rows, ["tool:pi", "tool:codex", "tool:openai-sdk"]);
+    const usage = (await (await service.request("GET", "/admin/tool-usage", { token: admin })).json()) as { tools: Array<{ tool: string; requests: number; people: number }> };
+    assert.deepEqual(usage.tools.map((row) => [row.tool, row.requests, row.people]).sort(), [["codex", 1, 1], ["openai-sdk", 1, 1], ["pi", 1, 1]]);
+  });
 });
 
 describe("tool-keys.ts", () => {
@@ -229,6 +241,19 @@ describe("tool-keys.ts", () => {
     assert.equal(name({ "user-agent": "OpenAI/JS 5.0" }), "openai-sdk");
     assert.equal(name({ "user-agent": "Anthropic/JS 0.60" }), "anthropic-sdk");
     assert.equal(name({}), "other");
+  });
+
+  it("trusts dl's x-dl-harness over the User-Agent when it names a known dl agent", () => {
+    const name = (headers: Record<string, string>) => toolName(new Headers(headers));
+    assert.equal(name({ "x-dl-harness": "pi", "user-agent": "openai/Python 2.0" }), "pi");
+    assert.equal(name({ "x-dl-harness": "codex", "user-agent": "openai/Python 2.0" }), "codex");
+    assert.equal(name({ "x-dl-harness": "autopilot", "user-agent": "openai/Python 2.0" }), "autopilot");
+    assert.equal(name({ "x-dl-harness": "  Pi  ", "user-agent": "openai/Python 2.0" }), "pi");
+    // Only dl's known agents: a made-up value falls back to the User-Agent, never a new label.
+    assert.equal(name({ "x-dl-harness": "banana", "user-agent": "openai/Python 2.0" }), "openai-sdk");
+    assert.equal(name({ "x-dl-harness": "banana" }), "other");
+    // No header: the User-Agent logic as before.
+    assert.equal(name({ "user-agent": "openai/Python 2.0" }), "openai-sdk");
   });
 
   it("rewords Autopilot's refusals for a tool", () => {

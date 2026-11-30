@@ -1,6 +1,6 @@
 import { escapeHtml } from "../../shared/src/html.js";
 import { notAdmin, type Sql } from "./dashboard-data.js";
-import { toolName } from "./tool-keys.js";
+import { harnessHint, toolName } from "./tool-keys.js";
 import { DAY_MS, isoDay, weekStart } from "./week.js";
 
 /**
@@ -49,8 +49,6 @@ export function parseAgentPick(body: unknown): { ok: true; value: AgentPick } | 
 
 // ─── Which agent sent a request ─────────────────────────────────────────────
 
-/** dl's own agents, which can say who they are with `x-dl-harness` (dl pi on a dl key does). */
-const HINTED = new Set(["autopilot", "claude-code", "opencode", "pi", "t3", "crush"]);
 /** tool-keys.ts names that are libraries or nothing, not a coding agent. */
 const NOT_AN_AGENT = new Set(["litellm", "langchain", "openai-sdk", "anthropic-sdk", "curl", "python", "node", "other"]);
 
@@ -63,8 +61,8 @@ const NOT_AN_AGENT = new Set(["litellm", "langchain", "openai-sdk", "anthropic-s
  */
 export function requestAgent(input: { harness?: string | undefined; tool: boolean; headers: Headers }): string {
   if (input.harness) return input.harness;
-  const hint = input.headers.get("x-dl-harness")?.trim().toLowerCase();
-  if (hint && HINTED.has(hint)) return hint;
+  const hint = harnessHint(input.headers);
+  if (hint !== undefined) return hint;
   if (!input.tool) return "autopilot";
   const seen = [input.headers.get("x-title"), input.headers.get("user-agent")].filter((value): value is string => Boolean(value)).map((value) => value.slice(0, 300));
   if (seen.some((value) => /autopilot/i.test(value))) return "autopilot";
