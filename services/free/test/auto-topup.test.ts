@@ -4,7 +4,7 @@ import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service 
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { countedLimit } from "../src/plans.js";
-import { FREE_PLAN_AUTO_TOPUP_NOTICE, FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
+import { autoTopupNotice, FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 
 /**
@@ -89,6 +89,9 @@ describe("the automatic top-up: settings", () => {
       ],
     });
     assert.ok("error" in parseSettingsUpdate({ autoTopupOn: "yes" }));
+    // The notice names the configured amount, not a fixed "+50M".
+    assert.equal(autoTopupNotice(50_000_000), "You hit this week's limit, so here's +50M tokens on us. Keep going.");
+    assert.equal(autoTopupNotice(12_000_000), "You hit this week's limit, so here's +12M tokens on us. Keep going.");
   });
 });
 
@@ -103,7 +106,7 @@ describe("the automatic top-up: the first cap hit", () => {
     const served = await chat(service, key);
     assert.equal(served.status, 200, await served.clone().text());
     // The notice is the first line of the answer, exactly as written, through withNotices.
-    assert.equal((await content(served)).split("\n")[0], `[dl.new] ${FREE_PLAN_AUTO_TOPUP_NOTICE}`);
+    assert.equal((await content(served)).split("\n")[0], `[dl.new] ${autoTopupNotice(50_000_000)}`);
     await service.settle();
 
     const view = await personView(service, adminToken, account);
