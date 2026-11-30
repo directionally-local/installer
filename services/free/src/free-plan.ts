@@ -38,6 +38,13 @@ export type FreePlanSettingsConfig = {
   freePlanWeeklyUsdCap: number;
   /** A GitHub account at least this many days old gets the Free plan (default 90). */
   freePlanMinAccountAgeDays: number;
+  /**
+   * Top a Free account up automatically when it hits the week's cap, once per account ever
+   * (default off). The top-up is the admin's token grant (grant.ts, ENG-95) under a fixed id.
+   */
+  autoTopupOn: boolean;
+  /** Real tokens (95.5% caching applied) the automatic top-up gives, once per account (default 50M). */
+  autoTopupRealTokens: number;
 };
 
 export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
@@ -45,6 +52,8 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   freePlanWeeklyRealTokens: 10_000_000,
   freePlanWeeklyUsdCap: 150,
   freePlanMinAccountAgeDays: 90,
+  autoTopupOn: false,
+  autoTopupRealTokens: 50_000_000,
 };
 
 export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig, string>> = {
@@ -52,6 +61,8 @@ export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig
   freePlanWeeklyRealTokens: "FREE_PLAN_WEEKLY_REAL_TOKENS",
   freePlanWeeklyUsdCap: "FREE_PLAN_WEEKLY_USD_CAP",
   freePlanMinAccountAgeDays: "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS",
+  autoTopupOn: "AUTO_TOPUP",
+  autoTopupRealTokens: "AUTO_TOPUP_REAL_TOKENS",
 };
 
 /** The share of the week's cap that sends the 80% notice and email. */
@@ -67,6 +78,17 @@ export function freePlanOn(config: Pick<FreePlanSettingsConfig, "freePlan">): bo
 export function freePlanCountedLimit(config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens"> & { cachedTokenWeight: number }): number {
   return countedLimit(config.freePlanWeeklyRealTokens, config.cachedTokenWeight);
 }
+
+/** The automatic top-up as the counted tokens it is enforced at (the plan mix, like the week's cap). */
+export function autoTopupCounted(config: Pick<FreePlanSettingsConfig, "autoTopupRealTokens"> & { cachedTokenWeight: number }): number {
+  return countedLimit(config.autoTopupRealTokens, config.cachedTokenWeight);
+}
+
+/**
+ * What a Free account sees when the automatic top-up serves the request that hit its cap. Shown
+ * in the tool through withNotices, the same way the 80%/100% lines are.
+ */
+export const FREE_PLAN_AUTO_TOPUP_NOTICE = "You hit this week's limit, so here's +50M tokens on us. Keep going.";
 
 /** Counted tokens used as real tokens at the plan mix, scaled to the week's real cap. */
 export function freePlanRealUsed(counted: number, limit: number, realLimit: number): number {

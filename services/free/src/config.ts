@@ -787,6 +787,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     freePlanWeeklyRealTokens: whole(env.FREE_PLAN_WEEKLY_REAL_TOKENS, FREE_PLAN_DEFAULTS.freePlanWeeklyRealTokens, "FREE_PLAN_WEEKLY_REAL_TOKENS"),
     freePlanWeeklyUsdCap: amount(env.FREE_PLAN_WEEKLY_USD_CAP, FREE_PLAN_DEFAULTS.freePlanWeeklyUsdCap, "FREE_PLAN_WEEKLY_USD_CAP"),
     freePlanMinAccountAgeDays: whole(env.FREE_PLAN_MIN_ACCOUNT_AGE_DAYS, FREE_PLAN_DEFAULTS.freePlanMinAccountAgeDays, "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS"),
+    autoTopupOn: flag(env.AUTO_TOPUP, FREE_PLAN_DEFAULTS.autoTopupOn, "AUTO_TOPUP"),
+    autoTopupRealTokens: whole(env.AUTO_TOPUP_REAL_TOKENS, FREE_PLAN_DEFAULTS.autoTopupRealTokens, "AUTO_TOPUP_REAL_TOKENS"),
     paused: flag(env.PAUSED, false, "PAUSED"),
     publicUrl: text(env.PUBLIC_URL)?.replace(/\/+$/, ""),
     webSignupUrl: webSignupUrl(env.WEB_SIGNUP_URL),

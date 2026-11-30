@@ -338,6 +338,10 @@ export const RUNTIME_SETTINGS = {
   freePlanWeeklyUsdCap: { kind: "amount", env: "FREE_PLAN_WEEKLY_USD_CAP" },
   /** A GitHub account at least this many days old gets the Free plan (default 90). */
   freePlanMinAccountAgeDays: { kind: "count", env: "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS" },
+  /** An automatic top-up when a Free account hits its week's cap, once per account, ever (default off). */
+  autoTopupOn: { kind: "flag", env: "AUTO_TOPUP" },
+  /** Real tokens (95.5% caching applied) the automatic top-up gives, once per account (default 50M; enforced as counted). */
+  autoTopupRealTokens: { kind: "tokens", env: "AUTO_TOPUP_REAL_TOKENS" },
   /** The GPT-6 launch bonus for paying accounts (gpt6-bonus.ts); default off. */
   gpt6Bonus: { kind: "flag", env: "GPT6_BONUS" },
   /** The bonus a paying account gets a week, USD of GPT-6.1 Sol usage (default 2). */

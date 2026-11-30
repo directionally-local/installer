@@ -155,6 +155,8 @@ describe("runtime settings (units)", () => {
       freePlanMinAccountAgeDays: 90,
       freePlanWeeklyRealTokens: 10_000_000,
       freePlanWeeklyUsdCap: 150,
+      autoTopupOn: false,
+      autoTopupRealTokens: 50_000_000,
       promoCouponId: "dlnew-bf-2026",
       promoStartsAt: Date.UTC(2026, 10, 27),
       promoEndsAt: Date.UTC(2026, 11, 1),
