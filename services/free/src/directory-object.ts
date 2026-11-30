@@ -2601,7 +2601,8 @@ export class DirectoryObject extends DurableObject {
    * Deletes one person from the Directory (`POST /admin/people/:githubId/delete`), so the GitHub
    * account signs up again as someone new: every row of every table with a `github_id` column for
    * the GitHub id or its accounts (people, devices, queue, referral code, event code uses, user
-   * emails, agent picks, usage rollups, trust, moderation, ...), except the money records in
+   * emails, agent picks and agent usage, agent requests they sent signed in, usage rollups, trust,
+   * moderation, ...), except the money records in
    * PERSON_DELETE_KEEPS; their identities, Free plan and trial records; the referral they signed
    * up with (a referral they gave stays, without them as referrer) and their per-person alert
    * marks. Invites they used stay used. One config log line records who deleted whom; `audit`

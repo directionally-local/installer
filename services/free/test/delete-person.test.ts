@@ -170,4 +170,52 @@ describe("POST /admin/people/:githubId/delete", () => {
     assert.equal(directoryDb.prepare("SELECT COUNT(*) AS n FROM user_emails WHERE github_id = 100").get()!.n, 0);
     assert.equal(directoryDb.prepare("SELECT COUNT(*) AS n FROM requests WHERE github_id = 100").get()!.n, 0);
   });
+
+  for (const action of ["delete", "reset"] as const) {
+    it(`${action}: removes their agent picks, agent usage and agent requests; another person's and anonymous ones stay`, async () => {
+      const { service, admin, alice, key } = await setup();
+      const bob = await service.signIn({ id: 200, login: "bob" }, { invite: await createInvite(service, admin), deviceId: "device-bob" });
+      const pick = (token: string, agent: string) => service.request("POST", "/v1/agent-pick", { token, body: { agent, firstRun: true, found: ["claude-code", "opencode"], dlVersion: "0.50.0" } });
+      const ask = (body: Record<string, unknown>, token?: string) => service.request("POST", "/v1/agent-request", { body, ip: "203.0.113.9", ...(token ? { token } : {}) });
+      assert.equal((await pick(key, "claude-code")).status, 202);
+      assert.equal((await pick(alice.access_token, "opencode")).status, 202);
+      assert.equal((await pick(bob.access_token, "pi")).status, 202);
+      assert.equal((await ask({ name: "Aider" }, alice.access_token)).status, 200);
+      assert.equal((await ask({ name: "Goose" }, key)).status, 200);
+      assert.equal((await ask({ name: "Zed" }, bob.access_token)).status, 200);
+      assert.equal((await ask({ name: "Cline" })).status, 200);
+      await service.settle();
+
+      const directoryDb = db(service, "DIRECTORY", "directory");
+      const rows = (githubId: number) => {
+        const all = personRows(directoryDb, githubId);
+        return Object.fromEntries(["agent_pick_people", "agent_picks", "agent_daily", "agent_requests"].map((table) => [table, all[table] ?? 0]));
+      };
+      assert.deepEqual(rows(100), { agent_pick_people: 1, agent_picks: 2, agent_daily: 1, agent_requests: 2 }, "the setup left agent rows to delete");
+      assert.deepEqual(rows(200), { agent_pick_people: 1, agent_picks: 1, agent_daily: 0, agent_requests: 1 });
+      const agents = async () => {
+        const report = (await (await service.request("GET", "/admin/agents?days=30", { token: admin })).json()) as { agents: Array<{ agent: string; pickers: number }>; found: { reported: number } };
+        return { pickers: Object.fromEntries(report.agents.filter((r) => r.pickers > 0).map((r) => [r.agent, r.pickers])), reported: report.found.reported };
+      };
+      assert.deepEqual(await agents(), { pickers: { "claude-code": 1, opencode: 1, pi: 1 }, reported: 2 });
+
+      const response = await service.request("POST", `/admin/people/100/${action}`, { token: admin, body: { confirmLogin: "alice" } });
+      assert.equal(response.status, 200, await response.clone().text());
+      const removed = ((await response.json()) as { removed: Record<string, number> }).removed;
+      assert.equal(removed["directory.agent_pick_people"], 1);
+      assert.equal(removed["directory.agent_picks"], 2);
+      assert.equal(removed["directory.agent_daily"], 1);
+      assert.equal(removed["directory.agent_requests"], 2);
+
+      assert.deepEqual(rows(100), { agent_pick_people: 0, agent_picks: 0, agent_daily: 0, agent_requests: 0 });
+      assert.equal(directoryDb.prepare("SELECT COUNT(*) AS n FROM agent_requests WHERE login = 'alice'").get()!.n, 0);
+      // Bob's rows and the anonymous request stay; the admin counts are read from the rows, so alice drops out.
+      assert.deepEqual(rows(200), { agent_pick_people: 1, agent_picks: 1, agent_daily: 0, agent_requests: 1 });
+      const left = (await (await service.request("GET", "/admin/agent-requests", { token: admin })).json()) as { total: number; requests: Array<{ name: string; login: string | null }> };
+      assert.deepEqual(left.requests.map((r) => [r.name, r.login]).sort(), [["Cline", null], ["Zed", "bob"]]);
+      assert.equal(left.total, 2);
+      assert.deepEqual(await agents(), { pickers: { pi: 1 }, reported: 1 });
+    });
+  }
 });
+
