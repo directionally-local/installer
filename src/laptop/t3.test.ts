@@ -268,7 +268,7 @@ describe("T3 Code's environment and arguments", () => {
     assert.equal(env.ANTHROPIC_BASE_URL, `${ORIGIN}/anthropic`);
     assert.equal(env.ANTHROPIC_AUTH_TOKEN, "ck");
     assert.equal(env.ANTHROPIC_MODEL, "deepseek/deepseek-v4.1-flash-1017");
-    assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Free)");
+    assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME, "Same as Opus: dl / DeepSeek V4.1 Flash (Free)");
     assert.equal(env[KEY_ENV], "ok");
     const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
     assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1017");

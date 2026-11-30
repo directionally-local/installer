@@ -100,10 +100,10 @@ export async function claudeOnPath(env: Env = process.env): Promise<string | und
  * ANTHROPIC_BASE_URL is a gateway); `plan` names the plan in those labels. Without Kimi, every
  * role (Fable included) is DeepSeek. Claude Code's duplicate-row check compares each row's
  * `value`, which for a family override is the role alias ("opus", "sonnet", "haiku", "fable"),
- * not the model id: the four rows never collapse, so on Free each description says which role
- * it is and that they are all the same model. `ANTHROPIC_DEFAULT_MODEL` is the picker's Default
- * row: set it explicitly, or Claude Code can show the Opus (Kimi) model there. Subagents stay on
- * DeepSeek.
+ * not the model id: the four rows never collapse, so on Free the Opus row carries the model's
+ * name and the other three say they are the same model. `ANTHROPIC_DEFAULT_MODEL` is the
+ * picker's Default row: set it explicitly, or Claude Code can show the Opus (Kimi) model there.
+ * Subagents stay on DeepSeek.
  */
 export function claudeEnv(parent: Env, input: { origin: string; key: string; models?: readonly FreeTierModel[]; plan?: string | null }): { env: Env; removed: string[] } {
   const env: Env = { ...parent };
@@ -116,9 +116,24 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
   const plan = input.plan ?? null;
   const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
   const kimiLabel = planModelLabel({ id: CLAUDE_OPUS_KIMI }, plan);
-  // Claude Code keeps every family row (its duplicate check uses the role alias as the value),
-  // so each description names its role; on Free all four say they are the same DeepSeek model.
+  // On the Free plan every row is the same DeepSeek model, and Claude Code keeps its four family
+  // rows (its duplicate check uses the role alias, not the model id). Name the Opus row and mark
+  // Sonnet, Haiku and Fable as the same model, so /model doesn't read as four copies of one row.
+  // Starter and the paid plans keep their rows as they were.
+  const free = !plan || plan.toLowerCase() === "free";
   const sameOnFree = (role: string) => `On your dl plan · ${role}: the same DeepSeek model on every Free row`;
+  /** A DeepSeek family row's picker name and note: collapsed on Free, role-named on Starter. */
+  const deepseekRow = (role: "Opus" | "Sonnet" | "Haiku" | "Fable", paidNote: string) => {
+    if (kimi) return { name: deepseek, note: paidNote };
+    if (!free) return { name: deepseek, note: sameOnFree(role) };
+    return role === "Opus"
+      ? { name: deepseek, note: "On your dl plan · Opus: DeepSeek V4.1 Flash, the only model on Free" }
+      : { name: `Same as Opus: ${deepseek}`, note: "Same as Opus: DeepSeek V4.1 Flash" };
+  };
+  const opusRow = deepseekRow("Opus", "On your dl plan · Opus: Kimi K3.1, the stronger model, with a smaller weekly limit");
+  const sonnetRow = deepseekRow("Sonnet", "On your dl plan · Sonnet: DeepSeek V4.1 Flash, with the larger weekly limit");
+  const haikuRow = deepseekRow("Haiku", "On your dl plan · Haiku: DeepSeek V4.1 Flash, same as Sonnet and Fable");
+  const fableRow = deepseekRow("Fable", "On your dl plan · Fable: DeepSeek V4.1 Flash, same as Sonnet and Haiku");
   Object.assign(env, {
     ANTHROPIC_BASE_URL: `${input.origin}/anthropic`,
     // Sent as `Authorization: Bearer`; unlike ANTHROPIC_API_KEY it needs no approval prompt.
@@ -128,19 +143,19 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     // The Default row. Without it Claude Code may show Opus's model (Kimi on Plus/Max) as the default.
     ANTHROPIC_DEFAULT_MODEL: CLAUDE_MODEL,
     ANTHROPIC_DEFAULT_OPUS_MODEL: kimi ? CLAUDE_OPUS_KIMI : CLAUDE_MODEL,
-    ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: kimi ? kimiLabel : deepseek,
-    ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION: kimi ? "On your dl plan · Opus: Kimi K3.1, the stronger model, with a smaller weekly limit" : sameOnFree("Opus"),
+    ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: kimi ? kimiLabel : opusRow.name,
+    ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION: opusRow.note,
     ANTHROPIC_DEFAULT_SONNET_MODEL: CLAUDE_MODEL,
-    ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: deepseek,
-    ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION: kimi ? "On your dl plan · Sonnet: DeepSeek V4.1 Flash, with the larger weekly limit" : sameOnFree("Sonnet"),
+    ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: sonnetRow.name,
+    ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION: sonnetRow.note,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: CLAUDE_MODEL,
-    ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME: deepseek,
-    ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION: kimi ? "On your dl plan · Haiku: DeepSeek V4.1 Flash, same as Sonnet and Fable" : sameOnFree("Haiku"),
+    ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME: haikuRow.name,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION: haikuRow.note,
     // Fable: DeepSeek like Sonnet and Haiku (only Opus is Kimi on Plus/Max). Claude Code 2.1.332
     // reads these three names; without them its own Fable row ("Fable 5.2 · $8/$40 per Mtok") stays.
     ANTHROPIC_DEFAULT_FABLE_MODEL: CLAUDE_MODEL,
-    ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: deepseek,
-    ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION: kimi ? "On your dl plan · Fable: DeepSeek V4.1 Flash, same as Sonnet and Haiku" : sameOnFree("Fable"),
+    ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: fableRow.name,
+    ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION: fableRow.note,
     // Older Claude Code versions read this one for background tasks.
     ANTHROPIC_SMALL_FAST_MODEL: CLAUDE_MODEL,
     CLAUDE_CODE_SUBAGENT_MODEL: CLAUDE_MODEL,
