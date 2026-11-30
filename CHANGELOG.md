@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.57.0](https://github.com/directionally-local/installer/compare/v0.56.0...v0.57.0) (2026-11-30)
+
+
+### Features
+
+* **free:** link campaigns count checkouts started and paid (ENG-81) ([#522](https://github.com/directionally-local/installer/issues/522)) ([9b85c3f](https://github.com/directionally-local/installer/commit/9b85c3f78988cb5e4b912e26f963aec876b8f067))
+* **free:** sticky per-person DeepSeek split between providers (ENG-11) ([#524](https://github.com/directionally-local/installer/issues/524)) ([7524eaf](https://github.com/directionally-local/installer/commit/7524eafafb886925e872e2afc21b73d57a405a21))
+
+
+### Bug Fixes
+
+* **claude:** Free /model shows one named row and three marked duplicates (ENG-74) ([#525](https://github.com/directionally-local/installer/issues/525)) ([e9b124b](https://github.com/directionally-local/installer/commit/e9b124b8197ba6e9243ea108a6041c431e9d8f6b))
+* **free:** usage By tool uses dl's x-dl-harness ahead of the User-Agent ([#527](https://github.com/directionally-local/installer/issues/527)) ([fddd68b](https://github.com/directionally-local/installer/commit/fddd68b3d57b5fbd651ba8827d5aea73895880b9))
+* **laptop:** label Kimi as Plus/Max in dl models (ENG-68) ([#521](https://github.com/directionally-local/installer/issues/521)) ([6bea32c](https://github.com/directionally-local/installer/commit/6bea32c4b6f663903f8ee350bf4b5af2e777a7e6))
+* **laptop:** no Free wording on Starter, and one named DeepSeek row in T3 Code ([#526](https://github.com/directionally-local/installer/issues/526)) ([1085e40](https://github.com/directionally-local/installer/commit/1085e4016fcb3816a10130ff1a6279b26d8e4c61))
+
 ## [0.56.0](https://github.com/directionally-local/installer/compare/v0.55.0...v0.56.0) (2026-11-29)
 
 
