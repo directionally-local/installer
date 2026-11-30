@@ -115,11 +115,11 @@ import { anthropicError, errorStatus, estimateInputTokens, toAnthropicMessage, t
 import { failedStream, responseAsStream, responseId, responsesError, streamFailure, toChatRequest as responsesToChat, toResponse, toResponsesStream } from "./responses.js";
 import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
-import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, PLAN_MIX_LABEL, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
+import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { convertTrial, sendTrial80 } from "./trial-web.js";
 import { capacityFull, freeCapacityFullMessage, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { displayName as planDisplayName, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
+import { countedLimit, displayName as planDisplayName, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { isPlanId, PLAN_IDS, PLANS, plansView, promoPrice, promoView } from "./plan-prices.js";
@@ -156,7 +156,7 @@ import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
 import { allowedReturn, CAMPAIGN_CLIENT_STEPS, campaignFromParams, campaignTotals, isInstallOption, ONE_TIME_CODE, parseCampaign, planFor, WEB_SESSION_TTL_S, WEB_STATE, webCors, webFunnelCsv, type Campaign, type CampaignStep, type WebStep } from "./web-signup.js";
-import { grantUsdText, MAX_GRANT_LOGINS, MAX_GRANT_USD, parseGrantUsd, parseLogins, type GrantResult } from "./grant.js";
+import { grantUsdText, MAX_GRANT_LOGINS, MAX_GRANT_USD, parseGrantUsd, parseLogins, parseTokenGrant, TOKEN_GRANT_USAGE, type GrantResult } from "./grant.js";
 import { completionText, isUseRisk, parseUseLabel, USE_DESCRIPTIONS_PER_PERSON_PER_DAY, USE_KEEP_DAYS, USE_MAX_TOKENS, USE_REASONING_ROOM, USE_TIMEOUT_SECONDS, useInput, useMessages, type UseInput } from "./use-description.js";
 import { fitToBudget, keywordLabel, precheckTexts, SECURITY_GPT6_MESSAGE, SECURITY_REASON, securityHoldEnds, securitySignal } from "./security-route.js";
 import { GUARD_GPT6_MESSAGE, outcomesOf, runGuard } from "./presend-guard.js";
@@ -2789,6 +2789,13 @@ function allowanceView(allowance: Allowance) {
     usdPerWeek: allowance.budgets.gpt6.usdPerWeek,
     spentUsdThisWeek: allowance.budgets.gpt6.spentUsd,
     budgets: budgetsView(allowance),
+    // What is left of an admin's token grant (or an old top-up), and when it expires.
+    topups: {
+      tokensLeft: allowance.topupTokensLeft,
+      tokensExpiresAt: allowance.topupTokensExpiresAt === null ? null : new Date(allowance.topupTokensExpiresAt).toISOString(),
+      usdLeft: allowance.topupUsdLeft,
+      usdExpiresAt: allowance.topupUsdExpiresAt === null ? null : new Date(allowance.topupUsdExpiresAt).toISOString(),
+    },
   };
 }
 
@@ -4303,9 +4310,15 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (onFree && planState) {
     const limit = freePlanCountedLimit(gate.config);
     const counted = planState.counted[DEEPSEEK_MODEL] ?? 0;
-    if (counted >= limit) return freeRefusal(await headers());
-    if (capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) {
-      return apiError(402, "free_capacity_full", freeCapacityFullMessage(gate.config), { reason: "free_capacity_full", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, await headers());
+    // An admin's token grant (POST /admin/people/:id/grant {id, realTokens, days}) is what a
+    // grantee's requests fall back to once the plan's own limits stop them (AccountObject's
+    // reserve: the week first, then the grant), so neither Free limit refuses them here.
+    if (counted >= limit) {
+      if ((await person.grantTokensLeft(c.now())) <= 0) return freeRefusal(await headers());
+    } else if (capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) {
+      if ((await person.grantTokensLeft(c.now())) <= 0) {
+        return apiError(402, "free_capacity_full", freeCapacityFullMessage(gate.config), { reason: "free_capacity_full", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, await headers());
+      }
     }
     freeMeter = { limit, counted };
   }
@@ -4413,9 +4426,28 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       grantBonus: (projection) => directory(c).gpt6BonusGrant(identity.githubId, projection),
       now: c.now(),
     });
-    if (routed.kind === "refuse") return apiError(routed.status, routed.code, routed.message, routed.details, await headers());
-    planServe = routed;
-    requested = modelById(routed.model)!;
+    // A paid plan at a model's meter: an admin's token grant carries the request past it (it
+    // comes off the grant in AccountObject.reserve, never the plan's week). The grant is the
+    // DeepSeek model's only: a refused Kimi request is served by DeepSeek instead (with the
+    // fallback notice), never by Kimi at a grant's counted price (Kimi costs ~27x more).
+    let served = routed;
+    if (served.kind === "refuse" && requested.family === "deepseek" && deepseekAvailable() && (await person.grantTokensLeft(c.now())) > 0) {
+      const view = meterFor(paidPlan, DEEPSEEK_MODEL, planState.counted[DEEPSEEK_MODEL] ?? 0, gate.config);
+      if (view) {
+        served = {
+          kind: "serve",
+          model: DEEPSEEK_MODEL,
+          meter: tokenMeter(view, gate.config.cachedTokenWeight),
+          view,
+          notices: requested.id === DEEPSEEK_MODEL ? [] : [planFallbackNotice(planDisplayName(requested), planDisplayName(modelById(DEEPSEEK_MODEL)!))],
+          fellBack: requested.id !== DEEPSEEK_MODEL,
+          bonus: false,
+        };
+      }
+    }
+    if (served.kind === "refuse") return apiError(served.status, served.code, served.message, served.details, await headers());
+    planServe = served;
+    requested = modelById(served.model)!;
   }
   // A registry provider's model (providers.ts) that can't serve this person now: the GPT-6
   // limit's shape, pointing at DeepSeek. Out of credit, paused, its weekly budget or the
@@ -6180,6 +6212,16 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         trial: trialView(allowance),
         allowance: allowanceView(allowance),
         personalCap,
+        // An admin's token grants (and any old top-up) with tokens left, and when each expires.
+        tokenGrants: (await account(c, githubId).tokenGrants(now)).map((grant) => ({
+          id: grant.id,
+          model: grant.model,
+          tokens: grant.tokens,
+          used: grant.used,
+          left: grant.left,
+          createdAt: new Date(grant.createdAt).toISOString(),
+          expiresAt: new Date(grant.expiresAt).toISOString(),
+        })),
         serverKeys: await account(c, githubId).keyCount("server"),
         toolKeys: await account(c, githubId).keyCount("tool"),
       });
@@ -6252,6 +6294,35 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     }
     if (action === "grant" && method === "POST") {
       const body = (await readJson(c)) ?? {};
+      // A one-time token grant (ENG-95): {id, realTokens, days?}. Real tokens at the plan mix are
+      // converted to counted the way the Free plan's cap is, kept as a token top-up once per id,
+      // and spent after the person's own weekly allowance (AccountObject.reserve). It is what
+      // lets a Free account already past its week, or a paid plan past a model's meter, carry on.
+      if (body.realTokens !== undefined || body.days !== undefined) {
+        const parsed = parseTokenGrant(body);
+        if (parsed === "invalid") return apiError(400, "invalid_request", TOKEN_GRANT_USAGE);
+        const person = await directory(c).getPerson(githubId);
+        if (!person) return apiError(404, "not_found", "No such person.");
+        const tokens = countedLimit(parsed.realTokens, config.cachedTokenWeight);
+        const grant = await account(c, githubId).grantTopup({ id: `grant:${parsed.id}`, tokens, createdAt: now, expiresAt: now + parsed.days * DAY_MS, model: DEEPSEEK_MODEL });
+        if (grant.created) {
+          await directory(c).logTokenGrant(githubId, { id: parsed.id, realTokens: parsed.realTokens, tokens, days: parsed.days, expiresAt: new Date(grant.expiresAt).toISOString() }, actor);
+        }
+        return json({
+          githubId,
+          login: person.login,
+          // What was granted, and what is left of it now (a retried id grants nothing and says so).
+          grant: {
+            id: parsed.id,
+            realTokens: parsed.realTokens,
+            tokens: grant.tokens,
+            used: grant.used,
+            left: Math.max(0, grant.tokens - grant.used),
+            expiresAt: new Date(grant.expiresAt).toISOString(),
+            created: grant.created,
+          },
+        });
+      }
       const tokensPerWeek = nullableWhole(body.tokensPerWeek);
       const usdPerWeek = nullableAmount(body.usdPerWeek);
       const usedThisWeek = nullableWhole(body.usedThisWeek);
