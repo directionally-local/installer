@@ -171,6 +171,27 @@ describe("an internal account's key", () => {
   });
 });
 
+describe("an internal account's rate limit", () => {
+  it("skips the per-key limit and has a higher per-account limit than a person's 60 a minute", async () => {
+    const { service, admin } = await world();
+    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeyRequestsPerMinute: 2 } })).status, 200);
+    const { key } = await internal(service, admin);
+    for (let i = 0; i < 70; i++) assert.equal((await chat(service, key)).status, 200, `request ${i + 1}`);
+  });
+
+  it("an ordinary tool key is still held by toolKeyRequestsPerMinute", async () => {
+    const { service, admin } = await world();
+    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeyRequestsPerMinute: 2 } })).status, 200);
+    const alice = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const made = await service.request("POST", "/v1/keys", { token: alice, body: { name: "zed", kind: "tool" } });
+    assert.equal(made.status, 201, await made.clone().text());
+    const { key } = (await made.json()) as { key: string };
+    assert.equal((await chat(service, key)).status, 200);
+    assert.equal((await chat(service, key)).status, 200);
+    assert.equal((await chat(service, key)).status, 429);
+  });
+});
+
 describe("reset and delete refuse an internal account", () => {
   for (const action of ["reset", "delete"] as const) {
     it(`POST /admin/people/:id/${action}: 409 internal_account, before any Stripe or data work`, async () => {
