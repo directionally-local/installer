@@ -117,7 +117,7 @@ import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { convertTrial, sendTrial80 } from "./trial-web.js";
-import { capacityFull, freeCapacityFullMessage, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, capacityFull, FREE_PLAN_AUTO_TOPUP_NOTICE, freeCapacityFullMessage, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { countedLimit, displayName as planDisplayName, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
@@ -4307,6 +4307,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     return apiError(402, "free_plan_limit", freePlanLimitMessage(gate.config.freePlanWeeklyRealTokens, gate.config), { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, extraHeaders);
   };
   let freeMeter: { limit: number; counted: number } | undefined;
+  // Set when this request's automatic top-up serves it (Path E, ENG-104): the notice below.
+  let freeAutoTopupNotice: string | undefined;
   if (onFree && planState) {
     const limit = freePlanCountedLimit(gate.config);
     const counted = planState.counted[DEEPSEEK_MODEL] ?? 0;
@@ -4314,7 +4316,34 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // grantee's requests fall back to once the plan's own limits stop them (AccountObject's
     // reserve: the week first, then the grant), so neither Free limit refuses them here.
     if (counted >= limit) {
-      if ((await person.grantTokensLeft(c.now())) <= 0) return freeRefusal(await headers());
+      let grantLeft = await person.grantTokensLeft(c.now());
+      // Path E (ENG-104): at the week's cap with nothing left to serve it, top the account up
+      // automatically, once per account ever, when the switch is on. It is the same token grant
+      // the admin route makes (grant.ts, ENG-95) under a fixed id, so a retry or a later cap hit
+      // grants nothing more; the request then serves off it. Never for a blocked or suspended
+      // account, and never when DeepSeek's family budget is exactly zero (ENG-52: off, and a
+      // scoped grant never serves it, so the top-up would be wasted).
+      if (grantLeft <= 0 && gate.config.autoTopupOn && !internal) {
+        const allowance = await person.allowance(c.now(), limits);
+        const familyOff = allowance.budgets.deepseek.usdPerWeek !== null && allowance.budgets.deepseek.usdPerWeek <= 0;
+        const tokens = autoTopupCounted(gate.config);
+        // Nothing to give (the amount set to 0) would only spend the once-ever marker: refuse instead.
+        if (tokens > 0 && allowance.status !== "blocked" && allowance.status !== "suspended" && !familyOff) {
+          const grant = await person.grantTopup({
+            id: `grant:auto-cap-${identity.githubId}`,
+            tokens,
+            createdAt: c.now(),
+            expiresAt: c.now() + 7 * DAY_MS,
+            model: DEEPSEEK_MODEL,
+          });
+          if (grant.created) {
+            console.log(`auto top-up: github ${identity.githubId} granted ${grant.tokens} counted tokens once, until ${new Date(grant.expiresAt).toISOString()}`);
+            freeAutoTopupNotice = FREE_PLAN_AUTO_TOPUP_NOTICE;
+          }
+          grantLeft = await person.grantTokensLeft(c.now());
+        }
+      }
+      if (grantLeft <= 0) return freeRefusal(await headers());
     } else if (capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) {
       if ((await person.grantTokensLeft(c.now())) <= 0) {
         return apiError(402, "free_capacity_full", freeCapacityFullMessage(gate.config), { reason: "free_capacity_full", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, await headers());
@@ -4403,13 +4432,17 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     requested = modelById(DEEPSEEK_MODEL)!;
   } else if (freeMeter) {
     // The Free plan serves DeepSeek V4.1 Flash only: any other model falls back to it with a
-    // notice ("Kimi K3.1 isn't on the Free plan."), held to the week's counted cap.
+    // notice ("Kimi K3.1 isn't on the Free plan."), held to the week's counted cap. The automatic
+    // top-up's notice (Path E, ENG-104) comes first when it served this request.
     planServe = {
       kind: "serve",
       model: DEEPSEEK_MODEL,
       meter: { kind: "tokens", model: DEEPSEEK_MODEL, limit: freeMeter.limit, cachedTokenWeight: gate.config.cachedTokenWeight },
       view: undefined,
-      notices: requested.id !== DEEPSEEK_MODEL ? [notOnFreeNotice(planDisplayName(requested))] : [],
+      notices: [
+        ...(freeAutoTopupNotice ? [freeAutoTopupNotice] : []),
+        ...(requested.id !== DEEPSEEK_MODEL ? [notOnFreeNotice(planDisplayName(requested))] : []),
+      ],
       fellBack: requested.id !== DEEPSEEK_MODEL,
       bonus: false,
     };

@@ -75,7 +75,7 @@ function emailsTo(service: Service, to: string): Array<{ subject: string; text: 
 
 describe("the Free plan: settings, math and copy", () => {
   it("is off by default, with a 10M real-token week, a $150 global cap and a 90-day GitHub age minimum", () => {
-    assert.deepEqual(FREE_PLAN_DEFAULTS, { freePlan: "off", freePlanWeeklyRealTokens: 10_000_000, freePlanWeeklyUsdCap: 150, freePlanMinAccountAgeDays: 90 });
+    assert.deepEqual(FREE_PLAN_DEFAULTS, { freePlan: "off", freePlanWeeklyRealTokens: 10_000_000, freePlanWeeklyUsdCap: 150, freePlanMinAccountAgeDays: 90, autoTopupOn: false, autoTopupRealTokens: 50_000_000 });
     assert.equal(config.freePlan, "off");
     assert.equal(readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", FREE_PLAN: "on" }).freePlan, "on");
     assert.throws(() => readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", FREE_PLAN: "yes" }));
