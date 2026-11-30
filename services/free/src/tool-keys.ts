@@ -15,9 +15,11 @@
  * routers, the caps, blocks). It is never refused as dl_only. Each key has its own rate limit
  * (`toolKeyRequestsPerMinute`) under the person's; `toolKeys` off refuses them all.
  *
- * Which tool sent a request is read from its User-Agent (and the `X-Title`/`HTTP-Referer`
- * headers OpenRouter-style clients send) and kept as the request's client, `tool:<name>`, so
- * usage and refusals show which tools people use. Names only: no header is stored as it was.
+ * Which tool sent a request is read, first, from dl's own `x-dl-harness` header when it names a
+ * known dl agent (dl pi and dl codex set it), and otherwise from its User-Agent (and the
+ * `X-Title`/`HTTP-Referer` headers OpenRouter-style clients send). It is kept as the request's
+ * client, `tool:<name>`, so usage and refusals show which tools people use. Names only: no
+ * header is stored as it was.
  */
 
 /** Known tools, in the order they are tested; the first match names the request. */
@@ -46,10 +48,26 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
   ["node", /node|undici|axios/i],
 ];
 
+/**
+ * dl's own agents, which say who they are with dl's `x-dl-harness` header (dl pi and dl codex set
+ * it on every request). One list, here, so this file and agent-picks.ts (router tracking) name
+ * them the same way.
+ */
+export const HARNESS_HINTS: ReadonlySet<string> = new Set(["autopilot", "claude-code", "opencode", "pi", "codex", "t3", "crush"]);
+
+/** dl's `x-dl-harness` hint, lowercased, when it names a known dl agent; anything else is ignored. */
+export function harnessHint(headers: Headers): string | undefined {
+  const hint = headers.get("x-dl-harness")?.trim().toLowerCase();
+  return hint !== undefined && HARNESS_HINTS.has(hint) ? hint : undefined;
+}
+
 export const TOOL_CLIENT_PREFIX = "tool:";
 
 /** The tool a request came from, as a short name ("other" when none is known). */
 export function toolName(headers: Headers): string {
+  // dl's own agents say who they are (dl pi sends `openai/...` too): trust that ahead of the guess.
+  const hint = harnessHint(headers);
+  if (hint !== undefined) return hint;
   const seen = [headers.get("x-title"), headers.get("http-referer"), headers.get("user-agent")].filter((value): value is string => Boolean(value));
   for (const value of seen) {
     for (const [name, pattern] of TOOLS) if (pattern.test(value.slice(0, 300))) return name;
