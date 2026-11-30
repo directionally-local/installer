@@ -39,6 +39,45 @@ export interface GrantResult {
 export const MAX_GRANT_USD = 1000;
 
 /**
+ * A one-time token grant (ENG-95): `POST /admin/people/:githubId/grant {id, realTokens, days?}`.
+ * `realTokens` is in REAL tokens with caching applied, like the plans' figures, and is converted
+ * to the counted tokens the account is charged at the plan mix (countedLimit). It is kept as a
+ * token top-up (AccountObject.grantTopup), spent only after the person's own weekly allowance,
+ * and it serves past a plan's own caps: the Free plan's week, a paid plan's model.
+ */
+
+/** The most real tokens one grant can give (100B: far past any plan, a mistake stops here). */
+export const MAX_GRANT_REAL_TOKENS = 100_000_000_000;
+
+/** A grant lasts at most this many days. */
+export const MAX_GRANT_DAYS = 366;
+
+/** A grant's days when the admin leaves `days` out. */
+export const DEFAULT_GRANT_DAYS = 30;
+
+export const TOKEN_GRANT_USAGE = `Send {id: "a short name, the same on a retry", realTokens: a whole number of real tokens above 0 (at most ${MAX_GRANT_REAL_TOKENS}), days?: 1-${MAX_GRANT_DAYS} (default ${DEFAULT_GRANT_DAYS})}.`;
+
+export interface TokenGrant {
+  /** The admin's own name for it: the idempotency key (the same id never grants twice). */
+  id: string;
+  /** Real tokens with caching applied (converted to counted at the plan mix). */
+  realTokens: number;
+  days: number;
+}
+
+/** One token grant as the admin sent it, or "invalid" (TOKEN_GRANT_USAGE says what it takes). */
+export function parseTokenGrant(body: Record<string, unknown>): TokenGrant | "invalid" {
+  const rawId = typeof body.id === "string" ? body.id.trim() : "";
+  const realTokens = body.realTokens;
+  const days = body.days === undefined || body.days === null ? DEFAULT_GRANT_DAYS : body.days;
+  // Printable ASCII only: the id goes in a log key and a SQL primary key.
+  if (rawId === "" || rawId.length > 64 || !/^[\x20-\x7e]+$/.test(rawId)) return "invalid";
+  if (typeof realTokens !== "number" || !Number.isSafeInteger(realTokens) || realTokens <= 0 || realTokens > MAX_GRANT_REAL_TOKENS) return "invalid";
+  if (typeof days !== "number" || !Number.isSafeInteger(days) || days < 1 || days > MAX_GRANT_DAYS) return "invalid";
+  return { id: rawId, realTokens, days };
+}
+
+/**
  * A grant's personal weekly dollar cap as the admin sent it: a number (JSON) or a form field's
  * text, 0 to MAX_GRANT_USD. Undefined (left out, or an empty field) means the
  * grantWeeklyUsdCap setting; 0 means no personal cap, only the level.

@@ -207,8 +207,10 @@ export interface TrialState {
 export interface Allowance {
   exists: boolean;
   plan: Plan;
-  /** Unexpired top-up tokens (the old token top-ups) not yet used or held. */
+  /** Unexpired top-up tokens (the old token top-ups, and an admin's token grant) not yet used or held. */
   topupTokensLeft: number;
+  /** When the soonest-expiring token top-up with tokens left expires (Unix ms), or null. */
+  topupTokensExpiresAt: number | null;
   /** Unexpired top-up usage dollars not yet spent or held by requests in flight. */
   topupUsdLeft: number;
   /** When the soonest-expiring dollar top-up with usage left expires (Unix ms), or null. */
@@ -510,6 +512,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       const topupColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('topups')").toArray().map((column) => column.name);
       if (!topupColumns.includes("usd")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN usd REAL");
       if (!topupColumns.includes("used_usd")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN used_usd REAL NOT NULL DEFAULT 0");
+      // A top-up scoped to one family ("deepseek": an admin's token grant, ENG-95) only serves
+      // that family. Null on the old top-ups, which were bought for any model.
+      if (!topupColumns.includes("family")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN family TEXT");
       // Two weekly dollar budgets: DeepSeek's spend is kept apart; cost_used stays the total.
       // Spend from before this column counts as GPT-6's for the rest of that week.
       const accountColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('account')").toArray().map((column) => column.name);
@@ -554,6 +559,15 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /** The allowance for one pool (default: the shared Luna/DeepSeek one), with every pool's detail. */
   async allowance(now: number, limits: Limits, pool: Pool = "luna"): Promise<Allowance> {
     return this.#allowance(this.#current(now), now, limits, pool);
+  }
+
+  /**
+   * Token top-up tokens this person can still spend: unexpired, unused, less what requests in
+   * flight hold. 0 when there is none (an admin's grant is a top-up too). One SELECT pair, for the
+   * Free plan's limits to let a granted account through without a full allowance.
+   */
+  async grantTokensLeft(now: number): Promise<number> {
+    return this.#topupRoom("deepseek", now);
   }
 
   /**
@@ -604,8 +618,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
       if (spendFull) plan = undefined;
     }
     if (!plan) {
+      // Token top-ups next. A family budget of exactly zero means that family is off, not spent
+      // (ENG-52): a top-up scoped to it (an admin's grant) never serves it.
+      const familyOff = before.budgets[family].usdPerWeek !== null && before.budgets[family].usdPerWeek <= 0;
       source = "topup";
-      plan = planReservation(input.promptEstimate, input.requestedMaxTokens, before.topupTokensLeft, outputCap);
+      plan = planReservation(input.promptEstimate, input.requestedMaxTokens, this.#topupRoom(family, input.now, familyOff), outputCap);
     }
     if (!plan) {
       // Dollar top-ups last, held like the dollar caps: what is spent plus the estimates in flight.
@@ -660,7 +677,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     row: AccountRow,
     before: Allowance,
     pool: Pool,
-    input: { promptEstimate: number; requestedMaxTokens: number | undefined; now: number; provider?: Upstream; model?: string; meter: ReserveMeter },
+    input: { promptEstimate: number; requestedMaxTokens: number | undefined; now: number; provider?: Upstream; model?: string; meter: ReserveMeter; limits: Limits },
   ): Promise<ReserveResult> {
     const { meter } = input;
     const sql = this.ctx.storage.sql;
@@ -674,9 +691,38 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const inFlight = meter.kind === "bonus" ? flight.usd : flight.counted;
     const own = meter.kind === "bonus" ? cost : expectedCounted(input.promptEstimate, share ?? PLAN_CACHED_SHARE, meter.cachedTokenWeight);
     const fits = used < meter.limit && (flight.count === 0 || used + inFlight + own <= meter.limit);
-    if (!fits) return { ok: false, code: "plan_limit", meter, used, allowance: before };
-    const reservationId = crypto.randomUUID();
     const expiresAt = input.now + RESERVATION_TTL_MS;
+    if (!fits) {
+      // The plan's meter is full (the Free plan's week, a paid plan's model). An admin's token
+      // grant still serves, charged to the top-up, not to the plan's week: a burner is never
+      // stopped by a limit an admin has already decided to lift. DeepSeek only, since a grant is
+      // counted at DeepSeek's plan mix, and only for a token meter: a trial's own programme and
+      // the GPT-6 bonus's dollars are decided elsewhere.
+      const family = familyOfPool(pool);
+      const familyOff = before.budgets[family].usdPerWeek !== null && before.budgets[family].usdPerWeek <= 0;
+      const topup = family === "deepseek" && !familyOff && meter.kind === "tokens" ? planReservation(input.promptEstimate, input.requestedMaxTokens, this.#topupRoom(family, input.now), outputCap) : undefined;
+      if (!topup) return { ok: false, code: "plan_limit", meter, used, allowance: before };
+      const topupId = crypto.randomUUID();
+      // Its own estimate at the grant's smaller output cap (the row's cost_estimate is not read
+      // for top-ups, but the reservation should describe itself as it is).
+      const topupCost = model ? estimateCostUsd(input.promptEstimate, topup.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + topup.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
+      sql.exec(
+        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?)",
+        topupId,
+        topup.amount,
+        input.now,
+        expiresAt,
+        pool,
+        input.provider ?? null,
+        input.model ?? meter.model,
+        Math.max(0, Math.round(input.promptEstimate)),
+        topupCost,
+      );
+      const alarm = await this.ctx.storage.getAlarm();
+      if (alarm === null || alarm > expiresAt) await this.ctx.storage.setAlarm(expiresAt);
+      return { ok: true, reservationId: topupId, amount: topup.amount, maxTokens: topup.maxTokens, source: "topup", paid: true, allowance: this.#allowance(row, input.now, input.limits, pool) };
+    }
+    const reservationId = crypto.randomUUID();
     sql.exec(
       "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?)",
       reservationId,
@@ -867,7 +913,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       this.#charge(row.github_id, input.reservationId, reservation.source, reservation.pool, finalCharged, finalCost, input.now);
       this.#addTokens(reservation.pool, finalRaw, input.now);
       if (reservation.source === "weekly" && reservation.paid !== 1) this.#addTrial(row.github_id, finalRaw);
-      if (input.meter && reservation.model) {
+      // A grant paid (a top-up reservation on a plan's meter): it comes off the grant, never the
+      // plan's week, so it is not recorded to the meter (nor to a trial's count).
+      if (input.meter && reservation.model && reservation.source !== "topup") {
         recordMeter(this.ctx.storage.sql, {
           model: reservation.model,
           counted: finalCharged,
@@ -959,7 +1007,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       return;
     }
     let left = charged;
-    for (const topup of sql.exec<{ id: string; tokens: number; used: number }>("SELECT id, tokens, used FROM topups WHERE expires_at > ? AND used < tokens ORDER BY expires_at, id", now).toArray()) {
+    for (const topup of sql.exec<{ id: string; tokens: number; used: number }>("SELECT id, tokens, used FROM topups WHERE expires_at > ? AND used < tokens AND (family IS NULL OR family = ?) ORDER BY expires_at, id", now, familyOfPool(pool)).toArray()) {
       if (left <= 0) break;
       const take = Math.min(left, topup.tokens - topup.used);
       sql.exec("UPDATE topups SET used = used + ? WHERE id = ?", take, topup.id);
@@ -1175,13 +1223,47 @@ export class AccountObject extends DurableObject<AccountEnv> {
     );
   }
 
-  /** Adds a token top-up (the old product) once per id (the Checkout Session). False when it was already added. */
-  async grantTopup(input: { id: string; tokens: number; createdAt: number; expiresAt: number }): Promise<boolean> {
-    return (
+  /**
+   * Adds token top-up tokens once per id (the old Checkout product, an admin's token grant).
+   * `family` scopes it to one family's models (an admin's grant is DeepSeek's); left out, it
+   * serves any model, like the old top-ups. `created` says whether this call added it; the row as
+   * it stands comes back either way, so the same id called twice grants nothing new and answers
+   * with what was granted the first time.
+   */
+  async grantTopup(input: { id: string; tokens: number; createdAt: number; expiresAt: number; family?: Family }): Promise<{ created: boolean; tokens: number; used: number; expiresAt: number }> {
+    const created =
       this.ctx.storage.sql
-        .exec("INSERT INTO topups (id, tokens, used, created_at, expires_at) VALUES (?, ?, 0, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id", input.id, input.tokens, input.createdAt, input.expiresAt)
-        .toArray().length > 0
-    );
+        .exec("INSERT INTO topups (id, tokens, used, created_at, expires_at, family) VALUES (?, ?, 0, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id", input.id, input.tokens, input.createdAt, input.expiresAt, input.family ?? null)
+        .toArray().length > 0;
+    const row = this.ctx.storage.sql.exec<{ tokens: number; used: number; expires_at: number }>("SELECT tokens, used, expires_at FROM topups WHERE id = ?", input.id).toArray()[0];
+    return { created, tokens: row?.tokens ?? input.tokens, used: row?.used ?? 0, expiresAt: row?.expires_at ?? input.expiresAt };
+  }
+
+  /** The token top-ups (and grants) with tokens left, for the admin's view of one person. */
+  async tokenGrants(now: number): Promise<Array<{ id: string; family: Family | null; tokens: number; used: number; left: number; createdAt: number; expiresAt: number }>> {
+    return this.ctx.storage.sql
+      .exec<{ id: string; family: string | null; tokens: number; used: number; created_at: number; expires_at: number }>(
+        "SELECT id, family, tokens, used, created_at, expires_at FROM topups WHERE tokens > 0 AND expires_at > ? AND used < tokens ORDER BY expires_at, id",
+        now,
+      )
+      .toArray()
+      .map((row) => ({ id: row.id, family: (row.family as Family | null) ?? null, tokens: row.tokens, used: row.used, left: Math.max(0, row.tokens - row.used), createdAt: row.created_at, expiresAt: row.expires_at }));
+  }
+
+  /**
+   * Token top-up tokens `family` may spend at `now`: a scoped one (an admin's grant) serves only
+   * its family, in-flight holds taken off. `genericOnly`: just the old unscoped top-ups, for a
+   * family whose budget is zero (off), which a grant never serves (ENG-52).
+   */
+  #topupRoom(family: Family, now: number, genericOnly = false): number {
+    const sql = this.ctx.storage.sql;
+    const left = (
+      genericOnly
+        ? sql.exec<{ left: number | null }>("SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND family IS NULL AND expires_at > ? AND used < tokens", now)
+        : sql.exec<{ left: number | null }>("SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND (family IS NULL OR family = ?) AND expires_at > ? AND used < tokens", family, now)
+    ).toArray()[0]?.left ?? 0;
+    const reserved = sql.exec<{ total: number | null }>("SELECT SUM(amount) AS total FROM reservations WHERE source = 'topup' AND (pool = 'deepseek') = ?", family === "deepseek" ? 1 : 0).toArray()[0]?.total ?? 0;
+    return Math.max(0, left - reserved);
   }
 
   async setStatus(status: AccountStatus): Promise<boolean> {
@@ -1678,6 +1760,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const billing = this.#billing();
     const topups = sql.exec<{ left: number | null }>("SELECT SUM(tokens - used) AS left FROM topups WHERE expires_at > ?", now).toArray()[0]?.left ?? 0;
     const topupTokensLeft = Math.max(0, topups - reservedBy("topup"));
+    const topupTokensExpiresAt =
+      sql.exec<{ at: number | null }>("SELECT MIN(expires_at) AS at FROM topups WHERE tokens > 0 AND expires_at > ? AND used < tokens", now).toArray()[0]?.at ?? null;
     const topupUsdLeft = Math.max(0, Math.round((this.#creditLeft(now) - this.#inFlight("credit").usd) * 1e6) / 1e6);
     const topupUsdExpiresAt =
       sql.exec<{ at: number | null }>("SELECT MIN(expires_at) AS at FROM topups WHERE usd IS NOT NULL AND expires_at > ? AND used_usd < usd", now).toArray()[0]?.at ?? null;
@@ -1706,6 +1790,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       exists: row !== undefined,
       plan,
       topupTokensLeft,
+      topupTokensExpiresAt,
       topupUsdLeft,
       topupUsdExpiresAt,
       proPeriodEnd: billing.periodEnd,

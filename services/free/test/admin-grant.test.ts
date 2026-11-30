@@ -1,0 +1,210 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { parseAccountId } from "../src/accounts.js";
+import { DEFAULT_GRANT_DAYS, MAX_GRANT_REAL_TOKENS, parseTokenGrant, TOKEN_GRANT_USAGE } from "../src/grant.js";
+
+/**
+ * An admin's one-time token grant (ENG-95): POST /admin/people/:githubId/grant {id, realTokens,
+ * days}. Real tokens with caching applied are counted at the plan mix the way the Free plan's cap
+ * is (countedLimit), kept as a token top-up once per id, and spent after the person's own weekly
+ * allowance. Its whole point: it serves past the limits that would otherwise stop a burner, the
+ * Free plan's week and a paid plan's model meter. A family budget of zero is still off (ENG-52).
+ */
+
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+// One request of luminalUsage(4000, 10, 3800) counts 200 x 1 + 3800 x 0.02 + 10 = 286.
+// A 5,000 real-token week (95.5% caching applied) is 321 counted: the 3rd request is over.
+const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
+
+async function world(vars: Record<string, string> = {}): Promise<Service> {
+  const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...vars }, { userEmail: true, email: true });
+  service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+  return service;
+}
+
+const admin = async (service: Service): Promise<string> => (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+
+async function github(service: Service, user: { id: number; login: string; email?: string }) {
+  const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
+  assert.match(fragment, /^signin=/);
+  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+}
+
+async function freeAccount(service: Service, user: { id: number; login: string; email: string }) {
+  const response = await github(service, user);
+  assert.equal(response.status, 200, await response.clone().text());
+  const body = (await response.json()) as any;
+  const made = await service.request("POST", "/web/api-keys", { token: body.token, body: { name: "cc" }, headers: DL });
+  assert.equal(made.status, 201, await made.clone().text());
+  // A dl.new account's number is what the admin routes call :githubId (a Free account made by a GitHub sign-in has one).
+  const account = parseAccountId(body.account?.accountId);
+  assert.ok(account !== undefined, JSON.stringify(body.account));
+  return { token: body.token as string, key: ((await made.json()) as { key: string }).key, account };
+}
+
+const chat = (service: Service, key: string, model = MODEL) => service.request("POST", "/v1/chat/completions", { token: key, body: { model, messages: [{ role: "user", content: "hello" }] } });
+
+const grant = async (service: Service, token: string, githubId: number, body: Record<string, unknown>) => {
+  const response = await service.request("POST", `/admin/people/${githubId}/grant`, { token, body });
+  return { status: response.status, body: (await response.json()) as Record<string, any> };
+};
+
+const personView = async (service: Service, token: string, githubId: number) =>
+  (await (await service.request("GET", `/admin/people/${githubId}`, { token })).json()) as Record<string, any>;
+
+describe("an admin's one-time token grant: parsing", () => {
+  it("takes {id, realTokens, days?} in real tokens, and refuses the rest", () => {
+    assert.deepEqual(parseTokenGrant({ id: " eng95 ", realTokens: 1_000_000_000 }), { id: "eng95", realTokens: 1_000_000_000, days: DEFAULT_GRANT_DAYS });
+    assert.deepEqual(parseTokenGrant({ id: "t1", realTokens: 5, days: 90 }), { id: "t1", realTokens: 5, days: 90 });
+    for (const body of [
+      {},
+      { id: "", realTokens: 10 },
+      { id: "x".repeat(65), realTokens: 10 },
+      { id: "bad\nid", realTokens: 10 },
+      { id: "t1", realTokens: 0 },
+      { id: "t1", realTokens: 1.5 },
+      { id: "t1", realTokens: -10 },
+      { id: "t1", realTokens: MAX_GRANT_REAL_TOKENS + 1 },
+      { id: "t1", realTokens: "1000000" },
+      { id: "t1", realTokens: 10, days: 0 },
+      { id: "t1", realTokens: 10, days: 400 },
+      { id: "t1", realTokens: 10, days: 2.5 },
+    ]) {
+      assert.equal(parseTokenGrant(body as Record<string, unknown>), "invalid", JSON.stringify(body));
+    }
+    assert.match(TOKEN_GRANT_USAGE, /realTokens/);
+  });
+});
+
+describe("an admin's one-time token grant: a Free account past its week", () => {
+  it("serves past the Free plan's cap off the grant, shows it in the admin view, and is idempotent on id", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { key, account } = await freeAccount(service, { id: 8500, login: "burner", email: "burner@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const refused = await chat(service, key);
+    assert.equal(refused.status, 402);
+    assert.equal(((await refused.json()) as any).error.code, "free_plan_limit");
+
+    // 10,000 real tokens at the plan mix: 10,000 x 0.0641 = 641 counted.
+    const granted = await grant(service, adminToken, account, { id: "eng95-burner", realTokens: 10_000, days: 30 });
+    assert.equal(granted.status, 200);
+    assert.equal(granted.body.grant.tokens, 641);
+    assert.equal(granted.body.grant.realTokens, 10_000);
+    assert.equal(granted.body.grant.left, 641);
+    assert.equal(granted.body.grant.created, true);
+    assert.ok(Date.parse(granted.body.grant.expiresAt) > service.clock.now + 29 * 86_400_000);
+
+    // Over the week, but the grant serves: 286 counted comes off it, the week's meter stays as it was.
+    const served = await chat(service, key);
+    assert.equal(served.status, 200, await served.clone().text());
+    await service.settle();
+    const view = await personView(service, adminToken, account);
+    assert.equal(view.allowance.topups.tokensLeft, 641 - 286);
+    assert.ok(view.allowance.topups.tokensExpiresAt !== null);
+
+    // The same id again grants nothing: the row, what it has left, and when it expires.
+    const again = await grant(service, adminToken, account, { id: "eng95-burner", realTokens: 10_000, days: 30 });
+    assert.equal(again.status, 200);
+    assert.equal(again.body.grant.created, false);
+    assert.equal(again.body.grant.tokens, 641);
+    assert.equal(again.body.grant.left, 641 - 286);
+    assert.equal(again.body.grant.expiresAt, granted.body.grant.expiresAt);
+
+    // Two more requests: the second runs the grant out, the third is the Free plan's refusal again.
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const out = await chat(service, key);
+    assert.equal(out.status, 402);
+    assert.equal(((await out.json()) as any).error.code, "free_plan_limit");
+    // What is left is less than one request's minimum, so it is refused rather than overspent.
+    const left = (await personView(service, adminToken, account)).allowance.topups.tokensLeft;
+    assert.ok(left > 0 && left < 286, `grant left ${left}`);
+  });
+
+  it("refuses a grant with no person, or one past the limits", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await grant(service, adminToken, 999_999, { id: "nobody", realTokens: 1000 })).status, 404);
+    const { key, account } = await freeAccount(service, { id: 8510, login: "someone", email: "someone@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    assert.equal((await grant(service, adminToken, account, { id: "", realTokens: 1000 })).status, 400);
+    assert.equal((await grant(service, adminToken, account, { id: "t1", realTokens: 0 })).status, 400);
+    assert.equal((await grant(service, adminToken, account, { id: "t1", realTokens: 1000, days: 0 })).status, 400);
+    // Nothing was granted by the refusals.
+    assert.equal((await personView(service, adminToken, account)).allowance.topups.tokensLeft, 0);
+  });
+});
+
+describe("an admin's one-time token grant: a paid plan past a model's meter", () => {
+  it("serves the request off the grant without eating the plan's week", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS });
+    const adminToken = await admin(service);
+    const token = (await service.signIn({ id: 8600, login: "paying" })).access_token;
+    await service.account(8600).applySubscription({ subscriptionId: "sub_8600", state: "active", periodEnd: service.clock.now + 60 * 86_400_000, eventAt: 1 });
+    assert.equal(await service.account(8600).setPlanTier("starter"), true);
+    service.setLuminal(() => completion(luminalUsage(4_000_000, 10, 3_800_000)));
+    const paidChat = (model = MODEL) => service.request("POST", "/v1/chat/completions", { token, body: { model, messages: [{ role: "user", content: "hello" }] } });
+    assert.equal((await paidChat()).status, 200);
+    await service.settle();
+    service.setLuminal(() => completion(luminalUsage(4_000_000, 10)));
+    assert.equal((await paidChat()).status, 200);
+    await service.settle();
+    const refused = await paidChat();
+    assert.equal(refused.status, 402);
+    assert.equal(((await refused.json()) as any).error.code, "plan_limit");
+    const before = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
+    const countedBefore = before.models.find((model: Record<string, unknown>) => model.model === MODEL).countedUsed;
+
+    assert.equal((await grant(service, adminToken, 8600, { id: "eng95-paying", realTokens: 20_000 })).body.grant.tokens, 1_282);
+    // A request of 286 counted: the grant pays it, the plan's week stays where the cap put it.
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const served = await paidChat();
+    assert.equal(served.status, 200, await served.clone().text());
+    await service.settle();
+    const after = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
+    assert.equal(after.models.find((model: Record<string, unknown>) => model.model === MODEL).countedUsed, countedBefore, "the plan's week is untouched");
+    assert.equal((await personView(service, adminToken, 8600)).allowance.topups.tokensLeft, 1_282 - 286);
+  });
+});
+
+describe("an admin's one-time token grant: a family budget of zero stays off (ENG-52)", () => {
+  it("refuses a DeepSeek request on a zero DeepSeek budget even with a grant", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", PER_PERSON_WEEKLY_USD_CAP: "8", DEEPSEEK_WEEKLY_USD_CAP: "0" });
+    const adminToken = await admin(service);
+    const token = (await service.signIn({ id: 8700, login: "zerobudget" })).access_token;
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const refusedBefore = await chat(service, token);
+    assert.notEqual(refusedBefore.status, 200);
+    assert.equal((await grant(service, adminToken, 8700, { id: "eng95-zero", realTokens: 1_000_000 })).status, 200);
+    const refused = await chat(service, token);
+    assert.notEqual(refused.status, 200, "a zero family budget means off, never a granted request");
+    const body = (await refused.json()) as any;
+    assert.ok(["quota_exceeded", "gpt_limit", "pro_required", "plan_limit"].includes(body.error.code), body.error.code);
+  });
+
+  it("and a grant expires: past its days it serves nothing", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { key, account } = await freeAccount(service, { id: 8710, login: "expiring", email: "expiring@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    assert.equal((await grant(service, adminToken, account, { id: "eng95-expiring", realTokens: 10_000, days: 1 })).status, 200);
+    assert.equal((await chat(service, key)).status, 200, "inside the day it serves");
+    await service.settle();
+    service.clock.now += 2 * 86_400_000; // past the grant, same week
+    const refused = await chat(service, key);
+    assert.equal(refused.status, 402);
+    assert.equal(((await refused.json()) as any).error.code, "free_plan_limit");
+  });
+});
