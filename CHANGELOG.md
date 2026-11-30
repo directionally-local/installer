@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.58.0](https://github.com/directionally-local/installer/compare/v0.57.0...v0.58.0) (2026-11-30)
+
+
+### Features
+
+* **free:** admin one-time token grant that serves past plan limits (ENG-95) ([#532](https://github.com/directionally-local/installer/issues/532)) ([9b6f2b0](https://github.com/directionally-local/installer/commit/9b6f2b0edb62ac35c619162daa652a442bda6993))
+* **free:** auto top-up notice names the configured amount (ENG-104) ([#534](https://github.com/directionally-local/installer/issues/534)) ([2222e22](https://github.com/directionally-local/installer/commit/2222e22e7f460950e02b7a2c9fc0ca2e1dceaab1))
+* **free:** automatic +50M top-up at a Free account's weekly cap (ENG-104) ([#533](https://github.com/directionally-local/installer/issues/533)) ([977e5b8](https://github.com/directionally-local/installer/commit/977e5b808bf516b1f9e95c5c96faa937b4b4dda1))
+* **free:** day-0 tips email from Nicole an hour after signup ([#531](https://github.com/directionally-local/installer/issues/531)) ([6977080](https://github.com/directionally-local/installer/commit/6977080f3a6cd36840a03443a7c095bbf5f49eab))
+* **free:** internal service accounts, protected from reset/delete ([#528](https://github.com/directionally-local/installer/issues/528)) ([4f9a725](https://github.com/directionally-local/installer/commit/4f9a725ce1ba24aa4126beaed40353171dd33e0f))
+* **free:** referral reward pays both sides on the first request (ENG-99) ([#537](https://github.com/directionally-local/installer/issues/537)) ([2f3c5c9](https://github.com/directionally-local/installer/commit/2f3c5c93a448507a06a89d54ba5dd45f885549fe))
+* **free:** sina's own welcome email for new paid and free accounts (ENG-89) ([#536](https://github.com/directionally-local/installer/issues/536)) ([d521561](https://github.com/directionally-local/installer/commit/d52156146e717e9b42f45c1454f7c26eb05774cf))
+
+
+### Bug Fixes
+
+* **free:** delete agent picks and agent requests with the account (ENG-84) ([#535](https://github.com/directionally-local/installer/issues/535)) ([6e8fbcf](https://github.com/directionally-local/installer/commit/6e8fbcf71937c1020b6f1e0eccf85baf9643a37e))
+* **free:** internal accounts get their own per-account rate limit, no per-key limit ([#530](https://github.com/directionally-local/installer/issues/530)) ([78e4d3b](https://github.com/directionally-local/installer/commit/78e4d3bdcb3e65f3aad2f1f738d70579ff3ab8f8))
+
 ## [0.57.0](https://github.com/directionally-local/installer/compare/v0.56.0...v0.57.0) (2026-11-30)
 
 
