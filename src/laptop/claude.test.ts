@@ -466,7 +466,7 @@ describe("claudeEnv", () => {
     assert.deepEqual(new Set([env.ANTHROPIC_DEFAULT_OPUS_MODEL, env.ANTHROPIC_DEFAULT_SONNET_MODEL, env.ANTHROPIC_DEFAULT_HAIKU_MODEL, env.ANTHROPIC_DEFAULT_FABLE_MODEL]), new Set([CLAUDE_MODEL]), "every row is the same DeepSeek model");
   });
 
-  it("on Starter: the four rows stay named plainly, as before (only Free is collapsed)", () => {
+  it("on Starter: the four rows stay named plainly and say the same model on every row", () => {
     const { env } = claudeEnv({}, { origin: ORIGIN, key: KEY, models: FREE_TIER_MODELS, plan: "starter" });
     assert.deepEqual(role(env), {
       model: CLAUDE_MODEL,
@@ -478,7 +478,7 @@ describe("claudeEnv", () => {
       small: CLAUDE_MODEL,
       subagents: CLAUDE_MODEL,
     });
-    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION, "On your dl plan · Sonnet: the same DeepSeek model on every Free row");
+    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION, "On your dl plan · Sonnet: the same DeepSeek model on every row", "a paying Starter user never reads Free");
   });
 
   it("dl claude on a dl key reads the key's /v1/models: a Plus key gets Kimi as Opus and the line, a failed lookup DeepSeek only", async () => {

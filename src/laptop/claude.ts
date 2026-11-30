@@ -33,6 +33,8 @@ import { hasKimi, KIMI_MODEL, planModelLabel, planModelsLine } from "./plan-mode
 export const CLAUDE_MODEL = "deepseek/deepseek-v4.1-flash-1017";
 /** On a plan with Kimi (its id in the key's /v1/models), Claude Code's Opus is Kimi K3.1. */
 export const CLAUDE_OPUS_KIMI = KIMI_MODEL;
+/** How a collapsed row is named: the model it repeats, after this prefix ("Same as Opus: dl / …"). */
+export const SAME_AS_OPUS_PREFIX = "Same as Opus: ";
 /** The models' real context window (DeepSeek V4.1 Flash and Kimi K3.1: 1M), declared to Claude Code, which doesn't know them. */
 export const CLAUDE_CONTEXT_WINDOW = 1_048_576;
 export const HARNESS = "claude-code" as const;
@@ -116,19 +118,19 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
   const plan = input.plan ?? null;
   const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
   const kimiLabel = planModelLabel({ id: CLAUDE_OPUS_KIMI }, plan);
-  // On the Free plan every row is the same DeepSeek model, and Claude Code keeps its four family
-  // rows (its duplicate check uses the role alias, not the model id). Name the Opus row and mark
-  // Sonnet, Haiku and Fable as the same model, so /model doesn't read as four copies of one row.
-  // Starter and the paid plans keep their rows as they were.
+  // On a plan without Kimi every row is the same DeepSeek model, and Claude Code keeps its four
+  // family rows (its duplicate check uses the role alias, not the model id). On Free, name the
+  // Opus row and mark Sonnet, Haiku and Fable as the same model, so /model doesn't read as four
+  // copies of one row. Starter keeps its four plain names and says the same model on every row.
   const free = !plan || plan.toLowerCase() === "free";
-  const sameOnFree = (role: string) => `On your dl plan · ${role}: the same DeepSeek model on every Free row`;
+  const sameModel = (role: string) => `On your dl plan · ${role}: the same DeepSeek model on every row`;
   /** A DeepSeek family row's picker name and note: collapsed on Free, role-named on Starter. */
   const deepseekRow = (role: "Opus" | "Sonnet" | "Haiku" | "Fable", paidNote: string) => {
     if (kimi) return { name: deepseek, note: paidNote };
-    if (!free) return { name: deepseek, note: sameOnFree(role) };
+    if (!free) return { name: deepseek, note: sameModel(role) };
     return role === "Opus"
       ? { name: deepseek, note: "On your dl plan · Opus: DeepSeek V4.1 Flash, the only model on Free" }
-      : { name: `Same as Opus: ${deepseek}`, note: "Same as Opus: DeepSeek V4.1 Flash" };
+      : { name: `${SAME_AS_OPUS_PREFIX}${deepseek}`, note: `${SAME_AS_OPUS_PREFIX}DeepSeek V4.1 Flash` };
   };
   const opusRow = deepseekRow("Opus", "On your dl plan · Opus: Kimi K3.1, the stronger model, with a smaller weekly limit");
   const sonnetRow = deepseekRow("Sonnet", "On your dl plan · Sonnet: DeepSeek V4.1 Flash, with the larger weekly limit");
