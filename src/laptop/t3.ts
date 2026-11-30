@@ -2,7 +2,7 @@ import { constants as fsConstants } from "node:fs";
 import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { claudeEnv, claudeModelsLine, CLAUDE_MODEL, CLAUDE_OPUS_KIMI } from "./claude.js";
+import { claudeEnv, claudeModelsLine, CLAUDE_MODEL, CLAUDE_OPUS_KIMI, SAME_AS_OPUS_PREFIX } from "./claude.js";
 import { claudeSettingsRefusal } from "./claude-settings.js";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { freeTierModels, opencodeEnv, PROVIDER_ID, DEFAULT_MODEL, FREE_TIER_MODELS, type FreeTierModel } from "./opencode.js";
@@ -103,22 +103,29 @@ export function t3SettingsPath(env: Env): string {
   return join(env.HOME || homedir(), ".t3", "userdata", "settings.json");
 }
 
-/** The `customModels` entries that name dl's models in T3 Code's Claude picker. */
+/**
+ * The `customModels` entries that name dl's models in T3 Code's Claude picker. T3 Code shows all
+ * four Claude rows and can't collapse them, so on Free (one DeepSeek model) the Opus row carries
+ * the name and the other three say they are the same model, as `dl claude` does on Free. Starter
+ * names all four plainly; Plus and Max name Kimi on Opus.
+ */
 export function t3ClaudeCustomModels(models: readonly FreeTierModel[] = FREE_TIER_MODELS, plan: string | null = null): Array<{ slug: string; name: string }> {
   const kimi = hasKimi(models);
-  return T3_CLAUDE_MODELS.map(({ slug, kind }) => ({
+  const free = !kimi && (!plan || plan.toLowerCase() === "free");
+  const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
+  return T3_CLAUDE_MODELS.map(({ slug, kind }, index) => ({
     slug,
-    name: planModelLabel({ id: kind === "opus" && kimi ? CLAUDE_OPUS_KIMI : CLAUDE_MODEL }, plan),
+    name: index > 0 && free ? `${SAME_AS_OPUS_PREFIX}${deepseek}` : planModelLabel({ id: kind === "opus" && kimi ? CLAUDE_OPUS_KIMI : CLAUDE_MODEL }, plan),
   }));
 }
 
-/** Whether an entry is one dl wrote: a T3 Claude slug named "dl / …". */
+/** Whether an entry is one dl wrote: a T3 Claude slug named "dl / …" or "Same as Opus: dl / …". */
 function isDlCustomModel(entry: unknown): boolean {
   return (
     isObject(entry) &&
     typeof entry.slug === "string" &&
     typeof entry.name === "string" &&
-    entry.name.startsWith("dl / ") &&
+    (entry.name.startsWith("dl / ") || entry.name.startsWith(`${SAME_AS_OPUS_PREFIX}dl / `)) &&
     T3_CLAUDE_MODELS.some((model) => model.slug === entry.slug)
   );
 }

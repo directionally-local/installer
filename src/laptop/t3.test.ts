@@ -18,9 +18,9 @@ const IDS = { "claude-code": "cccccccccccc", opencode: "oooooooooooo" } as const
 const KEYS = { "claude-code": CLAUDE_KEY, opencode: OPENCODE_KEY } as const;
 const FREE_NAMES = [
   { slug: "claude-opus-5-5", name: "dl / DeepSeek V4.1 Flash (Free)" },
-  { slug: "claude-sonnet-5-5", name: "dl / DeepSeek V4.1 Flash (Free)" },
-  { slug: "claude-fable-5-2", name: "dl / DeepSeek V4.1 Flash (Free)" },
-  { slug: "claude-haiku-5-5", name: "dl / DeepSeek V4.1 Flash (Free)" },
+  { slug: "claude-sonnet-5-5", name: "Same as Opus: dl / DeepSeek V4.1 Flash (Free)" },
+  { slug: "claude-fable-5-2", name: "Same as Opus: dl / DeepSeek V4.1 Flash (Free)" },
+  { slug: "claude-haiku-5-5", name: "Same as Opus: dl / DeepSeek V4.1 Flash (Free)" },
 ];
 const claudeInstance = (customModels: unknown) => ({ driver: "claudeAgent", config: { customModels } });
 const runOf = (run: T3SettingsRun | { error: string }): T3SettingsRun => {
@@ -381,12 +381,27 @@ describe("dl t3 turns on T3 Code's OpenCode", () => {
     assert.equal(restored.providerInstances.claudeAgent.config.homePath, "/x");
   });
 
+  it("names the four Claude rows plainly on Starter, where there is one DeepSeek model too", async () => {
+    const dir = join(HOME, "starter-custom");
+    await mkdir(dir, { recursive: true });
+    const path = join(dir, "settings.json");
+    const run = runOf(await enableT3OpenCode(path, { allow: async () => true, models: FREE_TIER_MODELS, plan: "starter" }));
+    assert.deepEqual(run.result, "enabled");
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).providerInstances.claudeAgent.config.customModels, [
+      { slug: "claude-opus-5-5", name: "dl / DeepSeek V4.1 Flash (Starter)" },
+      { slug: "claude-sonnet-5-5", name: "dl / DeepSeek V4.1 Flash (Starter)" },
+      { slug: "claude-fable-5-2", name: "dl / DeepSeek V4.1 Flash (Starter)" },
+      { slug: "claude-haiku-5-5", name: "dl / DeepSeek V4.1 Flash (Starter)" },
+    ], "no Free wording and no Same as Opus on a paying plan");
+    await run.cleanup!();
+  });
+
   it("removes dl entries a crashed run left before naming them for this run", async () => {
     const dir = join(HOME, "crash");
     await mkdir(dir, { recursive: true });
     const path = join(dir, "settings.json");
     const mine = "my-model";
-    const leftover = { slug: "claude-sonnet-5-5", name: "dl / DeepSeek V4.1 Flash (Free)" };
+    const leftover = { slug: "claude-sonnet-5-5", name: "Same as Opus: dl / DeepSeek V4.1 Flash (Free)" };
     await writeFile(path, JSON.stringify({ providerInstances: { opencode: { driver: "opencode", enabled: true }, claudeAgent: { driver: "claudeAgent", config: { customModels: [mine, leftover] } } } }));
     const run = runOf(await enableT3OpenCode(path));
     assert.deepEqual(run.result, "named");
