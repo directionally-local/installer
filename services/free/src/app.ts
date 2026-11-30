@@ -251,6 +251,9 @@ const perMinute = (n: number): Limit => ({ capacity: n, perHour: n * 60 });
 // and invite attempts stay tight.
 const LIMITS = {
   apiPerson: perMinute(60),
+  // An internal service account (internal-accounts.ts) is one account for many machine callers
+  // (every team.dl.new team plus Aaron): its own per-person limit, and no per-key limit.
+  apiInternal: perMinute(600),
   apiIp: perMinute(600),
   deviceCodeIp: { capacity: 60, perHour: 60 },
   // The browser steps on a user code (/device?user_code=, /device/authorize, /device/deny):
@@ -2706,9 +2709,9 @@ async function deviceDeny(c: Ctx): Promise<Response> {
 
 // ─── Account, models, events ────────────────────────────────────────────────
 
-async function apiGuard(c: Ctx, identity: Identity, headers: () => Promise<Record<string, string>> = async () => ({})): Promise<Response | undefined> {
+async function apiGuard(c: Ctx, identity: Identity, headers: () => Promise<Record<string, string>> = async () => ({}), internal = false): Promise<Response | undefined> {
   const retry =
-    (await limited(c, `api:gh:${identity.githubId}`, LIMITS.apiPerson)) ?? (await limited(c, `api:ip:${c.ipNet}`, LIMITS.apiIp));
+    (await limited(c, `api:gh:${identity.githubId}`, internal ? LIMITS.apiInternal : LIMITS.apiPerson)) ?? (await limited(c, `api:ip:${c.ipNet}`, LIMITS.apiIp));
   return retry === undefined ? undefined : rateLimited(retry, await headers());
 }
 
@@ -4158,7 +4161,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // An internal service account (internal-accounts.ts): no weekly cap. `unmetered` stands in for
   // `isAdmin` wherever a plan, a meter, the trial, the queue, the allocator, a provider ration or
   // the free tier's caps are decided, and its requests count as admin spend (never the free caps').
-  // It isn't an admin: every other guard (moderation, the GPT-6 gates, rate limits) still applies.
+  // It isn't an admin: every other guard (moderation, the GPT-6 gates) still applies; its rate
+  // limit is LIMITS.apiInternal per account (no per-key limit), as many callers share it.
   const internal = gate.person?.internal === true;
   const unmetered = isAdmin || internal;
   // Another coding agent launched by dl (`dl claude`, `dl opencode`): the kill switch, then its share of
@@ -4190,7 +4194,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const link = linkFor(gate.config, gate.person);
   const headers = async () => quotaHeaders(await person.allowance(c.now(), limits));
 
-  const guarded = await apiGuard(c, identity, headers);
+  const guarded = await apiGuard(c, identity, headers, internal);
   if (guarded) return guarded;
   // Paid plans (plans.ts): the tier, the fallback setting and this week's meters. Admins skip
   // plans; a non-paying account past `freeEndsAt` is refused (the end of free tokens), unless
@@ -4244,7 +4248,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
     freeMeter = { limit, counted };
   }
-  if (tool && identity.keyId) {
+  if (tool && identity.keyId && !internal) {
     const retry = await limited(c, `api:key:${identity.githubId}:${identity.keyId}`, perMinute(Math.max(1, gate.config.toolKeyRequestsPerMinute)));
     if (retry !== undefined) return rateLimited(retry, await headers());
   }
