@@ -85,10 +85,13 @@ export function autoTopupCounted(config: Pick<FreePlanSettingsConfig, "autoTopup
 }
 
 /**
- * What a Free account sees when the automatic top-up serves the request that hit its cap. Shown
- * in the tool through withNotices, the same way the 80%/100% lines are.
+ * What a Free account sees when the automatic top-up serves the request that hit its cap, in the
+ * configured amount (real tokens, shown as the plan numbers are: "50M"). Shown in the tool through
+ * withNotices, the same way the 80%/100% lines are.
  */
-export const FREE_PLAN_AUTO_TOPUP_NOTICE = "You hit this week's limit, so here's +50M tokens on us. Keep going.";
+export function autoTopupNotice(realTokens: number): string {
+  return `You hit this week's limit, so here's +${exact(realTokens)} tokens on us. Keep going.`;
+}
 
 /** Counted tokens used as real tokens at the plan mix, scaled to the week's real cap. */
 export function freePlanRealUsed(counted: number, limit: number, realLimit: number): number {
