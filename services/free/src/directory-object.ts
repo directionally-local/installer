@@ -225,8 +225,12 @@ export interface PersonRow {
   email_stop: number;
 }
 
-/** User emails exempt from the one-a-day rule: answers people wait for, and what their plan or trial does next. */
-const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100"];
+/**
+ * User emails exempt from the one-a-day rule: answers people wait for, and what their plan or
+ * trial does next. tips_d0 too: the day-0 welcome (or paid welcome) goes the same day, and the
+ * tips email comes an hour in whatever went before it.
+ */
+const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "tips_d0"];
 
 export interface RequestRecord {
   githubId: number;
@@ -2115,6 +2119,32 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * The accounts the 10-minute tick may send tips_d0 to: dl.new accounts (account numbers from
+   * PAID_ACCOUNT_BASE) made between `from` and `to` (people.admitted_at), active, with an email,
+   * not stopped, not an internal service account, and with no tips_d0 row yet or one failed
+   * attempt left (`retry`). claimUserEmail checks the rest (admins, one a day, the budget).
+   */
+  async tipsCandidates(input: { from: number; to: number }): Promise<Array<{ githubId: number; retry: boolean }>> {
+    return this.ctx.storage.sql
+      .exec<{ github_id: number; email_status: string | null }>(
+        `SELECT p.github_id, e.status AS email_status
+           FROM people p
+           LEFT JOIN user_emails e ON e.github_id = p.github_id AND e.kind = 'tips_d0' AND e.period = ''
+          WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
+            AND p.github_id >= ?
+            AND p.admitted_at > ? AND p.admitted_at <= ?
+            AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+            AND (e.status IS NULL OR (e.status = 'failed' AND e.attempts < 2))
+          ORDER BY p.github_id`,
+        PAID_ACCOUNT_BASE,
+        input.from,
+        input.to,
+      )
+      .toArray()
+      .map((row) => ({ githubId: row.github_id, retry: row.email_status === "failed" }));
+  }
+
+  /**
    * Who the daily run may email: failed sends to try once more (week_80 only within its week),
    * people admitted 24 to 72 hours ago with no request (not still waiting in the queue: they
    * can't use free tokens yet), and people with requests on 2 or more UTC days and none in the
@@ -2133,7 +2163,8 @@ export class DirectoryObject extends DurableObject {
       .exec<{ github_id: number; kind: UserEmailKind; period: string }>(
         // Broadcasts are retried only by the owner calling the endpoint again.
         // The weekly ones (week_80, weekly_reset) only within their own week; plan_80 never (its numbers were the request's).
-        "SELECT github_id, kind, period FROM user_emails WHERE status = 'failed' AND attempts < 2 AND kind NOT IN ('broadcast', 'plan_80', 'welcome_trial_card', 'welcome_trial_nocard', 'trial_card_80', 'trial_converted') AND (kind NOT IN ('week_80', 'weekly_reset') OR period = ?) ORDER BY claimed_at",
+        // tips_d0 retries inside its own window in the 10-minute tick (tipsCandidates), where its plan line is rebuilt.
+        "SELECT github_id, kind, period FROM user_emails WHERE status = 'failed' AND attempts < 2 AND kind NOT IN ('broadcast', 'plan_80', 'welcome_trial_card', 'welcome_trial_nocard', 'trial_card_80', 'trial_converted', 'tips_d0') AND (kind NOT IN ('week_80', 'weekly_reset') OR period = ?) ORDER BY claimed_at",
         week,
       )
       .toArray()

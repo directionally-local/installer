@@ -81,6 +81,7 @@ describe("emails to users: the copy", () => {
         planWelcome: { plan: "dl.new Starter", limits: "- DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)", bonus: "", promo: " Your first month was 50% off. It renews at $7/mo." },
         planReset: { tokens: "~62M", plan: "dl.new Starter", models: "- DeepSeek V4.1 Flash", cachedpct: "2%", sessions: "3", failovers: "0" },
         trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "- DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" },
+        tips: { planline: "your free plan has 10M tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week." },
       });
       assert.match(rendered.body, /\n\ndon't want these\? https:\/\/free\.directionallylocal\.com\/email\/stop\?u=1&t=x\n$/);
       assert.doesNotMatch(rendered.body, /\{\w+\}/, `${kind} has a placeholder left`);

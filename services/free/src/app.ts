@@ -148,8 +148,10 @@ import {
   type UserEmailStore,
   type UserEmailTransport,
   type WeeklyResetSkip,
+  TIPS_AFTER_MS,
+  TIPS_WINDOW_MS,
 } from "./user-email-send.js";
-import { renderUserEmail, resetsText, USER_EMAILS, type PlanWarningValues, type PlanWelcomeValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, tipsPlanLine, USER_EMAILS, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -513,6 +515,13 @@ export function createHandler(options: HandlerOptions = {}): {
           if (weeklyResetWindow(at, "tick")) await scheduledPlanReset(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, at, emailGapMs, "tick");
         } catch (error) {
           console.error("user emails (plan_reset): run failed", error instanceof Error ? error.name : "error");
+        }
+        // Every tick: Nicole's day-0 tips email to new dl.new accounts an hour in (the window
+        // in tipsCandidates picks who is due; the claim keeps it to once per person).
+        try {
+          await scheduledTips(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
+        } catch (error) {
+          console.error("user emails (tips_d0): run failed", error instanceof Error ? error.name : "error");
         }
         return;
       }
@@ -1823,6 +1832,58 @@ async function scheduledPlanReset(env: Env, envConfig: FreeConfig, fetcher: Fetc
     after = page.last;
   }
   logUserEmails("plan_reset", outcomes);
+}
+
+/**
+ * The plan a dl.new account is on at send time, for tips_d0: its paid plan ("starter", "plus",
+ * "max"), "free" on the Free plan, or undefined when it is on neither (it gets no plan line).
+ */
+async function tipsPlan(env: Env, githubId: number, now: number): Promise<TipsPlan | undefined> {
+  const state = await env.ACCOUNT.getByName(accountObjectName(githubId)).planState(now, []);
+  if (state.tier !== "none") return state.tier;
+  return state.freePlan ? "free" : undefined;
+}
+
+/**
+ * The D0 +1h tips email (tips_d0, user-emails.ts): from every 10-minute tick, to dl.new accounts
+ * made 60 to 240 minutes ago (tipsCandidates), once per person, with the plan line of the plan
+ * the account is on now: a paid account never reads the Free line. It goes through
+ * deliverUserEmail, so the claim in `user_emails` records who got it and when, and a failure is
+ * retried on a later tick while the account is still in the window. Not held by the one-a-day
+ * rule (ANY_DAY_KINDS): the day-0 welcome goes the same day. Needs `userEmails` and
+ * `onboardingTips` on.
+ */
+async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
+  const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
+  if (!transport) return;
+  const store = env.DIRECTORY.getByName("directory");
+  const config = applyOverrides(envConfig, await store.overrides());
+  if (!userEmailsOn(config, transport) || !config.onboardingTips) return;
+  const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
+  const candidates = await store.tipsCandidates({ from: now - TIPS_WINDOW_MS, to: now - TIPS_AFTER_MS });
+  if (candidates.length === 0) return;
+  const key = await unsubscribeKey(config);
+  const outcomes: Array<"sent" | "failed" | "skipped"> = [];
+  for (const candidate of candidates.slice(0, config.userEmailsDailyMax)) {
+    const plan = await tipsPlan(env, candidate.githubId, now);
+    if (plan === undefined) continue;
+    const outcome = await deliverUserEmail({
+      store: store as unknown as UserEmailStore,
+      routes,
+      config,
+      unsubscribeKey: key,
+      base: config.publicUrl ?? EMAIL_STOP_BASE,
+      kind: "tips_d0",
+      githubId: candidate.githubId,
+      period: "",
+      now,
+      ...(candidate.retry ? { retry: true } : {}),
+      tips: { planline: tipsPlanLine(plan, config) },
+    });
+    outcomes.push(outcome);
+    if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
+  }
+  logUserEmails("tips_d0", outcomes);
 }
 
 /**

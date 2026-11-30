@@ -308,6 +308,12 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   weeklyResetEmail: boolean;
   /**
+   * Nicole's day-0 tips email (tips_d0, user-email-send.ts) on or off (ONBOARDING_TIPS, default
+   * off); also a runtime setting. Goes to new dl.new accounts an hour in; `userEmails` off stops
+   * it too.
+   */
+  onboardingTips: boolean;
+  /**
    * Whether a trusted proxy in front sets `x-forwarded-for` (TRUST_X_FORWARDED_FOR, default off).
    * Off, only `cf-connecting-ip` names the client; on, without it, the header's last address (the
    * one the proxy saw) does. Without such a proxy the client writes the header itself, so every
@@ -792,6 +798,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     userEmails: flag(env.USER_EMAILS, true, "USER_EMAILS"),
     userEmailsToAdmins: flag(env.USER_EMAILS_TO_ADMINS, false, "USER_EMAILS_TO_ADMINS"),
     weeklyResetEmail: flag(env.WEEKLY_RESET_EMAIL, true, "WEEKLY_RESET_EMAIL"),
+    onboardingTips: flag(env.ONBOARDING_TIPS, false, "ONBOARDING_TIPS"),
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),
     dlOnly: flag(env.DL_ONLY, DEFAULTS.dlOnly, "DL_ONLY"),
     allowOtherHarnesses: flag(env.ALLOW_OTHER_HARNESSES, DEFAULTS.allowOtherHarnesses, "ALLOW_OTHER_HARNESSES"),
