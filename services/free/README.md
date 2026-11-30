@@ -2310,6 +2310,20 @@ values from being used for another, and leave room to give one purpose a key of 
   so far); run it again to finish. Same guards otherwise (`login_mismatch`, `is_admin`, 404 for
   nobody). The config log gets `person_reset:<id>:<login>`. Answers `{reset: true, githubId,
   login, stripe: {subscriptionsCanceled, refunds, refundedCents, customersDeleted}, removed}`.
+  Delete and reset both refuse an internal service account first, before any Stripe or data work:
+  409 `internal_account` (with `accounts`), whatever `confirmLogin` says.
+- **Admin, internal service accounts:** `POST /admin/internal-accounts {"name": "<1 to 64 characters>"}`
+  (`src/internal-accounts.ts`), for dl's own services (a hosted product's service key, an internal
+  agent). Idempotent by name. The first call makes a dl.new account tied to no GitHub, Google or
+  Stripe customer (people row admitted by an admin, Full, no email) and one tool key (`dl_sk_`,
+  for `/v1` and `/anthropic`): 201 `{created: true, account: {githubId, accountId, login, name,
+  createdAt}, key, keyInfo}`, the key shown only here and never logged. Later calls: 200
+  `{created: false, account, key: null, keys}` (a call that finds the account without a key
+  makes it: 201 with `created: false`). An internal account has no weekly cap (no plan meter,
+  weekly pools, dollar budgets, trial, queue, allocator or provider rations), its key ignores the
+  `toolKeys` switch, its requests count as admin spend (never the free tier's caps), and it
+  isn't refused as an account-pooling router. Moderation, the GPT-6 gates and the rate limits
+  apply as to anyone.
 - **Server keys:** long-lived, named and revocable keys for a server that runs agents
   unattended. All three endpoints need a signed-in access token; a server key can't call them.
 

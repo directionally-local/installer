@@ -11,7 +11,8 @@ import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLimitMessage, toolName } from "./tool-keys.js";
 import type { AuthObject, Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
-import { accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, parseApiKey, parseAutopilotKey } from "./accounts.js";
+import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, parseApiKey, parseAutopilotKey } from "./accounts.js";
+import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { applyPlanEvent, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
@@ -4154,6 +4155,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   c.callerId = identity.githubId;
   const gate = await runtime(c);
   if (gate.person?.blocked) return blockedError();
+  // An internal service account (internal-accounts.ts): no weekly cap. `unmetered` stands in for
+  // `isAdmin` wherever a plan, a meter, the trial, the queue, the allocator, a provider ration or
+  // the free tier's caps are decided, and its requests count as admin spend (never the free caps').
+  // It isn't an admin: every other guard (moderation, the GPT-6 gates, rate limits) still applies.
+  const internal = gate.person?.internal === true;
+  const unmetered = isAdmin || internal;
   // Another coding agent launched by dl (`dl claude`, `dl opencode`): the kill switch, then its share of
   // the allowance (`otherHarnessShare`, 1 by default, applied to the limits below). Admins too: it's a switch.
   const harness = identity.via === "harness" ? identity.harness : undefined;
@@ -4166,19 +4173,20 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // A Starter or basic account is re-checked once a week from its public profile, and promoted
   // if it now qualifies. The one move down: a basic account the creation-batch check now flags
   // goes to Starter with no free tokens (directory-object.ts recheckLevel).
-  if (gate.person && (gate.person.level === "starter" || gate.person.level === "basic") && !isAdmin) {
+  if (gate.person && (gate.person.level === "starter" || gate.person.level === "basic") && !unmetered) {
     const changed = await recheckStarter(c, identity, gate.config);
     if (changed) gate.person.level = changed;
     if (changed === "starter") gate.person.batchFlagged = true;
   }
   const level = servedLevel(gate.person?.level ?? "full", gate.config);
   const batchFlagged = gate.person?.batchFlagged === true;
-  const trial = onTrial(gate.config, identity.githubId, gate.person?.admittedAt);
-  const baseLimits = limitsFor(gate.config, gate.person?.bonusTokens, level, batchFlagged, trial, gate.person?.trialBonusTokens);
+  const trial = !internal && onTrial(gate.config, identity.githubId, gate.person?.admittedAt);
+  const levelLimits = limitsFor(gate.config, gate.person?.bonusTokens, level, batchFlagged, trial, gate.person?.trialBonusTokens);
+  const baseLimits: Limits = internal ? { ...levelLimits, unmetered: true } : levelLimits;
   // The token allocator (allocator.ts): the start grant, the step reached and this week's grace.
   let fullLimits = allocated(gate.config, baseLimits, identity.githubId, gate.person, c.now());
   let limits: Limits = agent ? { ...fullLimits, harnessShare: gate.config.otherHarnessShare } : fullLimits;
-  const allocatorOn = gate.config.allocator === "on" && !isAdmin && !trial && gate.person !== undefined && !gate.person.blocked;
+  const allocatorOn = gate.config.allocator === "on" && !unmetered && !trial && gate.person !== undefined && !gate.person.blocked;
   const link = linkFor(gate.config, gate.person);
   const headers = async () => quotaHeaders(await person.allowance(c.now(), limits));
 
@@ -4187,7 +4195,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // Paid plans (plans.ts): the tier, the fallback setting and this week's meters. Admins skip
   // plans; a non-paying account past `freeEndsAt` is refused (the end of free tokens), unless
   // it is on the `freeForever` list (its free allowance and level go on as before).
-  let planState: PlanState | undefined = isAdmin ? undefined : await person.planState(c.now(), PLAN_METER_MODELS);
+  let planState: PlanState | undefined = unmetered ? undefined : await person.planState(c.now(), PLAN_METER_MODELS);
   let paidPlan = gate.config.paidPlans && planState && planState.tier !== "none" ? planState.tier : undefined;
   // A free trial (trials.ts): DeepSeek only, held to the trial's counted tokens. A used no-card
   // trial is refused; a used card trial starts its plan in Stripe now (the first real charge).
@@ -4203,12 +4211,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // dl.new's Free plan (free-plan.ts): no plan, on Free, and the switch on. With the switch off a
   // Free account is refused below like any account without a plan.
-  let onFree = !isAdmin && !trialMeter && planState !== undefined && planState.tier === "none" && planState.freePlan && freePlanOn(gate.config);
+  let onFree = !unmetered && !trialMeter && planState !== undefined && planState.tier === "none" && planState.freePlan && freePlanOn(gate.config);
   // The old free tier's accounts (any level; GitHub ids below the paid sign-up's numbers) become
   // Free accounts at `freeEndsAt` while the switch is on, instead of being refused: the same
   // week's cap, DeepSeek only, the same 80%/100% prompts. Marked once, so /web/account shows it.
   // Blocked accounts were refused above; admins skip plans; paying accounts have a tier.
-  if (!onFree && !isAdmin && !trialMeter && planState && planState.tier === "none" && freePlanOn(gate.config) && identity.githubId < PAID_ACCOUNTS_FROM && freeEndedFor(gate.config, identity.githubId, c.now())) {
+  if (!onFree && !unmetered && !trialMeter && planState && planState.tier === "none" && freePlanOn(gate.config) && identity.githubId < PAID_ACCOUNTS_FROM && freeEndedFor(gate.config, identity.githubId, c.now())) {
     await person.startFreePlan(c.now());
     onFree = true;
   }
@@ -4242,7 +4250,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // Below the bar with no free tokens: say who free tokens are for and how to ask anyway. The
   // refusal is counted per day for the sign-up funnel (ids and days only).
-  if (!isAdmin && !onFree && fullLimits.level === "starter" && (fullLimits.levelTokens ?? 0) <= 0) {
+  if (!unmetered && !onFree && fullLimits.level === "starter" && (fullLimits.levelTokens ?? 0) <= 0) {
     await directory(c).recordRefusal(identity.githubId, c.now());
     return apiError(403, "below_bar", belowBarLine(levelThresholds(gate.config)), { contact: CREDITS_REQUEST_EMAIL, request: ACCESS_REQUEST_PATH }, await headers());
   }
@@ -4356,7 +4364,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // GLM 5.3 Flash has two upstreams (Liquid, then Open Relay): it's blocked only when neither can
   // serve; the block names the upstream it is about. Its Pro-only rule and person cap are its own.
   const providerPlan = planServe ? "pro" : await planForProviders(c, gate.config, identity.githubId, [requested]);
-  const route = routeFor(requested, gate.config, planServe ? { ...gate, personProviderWeekUsd: {} } : gate, isAdmin, providerPlan);
+  const route = routeFor(requested, gate.config, planServe ? { ...gate, personProviderWeekUsd: {} } : gate, unmetered, providerPlan);
   const block = route.block;
   let effective = requested;
   let fallbackNotice: string | undefined;
@@ -4415,8 +4423,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const trackedAgent = requestAgent({ harness, tool, headers: c.request.headers });
 
   // Account-pooling routers (resale or sharing of free accounts) are refused outright: the free
-  // tier is for one person's own coding, not an upstream for a proxy.
-  if (!isAdmin && isProxyRouter(sessionId, c.request.headers.get("user-agent"), gate.config.detection)) {
+  // tier is for one person's own coding, not an upstream for a proxy. An internal service account
+  // is a hosted service by design.
+  if (!unmetered && isProxyRouter(sessionId, c.request.headers.get("user-agent"), gate.config.detection)) {
     return apiError(403, "proxy_not_allowed", PROXY_ROUTER_MESSAGE, {}, await headers());
   }
 
@@ -4480,14 +4489,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // Why free tokens are unavailable to a free-plan person right now, if they are: queued, or a
   // global cap reached. Pro and top-ups still work; the reservation decides which applies.
-  const place = isAdmin ? null : (gate.person?.queue ?? null);
+  const place = unmetered ? null : (gate.person?.queue ?? null);
   const { globalTotalUsdCap: total, globalWeeklyUsdCap: weekly } = gate.config;
   // Free tokens work inside dl only: a sign-in token with no session event in the last day that
   // made many requests no session event covers is in another tool (abuse.ts). Server keys (dl's server
   // mode) are left out; like the blocks below, Pro and top-ups still work.
   // An Autopilot key is dl's by construction (dl minted it for the Autopilot it launched).
   const outsideDl = gate.config.dlOnly && identity.via !== "key" && identity.via !== "autopilot" && gate.person?.outsideDl === true;
-  const freeBlock: (() => Promise<Response>) | undefined = isAdmin
+  const freeBlock: (() => Promise<Response>) | undefined = unmetered
     ? undefined
     : outsideDl
       ? async () => apiError(403, "dl_only", DL_ONLY_MESSAGE, {}, await headers())
@@ -4654,10 +4663,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // Monthly dl.new plans replace the legacy-Pro paywall while checkout is on.
       const subscriptions = (await bestEffort("plan catalogue not available for a limit refusal", () => subscriptionOffers(c, gate.config))) ?? [];
       const proPrompt =
-        !isAdmin && reservation.allowance.plan === "free" && !reservation.allowance.trial && (reservation.family === "deepseek" || !reservation.deepseekLeft) ? subscriptions.length ? null : proPromptFor(c, gate.config, limitName) : null;
+        !unmetered && reservation.allowance.plan === "free" && !reservation.allowance.trial && (reservation.family === "deepseek" || !reservation.deepseekLeft) ? subscriptions.length ? null : proPromptFor(c, gate.config, limitName) : null;
       if (proPrompt) await countPro(c, "seen", identity.githubId);
       // A basic or Starter week used up: what the level gets, when it resets, and the ways to more.
-      if (!isAdmin && reservation.allowance.plan === "free" && (level === "basic" || level === "starter")) {
+      if (!unmetered && reservation.allowance.plan === "free" && (level === "basic" || level === "starter")) {
         return apiError(
           402,
           `${level}_limit`,
@@ -4746,7 +4755,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const counted = usage ?? estimated;
     const record: RequestRecord = {
       githubId: identity.githubId,
-      isAdmin,
+      // An internal service account's requests are admin spend: never the free tier's caps.
+      isAdmin: unmetered,
       at: started,
       model: model.id,
       promptTokens: counted?.promptTokens ?? 0,
@@ -4781,7 +4791,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // Most of the week's free tokens used: one email a week, on the settlement that crossed 80%.
     // On the trial, most of the trial instead (once): its weekly allowance isn't what it runs out of.
     // A paying account gets plan_80 per model instead (below), never week_80.
-    if (!settled.paid && !paidPlan && !isAdmin && userEmailsOn(gate.config, userEmailVia(c))) {
+    if (!settled.paid && !paidPlan && !unmetered && userEmailsOn(gate.config, userEmailVia(c))) {
       if (trial) {
         if (trialMostlyUsed(settled.allowance)) await userEmail(c, gate.config, "trial_80", identity.githubId, "");
       } else if (weekMostlyUsed(settled.allowance)) {
@@ -5990,6 +6000,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if (!(await directory(c).endEventCode(Number(endEvent[1]), now))) return apiError(404, "not_found", "No such event code, or it already ended.");
     return json({ ended: true });
   }
+  if (method === "POST" && rest === "internal-accounts") return ensureInternalAccount(c, (await readJson(c)) ?? {}, actor);
   if (method === "POST" && rest === "reset-week") {
     const body = (await readJson(c)) ?? {};
     if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return apiError(400, "invalid_request", "Send {dryRun: true} to count first, or {} to reset.");
@@ -6522,6 +6533,8 @@ async function revokeTokens(c: Ctx, githubId: number, now: number): Promise<{ se
  * succeeded charge refunded in full and the customers deleted (person-reset.ts); then the delete
  * above, plus their payments, customer mappings, paid Checkouts and refund requests. A Stripe
  * refusal stops it (502, with what was done) before any data is deleted; run it again to finish.
+ *
+ * Both refuse an internal service account (409 internal_account, internal-accounts.ts) first.
  */
 async function deletePerson(c: Ctx, githubId: number, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }, reset = false): Promise<Response> {
   const nothing = reset ? "Nothing was reset." : "Nothing was deleted.";
@@ -6529,6 +6542,9 @@ async function deletePerson(c: Ctx, githubId: number, body: Record<string, unkno
   if (confirmLogin === "") return apiError(400, "invalid_request", `Send {confirmLogin: "<their GitHub login>"} to confirm who is ${reset ? "reset" : "deleted"}.`);
   const found = await directory(c).personToDelete(githubId);
   if (!found) return apiError(404, "not_found", "No such person.");
+  // An internal service account (internal-accounts.ts) is never reset or deleted: refused before
+  // any Stripe or data work, whatever confirmLogin says. Not retryable.
+  if (found.internal.length > 0) return apiError(409, INTERNAL_ACCOUNT_CODE, `${INTERNAL_ACCOUNT_MESSAGE} ${nothing}`, { accounts: found.internal });
   if (!found.logins.some((login) => login.toLowerCase() === confirmLogin.toLowerCase())) {
     return apiError(400, "login_mismatch", `confirmLogin isn't the login of GitHub id ${githubId}; check it with GET /admin/people/${githubId}. ${nothing}`);
   }
@@ -6581,6 +6597,28 @@ async function deletePerson(c: Ctx, githubId: number, body: Record<string, unkno
   const all = { ...removed, ...prefixedCounts("directory", directoryRemoved) };
   if (money) return json({ reset: true, githubId, login, stripe: money.stripe, removed: all });
   return json({ deleted: true, githubId, login, removed: all });
+}
+
+/**
+ * POST /admin/internal-accounts {name} (internal-accounts.ts): an internal service account and its
+ * one tool key (`dl_sk_`, for /v1 and /anthropic), idempotent by name. When this call made the key:
+ * 201 {created, account, key, keyInfo}, the key shown this once (`created`: the account is new
+ * too). Otherwise 200 {created: false, account, key: null, keys}: the key's id and name, never
+ * the key. Nothing here logs the key.
+ */
+async function ensureInternalAccount(c: Ctx, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }): Promise<Response> {
+  const name = internalAccountName(body.name);
+  if (!name) return apiError(400, "invalid_request", `Send {name}: 1 to ${INTERNAL_NAME_MAX} printable characters.`);
+  const made = await directory(c).ensureInternalAccount({ name, actor });
+  const object = account(c, made.account);
+  await object.activate({ githubId: made.account, login: made.login, isAdmin: false, now: actor.now });
+  await object.markInternal(name);
+  const view = { githubId: made.account, accountId: accountIdOf(made.account), login: made.login, name: made.name, createdAt: new Date(made.createdAt).toISOString() };
+  const keys = await object.listKeys();
+  if (keys.length > 0) return json({ created: false, account: view, key: null, keys: keys.map(keyView) });
+  const result = await object.createKey({ name, now: actor.now, kind: "tool", max: 1, format: "dl_sk" });
+  if (!result.ok) return apiError(409, result.code, "The internal account's key couldn't be made.", { account: view });
+  return json({ created: made.created, account: view, key: result.key, keyInfo: keyView(result.view) }, 201);
 }
 
 /** `{table: n}` as `{"<prefix>.table": n}`, for deletePerson's counts. */

@@ -63,7 +63,8 @@ import {
   type CheckoutPromo,
   type UsageRow,
 } from "./paid-store.js";
-import { paidLogin, type IdentityKind } from "./accounts.js";
+import { paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
+import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName } from "./internal-accounts.js";
 import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
 import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudget, type EmailBudget, type EmailClass, type EmailCounts } from "./email-budget.js";
@@ -372,6 +373,8 @@ export interface PersonState {
   admittedAt: number | null;
   /** The token allocator's step and this week's grace (allocator.ts); null when nothing was decided. */
   allocator?: AllocatorState | null;
+  /** An internal service account (internal-accounts.ts): no weekly cap. Only present (true) for one. */
+  internal?: true;
 }
 
 export interface Gate {
@@ -1204,7 +1207,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...PROVIDER_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...PROVIDER_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -1904,6 +1907,7 @@ export class DirectoryObject extends DurableObject {
       outsideDl: outsideDl(sql, githubId, now),
       admittedAt: person.admitted_at,
       allocator: allocatorState(sql, githubId),
+      ...(internalAmong(sql, [githubId]).length > 0 ? { internal: true as const } : {}),
     };
   }
 
@@ -2530,7 +2534,7 @@ export class DirectoryObject extends DurableObject {
    * logins the admin may confirm with (the people row's, and the GitHub login on the identity),
    * and the Stripe subscription states mirrored here. Undefined when there is neither.
    */
-  async personToDelete(githubId: number): Promise<{ accounts: number[]; logins: string[]; subscriptions: string[] } | undefined> {
+  async personToDelete(githubId: number): Promise<{ accounts: number[]; logins: string[]; subscriptions: string[]; internal: number[] } | undefined> {
     const sql = this.ctx.storage.sql;
     const accounts = new Set<number>();
     const logins: string[] = [];
@@ -2550,7 +2554,8 @@ export class DirectoryObject extends DurableObject {
       .exec<{ state: string }>(`SELECT state FROM subscriptions WHERE github_id IN (${ids.map(() => "?").join(", ")})`, ...ids)
       .toArray()
       .map((row) => row.state);
-    return { accounts: ids, logins, subscriptions };
+    // Internal service accounts (internal-accounts.ts) among them: the caller refuses those.
+    return { accounts: ids, logins, subscriptions, internal: internalAmong(sql, [...new Set([githubId, ...ids])]) };
   }
 
   /**
@@ -2579,6 +2584,9 @@ export class DirectoryObject extends DurableObject {
     const sql = this.ctx.storage.sql;
     const ids = [...new Set([input.githubId, ...input.accounts])];
     const marks = ids.map(() => "?").join(", ");
+    // app.ts refuses an internal service account first; this is the last line, should a caller not.
+    const internal = internalAmong(sql, ids);
+    if (internal.length > 0) throw new InternalAccountError(internal[0]!);
     return this.ctx.storage.transactionSync(() => {
       const removed: Record<string, number> = {};
       const count = (table: string, n: number) => {
@@ -2624,6 +2632,36 @@ export class DirectoryObject extends DurableObject {
       subscriptions: values(`SELECT subscription_id AS v FROM paid_checkouts WHERE claimed_by IN (${marks})`),
       payments: values(`SELECT id AS v FROM payments WHERE github_id IN (${marks})`),
     };
+  }
+
+  /**
+   * An internal service account (internal-accounts.ts, `POST /admin/internal-accounts`), by name:
+   * the one with that name, or a new one: a free dl.new account number (accounts.ts), its people
+   * row (active, admitted by an admin, Full, no email, no identity) and its `internal_accounts`
+   * row, logged in the config log (name and number only). `created`: made by this call.
+   */
+  async ensureInternalAccount(input: { name: string; actor: { githubId: number; login: string; now: number } }): Promise<{ account: number; login: string; name: string; createdAt: number; created: boolean }> {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      const found = internalByName(sql, input.name);
+      if (found) {
+        const login = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", found.account).toArray()[0]?.login ?? paidLogin(found.account);
+        return { ...found, login, created: false };
+      }
+      let account = randomAccountNumber();
+      const taken = (n: number) =>
+        sql.exec("SELECT 1 FROM people WHERE github_id = ? UNION ALL SELECT 1 FROM identities WHERE account = ? UNION ALL SELECT 1 FROM internal_accounts WHERE account = ?", n, n, n).toArray().length > 0;
+      for (let attempt = 0; taken(account); attempt++) {
+        if (attempt > 10) throw new Error("Couldn't find a free account number.");
+        account = randomAccountNumber();
+      }
+      const login = paidLogin(account);
+      const now = input.actor.now;
+      sql.exec("INSERT INTO people (github_id, login, status, admitted_at, admitted_via, level, level_reason) VALUES (?, ?, 'active', ?, 'admin', 'full', 'admin')", account, login, now);
+      sql.exec("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (?, ?, ?, ?)", account, input.name, now, input.actor.githubId);
+      this.#log(`internal_account:${account}:${login}`, null, { name: input.name }, input.actor);
+      return { account, login, name: input.name, createdAt: now, created: true };
+    });
   }
 
   async setLevel(githubId: number, level: Level, actor: { githubId: number; login: string; now: number }): Promise<boolean> {

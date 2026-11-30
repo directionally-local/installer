@@ -23,6 +23,7 @@ import {
 import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
+import { InternalAccountError } from "./internal-accounts.js";
 import { META, METER_SCHEMA, bonusUsdThisWeek, claimNotice, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, pruneMeters, readMeta, recordMeter, tierOf, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
@@ -340,7 +341,15 @@ export interface Limits {
    * Top-ups and Pro are not scaled: a Pro subscriber gets the whole Pro allowance.
    */
   harnessShare?: number;
+  /**
+   * An internal service account (internal-accounts.ts): no weekly cap at all. Every token pool and
+   * both dollar budgets are unlimited (null) and there is no trial; usage is still counted.
+   */
+  unmetered?: boolean;
 }
+
+/** Meta key marking an internal service account (internal-accounts.ts); its value is the account's name. */
+const INTERNAL_META = "internal_account";
 
 export interface BillingState {
   customerId: string | null;
@@ -1305,6 +1314,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
    */
   async purge(input: { sids: string[]; until: number; notBefore: number }): Promise<Record<string, number>> {
     const sql = this.ctx.storage.sql;
+    // An internal service account (internal-accounts.ts) is never purged: app.ts refuses it first.
+    if (readMeta(sql, INTERNAL_META) !== undefined) throw new InternalAccountError(this.#row()?.github_id ?? 0);
     const removed = this.ctx.storage.transactionSync(() => {
       const removed: Record<string, number> = {};
       const tables = sql
@@ -1334,6 +1345,22 @@ export class AccountObject extends DurableObject<AccountEnv> {
     if (sid !== undefined) return this.ctx.storage.sql.exec("SELECT 1 FROM revoked_sessions WHERE sid = ?", sid).toArray().length === 0;
     const notBefore = Number(this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'not_before'").toArray()[0]?.value ?? "0");
     return iat > notBefore;
+  }
+
+  /**
+   * Marks the account an internal service account (internal-accounts.ts; the Directory's
+   * `internal_accounts` is the record): its keys skip the tool key switch and `purge` refuses it.
+   * False when the account doesn't exist (activate it first).
+   */
+  async markInternal(name: string): Promise<boolean> {
+    if (!this.#row()) return false;
+    writeMeta(this.ctx.storage.sql, INTERNAL_META, name);
+    return true;
+  }
+
+  /** The internal service account's name, or null for every other account. */
+  async internalName(): Promise<string | null> {
+    return readMeta(this.ctx.storage.sql, INTERNAL_META) ?? null;
   }
 
   /**
@@ -1535,7 +1562,13 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     // `paid`: a dl.new plan is on (its keys skip the free tier's tool key switch).
     // An open no-card trial's keys too (trials.ts), and the Free plan's: dl.new accounts without a paid plan.
-    return { githubId: row.github_id, login: row.login, kind, paid: (this.#billing().tier !== null && this.#plan(now) === "pro") || this.#noCardTrialOpen(now) || this.#onFreePlan() };
+    // An internal service account's keys too (internal-accounts.ts): they skip the switch like a paying account's.
+    return {
+      githubId: row.github_id,
+      login: row.login,
+      kind,
+      paid: (this.#billing().tier !== null && this.#plan(now) === "pro") || this.#noCardTrialOpen(now) || this.#onFreePlan() || readMeta(this.ctx.storage.sql, INTERNAL_META) !== undefined,
+    };
   }
 
   /**
@@ -1654,16 +1687,18 @@ export class AccountObject extends DurableObject<AccountEnv> {
     // Pro is exempt: a subscriber gets the whole Pro allowance in other coding agents too.
     const share = pro || limits.harnessShare === undefined ? 1 : Math.min(1, Math.max(0, limits.harnessShare));
     const unscaled = this.#pools(row, now, limits, plan, bonus);
-    const pools = scalePools(unscaled, share);
+    // An internal service account (limits.unmetered): every pool and budget unlimited, usage still counted.
+    const pools = limits.unmetered ? unlimitedPools(unscaled) : scalePools(unscaled, share);
     const mine = pools[pool];
     const family = familyOfPool(pool);
-    const budgets = scaleBudgets(this.#budgets(row, now, limits, pro, bonus, unscaled.luna.tokensPerWeek), share);
+    const scaled = scaleBudgets(this.#budgets(row, now, limits, pro, bonus, unscaled.luna.tokensPerWeek), share);
+    const budgets = limits.unmetered ? unlimitedBudgets(scaled) : scaled;
     const { usdPerWeek, spentUsd: spent } = budgets[family];
     // A zero budget means the family is off, not spent: it must not zero the account's remaining
     // (GPT-6's per-person cap is 0 while free accounts still have DeepSeek room). reserve() still
     // refuses that family's own requests.
     const spendLeft = usdPerWeek === null || usdPerWeek <= 0 || spent < usdPerWeek;
-    const trial = scaleTrial(this.#trial(row, limits), share);
+    const trial = limits.unmetered ? null : scaleTrial(this.#trial(row, limits), share);
     // On the free plan the trial is a limit like the week's: `remaining` is the smaller of the two.
     const own = row && spendLeft ? mine.remaining : 0;
     const remaining = trial && plan === "free" && own !== 0 ? Math.min(own ?? Number.MAX_SAFE_INTEGER, trial.remaining) : own;
@@ -1794,6 +1829,20 @@ function scalePools(pools: Record<Pool, PoolAllowance>, share: number): Record<P
     const tokensPerWeek = p.tokensPerWeek === null ? null : Math.floor(p.tokensPerWeek * share);
     out[pool] = { ...p, tokensPerWeek, remaining: tokensPerWeek === null ? null : Math.max(0, tokensPerWeek - p.usedThisWeek - p.reserved) };
   }
+  return out;
+}
+
+/** `unmetered` (see Limits): every token pool without a weekly cap, what is used and reserved kept. */
+function unlimitedPools(pools: Record<Pool, PoolAllowance>): Record<Pool, PoolAllowance> {
+  const out = {} as Record<Pool, PoolAllowance>;
+  for (const pool of POOLS) out[pool] = { ...pools[pool], tokensPerWeek: null, remaining: null };
+  return out;
+}
+
+/** `unmetered`: both weekly dollar budgets without a cap (null), what is spent kept. */
+function unlimitedBudgets(budgets: Record<Family, FamilyBudget>): Record<Family, FamilyBudget> {
+  const out = {} as Record<Family, FamilyBudget>;
+  for (const family of FAMILIES) out[family] = { ...budgets[family], usdPerWeek: null };
   return out;
 }
 
