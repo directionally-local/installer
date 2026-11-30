@@ -1845,7 +1845,7 @@ async function tipsPlan(env: Env, githubId: number, now: number): Promise<TipsPl
 }
 
 /**
- * The D0 +1h tips email (tips_d0, user-emails.ts): from every 10-minute tick, to dl.new accounts
+ * The D0 +1h tips message (tips_d0, user-emails.ts): from every 10-minute tick, to dl.new accounts
  * made 60 to 240 minutes ago (tipsCandidates), once per person, with the plan line of the plan
  * the account is on now: a paid account never reads the Free line. It goes through
  * deliverUserEmail, so the claim in `user_emails` records who got it and when, and a failure is
