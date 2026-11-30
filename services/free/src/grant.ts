@@ -42,8 +42,9 @@ export const MAX_GRANT_USD = 1000;
  * A one-time token grant (ENG-95): `POST /admin/people/:githubId/grant {id, realTokens, days?}`.
  * `realTokens` is in REAL tokens with caching applied, like the plans' figures, and is converted
  * to the counted tokens the account is charged at the plan mix (countedLimit). It is kept as a
- * token top-up (AccountObject.grantTopup), spent only after the person's own weekly allowance,
- * and it serves past a plan's own caps: the Free plan's week, a paid plan's model.
+ * token top-up scoped to the DeepSeek model (AccountObject.grantTopup), spent only after the
+ * person's own weekly allowance, and it serves past a plan's own caps: the Free plan's week, a
+ * paid plan's model. Never Kimi, which shares DeepSeek's family budget but costs ~27x more.
  */
 
 /** The most real tokens one grant can give (100B: far past any plan, a mistake stops here). */

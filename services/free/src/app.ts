@@ -115,7 +115,7 @@ import { anthropicError, errorStatus, estimateInputTokens, toAnthropicMessage, t
 import { failedStream, responseAsStream, responseId, responsesError, streamFailure, toChatRequest as responsesToChat, toResponse, toResponsesStream } from "./responses.js";
 import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
-import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, PLAN_MIX_LABEL, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
+import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { convertTrial, sendTrial80 } from "./trial-web.js";
 import { capacityFull, freeCapacityFullMessage, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
@@ -4426,13 +4426,24 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       grantBonus: (projection) => directory(c).gpt6BonusGrant(identity.githubId, projection),
       now: c.now(),
     });
-    // A paid plan at a model's meter: an admin's token grant carries an open-model request past
-    // it (it comes off the grant in AccountObject.reserve, never the plan's week). The meter
-    // still rides along, so once the grant is spent the plan's own refusal is what answers.
+    // A paid plan at a model's meter: an admin's token grant carries the request past it (it
+    // comes off the grant in AccountObject.reserve, never the plan's week). The grant is the
+    // DeepSeek model's only: a refused Kimi request is served by DeepSeek instead (with the
+    // fallback notice), never by Kimi at a grant's counted price (Kimi costs ~27x more).
     let served = routed;
-    if (served.kind === "refuse" && requested.family === "deepseek" && (await person.grantTokensLeft(c.now())) > 0) {
-      const view = meterFor(paidPlan, requested.id, planState.counted[requested.id] ?? 0, gate.config);
-      if (view) served = { kind: "serve", model: requested.id, meter: tokenMeter(view, gate.config.cachedTokenWeight), view, notices: [], fellBack: false, bonus: false };
+    if (served.kind === "refuse" && requested.family === "deepseek" && deepseekAvailable() && (await person.grantTokensLeft(c.now())) > 0) {
+      const view = meterFor(paidPlan, DEEPSEEK_MODEL, planState.counted[DEEPSEEK_MODEL] ?? 0, gate.config);
+      if (view) {
+        served = {
+          kind: "serve",
+          model: DEEPSEEK_MODEL,
+          meter: tokenMeter(view, gate.config.cachedTokenWeight),
+          view,
+          notices: requested.id === DEEPSEEK_MODEL ? [] : [planFallbackNotice(planDisplayName(requested), planDisplayName(modelById(DEEPSEEK_MODEL)!))],
+          fellBack: requested.id !== DEEPSEEK_MODEL,
+          bonus: false,
+        };
+      }
     }
     if (served.kind === "refuse") return apiError(served.status, served.code, served.message, served.details, await headers());
     planServe = served;
@@ -6204,7 +6215,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         // An admin's token grants (and any old top-up) with tokens left, and when each expires.
         tokenGrants: (await account(c, githubId).tokenGrants(now)).map((grant) => ({
           id: grant.id,
-          family: grant.family,
+          model: grant.model,
           tokens: grant.tokens,
           used: grant.used,
           left: grant.left,
@@ -6293,7 +6304,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         const person = await directory(c).getPerson(githubId);
         if (!person) return apiError(404, "not_found", "No such person.");
         const tokens = countedLimit(parsed.realTokens, config.cachedTokenWeight);
-        const grant = await account(c, githubId).grantTopup({ id: `grant:${parsed.id}`, tokens, createdAt: now, expiresAt: now + parsed.days * DAY_MS, family: "deepseek" });
+        const grant = await account(c, githubId).grantTopup({ id: `grant:${parsed.id}`, tokens, createdAt: now, expiresAt: now + parsed.days * DAY_MS, model: DEEPSEEK_MODEL });
         if (grant.created) {
           await directory(c).logTokenGrant(githubId, { id: parsed.id, realTokens: parsed.realTokens, tokens, days: parsed.days, expiresAt: new Date(grant.expiresAt).toISOString() }, actor);
         }
