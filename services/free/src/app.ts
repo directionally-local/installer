@@ -15,6 +15,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, p
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { applyPlanEvent, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
+import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
 import { ConfigError, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
@@ -3836,6 +3837,8 @@ async function anthropic(c: Ctx, path: string, method: string): Promise<Response
   // exactly (Kimi K3.1 Pro, which dl claude maps Opus to on Plus and Max) goes through the plan
   // like any other request (anthropicModelFor), so a plan without Kimi refuses it (#387).
   const model = anthropicModelFor(request.model);
+  // Neither model reads PDFs: their text goes instead (pdf-text.ts).
+  await inlineAnthropicPdfs(request);
   const translated = toChatRequest(request, { model: model.id, vision: model.vision });
   if (!translated.ok) return anthropicErrorResponse(400, translated.message, "invalid_request");
   const hint = anthropicSessionHint(request);
@@ -3903,6 +3906,7 @@ async function responses(c: Ctx, path: string, method: string): Promise<Response
   const input = parseJson(raw);
   if (!input || typeof input !== "object" || Array.isArray(input)) return responsesErrorResponse(400, "The body must be one JSON object.", "invalid_request");
   const request = input as Record<string, unknown>;
+  await inlineResponsesPdfs(request);
   const translated = responsesToChat(request, { vision: modelById(request.model)?.vision === true });
   if (!translated.ok) return responsesErrorResponse(400, translated.message, "invalid_request", {}, {}, translated.param ?? null);
   // Codex's conversation id: its session-id header, else the prompt cache key it sets to the same id.
