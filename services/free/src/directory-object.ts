@@ -16,10 +16,10 @@ import { dailyCohorts, dashboardData, installBreakdown, notAdmin, RETENTION_DAYS
 import type { CleanEvent, GpuCount } from "./events.js";
 import { healthData, type HealthData, type HealthWindow } from "./health-data.js";
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
-import { providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
+import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
-import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, REGISTRY_CREDIT_ALERT_SHARE, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
+import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 import { DEEPSEEK_MODEL, familyOf, FREE_MODELS, isFirstChoice, upstreamsOf, type Family } from "./models.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
@@ -3224,8 +3224,8 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * One speed probe (probes.ts): its row, and its cost as the service's own spend on the
-   * provider's credit (never a person's allowance or the free caps). Returns the 80% credit
-   * alert when this probe crossed it.
+   * provider's credit (never a person's allowance or the free caps). Returns the credit alert
+   * (50/70/80/100%) when this probe crossed one.
    */
   async recordProbe(probe: ProbeRecord, envPolicy?: Policy): Promise<Alert[]> {
     const policy = envPolicy ? this.#policy(envPolicy) : undefined;
@@ -3832,13 +3832,17 @@ export class DirectoryObject extends DurableObject {
     return undefined;
   }
 
-  /** A registry provider's credit crossing 80% of its balance: one alert per balance (a new balance re-arms it). */
+  /** A registry provider's credit crossing 50%, 70%, 80% and 100% of its balance: once each per balance (a new balance re-arms them). */
   #registryCreditAlerts(now: number, policy: Policy, provider: ProviderId): Alert[] {
     const balance = this.#registryBalance(policy, provider);
     if (balance === undefined || balance <= 0) return [];
     const used = providerSpend(this.ctx.storage.sql, now, this.#spendSync(now)).usedUsd[provider] ?? 0;
-    if (used < balance * REGISTRY_CREDIT_ALERT_SHARE) return [];
-    if (!this.#markAlert(`provider-credit:${provider}:${balance}:80`, now)) return [];
+    const prefix = `provider-credit:${provider}:${balance}:`;
+    // Keys used to be the one 80% warning as `…:80`; read them as 0.8.
+    const sent = new Set([...this.#sentThresholds(prefix)].map((value) => (value > 1 ? value / 100 : value)));
+    const hit = crossed(used / balance, sent, CREDIT_THRESHOLDS);
+    if (!hit) return [];
+    for (const threshold of hit.mark) this.#markAlert(`${prefix}${threshold}`, now);
     const spec = PROVIDERS.find((entry) => entry.id === provider)!;
     // What happens at 100%, per model that is on here: a model with another upstream moves there
     // (GLM 5.3 Flash: Liquid ↔ Open Relay), then to its fallback; one with only a fallback hands
@@ -3855,11 +3859,11 @@ export class DirectoryObject extends DurableObject {
         if (fallback) return `${model.name} falls back to ${fallback}`;
         return `${model.name} is hidden and requests for it get 402 provider_limit with DeepSeek as the alternative`;
       });
-      return [providerCreditAlert({ ...spec, atFull: `At 100%: ${lines.join("; ")}.` }, used, balance)];
+      return [providerCreditAlert({ ...spec, atFull: `At 100%: ${lines.join("; ")}.` }, used, balance, hit.threshold)];
     }
     // A provider whose models have a fallback (GLM 5.3 Flash → DeepSeek) hands over at 100% rather than refusing.
     const fallsBack = on.some((model) => model.fallback !== undefined);
-    return [providerCreditAlert({ ...spec, fallsBack }, used, balance)];
+    return [providerCreditAlert({ ...spec, fallsBack }, used, balance, hit.threshold)];
   }
 
   /** A registry provider's credit balance from the policy (with overrides), when the policy carries it. */
@@ -3868,14 +3872,14 @@ export class DirectoryObject extends DurableObject {
     return typeof value === "number" ? value : undefined;
   }
 
-  /** A provider's credit crossing 50%, 80% and 100% of its balance: once each per balance (a new balance re-arms them). */
+  /** A provider's credit crossing 50%, 70%, 80% and 100% of its balance: once each per balance (a new balance re-arms them). */
   #creditAlerts(now: number, policy: Policy, provider: "luminal" | "openai" = "luminal"): Alert[] {
     const balance = provider === "openai" ? policy.openaiCreditUsd : policy.luminalCreditUsd;
     if (balance <= 0) return [];
     const prefix = `credit:${provider}:${balance}:`;
     const spend = this.#spendSync(now);
     const used = provider === "openai" ? spend.openaiCreditUsedUsd : spend.creditUsedUsd;
-    const hit = crossed(used / balance, this.#sentThresholds(prefix));
+    const hit = crossed(used / balance, this.#sentThresholds(prefix), CREDIT_THRESHOLDS);
     if (!hit) return [];
     for (const threshold of hit.mark) this.#markAlert(`${prefix}${threshold}`, now);
     return [creditAlert(used, balance, hit.threshold, provider === "openai" ? "OpenAI" : "Luminal")];

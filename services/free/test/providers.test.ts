@@ -503,17 +503,31 @@ describe("out of credit", () => {
   });
 });
 
-describe("80% credit alert", () => {
-  it("sends one alert when Liquid's credit passes 80%, and no more", async () => {
+describe("credit alerts at 50/70/80/100%", () => {
+  it("alerts once per threshold as Liquid's credit is used", async () => {
     const { service, token } = await member({ ...LIQUID_ON, LIQUID_CREDIT_USD: "1", LIQUID_WEEKLY_CREDIT_USD: "none", LIQUID_PERSON_WEEKLY_USD: "none" });
-    for (const charge of [0.5, 0.35, 0.05, 0.05]) {
+    for (const charge of [0.5, 0.05, 0.2, 0.1, 0.05]) {
       service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), charge));
       assert.equal((await chat(service, token, KIMI)).status, 200);
     }
-    const liquid = alertTexts(service).filter((text) => text.includes("Liquid Inference credit"));
-    assert.equal(liquid.length, 1);
-    assert.match(liquid[0]!, /\$0\.85 of the \$1 Liquid Inference credit used/);
-    assert.match(liquid[0]!, /providerCredit\.liquid/);
+    const liquid = alertTexts(service).filter((text) => text.includes("Liquid Inference credit used"));
+    assert.equal(liquid.length, 3, liquid.join("\n"));
+    assert.match(liquid[0]!, /\$0\.50 of the \$1 Liquid Inference credit used \(50%\)/);
+    assert.match(liquid[1]!, /\$0\.75 of the \$1 Liquid Inference credit used \(75%\)\. Time to ask for more credit\./);
+    assert.match(liquid[1]!, /providerCredit\.liquid/);
+    assert.match(liquid[2]!, /\$0\.85 of the \$1 Liquid Inference credit used \(85%\)\. Time to ask for more credit\./);
+  });
+
+  it("a raised balance re-arms them", async () => {
+    const { service, token, admin } = await member({ ...LIQUID_ON, LIQUID_CREDIT_USD: "1", LIQUID_WEEKLY_CREDIT_USD: "none", LIQUID_PERSON_WEEKLY_USD: "none" });
+    service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 0.75));
+    assert.equal((await chat(service, token, KIMI)).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { "providerCredit.liquid": 1.1 } })).status, 200);
+    service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 0.05));
+    assert.equal((await chat(service, token, KIMI)).status, 200);
+    const liquid = alertTexts(service).filter((text) => text.includes("Liquid Inference credit used"));
+    assert.equal(liquid.length, 2, liquid.join("\n"));
+    assert.match(liquid[1]!, /\$0\.80 of the \$1\.10 Liquid Inference credit used \(73%\)/);
   });
 
   it("puts Liquid's credit in the daily digest once it's on", async () => {
