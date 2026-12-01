@@ -40,6 +40,7 @@ import {
   type TrialMeter,
 } from "./trials.js";
 import { isPaidPlan, PLAN_CACHED_SHARE, type PlanTier } from "./plans.js";
+import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 
 /**
  * One person's allowance: `getByName("gh:<githubId>")`. The single serialization point for
@@ -276,7 +277,7 @@ export interface PlanState {
 }
 
 export type ReserveResult =
-  | { ok: true; reservationId: string; amount: number; maxTokens: number; source: Source; paid: boolean; allowance: Allowance }
+  | { ok: true; reservationId: string; amount: number; maxTokens: number; source: Source; paid: boolean; allowance: Allowance; /** A personal notice is due (personal-notice.ts). */ noticeDue?: true }
   /** A paid plan's meter (ReserveMeter) has no room left for this request. */
   | { ok: false; code: "plan_limit"; meter: ReserveMeter; used: number; allowance: Allowance }
   | { ok: false; code: "not_invited" | "suspended" | "blocked"; allowance: Allowance }
@@ -494,6 +495,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       for (const statement of METER_SCHEMA) this.ctx.storage.sql.exec(statement);
       migrateMeters(this.ctx.storage.sql);
       for (const statement of ACCOUNT_TRIAL_SCHEMA) this.ctx.storage.sql.exec(statement);
+      for (const statement of ACCOUNT_NOTICE_SCHEMA) this.ctx.storage.sql.exec(statement);
       // Reservations made before billing were all against the weekly allowance, unpaid.
       const columns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('reservations')").toArray().map((column) => column.name);
       if (!columns.includes("source")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN source TEXT NOT NULL DEFAULT 'weekly'");
@@ -593,6 +595,13 @@ export class AccountObject extends DurableObject<AccountEnv> {
     /** A paid plan's meter: replaces the weekly pools, dollar budgets and top-ups for this request. */
     meter?: ReserveMeter;
   }): Promise<ReserveResult> {
+    const result = await this.#reserve(input);
+    // A personal notice due today (personal-notice.ts) rides on the reservation the request makes
+    // anyway: only then does the request path call claimPersonalNotice.
+    return result.ok && accountNoticeDue(this.ctx.storage.sql, input.now) ? { ...result, noticeDue: true } : result;
+  }
+
+  async #reserve(input: Parameters<AccountObject["reserve"]>[0]): Promise<ReserveResult> {
     const pool = input.pool ?? "luna";
     const row = this.#current(input.now);
     const before = this.#allowance(row, input.now, input.limits, pool);
@@ -852,6 +861,21 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /** The person's setting: fall back to DeepSeek at a model's limit (true, the default) or refuse. */
   async setPlanFallback(on: boolean): Promise<void> {
     writeMeta(this.ctx.storage.sql, META.fallback, on ? undefined : "off");
+  }
+
+  /** Sets the person's personal notice (personal-notice.ts): the line shown, until `expiresAt`. */
+  async setPersonalNotice(input: { token: string; line: string; expiresAt: number }): Promise<void> {
+    setAccountNotice(this.ctx.storage.sql, input);
+  }
+
+  /** Stops the personal notice with `token` (its link opened, or claimed); null removes any notice. */
+  async stopPersonalNotice(token: string | null): Promise<void> {
+    stopAccountNotice(this.ctx.storage.sql, token);
+  }
+
+  /** Takes today's showing of the personal notice: its line and token when due, else undefined. */
+  async claimPersonalNotice(now: number): Promise<{ token: string; line: string } | undefined> {
+    return claimAccountNotice(this.ctx.storage.sql, now);
   }
 
   /** Claims a once-a-week notice (the 80% warning per model): true only the first time this week. */
