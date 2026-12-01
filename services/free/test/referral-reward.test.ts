@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, allowServerKeys, authorize, completion, createService, errorCode, luminalUsage, MODEL, usage, submitDetails, type Service, type Tokens } from "./harness.js";
 import { countedLimit } from "../src/plans.js";
+import { parseAccountId } from "../src/accounts.js";
 import { FREE_PLAN_DEFAULTS, freePlanLimitMessage, referralInviteLine, referralRewardCounted, referralRewardOn } from "../src/free-plan.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
@@ -228,5 +229,113 @@ describe("the Free plan: the invite line", () => {
     assert.equal(refused.status, 402);
     const body = (await refused.json()) as { error: { message: string } };
     assert.ok(!body.error.message.includes("invite a friend"), body.error.message);
+  });
+});
+
+// ─── The Free plan: a browser sign-up through an invite link (ENG-111) ────────
+
+/**
+ * A Free-plan sign-up in the browser: dl.new's own GitHub sign-in (`/web/auth/github`), the page's
+ * session POST, then a server key. `ref` is the invite code the dl_ref cookie carried; `ip` is the
+ * network the browser came from (referral anti-abuse keys on it). Free accounts are dl.new accounts
+ * (`acct_…`), so everything below addresses them by the number the sign-in returned.
+ */
+async function webFree(
+  service: Service,
+  user: { id: number; login: string; email: string },
+  options: { ref?: string; ip: string },
+): Promise<{ key: string; account: number; body: Record<string, any> }> {
+  const fragment = await githubRoundTrip(service, user, "https://dl.new/signin", options);
+  assert.match(fragment, /^signin=/);
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL, ip: options.ip });
+  assert.equal(response.status, 200, await response.clone().text());
+  const body = (await response.json()) as Record<string, any>;
+  const made = await service.request("POST", "/web/api-keys", { token: body.token, body: { name: "cc" }, headers: DL, ip: options.ip });
+  assert.equal(made.status, 201, await made.clone().text());
+  return { key: ((await made.json()) as { key: string }).key, account: parseAccountId(body.account.accountId)!, body };
+}
+
+/**
+ * A dl.new account's token grants: its Account object is named `acct:<n>` (accounts.ts), not the
+ * harness's default `gh:<n>` (a GitHub id). The referral grants land there.
+ */
+const freeGrants = async (service: Service, accountNumber: number) =>
+  ((service.namespaces as any).ACCOUNT.getByName(`acct:${accountNumber}`).tokenGrants(service.clock.now)) as Promise<Array<{ id: string }>>;
+
+describe("the Free plan: an invite link in the browser (ENG-111)", () => {
+  it("records the invite and pays both sides on the friend's first request; the new link is the GitHub login", async () => {
+    const { service, admin } = await freeWorld();
+    await setConfig(service, admin, { freePlan: "on", referralRewardRealTokens: REWARD });
+    const referrer = await webFree(service, { id: 9051, login: "webref", email: "webref@example.com" }, { ip: "198.51.100.51" });
+    assert.equal(referrer.body.created, true);
+    // No acct… code for a Free account any more: the invite link is the GitHub login.
+    const view = await adminView(service, admin, referrer.account);
+    assert.equal(view.referral.link, "https://dl.new/r/webref");
+    assert.equal(view.referral.joined, 0);
+
+    const friend = await webFree(service, { id: 9052, login: "webpal", email: "webpal@example.com" }, { ref: "webref", ip: "198.51.100.52" });
+    assert.equal(friend.body.created, true);
+    // The referral row is there at once; the rewards wait for the friend's first request.
+    assert.equal((await adminView(service, admin, referrer.account)).referral.joined, 1);
+    assert.equal((await freeGrants(service, referrer.account)).length, 0);
+    assert.equal((await freeGrants(service, friend.account)).length, 0);
+
+    assert.equal((await chat(service, friend.key)).status, 200);
+    assert.deepEqual((await freeGrants(service, referrer.account)).map((grant) => grant.id), [`ref-${friend.account}`]);
+    assert.deepEqual((await freeGrants(service, friend.account)).map((grant) => grant.id), [`ref-welcome-${friend.account}`]);
+    const paid = await adminView(service, admin, referrer.account);
+    assert.equal(paid.referral.joined, 1);
+    assert.equal(paid.referral.rewards, 1);
+  });
+
+  it("ignores an unknown code, a code that isn't one, and a self-referral", async () => {
+    const { service, admin } = await freeWorld();
+    await setConfig(service, admin, { freePlan: "on", referralRewardRealTokens: REWARD });
+    const known = await webFree(service, { id: 9061, login: "known", email: "known@example.com" }, { ip: "198.51.100.61" });
+    const unknown = await webFree(service, { id: 9062, login: "unk", email: "unk@example.com" }, { ref: "nosuchperson", ip: "198.51.100.62" });
+    const invalid = await webFree(service, { id: 9063, login: "inv", email: "inv@example.com" }, { ref: "no_such!", ip: "198.51.100.63" });
+    const selfish = await webFree(service, { id: 9064, login: "selfish", email: "selfish@example.com" }, { ref: "selfish", ip: "198.51.100.64" });
+    for (const account of [unknown, invalid, selfish]) assert.equal((await chat(service, account.key)).status, 200);
+    assert.equal((await adminView(service, admin, known.account)).referral.joined, 0);
+    for (const account of [known, unknown, invalid, selfish]) assert.equal((await freeGrants(service, account.account)).length, 0, "nobody was paid");
+  });
+
+  it("does nothing when an existing account signs in again with a ref", async () => {
+    const { service, admin } = await freeWorld();
+    await setConfig(service, admin, { freePlan: "on", referralRewardRealTokens: REWARD });
+    const referrer = await webFree(service, { id: 9071, login: "againref", email: "againref@example.com" }, { ip: "198.51.100.71" });
+    const pal = await webFree(service, { id: 9072, login: "againpal", email: "againpal@example.com" }, { ip: "198.51.100.72" });
+    assert.equal(referrer.body.created, true);
+
+    // The same GitHub account signs in a second time, this time through the referrer's link.
+    const fragment = await githubRoundTrip(service, { id: 9072, login: "againpal", email: "againpal@example.com" }, "https://dl.new/signin", { ref: "againref", ip: "198.51.100.72" });
+    const again = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL, ip: "198.51.100.72" });
+    assert.equal(again.status, 200, await again.clone().text());
+    assert.equal(((await again.json()) as { created: boolean }).created, false);
+    assert.equal((await adminView(service, admin, referrer.account)).referral.joined, 0);
+    assert.equal((await chat(service, pal.key)).status, 200);
+    assert.equal((await freeGrants(service, referrer.account)).length, 0);
+    assert.equal((await freeGrants(service, pal.account)).length, 0);
+  });
+
+  it("marks a sign-up from the referrer's network as same_network and pays nothing", async () => {
+    const { service, admin } = await freeWorld();
+    await setConfig(service, admin, { freePlan: "on", referralRewardRealTokens: REWARD });
+    const referrer = await webFree(service, { id: 9081, login: "netref", email: "netref@example.com" }, { ip: "198.51.100.81" });
+    const pal = await webFree(service, { id: 9082, login: "netpal", email: "netpal@example.com" }, { ref: "netref", ip: "198.51.100.81" });
+    assert.equal((await adminView(service, admin, referrer.account)).referral.joined, 0, "the same-network pair never counts");
+    assert.equal((await chat(service, pal.key)).status, 200);
+    assert.equal((await freeGrants(service, referrer.account)).length, 0);
+    assert.equal((await freeGrants(service, pal.account)).length, 0);
+  });
+
+  it("keeps a Free account's code stable once it exists", async () => {
+    const { service, admin } = await freeWorld();
+    await setConfig(service, admin, { freePlan: "on" });
+    const account = await webFree(service, { id: 9091, login: "stable", email: "stable@example.com" }, { ip: "198.51.100.91" });
+    const first = (await adminView(service, admin, account.account)).referral.link;
+    const second = (await adminView(service, admin, account.account)).referral.link;
+    assert.equal(first, "https://dl.new/r/stable");
+    assert.equal(second, first);
   });
 });

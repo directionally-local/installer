@@ -1708,10 +1708,22 @@ export class DirectoryObject extends DurableObject {
     const sql = this.ctx.storage.sql;
     const existing = sql.exec<{ code: string }>("SELECT code FROM referral_codes WHERE github_id = ?", githubId).toArray()[0];
     if (existing) return existing.code;
-    const plainTaken = sql.exec("SELECT 1 FROM referral_codes WHERE code = ?", login.toLowerCase()).toArray().length > 0;
-    const code = codeFor(login, githubId, plainTaken);
+    const plain = this.#codeLogin(githubId, login).toLowerCase();
+    const plainTaken = sql.exec("SELECT 1 FROM referral_codes WHERE code = ?", plain).toArray().length > 0;
+    const code = codeFor(plain, githubId, plainTaken);
     sql.exec("INSERT INTO referral_codes (code, github_id, created_at) VALUES (?, ?, ?)", code, githubId, now);
     return code;
+  }
+
+  /**
+   * The login a new referral code is made from (ENG-111). A Free-plan account's `people.login` is
+   * its account id (`acct_<base36>`), so its links read `/r/acct…`; its GitHub login is nicer and
+   * is what an invite link should say. Codes already handed out are kept (`#ensureCode`).
+   */
+  #codeLogin(githubId: number, login: string): string {
+    if (!login.startsWith("acct_")) return login;
+    const label = this.ctx.storage.sql.exec<{ label: string | null }>("SELECT label FROM identities WHERE kind = 'github' AND account = ?", githubId).toArray()[0]?.label;
+    return label && label.trim() !== "" ? label : login;
   }
 
   #recordReferral(githubId: number, login: string, code: string, now: number): void {
@@ -1745,6 +1757,19 @@ export class DirectoryObject extends DurableObject {
       githubId,
       githubId,
     );
+  }
+
+  /**
+   * A new Free-plan account's sign-up (ENG-111): records the invite code it carried, once, with
+   * admission's rules (`#recordReferral`: no self-referral, an unknown code ignored), then its
+   * network so the same-network check applies to it too. The caller only calls this when the
+   * account was just created; a later sign-in carries no referral.
+   */
+  async recordFreePlanSignup(input: { githubId: number; login: string; code?: string | undefined; networkHash?: string | undefined; now: number }): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      if (input.code) this.#recordReferral(input.githubId, input.login, input.code, input.now);
+      if (input.networkHash) this.#recordNetwork(input.githubId, input.networkHash, input.now);
+    });
   }
 
   /** Counting referral pairs for one person or everyone (`githubId` undefined). */

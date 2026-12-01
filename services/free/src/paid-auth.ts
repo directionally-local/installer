@@ -38,15 +38,17 @@ export const PAID_AUTH_SCHEMA = [
      browser_hash    TEXT NOT NULL,
      page_state_hash TEXT NOT NULL,
      return_url      TEXT NOT NULL,
+     referral_code   TEXT,
      expires_at      INTEGER NOT NULL
    )`,
   `CREATE TABLE IF NOT EXISTS account_handoffs (
-     code_hash  TEXT PRIMARY KEY,
-     state_hash TEXT NOT NULL,
-     github_id  INTEGER NOT NULL,
-     login      TEXT NOT NULL,
-     email      TEXT NOT NULL,
-     expires_at INTEGER NOT NULL
+     code_hash     TEXT PRIMARY KEY,
+     state_hash    TEXT NOT NULL,
+     github_id     INTEGER NOT NULL,
+     login         TEXT NOT NULL,
+     email         TEXT NOT NULL,
+     referral_code TEXT,
+     expires_at    INTEGER NOT NULL
    )`,
   // "Continue with Google" (google.ts): the round trip's state, PKCE verifier and nonce, and its one-time handoff to the page.
   `CREATE TABLE IF NOT EXISTS google_oauth (
@@ -156,16 +158,21 @@ export async function verifyEmailCode(sql: Sql, input: { emailNorm: string; purp
 
 // ─── GitHub for dl.new accounts ─────────────────────────────────────────────
 
-/** Starts dl.new's GitHub round trip: the URL's `state` and the browser cookie that binds it. */
-export async function beginAccountOAuth(sql: Sql, input: { returnUrl: string; pageState: string; now: number }): Promise<{ state: string; browser: string }> {
+/**
+ * Starts dl.new's GitHub round trip: the URL's `state` and the browser cookie that binds it.
+ * `referralCode` (ENG-111): the invite code the sign-in page carried (`dl.new/r/<code>`'s cookie),
+ * kept through GitHub's redirect so a new Free account can record it.
+ */
+export async function beginAccountOAuth(sql: Sql, input: { returnUrl: string; pageState: string; referralCode?: string | null; now: number }): Promise<{ state: string; browser: string }> {
   const state = randomToken();
   const browser = randomToken();
   sql.exec(
-    "INSERT INTO account_oauth (state_hash, browser_hash, page_state_hash, return_url, expires_at) VALUES (?, ?, ?, ?, ?)",
+    "INSERT INTO account_oauth (state_hash, browser_hash, page_state_hash, return_url, referral_code, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
     await sha256Hex(state),
     await sha256Hex(browser),
     await sha256Hex(input.pageState),
     input.returnUrl,
+    input.referralCode ?? null,
     input.now + OAUTH_TTL_MS,
   );
   return { state, browser };
@@ -176,48 +183,57 @@ export async function isAccountOAuthState(sql: Sql, state: string, now: number):
 }
 
 /** Consumes the state: once, unexpired, with its browser cookie. */
-export async function claimAccountOAuth(sql: Sql, input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string } | undefined> {
+export async function claimAccountOAuth(sql: Sql, input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string; referralCode: string | null } | undefined> {
   const stateHash = await sha256Hex(input.state);
-  const row = sql.exec<{ browser_hash: string; page_state_hash: string; return_url: string; expires_at: number }>("SELECT * FROM account_oauth WHERE state_hash = ?", stateHash).toArray()[0];
+  const row = sql.exec<{ browser_hash: string; page_state_hash: string; return_url: string; referral_code: string | null; expires_at: number }>("SELECT * FROM account_oauth WHERE state_hash = ?", stateHash).toArray()[0];
   if (!row) return undefined;
   sql.exec("DELETE FROM account_oauth WHERE state_hash = ?", stateHash);
   if (row.expires_at <= input.now || !timingSafeEqual(await sha256Hex(input.browser), row.browser_hash)) return undefined;
-  return { returnUrl: row.return_url, pageStateHash: row.page_state_hash };
+  return { returnUrl: row.return_url, pageStateHash: row.page_state_hash, referralCode: row.referral_code ?? null };
+}
+
+/** Adds `account_oauth.referral_code` to tables made before ENG-111 (AuthObject's constructor). */
+export function migrateAccountOAuth(sql: Sql): void {
+  const columns = sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('account_oauth')").toArray().map((column) => column.name);
+  if (!columns.includes("referral_code")) sql.exec("ALTER TABLE account_oauth ADD COLUMN referral_code TEXT");
 }
 
 /** The one-time code that hands a finished GitHub sign-in (with its verified email) back to the page. */
-/** Adds `account_handoffs.details` to tables made before the no-card trial (AuthObject's constructor). */
+/** Adds `account_handoffs.details` (the no-card trial) and `.referral_code` (ENG-111) to tables made before them. */
 export function migrateAccountHandoffs(sql: Sql): void {
   const columns = sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('account_handoffs')").toArray().map((column) => column.name);
   if (!columns.includes("details")) sql.exec("ALTER TABLE account_handoffs ADD COLUMN details TEXT");
+  if (!columns.includes("referral_code")) sql.exec("ALTER TABLE account_handoffs ADD COLUMN referral_code TEXT");
 }
 
 /**
  * `details`: what a no-card trial's GitHub sign-in read at the callback (trial-web.ts: the
  * account's level from its GitHub signals), as JSON; null for every other sign-in.
+ * `referralCode`: the invite code the sign-in carried (ENG-111), for a new Free account.
  */
-export async function issueAccountHandoff(sql: Sql, input: { pageStateHash: string; githubId: number; login: string; email: string; details?: string | null; now: number }): Promise<string> {
+export async function issueAccountHandoff(sql: Sql, input: { pageStateHash: string; githubId: number; login: string; email: string; details?: string | null; referralCode?: string | null; now: number }): Promise<string> {
   const code = randomToken();
   sql.exec(
-    "INSERT INTO account_handoffs (code_hash, state_hash, github_id, login, email, expires_at, details) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO account_handoffs (code_hash, state_hash, github_id, login, email, details, referral_code, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     await sha256Hex(code),
     input.pageStateHash,
     input.githubId,
     input.login,
     input.email,
-    input.now + HANDOFF_TTL_MS,
     input.details ?? null,
+    input.referralCode ?? null,
+    input.now + HANDOFF_TTL_MS,
   );
   return code;
 }
 
-export async function claimAccountHandoff(sql: Sql, input: { code: string; state: string; now: number }): Promise<{ githubId: number; login: string; email: string; details: string | null } | undefined> {
+export async function claimAccountHandoff(sql: Sql, input: { code: string; state: string; now: number }): Promise<{ githubId: number; login: string; email: string; details: string | null; referralCode: string | null } | undefined> {
   const codeHash = await sha256Hex(input.code);
-  const row = sql.exec<{ state_hash: string; github_id: number; login: string; email: string; expires_at: number; details: string | null }>("SELECT * FROM account_handoffs WHERE code_hash = ?", codeHash).toArray()[0];
+  const row = sql.exec<{ state_hash: string; github_id: number; login: string; email: string; details: string | null; referral_code: string | null; expires_at: number }>("SELECT * FROM account_handoffs WHERE code_hash = ?", codeHash).toArray()[0];
   if (!row) return undefined;
   sql.exec("DELETE FROM account_handoffs WHERE code_hash = ?", codeHash);
   if (row.expires_at <= input.now || !timingSafeEqual(await sha256Hex(input.state), row.state_hash)) return undefined;
-  return { githubId: row.github_id, login: row.login, email: row.email, details: row.details ?? null };
+  return { githubId: row.github_id, login: row.login, email: row.email, details: row.details ?? null, referralCode: row.referral_code ?? null };
 }
 
 // ─── Google for dl.new accounts ─────────────────────────────────────────────
