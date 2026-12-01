@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.59.0](https://github.com/directionally-local/installer/compare/v0.58.0...v0.59.0) (2026-12-01)
+
+
+### Features
+
+* **free:** route user emails through Resend and tag every dl.new link (ENG-112) ([#538](https://github.com/directionally-local/installer/issues/538)) ([b73d466](https://github.com/directionally-local/installer/commit/b73d46602a94b29b02e8852b9ea490346b6b8310))
+
 ## [0.58.0](https://github.com/directionally-local/installer/compare/v0.57.0...v0.58.0) (2026-11-30)
 
 
