@@ -1617,8 +1617,9 @@ export function userEmailVia(c: Pick<Ctx, "env" | "config" | "fetch">): UserEmai
 }
 
 /**
- * The providers per class with the runtime `config` (its `broadcastEmailProvider`): bulk mail
- * through Resend beside the binding, everything else as `userEmailVia` (user-email-send.ts).
+ * The providers per class with the runtime `config` (its `broadcastEmailProvider`): broadcasts
+ * by their class, every user email through Resend when it is set (transactional ones keeping
+ * their class), everything else as `userEmailVia` (user-email-send.ts).
  */
 export function userEmailRoutesVia(c: Pick<Ctx, "env" | "fetch">, config: FreeConfig): UserEmailRoutes {
   return userEmailRoutes(c.env.USER_EMAIL, config, c.fetch);

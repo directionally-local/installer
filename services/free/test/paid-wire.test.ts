@@ -230,6 +230,22 @@ describe("the welcome email", () => {
     await paidAccount(service, stripe, "starter", "tia@example.com");
     assert.equal(emailsTo(service, "tia@example.com").filter((email) => email.subject === "thanks for backing dl").length, 1);
   });
+
+  it("still sends through Resend when the resend_bulk ceiling is used up (transactional reserve)", async () => {
+    // RESEND_API_KEY sends every user email through Resend; with no resend_bulk room at all the
+    // paid welcome must still go, counted as transactional, so one big broadcast day can't block it.
+    const { service, stripe } = await world({ RESEND_API_KEY: "re_test_key", RESEND_BULK_DAILY_MAX: "0" });
+    await paidAccount(service, stripe, "starter", "rex@example.com");
+    const welcome = service.calls.resend.find((call) => (call.body.to as string[])[0] === "rex@example.com" && call.body.subject === "thanks for backing dl");
+    assert.ok(welcome, "the paid welcome still sends with no resend_bulk room");
+    assert.deepEqual(welcome.body.tags, [{ name: "kind", value: "welcome_paid" }]);
+    assert.ok(service.calls.userEmail.every((message) => message.subject !== "thanks for backing dl"), "no fallback to the binding");
+    const counts = Object.fromEntries(
+      ([...service.namespaces.DIRECTORY!.instances.get("directory")!.state.db.prepare("SELECT class, n FROM email_budget_daily").all()] as Array<{ class: string; n: number }>).map((row) => [row.class, row.n]),
+    );
+    assert.equal(counts.resend_bulk ?? 0, 0, "the bulk ceiling stayed empty");
+    assert.ok((counts.transactional ?? 0) >= 1, "the welcome took the transactional class");
+  });
 });
 
 describe("the daily email budget", () => {

@@ -521,9 +521,13 @@ describe("POST /admin/emails/broadcast", () => {
       const both = userEmailRoutes(binding, { resendApiKey: "re_key", broadcastEmailProvider: "resend" }, fetcher);
       assert.deepEqual([both.transactional?.provider, both.bulk?.provider, both.bulkClass], ["cloudflare", "resend", "resend_bulk"]);
       assert.deepEqual([userEmailRoute(both, "broadcast").transport?.provider, userEmailRoute(both, "broadcast").budgetClass], ["resend", "resend_bulk"]);
-      // Lifecycle and transactional kinds alike: Resend, counted apart from the binding's budget.
-      for (const kind of ["welcome", "weekly_reset", "plan_reset", "gone_quiet", "welcome_paid", "plan_80", "access_granted", "trial_converted"] as const) {
+      // Every user kind takes Resend for tracking; only bulk mail counts as `resend_bulk`.
+      for (const kind of ["welcome", "weekly_reset", "plan_reset", "gone_quiet"] as const) {
         assert.deepEqual([userEmailRoute(both, kind).transport?.provider, userEmailRoute(both, kind).budgetClass], ["resend", "resend_bulk"], kind);
+      }
+      // Transactional mail keeps its own class and reserve, so a full broadcast day can't hold it back.
+      for (const kind of ["welcome_paid", "plan_80", "access_granted", "trial_converted"] as const) {
+        assert.deepEqual([userEmailRoute(both, kind).transport?.provider, userEmailRoute(both, kind).budgetClass], ["resend", "transactional"], kind);
       }
       // broadcastEmailProvider cloudflare moves broadcasts back, not user mail.
       const off = userEmailRoutes(binding, { resendApiKey: "re_key", broadcastEmailProvider: "cloudflare" }, fetcher);
