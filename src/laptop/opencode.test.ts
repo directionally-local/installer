@@ -264,7 +264,7 @@ describe("OpenCode's config for a run", () => {
     assert.equal(provider.npm, "@ai-sdk/openai-compatible");
     assert.deepEqual(provider.options, { baseURL: `${ORIGIN}/v1`, apiKey: `{env:${KEY_ENV}}`, includeUsage: true });
     assert.deepEqual(provider.models["gpt-6-luna"], { name: "dl / GPT-6 Luna (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: 1_050_000, output: 128_000 } });
-    assert.deepEqual(provider.models["deepseek/deepseek-v4.1-flash-1017"], { name: "dl / DeepSeek V4.1 Flash (Free)", tool_call: true, attachment: false, modalities: { input: ["text"], output: ["text"] }, limit: { context: 1_048_576, output: 65_536 } });
+    assert.deepEqual(provider.models["deepseek/deepseek-v4.1-flash-1017"], { name: "dl / DeepSeek V4.1 Flash (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: 1_048_576, output: 65_536 } });
     assert.deepEqual(Object.keys(provider.models), ["gpt-6-luna", "deepseek/deepseek-v4.1-flash-1017"]);
   });
 
