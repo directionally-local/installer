@@ -116,7 +116,7 @@ import { anthropicError, errorStatus, estimateInputTokens, toAnthropicMessage, t
 import { failedStream, responseAsStream, responseId, responsesError, streamFailure, toChatRequest as responsesToChat, toResponse, toResponsesStream } from "./responses.js";
 import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
-import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
+import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { convertTrial, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
@@ -157,7 +157,8 @@ import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
 import { allowedReturn, CAMPAIGN_CLIENT_STEPS, campaignFromParams, campaignTotals, isInstallOption, ONE_TIME_CODE, parseCampaign, planFor, WEB_SESSION_TTL_S, WEB_STATE, webCors, webFunnelCsv, type Campaign, type CampaignStep, type WebStep } from "./web-signup.js";
-import { grantUsdText, MAX_GRANT_LOGINS, MAX_GRANT_USD, parseGrantUsd, parseLogins, parseTokenGrant, TOKEN_GRANT_USAGE, type GrantResult } from "./grant.js";
+import { grantUsdText, MAX_GRANT_LOGINS, MAX_GRANT_REAL_TOKENS, MAX_GRANT_USD, parseGrantUsd, parseLogins, parseTokenGrant, TOKEN_GRANT_USAGE, type GrantResult } from "./grant.js";
+import { CLAIM_TOKEN, claimUrlFor, clubFor, DEFAULT_CLAIM_GRANT_MS, NOTICE_USAGE, noticeLine, parseContact, parseNotice, type NoticeRow } from "./personal-notice.js";
 import { completionText, isUseRisk, parseUseLabel, USE_DESCRIPTIONS_PER_PERSON_PER_DAY, USE_KEEP_DAYS, USE_MAX_TOKENS, USE_REASONING_ROOM, USE_TIMEOUT_SECONDS, useInput, useMessages, type UseInput } from "./use-description.js";
 import { fitToBudget, keywordLabel, precheckTexts, SECURITY_GPT6_MESSAGE, SECURITY_REASON, securityHoldEnds, securitySignal } from "./security-route.js";
 import { GUARD_GPT6_MESSAGE, outcomesOf, runGuard } from "./presend-guard.js";
@@ -295,6 +296,9 @@ const LIMITS = {
   agentRequestIp: { capacity: 10, perHour: 10 },
   // dl's router picks (agent-picks.ts): one per `dl` run, so a busy person makes a few an hour.
   agentPickPerson: { capacity: 60, perHour: 60 },
+  // A personal claim page (personal-notice.ts): its token is 256 random bits, so these only keep it cheap.
+  claimViewIp: perMinute(30),
+  claimIp: { capacity: 10, perHour: 30 },
 } satisfies Record<string, Limit>;
 
 export interface Env {
@@ -621,6 +625,7 @@ async function route(c: Ctx): Promise<Response> {
   }
   if (path.startsWith("/web/")) return web(c, path, method);
   if (method === "GET" && path.startsWith("/v1/referrals/")) return referralLookup(c, path.slice("/v1/referrals/".length));
+  if (path.startsWith("/v1/claim/")) return claim(c, path.slice("/v1/claim/".length), method);
   if (method === "POST" && path === "/v1/billing/checkout") return billingCheckout(c);
   if (method === "POST" && path === "/v1/billing/portal") return billingPortal(c);
   if (method === "POST" && path === "/v1/billing/webhook") return billingWebhook(c);
@@ -5083,6 +5088,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (c.background) c.background(task);
     else await task;
   }
+  // A personal notice (personal-notice.ts), at most once a UTC day: first, before the plan's own.
+  if (reservation.ok && reservation.noticeDue && answered.status === 200) {
+    const shown = await bestEffort("personal notice: not shown", () => person.claimPersonalNotice(c.now()));
+    if (shown) {
+      notices.unshift(shown.line);
+      const task = bestEffort("personal notice: seen not kept", () => directory(c).personalNoticeSeen(shown.token, c.now()));
+      if (c.background) c.background(task);
+      else await task;
+    }
+  }
   const response = notices.length > 0 ? await withNotices(answered, notices, serving.model.id) : answered;
   // Compared with what the client asked for (`asked`), not `requested`, which a plan's fallback
   // (Kimi used up → DeepSeek), a trial or the Free plan has already moved to the model that serves.
@@ -5930,6 +5945,129 @@ function upstreamDetails(status: number, text: string): Record<string, unknown> 
 
 // ─── Admin ──────────────────────────────────────────────────────────────────
 
+/**
+ * POST /admin/notice {githubId, text, expiresAt, grantTokens?, grantExpiresAt?} → {token, claimUrl}:
+ * the person's personal notice (replacing their current one, whose link stops working).
+ * GET /admin/notices: every notice, newest first, with when it was seen, opened and claimed.
+ * DELETE /admin/notice/:githubId: ends the person's current notice (its link stops working).
+ */
+async function adminNotice(c: Ctx, rest: string, method: string, actor: { githubId: number; login: string; now: number }): Promise<Response> {
+  const now = actor.now;
+  if (rest === "notices" && method === "GET") {
+    const rows = await directory(c).personalNotices();
+    return json({ notices: rows.map((row) => ({ login: row.login, ...adminNoticeView(c, row) })) });
+  }
+  if (rest === "notice" && method === "POST") {
+    const parsed = parseNotice((await readJson(c)) ?? {}, now, MAX_GRANT_REAL_TOKENS);
+    if (parsed === "invalid") return apiError(400, "invalid_request", NOTICE_USAGE);
+    const person = await directory(c).getPerson(parsed.githubId);
+    if (!person) return apiError(404, "not_found", "No such person.");
+    const token = randomToken(32);
+    const claimUrl = claimUrlFor(webOrigin(c), token);
+    await directory(c).savePersonalNotice({ ...parsed, token }, actor);
+    await account(c, parsed.githubId).setPersonalNotice({ token, line: noticeLine(parsed.text, claimUrl), expiresAt: parsed.expiresAt });
+    return json({ token, claimUrl, githubId: parsed.githubId, login: person.login, line: `${NOTICE_PREFIX}${noticeLine(parsed.text, claimUrl)}` });
+  }
+  const match = /^notice\/([1-9][0-9]{0,15})$/.exec(rest);
+  if (match && method === "DELETE") {
+    const githubId = Number(match[1]);
+    const token = await directory(c).deletePersonalNotice(githubId, actor);
+    await account(c, githubId).stopPersonalNotice(null);
+    if (!token) return apiError(404, "not_found", "That person has no current notice.");
+    return json({ githubId, deleted: true });
+  }
+  return apiError(404, "not_found", "Use POST /admin/notice, GET /admin/notices or DELETE /admin/notice/:githubId.");
+}
+
+function adminNoticeView(c: Ctx, row: NoticeRow) {
+  return {
+    githubId: row.github_id,
+    token: row.token,
+    claimUrl: claimUrlFor(webOrigin(c), row.token),
+    text: row.text,
+    expiresAt: row.expires_at,
+    grantTokens: row.grant_tokens,
+    grantExpiresAt: row.grant_expires_at,
+    createdAt: row.created_at,
+    createdBy: row.created_by,
+    deletedAt: row.deleted_at,
+    seenAt: row.seen_at,
+    seenCount: row.seen_count,
+    lastSeenAt: row.last_seen_at,
+    clickedAt: row.clicked_at,
+    claimedAt: row.claimed_at,
+    contact: row.contact_kind ? { kind: row.contact_kind, value: row.contact_value, at: row.contact_at } : null,
+  };
+}
+
+/**
+ * GET /v1/claim/:token (public; CORS for dl.new): the claim page's facts. Opening it sets
+ * clickedAt, which also stops the notice in the tool. POST /v1/claim/:token {contact?}: applies
+ * the notice's grant once (ENG-95's token top-up, id `claim:<token>`), keeps the contact, and
+ * answers the same shape. 404 for an unknown, replaced or deleted token; POST refuses an expired
+ * notice (410) and a blocked or suspended account (403). Per network: LIMITS.claimViewIp, claimIp.
+ */
+async function claim(c: Ctx, token: string, method: string): Promise<Response> {
+  const origin = c.request.headers.get("origin");
+  const origins = webOrigins(c);
+  const cors = webCors(origin, origins);
+  const reply = (response: Response): Response => {
+    const headers = new Headers(response.headers);
+    for (const [name, value] of Object.entries(cors)) headers.set(name, value);
+    headers.set("cache-control", "no-store");
+    return new Response(response.body, { status: response.status, headers });
+  };
+  if (method === "OPTIONS") return reply(new Response(null, { status: 204 }));
+  if (method !== "GET" && method !== "POST") return reply(apiError(405, "method_not_allowed", "GET or POST /v1/claim/:token."));
+  if (origin !== null && !origins.includes(origin)) return reply(apiError(403, "forbidden_origin", "Only dl.new can call this."));
+  const retry = await limited(c, `claim:${method === "GET" ? "view" : "claim"}:ip:${c.ipNet}`, method === "GET" ? LIMITS.claimViewIp : LIMITS.claimIp);
+  if (retry !== undefined) return reply(rateLimited(retry));
+  const notFound = () => reply(apiError(404, "not_found", "This claim link isn't valid."));
+  if (!CLAIM_TOKEN.test(token)) return notFound();
+  const facts = await directory(c).claimFacts(token);
+  if (!facts || facts.login === null) return notFound();
+  const { notice } = facts;
+  const githubId = notice.github_id;
+  const now = c.now();
+  const { config } = await runtime(c);
+  const grantExpiresAt = notice.grant_expires_at ?? now + DEFAULT_CLAIM_GRANT_MS;
+  const expired = notice.expires_at <= now || grantExpiresAt <= now;
+  let claimedAt = notice.claimed_at;
+  if (method === "GET") {
+    if (notice.clicked_at === null) await directory(c).personalNoticeClicked(token, now);
+    await account(c, githubId).stopPersonalNotice(token);
+  } else {
+    const body = (await readJson(c)) ?? {};
+    const contact = parseContact(body.contact);
+    if (contact === "invalid") return reply(apiError(400, "invalid_request", 'Send {} or {contact: {kind: "telegram" | "whatsapp" | "x", value: "at most 100 characters"}}.'));
+    if (facts.status === "blocked") return reply(blockedError());
+    if (facts.status !== "active") return reply(apiError(403, "suspended", "This account can't claim tokens now."));
+    if (claimedAt === null && expired) return reply(apiError(410, "claim_expired", "This claim link has expired."));
+    if (claimedAt === null) {
+      const tokens = countedLimit(notice.grant_tokens, config.cachedTokenWeight);
+      const grant = await account(c, githubId).grantTopup({ id: `claim:${token}`, tokens, createdAt: now, expiresAt: grantExpiresAt, model: DEEPSEEK_MODEL });
+      if (grant.created) {
+        await directory(c).logTokenGrant(githubId, { id: `claim:${token.slice(0, 8)}`, realTokens: notice.grant_tokens, tokens, expiresAt: new Date(grant.expiresAt).toISOString(), via: "claim" }, { githubId, login: facts.login, now });
+      }
+      claimedAt = now;
+    }
+    await directory(c).personalNoticeClaimed(token, now, contact);
+    await account(c, githubId).stopPersonalNotice(token);
+  }
+  return reply(
+    json({
+      login: facts.login,
+      avatarUrl: `https://github.com/${encodeURIComponent(facts.login)}.png?size=200`,
+      tokensBurned: facts.tokensBurned,
+      club: clubFor(facts.tokensBurned),
+      grantTokens: notice.grant_tokens,
+      claimed: claimedAt !== null,
+      expired,
+      referralUrl: facts.referralCode ? referralLink(config.referralLinkBase, facts.referralCode) : null,
+    }),
+  );
+}
+
 async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   const identity = await authenticate(c);
   if (identity instanceof Response) return identity;
@@ -5942,6 +6080,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   const actor = { githubId: identity.githubId, login: identity.login, now };
   // dl.new's paid plans: unclaimed payments, refunds (paid-web.ts).
   if (rest.startsWith("paid/")) return paidAdmin(c, rest.slice("paid/".length), method);
+  // Personal in-tool notices with a claim page (personal-notice.ts, ENG-97).
+  if (rest === "notice" || rest === "notices" || rest.startsWith("notice/")) return adminNotice(c, rest, method, actor);
 
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
   if (method === "GET" && rest === "no-github") {

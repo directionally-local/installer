@@ -663,6 +663,32 @@ For the dl.new invite page. Rate-limited per IP (60 a minute), `cache-control: p
   an admitted, unsuspended account. `login` is the current GitHub login.
 - `404 {"valid": false}` otherwise. Nothing else is returned: no id, usage or dates.
 
+### `GET|POST /v1/claim/<token>` (public): a personal claim page (ENG-97)
+
+For dl.new/claim/<token>. CORS for dl.new only (`OPTIONS` answers the preflight; another `Origin`
+gets 403), `cache-control: no-store`, rate-limited per network (GET 30 a minute, POST 10 at once and
+30 an hour). An admin makes the notice and its token with `POST /admin/notice` (below).
+
+- `GET` → `200 {"login", "avatarUrl", "tokensBurned", "club": "1B"|"500M"|"100M"|null, "grantTokens",
+  "claimed", "expired", "referralUrl"}`. `tokensBurned`: all-time real tokens (prompt with cached,
+  plus completion). Opening it sets `clickedAt`, which also stops the notice in the tool.
+- `POST {"contact"?: {"kind": "telegram"|"whatsapp"|"x", "value": "<=100 chars"}}` → the same shape
+  with `claimed: true`. Applies the grant once (ENG-95's token top-up, id `claim:<token>`, DeepSeek
+  only); a second call grants nothing. `410 claim_expired` past the notice's (or grant's) expiry,
+  `403 blocked` / `403 suspended` for such an account, `400` for a bad contact.
+- `404` for an unknown, replaced or deleted token. Never an email or any other personal data.
+
+Admin side (`/admin/...`, also `/v1/admin/...`):
+
+- `POST /admin/notice {"githubId", "text", "expiresAt": ms, "grantTokens"?: real tokens (default
+  50M), "grantExpiresAt"?: ms (default 30 days after the claim)}` → `{"token", "claimUrl", "line"}`.
+  Replaces the person's current notice (its link stops working). The person's next answers start
+  with `[dl.new] <text> <claimUrl>`, at most once a UTC day, on every chat path (`/v1/chat/completions`,
+  `/anthropic`, stream and JSON), until `expiresAt`, the link is opened, it is claimed or deleted.
+- `GET /admin/notices` → every notice, newest first: `seenAt` (first), `seenCount`, `lastSeenAt`,
+  `clickedAt`, `claimedAt`, `contact`, `deletedAt`.
+- `DELETE /admin/notice/<githubId>` ends the current one.
+
 ### `GET /v1/status` (public)
 
 Whether a new person gets free tokens right now, so a client can say so before sign-in. No auth,

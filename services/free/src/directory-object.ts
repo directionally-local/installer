@@ -69,6 +69,7 @@ import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
 import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudget, type EmailBudget, type EmailClass, type EmailCounts } from "./email-budget.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
+import { PERSONAL_NOTICE_SCHEMA, currentNotice, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
 import {
   endTrialRow,
@@ -531,6 +532,8 @@ const SCHEMA = [
   // Counts behind the Slack posts about feedback, agent requests and provider inquiries.
   ...SLACK_FEEDBACK_SCHEMA,
   ...AGENT_PICK_SCHEMA,
+  // Personal in-tool notices and their claim pages (personal-notice.ts, ENG-97).
+  ...PERSONAL_NOTICE_SCHEMA,
   `CREATE TABLE IF NOT EXISTS people (
      github_id    INTEGER PRIMARY KEY,
      login        TEXT NOT NULL,
@@ -4945,6 +4948,60 @@ export class DirectoryObject extends DurableObject {
   /** Picks, usage, retention and paying people by coding agent over the last `days` days (admins left out). */
   async agentsReport(input: { now: number; days: number; adminIds: readonly number[] }): Promise<AgentsReport> {
     return agentsReport(this.ctx.storage.sql, input);
+  }
+
+  // ─── Personal notices and claim pages (personal-notice.ts) ──────────────────
+
+  /** Makes a person's current notice (their previous one is marked deleted), logged as the admin's. */
+  async savePersonalNotice(input: NoticeInput & { token: string }, actor: { githubId: number; login: string; now: number }): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      saveNotice(this.ctx.storage.sql, { ...input, now: actor.now, createdBy: actor.login });
+      this.#log(`personal_notice:${input.githubId}`, null, { text: input.text, expiresAt: input.expiresAt, grantTokens: input.grantTokens, grantExpiresAt: input.grantExpiresAt }, actor);
+    });
+  }
+
+  /** Marks a person's current notice deleted; its token, or undefined when there was none. */
+  async deletePersonalNotice(githubId: number, actor: { githubId: number; login: string; now: number }): Promise<string | undefined> {
+    return this.ctx.storage.transactionSync(() => {
+      const token = deleteNotice(this.ctx.storage.sql, githubId, actor.now);
+      if (token) this.#log(`personal_notice:${githubId}`, null, { deleted: true }, actor);
+      return token;
+    });
+  }
+
+  /** Every notice made, newest first, with the person's login. */
+  async personalNotices(): Promise<Array<NoticeRow & { login: string | null }>> {
+    return listNotices(this.ctx.storage.sql);
+  }
+
+  /** The notice was shown in the tool. */
+  async personalNoticeSeen(token: string, now: number): Promise<void> {
+    noticeSeen(this.ctx.storage.sql, token, now);
+  }
+
+  /**
+   * A claim page's facts for a current notice: the notice, the person's login and status, their
+   * all-time real tokens (prompt with cached, plus completion) and their referral code, if they
+   * have one. Undefined for an unknown, replaced or deleted token.
+   */
+  async claimFacts(token: string): Promise<{ notice: NoticeRow; login: string | null; status: string | null; tokensBurned: number; referralCode: string | null } | undefined> {
+    const sql = this.ctx.storage.sql;
+    const notice = currentNotice(sql, token);
+    if (!notice) return undefined;
+    const person = sql.exec<{ login: string; status: string }>("SELECT login, status FROM people WHERE github_id = ?", notice.github_id).toArray()[0];
+    const totals = sql.exec<{ tokens: number }>("SELECT prompt_tokens + completion_tokens AS tokens FROM person_totals WHERE github_id = ?", notice.github_id).toArray()[0];
+    const code = sql.exec<{ code: string }>("SELECT code FROM referral_codes WHERE github_id = ?", notice.github_id).toArray()[0];
+    return { notice: { ...notice }, login: person?.login ?? null, status: person?.status ?? null, tokensBurned: totals?.tokens ?? 0, referralCode: code?.code ?? null };
+  }
+
+  /** The claim page was opened: sets clicked_at the first time (true when this call did). */
+  async personalNoticeClicked(token: string, now: number): Promise<boolean> {
+    return noticeClicked(this.ctx.storage.sql, token, now);
+  }
+
+  /** The grant was applied: sets claimed_at (first time) and keeps the contact, when given. */
+  async personalNoticeClaimed(token: string, now: number, contact: { kind: ContactKind; value: string } | undefined): Promise<void> {
+    this.ctx.storage.transactionSync(() => noticeClaimed(this.ctx.storage.sql, token, now, contact));
   }
 
   // ─── Agent requests (agent-request.ts) ─────────────────────────────────────
