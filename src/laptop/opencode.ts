@@ -82,7 +82,7 @@ export interface FreeTierModel {
  * now. dl asks the service first, so a model opened to other agents shows up without a new dl.
  */
 export const FREE_TIER_MODELS: readonly FreeTierModel[] = [
-  { id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: false },
+  { id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
 ];
 /** OpenCode's default model under "dl": DeepSeek V4.1 Flash. */
 export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017";
