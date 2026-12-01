@@ -137,6 +137,31 @@ describe("Codex's requests → chat completions", () => {
     ]);
   });
 
+  it("moves a tool output's images into a user message after the tool messages, for a model that reads them", () => {
+    const shot = { type: "input_image", image_url: "data:image/png;base64,BBBB" };
+    const input = [
+      { type: "message", role: "user", content: "take two screenshots" },
+      { type: "function_call", call_id: "c1", name: "shot", arguments: "{}" },
+      { type: "function_call", call_id: "c2", name: "shot", arguments: "{}" },
+      { type: "function_call_output", call_id: "c1", output: [{ type: "input_text", text: "saved" }, shot] },
+      { type: "function_call_output", call_id: "c2", output: [shot] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "Both taken." }] },
+    ];
+    const image = { type: "image_url", image_url: { url: "data:image/png;base64,BBBB" } };
+    const messages = translate({ model: MODEL, input }, { vision: true }).body.messages as unknown[];
+    assert.deepEqual(messages.slice(2), [
+      { role: "tool", tool_call_id: "c1", content: "saved\n[The image from this tool output follows in the next message.]" },
+      { role: "tool", tool_call_id: "c2", content: "[The image from this tool output follows in the next message.]" },
+      { role: "user", content: [image, image] },
+      { role: "assistant", content: "Both taken." },
+    ]);
+    // A user message right after takes the images in with its own parts.
+    const next = translate({ model: MODEL, input: [...input.slice(0, 5), { type: "message", role: "user", content: "what do you see?" }] }, { vision: true }).body.messages as unknown[];
+    assert.deepEqual(next.at(-1), { role: "user", content: [image, image, { type: "text", text: "what do you see?" }] });
+    // Without vision: notes in the tool messages, as before.
+    assert.deepEqual((translate({ model: MODEL, input }).body.messages as unknown[])[2], { role: "tool", tool_call_id: "c1", content: `saved\n\n${IMAGE_OMITTED}` });
+  });
+
   it("maps namespaced and freeform tool calls in the history back to the names the model was given", () => {
     const out = translate({
       model: MODEL,

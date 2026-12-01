@@ -156,6 +156,39 @@ describe("Anthropic requests → chat completions", () => {
     assert.deepEqual(seeing.body.messages, [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }, { type: "text", text: "x" }] }]);
   });
 
+  it("sends a tool result's images in the user message after the tool messages, for a model that reads them", () => {
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "CCCC" } };
+    const out = toChatRequest(
+      {
+        messages: [
+          { role: "user", content: "read shot.png" },
+          { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "shot.png" } }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: [image] }, { type: "text", text: "what is it?" }] },
+        ],
+      },
+      { model: MODEL, vision: true },
+    );
+    assert.ok(out.ok);
+    assert.deepEqual((out.body.messages as unknown[]).slice(2), [
+      { role: "tool", tool_call_id: "toolu_1", content: "[The image from this tool result follows in the next message.]" },
+      { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,CCCC" } }, { type: "text", text: "what is it?" }] },
+    ]);
+  });
+
+  it("passes the text of plain-text documents; PDFs stay a note", () => {
+    const messages = [
+      {
+        role: "user",
+        content: [
+          { type: "document", title: "notes.txt", source: { type: "text", media_type: "text/plain", data: "hello doc" } },
+          { type: "document", source: { type: "content", content: [{ type: "text", text: "part one" }] } },
+          { type: "document", source: { type: "base64", media_type: "application/pdf", data: "AA" } },
+        ],
+      },
+    ];
+    assert.deepEqual(translate({ messages }).body.messages, [{ role: "user", content: `[Document: notes.txt]\nhello doc\n\npart one\n\n${DOCUMENT_OMITTED}` }]);
+  });
+
   it("refuses a body without messages, or with an unknown role", () => {
     assert.equal(toChatRequest({}, OPTIONS).ok, false);
     assert.equal(toChatRequest({ messages: [{ role: "tool", content: "x" }] }, OPTIONS).ok, false);
