@@ -67,11 +67,11 @@ describe("emails to users through Cloudflare Email Service", () => {
     assert.equal(bindingSender("<sina@directionallylocal.com>"), "sina@directionallylocal.com");
   });
 
-  it("sends the welcome through the binding, not Resend, with the same copy, sender, reply-to and headers (broadcastEmailProvider cloudflare)", async () => {
-    const s = await createService({ OPEN_ADMISSION: "true", RESEND_API_KEY: "re_test_key", BROADCAST_EMAIL_PROVIDER: "cloudflare" }, { userEmail: true });
+  it("sends the welcome through the binding when there is no key, with the same copy, sender, reply-to and headers", async () => {
+    const s = await createService({ OPEN_ADMISSION: "true", BROADCAST_EMAIL_PROVIDER: "cloudflare" }, { userEmail: true });
     const flow = await startBrowserFlow(s.request, { id: 200, login: "alice", email: "alice@work.example" });
     assert.match(flow.page, /signed in/);
-    assert.equal(s.calls.resend.length, 0, "the binding wins over Resend");
+    assert.equal(s.calls.resend.length, 0, "no key: the binding");
     assert.equal(s.calls.userEmail.length, 1);
     const message = s.calls.userEmail[0]!;
     assert.deepEqual(message.from, { email: "sina@directionallylocal.com", name: "sina" });
@@ -85,6 +85,25 @@ describe("emails to users through Cloudflare Email Service", () => {
     assert.deepEqual(Object.keys(headers).sort(), ["List-Unsubscribe", "List-Unsubscribe-Post"], "only allowlisted headers; Reply-To is the API field");
     assert.ok(String(message.text).endsWith(`\n\ndon't want these? ${link}\n`));
     assert.equal(rows(s)[0]!.status, "sent");
+  });
+
+  it("sends user mail through Resend, with the kind tag, whenever the key is set (even with broadcastEmailProvider cloudflare)", async () => {
+    const s = await createService({ OPEN_ADMISSION: "true", RESEND_API_KEY: "re_test_key", BROADCAST_EMAIL_PROVIDER: "cloudflare" }, { userEmail: true });
+    const flow = await startBrowserFlow(s.request, { id: 204, login: "dara", email: "dara@work.example" });
+    assert.match(flow.page, /signed in/);
+    assert.equal(s.calls.userEmail.length, 0, "Resend takes it, not the binding");
+    assert.equal(s.calls.resend.length, 1);
+    const body = s.calls.resend[0]!.body;
+    assert.deepEqual(body.tags, [{ name: "kind", value: "welcome" }], "split opens and clicks per email");
+    assert.equal((body.to as string[])[0], "dara@work.example");
+  });
+
+  it("keeps sign-in codes on the binding when both providers are set", async () => {
+    const s = await createService({ OPEN_ADMISSION: "true", RESEND_API_KEY: "re_test_key" }, { userEmail: true });
+    const asked = await s.request("POST", "/web/auth/email/start", { body: { email: "cody@work.example" } });
+    assert.equal(asked.status, 200, await asked.clone().text());
+    assert.equal(s.calls.userEmail.length, 1, "the binding sends the code");
+    assert.equal(s.calls.resend.length, 0, "never Resend");
   });
 
   it("sends without RESEND_API_KEY when the binding exists", async () => {
@@ -480,36 +499,45 @@ describe("POST /admin/emails/broadcast", () => {
       assert.deepEqual(budgetRows(s), { bulk: 3 });
     });
 
-    it("sends lifecycle mail through Resend and transactional mail through the binding", async () => {
+    it("sends every user email through Resend (lifecycle and notice alike) and keeps broadcasts on their class", async () => {
       const { s, admin } = await setup(RESEND);
-      // The welcome (lifecycle, bulk) through Resend.
+      // The welcome (lifecycle) through Resend.
       await startBrowserFlow(s.request, { id: 520, login: "nia", email: "nia@example.com" });
       assert.deepEqual(s.calls.resend.map((call) => (call.body.to as string[])[0]), ["nia@example.com"]);
       assert.match((s.calls.resend[0]!.body.headers as Record<string, string>)["List-Unsubscribe"]!, /\/email\/stop\?u=520&t=/);
       assert.equal(s.calls.userEmail.length, 0);
       assert.equal(budgetRows(s).resend_bulk, 1);
-      // The admin's test email takes the provider the real one would: typed copy as a broadcast, a kind by its class.
+      // The admin's test email takes the provider the real one would: typed copy as a broadcast, a kind like any other.
       const typed = await s.request("POST", "/admin/emails/test", { token: admin, body: { subject: "hi", text: "hey", to: "me@example.org" } });
       assert.equal(((await typed.json()) as { provider: string }).provider, "resend");
       const granted = await s.request("POST", "/admin/emails/test", { token: admin, body: { kind: "access_granted", to: "me@example.org" } });
-      assert.equal(((await granted.json()) as { provider: string }).provider, "cloudflare");
-      assert.equal(s.calls.userEmail.at(-1)!.to, "me@example.org");
+      assert.equal(((await granted.json()) as { provider: string }).provider, "resend");
+      assert.equal((s.calls.resend.at(-1)!.body.to as string[])[0], "me@example.org");
     });
 
-    it("routes per class: bulk to Resend only beside the binding with the setting on", () => {
+    it("routes every user kind through Resend when it is set, and broadcasts by their class", () => {
       const binding = { send: async () => ({ messageId: "x" }) };
       const fetcher = async () => new Response();
       const both = userEmailRoutes(binding, { resendApiKey: "re_key", broadcastEmailProvider: "resend" }, fetcher);
       assert.deepEqual([both.transactional?.provider, both.bulk?.provider, both.bulkClass], ["cloudflare", "resend", "resend_bulk"]);
       assert.deepEqual([userEmailRoute(both, "broadcast").transport?.provider, userEmailRoute(both, "broadcast").budgetClass], ["resend", "resend_bulk"]);
-      for (const kind of ["welcome", "weekly_reset", "plan_reset", "gone_quiet"] as const) assert.equal(userEmailRoute(both, kind).transport?.provider, "resend", kind);
-      for (const kind of ["welcome_paid", "plan_80", "access_granted", "trial_converted"] as const) {
-        assert.deepEqual([userEmailRoute(both, kind).transport?.provider, userEmailRoute(both, kind).budgetClass], ["cloudflare", "transactional"], kind);
+      // Every user kind takes Resend for tracking; only bulk mail counts as `resend_bulk`.
+      for (const kind of ["welcome", "weekly_reset", "plan_reset", "gone_quiet"] as const) {
+        assert.deepEqual([userEmailRoute(both, kind).transport?.provider, userEmailRoute(both, kind).budgetClass], ["resend", "resend_bulk"], kind);
       }
+      // Transactional mail keeps its own class and reserve, so a full broadcast day can't hold it back.
+      for (const kind of ["welcome_paid", "plan_80", "access_granted", "trial_converted"] as const) {
+        assert.deepEqual([userEmailRoute(both, kind).transport?.provider, userEmailRoute(both, kind).budgetClass], ["resend", "transactional"], kind);
+      }
+      // broadcastEmailProvider cloudflare moves broadcasts back, not user mail.
       const off = userEmailRoutes(binding, { resendApiKey: "re_key", broadcastEmailProvider: "cloudflare" }, fetcher);
       assert.deepEqual([off.bulk?.provider, off.bulkClass], ["cloudflare", "bulk"]);
+      assert.deepEqual([userEmailRoute(off, "broadcast").transport?.provider, userEmailRoute(off, "welcome").transport?.provider], ["cloudflare", "resend"]);
       const noKey = userEmailRoutes(binding, { resendApiKey: undefined, broadcastEmailProvider: "resend" }, fetcher);
       assert.deepEqual([noKey.bulk?.provider, noKey.bulkClass], ["cloudflare", "bulk"]);
+      // No key: every user kind back on the binding, by its class, as before.
+      assert.deepEqual([userEmailRoute(noKey, "welcome_paid").transport?.provider, userEmailRoute(noKey, "welcome_paid").budgetClass], ["cloudflare", "transactional"]);
+      assert.deepEqual([userEmailRoute(noKey, "weekly_reset").transport?.provider, userEmailRoute(noKey, "weekly_reset").budgetClass], ["cloudflare", "bulk"]);
       // Resend alone (no binding): everything through it, on the one budget, as before.
       const resendOnly = userEmailRoutes(undefined, { resendApiKey: "re_key", broadcastEmailProvider: "resend" }, fetcher);
       assert.deepEqual([resendOnly.transactional?.provider, resendOnly.bulk?.provider, resendOnly.bulkClass], ["resend", "resend", "bulk"]);

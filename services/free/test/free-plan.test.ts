@@ -318,7 +318,8 @@ describe("the Free plan: switched on", () => {
     const at100 = emails.filter((m) => m.subject === "your free plan tokens are used for this week");
     assert.equal(at80.length, 1, JSON.stringify(emails.map((m) => m.subject)));
     assert.equal(at100.length, 1);
-    for (const mail of [...at80, ...at100]) assert.ok(mail.text.includes(`https://dl.new\n${STARTER}`), mail.text);
+    for (const mail of at80) assert.ok(mail.text.includes(`https://dl.new/?utm_source=email&utm_medium=email&utm_campaign=free_80\n${STARTER}`), mail.text);
+    for (const mail of at100) assert.ok(mail.text.includes(`https://dl.new/?utm_source=email&utm_medium=email&utm_campaign=free_100\n${STARTER}`), mail.text);
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.state, "used_up");
     assert.match(usage.freePlan.line, /are used\. They reset Mon 00:00 UTC\. Upgrade at https:\/\/dl\.new/);

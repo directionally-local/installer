@@ -213,7 +213,7 @@ export const RUNTIME_SETTINGS = {
   userEmailsTransactionalReserve: { kind: "count", env: "USER_EMAILS_TRANSACTIONAL_RESERVE" },
   /** Sign-in and email-change codes a UTC day at most, outside userEmailsDailyMax (default 300). */
   emailCodesDailyMax: { kind: "count", env: "EMAIL_CODES_DAILY_MAX" },
-  /** Where bulk mail (broadcasts, lifecycle) goes when RESEND_API_KEY is set beside the USER_EMAIL binding: "resend" (default) or "cloudflare". Codes and transactional mail stay on the binding. */
+  /** Where broadcasts go when RESEND_API_KEY is set beside the USER_EMAIL binding: "resend" (default) or "cloudflare". User emails go through Resend either way (transactional ones still count as transactional); codes stay on the binding. */
   broadcastEmailProvider: { kind: "emailProvider", env: "BROADCAST_EMAIL_PROVIDER" },
   /** Bulk mail through Resend a UTC day at most, outside the binding's userEmailsDailyMax (default 2000). */
   resendBulkDailyMax: { kind: "count", env: "RESEND_BULK_DAILY_MAX" },

@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { ADMIN_ID, completion, createService, MODEL, NOW, startBrowserFlow, usage, type Service } from "./harness.js";
 import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
-import { FOOTER, renderUserEmail, resetsText, USER_EMAILS } from "../src/user-emails.js";
+import { emailCampaign, FOOTER, renderUserEmail, resetsText, trackEmailLinks, USER_EMAILS } from "../src/user-emails.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
@@ -344,5 +344,36 @@ describe("emails to users: switches and failures", () => {
     assert.equal(rows(s)[0]!.status, "sent");
     await scheduled(s, RUN + DAY);
     assert.equal(subjects(s).filter((subject) => subject === "you're in").length, 2);
+  });
+});
+
+describe("emails to users: link tracking", () => {
+  const values = {
+    resets: "monday 10 nov",
+    unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
+    planWelcome: { plan: "dl.new Starter", limits: "- DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)", bonus: "", promo: "" },
+  };
+
+  it("tags every dl.new link with utm_source=email and utm_campaign=<kind>, and quotes one inside a curl command", () => {
+    const text = trackEmailLinks(renderUserEmail("welcome_free", values).body, "welcome_free");
+    // The install command's URL is quoted so the & doesn't split it in the shell.
+    assert.match(text, /curl -fsSL "https:\/\/dl\.new\/\?utm_source=email&utm_medium=email&utm_campaign=welcome_free" \| sh/);
+    // Every dl.new link carries the campaign; api.dl.new and the stop link are left alone.
+    const urls = [...text.matchAll(/https?:\/\/\S+/g)].map((match) => match[0]!);
+    for (const url of urls.filter((url) => /^https?:\/\/dl\.new(?=[/?#]|$)/.test(url))) assert.match(url, /utm_source=email&utm_medium=email&utm_campaign=welcome_free/, url);
+    assert.match(text, /https:\/\/free\.directionallylocal\.com\/email\/stop\?u=1&t=x/);
+  });
+
+  it("tags plain links and leaves api.dl.new alone", () => {
+    assert.equal(
+      trackEmailLinks("usage: https://dl.new/usage\nbase: https://api.dl.new/v1 and https://dl.new.", "free_80"),
+      "usage: https://dl.new/usage?utm_source=email&utm_medium=email&utm_campaign=free_80\nbase: https://api.dl.new/v1 and https://dl.new/?utm_source=email&utm_medium=email&utm_campaign=free_80.",
+    );
+  });
+
+  it("keeps a link's own utm_campaign, and names tips_d0 d0-welcome", () => {
+    assert.equal(trackEmailLinks("https://dl.new/?utm_campaign=blog", "weekly_reset"), "https://dl.new/?utm_campaign=blog");
+    assert.equal(emailCampaign("tips_d0"), "d0-welcome");
+    assert.equal(emailCampaign("welcome_free"), "welcome_free");
   });
 });
