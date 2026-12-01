@@ -9,11 +9,12 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
  * by `userEmailTransport`: Cloudflare Email Service through the optional `send_email` binding
  * USER_EMAIL when it exists, else Resend's HTTP API with RESEND_API_KEY. With neither, nothing
  * is sent and nothing fails; the runtime setting `userEmails` turns them all off without a deploy.
- * With both, `userEmailRoutes` splits them by class: codes and transactional mail stay on the
- * binding, bulk mail (lifecycle kinds and broadcasts) goes through Resend while the runtime
- * setting `broadcastEmailProvider` is "resend" (the default), counted against its own
- * `resendBulkDailyMax` and never the binding's budget. A failed Resend send is never retried
- * through the binding.
+ * With both, `userEmailRoutes` keeps codes and other security mail on the binding (a separate
+ * path, paid-web.ts), and sends every email to a user through Resend so opens and clicks can be
+ * tracked there, counted as `resend_bulk` (its own `resendBulkDailyMax`, never the binding's
+ * budget); broadcasts follow `broadcastEmailProvider` as before. A failed Resend send is never
+ * retried through the binding. Every dl.new link carries `utm_source=email&utm_medium=email&
+ * utm_campaign=<kind>` (user-emails.ts trackEmailLinks) and each send its Resend `kind` tag.
  *
  *   welcome      right after a new sign-up gives their email on the details step (app.ts)
  *   welcome_paid dl.new: right after a payment is claimed onto an account (paid-web.ts)

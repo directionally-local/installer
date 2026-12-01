@@ -281,17 +281,17 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   webApiUrl: string;
   /**
    * Resend's API key (RESEND_API_KEY, a secret) for emails to users: every email when the
-   * USER_EMAIL binding (Cloudflare Email Service) is absent, and bulk mail (broadcasts, lifecycle)
-   * beside the binding while `broadcastEmailProvider` is "resend". With neither, none are sent.
-   * Never logged.
+   * USER_EMAIL binding (Cloudflare Email Service) is absent, and every email to a user beside the
+   * binding too (so opens and clicks can be tracked there), whatever `broadcastEmailProvider`
+   * says; broadcasts follow that setting. With neither provider, none are sent. Never logged.
    */
   resendApiKey: string | undefined;
   /**
-   * Where bulk mail goes when both the USER_EMAIL binding and RESEND_API_KEY exist
+   * Where broadcasts go when both the USER_EMAIL binding and RESEND_API_KEY exist
    * (BROADCAST_EMAIL_PROVIDER, default "resend"; also a runtime setting): "resend" sends
-   * broadcasts and lifecycle mail through Resend, against `resendBulkDailyMax` and not the
-   * binding's budget; "cloudflare" keeps them on the binding. Codes and transactional mail always
-   * use the binding (user-email-send.ts userEmailRoutes).
+   * broadcasts through Resend, against `resendBulkDailyMax` and not the binding's budget;
+   * "cloudflare" keeps them on the binding. Emails to a user take Resend whenever the key is set,
+   * and codes and other security mail always use the binding (user-email-send.ts userEmailRoute).
    */
   broadcastEmailProvider: BroadcastEmailProvider;
   /** The sender of emails to users (EMAIL_FROM), name and address. */

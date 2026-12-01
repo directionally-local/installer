@@ -13,9 +13,9 @@
  * So a day sends at most userEmailsDailyMax + emailCodesDailyMax (600 by default) through the
  * USER_EMAIL binding. Raise them once the provider's quota is known.
  *
- * Bulk mail through Resend (`broadcastEmailProvider` "resend", the default when RESEND_API_KEY is
- * set beside the binding; user-email-send.ts userEmailRoutes) has its own class and ceiling, so it
- * never takes from the binding's budget above:
+ * Mail through Resend (every email to a user while RESEND_API_KEY is set, and broadcasts while
+ * `broadcastEmailProvider` is "resend"; user-email-send.ts userEmailRoutes) has its own class and
+ * ceiling, so it never takes from the binding's budget above:
  *
  *   resendBulkDailyMax              (default 2000) bulk mail through Resend a UTC day
  *
