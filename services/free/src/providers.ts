@@ -632,9 +632,6 @@ export function providerFallbackNotice(model: FreeModel, block: ProviderBlock, p
   return `${model.name} on ${providerName} is out of ${free}credit; ${fallbackName} serves for now.`;
 }
 
-/** The 80% credit warning for a registry provider: sent once per balance. */
-export const REGISTRY_CREDIT_ALERT_SHARE = 0.8;
-
 /** A seller handle on the exchange: letters, digits, spaces and `.-_*`, as `providers.allow` takes them. */
 const SELLER = /^[A-Za-z0-9*][A-Za-z0-9 ._*-]{0,63}$/;
 

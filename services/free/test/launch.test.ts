@@ -4,7 +4,7 @@ import { ADMIN_ID, allowServerKeys, authorize, completion, createService, MODEL,
 import { etaAt, forecast, queueOrder, shouldQueue, waitText } from "../src/queue.js";
 import { codeFor, normalizeReferralCode } from "../src/referrals.js";
 import { networkOf } from "../src/network.js";
-import { alertRequest, crossed, deliverAlerts, mimeMessage, resolveKind, weeklySpendAlert } from "../src/alerts.js";
+import { alertRequest, CREDIT_THRESHOLDS, crossed, deliverAlerts, mimeMessage, resolveKind, weeklySpendAlert } from "../src/alerts.js";
 
 const DAY = 86_400_000;
 const WEEK = 7 * DAY;
@@ -604,6 +604,11 @@ describe("spend alerts", () => {
     assert.deepEqual(crossed(0.85, new Set([0.5])), { threshold: 0.8, mark: [0.8] });
     assert.equal(crossed(0.85, new Set([0.5, 0.8])), undefined);
     assert.equal(crossed(0.49, new Set()), undefined);
+    // Credit pools add 70%; a step below one already sent never fires late.
+    assert.deepEqual(crossed(0.72, new Set([0.5]), CREDIT_THRESHOLDS), { threshold: 0.7, mark: [0.7] });
+    assert.deepEqual(crossed(0.85, new Set(), CREDIT_THRESHOLDS), { threshold: 0.8, mark: [0.5, 0.7, 0.8] });
+    assert.equal(crossed(0.85, new Set([0.8]), CREDIT_THRESHOLDS), undefined);
+    assert.deepEqual(crossed(1, new Set([0.8]), CREDIT_THRESHOLDS), { threshold: 1, mark: [1] });
   });
 
   it("formats for Discord, Slack and Telegram", () => {

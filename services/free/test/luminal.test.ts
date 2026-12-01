@@ -320,15 +320,16 @@ describe("Luminal credit", () => {
     assert.equal(service.calls.openRouter.length, 1);
   });
 
-  it("alerts at 50%, 80% and 100% of the credit, once each", async () => {
-    const { service, token } = await member({ LUMINAL_CREDIT_USD: "1" });
+  it("alerts at 50%, 70%, 80% and 100% of the credit, once each", async () => {
+    const { service, token } = await member({ LUMINAL_CREDIT_USD: "1.2" });
     service.setLuminal(() => completion(luminalUsage(BIG.prompt, BIG.completion, BIG.cached)));
-    for (let index = 0; index < 8; index++) await chat(service, token); // ~0.17 each
+    for (let index = 0; index < 9; index++) await chat(service, token); // ~0.17 each
     const credit = alertTexts(service).filter((text) => text.includes("Luminal credit used ("));
     assert.deepEqual(
       credit.map((text) => /\((\d+)%\)/.exec(text)![1]),
-      ["50", "80", "100"],
+      ["50", "70", "80", "100"],
     );
+    assert.match(credit[1]!, /Time to ask for more credit\./);
   });
 });
 

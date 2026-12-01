@@ -4,8 +4,8 @@ import type { AlertKind, FreeConfig } from "./config.js";
  * Alerts to the owner's chat: free spend crossing 50%, 80% and 100% of the weekly cap (once
  * per threshold per week) and of the all-time cap (once per threshold, ever), the kill switch,
  * the queue starting, an OpenRouter host failing more than 20% of its requests over the
- * last hour, Luminal credit used crossing 50%, 80% and 100% of the balance (once each per
- * balance), Luminal-served usage pausing because the credit ran out, Luminal slowing people
+ * last hour, credit used crossing 50%, 70%, 80% and 100% of each provider credit pool (Luminal,
+ * OpenAI and every registry provider; once each per balance, so a raised balance re-arms them), Luminal-served usage pausing because the credit ran out, Luminal slowing people
  * down (10% or more of at least 10 requests rate limited or failed over the last 10 minutes,
  * or 3 people hit by it; at most every 30 minutes, then once when it's back to normal), and
  * the sign-up GitHub activity check letting people through because GitHub didn't answer (5
@@ -32,6 +32,8 @@ import type { AlertKind, FreeConfig } from "./config.js";
  */
 
 export const SPEND_THRESHOLDS = [0.5, 0.8, 1] as const;
+/** Provider credit pools (Luminal, OpenAI, registry providers) add 70%: the point to ask for more credit. */
+export const CREDIT_THRESHOLDS = [0.5, 0.7, 0.8, 1] as const;
 /** A host is reported when it fails more than this share of its requests in the last hour… */
 export const HOST_FAILURE_RATE = 0.2;
 /** …with at least this many requests in that hour, so one bad request isn't news. */
@@ -268,7 +270,7 @@ export function hostFailureAlert(host: string, failures: number, requests: numbe
 }
 
 export function creditAlert(usedUsd: number, balanceUsd: number, threshold: number, provider = "Luminal"): Alert {
-  const end = threshold >= 1 ? ` Free and Pro usage on ${provider} is paused until the credit is topped up and its credit setting raised.` : "";
+  const end = threshold >= 1 ? ` Free and Pro usage on ${provider} is paused until the credit is topped up and its credit setting raised.` : threshold >= 0.7 ? " Time to ask for more credit." : "";
   return {
     subject: `dl free tier: ${percentOf(threshold)} of the ${dollars(balanceUsd)} ${provider} credit used`,
     text: `dl free tier: ${dollars(usedUsd)} of the ${dollars(balanceUsd)} ${provider} credit used (${percentOf(threshold)}).${end}`,
@@ -284,16 +286,17 @@ export function creditPausedAlert(usedUsd: number, balanceUsd: number, provider 
 }
 
 /**
- * A registry provider's credit (providers.ts) at 80%: the one warning it gets, once per balance.
+ * A registry provider's credit (providers.ts) crossing 50%, 70%, 80% or 100%: once each per balance.
  * At 100% its models leave /v1/models on their own; the daily digest shows what's left.
  */
-export function providerCreditAlert(provider: { id: string; name: string; fallsBack?: boolean; atFull?: string }, usedUsd: number, balanceUsd: number): Alert {
+export function providerCreditAlert(provider: { id: string; name: string; fallsBack?: boolean; atFull?: string }, usedUsd: number, balanceUsd: number, threshold = usedUsd / balanceUsd): Alert {
   const atFull =
     provider.atFull ??
     (provider.fallsBack ? "At 100% DeepSeek serves requests for its models instead." : "At 100% its models are hidden and requests for them get 402 provider_limit with DeepSeek as the alternative.");
+  const ask = threshold >= 0.7 && threshold < 1 ? " Time to ask for more credit." : "";
   return {
-    subject: `dl free tier: ${percentOf(usedUsd / balanceUsd)} of the ${dollars(balanceUsd)} ${provider.name} credit used`,
-    text: `dl free tier: ${dollars(usedUsd)} of the ${dollars(balanceUsd)} ${provider.name} credit used (${percentOf(usedUsd / balanceUsd)}). ${atFull} After a top-up, raise providerCredit.${provider.id} (POST /admin/config).`,
+    subject: `dl free tier: ${percentOf(threshold)} of the ${dollars(balanceUsd)} ${provider.name} credit used`,
+    text: `dl free tier: ${dollars(usedUsd)} of the ${dollars(balanceUsd)} ${provider.name} credit used (${percentOf(usedUsd / balanceUsd)}).${ask} ${atFull} After a top-up, raise providerCredit.${provider.id} (POST /admin/config).`,
   };
 }
 
@@ -602,11 +605,13 @@ export function dailyDigestAlert(digest: DailyDigest): Alert {
 /**
  * The highest threshold newly crossed, or undefined. `sent` holds the thresholds already
  * alerted; every threshold at or below the highest crossed one is marked, so a jump from 40%
- * to 100% sends one message, not three.
+ * to 100% sends one message, not three. A threshold below one already sent counts as sent, so a
+ * newly added step (70%) never fires late for a pool already past a higher one.
  */
-export function crossed(share: number, sent: ReadonlySet<number>): { threshold: number; mark: number[] } | undefined {
-  const reached = SPEND_THRESHOLDS.filter((threshold) => share >= threshold - 1e-9);
-  const fresh = reached.filter((threshold) => !sent.has(threshold));
+export function crossed(share: number, sent: ReadonlySet<number>, thresholds: readonly number[] = SPEND_THRESHOLDS): { threshold: number; mark: number[] } | undefined {
+  const highest = Math.max(0, ...sent);
+  const reached = thresholds.filter((threshold) => share >= threshold - 1e-9);
+  const fresh = reached.filter((threshold) => !sent.has(threshold) && threshold > highest);
   if (fresh.length === 0) return undefined;
   return { threshold: Math.max(...fresh), mark: fresh };
 }

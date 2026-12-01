@@ -134,8 +134,8 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `x-dl-fallback: <fallback id>` and `x-dl-notice: <one line>` ("You've used this week's free GLM
   5.3 Flash (about 15M tokens a week); DeepSeek V4.1 Flash 1017 serves until it resets on Monday
   30 Nov, 00:00 UTC."). Never for a pause or a missing key.
-- **Alerts.** At 80% of a registry provider's credit, one alert (email and webhook), once per
-  balance; the daily digest has a line with its credit left and this week's spend.
+- **Alerts.** At 50%, 70%, 80% and 100% of a registry provider's credit, one alert each (email
+  and webhook), once per balance; the daily digest has a line with its credit left and this week's spend.
 
 ### Liquid Inference
 
@@ -1014,8 +1014,8 @@ Free spend crossing **50%, 80% and 100%** of the weekly cap (once per threshold 
 the all-time cap (once per threshold, ever) sends an alert; a jump past several thresholds sends
 one. So do the kill switch (pause and resume), the queue starting (its first queued sign-up), and
 an OpenRouter host failing more than 20% of at least 20 requests over the last hour (once, until
-it recovers). With Luminal: credit used crossing **50%, 80% and 100%** of `luminalCreditUsd`
-(once each per balance, so raising the balance re-arms them), the pause when the credit is used up
+it recovers). Every provider credit pool (Luminal, OpenAI, each registry provider): credit used
+crossing **50%, 70%, 80% and 100%** of its balance (once each per balance, so raising the balance re-arms them), the pause when the credit is used up
 (once per balance), and Luminal slowing people down (below). The global caps count free spend on
 every provider: OpenRouter cash and OpenAI, Luminal and registry credit (admins and paid usage
 left out). Messages:
