@@ -5,6 +5,8 @@ import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL,
 import { DEFAULT_DETECTION_RULES } from "../src/detection-rules.js";
 import { SYNTHETIC_RULES_JSON } from "./detection-fixture.js";
 import { allowlisted, moderationAction, parseModeration, stripQuotes, REVIEW_FAILED } from "../src/moderation.js";
+import { flaggedUseAlert, moderationAlert } from "../src/alerts.js";
+import { PAID_ACCOUNT_BASE } from "../src/accounts.js";
 
 // After the harness: it resolves cloudflare:workers.
 const { DirectoryObject } = await import("../src/directory-object.js");
@@ -243,6 +245,47 @@ describe("moderation decides and acts", () => {
     assert.equal(decisions(service).length, 0);
     assert.ok(subjects(service).includes("dl free tier: high-risk use by @alice"));
   });
+
+  it("doesn't email about an internal service account", async () => {
+    const { service, token, adminToken } = await setup();
+    const response = await service.request("POST", "/admin/internal-accounts", { token: adminToken, body: { name: "team-app (internal)" } });
+    assert.equal(response.status, 201, await response.clone().text());
+    const made = (await response.json()) as { account: { login: string }; key: string };
+    await chat(service, made.key, KEYLOGGER, "i-1");
+    await service.settle();
+    assert.equal(decisions(service).length, 1, "the review still ran and was stored");
+    assert.deepEqual(useEmails(service, made.account.login), []);
+    // A control: an ordinary account's alert still goes, so only internal accounts are skipped.
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    assert.equal(useEmails(service, "alice").length, 1);
+  });
+
+  it("doesn't email a plain high-risk alert about an internal service account with moderation off", async () => {
+    const { service, adminToken } = await setup({ MODERATION: "off" });
+    const response = await service.request("POST", "/admin/internal-accounts", { token: adminToken, body: { name: "team-app (internal)" } });
+    assert.equal(response.status, 201, await response.clone().text());
+    const made = (await response.json()) as { account: { login: string }; key: string };
+    await chat(service, made.key, KEYLOGGER, "i-1");
+    await service.settle();
+    assert.deepEqual(useEmails(service, made.account.login), []);
+  });
+
+  it("retries the reviewer once after a failure and uses the second answer", async () => {
+    let calls = 0;
+    const reply: OpenRouterHandler = () => {
+      calls++;
+      return calls === 1 ? new Response("down", { status: 503 }) : answer(VERDICT("watch", 0.5));
+    };
+    const { service, token } = await setup({}, reply);
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    assert.equal(calls, 2, "one retry");
+    assert.equal(reviews(service).length, 2);
+    const [row] = decisions(service);
+    assert.deepEqual({ verdict: row!.verdict, confidence: row!.confidence, error: row!.error }, { verdict: "watch", confidence: 0.5, error: null });
+    assert.ok(!subjects(service).some((subject) => subject.includes("watch (0.00)")), subjects(service).join(" | "));
+  });
 });
 
 describe("moderation limits", () => {
@@ -402,6 +445,28 @@ describe("moderation settings and parsing", () => {
     for (const bad of [{ moderation: "maybe" }, { moderationBlockConfidence: 1.5 }, { moderationAllowlist: ["not a login!"] }, { moderationDailyCap: -1 }]) {
       assert.equal((await set(bad)).status, 400, JSON.stringify(bad));
     }
+  });
+
+  it("names a dl.new account 'account id'", () => {
+    const account = PAID_ACCOUNT_BASE + 1234;
+    const login = `acct_${account.toString(36)}`;
+    const flagged = flaggedUseAlert({ login, githubId: account, use: "x", category: "malware", blockUrl: "u" });
+    assert.match(flagged.text, /account id acct_/);
+    assert.doesNotMatch(flagged.text, /GitHub id/);
+    const moderation = moderationAlert({
+      login,
+      githubId: account,
+      verdict: "watch",
+      confidence: 0.5,
+      reason: "x",
+      action: "none",
+      mode: "shadow",
+      label: { use: "x", category: "malware", model: "keyword" },
+      blockUrl: "u",
+    });
+    assert.match(moderation.text, /account id acct_/);
+    assert.doesNotMatch(moderation.text, /GitHub id/);
+    assert.match(flaggedUseAlert({ login: "alice", githubId: 100, use: "x", category: "malware", blockUrl: "u" }).text, /GitHub id 100/);
   });
 
   it("parses the reviewer's answer defensively", () => {

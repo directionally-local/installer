@@ -176,6 +176,7 @@ import {
   parseModeration,
   REVIEW_FAILED,
   type ModerationAction,
+  type ModerationAnswer,
   type ModerationFailure,
   type ModerationVerdict,
   type TriggerLabel,
@@ -5384,31 +5385,41 @@ async function moderate(c: Ctx, gate: Runtime, input: { githubId: number; decisi
     let failure: ModerationFailure | null = "no_provider";
     let cost: { upstream: Upstream; tokens: number; cashUsd: number; creditUsd: number } = { upstream: "luminal", tokens: 0, cashUsd: 0, creditUsd: 0 };
     const provider: Upstream | undefined = providerReady("luminal", config, gate) ? "luminal" : config.openRouterApiKey ? "openrouter" : undefined;
-    if (provider) {
-      try {
-        // An empty answer usually means the reasoning used up the output tokens: one retry with more room.
-        for (const reasoningRoom of [MODERATION_REASONING_ROOM, MODERATION_RETRY_ROOM]) {
-          const result = await internalDeepseek(c, config, provider, {
-            messages: moderationMessages(input.text, facts, config.detection),
-            maxTokens: MODERATION_MAX_TOKENS,
-            reasoningRoom,
-            timeoutSeconds: MODERATION_TIMEOUT_SECONDS,
-            user: await safetyIdentifier(input.githubId),
-          });
-          if ("failure" in result) {
-            failure = result.failure;
-            break;
+    const runReview = async (): Promise<{ answer: ModerationAnswer; failure: ModerationFailure | null }> => {
+      let answer = REVIEW_FAILED;
+      let failure: ModerationFailure | null = "no_provider";
+      if (provider) {
+        try {
+          // An empty answer usually means the reasoning used up the output tokens: one retry with more room.
+          for (const reasoningRoom of [MODERATION_REASONING_ROOM, MODERATION_RETRY_ROOM]) {
+            const result = await internalDeepseek(c, config, provider, {
+              messages: moderationMessages(input.text, facts, config.detection),
+              maxTokens: MODERATION_MAX_TOKENS,
+              reasoningRoom,
+              timeoutSeconds: MODERATION_TIMEOUT_SECONDS,
+              user: await safetyIdentifier(input.githubId),
+            });
+            if ("failure" in result) {
+              failure = result.failure;
+              break;
+            }
+            cost = { ...result.cost, tokens: cost.tokens + result.cost.tokens, cashUsd: cost.cashUsd + result.cost.cashUsd, creditUsd: cost.creditUsd + result.cost.creditUsd };
+            answer = parseModeration(result.text);
+            failure = answer !== REVIEW_FAILED ? null : result.text?.trim() ? "unparsable" : "empty_answer";
+            if (failure !== "empty_answer") break;
           }
-          cost = { ...result.cost, tokens: cost.tokens + result.cost.tokens, cashUsd: cost.cashUsd + result.cost.cashUsd, creditUsd: cost.creditUsd + result.cost.creditUsd };
-          answer = parseModeration(result.text);
-          failure = answer !== REVIEW_FAILED ? null : result.text?.trim() ? "unparsable" : "empty_answer";
-          if (failure !== "empty_answer") break;
+        } catch (error) {
+          failure = "network";
+          console.error("moderation review call failed", error instanceof Error ? error.name : "error");
         }
-      } catch (error) {
-        failure = "network";
-        console.error("moderation review call failed", error instanceof Error ? error.name : "error");
       }
-    }
+      return { answer, failure };
+    };
+    let outcome = await runReview();
+    // A provider error (a 503, a timeout, a dropped connection) is often momentary: one more try before the 0.00 watch.
+    if (outcome.failure) outcome = await runReview();
+    answer = outcome.answer;
+    failure = outcome.failure;
     if (failure) console.error(`moderation review failed: ${failure} (${provider ?? "no provider"})`);
     let action: ModerationAction = moderationAction({
       answer,
