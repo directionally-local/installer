@@ -13,7 +13,7 @@
  */
 
 import { accountIdOf } from "./accounts.js";
-import { account, alert, directory, grantLaunchBonus, runtime, spendTrialSignup, userEmail, type Ctx } from "./app.js";
+import { account, alert, directory, grantLaunchBonus, networkHash, runtime, spendTrialSignup, userEmail, type Ctx } from "./app.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { apiError } from "./errors.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
@@ -369,7 +369,7 @@ export async function noCardTrialSignIn(c: Ctx, input: { githubId: number; login
  * free_plan_unavailable with `reason` and `plansUrl`). Moderation and blocks apply to its requests
  * as to everyone's.
  */
-export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: string; email: string; check: TrialCheck | undefined }): Promise<{ account: number; created: boolean } | Response> {
+export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: string; email: string; check: TrialCheck | undefined; referralCode?: string }): Promise<{ account: number; created: boolean } | Response> {
   const { config } = await runtime(c);
   const refuse = (reason: FreePlanRefusal, message: string) => apiError(403, "free_plan_unavailable", message, { reason, plansUrl: FREE_PLAN_URL });
   const dir = directory(c);
@@ -388,6 +388,10 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   const stored = await dir.getPerson(started.account);
   await person.activate({ githubId: started.account, login: stored?.login ?? input.login, isAdmin: false, now: c.now() });
   await person.startFreePlan(c.now());
+  // A dl.new/r/<code> link's invite code, carried through the GitHub round trip (ENG-111): only a
+  // new account records it, with admission's rules (no self or unknown code, same-network check).
+  // Keyed by the account number like every other referral row, not the GitHub id.
+  await dir.recordFreePlanSignup({ githubId: started.account, login: input.login, code: input.referralCode, networkHash: await networkHash(c), now: c.now() });
   await spendTrialSignup(c);
   const welcome = userEmail(c, config, "welcome_free", started.account, "", { trial: { tokens: countedText(config.freePlanWeeklyRealTokens), upgrade: starterLine(config) } }).catch(() => "failed");
   if (c.background) c.background(welcome);

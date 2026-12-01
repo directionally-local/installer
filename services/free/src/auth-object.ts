@@ -17,6 +17,7 @@ import {
   issueEmailCode,
   issueGoogleHandoff,
   migrateAccountHandoffs,
+  migrateAccountOAuth,
   PAID_AUTH_SCHEMA,
   pendingPaidAuth,
   pollCliLogin,
@@ -177,6 +178,7 @@ export class AuthObject extends DurableObject {
       this.#migrateReferralCode();
       this.#migrateDetails();
       this.#migrateWeb();
+      migrateAccountOAuth(this.ctx.storage.sql);
       migrateAccountHandoffs(this.ctx.storage.sql);
     });
   }
@@ -577,21 +579,21 @@ export class AuthObject extends DurableObject {
     return verifyEmailCode(this.ctx.storage.sql, input);
   }
 
-  async beginAccountOAuth(input: { returnUrl: string; pageState: string; now: number }): Promise<{ state: string; browser: string }> {
+  async beginAccountOAuth(input: { returnUrl: string; pageState: string; referralCode?: string | null; now: number }): Promise<{ state: string; browser: string }> {
     const begun = await beginAccountOAuth(this.ctx.storage.sql, input);
     await this.#scheduleCleanup(input.now);
     return begun;
   }
 
-  async claimAccountOAuth(input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string } | undefined> {
+  async claimAccountOAuth(input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string; referralCode: string | null } | undefined> {
     return claimAccountOAuth(this.ctx.storage.sql, input);
   }
 
-  async issueAccountHandoff(input: { pageStateHash: string; githubId: number; login: string; email: string; details?: string | null; now: number }): Promise<string> {
+  async issueAccountHandoff(input: { pageStateHash: string; githubId: number; login: string; email: string; details?: string | null; referralCode?: string | null; now: number }): Promise<string> {
     return issueAccountHandoff(this.ctx.storage.sql, input);
   }
 
-  async claimAccountHandoff(input: { code: string; state: string; now: number }): Promise<{ githubId: number; login: string; email: string; details: string | null } | undefined> {
+  async claimAccountHandoff(input: { code: string; state: string; now: number }): Promise<{ githubId: number; login: string; email: string; details: string | null; referralCode: string | null } | undefined> {
     return claimAccountHandoff(this.ctx.storage.sql, input);
   }
 

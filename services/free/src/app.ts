@@ -1591,7 +1591,7 @@ async function bestEffort<T>(label: string, work: () => Promise<T>): Promise<T |
  * so changing the derivation would stop new sign-ins matching every existing referrer's
  * networks. Moving it needs both hashes kept side by side for a while (see the README).
  */
-async function networkHash(c: Ctx): Promise<string | undefined> {
+export async function networkHash(c: Ctx): Promise<string | undefined> {
   const network = networkOf(c.ip);
   return network ? sha256Hex(`net:${c.config.tokenSigningKey}:${network}`) : undefined;
 }

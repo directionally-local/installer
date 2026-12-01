@@ -55,6 +55,7 @@ import { cancelSubscription } from "./stripe.js";
 import { claimable, type CheckoutPromo, type PaidCheckoutRow, type UsageRow } from "./paid-store.js";
 import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from "./paid-auth.js";
 import { normalizeUserCode } from "./codes.js";
+import { normalizeReferralCode } from "./referrals.js";
 import { DEEPSEEK_MODEL } from "./models.js";
 import { capacityFull, freePlanOffer, freePlanOn, freePlanView } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
@@ -882,7 +883,7 @@ async function emailVerify(c: Ctx): Promise<Response> {
   return signIn(c, { kind: "email", subject: norm, label: email, email }, body.sessionId);
 }
 
-/** GET /web/auth/github?return=&state=: dl.new's own GitHub sign-in (scope user:email). */
+/** GET /web/auth/github?return=&state=[&ref=]: dl.new's own GitHub sign-in (scope user:email). */
 export async function githubStart(c: Ctx): Promise<Response> {
   const site = webOrigin(c);
   const returnUrl = c.url.searchParams.get("return") ?? "";
@@ -891,7 +892,9 @@ export async function githubStart(c: Ctx): Promise<Response> {
   if (!allowed.includes(returnUrl) || !PAGE_STATE.test(state)) return new Response("This sign-in link isn't valid. Start again at dl.new.", { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } });
   const retry = await limited(c, `paid:github:ip:${c.ipNet}`, PAID_LIMITS.githubIp);
   if (retry !== undefined) return new Response(null, { status: 303, headers: { location: `${returnUrl}#error=rate_limited`, "cache-control": "no-store" } });
-  const begun = await auth(c).beginAccountOAuth({ returnUrl, pageState: state, now: c.now() });
+  // The invite code the page carried from a dl.new/r/<code> link (ENG-111); a code that isn't one is left out, not refused.
+  const referralCode = normalizeReferralCode(c.url.searchParams.get("ref") ?? undefined) ?? null;
+  const begun = await auth(c).beginAccountOAuth({ returnUrl, pageState: state, referralCode, now: c.now() });
   return new Response(null, {
     status: 302,
     headers: {
@@ -924,7 +927,7 @@ export async function githubCallback(c: Ctx): Promise<Response> {
   const forTrial = new URL(claimed.returnUrl).pathname === "/trial";
   const forFree = !forTrial && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(signedIn.user.id), c.now())) === undefined;
   const details = forTrial || forFree ? JSON.stringify({ trial: true, ...(await trialAccountCheck(c, signedIn.user, signedIn.accessToken)) }) : null;
-  const handoff = await auth(c).issueAccountHandoff({ pageStateHash: claimed.pageStateHash, githubId: signedIn.user.id, login: signedIn.user.login, email, details, now: c.now() });
+  const handoff = await auth(c).issueAccountHandoff({ pageStateHash: claimed.pageStateHash, githubId: signedIn.user.id, login: signedIn.user.login, email, details, referralCode: claimed.referralCode, now: c.now() });
   return back(`signin=${handoff}`);
 }
 
@@ -942,7 +945,7 @@ async function githubSession(c: Ctx): Promise<Response> {
   // trial on dl.new/trial: one no-card option). Refused there, dl.new/trial says why; the other
   // pages hold the sign-in for a plan as before.
   if (!body.sessionId && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
-    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details) };
+    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined };
     const started = await freePlanSignIn(c, identity);
     if (started instanceof Response) {
       if (body.trial === true) return started;

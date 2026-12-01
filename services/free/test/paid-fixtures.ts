@@ -326,15 +326,26 @@ export async function emailSignIn(service: Service, email: string, sessionId?: s
   return (await verify.json()) as SessionResponse;
 }
 
-/** dl.new's GitHub sign-in up to the page's one-time code (or the error fragment). */
-export async function githubRoundTrip(service: Service, user: { id: number; login: string; email?: string | null; createdAt?: string; publicRepos?: number; contributions?: number }, returnTo = "https://dl.new/account"): Promise<string> {
-  const start = await service.request("GET", `/web/auth/github?return=${encodeURIComponent(returnTo)}&state=${PAGE_STATE}`);
+/**
+ * dl.new's GitHub sign-in up to the page's one-time code (or the error fragment). `ref` is the
+ * invite code the page carried (a dl.new/r/<code> link's dl_ref cookie, ENG-111); `ip` sets the
+ * network the round trip comes from (referral anti-abuse).
+ */
+export async function githubRoundTrip(
+  service: Service,
+  user: { id: number; login: string; email?: string | null; createdAt?: string; publicRepos?: number; contributions?: number },
+  returnTo = "https://dl.new/account",
+  options: { ref?: string; ip?: string } = {},
+): Promise<string> {
+  const ip = options.ip === undefined ? {} : { ip: options.ip };
+  const ref = options.ref ? `&ref=${encodeURIComponent(options.ref)}` : "";
+  const start = await service.request("GET", `/web/auth/github?return=${encodeURIComponent(returnTo)}&state=${PAGE_STATE}${ref}`, ip);
   assert.equal(start.status, 302, await start.clone().text());
   const location = new URL(start.headers.get("location")!);
   assert.equal(location.origin, "https://github.com");
   assert.equal(location.searchParams.get("scope"), "user:email");
   const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
-  const callback = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify(user))}&state=${location.searchParams.get("state")}`, { headers: { cookie } });
+  const callback = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify(user))}&state=${location.searchParams.get("state")}`, { headers: { cookie }, ...ip });
   assert.equal(callback.status, 303);
   const back = callback.headers.get("location")!;
   assert.ok(back.startsWith(`${returnTo}#`), back);
