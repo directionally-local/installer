@@ -94,9 +94,30 @@ function blockText(block: unknown, options: AnthropicRequestOptions): string {
   if (typeof block === "string") return block;
   if (!isObject(block)) return "";
   if (block.type === "text") return str(block.text) ?? "";
-  if (block.type === "image") return options.vision ? "" : IMAGE_OMITTED;
-  if (block.type === "document") return DOCUMENT_OMITTED;
+  if (block.type === "image") return options.vision && imageUrl(block) ? "" : IMAGE_OMITTED;
+  if (block.type === "document") return documentText(block) ?? DOCUMENT_OMITTED;
   return "";
+}
+
+/** An image block's URL for a chat image part: a data URL for base64, else the URL. */
+function imageUrl(block: Json): string | undefined {
+  const source = isObject(block.source) ? block.source : undefined;
+  if (source?.type === "base64" && typeof source.media_type === "string" && typeof source.data === "string") return `data:${source.media_type};base64,${source.data}`;
+  return source?.type === "url" ? str(source.url) : undefined;
+}
+
+/** A document block's text, when it carries text (plain-text or content sources); PDFs give undefined. */
+function documentText(block: Json): string | undefined {
+  const source = isObject(block.source) ? block.source : undefined;
+  if (!source) return undefined;
+  let text: string | undefined;
+  if (source.type === "text") text = str(source.data);
+  else if (source.type === "content") {
+    text = typeof source.content === "string" ? source.content : Array.isArray(source.content) ? source.content.map((part) => (isObject(part) && part.type === "text" ? (str(part.text) ?? "") : "")).filter(Boolean).join("\n") : undefined;
+  }
+  if (!text) return undefined;
+  const title = str(block.title);
+  return title ? `[Document: ${title}]\n${text}` : text;
 }
 
 /**
@@ -111,24 +132,24 @@ function userMessages(content: unknown, options: AnthropicRequestOptions): Json[
   for (const block of content) {
     if (!isObject(block)) continue;
     if (block.type === "tool_result") {
+      // Chat tool messages carry only text, so a tool result's images (Read on a screenshot) go to
+      // the model in the user message that follows, for a model that reads them.
+      const images = options.vision && Array.isArray(block.content) ? block.content.filter(isObject).filter((part) => part.type === "image").map(imageUrl).filter((url): url is string => url !== undefined) : [];
       const nested = typeof block.content === "string" ? block.content : Array.isArray(block.content) ? block.content.map((part) => blockText(part, options)).filter(Boolean).join("\n") : "";
-      const text = block.is_error === true ? `Error: ${nested || "the tool failed."}` : nested;
+      const note = images.length === 1 ? "[The image from this tool result follows in the next message.]" : images.length > 1 ? `[The ${images.length} images from this tool result follow in the next message.]` : "";
+      const shown = [nested, note].filter(Boolean).join("\n");
+      const text = block.is_error === true ? `Error: ${shown || "the tool failed."}` : shown;
       out.push({ role: "tool", tool_call_id: str(block.tool_use_id) ?? "", content: text });
+      for (const url of images) parts.push({ type: "image_url", image_url: { url } });
     } else if (block.type === "text") {
       const text = str(block.text) ?? "";
       if (text) parts.push({ type: "text", text });
     } else if (block.type === "image") {
-      const source = isObject(block.source) ? block.source : undefined;
-      const url =
-        source?.type === "base64" && typeof source.media_type === "string" && typeof source.data === "string"
-          ? `data:${source.media_type};base64,${source.data}`
-          : source?.type === "url"
-            ? str(source.url)
-            : undefined;
+      const url = imageUrl(block);
       if (options.vision && url) parts.push({ type: "image_url", image_url: { url } });
       else parts.push({ type: "text", text: IMAGE_OMITTED });
     } else if (block.type === "document") {
-      parts.push({ type: "text", text: DOCUMENT_OMITTED });
+      parts.push({ type: "text", text: documentText(block) ?? DOCUMENT_OMITTED });
     }
   }
   if (parts.length > 0) out.push({ role: "user", content: parts.every((part) => part.type === "text") ? parts.map((part) => part.text).join("\n\n") : parts });

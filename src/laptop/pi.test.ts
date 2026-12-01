@@ -196,7 +196,7 @@ describe("Pi's provider for a run", () => {
     assert.deepEqual(provider.headers, { "x-dl-harness": "pi" });
     assert.equal(provider.compat, undefined, "Pi reads compat per model only");
     const deepseek = provider.models.find((model: any) => model.id === DEEPSEEK);
-    assert.deepEqual(deepseek, { type: "chat", id: DEEPSEEK, name: "dl / DeepSeek V4.1 Flash (Free)", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_048_576, maxTokens: 65_536, compat: PI_COMPAT });
+    assert.deepEqual(deepseek, { type: "chat", id: DEEPSEEK, name: "dl / DeepSeek V4.1 Flash (Free)", reasoning: true, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_048_576, maxTokens: 65_536, compat: PI_COMPAT });
     assert.equal(PI_COMPAT.sendSessionAffinityHeaders, true);
     assert.equal(PI_COMPAT.sessionAffinityFormat, "openrouter");
     assert.deepEqual(provider.models.find((model: any) => model.id === "gpt-6-luna").input, ["text", "image"]);

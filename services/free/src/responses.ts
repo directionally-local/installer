@@ -259,15 +259,23 @@ function contentParts(content: unknown, options: ResponsesRequestOptions): { tex
 }
 
 /** A tool's output (a string or content parts) as the text of a chat `tool` message. */
-function outputText(output: unknown, options: ResponsesRequestOptions): string {
+function outputText(output: unknown, options: ResponsesRequestOptions, imagesMoved = false): string {
   if (typeof output === "string") return output;
-  if (Array.isArray(output)) return contentParts(output, { ...options, vision: false }).text;
+  // With the images moved to the next message (outputImages), only the rest is text here.
+  const text = (parts: unknown[]) => contentParts(imagesMoved ? parts.filter((part) => !(isObject(part) && part.type === "input_image")) : parts, { ...options, vision: false }).text;
+  if (Array.isArray(output)) return text(output);
   if (isObject(output)) {
     // Older shapes: {content: "...", success}.
     if (typeof output.content === "string") return output.content;
-    if (Array.isArray(output.content)) return contentParts(output.content, { ...options, vision: false }).text;
+    if (Array.isArray(output.content)) return text(output.content);
   }
   return output === undefined || output === null ? "" : JSON.stringify(output);
+}
+
+/** A tool output's images as chat image parts. */
+function outputImages(output: unknown): Json[] {
+  const list = Array.isArray(output) ? output : isObject(output) && Array.isArray(output.content) ? output.content : [];
+  return contentParts(list.filter((part) => isObject(part) && part.type === "input_image"), { vision: true }).parts.filter((part) => part.type === "image_url");
 }
 
 /** Our own reasoning text from a reasoning item; undefined for anyone else's. */
@@ -314,8 +322,19 @@ function toMessages(
   /** The assistant message being built from consecutive assistant items. */
   let assistant: { texts: string[]; calls: Json[]; reasoning: string[] } | undefined;
   let pendingReasoning: string[] = [];
+  /**
+   * Images from tool outputs (a screenshot a tool took). Chat tool messages carry only text, so for
+   * a model that reads images they go in the user message after the tool messages.
+   */
+  let pendingImages: Json[] = [];
+  const flushImages = () => {
+    if (pendingImages.length === 0) return;
+    messages.push({ role: "user", content: pendingImages });
+    pendingImages = [];
+  };
   const flush = () => {
     if (!assistant) return;
+    flushImages();
     const reasoning = [...assistant.reasoning];
     if (assistant.texts.length > 0 || assistant.calls.length > 0) {
       messages.push({
@@ -352,13 +371,16 @@ function toMessages(
           break;
         }
         flush();
+        if (role !== "user") flushImages();
         if (role === "system" || role === "developer") {
           const { text } = contentParts(item.content, options);
           if (text) messages.push({ role: "system", content: text });
         } else if (role === "user") {
           const { text, parts } = contentParts(item.content, options);
-          if (parts.length === 0) break;
-          messages.push({ role: "user", content: parts.every((part) => part.type === "text") ? text : parts });
+          const all = [...pendingImages, ...parts];
+          pendingImages = [];
+          if (all.length === 0) break;
+          messages.push({ role: "user", content: all.every((part) => part.type === "text") ? text : all });
         } else {
           return { ok: false, message: `input[${index}].role must be "user", "assistant", "system" or "developer" (got ${JSON.stringify(role ?? null)}).`, param: `input[${index}].role` };
         }
@@ -386,7 +408,11 @@ function toMessages(
       case "function_call_output":
       case "custom_tool_call_output": {
         flush();
-        messages.push({ role: "tool", tool_call_id: str(item.call_id) ?? "", content: outputText(item.output, options) });
+        const images = options.vision ? outputImages(item.output) : [];
+        const note = images.length === 1 ? "[The image from this tool output follows in the next message.]" : images.length > 1 ? `[The ${images.length} images from this tool output follow in the next message.]` : "";
+        const text = outputText(item.output, options, images.length > 0);
+        messages.push({ role: "tool", tool_call_id: str(item.call_id) ?? "", content: [text, note].filter(Boolean).join("\n") });
+        pendingImages.push(...images);
         break;
       }
       case "additional_tools":
@@ -401,6 +427,7 @@ function toMessages(
     }
   }
   flush();
+  flushImages();
   return { ok: true, messages };
 }
 

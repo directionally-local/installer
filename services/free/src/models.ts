@@ -193,7 +193,8 @@ export const FREE_MODELS: readonly FreeModel[] = [
     creditPrices: { input: 0.1425, cached: 0.0029, output: 0.57 },
     contextWindow: 1_048_576,
     maxOutputTokens: 65_536,
-    vision: false,
+    // Reads images on Luminal and Open Relay alike (both checked with test images, 2026-12-01).
+    vision: true,
     reasoning: true,
     line: "deepseek",
     firstChoice: [
