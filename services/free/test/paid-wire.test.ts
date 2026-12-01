@@ -186,7 +186,7 @@ describe("the welcome email", () => {
     const text = welcome.text;
     for (const part of [
       "sina here, i built dl.new. thanks for subscribing, it means a lot this early.",
-      "curl -fsSL https://dl.new | sh",
+      `curl -fsSL "https://dl.new/?utm_source=email&utm_medium=email&utm_campaign=welcome_paid" | sh`,
       "dl claude",
       "or on kimi if you're on plus or max.",
       "tell me how you found dl and what you're building.",

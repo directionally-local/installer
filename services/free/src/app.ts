@@ -151,7 +151,7 @@ import {
   TIPS_AFTER_MS,
   TIPS_WINDOW_MS,
 } from "./user-email-send.js";
-import { renderUserEmail, resetsText, tipsPlanLine, USER_EMAILS, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -6469,7 +6469,7 @@ async function sendTestEmail(c: Ctx, adminId: number, body: Record<string, unkno
         // weekly_reset as a Full person sees it, with the admin's own invite link.
         ...(kind === "weekly_reset" ? { weeklyReset: { tokens: c.config.weeklyTokens, fullTokens: c.config.weeklyTokens, login: ((await directory(c).getPerson(adminId))?.login ?? "dl").toLowerCase() } } : {}),
       });
-  const outcome = await sendPlainEmail(transport, c.config, { to, subject: email.subject, text: email.body, unsubscribeUrl, idempotencyKey: `dl-test-email-${crypto.randomUUID()}` });
+  const outcome = await sendPlainEmail(transport, c.config, { to, subject: email.subject, text: copy?.ok ? email.body : trackEmailLinks(email.body, kind), unsubscribeUrl, idempotencyKey: `dl-test-email-${crypto.randomUUID()}` });
   if (!outcome.ok) return { status: 502, code: "email_failed", message: `The provider refused it, code ${outcome.code ?? "error"}.`, extra: { provider: transport.provider, code: outcome.code ?? "error" } };
   return { sent: true, provider: transport.provider, kind: copy ? "broadcast" : kind, to, messageId: outcome.messageId ?? null };
 }

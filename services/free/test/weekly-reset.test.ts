@@ -178,7 +178,7 @@ describe("weekly reset email: who gets it", () => {
     const full = resets(s).find((email) => email.to === "full-one@example.com")!;
     assert.equal(full.subject, "50M tokens, reset.");
     assert.doesNotMatch(full.text, /it grows/);
-    assert.match(full.text, /https:\/\/dl\.new\/r\/full-one\n/, "the person's own invite link");
+    assert.match(full.text, /https:\/\/dl\.new\/r\/full-one\?utm_source=email&utm_medium=email&utm_campaign=weekly_reset\n/, "the person's own invite link, tagged like every dl.new link");
     const basic = resets(s).find((email) => email.to === "basic@example.com")!;
     assert.equal(basic.subject, "10M tokens, reset.");
     assert.match(basic.text, /\n\nit grows as you use dl, up to 50M a week\.\n\n/);

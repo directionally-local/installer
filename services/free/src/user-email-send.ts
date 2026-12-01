@@ -1,6 +1,6 @@
 import { base64urlDecode, base64urlEncode } from "../../shared/src/auth.js";
 import type { FreeConfig } from "./config.js";
-import { renderUserEmail, resetsText, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type TipsEmailValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, trackEmailLinks, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type TipsEmailValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { classOfKind, emailBudgetOf, type EmailBudget, type EmailClass } from "./email-budget.js";
 import { DAY_MS, weekEnd, weekStart } from "./week.js";
 
@@ -146,14 +146,21 @@ export function userEmailRoutes(binding: UserEmailBinding | undefined, config: P
 }
 
 /**
- * The transport and budget class for one email of `kind` ("broadcast" is bulk). tips_d0 takes
- * Resend whenever it is set, even while other bulk mail stays on the binding: its sender
- * (nicole.l@directionallylocal.com, USER_EMAIL_SENDERS) is known to be accepted there.
+ * The transport and budget class for one email of `kind` ("broadcast" is bulk). Every user email
+ * takes Resend whenever it is set, whatever its class, so opens and clicks can be tracked there;
+ * a broadcast stays on its class's transport. Sign-in codes and other security mail are a
+ * separate path (paid-web.ts userEmailVia, the binding) and never come through here. When Resend
+ * sits beside the binding, everything it sends is counted as `resend_bulk` (its own daily
+ * ceiling); with Resend alone the class is the one it had before.
  */
 export function userEmailRoute(routes: UserEmailRoutes | undefined, kind: UserEmailKind | "broadcast"): { transport: UserEmailTransport | undefined; budgetClass: EmailClass } {
-  if (classOfKind(kind) === "transactional") return { transport: routes?.transactional, budgetClass: "transactional" };
-  if (kind === "tips_d0" && routes?.resend) return { transport: routes.resend, budgetClass: routes.transactional?.provider === "cloudflare" ? "resend_bulk" : routes.bulkClass };
-  return { transport: routes?.bulk, budgetClass: routes?.bulkClass ?? "bulk" };
+  const byClass = classOfKind(kind) === "transactional"
+    ? { transport: routes?.transactional, budgetClass: "transactional" as EmailClass }
+    : { transport: routes?.bulk, budgetClass: (routes?.bulkClass ?? "bulk") as EmailClass };
+  if (routes?.resend && kind !== "broadcast") {
+    return { transport: routes.resend, budgetClass: routes.transactional?.provider === "cloudflare" ? "resend_bulk" : byClass.budgetClass };
+  }
+  return byClass;
 }
 
 /** Whether user emails go out at all: a provider, and the setting on. */
@@ -206,6 +213,8 @@ export function resendRequest(input: {
   /** Left out for a transactional email (a sign-in code, a receipt link): no List-Unsubscribe headers. */
   unsubscribeUrl?: string;
   idempotencyKey: string;
+  /** The email kind, as Resend's `kind` tag: opens and clicks split per email in its dashboard. */
+  kind?: string;
 }): RequestInit {
   return {
     method: "POST",
@@ -216,6 +225,7 @@ export function resendRequest(input: {
       reply_to: input.replyTo,
       subject: input.subject,
       text: input.text,
+      ...(input.kind ? { tags: [{ name: "kind", value: input.kind }] } : {}),
       ...(input.unsubscribeUrl ? { headers: { "List-Unsubscribe": `<${input.unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } } : {}),
     }),
   };
@@ -291,11 +301,11 @@ export interface SendOutcome {
 export async function sendPlainEmail(
   transport: UserEmailTransport,
   config: Pick<FreeConfig, "emailFrom" | "emailReplyTo">,
-  input: { to: string; subject: string; text: string; unsubscribeUrl?: string; idempotencyKey: string; from?: string; replyTo?: string },
+  input: { to: string; subject: string; text: string; unsubscribeUrl?: string; idempotencyKey: string; from?: string; replyTo?: string; kind?: string },
 ): Promise<SendOutcome> {
   const fields = { from: input.from ?? config.emailFrom, replyTo: input.replyTo ?? config.emailReplyTo, to: input.to, subject: input.subject, text: input.text, unsubscribeUrl: input.unsubscribeUrl };
   if (transport.provider === "cloudflare") return sendThroughBinding(transport.binding, bindingMessage(fields));
-  return post(transport.fetch, resendRequest({ ...fields, apiKey: transport.apiKey, idempotencyKey: input.idempotencyKey }));
+  return post(transport.fetch, resendRequest({ ...fields, apiKey: transport.apiKey, idempotencyKey: input.idempotencyKey, ...(input.kind ? { kind: input.kind } : {}) }));
 }
 
 /**
@@ -357,11 +367,12 @@ export async function deliverUserEmail(input: {
   const { ok } = await sendPlainEmail(transport, config, {
     to: claim.email,
     subject: email.subject,
-    text: email.body,
+    text: trackEmailLinks(email.body, claim.kind),
     unsubscribeUrl,
     idempotencyKey: `dl-user-email-${claim.kind}-${claim.githubId}-${claim.period || "once"}`,
     from: sender.from,
     replyTo: sender.replyTo,
+    kind: claim.kind,
   });
   try {
     await input.store.finishUserEmail({ githubId: claim.githubId, kind: claim.kind, period: claim.period, ok, now: input.now });

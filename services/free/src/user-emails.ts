@@ -458,6 +458,40 @@ sina`,
 /** weekly_reset's own paragraph for people below the Full allowance; {full} is Full's weekly tokens. */
 export const WEEKLY_RESET_GROWS = "it grows as you use dl, up to {full} a week.";
 
+/** The utm_campaign on a kind's links: a named one where the plan uses a name, else the kind. */
+export const EMAIL_CAMPAIGNS: Partial<Record<UserEmailKind, string>> = { tips_d0: "d0-welcome" };
+
+/** The utm_campaign one email kind's links carry. */
+export function emailCampaign(kind: UserEmailKind): string {
+  return EMAIL_CAMPAIGNS[kind] ?? kind;
+}
+
+/** A dl.new link: not api.dl.new, not the stop link (another host). */
+const DL_LINK = /https?:\/\/dl\.new(?=[/?#\s.,;:)!\]}]|$)[^\s]*/g;
+
+/**
+ * Adds `utm_source=email&utm_medium=email&utm_campaign=<campaign>` to every dl.new link in `text`,
+ * so the site's funnel counts the click per email. A link that already has a utm_campaign keeps
+ * it, and a link inside a curl command is wrapped in double quotes so the & does not split the
+ * command. The stop link (another host) and api.dl.new are left alone.
+ */
+export function trackEmailLinks(text: string, kind: UserEmailKind): string {
+  const campaign = emailCampaign(kind);
+  return text
+    .split("\n")
+    .map((line) =>
+      line.replace(DL_LINK, (url) => {
+        // Trailing punctuation is not part of the link.
+        const trailing = /[.,;:!]+$/.exec(url)?.[0] ?? "";
+        const bare = trailing ? url.slice(0, -trailing.length) : url;
+        const base = bare === "https://dl.new" || bare === "http://dl.new" ? `${bare}/` : bare;
+        const tracked = /[?&]utm_campaign=/.test(base) ? base : `${base}${base.includes("?") ? "&" : "?"}utm_source=email&utm_medium=email&utm_campaign=${campaign}`;
+        return `${/(^|\s)curl\s/.test(line) ? `"${tracked}"` : tracked}${trailing}`;
+      }),
+    )
+    .join("\n");
+}
+
 /**
  * A token count as the weekly_reset email says it: 1000000 is "1M", 1200000 "1.2M", 50000000
  * "50M", 500000 "500K". Rounded down to one decimal, so it never shows more than the person has.

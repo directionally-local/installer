@@ -72,12 +72,12 @@ describe("tips_d0: the plan line", () => {
     for (const plan of ["free", "starter", "plus", "max"] as const) assert.match(tipsPlanLine(plan, config), /\(95\.5% caching applied\)/);
   });
 
-  it("takes Resend even while other bulk mail is on the binding, and the binding when there is no key", () => {
+  it("takes Resend whenever it is set, like every user email, and the binding when there is no key", () => {
     const binding = { send: async () => ({ messageId: "x" }) };
     const fetcher = async () => new Response();
     const routes = userEmailRoutes(binding, { resendApiKey: "re_key", broadcastEmailProvider: "cloudflare" }, fetcher);
     assert.deepEqual([userEmailRoute(routes, "tips_d0").transport?.provider, userEmailRoute(routes, "tips_d0").budgetClass], ["resend", "resend_bulk"]);
-    assert.equal(userEmailRoute(routes, "welcome").transport?.provider, "cloudflare");
+    assert.equal(userEmailRoute(routes, "welcome").transport?.provider, "resend");
     const noKey = userEmailRoutes(binding, { resendApiKey: undefined, broadcastEmailProvider: "resend" }, fetcher);
     assert.equal(userEmailRoute(noKey, "tips_d0").transport?.provider, "cloudflare");
   });
