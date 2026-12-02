@@ -1,0 +1,113 @@
+"""Tests for the dashboard's data helpers (standard library only, no network)."""
+
+import datetime as dt
+import os
+import sys
+import unittest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import data  # noqa: E402
+
+
+class ConversionTests(unittest.TestCase):
+    def test_normal_chain(self):
+        steps = data.conversion([("Visits", 100), ("Installs", 40), ("Sign-ins", 10)])
+        self.assertEqual([step["pct"] for step in steps], [None, 40.0, 25.0])
+        self.assertEqual(steps[0]["name"], "Visits")
+        self.assertEqual(steps[1]["count"], 40)
+
+    def test_zero_above_gives_none(self):
+        steps = data.conversion([("Visits", 0), ("Installs", 10)])
+        self.assertIsNone(steps[1]["pct"])
+
+    def test_none_above_gives_none(self):
+        steps = data.conversion([("Visits", None), ("Installs", 10)])
+        self.assertIsNone(steps[1]["pct"])
+
+    def test_none_current_gives_none(self):
+        steps = data.conversion([("Visits", 100), ("Installs", None)])
+        self.assertIsNone(steps[1]["pct"])
+
+    def test_first_step_is_none(self):
+        steps = data.conversion([("Visits", 100)])
+        self.assertIsNone(steps[0]["pct"])
+
+    def test_rounds_to_one_decimal(self):
+        steps = data.conversion([("Visits", 3), ("Installs", 1)])
+        self.assertEqual(steps[1]["pct"], 33.3)
+        steps = data.conversion([("Visits", 7), ("Installs", 2)])
+        self.assertEqual(steps[1]["pct"], 28.6)
+
+    def test_empty(self):
+        self.assertEqual(data.conversion([]), [])
+
+
+class WindowBoundsTests(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 2, 6, 30, tzinfo=dt.timezone.utc)
+
+    def test_launch_starts_at_launch(self):
+        since, until = data.window_bounds("launch", self.NOW)
+        self.assertEqual(since, data.LAUNCH)
+        self.assertEqual(since, dt.datetime(2026, 12, 1, 17, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(until, self.NOW)
+
+    def test_today_starts_at_singapore_midnight(self):
+        since, until = data.window_bounds("today", self.NOW)
+        self.assertEqual(since, dt.datetime(2026, 12, 1, 16, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(until, self.NOW)
+        self.assertEqual(since.utcoffset(), dt.timedelta(0))
+
+    def test_hour_is_exactly_3600_seconds(self):
+        since, until = data.window_bounds("hour", self.NOW)
+        self.assertEqual(until - since, dt.timedelta(hours=1))
+        self.assertEqual((until - since).total_seconds(), 3600.0)
+        self.assertEqual(until, self.NOW)
+
+    def test_custom_normalises_to_utc(self):
+        sgt = dt.timezone(dt.timedelta(hours=8))
+        since = dt.datetime(2026, 12, 2, 14, 0, tzinfo=sgt)
+        until = dt.datetime(2026, 12, 2, 15, 0, tzinfo=sgt)
+        got_since, got_until = data.window_bounds("custom", custom=(since, until))
+        self.assertEqual(got_since, dt.datetime(2026, 12, 2, 6, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(got_until, dt.datetime(2026, 12, 2, 7, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(got_since.utcoffset(), dt.timedelta(0))
+        self.assertEqual(got_until.utcoffset(), dt.timedelta(0))
+
+    def test_custom_rejects_reversed_window(self):
+        since = dt.datetime(2026, 12, 2, 7, 0, tzinfo=dt.timezone.utc)
+        until = dt.datetime(2026, 12, 2, 6, 0, tzinfo=dt.timezone.utc)
+        with self.assertRaises(ValueError):
+            data.window_bounds("custom", custom=(since, until))
+
+    def test_unknown_name_raises(self):
+        with self.assertRaises(ValueError):
+            data.window_bounds("week", self.NOW)
+
+    def test_naive_now_is_read_as_utc(self):
+        naive = dt.datetime(2026, 12, 2, 6, 30)
+        since, until = data.window_bounds("hour", naive)
+        self.assertEqual(until, self.NOW)
+        self.assertEqual(since, self.NOW - dt.timedelta(hours=1))
+
+
+class MsTests(unittest.TestCase):
+    def test_known_instant(self):
+        t = dt.datetime(2026, 12, 1, 17, 0, tzinfo=dt.timezone.utc)
+        self.assertEqual(data.ms(t), 1796144400000)
+
+    def test_naive_is_read_as_utc(self):
+        naive = dt.datetime(2026, 12, 1, 17, 0)
+        aware = dt.datetime(2026, 12, 1, 17, 0, tzinfo=dt.timezone.utc)
+        self.assertEqual(data.ms(naive), data.ms(aware))
+        self.assertEqual(data.ms(naive), 1796144400000)
+
+    def test_floors_sub_millisecond(self):
+        t = dt.datetime(2026, 12, 1, 17, 0, 0, 999999, tzinfo=dt.timezone.utc)
+        self.assertEqual(data.ms(t), 1796144400999)
+
+
+if __name__ == "__main__":
+    unittest.main()
