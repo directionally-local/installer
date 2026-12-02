@@ -151,23 +151,21 @@ describe("funnel-events: the rows", () => {
 });
 
 describe("funnel-events: install to paid", () => {
-  it("records a finished install once per body and minute, and keeps a GET a 404", async () => {
+  it("records every finished install report as its own row, and keeps a GET a 404", async () => {
     const service = await world();
     const body = { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.60.0", result: "ok", via: "run" };
+    // The same body twice in the same minute from the same IP: two reports, two rows.
     assert.equal((await service.request("POST", "/v1/telemetry/install", { body, ip: "192.0.2.10" })).status, 204);
-    // The same report again inside the minute: a retried send, one row.
     assert.equal((await service.request("POST", "/v1/telemetry/install", { body, ip: "192.0.2.10" })).status, 204);
-    let report = await funnel(service, "?since=0");
-    assert.deepEqual(report.events.install_finished, { count: 1, accounts: 0 });
-    const rows = directoryDb(service).prepare("SELECT id, props FROM funnel_events WHERE event = 'install_finished'").all();
-    assert.equal(rows.length, 1);
-    assert.match(String(rows[0]!.id), /^install:[0-9a-f]{64}$/, "a hash of the body and the minute, no device id");
-    assert.deepEqual(JSON.parse(String(rows[0]!.props)), { os: "linux", result: "ok" });
-    // The next minute is another install.
-    service.clock.now += 60_000;
-    assert.equal((await service.request("POST", "/v1/telemetry/install", { body, ip: "192.0.2.11" })).status, 204);
-    report = await funnel(service, "?since=0");
+    const report = await funnel(service, "?since=0");
     assert.deepEqual(report.events.install_finished, { count: 2, accounts: 0 });
+    const rows = directoryDb(service).prepare("SELECT id, props FROM funnel_events WHERE event = 'install_finished'").all();
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.match(String(row.id), /^install:[0-9a-f-]{36}$/, "a random UUID per report, no device id");
+      assert.deepEqual(JSON.parse(String(row.props)), { os: "linux", result: "ok" });
+    }
+    assert.notEqual(rows[0]!.id, rows[1]!.id, "two reports, two ids");
     // A browser or a scanner asking for the path is not an install report.
     assert.equal((await service.request("GET", "/v1/telemetry/install")).status, 404);
   });

@@ -1,8 +1,10 @@
 /**
  * The funnel: one row per step, written where the step happens. Append-only and idempotent
  * (every write carries a deterministic id, so a retried action or a re-delivered webhook never
- * counts twice), so the counts are facts. Props are a short allowlisted set: never an email,
- * login, IP or prompt content. GET /admin/funnel reads the rows back.
+ * counts twice), so the counts are facts. The one exception is install_finished: an install
+ * script sends no id, so each report gets a random one and a retried send counts twice. Props
+ * are a short allowlisted set: never an email, login, IP or prompt content. GET /admin/funnel
+ * reads the rows back.
  */
 
 /**
@@ -54,7 +56,7 @@ interface Sql {
 }
 
 export interface FunnelEventInput {
-  /** Deterministic: the same step twice (a retry, a webhook delivered again) keeps one row. */
+  /** Deterministic: the same step twice (a retry, a webhook delivered again) keeps one row. install_finished is the exception (random per report). */
   id: string;
   at: number;
   event: FunnelEvent;
