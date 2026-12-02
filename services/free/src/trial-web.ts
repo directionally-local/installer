@@ -32,6 +32,7 @@ import {
 import type { TrialEmailValues } from "./user-emails.js";
 import { DAY_MS } from "./week.js";
 import { FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal } from "./free-plan.js";
+import { allowlisted } from "./moderation.js";
 
 type TrialConfig = TrialSettingsConfig & PlanSettingsConfig & { cachedTokenWeight: number; promoPercentOff: number };
 
@@ -377,7 +378,11 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   if (existing !== undefined) return { account: existing, created: false };
   const norm = normalizeEmail(input.email);
   const check = input.check;
-  if (!check || check.level === "starter" || check.batchFlagged || check.networkLimited || !oldEnough(check.accountAgeDays, config)) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE);
+  // An allowlisted GitHub login or id (runtime setting freePlanAllowlist, ENG-132) skips only the
+  // level and age part of the first check: a refused real person can be let in by hand. The
+  // creation batch, the per-network and per-domain sign-up limits, and the email checks still apply.
+  const exempt = allowlisted(config.freePlanAllowlist, input.githubId, input.login);
+  if (!check || check.batchFlagged || check.networkLimited || (!exempt && (check.level === "starter" || !oldEnough(check.accountAgeDays, config)))) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE);
   if (isDisposableDomain(emailDomain(norm)) || emailBlocked(norm, config.blockedEmails)) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE);
   if (await dir.emailInUse(norm, 0)) return refuse("used", FREE_PLAN_EMAIL_USED_MESSAGE);
   const domain = emailDomain(norm);

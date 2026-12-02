@@ -646,7 +646,7 @@ Settings: `cardTrial` (true), `cardTrialTokens` (20000000), `cardTrialDays` (30,
 One switch: `POST /admin/config {"freePlan": "on"}` (`"off"` turns it off again; default `"off"`).
 Settings: `freePlanWeeklyRealTokens` (default 10M real tokens a week, 95.5% caching applied,
 enforced as counted: cached x 0.02 + fresh + output), `freePlanWeeklyUsdCap` (default $150: every
-Free account together, a week), `freePlanMinAccountAgeDays` (default 90).
+Free account together, a week), `freePlanMinAccountAgeDays` (default 90) and `freePlanAllowlist` (GitHub logins or ids that skip the level/age check, so a refused real person can be let in by hand; the batch, network, email and domain checks still apply).
 
 While on:
 

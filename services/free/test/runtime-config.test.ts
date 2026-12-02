@@ -153,6 +153,7 @@ describe("runtime settings (units)", () => {
       freeForever: [],
       freePlan: "off",
       freePlanMinAccountAgeDays: 90,
+      freePlanAllowlist: [],
       freePlanWeeklyRealTokens: 10_000_000,
       freePlanWeeklyUsdCap: 150,
       autoTopupOn: false,
