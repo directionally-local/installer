@@ -5,11 +5,30 @@
  * login, IP or prompt content. GET /admin/funnel reads the rows back.
  */
 
-export const FUNNEL_EVENTS = ["signin_finished", "free_refused", "account_created", "key_created", "first_request"] as const;
+/**
+ * The funnel, in path order: each step can follow the one before it. The branch events go after
+ * the path (a refusal, churn, a refund): `cancelled` and `refunded` follow `paid`, and
+ * `free_refused` is a sign-in that never became an account.
+ */
+export const FUNNEL_EVENTS = [
+  "install_finished",
+  "cli_started",
+  "signin_finished",
+  "account_created",
+  "key_created",
+  "checkout_started",
+  "paid",
+  "first_request",
+  "limit_hit",
+  "topup_granted",
+  "cancelled",
+  "refunded",
+  "free_refused",
+] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
 /** The only prop keys a row may carry. */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "amountCents", "promo", "limit"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 
@@ -56,10 +75,16 @@ function propsJson(props: FunnelProps | undefined): string | null {
   return new TextEncoder().encode(json).length <= FUNNEL_PROPS_MAX_BYTES ? json : null;
 }
 
-/** Writes one funnel row; false when the id was already there (a retry). */
+/**
+ * Writes one funnel row; false when the id was already there (a retry). A later call that knows
+ * the account a first one couldn't (a Checkout claimed after its webhook) fills it in on the same
+ * row; an existing account is never replaced.
+ */
 export function recordFunnelEvent(sql: Sql, input: FunnelEventInput): boolean {
   const account = input.account !== undefined && Number.isSafeInteger(input.account) ? input.account : null;
-  return sql.exec("INSERT OR IGNORE INTO funnel_events (id, at, event, account, props) VALUES (?, ?, ?, ?, ?) RETURNING id", input.id, input.at, input.event, account, propsJson(input.props)).toArray().length > 0;
+  const inserted = sql.exec("INSERT OR IGNORE INTO funnel_events (id, at, event, account, props) VALUES (?, ?, ?, ?, ?) RETURNING id", input.id, input.at, input.event, account, propsJson(input.props)).toArray().length > 0;
+  if (!inserted && account !== null) sql.exec("UPDATE funnel_events SET account = ? WHERE id = ? AND account IS NULL", account, input.id);
+  return inserted;
 }
 
 export interface FunnelEventCount {
@@ -79,6 +104,8 @@ export interface FunnelNewAccount {
 
 export interface FunnelReport {
   events: Record<FunnelEvent, FunnelEventCount>;
+  /** Per step, its distinct accounts / the previous step's distinct accounts, in FUNNEL_EVENTS order. */
+  conversion: Record<FunnelEvent, number | null>;
   newAccounts: FunnelNewAccount[];
 }
 
@@ -97,6 +124,16 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
   const events = Object.fromEntries(FUNNEL_EVENTS.map((event) => [event, { count: 0, accounts: 0 }])) as Record<FunnelEvent, FunnelEventCount>;
   for (const row of sql.exec<{ event: string; n: number; accounts: number }>("SELECT event, COUNT(*) AS n, COUNT(DISTINCT account) AS accounts FROM funnel_events WHERE at >= ? AND at <= ? GROUP BY event", window.since, window.until).toArray()) {
     if (row.event in events) events[row.event as FunnelEvent] = { count: row.n, accounts: row.accounts };
+  }
+  // Step-to-step conversion over distinct accounts: the first step (and a step after one that no
+  // account reached) has none. Web sign-ups enter at account_created, so they count in
+  // signin_finished's denominator only when they also signed in through the device flow.
+  const conversion = {} as Record<FunnelEvent, number | null>;
+  let previous: FunnelEvent | null = null;
+  for (const event of FUNNEL_EVENTS) {
+    const before = previous === null ? 0 : events[previous].accounts;
+    conversion[event] = previous === null || before === 0 ? null : Math.round((events[event].accounts / before) * 10_000) / 10_000;
+    previous = event;
   }
   const newAccounts = sql
     .exec<{ account: number; at: number; props: string | null; keys: number; first_at: number | null; first_props: string | null }>(
@@ -119,5 +156,5 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
       firstRequestAt: row.first_at,
       tool: prop(row.first_props, "tool"),
     }));
-  return { events, newAccounts };
+  return { events, conversion, newAccounts };
 }

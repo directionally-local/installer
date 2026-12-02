@@ -3123,7 +3123,7 @@ export class DirectoryObject extends DurableObject {
       if (existing !== undefined) return { ok: false as const, reason: "existing" as const, account: existing };
       const taken = takeNoCardTrial(sql, { githubId: input.githubId, emailNorm: input.emailNorm, config: input.config, now: input.now });
       if (!taken.ok) return taken;
-      const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin });
+      const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
       insertNoCardTrial(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, limit: taken.limit, now: input.now });
       recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "trial" } });
       return { ok: true as const, account, limit: taken.limit };
@@ -3139,7 +3139,7 @@ export class DirectoryObject extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) return { account: existing, created: false };
-      const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin });
+      const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
       insertFreePlan(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, now: input.now });
       recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "free_plan" } });
       return { account, created: true };
@@ -3395,13 +3395,13 @@ export class DirectoryObject extends DurableObject {
    * The identity's account, made now if there is none: a dl.new account (paid-store.ts
    * createPaidAccount). `created` is false when the identity already had one (a race).
    */
-  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number }): Promise<{ account: number; created: boolean }> {
+  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number; via: "paid" | "web" }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
       if (existing !== undefined) return { account: existing, created: false };
-      const account = createPaidAccount(sql, { ...input, login: paidLogin });
-      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "paid" } });
+      const account = createPaidAccount(sql, { ...input, login: paidLogin, admittedVia: input.via });
+      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: input.via } });
       return { account, created: true };
     });
   }

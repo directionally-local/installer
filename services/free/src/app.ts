@@ -3525,19 +3525,25 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
       if (githubId === undefined) return "ignored";
       if (event.type === "invoice.payment_failed") return subscription(githubId, { subscriptionId, state: "past_due", periodEnd: undefined });
       const renewal = object.billing_reason === "subscription_cycle";
-      await alert(c, [await directory(c).recordPayment({ id: String(object.id), githubId, kind: "pro", amountCents: cents(object.total_excluding_tax ?? object.subtotal ?? object.amount_paid), at: eventAt * 1000, renewal })].filter(isAlert));
+      const paidCents = cents(object.total_excluding_tax ?? object.subtotal ?? object.amount_paid);
+      await alert(c, [await directory(c).recordPayment({ id: String(object.id), githubId, kind: "pro", amountCents: paidCents, at: eventAt * 1000, renewal })].filter(isAlert));
+      // A first payment of an older (dl Pro) subscription: one row per subscription, renewals keep it.
+      if (paidCents > 0) await recordFunnel(c, { id: `paid:${subscriptionId}`, at: eventAt * 1000, event: "paid", account: githubId, props: { amountCents: paidCents } });
       return subscription(githubId, { subscriptionId, state: "active", periodEnd: invoicePeriodEnd(object) });
     }
     case "customer.subscription.updated":
     case "customer.subscription.deleted": {
       const githubId = await owner(object.metadata?.github_id);
       if (githubId === undefined || typeof object.id !== "string") return "ignored";
-      return subscription(githubId, {
+      const outcome = await subscription(githubId, {
         subscriptionId: object.id,
         state: event.type === "customer.subscription.deleted" ? "canceled" : proState(object.status),
         periodEnd: periodEnd(object),
         cancelAtPeriodEnd: object.cancel_at_period_end === true,
       });
+      // Churn on an older (dl Pro) subscription, once per subscription id.
+      if (outcome !== "stale" && event.type === "customer.subscription.deleted") await recordFunnel(c, { id: `cancel:${object.id}`, at: eventAt * 1000, event: "cancelled", account: githubId });
+      return outcome;
     }
     default:
       return "ignored";
@@ -4151,6 +4157,10 @@ async function telemetry(c: Ctx, kind: "download" | "install" | "gpu"): Promise<
     const count = cleanInstall(body);
     if (typeof count === "string") return apiError(400, "invalid_request", count);
     await directory(c).countInstall(count, day);
+    // The funnel's first step, anonymous like the count: an install script sends no id, so its
+    // body plus the minute is the id (a repeated send within a minute is one install).
+    const installId = await sha256Hex(`${JSON.stringify(count)}:${Math.floor(c.now() / 60_000)}`);
+    await recordFunnel(c, { id: `install:${installId}`, at: c.now(), event: "install_finished", props: { os: count.os, result: count.result } });
   }
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
@@ -4285,6 +4295,13 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // person has their own link. The amount is the configured reward, never a hardcoded one.
   const referralLine = referralRewardOn(gate.config) && link ? referralInviteLine(link, gate.config.referralRewardRealTokens) : undefined;
   const headers = async () => quotaHeaders(await person.allowance(c.now(), limits));
+  /**
+   * An allowance or plan limit refused this request: one funnel row per account, limit and UTC
+   * day, so a person hammering a used-up week counts once a day. Never fails the refusal.
+   */
+  const countLimitHit = async (limit: string) => {
+    await recordFunnel(c, { id: `limit:${identity.githubId}:${limit}:${Math.floor(c.now() / DAY_MS)}`, at: c.now(), event: "limit_hit", account: identity.githubId, props: { limit } });
+  };
 
   const guarded = await apiGuard(c, identity, headers, internal);
   if (guarded) return guarded;
@@ -4297,7 +4314,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // trial is refused; a used card trial starts its plan in Stripe now (the first real charge).
   let trialMeter: TrialMeter | undefined = planState?.trial?.active ? planState.trial : undefined;
   if (trialMeter && trialMeter.usedUp) {
-    if (trialMeter.kind === "nocard") return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, await headers());
+    if (trialMeter.kind === "nocard") {
+      await countLimitHit("trial_used_up");
+      return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, await headers());
+    }
     const converted = await convertTrial(c, identity.githubId);
     if (converted === "declined") return apiError(402, "trial_payment_failed", TRIAL_PAYMENT_FAILED_MESSAGE, { reason: "trial_payment_failed", billingUrl: "https://dl.new/billing" }, await headers());
     if (converted !== "converted") return apiError(503, "trial_converting", TRIAL_CONVERTING_MESSAGE, { retryable: true }, { ...(await headers()), "retry-after": "30" });
@@ -4318,11 +4338,13 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // Accounts made by the paid sign-up (part A's account numbers, from 2^50) never had free tokens.
   if (!trialMeter && !onFree && planState && planState.tier === "none" && (freeEndedFor(gate.config, identity.githubId, c.now()) || identity.githubId >= PAID_ACCOUNTS_FROM)) {
+    await countLimitHit("free_ended");
     return apiError(402, FREE_ENDED_CODE, FREE_ENDED_MESSAGE, { reason: "free_ended", plansUrl: "https://dl.new" }, await headers());
   }
   // The Free plan's week used up (the 402 with the upgrade line, and free_100 once a week), then
   // its global weekly dollar cap (every Free account together).
   const freeRefusal = async (extraHeaders: Record<string, string>) => {
+    await countLimitHit("free_plan_limit");
     if (await person.claimPlanNotice("free:100", c.now())) {
       const task = userEmail(c, gate.config, "free_100", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted: freePlanCountedLimit(gate.config), config: gate.config }) }).catch(() => "failed");
       if (c.background) c.background(task);
@@ -4363,6 +4385,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
           if (grant.created) {
             console.log(`auto top-up: github ${identity.githubId} granted ${grant.tokens} counted tokens once, until ${new Date(grant.expiresAt).toISOString()}`);
             freeAutoTopupNotice = autoTopupNotice(gate.config.autoTopupRealTokens) + (referralLine ? ` ${referralLine}` : "");
+            // The funnel: the grant's own id, so a retry or the once-ever marker adds nothing.
+            await recordFunnel(c, { id: `topup:grant:auto-cap-${identity.githubId}`, at: c.now(), event: "topup_granted", account: identity.githubId });
           }
           grantLeft = await person.grantTokensLeft(c.now());
         }
@@ -4370,6 +4394,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (grantLeft <= 0) return freeRefusal(await headers());
     } else if (capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) {
       if ((await person.grantTokensLeft(c.now())) <= 0) {
+        await countLimitHit("free_capacity_full");
         return apiError(402, "free_capacity_full", freeCapacityFullMessage(gate.config), { reason: "free_capacity_full", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, await headers());
       }
     }
@@ -4383,6 +4408,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // refusal is counted per day for the sign-up funnel (ids and days only).
   if (!unmetered && !onFree && fullLimits.level === "starter" && (fullLimits.levelTokens ?? 0) <= 0) {
     await directory(c).recordRefusal(identity.githubId, c.now());
+    await countLimitHit("below_bar");
     return apiError(403, "below_bar", belowBarLine(levelThresholds(gate.config)), { contact: CREDITS_REQUEST_EMAIL, request: ACCESS_REQUEST_PATH }, await headers());
   }
 
@@ -4717,17 +4743,24 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const planLimitError = async (failed: Extract<Awaited<ReturnType<typeof reserveFor>>, { code: "plan_limit" }>): Promise<Response | undefined> => {
     const quota = quotaHeaders(failed.allowance);
     if (freeMeter) return freeRefusal(quota);
-    if (trialMeter?.kind === "nocard") return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, quota);
+    if (trialMeter?.kind === "nocard") {
+      await countLimitHit("trial_used_up");
+      return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, quota);
+    }
     if (!paidPlan || !planState || failed.meter.kind !== "tokens") return undefined;
     const view = meterFor(paidPlan, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config);
     if (!view) return undefined;
     const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback);
+    await countLimitHit(`plan_limit:${failed.meter.model}`);
     return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quota);
   };
   let reservation = await reserveFor(pool, serving);
   // The trial filled up between the read and the reservation (requests in parallel).
   if (!reservation.ok && reservation.code === "plan_limit" && trialMeter) {
-    if (trialMeter.kind === "nocard") return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, quotaHeaders(reservation.allowance));
+    if (trialMeter.kind === "nocard") {
+      await countLimitHit("trial_used_up");
+      return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, quotaHeaders(reservation.allowance));
+    }
     const task = convertTrial(c, identity.githubId).catch(() => "failed");
     if (c.background) c.background(task);
     return apiError(503, "trial_converting", TRIAL_CONVERTING_MESSAGE, { retryable: true }, { ...quotaHeaders(reservation.allowance), "retry-after": "30" });
@@ -4738,7 +4771,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // DeepSeek in its place when allowed, else the plan's refusal.
   if (!reservation.ok && reservation.code === "plan_limit" && planServe && paidPlan && planState) {
     const next = afterMeterFull({ plan: paidPlan, state: planState, served: planServe, deepseekAvailable: deepseekAvailable(), config: gate.config, now: c.now() });
-    if (next.kind === "refuse") return apiError(next.status, next.code, next.message, next.details, quotaHeaders(reservation.allowance));
+    if (next.kind === "refuse") {
+      await countLimitHit(`plan_limit:${next.details.model ?? requested}`);
+      return apiError(next.status, next.code, next.message, next.details, quotaHeaders(reservation.allowance));
+    }
     const nextModel = modelById(next.model)!;
     const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId);
     if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
@@ -4796,6 +4832,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (wholeLeft && !(whole.plan === "free" && whole.trial?.ended)) {
         const resetsAt = reservation.code === "trial_ended" ? undefined : new Date(reservation.allowance.resetsAt).toISOString();
         const message = harness ? harnessLimitMessage(gate.config.otherHarnessShare, resetsAt, reservation.allowance.plan, harness, gate.config.proOffered) : toolLimitMessage(gate.config.otherHarnessShare, resetsAt, reservation.allowance.plan);
+        await countLimitHit("harness_limit");
         return apiError(402, "harness_limit", message, { harness: agent, share: gate.config.otherHarnessShare, ...(resetsAt ? { resetsAt } : {}), offers: offers(gate.config) }, quota);
       }
     }
@@ -4804,6 +4841,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       const resetsAt = new Date(reservation.allowance.resetsAt).toISOString();
       // GPT-6's week used up while DeepSeek's isn't: point there instead of a dead end.
       if (reservation.family === "gpt6" && reservation.deepseekLeft && modelAvailable(modelById(DEEPSEEK_MODEL)!, gate.config, gate)) {
+        await countLimitHit("gpt_limit");
         return apiError(
           402,
           "gpt_limit",
@@ -4821,6 +4859,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (proPrompt) await countPro(c, "seen", identity.githubId);
       // A basic or Starter week used up: what the level gets, when it resets, and the ways to more.
       if (!unmetered && reservation.allowance.plan === "free" && (level === "basic" || level === "starter")) {
+        await countLimitHit(`${level}_limit`);
         return apiError(
           402,
           `${level}_limit`,
@@ -4831,6 +4870,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
           quota,
         );
       }
+      await countLimitHit("quota_exceeded");
       return apiError(
         402,
         "quota_exceeded",
@@ -4841,6 +4881,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
     if (reservation.code === "trial_ended") {
       const subscriptions = (await bestEffort("plan catalogue not available for the trial response", () => subscriptionOffers(c, gate.config))) ?? [];
+      await countLimitHit("trial_ended");
       return apiError(402, "trial_ended", trialEndedMessage(reservation.trial.tokens, gate.config.proOffered ? usdLabel(gate.config.offers.pro.priceUsdMonthly) : null), { trial: trialView(reservation.allowance), subscriptions, offers: offers(gate.config) }, quota);
     }
     if (reservation.code === "blocked") return blockedError(quota);
@@ -6940,7 +6981,11 @@ async function deletePerson(c: Ctx, githubId: number, body: Record<string, unkno
       const key = c.config.stripe.secretKey;
       if (!key) return apiError(503, "billing_unavailable", `This person has Stripe records but Stripe isn't configured. ${nothing}`);
       try {
-        await wipeStripe(c.fetch, key, { customers: money.customers, subscriptions: money.subscriptions, payments: refs.payments }, stripe);
+        // Refunds land in the funnel account-less: the person's rows (funnel ones included) are
+        // deleted below, and the money still went back.
+        await wipeStripe(c.fetch, key, { customers: money.customers, subscriptions: money.subscriptions, payments: refs.payments }, stripe, (refunded) =>
+          recordFunnel(c, { id: `refund:${refunded.charge}`, at: c.now(), event: "refunded", props: { amountCents: refunded.amountCents } }),
+        );
       } catch (error) {
         if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}. No data was deleted; run the reset again to finish.`, { stripe });
         throw error;
