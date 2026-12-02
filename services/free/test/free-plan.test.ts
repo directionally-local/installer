@@ -306,7 +306,7 @@ describe("the Free plan: switched on", () => {
     const error = ((await refused.json()) as any).error;
     assert.equal(error.code, "free_plan_unavailable");
     assert.equal(error.reason, "not_eligible");
-    assert.equal(error.message, "Free needs a GitHub account older than 90 days with some activity on it. Pick a plan at dl.new to start.");
+    assert.equal(error.message, "Free needs a GitHub account older than 90 days. Pick a plan at dl.new to start.");
     // By login: let in.
     const byLogin = await github(service, { id: 9010, login: "starteruser", email: "starter@example.com", createdAt: "2026-10-27T00:00:00Z" }, "/trial", { trial: true });
     assert.equal(byLogin.status, 200, await byLogin.clone().text());
