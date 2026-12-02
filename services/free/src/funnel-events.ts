@@ -11,9 +11,15 @@
  * The funnel, in path order: each step can follow the one before it. The branch events go after
  * the path (a refusal, churn, a refund): `cancelled` and `refunded` follow `paid`, and
  * `free_refused` is a sign-in that never became an account.
+ *
+ * `web_visit` and `install_copied` (ENG-151) are the two website steps. They are anonymous: a
+ * browser sends no account, so a row has no `account` and counts only as a row (the same person
+ * counts once a UTC day, under visit:<visitorId>:<day> / copy:<visitorId>:<day>).
  */
 export const FUNNEL_EVENTS = [
   "install_finished",
+  "web_visit",
+  "install_copied",
   "cli_started",
   "signin_finished",
   "account_created",
@@ -29,8 +35,12 @@ export const FUNNEL_EVENTS = [
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
-/** The only prop keys a row may carry. */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "amountCents", "promo", "limit"] as const;
+/**
+ * The only prop keys a row may carry. `path`, `utm_source`, `utm_campaign`, `referrer` and
+ * `variant` are the website steps' (ENG-151): the page, the link's tags, the referring host and
+ * the hero variant (?v=a|b|c|d), never anything about the person.
+ */
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 

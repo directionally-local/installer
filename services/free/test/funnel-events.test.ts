@@ -134,7 +134,12 @@ describe("funnel-events: the rows", () => {
     const report = funnelReport(state.storage.sql, { since: 0, until: 10_000 });
     assert.deepEqual(report.conversion, {
       install_finished: null, // the first step has no previous step
-      cli_started: 0.5, // 2 / 4
+      // The two website steps are anonymous (0 accounts), so the steps right after them have no
+      // account denominator: in production install_finished is anonymous too, so this was already
+      // null there; the dashboard reads each step's count, not this ratio.
+      web_visit: 0, // 0 / 4
+      install_copied: null, // the previous step had 0 accounts
+      cli_started: null, // the previous step had 0 accounts
       signin_finished: 1.5, // 3 / 2
       account_created: 0, // 0 / 3
       key_created: null, // the previous step had 0 accounts
@@ -147,6 +152,80 @@ describe("funnel-events: the rows", () => {
       refunded: null,
       free_refused: null,
     });
+  });
+});
+
+describe("funnel-events: the website's visit and install-command copy (ENG-151)", () => {
+  const VISITOR = "3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2e11";
+  const row = (service: Service, id: string) => directoryDb(service).prepare("SELECT id, event, account, props FROM funnel_events WHERE id = ?").get(id);
+
+  it("records one visit and one copy per visitor per UTC day, with only the allowlisted props", async () => {
+    const service = await world();
+    const visit = { visitorId: VISITOR, path: "/pricing", utm_source: "producthunt", utm_campaign: "launch", referrer: "https://www.producthunt.com/posts/dl-new?ref=x", variant: "b" };
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: visit, ip: "192.0.2.20" })).status, 204);
+    // A reload or a second page load the same UTC day: still one row (the first one's props).
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: { ...visit, path: "/" }, ip: "192.0.2.20" })).status, 204);
+    const copy = { visitorId: VISITOR, path: "/", variant: "b" };
+    assert.equal((await service.request("POST", "/v1/telemetry/install-copied", { body: copy, ip: "192.0.2.20" })).status, 204);
+    assert.equal((await service.request("POST", "/v1/telemetry/install-copied", { body: copy, ip: "192.0.2.20" })).status, 204);
+    await service.settle(); // the rows are written after the response (c.background)
+
+    const report = await funnel(service, "?since=0");
+    assert.deepEqual(report.events.web_visit, { count: 1, accounts: 0 });
+    assert.deepEqual(report.events.install_copied, { count: 1, accounts: 0 });
+
+    const day = Math.floor(service.clock.now / DAY);
+    const visitRow = row(service, `visit:${VISITOR}:${day}`);
+    assert.ok(visitRow, "one row under visit:<visitorId>:<utc-day>");
+    assert.equal(visitRow!.event, "web_visit");
+    assert.equal(visitRow!.account, null, "anonymous: no account is attached");
+    // The page's path, only the tags' values, the referring host (not the URL) and the variant.
+    assert.deepEqual(JSON.parse(String(visitRow!.props)), { path: "/pricing", utm_source: "producthunt", utm_campaign: "launch", referrer: "www.producthunt.com", variant: "b" });
+    const copyRow = row(service, `copy:${VISITOR}:${day}`);
+    assert.ok(copyRow, "one row under copy:<visitorId>:<utc-day>");
+    assert.equal(copyRow!.event, "install_copied");
+    assert.equal(copyRow!.account, null);
+    assert.deepEqual(JSON.parse(String(copyRow!.props)), { path: "/", variant: "b" });
+  });
+
+  it("counts again the next UTC day, and leaves out a bad optional field instead of the event", async () => {
+    const service = await world();
+    // Nothing here is a page path, a tag, a referring host or a variant; the email and login keys
+    // aren't props at all. The visit still counts, with no props (so no PII).
+    const bad = { visitorId: VISITOR, path: "/account", utm_source: "Product Hunt!", utm_campaign: "", referrer: "https://dl.new/signin?email=x@example.com", variant: "z", email: "someone@example.com", login: "someone" };
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: bad, ip: "192.0.2.21" })).status, 204);
+    await service.settle();
+    const day = Math.floor(service.clock.now / DAY);
+    const first = row(service, `visit:${VISITOR}:${day}`);
+    assert.ok(first);
+    assert.equal(first!.props, null, "no path, tag, host or variant survived; no email or login either");
+    assert.doesNotMatch(String(first!.props ?? ""), /someone|example\.com|account/i);
+
+    // The same visitor the next UTC day is a new row.
+    service.clock.now += DAY;
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: VISITOR, path: "/" }, ip: "192.0.2.21" })).status, 204);
+    await service.settle();
+    const report = await funnel(service, "?since=0");
+    assert.deepEqual(report.events.web_visit, { count: 2, accounts: 0 });
+  });
+
+  it("accepts the text/plain body navigator.sendBeacon sends, and refuses a missing visitor id or a GET", async () => {
+    const service = await world();
+    // sendBeacon(string) sends text/plain; the endpoint reads the text as JSON, so no preflight.
+    const fetch = (service.handler as unknown as { fetch(request: Request, env: unknown, ctx: unknown): Promise<Response> }).fetch;
+    const beacon = await fetch(new Request("https://free.test/v1/telemetry/install-copied", {
+      method: "POST",
+      headers: { "content-type": "text/plain;charset=UTF-8", "cf-connecting-ip": "192.0.2.22" },
+      body: JSON.stringify({ visitorId: VISITOR, path: "/" }),
+    }), service.env, undefined);
+    assert.equal(beacon.status, 204);
+    await service.settle();
+    assert.equal(row(service, `copy:${VISITOR}:${Math.floor(service.clock.now / DAY)}`)?.event, "install_copied");
+
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: { path: "/" } })).status, 400);
+    assert.equal((await service.request("POST", "/v1/telemetry/install-copied", { body: { visitorId: "abc" } })).status, 400);
+    assert.equal((await service.request("GET", "/v1/telemetry/visit")).status, 404);
+    assert.equal((await service.request("GET", "/v1/telemetry/install-copied")).status, 404);
   });
 });
 
