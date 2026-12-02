@@ -1,0 +1,354 @@
+"""Data sources for the launch funnel dashboard.
+
+Every server-side helper (adm, push_funnel, ga) is imported inside the function
+that uses it, so this module imports cleanly on a machine without /root/work.
+Nothing here prints or logs credentials.
+"""
+
+import datetime as _dt
+
+__all__ = [
+    "UTC",
+    "SGT",
+    "LAUNCH",
+    "window_bounds",
+    "ms",
+    "conversion",
+    "funnel",
+    "web",
+    "ga",
+    "people",
+    "refusals",
+    "errors_today",
+    "weekly_cohorts",
+]
+
+UTC = _dt.timezone.utc
+SGT = _dt.timezone(_dt.timedelta(hours=8), "Asia/Singapore")
+LAUNCH = _dt.datetime(2026, 12, 1, 17, 0, tzinfo=UTC)
+
+_EPOCH = _dt.datetime(1970, 1, 1, tzinfo=UTC)
+_ADMIN_TOOLS = "/root/work/tools"
+_SPACESHEEP = "/root/work/seo/spacesheep"
+
+
+def _as_utc(value):
+    """An aware datetime in UTC; a naive one is read as UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _error(exc):
+    """'<ExceptionType>: <short message>' for a dashboard caption."""
+    message = " ".join(str(exc).split())
+    return "%s: %s" % (type(exc).__name__, message[:160])
+
+
+def _payload_error(payload):
+    """A short description of an unexpected or HTTP-error payload."""
+    if isinstance(payload, dict) and "status" in payload:
+        body = " ".join(str(payload.get("body", "")).split())
+        return "HTTP %s: %s" % (payload.get("status"), body[:120])
+    return "unexpected payload"
+
+
+def _parse_iso(value):
+    """An ISO 8601 timestamp as an aware UTC datetime."""
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    return _as_utc(_dt.datetime.fromisoformat(text))
+
+
+def ms(t):
+    """Unix milliseconds of an aware (or naive, read as UTC) datetime, floored."""
+    return (_as_utc(t) - _EPOCH) // _dt.timedelta(milliseconds=1)
+
+
+def window_bounds(name, now=None, custom=None):
+    """(since, until) as aware UTC datetimes for a named window.
+
+    name is "launch", "today" (midnight in Singapore), "hour" or "custom";
+    custom is a (since, until) pair of datetimes.
+    """
+    now = _as_utc(now) if now is not None else _dt.datetime.now(UTC)
+    if name == "launch":
+        return LAUNCH, now
+    if name == "today":
+        midnight = now.astimezone(SGT).replace(hour=0, minute=0, second=0, microsecond=0)
+        return midnight.astimezone(UTC), now
+    if name == "hour":
+        return now - _dt.timedelta(hours=1), now
+    if name == "custom":
+        if custom is None:
+            raise ValueError("custom needs a (since, until) pair")
+        since, until = custom
+        since, until = _as_utc(since), _as_utc(until)
+        if since > until:
+            raise ValueError("since must be before until")
+        return since, until
+    raise ValueError("unknown window %r" % (name,))
+
+
+def conversion(steps):
+    """Each step's percent of the step above.
+
+    steps is a sequence of (name, count) pairs, count an int or None (not
+    tracked yet). Returns [{"name", "count", "pct"}]; pct is None for the first
+    step, when the step above is None or 0, and when this step is None.
+    """
+    out = []
+    previous = None
+    for index, (name, count) in enumerate(steps):
+        pct = None
+        if index > 0 and previous is not None and previous != 0 and count is not None:
+            pct = round(count / previous * 100.0, 1)
+        out.append({"name": name, "count": count, "pct": pct})
+        previous = count
+    return out
+
+
+def funnel(since_ms, until_ms):
+    """GET /admin/funnel: counts per event and the accounts created in the window."""
+    empty = {"events": {}, "newAccounts": []}
+    try:
+        import sys
+
+        sys.path.insert(0, _ADMIN_TOOLS)
+        import adm
+
+        path = "/admin/funnel?since=%d&until=%d" % (int(since_ms), int(until_ms))
+        payload = adm.call("GET", path, None, adm.tok())
+        if not isinstance(payload, dict) or not isinstance(payload.get("events"), dict):
+            raise ValueError(_payload_error(payload))
+        return {
+            "ok": True,
+            "error": None,
+            "events": payload["events"],
+            "newAccounts": payload.get("newAccounts") or [],
+        }
+    except Exception as exc:  # noqa: BLE001 - one source must not take the page down
+        return {"ok": False, "error": _error(exc), **empty}
+
+
+def web(since, until):
+    """Cloudflare's logs: page visits, install commands, distinct machines, GitHub sign-ins."""
+    since, until = _as_utc(since), _as_utc(until)
+    out = {
+        "ok": False,
+        "visits": None,
+        "visitsFromX": None,
+        "installs": None,
+        "installsDistinct": None,
+        "signins": None,
+        "errors": {},
+    }
+    try:
+        import sys
+
+        sys.path.insert(0, _SPACESHEEP)
+        import push_funnel
+    except Exception as exc:  # noqa: BLE001
+        message = _error(exc)
+        for name in ("visits", "installs", "installsDistinct", "signins"):
+            out["errors"][name] = message
+        return out
+
+    try:
+        out["visits"], out["visitsFromX"] = push_funnel.visits(since, until)
+    except Exception as exc:  # noqa: BLE001
+        out["errors"]["visits"] = _error(exc)
+    try:
+        out["installs"] = push_funnel.installs(since, until)
+    except Exception as exc:  # noqa: BLE001
+        out["errors"]["installs"] = _error(exc)
+    try:
+        out["installsDistinct"] = push_funnel.installs_distinct(since, until)
+    except Exception as exc:  # noqa: BLE001
+        out["errors"]["installsDistinct"] = _error(exc)
+    try:
+        out["signins"] = push_funnel.signins(since, until)
+    except Exception as exc:  # noqa: BLE001
+        out["errors"]["signins"] = _error(exc)
+    out["ok"] = len(out["errors"]) < 4
+    return out
+
+
+def ga():
+    """GA4: active users in the last 30 minutes and today's sessions by source."""
+    try:
+        import sys
+
+        sys.path.insert(0, _SPACESHEEP)
+        import ga as ga_helper
+
+        return {
+            "ok": True,
+            "realtime": ga_helper.realtime(),
+            "today": ga_helper.today_sources(),
+            "error": None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "realtime": None, "today": None, "error": _error(exc)}
+
+
+def people(since, until):
+    """Accounts admitted in [since, until], from the admin people list (paged by admittedAt)."""
+    since, until = _as_utc(since), _as_utc(until)
+    try:
+        import sys
+
+        sys.path.insert(0, _ADMIN_TOOLS)
+        import adm
+
+        cursor = "%015d-0000000000000000" % ms(since)
+        found = []
+        for _ in range(10):
+            page = adm.call(
+                "GET",
+                "/v1/admin/people?limit=500&cursor=" + cursor,
+                None,
+                adm.tok(),
+            )
+            if not isinstance(page, dict) or not isinstance(page.get("people"), list):
+                raise ValueError(_payload_error(page))
+            for row in page["people"]:
+                if row.get("isAdmin"):
+                    continue
+                admitted_raw = row.get("admittedAt")
+                if not admitted_raw:
+                    continue
+                admitted = _parse_iso(admitted_raw)
+                if not (since <= admitted <= until):
+                    continue
+                allowance = row.get("allowance") or {}
+                if not isinstance(allowance, dict):
+                    allowance = {}
+                budgets = allowance.get("budgets") or {}
+                if not isinstance(budgets, dict):
+                    budgets = {}
+                found.append(
+                    {
+                        "account": row.get("githubId"),
+                        "login": row.get("login"),
+                        "admittedAt": ms(admitted),
+                        "via": row.get("admittedVia"),
+                        "level": row.get("level"),
+                        "keys": int(row.get("toolKeys") or 0) + int(row.get("serverKeys") or 0),
+                        "tokens": sum(
+                            int(budget.get("tokensThisWeek") or 0)
+                            for budget in budgets.values()
+                            if isinstance(budget, dict)
+                        ),
+                    }
+                )
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        return {"ok": True, "people": found, "error": None}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "people": [], "error": _error(exc)}
+
+
+# Rows the refusal counter keeps that are a gate's way through, not a refusal
+# (refusals.ts lists them): the invite page, a code accepted, the queue, event codes.
+GATE_REASONS = frozenset({"invite_page_shown", "invite_accepted", "event_code_used", "queued"})
+
+
+def refusals(days=3):
+    """Free sign-in refusals by reason, from the per-day metrics."""
+    try:
+        import sys
+
+        sys.path.insert(0, _ADMIN_TOOLS)
+        import adm
+
+        payload = adm.call("GET", "/admin/metrics?days=%d" % int(days), None, adm.tok())
+        if not isinstance(payload, dict) or not isinstance(payload.get("refusals"), list):
+            raise ValueError(_payload_error(payload))
+        totals = {}
+        for row in payload["refusals"]:
+            if row.get("client") != "signin" or row.get("reason") in GATE_REASONS:
+                continue
+            reason = row.get("reason") or "unknown"
+            totals[reason] = totals.get(reason, 0) + int(row.get("count") or 0)
+        ranked = sorted(totals.items(), key=lambda item: item[1], reverse=True)
+        return {
+            "ok": True,
+            "byReason": [{"reason": reason, "count": count} for reason, count in ranked],
+            "error": None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "byReason": [], "error": _error(exc)}
+
+
+def errors_today():
+    """Request errors for the metrics' today row."""
+    try:
+        import sys
+
+        sys.path.insert(0, _ADMIN_TOOLS)
+        import adm
+
+        payload = adm.call("GET", "/admin/metrics?days=2", None, adm.tok())
+        if not isinstance(payload, dict) or not isinstance(payload.get("daily"), list):
+            raise ValueError(_payload_error(payload))
+        today = payload.get("today")
+        row = next((day for day in payload["daily"] if day.get("date") == today), None)
+        if row is None:
+            return {"ok": True, "errors": 0, "errorEvents": 0, "error": None}
+        return {
+            "ok": True,
+            "errors": int(row.get("errors") or 0),
+            "errorEvents": int(row.get("errorEvents") or 0),
+            "error": None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "errors": None, "errorEvents": None, "error": _error(exc)}
+
+
+def weekly_cohorts(days=56):
+    """New accounts per UTC week and the share active on day 0 and day 7.
+
+    Built from /admin/metrics' daily cohorts: each day's cohort size and retention
+    fractions, grouped by the Monday (UTC) of the sign-up day.
+    """
+    try:
+        import sys
+
+        sys.path.insert(0, _ADMIN_TOOLS)
+        import adm
+
+        payload = adm.call("GET", "/admin/metrics?days=%d" % int(days), None, adm.tok())
+        if not isinstance(payload, dict) or not isinstance(payload.get("cohorts"), list):
+            raise ValueError(_payload_error(payload))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "weeks": [], "error": _error(exc)}
+
+    weeks = {}
+    for row in payload["cohorts"]:
+        try:
+            day = _dt.date.fromisoformat(row["day"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        monday = day - _dt.timedelta(days=day.weekday())
+        week = weeks.setdefault(monday, {"accounts": 0, "d0_n": 0, "d0_sum": 0.0, "d7_n": 0, "d7_sum": 0.0})
+        size = int(row.get("size") or 0)
+        week["accounts"] += size
+        for offset, n_key, sum_key in (("0", "d0_n", "d0_sum"), ("7", "d7_n", "d7_sum")):
+            value = (row.get("d") or {}).get(offset)
+            if value is not None and size:
+                week[n_key] += size
+                week[sum_key] += float(value) * size
+
+    out = []
+    for monday in sorted(weeks, reverse=True):
+        week = weeks[monday]
+        out.append(
+            {
+                "weekStart": monday.isoformat(),
+                "accounts": week["accounts"],
+                "d0": (week["d0_sum"] / week["d0_n"]) if week["d0_n"] else None,
+                "d7": (week["d7_sum"] / week["d7_n"]) if week["d7_n"] else None,
+            }
+        )
+    return {"ok": True, "weeks": out, "error": None}
