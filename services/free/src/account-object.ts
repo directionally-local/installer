@@ -1496,6 +1496,13 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const format = input.format ?? "dlk";
     const hint = format === "dl_sk" ? secret.slice(-4) : null;
     sql.exec("INSERT INTO server_keys (id, name, key_hash, created_at, kind, format, hint) VALUES (?, ?, ?, ?, ?, ?, ?)", id, input.name, await sha256Hex(secret), input.now, kind, format, hint);
+    // The funnel row (funnel-events.ts). app.ts createKey writes the same id after this call; INSERT OR IGNORE keeps it one row.
+    // A lost count never costs the person a key they can't see again.
+    try {
+      if (this.env.DIRECTORY) await this.env.DIRECTORY.getByName("directory").funnelEvent({ id: `key:${row.github_id}:${id}`, at: input.now, event: "key_created", account: row.github_id, props: { via: kind } });
+    } catch (error) {
+      console.error("funnel: key_created write failed", error instanceof Error ? error.name : "error");
+    }
     const key = format === "dl_sk" ? formatApiKey(row.github_id, id, secret) : `dlk_${row.github_id}_${id}_${secret}`;
     return { ok: true, key, view: { id, name: input.name, kind, createdAt: input.now, lastUsedAt: null, lastTool: null, format, hint } };
   }

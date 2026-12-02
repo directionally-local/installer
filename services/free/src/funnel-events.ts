@@ -1,0 +1,123 @@
+/**
+ * The funnel: one row per step, written where the step happens. Append-only and idempotent
+ * (every write carries a deterministic id, so a retried action or a re-delivered webhook never
+ * counts twice), so the counts are facts. Props are a short allowlisted set: never an email,
+ * login, IP or prompt content. GET /admin/funnel reads the rows back.
+ */
+
+export const FUNNEL_EVENTS = ["signin_finished", "free_refused", "account_created", "key_created", "first_request"] as const;
+export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
+
+/** The only prop keys a row may carry. */
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign"] as const;
+export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
+export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
+
+/** Props JSON longer than this is dropped; the event itself is still written. */
+export const FUNNEL_PROPS_MAX_BYTES = 1024;
+
+/** The table and its indexes, created with the Directory's own SCHEMA (directory-object.ts). */
+export const FUNNEL_EVENT_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS funnel_events (
+     id      TEXT PRIMARY KEY,
+     at      INTEGER NOT NULL,
+     event   TEXT NOT NULL,
+     account INTEGER,
+     props   TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS funnel_events_at ON funnel_events (at)`,
+  `CREATE INDEX IF NOT EXISTS funnel_events_event_at ON funnel_events (event, at)`,
+];
+
+/** The part of Durable Object SQL storage used here. */
+interface Sql {
+  exec<T extends Record<string, unknown> = Record<string, unknown>>(query: string, ...bindings: unknown[]): { toArray(): T[] };
+}
+
+export interface FunnelEventInput {
+  /** Deterministic: the same step twice (a retry, a webhook delivered again) keeps one row. */
+  id: string;
+  at: number;
+  event: FunnelEvent;
+  /** The account number: a GitHub id, or a dl.new account number (both are `people.github_id`). */
+  account?: number;
+  props?: FunnelProps;
+}
+
+function propsJson(props: FunnelProps | undefined): string | null {
+  if (!props) return null;
+  const kept: Record<string, string | number | boolean> = {};
+  for (const key of FUNNEL_PROP_KEYS) {
+    const value = props[key];
+    if (value !== undefined && value !== null) kept[key] = value;
+  }
+  if (Object.keys(kept).length === 0) return null;
+  const json = JSON.stringify(kept);
+  return new TextEncoder().encode(json).length <= FUNNEL_PROPS_MAX_BYTES ? json : null;
+}
+
+/** Writes one funnel row; false when the id was already there (a retry). */
+export function recordFunnelEvent(sql: Sql, input: FunnelEventInput): boolean {
+  const account = input.account !== undefined && Number.isSafeInteger(input.account) ? input.account : null;
+  return sql.exec("INSERT OR IGNORE INTO funnel_events (id, at, event, account, props) VALUES (?, ?, ?, ?, ?) RETURNING id", input.id, input.at, input.event, account, propsJson(input.props)).toArray().length > 0;
+}
+
+export interface FunnelEventCount {
+  count: number;
+  /** Distinct accounts that reached the step in the window (a row without an account doesn't count). */
+  accounts: number;
+}
+
+export interface FunnelNewAccount {
+  account: number;
+  createdAt: number;
+  via: string | null;
+  keys: number;
+  firstRequestAt: number | null;
+  tool: string | null;
+}
+
+export interface FunnelReport {
+  events: Record<FunnelEvent, FunnelEventCount>;
+  newAccounts: FunnelNewAccount[];
+}
+
+function prop(props: string | null, key: FunnelPropKey): string | null {
+  if (!props) return null;
+  try {
+    const value = (JSON.parse(props) as Record<string, unknown>)[key];
+    return typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Counts per event and the accounts created in [since, until], for GET /admin/funnel. */
+export function funnelReport(sql: Sql, window: { since: number; until: number }): FunnelReport {
+  const events = Object.fromEntries(FUNNEL_EVENTS.map((event) => [event, { count: 0, accounts: 0 }])) as Record<FunnelEvent, FunnelEventCount>;
+  for (const row of sql.exec<{ event: string; n: number; accounts: number }>("SELECT event, COUNT(*) AS n, COUNT(DISTINCT account) AS accounts FROM funnel_events WHERE at >= ? AND at <= ? GROUP BY event", window.since, window.until).toArray()) {
+    if (row.event in events) events[row.event as FunnelEvent] = { count: row.n, accounts: row.accounts };
+  }
+  const newAccounts = sql
+    .exec<{ account: number; at: number; props: string | null; keys: number; first_at: number | null; first_props: string | null }>(
+      `SELECT c.account AS account, c.at AS at, c.props AS props,
+              (SELECT COUNT(*) FROM funnel_events k WHERE k.event = 'key_created' AND k.account = c.account) AS keys,
+              (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_request' AND f.account = c.account) AS first_at,
+              (SELECT f.props FROM funnel_events f WHERE f.event = 'first_request' AND f.account = c.account ORDER BY f.at, f.id LIMIT 1) AS first_props
+         FROM funnel_events c
+        WHERE c.event = 'account_created' AND c.at >= ? AND c.at <= ? AND c.account IS NOT NULL
+        ORDER BY c.at, c.account`,
+      window.since,
+      window.until,
+    )
+    .toArray()
+    .map((row) => ({
+      account: row.account,
+      createdAt: row.at,
+      via: prop(row.props, "via"),
+      keys: row.keys,
+      firstRequestAt: row.first_at,
+      tool: prop(row.first_props, "tool"),
+    }));
+  return { events, newAccounts };
+}

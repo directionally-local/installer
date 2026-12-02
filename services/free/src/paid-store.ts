@@ -111,6 +111,7 @@ export function resolveIdentity(sql: Sql, kind: IdentityKind, subject: string, n
 /**
  * A new dl.new account: a random free account number, its people row (admitted as "paid", Full,
  * with the verified contact email) and its first identity. Run inside a transaction.
+ * Callers record account_created (funnel-events.ts) with their own via.
  */
 export function createPaidAccount(sql: Sql, input: { kind: IdentityKind; subject: string; label: string | null; login: (account: number) => string; email: string; now: number }): number {
   let account = randomAccountNumber();

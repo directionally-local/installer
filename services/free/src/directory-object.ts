@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, type FunnelEventInput } from "./funnel-events.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, saveAgentPick, type AgentPick, type AgentsReport } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
 import { SLACK_FEEDBACK_SCHEMA, takeSlackPost as takeSlackPostRow } from "./slack-feedback.js";
@@ -1222,7 +1223,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...PROVIDER_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -1562,7 +1563,8 @@ export class DirectoryObject extends DurableObject {
       const reason = input.levelReason ?? "qualifies";
       const sig = input.signals;
       const levelValues = [level, reason, sig?.accountAgeDays ?? null, sig?.publicRepos ?? null, sig?.followers ?? null, sig?.contributions ?? null, sig?.restrictedContributions ?? null, sig ? input.now : null] as const;
-      const admitted = (via: "existing" | "admin" | "open" | "invite" | "grant", created: boolean): AdmitResult => {
+      const admitted = (via: "existing" | "admin" | "open" | "invite" | "grant", created: boolean, createdLevel: Level = level): AdmitResult => {
+        if (created) recordFunnelEvent(sql, { id: `acct:${input.githubId}`, at: input.now, event: "account_created", account: input.githubId, props: { via, level: createdLevel } });
         if (sig) this.#storeExtraSignals(input.githubId, sig);
         // The batch flag follows the rules, except on a level an admin or an invite set: that stands as it is.
         if (sig) sql.exec("UPDATE people SET batch_flag = ? WHERE github_id = ? AND (level_reason IS NULL OR level_reason NOT IN ('admin', 'invite'))", input.batchFlagged ? 1 : 0, input.githubId);
@@ -1647,7 +1649,7 @@ export class DirectoryObject extends DurableObject {
           input.now,
           ...levelValues.slice(2),
         );
-        const result = admitted("grant", true);
+        const result = admitted("grant", true, "full");
         return result.ok && pregrant.weekly_usd !== null && pregrant.weekly_usd > 0 ? { ...result, grantUsdPerWeek: pregrant.weekly_usd } : result;
       }
       if (input.inviteOnly !== false) {
@@ -1685,7 +1687,7 @@ export class DirectoryObject extends DurableObject {
         sig?.restrictedContributions ?? null,
         sig ? input.now : null,
       );
-      return admitted("invite", true);
+      return admitted("invite", true, "full");
     });
   }
 
@@ -2722,6 +2724,8 @@ export class DirectoryObject extends DurableObject {
         remove("trials", `id IN (${list(subscriptions)})`, ...subscriptions);
       }
       remove("identities", `account IN (${marks}) OR (kind = 'github' AND subject = ?)`, ...ids, String(input.githubId));
+      // The funnel's rows are keyed on the account number, not github_id, so personTables doesn't find them.
+      remove("funnel_events", `account IN (${marks})`, ...ids);
       remove("free_plans", `account IN (${marks})`, ...ids);
       remove("trials", `account IN (${marks})`, ...ids);
       remove("referrals", `referred_id IN (${marks})`, ...ids);
@@ -3121,6 +3125,7 @@ export class DirectoryObject extends DurableObject {
       if (!taken.ok) return taken;
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin });
       insertNoCardTrial(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, limit: taken.limit, now: input.now });
+      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "trial" } });
       return { ok: true as const, account, limit: taken.limit };
     });
   }
@@ -3136,6 +3141,7 @@ export class DirectoryObject extends DurableObject {
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin });
       insertFreePlan(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, now: input.now });
+      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "free_plan" } });
       return { account, created: true };
     });
   }
@@ -3394,7 +3400,9 @@ export class DirectoryObject extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
       if (existing !== undefined) return { account: existing, created: false };
-      return { account: createPaidAccount(sql, { ...input, login: paidLogin }), created: true };
+      const account = createPaidAccount(sql, { ...input, login: paidLogin });
+      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "paid" } });
+      return { account, created: true };
     });
   }
 
@@ -3534,6 +3542,16 @@ export class DirectoryObject extends DurableObject {
 
   // ─── Records ─────────────────────────────────────────────────────────────
 
+  /** One funnel row (funnel-events.ts), written in the same step as the action; idempotent by id. */
+  async funnelEvent(input: FunnelEventInput): Promise<boolean> {
+    return recordFunnelEvent(this.ctx.storage.sql, input);
+  }
+
+  /** GET /admin/funnel: per-event counts and the accounts created in the window. */
+  async funnelReport(since: number, until: number): Promise<ReturnType<typeof readFunnelReport>> {
+    return readFunnelReport(this.ctx.storage.sql, { since, until });
+  }
+
   /**
    * Logs one request. With the effective settings (`policy`), also returns the alerts it
    * triggered: free spend crossing a threshold of either cap, the host's failure rate over
@@ -3652,16 +3670,29 @@ export class DirectoryObject extends DurableObject {
         record.costUsd,
         record.status !== "ok" ? 1 : 0,
       );
-      this.ctx.storage.sql.exec(
-        `INSERT INTO person_totals (github_id, prompt_tokens, completion_tokens, cost_usd, requests, last_at) VALUES (?, ?, ?, ?, 1, ?)
-         ON CONFLICT (github_id) DO UPDATE SET prompt_tokens = prompt_tokens + excluded.prompt_tokens, completion_tokens = completion_tokens + excluded.completion_tokens,
-           cost_usd = cost_usd + excluded.cost_usd, requests = requests + 1, last_at = MAX(last_at, excluded.last_at)`,
-        record.githubId,
-        record.promptTokens,
-        record.completionTokens,
-        record.costUsd,
-        record.at,
-      );
+      const totals = this.ctx.storage.sql
+        .exec<{ requests: number }>(
+          `INSERT INTO person_totals (github_id, prompt_tokens, completion_tokens, cost_usd, requests, last_at) VALUES (?, ?, ?, ?, 1, ?)
+           ON CONFLICT (github_id) DO UPDATE SET prompt_tokens = prompt_tokens + excluded.prompt_tokens, completion_tokens = completion_tokens + excluded.completion_tokens,
+             cost_usd = cost_usd + excluded.cost_usd, requests = requests + 1, last_at = MAX(last_at, excluded.last_at)
+           RETURNING requests`,
+          record.githubId,
+          record.promptTokens,
+          record.completionTokens,
+          record.costUsd,
+          record.at,
+        )
+        .toArray()[0];
+      // The account's first served request (the row this insert created), for the funnel.
+      if (totals?.requests === 1) {
+        recordFunnelEvent(this.ctx.storage.sql, {
+          id: `first:${record.githubId}`,
+          at: record.at,
+          event: "first_request",
+          account: record.githubId,
+          props: { tool: record.agent ?? (record.harness ? record.harness.replace(/^tool:/, "") : "autopilot"), model: record.model },
+        });
+      }
       this.ctx.storage.sql.exec(
         `INSERT INTO upstream_daily (day, upstream, requests, errors, prompt_tokens, cached_tokens, completion_tokens, cash_usd, credit_usd) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (day, upstream) DO UPDATE SET requests = requests + 1, errors = errors + excluded.errors,

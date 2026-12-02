@@ -7,6 +7,7 @@ import { githubSignals } from "../../shared/src/github-signals.js";
 import { hmacKey, signJwt, verifyJwt } from "../../shared/src/jwt.js";
 import { hmacHex, subkey } from "../../shared/src/keys.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
+import type { FunnelEventInput } from "./funnel-events.js";
 import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLimitMessage, toolName } from "./tool-keys.js";
 import type { AuthObject, Identity } from "./auth-object.js";
@@ -2178,7 +2179,11 @@ export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind
     return serverKeysUnavailable();
   }
   const created = await person.createKey({ name, now: c.now(), kind, max, format });
-  if (created.ok) return json({ ...keyView(created.view), key: created.key }, 201);
+  if (created.ok) {
+    // The account object wrote the same funnel row; INSERT OR IGNORE keeps it one.
+    await recordFunnel(c, { id: `key:${githubId}:${created.view.id}`, at: c.now(), event: "key_created", account: githubId, props: { via: kind } });
+    return json({ ...keyView(created.view), key: created.key }, 201);
+  }
   switch (created.code) {
     case "key_limit_reached":
       return kind === "tool"
@@ -2678,6 +2683,7 @@ async function admitAndFinish(
     // A pre-grant's personal weekly dollar cap, now that the account exists.
     if (result.grantUsdPerWeek !== undefined) await raiseGrantCap(c, identity.githubId, result.grantUsdPerWeek);
     await auth(c).decide(deviceRef, "approved", identity, c.now());
+    await recordFunnel(c, { id: `signin:${deviceRef}`, at: c.now(), event: "signin_finished", account: identity.githubId, props: { via: result.via } });
     if (result.queueStarted) await alert(c, [await directory(c).queueStartedAlert(c.now(), policyOf(c.config))]);
     if (result.firstSignup) await alert(c, [result.firstSignup]);
     // A dl.new web sign-up: back to the page with a one-time code instead of "return to your terminal".
@@ -6100,6 +6106,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (rest === "notice" || rest === "notices" || rest.startsWith("notice/")) return adminNotice(c, rest, method, actor);
 
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
+  if (method === "GET" && rest === "funnel") return adminFunnel(c);
   if (method === "GET" && rest === "no-github") {
     // "Don't have GitHub?" clicks per day and source over ?days= (1 to 366, default 30), and the answers.
     const raw = c.url.searchParams.get("days");
@@ -7015,6 +7022,17 @@ async function adminConfigView(c: Ctx): Promise<Response> {
   });
 }
 
+/** GET /admin/funnel?since=<ms>&until=<ms>: the funnel's counts per event and the accounts created in the window. since defaults to 24h ago, until to now. */
+async function adminFunnel(c: Ctx): Promise<Response> {
+  const now = c.now();
+  const sinceRaw = c.url.searchParams.get("since");
+  const untilRaw = c.url.searchParams.get("until");
+  const since = sinceRaw === null ? now - DAY_MS : Number(sinceRaw);
+  const until = untilRaw === null ? now : Number(untilRaw);
+  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
+  return json(await directory(c).funnelReport(since, until));
+}
+
 async function adminMetrics(c: Ctx): Promise<Response> {
   const now = c.now();
   const parse = (name: string) => {
@@ -7567,6 +7585,18 @@ async function countCampaignStep(c: Ctx, campaign: Campaign, step: CampaignStep)
     await directory(c).countCampaignStep(campaign, step, Math.floor(c.now() / DAY_MS));
   } catch (error) {
     console.error("campaigns: count failed", error instanceof Error ? error.name : "error");
+  }
+}
+
+/**
+ * Writes one funnel row (funnel-events.ts) after the action it records. Never fails the request:
+ * a lost count is better than a lost sign-in or an API key whose secret the person never saw.
+ */
+async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
+  try {
+    await directory(c).funnelEvent(input);
+  } catch (error) {
+    console.error("funnel: write failed", error instanceof Error ? error.name : "error");
   }
 }
 
