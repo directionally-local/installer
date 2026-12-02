@@ -4157,10 +4157,9 @@ async function telemetry(c: Ctx, kind: "download" | "install" | "gpu"): Promise<
     const count = cleanInstall(body);
     if (typeof count === "string") return apiError(400, "invalid_request", count);
     await directory(c).countInstall(count, day);
-    // The funnel's first step, anonymous like the count: an install script sends no id, so its
-    // body plus the minute is the id (a repeated send within a minute is one install).
-    const installId = await sha256Hex(`${JSON.stringify(count)}:${Math.floor(c.now() / 60_000)}`);
-    await recordFunnel(c, { id: `install:${installId}`, at: c.now(), event: "install_finished", props: { os: count.os, result: count.result } });
+    // The funnel's first step, anonymous like the count: an install script sends no id, so each
+    // report gets its own random id (a retried send counts twice; that is accepted).
+    await recordFunnel(c, { id: `install:${crypto.randomUUID()}`, at: c.now(), event: "install_finished", props: { os: count.os, result: count.result } });
   }
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
