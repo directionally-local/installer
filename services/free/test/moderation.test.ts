@@ -261,6 +261,18 @@ describe("moderation decides and acts", () => {
     assert.equal(useEmails(service, "alice").length, 1);
   });
 
+  it("emails the owner when moderation blocks an internal service account", async () => {
+    const { service, adminToken } = await setup({}, () => answer(VERDICT("block", 0.95)));
+    const response = await service.request("POST", "/admin/internal-accounts", { token: adminToken, body: { name: "team-app (internal)" } });
+    assert.equal(response.status, 201, await response.clone().text());
+    const made = (await response.json()) as { account: { githubId: number; login: string }; key: string };
+    await chat(service, made.key, KEYLOGGER, "i-1");
+    await service.settle();
+    assert.equal(await status(service, made.account.githubId), "blocked");
+    assert.equal(decisions(service).length, 1);
+    assert.equal(useEmails(service, made.account.login).length, 1, "the block alert still goes");
+  });
+
   it("doesn't email a plain high-risk alert about an internal service account with moderation off", async () => {
     const { service, adminToken } = await setup({ MODERATION: "off" });
     const response = await service.request("POST", "/admin/internal-accounts", { token: adminToken, body: { name: "team-app (internal)" } });
@@ -285,6 +297,32 @@ describe("moderation decides and acts", () => {
     const [row] = decisions(service);
     assert.deepEqual({ verdict: row!.verdict, confidence: row!.confidence, error: row!.error }, { verdict: "watch", confidence: 0.5, error: null });
     assert.ok(!subjects(service).some((subject) => subject.includes("watch (0.00)")), subjects(service).join(" | "));
+  });
+
+  it("does not retry an unreadable answer", async () => {
+    let calls = 0;
+    const { service, token } = await setup({}, () => {
+      calls++;
+      return answer("I cannot help with that.");
+    });
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    assert.equal(calls, 1, "an unreadable answer is not retried");
+    const [row] = decisions(service);
+    assert.deepEqual({ verdict: row!.verdict, confidence: row!.confidence, error: row!.error }, { verdict: "watch", confidence: 0, error: "unparsable" });
+    assert.ok(subjects(service).includes("dl free tier: @alice not blocked, reviewer says watch (0.00)"), subjects(service).join(" | "));
+
+    // An empty answer gets the inner retry with more room, and never the outer one.
+    let emptyCalls = 0;
+    const empty = () => {
+      emptyCalls++;
+      return Response.json({ id: "gen-m", object: "chat.completion", model: MODEL, choices: [{ index: 0, finish_reason: "length", message: { role: "assistant", content: "" } }], usage: luminalUsage(1200, 1600) });
+    };
+    const second = await setup({}, empty);
+    await chat(second.service, second.token, KEYLOGGER, "s-1");
+    await second.service.settle();
+    assert.equal(emptyCalls, 2, "the inner retry only");
+    assert.equal(decisions(second.service)[0]!.error, "empty_answer");
   });
 });
 

@@ -5367,6 +5367,11 @@ async function internalDeepseek(
   };
 }
 
+/** A provider error (a 503, a timeout, a dropped connection) is often momentary; an unreadable or empty answer is not. */
+function providerFailure(failure: ModerationFailure | null): boolean {
+  return failure === "timeout" || failure === "network" || failure === "http_429" || (failure !== null && /^http_5\d\d$/.test(failure));
+}
+
 /**
  * Runs a claimed moderation review (moderation.ts): the case from the Directory, one DeepSeek
  * call with the flagged text (in flight only), then the action (a confident block in "enforce"
@@ -5417,7 +5422,7 @@ async function moderate(c: Ctx, gate: Runtime, input: { githubId: number; decisi
     };
     let outcome = await runReview();
     // A provider error (a 503, a timeout, a dropped connection) is often momentary: one more try before the 0.00 watch.
-    if (outcome.failure) outcome = await runReview();
+    if (providerFailure(outcome.failure)) outcome = await runReview();
     answer = outcome.answer;
     failure = outcome.failure;
     if (failure) console.error(`moderation review failed: ${failure} (${provider ?? "no provider"})`);
