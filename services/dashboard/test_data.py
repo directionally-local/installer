@@ -111,3 +111,28 @@ class MsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_paid_accounts_only_real_payments():
+    class FakeAdm:
+        def tok(self):
+            return "t"
+
+        def call(self, method, path, body, tok):
+            return {"checkouts": [
+                {"claimedBy": "acct_" + format_base36(265469747), "amountCents": 350, "plan": "starter", "trial": None},
+                {"claimedBy": "acct_" + format_base36(42), "amountCents": 0, "plan": "plus", "trial": None},
+                {"claimedBy": None, "amountCents": 2000, "plan": "plus"},
+                {"claimedBy": "acct_" + format_base36(7), "amountCents": 1000, "plan": "plus", "trial": {"promoEligible": True}},
+            ]}
+
+    assert data.paid_accounts(FakeAdm()) == {265469747: "starter"}
+
+
+def format_base36(n):
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while n:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+    return out or "0"
