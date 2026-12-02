@@ -1,4 +1,5 @@
 import type { AlertKind, FreeConfig } from "./config.js";
+import { accountIdOf, isPaidAccountNumber } from "./accounts.js";
 
 /**
  * Alerts to the owner's chat: free spend crossing 50%, 80% and 100% of the weekly cap (once
@@ -78,6 +79,14 @@ export function dollars(value: number): string {
 
 export function percentOf(threshold: number): string {
   return `${Math.round(threshold * 100)}%`;
+}
+
+/**
+ * How an alert names the account: "GitHub id 501" for a GitHub-numbered account, or
+ * "account id acct_<base36>" for a dl.new account number (>= 2^50, accounts.ts).
+ */
+export function accountOrGithubId(account: number): string {
+  return isPaidAccountNumber(account) ? `account id ${accountIdOf(account)}` : `GitHub id ${account}`;
 }
 
 /** One alert: `subject` is the short line (email subject); `text` is the full message (chat, email body). */
@@ -175,7 +184,7 @@ export function flaggedUseAlert(input: { login: string; githubId: number; use: s
   return {
     subject: `dl free tier: high-risk use by @${input.login}`,
     text: [
-      `dl free tier: a session by @${input.login} (GitHub id ${input.githubId}) was labelled high risk.`,
+      `dl free tier: a session by @${input.login} (${accountOrGithubId(input.githubId)}) was labelled high risk.`,
       `Description: ${input.use}`,
       `Category: ${input.category}`,
       `Block: ${input.blockUrl} (Tools, Block, @${input.login}). Recent descriptions: GET /v1/admin/uses?risk=high`,
@@ -225,8 +234,8 @@ export function moderationAlert(input: {
       : `dl free tier: @${input.login} not blocked, reviewer says ${input.verdict} (${confidence})`;
   const lines = [
     blocked
-      ? `Blocked. @${input.login} (GitHub id ${input.githubId}) was blocked by automated moderation; their sign-ins and server keys are revoked.`
-      : `${notBlocked[input.action] ?? `Not blocked (${input.action}).`} @${input.login}, GitHub id ${input.githubId}.`,
+      ? `Blocked. @${input.login} (${accountOrGithubId(input.githubId)}) was blocked by automated moderation; their sign-ins and server keys are revoked.`
+      : `${notBlocked[input.action] ?? `Not blocked (${input.action}).`} @${input.login}, ${accountOrGithubId(input.githubId)}.`,
     "",
     `Verdict: ${input.verdict} (confidence ${confidence}, mode ${input.mode})`,
     `Reason: ${input.reason}`,

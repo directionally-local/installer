@@ -4058,6 +4058,8 @@ export class DirectoryObject extends DurableObject {
       if (claim === "cooldown") return { alerts: [] };
       if (claim !== "capped") return { alerts: [], review: { decisionId: claim, label } };
     }
+    // Internal service accounts (internal-accounts.ts) run our own agents' prompts, which trip the pre-check constantly: their labels never email the owner.
+    if (internalAmong(sql, [input.githubId]).length > 0) return { alerts: [] };
     if (this.#markAlert(`use-high:${input.githubId}:${day}`, input.now)) {
       const login = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", input.githubId).toArray()[0]?.login ?? String(input.githubId);
       return { alerts: [flaggedUseAlert({ login, githubId: input.githubId, use, category, blockUrl: input.blockUrl })] };
@@ -4193,6 +4195,8 @@ export class DirectoryObject extends DurableObject {
         input.decisionId,
       );
       if (input.answer.verdict === "pass" && input.action === "none") return [];
+      // An internal service account's alerts are skipped, except a block: the owner must still hear about it.
+      if (input.action !== "blocked" && internalAmong(sql, [input.githubId]).length > 0) return [];
       if (input.action !== "blocked" && !this.#markAlert(`use-high:${input.githubId}:${day}`, input.now)) return [];
       const login = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", input.githubId).toArray()[0]?.login ?? String(input.githubId);
       return [moderationAlert({ login, githubId: input.githubId, ...input.answer, action: input.action, mode: input.mode, label: input.label, blockUrl: input.blockUrl })];
