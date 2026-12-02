@@ -136,3 +136,12 @@ def format_base36(n):
         n, r = divmod(n, 36)
         out = digits[r] + out
     return out or "0"
+
+
+class PastDaysWindowTests(unittest.TestCase):
+    def test_past_days(self):
+        now = dt.datetime(2026, 12, 2, 8, 0, tzinfo=dt.timezone.utc)
+        for key, days in (("7d", 7), ("30d", 30), ("90d", 90)):
+            since, until = data.window_bounds(key, now)
+            self.assertEqual(until, now)
+            self.assertEqual(now - since, dt.timedelta(days=days))
