@@ -65,8 +65,11 @@ def pretty_reason(reason):
 
 
 def plan_of(person):
-    """Free or Paid, from the person row's level (basic = free, full = paid)."""
-    return {"basic": "Free", "full": "Paid"}.get(person.get("level") or "", person.get("level") or "—")
+    """Paid (with the plan) only when a real Stripe payment is linked to the account; else Free.
+
+    The person row's level is a GitHub-signal level ("full" for every dl.new web sign-up), not a plan."""
+    plan = person.get("paidPlan")
+    return f"Paid ({plan.capitalize()})" if plan else "Free"
 
 
 # --- cached sources ---------------------------------------------------------

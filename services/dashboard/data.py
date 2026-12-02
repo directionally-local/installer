@@ -244,9 +244,30 @@ def people(since, until):
             cursor = page.get("nextCursor")
             if not cursor:
                 break
+        paid = paid_accounts(adm)
+        for person in found:
+            person["paidPlan"] = paid.get(person["account"])
         return {"ok": True, "people": found, "error": None}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "people": [], "error": _error(exc)}
+
+
+def paid_accounts(adm):
+    """{account: plan} for accounts with a real Stripe payment (amount > 0, not a card trial).
+
+    A checkout's claimedBy is "acct_" + the account number in base 36 (accounts.ts accountIdOf).
+    The person row's level ("full") is a GitHub-signal level, not a plan, so it can't say who paid."""
+    out = {}
+    rows = adm.call("GET", "/v1/admin/paid/checkouts?status=all", None, adm.tok())
+    for c in (rows or {}).get("checkouts", []) if isinstance(rows, dict) else []:
+        claimed = c.get("claimedBy")
+        if not claimed or not str(claimed).startswith("acct_") or (c.get("amountCents") or 0) <= 0 or c.get("trial"):
+            continue
+        try:
+            out[int(str(claimed)[5:], 36)] = c.get("plan") or "paid"
+        except ValueError:
+            continue
+    return out
 
 
 # Rows the refusal counter keeps that are a gate's way through, not a refusal
