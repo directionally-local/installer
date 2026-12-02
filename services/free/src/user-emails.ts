@@ -77,8 +77,6 @@ three things worth trying first:
 
 if anything breaks or feels off, just reply to this. it comes straight to me and i read every one.
 
-there's also a discord where people share what they're building and help each other out: https://discord.gg/zeBnJTgcRK
-
 sina`;
 
 export const USER_EMAILS: Record<UserEmailKind, UserEmailCopy> = {
@@ -108,8 +106,6 @@ if you're a real dev building something, type /request inside dl and tell me wha
 
 if /request isn't in your dl yet, email contact@directionallylocal.com with your github username instead.
 
-there's also a discord where people share what they're building: https://discord.gg/zeBnJTgcRK
-
 sina`,
   },
 
@@ -136,8 +132,6 @@ three things worth trying first:
 - ask it to write tests for one file
 
 if anything breaks or feels off, just reply to this. it comes straight to me and i read every one.
-
-there's also a discord where people share what they're building and help each other out: https://discord.gg/zeBnJTgcRK
 
 sina`,
   },
