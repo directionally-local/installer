@@ -75,6 +75,11 @@ def plan_of(person):
 # --- cached sources ---------------------------------------------------------
 
 
+@st.cache_data(ttl=5, show_spinner=False)
+def funnel_cached(since_ms, until_ms):
+    return data.funnel(since_ms, until_ms)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def web_cached(since, until):
     return data.web(since, until)
@@ -146,7 +151,7 @@ def dashboard(window, custom):
     since, until = data.window_bounds(window, now, custom)
     until_minute = until.replace(second=0, microsecond=0)
 
-    fr = data.funnel(data.ms(since), data.ms(until))
+    fr = funnel_cached(data.ms(since), data.ms(until))
     w = web_cached(since, until_minute)
     ppl = people_cached(since, until_minute)
 

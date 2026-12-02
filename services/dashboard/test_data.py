@@ -138,6 +138,24 @@ def format_base36(n):
     return out or "0"
 
 
+class SysPathTests(unittest.TestCase):
+    """The helper directories are added once at import, and reload adds no duplicates."""
+
+    def _assert_once(self):
+        for path in (data._ADMIN_TOOLS, data._SPACESHEEP):
+            self.assertIn(path, sys.path)
+            self.assertLessEqual(sys.path.count(path), 1, "%s appears more than once in sys.path" % path)
+
+    def test_helper_dirs_on_path_once_after_import(self):
+        self._assert_once()
+
+    def test_helper_dirs_on_path_once_after_reload(self):
+        import importlib
+
+        importlib.reload(data)
+        self._assert_once()
+
+
 class PastDaysWindowTests(unittest.TestCase):
     def test_past_days(self):
         now = dt.datetime(2026, 12, 2, 8, 0, tzinfo=dt.timezone.utc)
