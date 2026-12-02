@@ -14,6 +14,7 @@ __all__ = [
     "LAUNCH",
     "window_bounds",
     "ms",
+    "floor5s",
     "conversion",
     "funnel",
     "web",
@@ -67,6 +68,11 @@ def _parse_iso(value):
 def ms(t):
     """Unix milliseconds of an aware (or naive, read as UTC) datetime, floored."""
     return (_as_utc(t) - _EPOCH) // _dt.timedelta(milliseconds=1)
+
+
+def floor5s(t_ms):
+    """Unix milliseconds floored down to a 5-second step (the dashboard's cache key)."""
+    return int(t_ms) // 5000 * 5000
 
 
 def window_bounds(name, now=None, custom=None):

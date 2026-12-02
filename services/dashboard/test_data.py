@@ -163,3 +163,30 @@ class PastDaysWindowTests(unittest.TestCase):
             since, until = data.window_bounds(key, now)
             self.assertEqual(until, now)
             self.assertEqual(now - since, dt.timedelta(days=days))
+
+
+class Floor5sTests(unittest.TestCase):
+    BASE = data.ms(dt.datetime(2026, 12, 2, 8, 0, tzinfo=dt.timezone.utc))
+
+    def test_same_step_gives_same_key(self):
+        self.assertEqual(data.floor5s(self.BASE), data.floor5s(self.BASE + 4999))
+        self.assertEqual(data.floor5s(self.BASE + 1), data.floor5s(self.BASE + 4000))
+
+    def test_exact_step_is_unchanged(self):
+        self.assertEqual(data.floor5s(self.BASE), self.BASE)
+
+    def test_next_step_is_a_different_key(self):
+        self.assertEqual(data.floor5s(self.BASE + 4999), self.BASE)
+        self.assertEqual(data.floor5s(self.BASE + 5000), self.BASE + 5000)
+
+    def test_last_hour_window_is_stable_inside_one_step(self):
+        t1 = dt.datetime(2026, 12, 2, 8, 0, 0, 250000, tzinfo=dt.timezone.utc)
+        t2 = dt.datetime(2026, 12, 2, 8, 0, 4, 900000, tzinfo=dt.timezone.utc)
+        t3 = dt.datetime(2026, 12, 2, 8, 0, 5, 100000, tzinfo=dt.timezone.utc)
+
+        def key(t):
+            since, until = data.window_bounds("hour", t)
+            return (data.floor5s(data.ms(since)), data.floor5s(data.ms(until)))
+
+        self.assertEqual(key(t1), key(t2))
+        self.assertNotEqual(key(t1), key(t3))

@@ -151,7 +151,9 @@ def dashboard(window, custom):
     since, until = data.window_bounds(window, now, custom)
     until_minute = until.replace(second=0, microsecond=0)
 
-    fr = funnel_cached(data.ms(since), data.ms(until))
+    # Key the cache on the window floored to a 5-second step, so the 5s refresh
+    # hits the cache instead of calling the admin API on every run.
+    fr = funnel_cached(data.floor5s(data.ms(since)), data.floor5s(data.ms(until)))
     w = web_cached(since, until_minute)
     ppl = people_cached(since, until_minute)
 
