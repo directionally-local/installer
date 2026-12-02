@@ -20,7 +20,7 @@ dl
 3. **It opens on your plan.** Claude Code, OpenCode, Pi, Codex CLI and T3 Code open straight on your key, with your plan's models: DeepSeek V4.1 Flash on Free and Starter, plus Kimi K3.1 on Plus and Max (in Claude Code, Opus is Kimi and Sonnet is DeepSeek, so `/model` switches; in OpenCode, Pi and Codex both are under the `dl` provider). For any other agent (Cursor, Cline, Zed, Roo Code, Kilo Code, Continue, Aider…), dl prints the exact setup: your key and the base URLs `https://api.dl.new/v1` (OpenAI-style) and `https://api.dl.new/anthropic` (Anthropic-style).
 4. **It remembers.** The last agent you used is on top next time ("Back to Claude Code?"), so Enter opens it. `dl -c` continues that agent's latest session.
 
-Open one directly with `dl claude`, `dl opencode`, `dl pi`, `dl codex` or `dl t3`. `dl api-key` prints your key and both base URLs again. No agent installed? dl offers Autopilot first, or asks which one you use.
+Open one directly with `dl claude`, `dl opencode`, `dl pi`, `dl codex`, `dl grok` or `dl t3`. `dl api-key` prints your key and both base URLs again. No agent installed? dl offers Autopilot first, or asks which one you use.
 
 **Autopilot is optional.** It's dl's own open-source agent, listed first as the recommendation. dl downloads it the first time you pick it (or run `dl autopilot`) into `~/.directionallylocal/autopilot`, and `dl update` keeps it on the version dl pins. Background tasks, servers and GPU boxes still use Autopilot, as below.
 
@@ -122,6 +122,7 @@ The "fits ~N agents" figure is a conservative estimate: memory left after the ho
 | `dl opencode [ARGS]` | Your own OpenCode on your dl plan. See [OpenCode with free tokens: dl opencode](#opencode-with-free-tokens-dl-opencode). |
 | `dl pi [ARGS]` | Your own Pi on your dl plan. See [Pi with free tokens: dl pi](#pi-with-free-tokens-dl-pi). |
 | `dl codex [ARGS]` | Your own Codex CLI on your dl plan. See [Codex CLI on your plan: dl codex](#codex-cli-on-your-plan-dl-codex). |
+| `dl grok [ARGS]` | Your own Grok Build (xAI's `grok` CLI) on your dl plan. See [Grok Build on your plan: dl grok](#grok-build-on-your-plan-dl-grok). |
 | `dl api-key [NAME]` | Your dl key for any other tool (Cursor, Cline, Roo, Kilo, Continue, Zed, Aider, OpenCode…), with the base URLs `https://api.dl.new/v1` and `https://api.dl.new/anthropic`. More keys at [dl.new/keys](https://dl.new/keys). `dl api-key list`, `dl api-key revoke ID`. See [Use dl's free tokens in other tools](#use-dls-free-tokens-in-other-tools-dl-api-key). |
 | `dl conductor` | [Conductor](https://conductor.build) (and Zed, Cline and other desktop apps) on dl's free tokens: starts `dl proxy` if it isn't running and prints the settings to paste into the app. See [Desktop apps with free tokens: dl proxy and dl conductor](#desktop-apps-with-free-tokens-dl-proxy-and-dl-conductor). |
 | `dl proxy start` / `stop` / `status` | A local proxy on `127.0.0.1:4789` that desktop apps use for the free tier, with a local token as their API key. `dl proxy run` runs it in the terminal; `dl proxy install` / `uninstall` start it at login (macOS LaunchAgent, Linux systemd user service). |
@@ -376,6 +377,38 @@ plan. Every argument after `codex` goes to it unchanged (`dl codex exec "fix the
 - **Not supported:** `previous_response_id` (dl keeps no responses; Codex always sends the whole
   conversation, so it isn't needed), hosted tools (web search, image generation) and remote
   compaction (Codex compacts locally with a custom provider).
+
+### Grok Build on your plan: dl grok
+
+`dl grok` starts [Grok Build](https://github.com/xai-org/grok-build) (xAI's `grok` CLI, formerly
+Cursor's CLI) that you already have, on your dl plan. Every argument after `grok` goes to it
+unchanged (`dl grok -p "fix the test"`), and its exit code is dl's.
+
+- **Grok itself:** dl never installs it. Without `grok` on your PATH it prints the official
+  install line (`curl -fsSL https://x.ai/cli/install.sh | bash`) and stops.
+- **The models:** Grok Build takes custom models in `~/.grok/config.toml`, one `[model.<name>]`
+  table each. For this run dl writes `[model.dl-deepseek]` (DeepSeek V4.1 Flash) and, on Plus and
+  Max, `[model.dl-kimi]` (Kimi K3.1), marked `# managed by dl (dl grok)`, and starts Grok with
+  `-m dl-deepseek`. Pass your own `-m`/`--model` and dl leaves that choice to you; inside Grok,
+  `/model` switches.
+- **Your settings stay yours:** your other tables and your `[models] default` aren't touched. dl's
+  tables are removed when `dl grok` exits (a run that crashed is cleaned by the next one), and the
+  first change copies your file to `config.toml.dl-backup`.
+- **The key:** in `DL_GROK_API_KEY` in Grok's environment, named by each table's `env_key`, never
+  written into the file or onto the command line.
+- **By hand:** the same table in `~/.grok/config.toml`, with your key from `dl api-key` in
+  `DL_GROK_API_KEY`, then `grok -m dl-deepseek`:
+
+  ```toml
+  [model.dl-deepseek]
+  model = "deepseek/deepseek-v4.1-flash-1017"
+  base_url = "https://api.dl.new/v1"
+  name = "dl / DeepSeek V4.1 Flash"
+  env_key = "DL_GROK_API_KEY"
+  api_backend = "chat_completions"
+  context_window = 1048576
+  extra_headers = { "x-dl-harness" = "grok" }
+  ```
 
 ### T3 Code with free tokens: dl t3
 
@@ -709,7 +742,7 @@ Which one it is: a server only with `DL_MODE=server`, when the laptop's setup ru
 
 When it ends, either way, it sends one anonymous count to the free tier service, in the background: OS (`darwin` or `linux`), chip (`arm64` or `x64`), laptop or server, the `dl` version, ok or the step that failed, and which page it came from (`DL_INSTALL_VIA`, set by dl.new's scripts). No IP address or identity is kept. `DL_NO_TELEMETRY=1`, `DO_NOT_TRACK=1` or a `CI` variable turns it off.
 The same variables, set when you run `dl`, also turn off what `dl` itself would count: the
-session end (duration, how it ended) and OS that `dl claude`, `dl opencode`, `dl pi`, `dl codex`, `dl t3` and
+session end (duration, how it ended) and OS that `dl claude`, `dl opencode`, `dl pi`, `dl codex`, `dl grok`, `dl t3` and
 `dl proxy` send, and `dl status` marking dl Pro's offer as seen. A bare session start (an id and a
 time, sent with the session's own short-lived key when it starts and every 6 hours) still goes:
 the free tier can be set to refuse free tokens from a sign-in that sends none (`dlOnly`, off by

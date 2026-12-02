@@ -19,7 +19,7 @@ const origin = (openai: string) => openai.replace(/\/v1\/?$/, "");
  * in the browser: dl-key.ts), finds the coding agents on this computer (agent-catalog.ts), and
  * asks which one to use; picking one sets it up on the dl key and, for a CLI dl knows, starts it.
  * dl remembers the choice: the next `dl` puts "Back to <the last one>?" on top, already selected,
- * so Enter opens it again. `dl claude` (and dl opencode, pi, codex, t3, autopilot)
+ * so Enter opens it again. `dl claude` (and dl opencode, pi, codex, grok, t3, autopilot)
  * opens one directly and becomes the last used.
  *
  * Autopilot, dl's own agent, is the recommendation at the top ("Use our coding agent", included in
@@ -183,7 +183,7 @@ export interface RouterDeps {
 }
 
 /** `dl -c`: what continuing means for each CLI (its own latest session in this folder). */
-const CONTINUE_ARGS: Record<LaunchCommand, string[]> = { claude: ["--continue"], opencode: ["--continue"], pi: ["--continue"], codex: ["resume", "--last"], t3: [] };
+const CONTINUE_ARGS: Record<LaunchCommand, string[]> = { claude: ["--continue"], opencode: ["--continue"], pi: ["--continue"], codex: ["resume", "--last"], grok: [], t3: [] };
 
 /** Bare `dl` (and `dl -c`): sign in if needed, then the picker (or the nothing-found screen), then the agent. */
 export async function routerHome(deps: RouterDeps, options: { continue?: boolean } = {}): Promise<number> {
@@ -378,6 +378,7 @@ const SWITCH_HOW: Partial<Record<string, string>> = {
   qwen: "switch with OPENAI_MODEL, or /model inside Qwen Code",
   crush: "switch with ctrl+p → Switch Model",
   codex: "switch with /model inside Codex",
+  grok: "switch with /model inside Grok Build",
 };
 
 /** The line after an agent's setup steps: the plan's models, and how to switch in that agent. */

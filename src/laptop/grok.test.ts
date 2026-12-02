@@ -1,0 +1,303 @@
+import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { FREE_TIER_MODELS, type FreeTierModel } from "./opencode.js";
+import {
+  DL_TABLE_MARKER,
+  GROK_INSTALL,
+  GROK_INSTALL_POWERSHELL,
+  GROK_TABLES_BACKUP_SUFFIX,
+  KEY_ENV,
+  dlModelTables,
+  grokArgs,
+  grokCommand,
+  grokConfigPath,
+  mergeGrokConfig,
+  modelTableId,
+  setGrokModels,
+  withoutDlModels,
+  type GrokDeps,
+} from "./grok.js";
+
+const ORIGIN = "https://free.test";
+const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
+const DL_KEY = `dl_sk_${"k".repeat(40)}`;
+const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+const KIMI: FreeTierModel = { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1 Pro", contextWindow: 262_144, maxOutputTokens: 32_768, vision: false };
+
+function capture() {
+  let out = "";
+  let err = "";
+  return { io: { out: (t: string) => void (out += t), err: (t: string) => void (err += t) }, out: () => out, err: () => err };
+}
+
+interface Call {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: any;
+}
+
+function fakeService(options: { mintStatus?: number; mintBody?: unknown; models?: readonly FreeTierModel[] } = {}) {
+  const calls: Call[] = [];
+  const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+    calls.push({ url, method: init.method ?? "GET", headers: Object.fromEntries(new Headers(init.headers).entries()), body: init.body ? JSON.parse(String(init.body)) : undefined });
+    if (url.endsWith("/v1/harness-keys")) return Response.json(options.mintBody ?? { id: "abcdefabcdef", key: KEY, harness: "grok", expiresAt: "x", ttlSeconds: 900, otherHarnessShare: 1 }, { status: options.mintStatus ?? 201 });
+    if (url.endsWith("/v1/models")) return Response.json({ object: "list", data: (options.models ?? [...FREE_TIER_MODELS, KIMI]).map((m) => ({ id: m.id, object: "model", name: m.name, context_window: m.contextWindow, max_output_tokens: m.maxOutputTokens, vision: m.vision })) });
+    if (url.endsWith("/v1/events")) return Response.json({ accepted: 1 }, { status: 202 });
+    return Response.json({ ok: true });
+  };
+  return { calls, fetch };
+}
+
+/** A fake `grok`: records how it was started (and the config it saw) and exits as told. */
+function fakeSpawn(exit: { code?: number | null; signal?: NodeJS.Signals | null } = { code: 0 }, config?: string) {
+  const started: Array<{ command: string; args: string[]; options: SpawnOptions; configText?: string }> = [];
+  const spawn = (command: string, args: string[], options: SpawnOptions): ChildProcess => {
+    started.push({ command, args, options, ...(config ? { configText: readFileSync(config, "utf8") } : {}) });
+    const child = new EventEmitter() as ChildProcess;
+    (child as unknown as { kill: () => boolean }).kill = () => true;
+    setImmediate(() => child.emit("exit", exit.code ?? null, exit.signal ?? null));
+    return child;
+  };
+  return { started, spawn };
+}
+
+function deps(overrides: Partial<GrokDeps> = {}): GrokDeps {
+  return {
+    env: { PATH: "/usr/bin", HOME: "/home/alice" },
+    find: async () => "/usr/local/bin/grok",
+    token: async () => ({ ok: true, origin: ORIGIN, accessToken: "access-1" }),
+    signIn: async () => {
+      throw new Error("no sign-in expected");
+    },
+    setInterval: () => ({}),
+    terminal: false,
+    clearInterval: () => undefined,
+    onSignal: () => () => undefined,
+    ...overrides,
+  };
+}
+
+/** A temporary config.toml for one test. */
+async function tempConfig(): Promise<{ dir: string; path: string }> {
+  const dir = await mkdtemp(join(tmpdir(), "dl-grok-"));
+  return { dir, path: join(dir, "config.toml") };
+}
+
+describe("dl grok", () => {
+  it("writes one dl-deepseek table and launches grok with it, the key only in the environment", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const service = fakeService({ models: FREE_TIER_MODELS });
+    const spawned = fakeSpawn({ code: 0 }, path);
+    const out = capture();
+    const code = await grokCommand(["fix", "the failing test"], out.io, deps({ fetch: service.fetch, spawn: spawned.spawn, grokConfig: path }));
+    assert.equal(code, 0, out.err());
+
+    const text = spawned.started[0]!.configText!;
+    assert.equal(text.match(/^\[model\./gm)?.length, 1);
+    assert.match(text, /^\[model\.dl-deepseek\]$/m);
+    assert.ok(text.includes(`base_url = "${ORIGIN}/v1"`));
+    assert.ok(text.includes('env_key = "DL_GROK_API_KEY"'));
+    assert.ok(text.includes('api_backend = "chat_completions"'));
+    assert.ok(text.includes('extra_headers = { "x-dl-harness" = "grok" }'), "the service counts the request as Grok Build's");
+    assert.ok(text.includes(`context_window = ${FREE_TIER_MODELS[0]!.contextWindow}`));
+    assert.ok(text.includes(DL_TABLE_MARKER));
+    assert.equal(text.includes(KEY), false, "the key is never in the file");
+
+    const run = spawned.started[0]!;
+    assert.equal(run.command, "/usr/local/bin/grok");
+    assert.deepEqual(run.args, ["-m", "dl-deepseek", "fix", "the failing test"]);
+    const env = run.options.env as Record<string, string>;
+    assert.equal(env[KEY_ENV], KEY);
+    assert.equal(env.HOME, "/home/alice");
+    assert.equal(run.args.join(" ").includes(KEY), false, "the key is never on the command line");
+  });
+
+  it("writes two tables on Plus and still launches DeepSeek", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const service = fakeService();
+    const spawned = fakeSpawn({ code: 0 }, path);
+    const out = capture();
+    const code = await grokCommand(
+      [],
+      out.io,
+      deps({
+        fetch: service.fetch,
+        spawn: spawned.spawn,
+        grokConfig: path,
+        token: undefined,
+        dlKey: async () => ({ key: DL_KEY, baseUrl: ORIGIN, anthropicBaseUrl: `${ORIGIN}/anthropic`, plan: "plus", savedAt: "" }),
+      }),
+    );
+    assert.equal(code, 0, out.err());
+    const text = spawned.started[0]!.configText!;
+    assert.equal(text.match(/^\[model\./gm)?.length, 2);
+    assert.match(text, /^\[model\.dl-deepseek\]$/m);
+    assert.match(text, /^\[model\.dl-kimi\]$/m);
+    assert.ok(text.includes('name = "dl / DeepSeek V4.1 Flash (Plus)"'));
+    assert.ok(text.includes('name = "dl / Kimi K3.1 (Plus)"'));
+    assert.deepEqual(spawned.started[0]!.args, ["-m", "dl-deepseek"]);
+  });
+
+  it("keeps the person's tables and default byte for byte, and a re-run replaces dl's tables", () => {
+    const person = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\nbase_url = "https://api.x.ai/v1"\n`;
+    const free = mergeGrokConfig(person, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null });
+    assert.ok(free.startsWith(person), "the person's bytes are untouched");
+    assert.equal(free.match(/^\[model\.dl-/gm)?.length, 1);
+    assert.ok(free.includes('name = "dl / DeepSeek V4.1 Flash (Free)"'));
+    assert.ok(free.includes(`${person}\n${DL_TABLE_MARKER}`), "one blank line before dl's tables");
+
+    const plus = mergeGrokConfig(free, { origin: ORIGIN, models: [FREE_TIER_MODELS[0]!, KIMI], plan: "plus" });
+    assert.ok(plus.startsWith(person));
+    assert.equal(plus.match(/^\[model\.dl-/gm)?.length, 2);
+    assert.equal(plus.match(/^# managed by dl/gm)?.length, 2);
+    assert.ok(plus.includes('name = "dl / Kimi K3.1 (Plus)"'));
+    assert.equal(plus.includes("(Free)"), false);
+    assert.equal(mergeGrokConfig(plus, { origin: ORIGIN, models: [FREE_TIER_MODELS[0]!, KIMI], plan: "plus" }), plus, "merging twice is the same text");
+  });
+
+  it("merges into a file with no trailing newline, or only the person's table", () => {
+    const noNewline = `[models]\ndefault = "grok-4.5"`;
+    const merged = mergeGrokConfig(noNewline, { origin: ORIGIN, models: FREE_TIER_MODELS });
+    assert.ok(merged.startsWith(`[models]\ndefault = "grok-4.5"\n\n${DL_TABLE_MARKER}\n[model.dl-deepseek]`));
+    assert.ok(merged.endsWith("\n"));
+    assert.equal(merged.endsWith("\n\n"), false);
+
+    const onlyPerson = `[model.grok-4.5]\nmodel = "grok-4.5"\n`;
+    const merged2 = mergeGrokConfig(onlyPerson, { origin: ORIGIN, models: FREE_TIER_MODELS });
+    assert.ok(merged2.startsWith(onlyPerson));
+    assert.match(merged2, /^\[model\.dl-deepseek\]$/m);
+
+    // A file that held only dl's tables becomes just dl's tables plus a newline.
+    const onlyDl = `${DL_TABLE_MARKER}\n[model.dl-deepseek]\nmodel = "x"\n`;
+    assert.equal(mergeGrokConfig(onlyDl, { origin: ORIGIN, models: FREE_TIER_MODELS }), `${dlModelTables({ origin: ORIGIN, models: FREE_TIER_MODELS })}\n`);
+  });
+
+  it("puts the original file back on cleanup, keeps a backup, and removes a file dl created", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const original = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\n`;
+    await writeFile(path, original);
+    const written = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null });
+    if ("error" in written) assert.fail(written.error);
+    assert.notEqual(await readFile(path, "utf8"), original);
+    assert.equal(await readFile(`${path}${GROK_TABLES_BACKUP_SUFFIX}`, "utf8"), original);
+    await written.cleanup?.();
+    assert.equal(await readFile(path, "utf8"), original);
+
+    const missing = join(dir, "missing", "config.toml");
+    const created = await setGrokModels(missing, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null });
+    if ("error" in created) assert.fail(created.error);
+    assert.match(await readFile(missing, "utf8"), /^\[model\.dl-deepseek\]$/m);
+    await created.cleanup?.();
+    await assert.rejects(readFile(missing, "utf8"), { code: "ENOENT" });
+  });
+
+  it("cleans the tables a crashed run left behind, even when the file wouldn't change", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    // Exactly what dl would write: merging is a no-op, but the tables are still dl's to remove.
+    await writeFile(path, `${dlModelTables({ origin: ORIGIN, models: FREE_TIER_MODELS })}\n`);
+    const run = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null });
+    if ("error" in run) assert.fail(run.error);
+    assert.ok(run.cleanup, "a crashed run's tables are still cleaned on exit");
+    await run.cleanup?.();
+    assert.equal(await readFile(path, "utf8"), "");
+  });
+
+  it("leaves the person's model choice alone and adds -m dl-deepseek otherwise", () => {
+    for (const given of [["-m", "x"], ["--model=x"], ["-mX"], ["--model", "x"]]) {
+      assert.deepEqual(grokArgs(given, FREE_TIER_MODELS), given, given.join(" "));
+    }
+    assert.deepEqual(grokArgs(["exec", "hi"], FREE_TIER_MODELS), ["-m", "dl-deepseek", "exec", "hi"]);
+    // After `--`, -m is a prompt, not a flag.
+    assert.deepEqual(grokArgs(["--", "-m", "x"], FREE_TIER_MODELS), ["-m", "dl-deepseek", "--", "-m", "x"]);
+    // Falls back to the first listed model when DeepSeek isn't listed.
+    assert.deepEqual(grokArgs([], [KIMI]), ["-m", "dl-kimi"]);
+  });
+
+  it("passes every argument after grok through and passes the exit code through", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const spawned = fakeSpawn({ code: 3 });
+    const code = await grokCommand(["resume", "--last"], capture().io, deps({ fetch: fakeService({ models: FREE_TIER_MODELS }).fetch, spawn: spawned.spawn, grokConfig: path }));
+    assert.equal(code, 3);
+    assert.deepEqual(spawned.started[0]!.args, ["-m", "dl-deepseek", "resume", "--last"]);
+  });
+
+  it("prints both install commands and stops when grok isn't on PATH", async () => {
+    const service = fakeService();
+    const out = capture();
+    assert.equal(await grokCommand([], out.io, deps({ fetch: service.fetch, find: async () => undefined })), 1);
+    assert.match(out.err(), /Grok Build isn't installed \(no grok on PATH\)/);
+    assert.ok(out.err().includes(GROK_INSTALL));
+    assert.ok(out.err().includes(GROK_INSTALL_POWERSHELL));
+    assert.equal(service.calls.length, 0);
+  });
+
+  it("stops when the service refuses the key", async () => {
+    const service = fakeService({ mintStatus: 403, mintBody: { error: { code: "harness_not_allowed", message: "Free tokens in Grok Build are switched off for now." } } });
+    const out = capture();
+    assert.equal(await grokCommand([], out.io, deps({ fetch: service.fetch, spawn: fakeSpawn().spawn })), 1);
+    assert.match(out.err(), /Free tokens in Grok Build are switched off/);
+  });
+
+  it("uses a dl key from dl.new directly: nothing minted, no session events, and the file only names DL_GROK_API_KEY", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const service = fakeService({ models: FREE_TIER_MODELS });
+    const spawned = fakeSpawn({ code: 0 }, path);
+    const out = capture();
+    const code = await grokCommand(
+      [],
+      out.io,
+      deps({
+        fetch: service.fetch,
+        spawn: spawned.spawn,
+        grokConfig: path,
+        token: undefined,
+        dlKey: async () => ({ key: DL_KEY, baseUrl: ORIGIN, anthropicBaseUrl: `${ORIGIN}/anthropic`, plan: null, savedAt: "" }),
+      }),
+    );
+    assert.equal(code, 0, out.err());
+    assert.deepEqual(service.calls.map((call) => `${call.method} ${new URL(call.url).pathname}`).sort(), ["GET /v1/me", "GET /v1/models"]);
+    const text = spawned.started[0]!.configText!;
+    assert.equal(text.includes(DL_KEY), false);
+    assert.ok(text.includes('env_key = "DL_GROK_API_KEY"'));
+    assert.equal((spawned.started[0]!.options.env as Record<string, string>)[KEY_ENV], DL_KEY);
+  });
+
+  it("removes dl tables and their sub-tables, leaving the rest", () => {
+    const text = `[models]\ndefault = "grok-4.5"\n\n${DL_TABLE_MARKER}\n[model.dl-deepseek]\nmodel = "x"\n\n[model.dl-deepseek.extra]\nfoo = "bar"\n\n[model.person]\nmodel = "p"\n`;
+    const result = withoutDlModels(text);
+    assert.equal(result.removed, 2);
+    assert.equal(result.text, `[models]\ndefault = "grok-4.5"\n\n[model.person]\nmodel = "p"\n`);
+  });
+
+  it("escapes quotes and backslashes so the tables stay valid TOML", () => {
+    const odd: FreeTierModel = { id: "acme/quote-model", name: 'Quote "and" \\ backslash', contextWindow: 1000, maxOutputTokens: 100, vision: false };
+    const tables = dlModelTables({ origin: ORIGIN, models: [odd], plan: null });
+    assert.ok(tables.includes('name = "dl / Quote \\"and\\" \\\\ backslash (Free)"'));
+    for (const line of tables.split("\n")) {
+      if (/^(model|base_url|name|env_key|api_backend) = /.test(line)) {
+        assert.doesNotThrow(() => JSON.parse(line.slice(line.indexOf("= ") + 2)), line);
+      }
+    }
+  });
+
+  it("names table ids and the config path", () => {
+    assert.equal(modelTableId({ id: DEEPSEEK }), "dl-deepseek");
+    assert.equal(modelTableId({ id: "moonshotai/kimi-k3.1-pro" }), "dl-kimi");
+    assert.equal(modelTableId({ id: "Acme/Weird Model" }), "dl-acme");
+    assert.equal(modelTableId({ id: "My_Vendor/x" }), "dl-my-vendor");
+    assert.equal(grokConfigPath({ HOME: "/home/alice" }), "/home/alice/.grok/config.toml");
+  });
+});

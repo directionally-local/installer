@@ -1544,6 +1544,7 @@ are deleted once the day is over, so only the number stays. Rows older than 120 
   through OpenAI's Responses API included), `opencode` (`dl opencode`'s harness key on
   `/v1/chat/completions`), `claude-code` (`dl claude`'s harness key on `/anthropic/v1/messages`),
   `pi` (`dl pi`'s on `/v1/chat/completions`), `codex` (`dl codex`'s on `/v1/responses`),
+  `grok` (`dl grok`'s on `/v1/chat/completions`),
   `tool:<name>` (a tool key, named from the tool's User-Agent: `tool:cursor`, `tool:cline`…; see
   [Use dl's free tokens in other tools](#use-dls-free-tokens-in-other-tools-tool-keys)),
   `other` (`dl_only` and `proxy_not_allowed`: the request isn't from dl), and `signin` for the
@@ -1745,7 +1746,7 @@ GPT-6 (`gpt-6-luna`, `gpt-6.1-sol`, `gpt-6-astra`) is served only inside Autopil
 - **Autopilot** is a sign-in token or a server key (the dl-only check keeps those to dl). It
   gets every model as before.
 - **Other agents** are what dl launches with a harness key: `dl opencode`, `dl pi`, `dl claude`,
-  `dl t3`, and `dl proxy` for Conductor and other desktop apps. Their GPT-6 request gets HTTP 402
+  `dl codex`, `dl grok`, `dl t3`, and `dl proxy` for Conductor and other desktop apps. Their GPT-6 request gets HTTP 402
   `{"error": {"code": "provider_limit", "reason": "autopilot_only", "family": "gpt6", "provider": "openai", "resetsAt": null, "alternative": "deepseek/deepseek-v4.1-flash-1017", "clients": ["autopilot"], "message": "GPT-6.1 Sol is available in Autopilot for now; other agents use DeepSeek V4.1 Flash."}}` (the message names the model asked for)
   before anything is reserved or sent, counted as `provider_limit:autopilot_only` under the
   agent. Their `/v1/models` and the unknown-model refusal's `allowed` leave GPT-6 out. Claude Code
@@ -1797,11 +1798,11 @@ OpenCode. Three pieces:
 
 **Harness keys** (`src/account-object.ts`, `src/app.ts` `harnessKeys`). Short-lived keys for one
 `dl claude` or `dl opencode` run, `dlh_<githubId>_<id>_<secret>` (only the secret's SHA-256 is
-stored), each for one harness (`claude-code` or `opencode`):
+stored), each for one harness (`claude-code`, `opencode`, `pi`, `codex` or `grok`):
 
 | request | response |
 |---|---|
-| `POST /v1/harness-keys {"harness": "claude-code" \| "opencode" \| "pi" \| "codex"}` (a signed-in access token only) | 201 `{id, key, harness, expiresAt, ttlSeconds: 900, otherHarnessShare}` (that tool's part of the allowance, 0 to 1; 1 by default, the same as Autopilot) |
+| `POST /v1/harness-keys {"harness": "claude-code" \| "opencode" \| "pi" \| "codex" \| "grok"}` (a signed-in access token only) | 201 `{id, key, harness, expiresAt, ttlSeconds: 900, otherHarnessShare}` (that tool's part of the allowance, 0 to 1; 1 by default, the same as Autopilot) |
 | `POST /v1/harness-keys/:id/refresh` (the access token, or that key) | `{id, expiresAt}`: another 15 minutes |
 | `DELETE /v1/harness-keys/:id` (the access token, or that key) | `{id, revoked: true}` |
 
@@ -1821,7 +1822,8 @@ configures OpenCode from it.
 
 **The Responses endpoint** (`src/responses.ts`), `POST /v1/responses`, for Codex CLI (`dl codex`,
 or a provider with `wire_api = "responses"` by hand) and any OpenAI Responses client. Auth is what
-chat completions takes (a dl key or tool key, a sign-in or server key) or a Codex harness key. The
+chat completions takes (a dl key or tool key, a sign-in or server key) or a Codex harness key
+(Codex is the only agent on it; `dl grok` uses chat completions). The
 request is translated into a chat completions body and goes through `chat` like any other: the
 same plan limits, model routing and fallbacks, moderation, history repair (`tool-history.ts`),
 reservation, metering and settlement. The answer comes back as a `response` object (`store:
@@ -1906,8 +1908,8 @@ attribution downstream name the model that produced the output.
   Claude Code.
 - **Session events:** dl sends `session.start` (before the tool starts, and every 6 hours) and
   `session.end` with the harness key; the service stamps `props.harness` with the key's harness
-  (`claude-code` or `opencode`). They cover the dl-only check exactly as Autopilot's events do.
-- **Usage:** `requests.harness` is `claude-code` or `opencode` for these requests (counts only), and
+  (its agent: `claude-code`, `opencode`, `pi`, `codex` or `grok`). They cover the dl-only check exactly as Autopilot's events do.
+- **Usage:** `requests.harness` is the agent's name (`claude-code`, `opencode`, `pi`, `codex`, `grok`) for these requests (counts only), and
   `daily_activity` keeps `harness_requests` and `harness_tokens`. `GET /admin/people` shows
   `otherHarnessThisWeek: {requests, tokens}` per person.
 

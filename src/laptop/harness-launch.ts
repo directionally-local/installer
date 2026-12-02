@@ -40,7 +40,7 @@ import { telemetryOff } from "./telemetry.js";
  */
 
 /** The coding agents dl launches on free tokens: the service's `HARNESSES`. */
-export type Harness = "claude-code" | "opencode" | "pi" | "codex";
+export type Harness = "claude-code" | "opencode" | "pi" | "codex" | "grok";
 
 type Env = Record<string, string | undefined>;
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
