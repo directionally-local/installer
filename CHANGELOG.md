@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.61.0](https://github.com/directionally-local/installer/compare/v0.60.0...v0.61.0) (2026-12-02)
+
+
+### Features
+
+* **dashboard:** past week, past month and past 90 days windows ([#557](https://github.com/directionally-local/installer/issues/557)) ([b92a135](https://github.com/directionally-local/installer/commit/b92a135ff4349eece56d4e8aca31b48514147fc0))
+* **dashboard:** Streamlit funnel dashboard (ENG-145) ([#553](https://github.com/directionally-local/installer/issues/553)) ([3acd4da](https://github.com/directionally-local/installer/commit/3acd4da6f060c15061858b5374e88338c7dbc980))
+* **free:** funnel log part 2: install to paid (ENG-144) ([#551](https://github.com/directionally-local/installer/issues/551)) ([dc91190](https://github.com/directionally-local/installer/commit/dc91190824fc486d6f4a3fff301377cfa0d0efd4))
+* **laptop:** dl grok launches Grok Build on your dl plan (ENG-147) ([#555](https://github.com/directionally-local/installer/issues/555)) ([7f280c7](https://github.com/directionally-local/installer/commit/7f280c726c43ccd808bd39fcedbd286e0adf0dec))
+
+
+### Bug Fixes
+
+* **dashboard:** mark an account Paid only when a real payment is linked ([#556](https://github.com/directionally-local/installer/issues/556)) ([90c85d7](https://github.com/directionally-local/installer/commit/90c85d726eff171bd1fbfd33a482aa8250e907a6))
+* **free:** give every install report its own funnel id (ENG-144) ([#554](https://github.com/directionally-local/installer/issues/554)) ([04ce21a](https://github.com/directionally-local/installer/commit/04ce21a395a9c9692a9bf8ec0bf669e774bdad93))
+
 ## [0.60.0](https://github.com/directionally-local/installer/compare/v0.59.0...v0.60.0) (2026-12-02)
 
 
