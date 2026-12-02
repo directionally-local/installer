@@ -138,6 +138,24 @@ def format_base36(n):
     return out or "0"
 
 
+class SysPathTests(unittest.TestCase):
+    """The helper directories are added once at import, and reload adds no duplicates."""
+
+    def _assert_once(self):
+        for path in (data._ADMIN_TOOLS, data._SPACESHEEP):
+            self.assertIn(path, sys.path)
+            self.assertLessEqual(sys.path.count(path), 1, "%s appears more than once in sys.path" % path)
+
+    def test_helper_dirs_on_path_once_after_import(self):
+        self._assert_once()
+
+    def test_helper_dirs_on_path_once_after_reload(self):
+        import importlib
+
+        importlib.reload(data)
+        self._assert_once()
+
+
 class PastDaysWindowTests(unittest.TestCase):
     def test_past_days(self):
         now = dt.datetime(2026, 12, 2, 8, 0, tzinfo=dt.timezone.utc)
@@ -145,3 +163,30 @@ class PastDaysWindowTests(unittest.TestCase):
             since, until = data.window_bounds(key, now)
             self.assertEqual(until, now)
             self.assertEqual(now - since, dt.timedelta(days=days))
+
+
+class Floor5sTests(unittest.TestCase):
+    BASE = data.ms(dt.datetime(2026, 12, 2, 8, 0, tzinfo=dt.timezone.utc))
+
+    def test_same_step_gives_same_key(self):
+        self.assertEqual(data.floor5s(self.BASE), data.floor5s(self.BASE + 4999))
+        self.assertEqual(data.floor5s(self.BASE + 1), data.floor5s(self.BASE + 4000))
+
+    def test_exact_step_is_unchanged(self):
+        self.assertEqual(data.floor5s(self.BASE), self.BASE)
+
+    def test_next_step_is_a_different_key(self):
+        self.assertEqual(data.floor5s(self.BASE + 4999), self.BASE)
+        self.assertEqual(data.floor5s(self.BASE + 5000), self.BASE + 5000)
+
+    def test_last_hour_window_is_stable_inside_one_step(self):
+        t1 = dt.datetime(2026, 12, 2, 8, 0, 0, 250000, tzinfo=dt.timezone.utc)
+        t2 = dt.datetime(2026, 12, 2, 8, 0, 4, 900000, tzinfo=dt.timezone.utc)
+        t3 = dt.datetime(2026, 12, 2, 8, 0, 5, 100000, tzinfo=dt.timezone.utc)
+
+        def key(t):
+            since, until = data.window_bounds("hour", t)
+            return (data.floor5s(data.ms(since)), data.floor5s(data.ms(until)))
+
+        self.assertEqual(key(t1), key(t2))
+        self.assertNotEqual(key(t1), key(t3))

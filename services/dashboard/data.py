@@ -6,6 +6,7 @@ Nothing here prints or logs credentials.
 """
 
 import datetime as _dt
+import sys
 
 __all__ = [
     "UTC",
@@ -13,6 +14,7 @@ __all__ = [
     "LAUNCH",
     "window_bounds",
     "ms",
+    "floor5s",
     "conversion",
     "funnel",
     "web",
@@ -30,6 +32,10 @@ LAUNCH = _dt.datetime(2026, 12, 1, 17, 0, tzinfo=UTC)
 _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=UTC)
 _ADMIN_TOOLS = "/root/work/tools"
 _SPACESHEEP = "/root/work/seo/spacesheep"
+
+for _helper_path in (_ADMIN_TOOLS, _SPACESHEEP):
+    if _helper_path not in sys.path:
+        sys.path.append(_helper_path)
 
 
 def _as_utc(value):
@@ -62,6 +68,11 @@ def _parse_iso(value):
 def ms(t):
     """Unix milliseconds of an aware (or naive, read as UTC) datetime, floored."""
     return (_as_utc(t) - _EPOCH) // _dt.timedelta(milliseconds=1)
+
+
+def floor5s(t_ms):
+    """Unix milliseconds floored down to a 5-second step (the dashboard's cache key)."""
+    return int(t_ms) // 5000 * 5000
 
 
 def window_bounds(name, now=None, custom=None):
@@ -113,9 +124,6 @@ def funnel(since_ms, until_ms):
     """GET /admin/funnel: counts per event and the accounts created in the window."""
     empty = {"events": {}, "newAccounts": []}
     try:
-        import sys
-
-        sys.path.insert(0, _ADMIN_TOOLS)
         import adm
 
         path = "/admin/funnel?since=%d&until=%d" % (int(since_ms), int(until_ms))
@@ -145,9 +153,6 @@ def web(since, until):
         "errors": {},
     }
     try:
-        import sys
-
-        sys.path.insert(0, _SPACESHEEP)
         import push_funnel
     except Exception as exc:  # noqa: BLE001
         message = _error(exc)
@@ -178,9 +183,6 @@ def web(since, until):
 def ga():
     """GA4: active users in the last 30 minutes and today's sessions by source."""
     try:
-        import sys
-
-        sys.path.insert(0, _SPACESHEEP)
         import ga as ga_helper
 
         return {
@@ -197,9 +199,6 @@ def people(since, until):
     """Accounts admitted in [since, until], from the admin people list (paged by admittedAt)."""
     since, until = _as_utc(since), _as_utc(until)
     try:
-        import sys
-
-        sys.path.insert(0, _ADMIN_TOOLS)
         import adm
 
         cursor = "%015d-0000000000000000" % ms(since)
@@ -280,9 +279,6 @@ GATE_REASONS = frozenset({"invite_page_shown", "invite_accepted", "event_code_us
 def refusals(days=3):
     """Free sign-in refusals by reason, from the per-day metrics."""
     try:
-        import sys
-
-        sys.path.insert(0, _ADMIN_TOOLS)
         import adm
 
         payload = adm.call("GET", "/admin/metrics?days=%d" % int(days), None, adm.tok())
@@ -307,9 +303,6 @@ def refusals(days=3):
 def errors_today():
     """Request errors for the metrics' today row."""
     try:
-        import sys
-
-        sys.path.insert(0, _ADMIN_TOOLS)
         import adm
 
         payload = adm.call("GET", "/admin/metrics?days=2", None, adm.tok())
@@ -336,9 +329,6 @@ def weekly_cohorts(days=56):
     fractions, grouped by the Monday (UTC) of the sign-up day.
     """
     try:
-        import sys
-
-        sys.path.insert(0, _ADMIN_TOOLS)
         import adm
 
         payload = adm.call("GET", "/admin/metrics?days=%d" % int(days), None, adm.tok())
