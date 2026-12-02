@@ -67,7 +67,7 @@ def ms(t):
 def window_bounds(name, now=None, custom=None):
     """(since, until) as aware UTC datetimes for a named window.
 
-    name is "launch", "today" (midnight in Singapore), "hour" or "custom";
+    name is "launch", "today" (midnight in Singapore), "hour", "7d", "30d", "90d" or "custom";
     custom is a (since, until) pair of datetimes.
     """
     now = _as_utc(now) if now is not None else _dt.datetime.now(UTC)
@@ -78,6 +78,8 @@ def window_bounds(name, now=None, custom=None):
         return midnight.astimezone(UTC), now
     if name == "hour":
         return now - _dt.timedelta(hours=1), now
+    if name in ("7d", "30d", "90d"):
+        return now - _dt.timedelta(days=int(name[:-1])), now
     if name == "custom":
         if custom is None:
             raise ValueError("custom needs a (since, until) pair")

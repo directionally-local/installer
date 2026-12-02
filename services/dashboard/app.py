@@ -110,8 +110,8 @@ def cohorts_cached(days):
 st.markdown("# dl.new — launch funnel")
 st.caption("Every number from our own data. Times in Singapore. Refreshes every 5 seconds.")
 
-WINDOW_LABELS = ["Since launch", "Today (SGT)", "Last hour", "Custom range"]
-WINDOW_KEYS = {"Since launch": "launch", "Today (SGT)": "today", "Last hour": "hour", "Custom range": "custom"}
+WINDOW_LABELS = ["Since launch", "Today (SGT)", "Last hour", "Past week", "Past month", "Past 90 days", "Custom range"]
+WINDOW_KEYS = {"Since launch": "launch", "Today (SGT)": "today", "Last hour": "hour", "Past week": "7d", "Past month": "30d", "Past 90 days": "90d", "Custom range": "custom"}
 
 choice = st.segmented_control(
     "Window", WINDOW_LABELS, default="Today (SGT)", label_visibility="collapsed", key="window"
@@ -119,6 +119,8 @@ choice = st.segmented_control(
 if choice is None:
     choice = "Today (SGT)"
 window = WINDOW_KEYS[choice]
+if window in ("7d", "30d", "90d", "custom"):
+    st.caption("Before 2 Dec 13:56 SGT there is no event log, so sign-in, key and first-request steps only count from then. Cloudflare keeps about 30 days, so page views and installs stop at 30 days. Accounts and payments go back to the start.")
 
 custom = None
 if window == "custom":
