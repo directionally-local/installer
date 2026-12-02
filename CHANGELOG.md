@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.60.0](https://github.com/directionally-local/installer/compare/v0.59.0...v0.60.0) (2026-12-02)
+
+
+### Features
+
+* **free:** credit alerts at 50/70/80% for every provider pool (ENG-101) ([#544](https://github.com/directionally-local/installer/issues/544)) ([3bd2dd5](https://github.com/directionally-local/installer/commit/3bd2dd5adea5fc2403fe30061e218bff0ad954b6))
+* **free:** Free plan allowlist and clearer refusal (ENG-132) ([#547](https://github.com/directionally-local/installer/issues/547)) ([5252730](https://github.com/directionally-local/installer/commit/52527306f35e4ad827c0425b00e4c7f62d7c44fb))
+* **free:** funnel event log and /admin/funnel (ENG-138) ([#549](https://github.com/directionally-local/installer/issues/549)) ([e6d13e8](https://github.com/directionally-local/installer/commit/e6d13e8eabccd6af2fafc564cb151508548b8423))
+* **free:** personal in-tool notice and claim API (ENG-97) ([#545](https://github.com/directionally-local/installer/issues/545)) ([17b4fed](https://github.com/directionally-local/installer/commit/17b4fed0dbe4e90c0b36e682626575096be0c9f9))
+* **free:** record a browser invite link on Free-plan sign-up (ENG-111) ([#540](https://github.com/directionally-local/installer/issues/540)) ([667a74b](https://github.com/directionally-local/installer/commit/667a74b36e2f0db14e326274e57d7e7e17754c9b))
+
+
+### Bug Fixes
+
+* **free:** DeepSeek V4.1 Flash reads images ([#542](https://github.com/directionally-local/installer/issues/542)) ([19a5e25](https://github.com/directionally-local/installer/commit/19a5e2588b5aca6bf51f00aed721ad3dc65758dc))
+* **free:** drop the activity clause from the Free refusal (ENG-132) ([#548](https://github.com/directionally-local/installer/issues/548)) ([a6e6993](https://github.com/directionally-local/installer/commit/a6e69932d19f1933d4a59cb1c2160c6033c5f506))
+* **free:** send PDFs to the model as their text ([#543](https://github.com/directionally-local/installer/issues/543)) ([317bda6](https://github.com/directionally-local/installer/commit/317bda667b02ca8eff3792eba496de4c9f7b1904))
+* **free:** skip moderation alerts for internal accounts ([#546](https://github.com/directionally-local/installer/issues/546)) ([910f60d](https://github.com/directionally-local/installer/commit/910f60d2470aa85fcd75ebe65f1fd169f661be90))
+
 ## [0.59.0](https://github.com/directionally-local/installer/compare/v0.58.0...v0.59.0) (2026-12-01)
 
 
