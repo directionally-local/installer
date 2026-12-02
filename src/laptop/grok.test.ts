@@ -15,6 +15,7 @@ import {
   GROK_TABLES_BACKUP_SUFFIX,
   KEY_ENV,
   dlModelTables,
+  dlSessionSummary,
   grokArgs,
   grokCommand,
   grokConfigPath,
@@ -151,15 +152,15 @@ describe("dl grok", () => {
   it("keeps the person's tables and default byte for byte, and a re-run replaces dl's tables", () => {
     const person = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\nbase_url = "https://api.x.ai/v1"\n`;
     const free = mergeGrokConfig(person, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null });
-    assert.ok(free.startsWith(person), "the person's bytes are untouched");
+    assert.equal(withoutDlModels(free).text, person, "the person's bytes come back when dl's pieces are stripped");
     assert.equal(free.match(/^\[model\.dl-/gm)?.length, 1);
     assert.ok(free.includes('name = "dl / DeepSeek V4.1 Flash (Free)"'));
-    assert.ok(free.includes(`${person}\n${DL_TABLE_MARKER}`), "one blank line before dl's tables");
+    assert.ok(free.includes(`\n\n${DL_TABLE_MARKER}\n[model.dl-deepseek]`), "one blank line before dl's tables");
 
     const plus = mergeGrokConfig(free, { origin: ORIGIN, models: [FREE_TIER_MODELS[0]!, KIMI], plan: "plus" });
-    assert.ok(plus.startsWith(person));
+    assert.equal(withoutDlModels(plus).text, person);
     assert.equal(plus.match(/^\[model\.dl-/gm)?.length, 2);
-    assert.equal(plus.match(/^# managed by dl/gm)?.length, 2);
+    assert.equal(plus.match(/^# managed by dl/gm)?.length, 3);
     assert.ok(plus.includes('name = "dl / Kimi K3.1 (Plus)"'));
     assert.equal(plus.includes("(Free)"), false);
     assert.equal(mergeGrokConfig(plus, { origin: ORIGIN, models: [FREE_TIER_MODELS[0]!, KIMI], plan: "plus" }), plus, "merging twice is the same text");
@@ -168,7 +169,8 @@ describe("dl grok", () => {
   it("merges into a file with no trailing newline, or only the person's table", () => {
     const noNewline = `[models]\ndefault = "grok-4.5"`;
     const merged = mergeGrokConfig(noNewline, { origin: ORIGIN, models: FREE_TIER_MODELS });
-    assert.ok(merged.startsWith(`[models]\ndefault = "grok-4.5"\n\n${DL_TABLE_MARKER}\n[model.dl-deepseek]`));
+    assert.equal(withoutDlModels(merged).text, `[models]\ndefault = "grok-4.5"\n`, "the person's bytes come back when dl's pieces are stripped");
+    assert.match(merged, /^\[model\.dl-deepseek\]$/m);
     assert.ok(merged.endsWith("\n"));
     assert.equal(merged.endsWith("\n\n"), false);
 
@@ -177,9 +179,11 @@ describe("dl grok", () => {
     assert.ok(merged2.startsWith(onlyPerson));
     assert.match(merged2, /^\[model\.dl-deepseek\]$/m);
 
-    // A file that held only dl's tables becomes just dl's tables plus a newline.
+    // A file that held only dl's tables becomes dl's [models] plus dl's tables.
     const onlyDl = `${DL_TABLE_MARKER}\n[model.dl-deepseek]\nmodel = "x"\n`;
-    assert.equal(mergeGrokConfig(onlyDl, { origin: ORIGIN, models: FREE_TIER_MODELS }), `${dlModelTables({ origin: ORIGIN, models: FREE_TIER_MODELS })}\n`);
+    const merged3 = mergeGrokConfig(onlyDl, { origin: ORIGIN, models: FREE_TIER_MODELS });
+    assert.equal(withoutDlModels(merged3).text, "");
+    assert.ok(merged3.includes(dlModelTables({ origin: ORIGIN, models: FREE_TIER_MODELS })));
   });
 
   it("puts the original file back on cleanup, keeps a backup, and removes a file dl created", async (t) => {
@@ -259,7 +263,7 @@ describe("dl grok", () => {
     const run = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }, { runId: "person" });
     if ("error" in run) assert.fail(run.error);
     const during = await readFile(path, "utf8");
-    assert.ok(during.startsWith(person), "the person's table is untouched while dl's tables are added");
+    assert.equal(withoutDlModels(during).text, person, "the person's table is untouched while dl's tables are added");
     assert.match(during, /^\[model\.dl-deepseek\]$/m);
     await run.cleanup?.();
     assert.equal(await readFile(path, "utf8"), person, "and it survives the cleanup byte for byte");
@@ -325,6 +329,54 @@ describe("dl grok", () => {
     assert.equal(text.includes(DL_KEY), false);
     assert.ok(text.includes('env_key = "DL_GROK_API_KEY"'));
     assert.equal((spawned.started[0]!.options.env as Record<string, string>)[KEY_ENV], DL_KEY);
+  });
+
+  it("writes the marked session_summary inside the person's [models], after its header", () => {
+    const person = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\n`;
+    const merged = mergeGrokConfig(person, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null });
+    assert.ok(merged.startsWith(`[models]\n${DL_TABLE_MARKER}\nsession_summary = "dl-deepseek"\ndefault = "grok-4.5"\n`));
+    assert.ok(merged.includes('default = "grok-4.5"'), "the person's default is unchanged");
+    assert.equal(merged.match(/^session_summary = /gm)?.length, 1);
+    assert.equal(mergeGrokConfig(merged, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }), merged, "merging twice is the same text");
+    assert.equal(withoutDlModels(merged).text, person);
+  });
+
+  it("creates a marked [models] with the session_summary when the person has none", () => {
+    const person = `[model.grok-4.5]\nmodel = "grok-4.5"\n`;
+    const merged = mergeGrokConfig(person, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null });
+    assert.ok(merged.includes(`${DL_TABLE_MARKER}\n[models]\n${DL_TABLE_MARKER}\nsession_summary = "dl-deepseek"\n`));
+    assert.equal(withoutDlModels(merged).text, person);
+    assert.equal(mergeGrokConfig(merged, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }), merged);
+  });
+
+  it("leaves a person's own unmarked session_summary alone", () => {
+    const person = `[models]\ndefault = "grok-4.5"\nsession_summary = "grok-4.6"\n`;
+    const result = withoutDlModels(person);
+    assert.equal(result.removed, 0);
+    assert.equal(result.text, person);
+  });
+
+  it("names the session_summary model after dl's default table", () => {
+    assert.equal(dlSessionSummary(FREE_TIER_MODELS), `${DL_TABLE_MARKER}\nsession_summary = "dl-deepseek"`);
+    assert.equal(dlSessionSummary([]), "");
+    assert.equal(dlSessionSummary([KIMI]), `${DL_TABLE_MARKER}\nsession_summary = "dl-kimi"`);
+  });
+
+  it("keeps the session_summary while another run is live, and restores after the last", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const original = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\n`;
+    await writeFile(path, original);
+    const a = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }, { runId: "a" });
+    if ("error" in a) assert.fail(a.error);
+    const b = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }, { runId: "b" });
+    if ("error" in b) assert.fail(b.error);
+
+    await a.cleanup?.();
+    assert.match(await readFile(path, "utf8"), /^session_summary = "dl-deepseek"$/m, "a's exit leaves the session_summary for b");
+
+    await b.cleanup?.();
+    assert.equal(await readFile(path, "utf8"), original, "the last exit restores the person's bytes");
   });
 
   it("removes dl tables and their sub-tables, leaving the rest", () => {

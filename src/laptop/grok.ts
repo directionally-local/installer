@@ -20,9 +20,11 @@ import { KIMI_MODEL, planModelLabel, planModelsLine, planOrder } from "./plan-mo
  *    child's environment. Grok Build's lookup order is the table's `api_key`, then `env_key`, then
  *    a grok login, then XAI_API_KEY, so the environment variable wins over a stale login.
  *  - `grok -m <table id>` picks dl's default (DeepSeek) unless the person chose a model themselves.
- *  - The person's own tables and their `[models] default` are left exactly as they were; dl's
- *    tables are removed again when `dl grok` exits. The first change of an existing file keeps a
- *    copy at config.toml.dl-backup.
+ *  - `[models] session_summary` names that default table too, so Grok Build asks dl for session
+ *    titles and summaries instead of a model dl does not serve (grok-4.6), which dl would refuse.
+ *  - The person's own tables, their `[models] default` and any `session_summary` of their own are
+ *    left exactly as they were; dl's tables and key are removed again when `dl grok` exits. The
+ *    first change of an existing file keeps a copy at config.toml.dl-backup.
  */
 
 /** The harness id in dl's session events and the service's HARNESSES. */
@@ -62,6 +64,24 @@ export function modelTableId(model: { id: string }): string {
   return `dl-${vendor.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
 }
 
+/** The model dl serves as Grok Build's default: DeepSeek when the list has it, else the first. */
+export function mainModel(models: readonly FreeTierModel[]): FreeTierModel | undefined {
+  return models.find((model) => model.id === DEFAULT_MODEL) ?? models[0];
+}
+
+/**
+ * The `[models]` lines that point Grok Build's session titles and summaries at dl. Grok Build reads
+ * `models.session_summary` (a model/table id) for session titles and summaries, so setting it to
+ * dl's default table means titles are served by dl instead of a model dl does not serve (Grok
+ * Build's own default, grok-4.6, would log a failed request every session). Empty when there is no
+ * model to name.
+ */
+export function dlSessionSummary(models: readonly FreeTierModel[]): string {
+  const main = mainModel(models);
+  if (!main) return "";
+  return [DL_TABLE_MARKER, `session_summary = ${toml(modelTableId(main))}`].join("\n");
+}
+
 /** What dl writes into Grok Build's config for a run. */
 export interface GrokModelsInput {
   /** The service's origin (no /v1). */
@@ -97,13 +117,18 @@ export function dlModelTables(input: GrokModelsInput): string {
 }
 
 /**
- * `text` without dl's tables: a `[model.dl-…]` table is dl's only when DL_TABLE_MARKER is on
+ * `text` without dl's pieces: a `[model.dl-…]` table is dl's only when DL_TABLE_MARKER is on
  * the line directly above its header (dl always writes it there), so a person's own `dl-*` table
  * with no marker survives byte for byte. A marked table's sub-tables (headers whose name starts
- * with the marked name plus ".") go with it, as does the marker line. Every other byte of every
- * other table, including `[models] default`, is left as it was. Trailing blank lines are trimmed
- * and the result ends with exactly one newline when anything remains. `removed` counts the table
- * headers removed (parents and sub-tables).
+ * with the marked name plus ".") go with it, as does the marker line. Inside any `[models]` table,
+ * a `session_summary = …` line is dl's only when DL_TABLE_MARKER is directly above it; both lines
+ * go. A `[models]` header is dl's only when DL_TABLE_MARKER is directly above it: its marker line
+ * always goes, and the header goes too when nothing of the person's is left in the table. Every
+ * other byte of every other table, including `[models] default` and the person's own
+ * `session_summary`, is left as it was. Trailing blank lines are trimmed and the result ends with
+ * exactly one newline when anything remains. `removed` counts dl-owned pieces removed: model table
+ * headers (parents and sub-tables), the `[models]` header dl created, and dl's session_summary
+ * key line.
  */
 export function withoutDlModels(text: string): { text: string; removed: number } {
   const lines = text.split("\n");
@@ -129,6 +154,40 @@ export function withoutDlModels(text: string): { text: string; removed: number }
     for (let index = header.at; index < end; index++) drop.add(index);
     if (header.at > 0 && lines[header.at - 1]!.trim() === DL_TABLE_MARKER) drop.add(header.at - 1);
   }
+  // dl's session_summary inside any [models] table: the line directly above it is the marker.
+  for (let at = 0; at < headers.length; at++) {
+    const header = headers[at]!;
+    if (header.name !== "models") continue;
+    const end = headers[at + 1]?.at ?? lines.length;
+    for (let index = header.at + 1; index < end; index++) {
+      if (!/^session_summary\s*=/.test(lines[index]!.trim())) continue;
+      if (lines[index - 1]!.trim() !== DL_TABLE_MARKER) continue;
+      drop.add(index);
+      drop.add(index - 1);
+      removed++;
+    }
+  }
+  // A [models] header dl created: its marker line goes, and the header too when nothing of the
+  // person's is left in the table.
+  for (let at = 0; at < headers.length; at++) {
+    const header = headers[at]!;
+    if (header.name !== "models") continue;
+    if (header.at === 0 || lines[header.at - 1]!.trim() !== DL_TABLE_MARKER) continue;
+    drop.add(header.at - 1);
+    const end = headers[at + 1]?.at ?? lines.length;
+    let empty = true;
+    for (let index = header.at + 1; index < end; index++) {
+      if (drop.has(index)) continue;
+      if (lines[index]!.trim() !== "") {
+        empty = false;
+        break;
+      }
+    }
+    if (empty) {
+      drop.add(header.at);
+      removed++;
+    }
+  }
   const kept = lines.filter((_, index) => !drop.has(index));
   while (kept.length > 0 && kept[kept.length - 1]!.trim() === "") kept.pop();
   return { text: kept.length > 0 ? `${kept.join("\n")}\n` : "", removed };
@@ -136,14 +195,33 @@ export function withoutDlModels(text: string): { text: string; removed: number }
 
 /**
  * The person's config with dl's tables replaced: their own tables and `[models] default` stay
- * exactly as they were, then a blank line and dl's tables. A file that had only dl's tables (or
- * nothing) becomes just dl's tables plus a newline. Merging the same input twice is the same text.
+ * exactly as they were, dl's `session_summary` goes inside their `[models]` table (or a
+ * `[models]` table dl creates), then a blank line and dl's tables. A file that had only dl's
+ * tables (or nothing) becomes just dl's tables plus a newline. Merging the same input twice is the
+ * same text.
  */
 export function mergeGrokConfig(existing: string, input: GrokModelsInput): string {
   const base = withoutDlModels(existing).text;
+  const summary = dlSessionSummary(input.models);
+  let summaryBase = base;
+  if (summary !== "") {
+    const lines = base.split("\n");
+    const at = lines.findIndex((line) => {
+      const match = /^\s*\[([^\]]+)\]/.exec(line);
+      return match !== null && match[1]!.trim() === "models";
+    });
+    if (at >= 0) {
+      lines.splice(at + 1, 0, ...summary.split("\n"));
+      summaryBase = lines.join("\n");
+    } else if (base === "") {
+      summaryBase = `${DL_TABLE_MARKER}\n[models]\n${summary}\n`;
+    } else {
+      summaryBase = `${base}\n${DL_TABLE_MARKER}\n[models]\n${summary}\n`;
+    }
+  }
   const tables = dlModelTables(input);
-  if (!tables) return base;
-  return base ? `${base}\n${tables}\n` : `${tables}\n`;
+  if (!tables) return summaryBase;
+  return summaryBase ? `${summaryBase}\n${tables}\n` : `${tables}\n`;
 }
 
 /** Whether the person picked a model themselves before any `--` (`-m X`, `-mX`, `--model X`, `--model=X`). */
@@ -162,7 +240,7 @@ function picksModel(args: readonly string[]): boolean {
  */
 export function grokArgs(args: readonly string[], models: readonly FreeTierModel[]): string[] {
   if (picksModel(args)) return [...args];
-  const main = models.find((model) => model.id === DEFAULT_MODEL) ?? models[0];
+  const main = mainModel(models);
   if (!main) return [...args];
   return ["-m", modelTableId(main), ...args];
 }
