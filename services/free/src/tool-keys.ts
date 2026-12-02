@@ -34,6 +34,7 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
   ["opencode", /opencode/i],
   ["claude-code", /claude-cli|claude-code|claude code/i],
   ["codex", /codex/i],
+  ["grok", /grok/i],
   ["goose", /goose/i],
   ["crush", /crush/i],
   ["openhands", /openhands/i],
@@ -53,7 +54,7 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
  * it on every request). One list, here, so this file and agent-picks.ts (router tracking) name
  * them the same way.
  */
-export const HARNESS_HINTS: ReadonlySet<string> = new Set(["autopilot", "claude-code", "opencode", "pi", "codex", "t3", "crush"]);
+export const HARNESS_HINTS: ReadonlySet<string> = new Set(["autopilot", "claude-code", "opencode", "pi", "codex", "grok", "t3", "crush"]);
 
 /** dl's `x-dl-harness` hint, lowercased, when it names a known dl agent; anything else is ignored. */
 export function harnessHint(headers: Headers): string | undefined {

@@ -1,0 +1,274 @@
+import { constants as fsConstants } from "node:fs";
+import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
+import { DEFAULT_MODEL, freeTierModels, type FreeTierModel } from "./opencode.js";
+import { KIMI_MODEL, planModelLabel, planModelsLine, planOrder } from "./plan-models.js";
+
+/**
+ * `dl grok [grok args...]`: the person's own Grok Build (xAI's `grok` CLI) on their dl plan. The
+ * flow (sign-in, key, session events, exit code) is harness-launch.ts's; this file is how Grok
+ * Build is told where dl is.
+ *
+ * Grok Build reads `~/.grok/config.toml`, one `[model.<id>]` table per model, and picks the
+ * default from `[models] default`. dl writes its tables there for this run only:
+ *  - Each table names the service's model id, `base_url` the service's /v1, the display name
+ *    ("dl / DeepSeek V4.1 Flash (Free)"), `env_key = "DL_GROK_API_KEY"`, the chat completions
+ *    backend and the model's context window from /v1/models.
+ *  - The key is never in the file: Grok Build reads it from DL_GROK_API_KEY, which dl puts in the
+ *    child's environment. Grok Build's lookup order is the table's `api_key`, then `env_key`, then
+ *    a grok login, then XAI_API_KEY, so the environment variable wins over a stale login.
+ *  - `grok -m <table id>` picks dl's default (DeepSeek) unless the person chose a model themselves.
+ *  - The person's own tables and their `[models] default` are left exactly as they were; dl's
+ *    tables are removed again when `dl grok` exits. The first change of an existing file keeps a
+ *    copy at config.toml.dl-backup.
+ */
+
+/** The harness id in dl's session events and the service's HARNESSES. */
+export const HARNESS = "grok" as const;
+/** The provider id in Grok Build's config (the `dl` in `[model.dl-…]`). */
+export const PROVIDER_ID = "dl";
+/** The variable Grok Build reads the key from (each table's `env_key`). */
+export const KEY_ENV = "DL_GROK_API_KEY";
+/** The official install command, printed when `grok` isn't on PATH. */
+export const GROK_INSTALL = "curl -fsSL https://x.ai/cli/install.sh | bash";
+/** The official Windows install command, printed as the alternative. */
+export const GROK_INSTALL_POWERSHELL = "irm https://x.ai/cli/install.ps1 | iex";
+/** The comment above each table dl writes, so a later run can find and replace them. */
+export const DL_TABLE_MARKER = "# managed by dl (dl grok)";
+/** The suffix of the first-change backup of the person's config.toml. */
+export const GROK_TABLES_BACKUP_SUFFIX = ".dl-backup";
+
+type Env = Record<string, string | undefined>;
+
+/** A TOML basic string: JSON's escaping is valid TOML basic-string escaping. */
+const toml = (value: string) => JSON.stringify(value);
+
+/** Where Grok Build's config lives: ~/.grok/config.toml (HOME from the environment). */
+export function grokConfigPath(env: Env): string {
+  return join(env.HOME || homedir(), ".grok", "config.toml");
+}
+
+/**
+ * The `[model.<id>]` table id for a service model: `dl-deepseek` for DeepSeek, `dl-kimi` for
+ * Kimi, else `dl-` plus the vendor part of the id (before the first `/`), lowercased with every
+ * character outside [a-z0-9-] replaced by `-`.
+ */
+export function modelTableId(model: { id: string }): string {
+  if (model.id === DEFAULT_MODEL) return "dl-deepseek";
+  if (model.id === KIMI_MODEL) return "dl-kimi";
+  const vendor = model.id.split("/")[0] ?? model.id;
+  return `dl-${vendor.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
+}
+
+/** What dl writes into Grok Build's config for a run. */
+export interface GrokModelsInput {
+  /** The service's origin (no /v1). */
+  origin: string;
+  /** The models the key may use, from /v1/models. */
+  models: readonly FreeTierModel[];
+  /** The account's plan, for the display names; null is Free. */
+  plan?: string | null;
+}
+
+/**
+ * The TOML blocks dl writes, one per model in planOrder (DeepSeek first), each preceded by
+ * DL_TABLE_MARKER and separated by one blank line. String values are TOML basic strings;
+ * `context_window` is a bare integer. No key is in here.
+ */
+export function dlModelTables(input: GrokModelsInput): string {
+  return planOrder(input.models)
+    .map((model) =>
+      [
+        DL_TABLE_MARKER,
+        `[model.${modelTableId(model)}]`,
+        `model = ${toml(model.id)}`,
+        `base_url = ${toml(`${input.origin}/v1`)}`,
+        `name = ${toml(planModelLabel(model, input.plan))}`,
+        `env_key = ${toml(KEY_ENV)}`,
+        `api_backend = ${toml("chat_completions")}`,
+        `context_window = ${model.contextWindow}`,
+        // So the service counts the request as Grok Build's, not as an unnamed client.
+        `extra_headers = { ${toml("x-dl-harness")} = ${toml(HARNESS)} }`,
+      ].join("\n"),
+    )
+    .join("\n\n");
+}
+
+/**
+ * `text` without dl's tables: every `[model.dl-…]` table (sub-tables included) and the
+ * DL_TABLE_MARKER line directly above it. Every other byte of every other table, including
+ * `[models] default`, is left as it was. Trailing blank lines are trimmed and the result ends
+ * with exactly one newline when anything remains. `removed` counts the dl tables removed.
+ */
+export function withoutDlModels(text: string): { text: string; removed: number } {
+  const lines = text.split("\n");
+  const headers: number[] = [];
+  for (let index = 0; index < lines.length; index++) {
+    if (/^\s*\[/.test(lines[index]!)) headers.push(index);
+  }
+  const drop = new Set<number>();
+  let removed = 0;
+  for (let at = 0; at < headers.length; at++) {
+    const start = headers[at]!;
+    if (!/^\s*\[model\.dl-/.test(lines[start]!)) continue;
+    removed++;
+    const end = headers[at + 1] ?? lines.length;
+    for (let index = start; index < end; index++) drop.add(index);
+    if (start > 0 && lines[start - 1]!.trim() === DL_TABLE_MARKER) drop.add(start - 1);
+  }
+  const kept = lines.filter((_, index) => !drop.has(index));
+  while (kept.length > 0 && kept[kept.length - 1]!.trim() === "") kept.pop();
+  return { text: kept.length > 0 ? `${kept.join("\n")}\n` : "", removed };
+}
+
+/**
+ * The person's config with dl's tables replaced: their own tables and `[models] default` stay
+ * exactly as they were, then a blank line and dl's tables. A file that had only dl's tables (or
+ * nothing) becomes just dl's tables plus a newline. Merging the same input twice is the same text.
+ */
+export function mergeGrokConfig(existing: string, input: GrokModelsInput): string {
+  const base = withoutDlModels(existing).text;
+  const tables = dlModelTables(input);
+  if (!tables) return base;
+  return base ? `${base}\n${tables}\n` : `${tables}\n`;
+}
+
+/** Whether the person picked a model themselves before any `--` (`-m X`, `-mX`, `--model X`, `--model=X`). */
+function picksModel(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") return false;
+    if (arg === "-m" || /^-m./.test(arg) || arg === "--model" || /^--model=/.test(arg)) return true;
+  }
+  return false;
+}
+
+/**
+ * Grok Build's arguments: `-m <default table>` first, unless the person picked a model themselves,
+ * in which case their arguments are returned unchanged. The default table is DeepSeek's when the
+ * list has it, else the first model's.
+ */
+export function grokArgs(args: readonly string[], models: readonly FreeTierModel[]): string[] {
+  if (picksModel(args)) return [...args];
+  const main = models.find((model) => model.id === DEFAULT_MODEL) ?? models[0];
+  if (!main) return [...args];
+  return ["-m", modelTableId(main), ...args];
+}
+
+/** Grok Build's environment: the person's, plus the key under DL_GROK_API_KEY. */
+export function grokEnv(parent: Env, key: string): Env {
+  return { ...parent, [KEY_ENV]: key };
+}
+
+/** The line after dl grok sets up Grok Build: the plan's models, and how to switch. */
+export function grokModelsLine(models: readonly FreeTierModel[], plan: string | null = null): string {
+  return planModelsLine(planOrder(models).map((model) => planModelLabel(model, plan)), "switch with /model");
+}
+
+/** How writeGrokConfig is told whether to keep a first-change backup. */
+export interface GrokWriteOptions {
+  /** Copy the file to `<path>.dl-backup` before writing (only when it existed). */
+  backup?: boolean;
+  /** Whether the file existed before this run. */
+  existed?: boolean;
+}
+
+/**
+ * Writes `text` to `path` atomically (a 0600 temp file renamed over it), creating the folder.
+ * On the first change of an existing file, copies it once to `<path>.dl-backup` (COPYFILE_EXCL;
+ * an existing backup is fine). Returns an error message, or undefined; never throws.
+ */
+export async function writeGrokConfig(path: string, text: string, options: GrokWriteOptions = {}): Promise<string | undefined> {
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    if (options.backup && options.existed) {
+      await copyFile(path, `${path}${GROK_TABLES_BACKUP_SUFFIX}`, fsConstants.COPYFILE_EXCL).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      });
+    }
+    const temp = `${path}.dl-${process.pid}.tmp`;
+    await writeFile(temp, text, { mode: 0o600 });
+    await rename(temp, path);
+    return undefined;
+  } catch (error) {
+    return `couldn't write ${path}: ${(error as Error).message}`;
+  }
+}
+
+/**
+ * Writes dl's model tables into Grok Build's config for this run. Reads the file (missing means
+ * empty; unreadable is an error), merges, and writes only when the text differs. `cleanup` re-reads
+ * the file and writes it back without dl's tables (no backup), deleting it again when it didn't
+ * exist before and nothing else is left, so the person's own tables and `[models] default` come
+ * back exactly as they were. Nothing changed and nothing of dl's in the file means no cleanup.
+ */
+export async function setGrokModels(path: string, input: GrokModelsInput): Promise<{ error: string } | { cleanup?: () => Promise<void> }> {
+  let existing: string | undefined;
+  try {
+    existing = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { error: `couldn't read ${path}: ${(error as Error).message}` };
+  }
+  const before = existing ?? "";
+  const merged = mergeGrokConfig(before, input);
+  // Tables a crashed run left behind are dl's too: clean them even when the text wouldn't change.
+  const leftovers = withoutDlModels(before).removed > 0;
+  if (merged === before && !leftovers) return {};
+  if (merged !== before) {
+    const problem = await writeGrokConfig(path, merged, { backup: true, existed: existing !== undefined });
+    if (problem) return { error: problem };
+  }
+  const cleanup = async () => {
+    let now: string;
+    try {
+      now = await readFile(path, "utf8");
+    } catch {
+      return;
+    }
+    const restored = withoutDlModels(now).text;
+    if (existing === undefined && restored === "") {
+      await rm(path, { force: true });
+      return;
+    }
+    await writeGrokConfig(path, restored, { backup: false, existed: true });
+  };
+  return { cleanup };
+}
+
+/** What dl grok needs from the shared flow, plus where Grok Build's config is. */
+export interface GrokDeps extends LaunchDeps {
+  /** Grok Build's config file; ~/.grok/config.toml (HOME from the environment) unless replaced. */
+  grokConfig?: string;
+}
+
+/** The launch spec for Grok Build: dl's tables in its config for this run, the key in its environment. */
+export function grokLaunch(deps: GrokDeps = {}): HarnessLaunch {
+  const call = deps.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
+  return {
+    harness: HARNESS,
+    command: "dl grok",
+    product: "Grok Build",
+    sessionPrefix: "dl-grok",
+    missing: `${GROK_INSTALL}\n\n  or on Windows (PowerShell): ${GROK_INSTALL_POWERSHELL}`,
+    binaries: { posix: ["grok"], win32: ["grok.exe", "grok.cmd", "grok"] },
+    prepare: async ({ env, args, origin, key, plan: planPromise }) => {
+      const [models, plan] = await Promise.all([freeTierModels(call, origin, key), planPromise()]);
+      const path = deps.grokConfig ?? grokConfigPath(env);
+      const written = await setGrokModels(path, { origin, models, plan });
+      if ("error" in written) return { error: written.error };
+      return {
+        env: grokEnv(env, key),
+        args: grokArgs(args, models),
+        removed: [],
+        models: grokModelsLine(models, plan),
+        ...(written.cleanup ? { cleanup: written.cleanup, notes: [`Wrote dl's model tables to ${path} for this run; they're removed when dl grok exits.`] } : {}),
+      };
+    },
+  };
+}
+
+/** `dl grok [args...]`: Grok Build on the person's dl plan. */
+export async function grokCommand(args: string[], io: LaunchIO, deps: GrokDeps = {}): Promise<number> {
+  return launchHarness(grokLaunch(deps), args, io, deps);
+}

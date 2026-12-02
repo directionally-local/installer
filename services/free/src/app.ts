@@ -3624,8 +3624,8 @@ async function planModels(c: Ctx, config: FreeConfig, githubId: number, isAdmin:
 }
 
 async function models(c: Ctx): Promise<Response> {
-  // OpenCode's harness key may list them too (dl opencode reads the list to configure it).
-  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "codex"], autopilotKeys: true });
+  // OpenCode's and Grok Build's harness keys may list them too (dl opencode and dl grok read the list to configure themselves).
+  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "codex", "grok"], autopilotKeys: true });
   if (identity instanceof Response) return identity;
   const guarded = await apiGuard(c, identity);
   if (guarded) return guarded;
@@ -3735,17 +3735,18 @@ async function autopilotKeys(c: Ctx, rest: string, method: string): Promise<Resp
 // ─── Other coding agents through dl (`dl claude`, `dl opencode`) ────────────
 
 /**
- * Harness keys: what `dl claude` hands Claude Code and `dl opencode` hands OpenCode (see
- * HARNESS_KEY in account-object.ts).
+ * Harness keys: what `dl claude` hands Claude Code, `dl opencode` OpenCode, `dl pi` Pi, `dl codex`
+ * Codex and `dl grok` Grok Build (see HARNESS_KEY in account-object.ts).
  *
- *   POST   /v1/harness-keys {harness: "claude-code" | "opencode" | "pi" | "codex"}  → 201 {id, key, harness, expiresAt, ttlSeconds, otherHarnessShare}
+ *   POST   /v1/harness-keys {harness: "claude-code" | "opencode" | "pi" | "codex" | "grok"}  → 201 {id, key, harness, expiresAt, ttlSeconds, otherHarnessShare}
  *          (a signed-in access token only: not a server key, not another harness key)
  *   POST   /v1/harness-keys/:id/refresh                → {id, expiresAt}: another HARNESS_KEY_TTL_MS
  *   DELETE /v1/harness-keys/:id                         → {id, revoked: true}
  *
  * Refresh and revoke take the access token or that same harness key, so dl needs the sign-in only
- * to start. A Claude Code key works on /anthropic/v1/messages (and count_tokens), an OpenCode
- * or Pi key on /v1/chat/completions and /v1/models, a Codex key on /v1/responses and /v1/models; all on /v1/events, and nowhere else. 403 harness_not_allowed while `allowOtherHarnesses` is off; 409 harness_key_limit past
+ * to start. A Claude Code key works on /anthropic/v1/messages (and count_tokens), an OpenCode,
+ * Pi or Grok Build key on /v1/chat/completions and /v1/models, a Codex key on /v1/responses and
+ * /v1/models; all on /v1/events, and nowhere else. 403 harness_not_allowed while `allowOtherHarnesses` is off; 409 harness_key_limit past
  * MAX_HARNESS_KEYS running at once.
  */
 async function harnessKeys(c: Ctx, rest: string, method: string): Promise<Response> {
@@ -4199,12 +4200,12 @@ interface TranslatedChat {
 }
 
 /**
- * `POST /v1/chat/completions`: Autopilot's (a sign-in or a server key), and OpenCode's through
- * `dl opencode` (its harness key). OpenCode's refusals are reworded for it (`forHarness`): dl's
- * slash commands are typed in dl.
+ * `POST /v1/chat/completions`: Autopilot's (a sign-in or a server key), and OpenCode's, Pi's and
+ * Grok Build's through `dl opencode`, `dl pi` and `dl grok` (their harness keys). Their refusals
+ * are reworded for them (`forHarness`): dl's slash commands are typed in dl.
  */
 async function chatCompletions(c: Ctx): Promise<Response> {
-  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi"], autopilotKeys: true });
+  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "grok"], autopilotKeys: true });
   if (identity instanceof Response) {
     identity.headers.set("x-dl-quota-resets-at", new Date(weekEnd(c.now())).toISOString());
     return identity;
@@ -4245,6 +4246,7 @@ const HARNESS_FAMILIES: Readonly<Record<Harness, readonly Family[]>> = {
   opencode: FAMILIES,
   pi: FAMILIES,
   codex: FAMILIES,
+  grok: FAMILIES,
 };
 
 async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unknown>; bodyBytes?: number; sessionHint?: string }): Promise<Response> {

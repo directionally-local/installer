@@ -19,6 +19,7 @@ import { claudeCommand } from "./laptop/claude.js";
 import { freeTierModels, opencodeCommand } from "./laptop/opencode.js";
 import { piCommand } from "./laptop/pi.js";
 import { codexCommand } from "./laptop/codex.js";
+import { grokCommand } from "./laptop/grok.js";
 import { conductorCommand, proxyCommand } from "./laptop/proxy.js";
 import { t3Command } from "./laptop/t3.js";
 import { acpCommand, zedCommand } from "./laptop/zed.js";
@@ -104,6 +105,10 @@ On your laptop:
   dl codex [ARGS]         your own Codex CLI on your dl plan, with your dl sign-in; ARGS go to
                           codex as they are. Needs codex installed (npm i -g @openai/codex).
                           Set for this run only (codex -c): ~/.codex/config.toml isn't touched
+  dl grok [ARGS]          your own Grok Build (xAI's grok CLI) on your dl plan, with your dl
+                          sign-in; ARGS go to grok as they are. Needs grok installed. dl's model
+                          tables in ~/.grok/config.toml are written for this run and removed on
+                          exit; your other tables and your default model aren't touched
   dl conductor            Conductor (and Zed, Cline and other desktop apps) on free tokens: starts
                           dl proxy and prints the settings to paste into the app
   dl proxy start|stop|status   a local proxy on 127.0.0.1:4789 that desktop apps use for the free
@@ -282,6 +287,8 @@ export interface MainOptions {
   pi?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl codex`; the real one unless replaced. */
   codex?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
+  /** `dl grok`; the real one unless replaced. */
+  grok?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl api-key`; the real one unless replaced. */
   apiKey?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl t3`; the real one unless replaced. */
@@ -366,6 +373,8 @@ export async function main(
   if (argv[0] === "pi") return (await used("pi"), await (options.pi ?? piCommand)(argv.slice(1), io));
   // `dl codex ARGS`: the same for Codex CLI.
   if (argv[0] === "codex") return (await used("codex"), await (options.codex ?? codexCommand)(argv.slice(1), io));
+  // `dl grok ARGS`: the same for Grok Build.
+  if (argv[0] === "grok") return (await used("grok"), await (options.grok ?? grokCommand)(argv.slice(1), io));
   // `dl autopilot ARGS`: dl's own agent, downloaded the first time; ARGS go to autopilot.
   if (argv[0] === "autopilot") {
     await used(AUTOPILOT_ID);
@@ -1111,6 +1120,7 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
     opencode: options.opencode ?? opencodeCommand,
     pi: options.pi ?? piCommand,
     codex: options.codex ?? codexCommand,
+    grok: options.grok ?? grokCommand,
     t3: options.t3 ?? t3Command,
   };
   const prompter = options.prompter ?? new TtyPrompter({ color: io.color === true });
