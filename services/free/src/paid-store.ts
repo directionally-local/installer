@@ -109,11 +109,12 @@ export function resolveIdentity(sql: Sql, kind: IdentityKind, subject: string, n
 }
 
 /**
- * A new dl.new account: a random free account number, its people row (admitted as "paid", Full,
- * with the verified contact email) and its first identity. Run inside a transaction.
+ * A new dl.new account: a random free account number, its people row (Full, with the verified
+ * contact email) and its first identity. Run inside a transaction. `admittedVia` says how it was
+ * created: "paid" only when a payment did, "web" for the unpaid web/Free sign-ups.
  * Callers record account_created (funnel-events.ts) with their own via.
  */
-export function createPaidAccount(sql: Sql, input: { kind: IdentityKind; subject: string; label: string | null; login: (account: number) => string; email: string; now: number }): number {
+export function createPaidAccount(sql: Sql, input: { kind: IdentityKind; subject: string; label: string | null; login: (account: number) => string; email: string; now: number; admittedVia: "paid" | "web" }): number {
   let account = randomAccountNumber();
   for (let attempt = 0; sql.exec("SELECT 1 FROM people WHERE github_id = ?", account).toArray().length > 0; attempt++) {
     if (attempt > 10) throw new Error("Couldn't find a free account number.");
@@ -121,10 +122,11 @@ export function createPaidAccount(sql: Sql, input: { kind: IdentityKind; subject
   }
   sql.exec(
     `INSERT INTO people (github_id, login, status, admitted_at, admitted_via, level, level_reason, email, email_norm, email_updates, email_at, signup_tokens)
-     VALUES (?, ?, 'active', ?, 'paid', 'full', NULL, ?, ?, 0, ?, 1)`,
+     VALUES (?, ?, 'active', ?, ?, 'full', NULL, ?, ?, 0, ?, 1)`,
     account,
     input.login(account),
     input.now,
+    input.admittedVia,
     input.email.trim(),
     normalizeEmail(input.email),
     input.now,

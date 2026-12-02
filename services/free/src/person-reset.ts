@@ -29,6 +29,9 @@ export function emptyWipe(): StripeWipe {
   return { subscriptionsCanceled: 0, refunds: 0, refundedCents: 0, customersDeleted: 0 };
 }
 
+/** Told about each refund as it goes through, for the funnel (funnel-events.ts). */
+export type RefundedCharge = (refund: { charge: string; amountCents: number }) => Promise<void> | void;
+
 /** Stripe has no such object (any more): nothing left to undo. */
 function missing(error: unknown): boolean {
   return error instanceof StripeError && (error.status === 404 || error.code === "resource_missing" || /no such /i.test(error.message));
@@ -38,7 +41,7 @@ function missing(error: unknown): boolean {
  * Wipes the person's money in Stripe. `done` is filled as it goes, so a caller that catches a
  * StripeError still knows what happened before it. Throws StripeError on a real refusal.
  */
-export async function wipeStripe(fetcher: Fetch, secretKey: string, refs: StripeRefs, done: StripeWipe): Promise<void> {
+export async function wipeStripe(fetcher: Fetch, secretKey: string, refs: StripeRefs, done: StripeWipe, onRefund?: RefundedCharge): Promise<void> {
   const get = (path: string, query: Record<string, unknown> = {}) => stripeRequest(fetcher, secretKey, "GET", path, query);
   const customers = new Set(refs.customers);
   // A payment's customer (a renewal, a top-up), in case nothing else maps it.
@@ -87,7 +90,14 @@ export async function wipeStripe(fetcher: Fetch, secretKey: string, refs: Stripe
           `reset-refund-${charge.id}-${refunded}`,
         );
         done.refunds++;
-        done.refundedCents += typeof refund.amount === "number" ? refund.amount : amount - refunded;
+        const refundedCents = typeof refund.amount === "number" ? refund.amount : amount - refunded;
+        done.refundedCents += refundedCents;
+        // The funnel row is the caller's; a count never fails the reset.
+        try {
+          await onRefund?.({ charge: charge.id, amountCents: refundedCents });
+        } catch {
+          // A lost funnel row is better than a half-reset person.
+        }
       } catch (error) {
         if (error instanceof StripeError && error.code === "charge_already_refunded") continue;
         throw error;

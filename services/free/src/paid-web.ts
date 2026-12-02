@@ -61,6 +61,7 @@ import { capacityFull, freePlanOffer, freePlanOn, freePlanView } from "./free-pl
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, checkoutPromo, createPlanCheckout, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
+import type { FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign } from "./web-signup.js";
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
@@ -332,6 +333,15 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       }
     }
     if (campaign) await countCampaign(c, () => directory(c).countCampaignStep(campaign, "checkout_started", Math.floor(c.now() / DAY_MS)));
+    // The step that gives us abandoned checkouts too: one row per Session, by its id. An account
+    // only when the buyer was signed in (most pick a plan before signing in).
+    await recordFunnel(c, {
+      id: `checkout:${session.id}`,
+      at: c.now(),
+      event: "checkout_started",
+      ...(signedIn !== undefined ? { account: signedIn } : {}),
+      props: { plan, ...(coupon ? { promo: coupon } : {}) },
+    });
     return json({ url: session.url, sessionId: session.id, trial: trial !== undefined });
   } catch (error) {
     if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't start the checkout. Try again in a minute.");
@@ -345,6 +355,15 @@ async function countCampaign(c: Ctx, count: () => Promise<unknown>): Promise<voi
     await count();
   } catch (error) {
     console.error("campaigns: count failed", error instanceof Error ? error.name : "error");
+  }
+}
+
+/** Writes one funnel row (funnel-events.ts); never fails the request or the webhook for it. */
+async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
+  try {
+    await directory(c).funnelEvent(input);
+  } catch (error) {
+    console.error("funnel: write failed", error instanceof Error ? error.name : "error");
   }
 }
 
@@ -495,6 +514,25 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
   await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}) });
   const claimed = await dir.claimPaidCheckout(checkout.sessionId, accountNumber, c.now());
   if (claimed !== "claimed") return apiError(409, "checkout_claimed", "This payment is already linked to another dl.new account. Sign in with that one.");
+  // The funnel rows written before the claim (the Checkout as it started, the payment from its
+  // webhook) had no account yet: the same ids now know theirs. A first payment whose webhook
+  // hasn't come yet is written here too; the webhook's later write keeps one row.
+  await recordFunnel(c, {
+    id: `checkout:${checkout.sessionId}`,
+    at: checkout.paidAt,
+    event: "checkout_started",
+    account: accountNumber,
+    props: { plan: checkout.plan, ...(checkout.promo ? { promo: checkout.promo.coupon } : {}) },
+  });
+  if (!checkout.trial && checkout.amountCents > 0 && checkout.subscriptionId) {
+    await recordFunnel(c, {
+      id: `paid:${checkout.subscriptionId}`,
+      at: checkout.paidAt,
+      event: "paid",
+      account: accountNumber,
+      props: { plan: checkout.plan, amountCents: checkout.amountCents, ...(checkout.promo ? { promo: checkout.promo.coupon } : {}) },
+    });
+  }
   if (checkout.customerId) {
     await dir.mapCustomer(checkout.customerId, accountNumber);
     await person.setCustomer(checkout.customerId);
@@ -675,7 +713,9 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown): Pro
   let created = false;
   if (accountNumber === undefined) {
     if (!checkout) return noAccount(c, identity);
-    const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, now: c.now() });
+    // A card trial's Checkout took no money: its account is an unpaid web sign-up ("web"), and
+    // only a paid Checkout admits as "paid".
+    const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, now: c.now(), via: checkout.trial ? "web" : "paid" });
     accountNumber = made.account;
     created = made.created;
     if (created) {
@@ -1335,6 +1375,9 @@ async function cliStart(c: Ctx): Promise<Response> {
   if (typeof tool !== "string" || !TOOL.test(tool)) return apiError(400, "invalid_request", 'Send {tool?: "claude-code", deviceName?: "<host name>"}.');
   const deviceName = typeof body.deviceName === "string" && DEVICE_NAME.test(body.deviceName.trim()) ? body.deviceName.trim() : null;
   const started = await auth(c).startCliLogin({ tool, deviceName, now: c.now() });
+  // The first step a new install takes: `dl` (or an agent command) asking to sign in. No account
+  // yet: it is known only when the browser approves, so this row has none.
+  await recordFunnel(c, { id: `cli:${started.userCode}`, at: c.now(), event: "cli_started", props: { tool } });
   return json({
     loginId: started.loginId,
     userCode: started.userCode,
@@ -1647,6 +1690,15 @@ async function adminRefund(c: Ctx): Promise<Response> {
       await dir.markRefunded(accountNumber, c.now());
       await dir.mirrorSubscription({ githubId: accountNumber, state: "canceled", periodEnd: null, eventAt: Math.floor(c.now() / 1000) });
     }
+    // The refund itself, recorded after it went through: by the charge it refunded (else the
+    // subscription), so a retried admin call writes nothing more.
+    await recordFunnel(c, {
+      id: `refund:${idOf(refund.charge) ?? subscriptionId}`,
+      at: c.now(),
+      event: "refunded",
+      ...(accountNumber !== undefined ? { account: accountNumber } : {}),
+      props: { amountCents: typeof refund.amount === "number" ? Math.round(refund.amount) : 0 },
+    });
     return json({ refunded: true, amountCents: typeof refund.amount === "number" ? refund.amount : null, refundId: refund.id ?? null, subscriptionCanceled: true });
   } catch (error) {
     if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}`);
@@ -1759,6 +1811,20 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // A card trial (trials.ts) is on the trial budget from now, whoever claims it.
       const { config: trialConfig } = await runtime(c);
       const subscriptionId = idOf(object.subscription);
+      // The subscription's first payment (a trial's $0 Checkout is no payment): one row per
+      // subscription id, so an invoice.paid for the same payment writes nothing more. Before the
+      // claim there is no account yet; the row is still the fact.
+      const paidCents = typeof object.amount_total === "number" ? object.amount_total : 0;
+      if (!trialCheckout && object.payment_status === "paid" && paidCents > 0 && subscriptionId) {
+        const promo = checkoutPromo(object);
+        await recordFunnel(c, {
+          id: `paid:${subscriptionId}`,
+          at: event.created * 1000,
+          event: "paid",
+          ...(row.claimed_by !== null ? { account: row.claimed_by } : {}),
+          props: { plan, amountCents: paidCents, ...(promo ? { promo: promo.coupon } : {}) },
+        });
+      }
       if (trialCheckout && subscriptionId) {
         await dir.recordCardTrial({ subscriptionId, plan, limit: trialCountedLimit("card", trialConfig), startedAt: event.created * 1000, endsAt: event.created * 1000 + trialConfig.cardTrialDays * DAY_MS, ...(row.claimed_by !== null ? { account: row.claimed_by } : {}) });
       }
@@ -1799,6 +1865,18 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       }
       const end = invoicePeriodEnd(object);
       const amount = invoiceAmount(object);
+      // The subscription's first payment, same id as the Checkout's row (a card trial's first
+      // real charge lands here). A renewal keeps the id already written, so it adds nothing.
+      if (amount > 0) {
+        const checkout = await dir.paidCheckoutBySubscription(subscriptionId);
+        await recordFunnel(c, {
+          id: `paid:${subscriptionId}`,
+          at: event.created * 1000,
+          event: "paid",
+          account: owner,
+          props: { ...(tier ? { plan: tier } : {}), amountCents: Math.round(amount), ...(checkout?.promo_coupon ? { promo: checkout.promo_coupon } : {}) },
+        });
+      }
       const applied = await person.applySubscription({ subscriptionId, state: "active", periodEnd: end, eventAt: event.created, paymentFailed: false, ...(tier ? { tier } : {}) });
       // The first money taken (a trial's $0 invoice isn't a payment): it starts the refund window.
       if (amount > 0 && typeof object.id === "string") await person.noteFirstPayment({ invoiceId: object.id, at: event.created * 1000 });
@@ -1831,6 +1909,11 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       const end = periodEnd(object);
       const applied = await account(c, owner).applySubscription({ subscriptionId: object.id, state, periodEnd: end, cancelAtPeriodEnd: object.cancel_at_period_end === true, eventAt: event.created, ...(tier ? { tier } : {}), trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object) });
       if (applied) await dir.mirrorSubscription({ githubId: owner, state, periodEnd: end, eventAt: event.created });
+      // Churn: the subscription ended (cancelled now, or at its period end). One row per
+      // subscription id, however many times Stripe delivers the event.
+      if (applied && event.type === "customer.subscription.deleted") {
+        await recordFunnel(c, { id: `cancel:${object.id}`, at: event.created * 1000, event: "cancelled", account: owner, props: { ...(tier ? { plan: tier } : {}) } });
+      }
       // A card trial over in Stripe (its plan started, or it was canceled) closes here (trials.ts).
       if (applied) await trialFromSubscription(c, owner, object, event.type === "customer.subscription.deleted");
       return applied ? `plan_${state}` : "stale";

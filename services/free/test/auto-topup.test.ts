@@ -116,6 +116,9 @@ describe("the automatic top-up: the first cap hit", () => {
     assert.equal(view.tokenGrants[0].tokens, DEFAULT_TOPUP);
     assert.equal(view.tokenGrants[0].left, DEFAULT_TOPUP - 286);
     assert.ok(Date.parse(view.tokenGrants[0].expiresAt) > service.clock.now + 6 * 86_400_000, "about seven days");
+    // The funnel: one topup_granted row, under the grant's id (a retry adds nothing).
+    const funnel = (await (await service.request("GET", "/admin/funnel?since=0", { token: adminToken })).json()) as any;
+    assert.deepEqual(funnel.events.topup_granted, { count: 1, accounts: 1 });
   });
 });
 
