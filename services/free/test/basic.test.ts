@@ -365,7 +365,7 @@ describe("what each level is told", () => {
     await startBrowserFlow(basic.service.request, { ...belowBar(100, OLD), email: "a@work.example" });
     assert.equal(key(basic.service), "dl-user-email-welcome_basic-100-once");
     assert.match(text(basic.service), /you're on the free tier now\. every week you get free gpt-6 and lots of deepseek/);
-    assert.match(text(basic.service), /discord\.gg/);
+    assert.doesNotMatch(text(basic.service), /discord\.gg/);
     assert.doesNotMatch(text(basic.service), /\$20|year old|365/);
 
     const small = await open({ ...vars, STARTER_WEEKLY_TOKENS: "2000000" });
@@ -378,7 +378,7 @@ describe("what each level is told", () => {
     assert.equal(key(none.service), "dl-user-email-welcome_starter-102-once");
     assert.match(text(none.service), /type \/request inside dl/);
     assert.match(text(none.service), /email contact@directionallylocal\.com with your github username instead/);
-    assert.match(text(none.service), /discord\.gg/);
+    assert.doesNotMatch(text(none.service), /discord\.gg/);
 
     // A batch-flagged sign-up gets the no-tokens welcome even with a Starter allowance.
     const flagged = await open({ ...vars, STARTER_WEEKLY_TOKENS: "2000000" });

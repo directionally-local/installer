@@ -4,7 +4,7 @@ dl gives your coding agent open models (DeepSeek, Kimi) on one flat plan. It's a
 
 On your own server, dl also runs background tasks: each runs in its own [Hotcell](https://github.com/directionally-local/hotcell) sandbox, driven by Autopilot, and comes back as a pull request, even with your laptop closed. On an Nvidia GPU you own, `dl model` sets up an open model, tests it, and connects dl to it; see [On your own GPUs](#on-your-own-gpus).
 
-Where this is going: [the roadmap](docs/ROADMAP.md). Come talk to us on [Discord](https://discord.gg/zeBnJTgcRK).
+Where this is going: [the roadmap](docs/ROADMAP.md).
 
 ## Start on your laptop
 
@@ -751,7 +751,7 @@ DL_AUTOPILOT_SPEC=~/autopilot/autopilot-ai-3.1.0.tgz DL_HOTCELL_SPEC=~/hotcell/h
 
 ## Community
 
-Questions, ideas, or something you built with it: [join the Directionally Local Discord](https://discord.gg/zeBnJTgcRK).
+Questions, ideas, or something you built with it: email nicole.l@directionallylocal.com.
 
 ## License
 
