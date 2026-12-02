@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.61.2](https://github.com/directionally-local/installer/compare/v0.61.1...v0.61.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **laptop:** point Grok Build's session titles at dl's default model (ENG-154) ([#561](https://github.com/directionally-local/installer/issues/561)) ([23d4851](https://github.com/directionally-local/installer/commit/23d4851aed41238d7c517032d1722d290f6aeaf7))
+
 ## [0.61.1](https://github.com/directionally-local/installer/compare/v0.61.0...v0.61.1) (2026-12-02)
 
 
