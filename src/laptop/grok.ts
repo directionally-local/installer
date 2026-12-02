@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
@@ -97,26 +97,37 @@ export function dlModelTables(input: GrokModelsInput): string {
 }
 
 /**
- * `text` without dl's tables: every `[model.dl-…]` table (sub-tables included) and the
- * DL_TABLE_MARKER line directly above it. Every other byte of every other table, including
- * `[models] default`, is left as it was. Trailing blank lines are trimmed and the result ends
- * with exactly one newline when anything remains. `removed` counts the dl tables removed.
+ * `text` without dl's tables: a `[model.dl-…]` table is dl's only when DL_TABLE_MARKER is on
+ * the line directly above its header (dl always writes it there), so a person's own `dl-*` table
+ * with no marker survives byte for byte. A marked table's sub-tables (headers whose name starts
+ * with the marked name plus ".") go with it, as does the marker line. Every other byte of every
+ * other table, including `[models] default`, is left as it was. Trailing blank lines are trimmed
+ * and the result ends with exactly one newline when anything remains. `removed` counts the table
+ * headers removed (parents and sub-tables).
  */
 export function withoutDlModels(text: string): { text: string; removed: number } {
   const lines = text.split("\n");
-  const headers: number[] = [];
+  const headers: Array<{ at: number; name: string }> = [];
   for (let index = 0; index < lines.length; index++) {
-    if (/^\s*\[/.test(lines[index]!)) headers.push(index);
+    const match = /^\s*\[([^\]]+)\]/.exec(lines[index]!);
+    if (match) headers.push({ at: index, name: match[1]!.trim() });
   }
+  const owned = new Set<string>();
+  for (const header of headers) {
+    if (!header.name.startsWith("model.dl-")) continue;
+    if (header.at > 0 && lines[header.at - 1]!.trim() === DL_TABLE_MARKER) owned.add(header.name);
+  }
+  const parents = [...owned];
   const drop = new Set<number>();
   let removed = 0;
   for (let at = 0; at < headers.length; at++) {
-    const start = headers[at]!;
-    if (!/^\s*\[model\.dl-/.test(lines[start]!)) continue;
+    const header = headers[at]!;
+    const isDl = owned.has(header.name) || parents.some((name) => header.name.startsWith(`${name}.`));
+    if (!isDl) continue;
     removed++;
-    const end = headers[at + 1] ?? lines.length;
-    for (let index = start; index < end; index++) drop.add(index);
-    if (start > 0 && lines[start - 1]!.trim() === DL_TABLE_MARKER) drop.add(start - 1);
+    const end = headers[at + 1]?.at ?? lines.length;
+    for (let index = header.at; index < end; index++) drop.add(index);
+    if (header.at > 0 && lines[header.at - 1]!.trim() === DL_TABLE_MARKER) drop.add(header.at - 1);
   }
   const kept = lines.filter((_, index) => !drop.has(index));
   while (kept.length > 0 && kept[kept.length - 1]!.trim() === "") kept.pop();
@@ -196,30 +207,112 @@ export async function writeGrokConfig(path: string, text: string, options: GrokW
   }
 }
 
+/** How setGrokModels identifies this run in the config's run registry. */
+export interface GrokRunOptions {
+  /** The run's id, a folder under `<config dir>/.dl-grok/runs/`; the pid by default. */
+  runId?: string;
+}
+
+/** The folder of run dirs for a config: `<dir>/.dl-grok/runs`. */
+function grokRunsDir(path: string): string {
+  return join(dirname(path), ".dl-grok", "runs");
+}
+
+/** Whether a pid is alive: kill(pid, 0) succeeds, or fails with anything but ESRCH. */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** Removes the run dirs of dead pids (all-digit names), keeping `keep`. Never throws. */
+async function pruneGrokRuns(runsDir: string, keep?: string): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(runsDir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (name === keep || !/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (!Number.isSafeInteger(pid) || pidAlive(pid)) continue;
+    await rm(join(runsDir, name), { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/** The run dirs still in the registry after this run's own dir is gone. */
+async function remainingGrokRuns(runsDir: string): Promise<number> {
+  try {
+    const entries = await readdir(runsDir, { withFileTypes: true });
+    return entries.filter((entry) => entry.isDirectory()).length;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Writes dl's model tables into Grok Build's config for this run. Reads the file (missing means
- * empty; unreadable is an error), merges, and writes only when the text differs. `cleanup` re-reads
- * the file and writes it back without dl's tables (no backup), deleting it again when it didn't
- * exist before and nothing else is left, so the person's own tables and `[models] default` come
- * back exactly as they were. Nothing changed and nothing of dl's in the file means no cleanup.
+ * empty; unreadable is an error), merges, and writes only when the text differs. A run registry
+ * under the config's folder (`<dir>/.dl-grok/runs/<runId>/`) keeps overlapping runs from restoring
+ * the file while another live run still needs dl's tables. `cleanup` removes this run's dir, prunes
+ * dead runs, and only when no run is left re-reads the file and writes it back without dl's tables
+ * (no backup), deleting it again when it didn't exist before and nothing else is left. Nothing
+ * changed and nothing of dl's in the file means no cleanup.
  */
-export async function setGrokModels(path: string, input: GrokModelsInput): Promise<{ error: string } | { cleanup?: () => Promise<void> }> {
+export async function setGrokModels(
+  path: string,
+  input: GrokModelsInput,
+  options: GrokRunOptions = {},
+): Promise<{ error: string } | { cleanup?: () => Promise<void> }> {
+  const runId = options.runId ?? String(process.pid);
+  const runsDir = grokRunsDir(path);
+  const runDir = join(runsDir, runId);
+  // A registry failure must not stop grok: without it, cleanup always restores (the old behavior).
+  let registry = false;
+  try {
+    await mkdir(runDir, { recursive: true });
+    await pruneGrokRuns(runsDir, runId);
+    registry = true;
+  } catch {
+    registry = false;
+  }
+
   let existing: string | undefined;
   try {
     existing = await readFile(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { error: `couldn't read ${path}: ${(error as Error).message}` };
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+      return { error: `couldn't read ${path}: ${(error as Error).message}` };
+    }
   }
   const before = existing ?? "";
   const merged = mergeGrokConfig(before, input);
   // Tables a crashed run left behind are dl's too: clean them even when the text wouldn't change.
   const leftovers = withoutDlModels(before).removed > 0;
-  if (merged === before && !leftovers) return {};
+  if (merged === before && !leftovers) {
+    // No cleanup is returned, so this run's dir must not be left behind.
+    await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+    return {};
+  }
   if (merged !== before) {
     const problem = await writeGrokConfig(path, merged, { backup: true, existed: existing !== undefined });
-    if (problem) return { error: problem };
+    if (problem) {
+      await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+      return { error: problem };
+    }
   }
   const cleanup = async () => {
+    await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+    if (registry) {
+      await pruneGrokRuns(runsDir);
+      // Another live run still needs dl's tables: leave the file alone.
+      if ((await remainingGrokRuns(runsDir)) > 0) return;
+    }
     let now: string;
     try {
       now = await readFile(path, "utf8");

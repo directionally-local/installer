@@ -1,10 +1,11 @@
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { FREE_TIER_MODELS, type FreeTierModel } from "./opencode.js";
 import {
@@ -211,6 +212,57 @@ describe("dl grok", () => {
     assert.ok(run.cleanup, "a crashed run's tables are still cleaned on exit");
     await run.cleanup?.();
     assert.equal(await readFile(path, "utf8"), "");
+  });
+
+  it("keeps dl's tables while another run is live, and restores after the last", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const original = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\n`;
+    await writeFile(path, original);
+    const a = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }, { runId: "a" });
+    if ("error" in a) assert.fail(a.error);
+    const b = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }, { runId: "b" });
+    if ("error" in b) assert.fail(b.error);
+    assert.ok(a.cleanup && b.cleanup, "both runs have a cleanup");
+
+    await a.cleanup?.();
+    assert.match(await readFile(path, "utf8"), /^\[model\.dl-deepseek\]$/m, "a's exit leaves dl's tables for b");
+
+    await b.cleanup?.();
+    assert.equal(await readFile(path, "utf8"), original, "the last exit restores the person's bytes");
+  });
+
+  it("prunes a dead run's registry dir on start", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    // A child that has exited: its pid is provably dead (kill(pid, 0) throws ESRCH).
+    const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await new Promise<void>((resolve) => dead.on("exit", () => resolve()));
+    const stale = join(dir, ".dl-grok", "runs", String(dead.pid!));
+    await mkdir(stale, { recursive: true });
+
+    const run = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }, { runId: "live" });
+    if ("error" in run) assert.fail(run.error);
+    await assert.rejects(stat(stale), { code: "ENOENT" }, "the dead run's dir is gone");
+    await run.cleanup?.();
+  });
+
+  it("keeps a person's own [model.dl-…] table that has no marker above it", async (t) => {
+    const person = `[models]\ndefault = "grok-4.5"\n\n[model.dl-things]\nmodel = "mine"\nbase_url = "https://example.test/v1"\n`;
+    const result = withoutDlModels(person);
+    assert.equal(result.removed, 0);
+    assert.equal(result.text, person, "no marker means not dl's");
+
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(path, person);
+    const run = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }, { runId: "person" });
+    if ("error" in run) assert.fail(run.error);
+    const during = await readFile(path, "utf8");
+    assert.ok(during.startsWith(person), "the person's table is untouched while dl's tables are added");
+    assert.match(during, /^\[model\.dl-deepseek\]$/m);
+    await run.cleanup?.();
+    assert.equal(await readFile(path, "utf8"), person, "and it survives the cleanup byte for byte");
   });
 
   it("leaves the person's model choice alone and adds -m dl-deepseek otherwise", () => {
