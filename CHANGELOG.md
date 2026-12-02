@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.61.1](https://github.com/directionally-local/installer/compare/v0.61.0...v0.61.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **laptop:** keep dl grok's tables safe across concurrent runs (ENG-158) ([#560](https://github.com/directionally-local/installer/issues/560)) ([0c76992](https://github.com/directionally-local/installer/commit/0c769928895675ab8fa8bff5be743e4751a1447e))
+
+
+### Performance Improvements
+
+* **dashboard:** cache the funnel call for 5s and add helper paths once ([#558](https://github.com/directionally-local/installer/issues/558)) ([841ae2f](https://github.com/directionally-local/installer/commit/841ae2f17adde922ef1dec1b87c4b4683552ee6d))
+
 ## [0.61.0](https://github.com/directionally-local/installer/compare/v0.60.0...v0.61.0) (2026-12-02)
 
 
