@@ -38,6 +38,8 @@ export type FreePlanSettingsConfig = {
   freePlanWeeklyUsdCap: number;
   /** A GitHub account at least this many days old gets the Free plan (default 90). */
   freePlanMinAccountAgeDays: number;
+  /** GitHub logins or ids let onto Free without the level/age check (ENG-132); the batch, network, email and domain checks still apply. */
+  freePlanAllowlist: readonly string[];
   /**
    * Top a Free account up automatically when it hits the week's cap, once per account ever
    * (default off). The top-up is the admin's token grant (grant.ts, ENG-95) under a fixed id.
@@ -59,6 +61,7 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   freePlanWeeklyRealTokens: 10_000_000,
   freePlanWeeklyUsdCap: 150,
   freePlanMinAccountAgeDays: 90,
+  freePlanAllowlist: [] as string[],
   autoTopupOn: false,
   autoTopupRealTokens: 50_000_000,
   referralRewardRealTokens: 0,
@@ -70,6 +73,7 @@ export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig
   freePlanWeeklyRealTokens: "FREE_PLAN_WEEKLY_REAL_TOKENS",
   freePlanWeeklyUsdCap: "FREE_PLAN_WEEKLY_USD_CAP",
   freePlanMinAccountAgeDays: "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS",
+  freePlanAllowlist: "FREE_PLAN_ALLOWLIST",
   autoTopupOn: "AUTO_TOPUP",
   autoTopupRealTokens: "AUTO_TOPUP_REAL_TOKENS",
   referralRewardRealTokens: "REFERRAL_REWARD_REAL_TOKENS",
@@ -174,7 +178,7 @@ export function notOnFreeNotice(name: string): string {
   return `${name} isn't on the Free plan. Now using DeepSeek V4.1 Flash.`;
 }
 
-export const FREE_PLAN_NOT_ELIGIBLE_MESSAGE = "This GitHub account can't get the Free plan. Pick a plan at dl.new to start.";
+export const FREE_PLAN_NOT_ELIGIBLE_MESSAGE = "Free needs a GitHub account older than 90 days with some activity on it. Pick a plan at dl.new to start.";
 export const FREE_PLAN_EMAIL_USED_MESSAGE = "This email already has a dl.new account. Sign in with it, or pick a plan at dl.new.";
 
 /** Why a Free plan sign-up was refused: below the bar or too young ("not_eligible"), the email taken ("used"). */

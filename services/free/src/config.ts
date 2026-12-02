@@ -787,6 +787,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     freePlanWeeklyRealTokens: whole(env.FREE_PLAN_WEEKLY_REAL_TOKENS, FREE_PLAN_DEFAULTS.freePlanWeeklyRealTokens, "FREE_PLAN_WEEKLY_REAL_TOKENS"),
     freePlanWeeklyUsdCap: amount(env.FREE_PLAN_WEEKLY_USD_CAP, FREE_PLAN_DEFAULTS.freePlanWeeklyUsdCap, "FREE_PLAN_WEEKLY_USD_CAP"),
     freePlanMinAccountAgeDays: whole(env.FREE_PLAN_MIN_ACCOUNT_AGE_DAYS, FREE_PLAN_DEFAULTS.freePlanMinAccountAgeDays, "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS"),
+    freePlanAllowlist: freePlanAllowlist(env.FREE_PLAN_ALLOWLIST),
     autoTopupOn: flag(env.AUTO_TOPUP, FREE_PLAN_DEFAULTS.autoTopupOn, "AUTO_TOPUP"),
     autoTopupRealTokens: whole(env.AUTO_TOPUP_REAL_TOKENS, FREE_PLAN_DEFAULTS.autoTopupRealTokens, "AUTO_TOPUP_REAL_TOKENS"),
     referralRewardRealTokens: whole(env.REFERRAL_REWARD_REAL_TOKENS, FREE_PLAN_DEFAULTS.referralRewardRealTokens, "REFERRAL_REWARD_REAL_TOKENS"),
@@ -1270,10 +1271,20 @@ function allocatorMode(value: unknown): AllocatorMode {
   throw new ConfigError(`ALLOCATOR must be "on" or "off" (got "${raw}").`);
 }
 
-function moderationAllowlist(value: unknown): readonly string[] {
+/** Comma-separated GitHub logins or ids, trimmed and lowercased; throws a ConfigError naming `name` on a bad entry. */
+function peopleList(value: unknown, name: string): readonly string[] {
   const entries = (text(value) ?? "").split(",").map((entry) => entry.trim()).filter(Boolean);
-  for (const entry of entries) if (!isAllowlistEntry(entry)) throw new ConfigError(`MODERATION_ALLOWLIST must be comma-separated GitHub logins or ids (got "${entry}").`);
+  for (const entry of entries) if (!isAllowlistEntry(entry)) throw new ConfigError(`${name} must be comma-separated GitHub logins or ids (got "${entry}").`);
   return entries.map((entry) => entry.toLowerCase());
+}
+
+function moderationAllowlist(value: unknown): readonly string[] {
+  return peopleList(value, "MODERATION_ALLOWLIST");
+}
+
+/** GitHub logins or ids let onto Free without the level/age check (ENG-132). */
+function freePlanAllowlist(value: unknown): readonly string[] {
+  return peopleList(value, "FREE_PLAN_ALLOWLIST");
 }
 
 function upstream(value: unknown): PrimaryUpstream {

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL, type Service } from "./harness.js";
 import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
@@ -75,7 +75,7 @@ function emailsTo(service: Service, to: string): Array<{ subject: string; text: 
 
 describe("the Free plan: settings, math and copy", () => {
   it("is off by default, with a 10M real-token week, a $150 global cap and a 90-day GitHub age minimum", () => {
-    assert.deepEqual(FREE_PLAN_DEFAULTS, { freePlan: "off", freePlanWeeklyRealTokens: 10_000_000, freePlanWeeklyUsdCap: 150, freePlanMinAccountAgeDays: 90, autoTopupOn: false, autoTopupRealTokens: 50_000_000, referralRewardRealTokens: 0, referralRewardMax: 10 });
+    assert.deepEqual(FREE_PLAN_DEFAULTS, { freePlan: "off", freePlanWeeklyRealTokens: 10_000_000, freePlanWeeklyUsdCap: 150, freePlanMinAccountAgeDays: 90, freePlanAllowlist: [], autoTopupOn: false, autoTopupRealTokens: 50_000_000, referralRewardRealTokens: 0, referralRewardMax: 10 });
     assert.equal(config.freePlan, "off");
     assert.equal(readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", FREE_PLAN: "on" }).freePlan, "on");
     assert.throws(() => readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", FREE_PLAN: "yes" }));
@@ -88,6 +88,8 @@ describe("the Free plan: settings, math and copy", () => {
       ],
     });
     assert.ok("error" in parseSettingsUpdate({ freePlan: true }));
+    assert.deepEqual(parseSettingsUpdate({ freePlanAllowlist: ["Octocat", " 42 "] }), { changes: [{ key: "freePlanAllowlist", value: ["octocat", "42"] }] });
+    assert.ok("error" in parseSettingsUpdate({ freePlanAllowlist: ["not a login!"] }));
   });
 
   it("enforces the real-token week as counted tokens: cached x 0.02 + fresh + output at the plan mix", () => {
@@ -293,6 +295,42 @@ describe("the Free plan: switched on", () => {
     const ok = await github(service, { id: 8020, login: "young", email: "young@example.com", createdAt: "2026-05-01T00:00:00Z" });
     assert.equal(ok.status, 200, await ok.clone().text());
     assert.equal(((await ok.json()) as any).freePlanStarted, true);
+  });
+
+  it("lets an allowlisted GitHub login or id onto Free, and still refuses everyone else (ENG-132)", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on", freePlanAllowlist: ["starteruser", "9012"] });
+    // A 30-day-old account with no repos or contributions is Starter: normally refused.
+    const refused = await github(service, { id: 9013, login: "notlisted", email: "notlisted@example.com", createdAt: "2026-10-17T00:00:00Z" }, "/trial", { trial: true });
+    assert.equal(refused.status, 403);
+    const error = ((await refused.json()) as any).error;
+    assert.equal(error.code, "free_plan_unavailable");
+    assert.equal(error.reason, "not_eligible");
+    assert.equal(error.message, "Free needs a GitHub account older than 90 days with some activity on it. Pick a plan at dl.new to start.");
+    // By login: let in.
+    const byLogin = await github(service, { id: 9010, login: "starteruser", email: "starter@example.com", createdAt: "2026-10-27T00:00:00Z" }, "/trial", { trial: true });
+    assert.equal(byLogin.status, 200, await byLogin.clone().text());
+    assert.equal(((await byLogin.json()) as any).freePlanStarted, true);
+    // By GitHub id: let in too.
+    const byId = await github(service, { id: 9012, login: "someoneelse", email: "someone@example.com", createdAt: "2026-10-27T00:00:00Z" }, "/trial", { trial: true });
+    assert.equal(byId.status, 200, await byId.clone().text());
+  });
+
+  it("still refuses an allowlisted account that is batch-flagged (ENG-132)", async () => {
+    // One account already signed up whose GitHub account was created the same day is a batch (BATCH_SIZE 1, fixed threshold).
+    const service = await world({ BATCH_SIZE: "1", BATCH_DENSITY_FACTOR: "0", NETWORK_SIGNUPS_PER_DAY: "100" });
+    await setConfig(service, { freePlan: "on", freePlanAllowlist: ["before", "batched"] });
+    const day = "2026-11-02T00:00:00Z";
+    // The allowlist alone lets this young starter in; it makes no people row, so no batch yet.
+    const before = await github(service, { id: 9041, login: "before", email: "before@example.com", createdAt: day }, "/trial", { trial: true });
+    assert.equal(before.status, 200, await before.clone().text());
+    const owner = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const invite = await createInvite(service, owner.access_token);
+    await service.signIn({ id: 9040, login: "peer", createdAt: day }, { invite });
+    // Same age and allowlisted as "before", but a creation batch still refuses it.
+    const batched = await github(service, { id: 9042, login: "batched", email: "batched@example.com", createdAt: day }, "/trial", { trial: true });
+    assert.equal(batched.status, 403);
+    assert.equal(((await batched.json()) as any).error.reason, "not_eligible");
   });
 
   it("warns at 80% (in the tool and by email, once a week), refuses at 100% with the upgrade line (email once), and resets on Monday", async () => {
