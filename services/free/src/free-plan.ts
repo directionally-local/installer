@@ -178,7 +178,7 @@ export function notOnFreeNotice(name: string): string {
   return `${name} isn't on the Free plan. Now using DeepSeek V4.1 Flash.`;
 }
 
-export const FREE_PLAN_NOT_ELIGIBLE_MESSAGE = "Free needs a GitHub account older than 90 days with some activity on it. Pick a plan at dl.new to start.";
+export const FREE_PLAN_NOT_ELIGIBLE_MESSAGE = "Free needs a GitHub account older than 90 days. Pick a plan at dl.new to start.";
 export const FREE_PLAN_EMAIL_USED_MESSAGE = "This email already has a dl.new account. Sign in with it, or pick a plan at dl.new.";
 
 /** Why a Free plan sign-up was refused: below the bar or too young ("not_eligible"), the email taken ("used"). */
