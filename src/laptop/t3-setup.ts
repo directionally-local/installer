@@ -7,6 +7,7 @@ import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL } from "./claude.js";
 import { browserSignIn, dlKeyPath, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
 import { freeTierModels } from "./opencode.js";
 import { hasKimi, KIMI_MODEL, planModelName } from "./plan-models.js";
+import { t3Command } from "./t3.js";
 
 /**
  * `dl t3 setup` / `dl t3 remove`: a "dl claude" provider in T3 Code with nothing pasted.
@@ -55,6 +56,8 @@ export const DONE_LINE = `Done. Open T3 Code: new threads start on dl claude · 
 const RESTART_DELAY_MS = 3_000;
 const QUIT_TIMEOUT_MS = 15_000;
 const QUIT_POLL_MS = 500;
+/** How long looking for T3 Code may take before dl says it can't tell. */
+const DETECT_TIMEOUT_MS = 20_000;
 
 export const T3_SETUP_USAGE = `  Usage: dl t3 setup | dl t3 remove
 
@@ -100,6 +103,10 @@ export interface T3SetupDeps {
   /** Runs a program (pgrep, osascript, open) without a shell; execFile unless replaced. */
   run?: (command: string, args: string[]) => Promise<RunResult>;
   sleep?: (ms: number) => Promise<void>;
+  /** How long looking for T3 Code may take before dl says it can't tell; 20 s unless replaced. */
+  detectTimeoutMs?: number;
+  /** `dl t3` with args when the desktop app isn't installed; t3Command unless replaced. */
+  t3?: (args: string[], io: T3SetupIO) => Promise<number>;
   /** A pid's command line, for the restart command; /proc/PID/cmdline unless replaced. */
   commandLine?: (pid: number) => Promise<string | undefined>;
 }
@@ -269,6 +276,23 @@ export function applyRemove(settings: Record<string, unknown>, state?: T3SetupSt
   return { next, changed };
 }
 
+/** `work`, or "timeout" once `ms` has passed. The timer counts, so a hung lookup ends at the cap. */
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | "timeout"> {
+  return new Promise((done, fail) => {
+    const timer = setTimeout(() => done("timeout"), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        done(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        fail(error);
+      },
+    );
+  });
+}
+
 /** Reads T3 Code's settings: {} when there's no file, a message when it isn't a JSON object. */
 async function readSettings(path: string): Promise<{ settings: Record<string, unknown>; exists: boolean } | { problem: string }> {
   let text: string;
@@ -376,6 +400,7 @@ interface Resolved {
   alive: (pid: number) => boolean;
   run: (command: string, args: string[]) => Promise<RunResult>;
   sleep: (ms: number) => Promise<void>;
+  detectTimeoutMs: number;
   commandLine: (pid: number) => Promise<string | undefined>;
 }
 
@@ -389,6 +414,7 @@ function resolve(deps: T3SetupDeps): Resolved {
     alive: deps.pidAlive ?? pidAlive,
     run: deps.run ?? run,
     sleep: deps.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
+    detectTimeoutMs: deps.detectTimeoutMs ?? DETECT_TIMEOUT_MS,
     commandLine: deps.commandLine ?? ((deps.platform ?? process.platform) === "darwin" ? psCommandLine(deps.run ?? run) : procCommandLine),
   };
 }
@@ -441,9 +467,19 @@ async function runningApp(r: Resolved, serverPid?: number): Promise<AppBundle | 
  * 3 s (Ctrl-C cancels), quits it, waits for it to exit, writes, opens it again. A t3 server:
  * prints the command that restarts it with the change and writes nothing (1).
  */
-async function withT3Stopped(io: T3SetupIO, r: Resolved, command: string, write: () => Promise<number>): Promise<number> {
+/** Whether T3 Code is running, and the desktop app when that's what runs it. */
+async function detectRunning(r: Resolved): Promise<{ pid?: number; app?: AppBundle }> {
   const pid = await serverPid(r);
-  const app = await runningApp(r, pid);
+  return { pid, app: await runningApp(r, pid) };
+}
+
+async function withT3Stopped(io: T3SetupIO, r: Resolved, command: string, write: () => Promise<number>): Promise<number> {
+  const found = await withTimeout(detectRunning(r), r.detectTimeoutMs);
+  if (found === "timeout") {
+    io.err(`Couldn't tell whether T3 Code is running (it took over ${r.detectTimeoutMs / 1000}s). Quit T3 Code (Cmd+Q) and run ${command} again.\n`);
+    return 1;
+  }
+  const { pid, app } = found;
   if (!app && pid === undefined) return await write();
 
   if (!app && pid !== undefined) {
@@ -594,5 +630,38 @@ export async function t3RemoveCommand(args: string[], io: T3SetupIO, deps: T3Set
   });
   if (code !== 0) return code;
   io.out(`Done. dl claude is removed from T3 Code (${r.path}).\n`);
+  return 0;
+}
+
+/** Whether the T3 Code desktop app is installed (macOS); `open -Ra` finds it without launching it. */
+async function appInstalled(r: Resolved): Promise<boolean> {
+  return (await r.run("open", ["-Ra", T3_APP])).code === 0;
+}
+
+export const OPEN_DONE_LINE = "T3 Code is open. New threads start on dl claude.";
+
+/**
+ * `dl t3` with no arguments: on a Mac with the T3 Code app, makes sure dl claude is in it (signing
+ * in on the first run, which also starts the app again) and opens it. Anywhere else, or without
+ * the app, it is today's `dl t3`: T3 Code's server through dl, with ARGS passed on to t3.
+ */
+export async function t3OpenCommand(args: string[], io: T3SetupIO, deps: T3SetupDeps = {}): Promise<number> {
+  const r = resolve(deps);
+  io.out("Checking T3 Code…\n");
+  const installed = r.platform === "darwin" ? await withTimeout(appInstalled(r), r.detectTimeoutMs) : false;
+  if (installed === "timeout") {
+    io.err(`Couldn't find the T3 Code app (it took over ${r.detectTimeoutMs / 1000}s). Open it from Applications and run dl t3 again.\n`);
+    return 1;
+  }
+  if (!installed) return await (deps.t3 ?? t3Command)(args, io);
+
+  const code = await t3SetupCommand(args, io, deps);
+  if (code !== 0) return code;
+  const opened = await withTimeout(r.run("open", ["-a", T3_APP]), r.detectTimeoutMs);
+  if (opened === "timeout" || opened.code !== 0) {
+    io.err("Couldn't open T3 Code. Open it from Applications.\n");
+    return 1;
+  }
+  io.out(`${OPEN_DONE_LINE}\n`);
   return 0;
 }

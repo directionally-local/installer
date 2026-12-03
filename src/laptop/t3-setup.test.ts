@@ -6,9 +6,11 @@ import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   DONE_LINE,
+  OPEN_DONE_LINE,
   RESTART_NOTICE,
   bundleOf,
   T3_BUNDLED_CLAUDE_SLUGS,
+  t3OpenCommand,
   t3RemoveCommand,
   t3SetupCommand,
   t3SetupSettingsPath,
@@ -402,3 +404,58 @@ describe("dl t3 setup on the macOS desktop app (found by its server, 3 Dec)", ()
   });
 });
 
+describe("dl t3", () => {
+  it("macOS: adds dl claude the first time and opens the app", async () => {
+    const h = await fakeHome();
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "pgrep") return { code: 1, stdout: "" };
+      return { code: 0, stdout: "" };
+    };
+    const { io, out, err } = capture();
+    assert.equal(await t3OpenCommand([], io, h.deps({ platform: "darwin", run })), 0, err());
+    assert.equal((await json(h.path)).providerInstances["dl-claude"].displayName, "dl claude");
+    assert.deepEqual(h.calls.slice(0, 2), ["open -Ra T3 Code", "pgrep -x T3 Code"]);
+    assert.equal(h.calls.at(-1), "open -a T3 Code");
+    assert.ok(out().startsWith("Checking T3 Code…\n"));
+    assert.ok(out().trimEnd().endsWith(OPEN_DONE_LINE));
+    assert.equal(OPEN_DONE_LINE, "T3 Code is open. New threads start on dl claude.");
+  });
+
+  it("without the app it is today's server launch, ARGS included", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    const passed: string[][] = [];
+    const t3 = async (args: string[]): Promise<number> => (passed.push(args), 7);
+    const { io, out } = capture();
+    assert.equal(await t3OpenCommand([], io, h.deps({ platform: "linux", t3 })), 7);
+    assert.equal(await t3OpenCommand(["serve"], capture().io, h.deps({ platform: "linux", t3 })), 7);
+    assert.deepEqual(passed, [[], ["serve"]]);
+    assert.deepEqual(await json(h.path), { theme: "dark" });
+    assert.ok(out().startsWith("Checking T3 Code…\n"));
+    assert.deepEqual(h.calls, []);
+  });
+
+  it("ends within the cap when nothing answers, instead of sitting silent", async () => {
+    const h = await fakeHome();
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      return new Promise<RunResult>(() => {});
+    };
+    const { io, out, err } = capture();
+    assert.equal(await t3OpenCommand([], io, h.deps({ platform: "darwin", run, detectTimeoutMs: 20 })), 1);
+    assert.match(err(), /Couldn't find the T3 Code app/);
+    assert.ok(out().startsWith("Checking T3 Code…\n"));
+    assert.deepEqual(h.calls, ["open -Ra T3 Code"]);
+  });
+
+  it("setup ends within the cap too when looking for T3 Code hangs", async () => {
+    const h = await fakeHome();
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      return new Promise<RunResult>(() => {});
+    };
+    const { io, err } = capture();
+    assert.equal(await t3SetupCommand([], io, h.deps({ platform: "darwin", run, detectTimeoutMs: 20 })), 1);
+    assert.match(err(), /Couldn't tell whether T3 Code is running/);
+  });
+});
