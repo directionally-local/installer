@@ -13,6 +13,8 @@ curl -fsSL https://dl.new | sh     # or: npm install -g directionallylocal
 dl
 ```
 
+Whichever way you install, the command is `dl`: `npm install -g directionallylocal` gives you `dl` too, so you never type the long name.
+
 `dl` is the router for your own coding agent. There's nothing to set up first: no Docker, no sandbox, no GitHub token.
 
 1. **Sign in.** The first `dl` signs you in (or up) at dl.new in your browser and keeps your `dl_sk_` key on this computer.
