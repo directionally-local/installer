@@ -102,3 +102,56 @@ export function cleanInstall(input: unknown): InstallCount | string {
   }
   return { os, arch, mode, dlVersion, result, failedStep, via };
 }
+
+/**
+ * The website's two funnel steps (ENG-151), sent by dl.new's own pages with navigator.sendBeacon
+ * as text/plain (no preflight): a unique visit, and the install command copied. The browser sends
+ * only a random first-party id (the dl_vid cookie), the page path, the link's utm tags, the
+ * referring host and the hero variant; never a login, email, IP or prompt. Everything is
+ * allowlisted again here before a row is written, and the visitor id only goes into the row's id
+ * (visit:<id>:<utc-day> / copy:<id>:<utc-day>), never into the props.
+ */
+export const VISIT_VARIANTS = ["a", "b", "c", "d"] as const;
+/** A page the beacon runs on: the public marketing pages (never /account, /signin or /claim/<token>). */
+const VISIT_PATH = /^\/(?:pricing|plan|continue|providers|trial|blog\/[a-z0-9][a-z0-9-]{0,80})?$/;
+/** A random first-party cookie value: 8 to 64 letters, digits, "-" or "_" (a UUID fits). */
+const VISITOR_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
+/** A utm tag, the same shape the site's campaign counter keeps: lowercase and plain. */
+const CAMPAIGN_TAG = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const REFERRER_HOST = /^[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?$/;
+
+export interface WebEventInput {
+  /** The dl_vid cookie: random, first-party, used only to de-dupe a person's rows per UTC day. */
+  visitorId: string;
+  path?: string;
+  utm_source?: string;
+  utm_campaign?: string;
+  /** The referring site's hostname (news.ycombinator.com); the page's own host is left out. */
+  referrer?: string;
+  variant?: (typeof VISIT_VARIANTS)[number];
+}
+
+/**
+ * One website funnel event, every field allowlisted, or a reason it was refused. A missing or
+ * malformed visitor id refuses the whole event; a bad optional field is only left out, so the
+ * visit still counts without that tag.
+ */
+export function cleanWebEvent(input: unknown): WebEventInput | string {
+  const raw = object(input);
+  if (!raw) return "Send {visitorId, path?, utm_source?, utm_campaign?, referrer?, variant?}.";
+  if (typeof raw.visitorId !== "string" || !VISITOR_ID.test(raw.visitorId)) return "visitorId is a random id of 8 to 64 letters, digits, - or _.";
+  const event: WebEventInput = { visitorId: raw.visitorId };
+  const value = (name: string) => (typeof raw[name] === "string" ? (raw[name] as string).trim() : "");
+  const path = value("path");
+  if (VISIT_PATH.test(path)) event.path = path;
+  const source = value("utm_source").toLowerCase();
+  if (CAMPAIGN_TAG.test(source)) event.utm_source = source;
+  const campaign = value("utm_campaign").toLowerCase();
+  if (CAMPAIGN_TAG.test(campaign)) event.utm_campaign = campaign;
+  let host = "";
+  try { host = new URL(value("referrer")).hostname.toLowerCase(); } catch { /* no referrer, or not a URL */ }
+  if (host && host !== "dl.new" && host !== "www.dl.new" && REFERRER_HOST.test(host)) event.referrer = host;
+  const variant = value("variant").toLowerCase();
+  if ((VISIT_VARIANTS as readonly string[]).includes(variant)) event.variant = variant as WebEventInput["variant"];
+  return event;
+}

@@ -39,7 +39,7 @@ import { PROVIDER_INQUIRY_MAX_BYTES, parseProviderInquiry, providerInquiriesJson
 import { NO_GITHUB_PATH, noGithubBody, noGithubClickAlert, noGithubJson, noGithubLeadAlert, noGithubSource, parseNoGithubLead } from "./no-github.js";
 import { ACCESS_REQUEST_MAX_BYTES, ACCESS_REQUEST_USAGE, ACCESS_REQUESTS_PER_DAY, parseAccessRequest } from "./access-request.js";
 import { cleanBatch, cleanGpuTelemetry, earlyAccessEmail, type GpuCount } from "./events.js";
-import { cleanDownload, cleanInstall, MAX_TELEMETRY_BYTES } from "./telemetry.js";
+import { cleanDownload, cleanInstall, cleanWebEvent, MAX_TELEMETRY_BYTES } from "./telemetry.js";
 import {
   BLOCKED_MESSAGE,
   DEVICE_TAKEN_MESSAGE,
@@ -277,6 +277,11 @@ const LIMITS = {
   // Cloudflare addresses, so this one is generous; install counts come from people's machines.
   telemetryDownloadIp: perMinute(600),
   telemetryInstallIp: { capacity: 20, perHour: 20 },
+  // The website's beacon (ENG-151): one visit per page load and one copy per button press, from a
+  // browser that may share an office address, so generous; a person's extra sends are a no-op
+  // (de-duped per visitor per UTC day).
+  telemetryVisitIp: perMinute(120),
+  telemetryCopyIp: perMinute(60),
   // A GPU first run sends a handful of counts (detected, prompt, option, result) per machine.
   telemetryGpuIp: { capacity: 60, perHour: 60 },
   // Feedback is an email to the owner: a few at a time is plenty.
@@ -616,6 +621,8 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "GET" && path === "/v1/feedback/reply-address") return feedbackReplyAddress(c);
   if (method === "POST" && path === "/v1/telemetry/download") return telemetry(c, "download");
   if (method === "POST" && path === "/v1/telemetry/install") return telemetry(c, "install");
+  if (method === "POST" && path === "/v1/telemetry/visit") return websiteTelemetry(c, "visit");
+  if (method === "POST" && path === "/v1/telemetry/install-copied") return websiteTelemetry(c, "copy");
   if (method === "POST" && path === "/v1/telemetry/gpu") return telemetry(c, "gpu");
   if (method === "POST" && path === "/v1/telemetry/web") return webTelemetry(c);
   if (method === "POST" && path === "/v1/install-code/exchange") return installCodeExchange(c);
@@ -4162,6 +4169,37 @@ async function telemetry(c: Ctx, kind: "download" | "install" | "gpu"): Promise<
     // report gets its own random id (a retried send counts twice; that is accepted).
     await recordFunnel(c, { id: `install:${crypto.randomUUID()}`, at: c.now(), event: "install_finished", props: { os: count.os, result: count.result } });
   }
+  return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+}
+
+/**
+ * POST /v1/telemetry/visit and POST /v1/telemetry/install-copied (ENG-151): the website's two
+ * funnel steps, one row each in funnel_events. The page sends a random first-party visitor id
+ * (the dl_vid cookie) with the path, the link's utm tags, the referring host and the hero variant;
+ * telemetry.ts keeps only the allowlisted parts. A person counts once per UTC day per step
+ * (visit:<visitorId>:<day>, copy:<visitorId>:<day>), so a reload or a second page load is a no-op.
+ * Anonymous like the other telemetry: no IP (the rate-limit key is a salted hash), no login, no
+ * email, no prompt. The row is written after the response (c.background), never in its path.
+ */
+async function websiteTelemetry(c: Ctx, kind: "visit" | "copy"): Promise<Response> {
+  const day = Math.floor(c.now() / DAY_MS);
+  const ipKey = await hashNetwork(c.config, `telemetry:${day}`, c.ipNet);
+  const retry = await limited(c, `telemetry:${kind}:${ipKey}`, kind === "visit" ? LIMITS.telemetryVisitIp : LIMITS.telemetryCopyIp);
+  if (retry !== undefined) return rateLimited(retry);
+  if (Number(c.request.headers.get("content-length") ?? 0) > MAX_TELEMETRY_BYTES) return apiError(413, "too_large", "A telemetry body is under 1 KB.");
+  const text = await c.request.text();
+  if (text.length > MAX_TELEMETRY_BYTES) return apiError(413, "too_large", "A telemetry body is under 1 KB.");
+  const event = cleanWebEvent(parseJson(text));
+  if (typeof event === "string") return apiError(400, "invalid_request", event);
+  const { visitorId, ...props } = event;
+  const write = recordFunnel(c, {
+    id: `${kind}:${visitorId}:${day}`,
+    at: c.now(),
+    event: kind === "visit" ? "web_visit" : "install_copied",
+    props,
+  });
+  if (c.background) c.background(write);
+  else await write;
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
 
