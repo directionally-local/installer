@@ -763,9 +763,13 @@ Refusals: 400 `invalid_request` (unknown product), 403 `not_invited` / `suspende
 ### Feedback (`POST /v1/feedback`; sign-in optional)
 
 Sends one email to the owner (the `ALERT_EMAIL` binding, from `ALERT_EMAIL_FROM` to
-`ALERT_EMAIL_TO`). **Feedback isn't stored**: the message and the reply address go into that
-email and nowhere else (no rows, no logs). The only state it leaves is the rate-limit buckets:
-the person's GitHub id, and a salted hash of the network, with a token count.
+`ALERT_EMAIL_TO`) and, when `FEEDBACK_EMAIL_TO` is set, also to that address (one email each,
+same from, subject, body and `Reply-To`). **Feedback isn't stored**: the message and the reply
+address go into those emails and nowhere else (no rows, no logs). The only state it leaves is
+the rate-limit buckets: the person's GitHub id, and a salted hash of the network, with a token
+count. `FEEDBACK_EMAIL_TO` is for a second person (customer success): unless it is also a
+verified Email Routing destination, each copy to it counts against the account's Email Service
+daily limit like mail to a user.
 
 ```
 POST /v1/feedback
@@ -790,8 +794,9 @@ POST /v1/feedback
   keys are ignored, a bad value is `400 invalid_request`. A body over 32 KB is `413 too_large`.
 - **Limits.** 10 an hour per network; signed in, also 5 an hour and 20 a day per person
   (`429 rate_limited` with `retryAfter`).
-- `503 feedback_unavailable` when the service has no email binding or `ALERT_EMAIL_TO`; `502
-  feedback_failed` when sending failed.
+- `503 feedback_unavailable` when the service has no email binding or no recipient
+  (`ALERT_EMAIL_TO` and `FEEDBACK_EMAIL_TO` both unset); `502 feedback_failed` when every send
+  failed.
 - **Slack.** With `SLACK_FEEDBACK_WEBHOOK_URL` set, the same feedback is also posted to Slack in
   the background (see [Alerts](#alerts)); email remains the primary channel and the
   message still isn't stored.
@@ -1654,7 +1659,7 @@ nothing a person is shown names a level. The levels stay internal so the setting
 later. A batch-flagged account gets 0 of both budgets.
 
 Env only: `REFERRAL_LINK_BASE` (`https://dl.new/r/`), the offers above, `ALERT_EMAIL_TO`,
-`ALERT_EMAIL_FROM` (`alerts@dl.new`), `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_KIND`,
+`FEEDBACK_EMAIL_TO`, `ALERT_EMAIL_FROM` (`alerts@dl.new`), `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_KIND`,
 `ALERT_TELEGRAM_CHAT_ID`, the prices `LUMINAL_PRICE_INPUT`, `LUMINAL_PRICE_CACHED`,
 `LUMINAL_PRICE_OUTPUT`, `OPENROUTER_PRICE_INPUT`, `OPENROUTER_PRICE_CACHED`,
 `OPENROUTER_PRICE_OUTPUT`, `EMAIL_FROM`, `EMAIL_REPLY_TO`, `USER_EMAILS_TO_ADMINS`, `TRUST_X_FORWARDED_FOR`, and the
