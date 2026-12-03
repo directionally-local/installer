@@ -16,7 +16,8 @@ import { planModelLabel, planModelsLine, planOrder, planProviderName } from "./p
  *  - `OPENCODE_CONFIG_CONTENT`: inline config that OpenCode 1 and 2 both read, merged above the
  *    person's global and project files. It adds a provider "dl" (`@ai-sdk/openai-compatible`,
  *    `baseURL` the service's /v1), lists the free tier's models with their context and output
- *    limits, and makes dl/deepseek/deepseek-v4.1-flash-1017 the model (and for titles). Their own providers and
+ *    limits, capped at OPENCODE_CONTEXT_LIMIT for context, and makes
+ *    dl/deepseek/deepseek-v4.1-flash-1017 the model (and for titles). Their own providers and
  *    settings stay; they can switch to them in /models as usual. It's the OpenCode 1 config shape,
  *    which OpenCode 2 reads unchanged (and maps the package to its built-in compatible runtime).
  *    OpenCode 2's migration guide says the V1 config format remains supported; its schema marks
@@ -88,6 +89,13 @@ export const FREE_TIER_MODELS: readonly FreeTierModel[] = [
 export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017";
 /** The cheap model OpenCode uses for session titles. */
 export const SMALL_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+/**
+ * The context limit dl gives OpenCode for a model, whatever the service advertises. OpenCode only
+ * auto-compacts near a model's context limit, and DeepSeek's window is 1M, so a long session
+ * resends 200K+ tokens every turn: slower, worse answers, more upstream tokens. 256K compacts
+ * around 200K (ENG-155). A model with a smaller window keeps its own.
+ */
+export const OPENCODE_CONTEXT_LIMIT = 262_144;
 
 type Env = Record<string, string | undefined>;
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -123,7 +131,7 @@ export function opencodeConfig(input: { origin: string; models: readonly FreeTie
               tool_call: true,
               attachment: model.vision,
               modalities: { input: model.vision ? ["text", "image"] : ["text"], output: ["text"] },
-              limit: { context: model.contextWindow, output: model.maxOutputTokens },
+              limit: { context: Math.min(model.contextWindow, OPENCODE_CONTEXT_LIMIT), output: model.maxOutputTokens },
             },
           ]),
         ),

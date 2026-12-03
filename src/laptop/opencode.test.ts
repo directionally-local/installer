@@ -9,6 +9,7 @@ import {
   FREE_TIER_MODELS,
   KEY_ENV,
   majorVersion,
+  OPENCODE_CONTEXT_LIMIT,
   OPENCODE_INSTALL,
   opencodeArgs,
   opencodeCommand,
@@ -263,9 +264,16 @@ describe("OpenCode's config for a run", () => {
     assert.ok(provider.name < "A", "OpenCode 1.19.6 sorts providers by name: dl sorts before every letter- or digit-named provider");
     assert.equal(provider.npm, "@ai-sdk/openai-compatible");
     assert.deepEqual(provider.options, { baseURL: `${ORIGIN}/v1`, apiKey: `{env:${KEY_ENV}}`, includeUsage: true });
-    assert.deepEqual(provider.models["gpt-6-luna"], { name: "dl / GPT-6 Luna (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: 1_050_000, output: 128_000 } });
-    assert.deepEqual(provider.models["deepseek/deepseek-v4.1-flash-1017"], { name: "dl / DeepSeek V4.1 Flash (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: 1_048_576, output: 65_536 } });
+    assert.deepEqual(provider.models["gpt-6-luna"], { name: "dl / GPT-6 Luna (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: OPENCODE_CONTEXT_LIMIT, output: 128_000 } });
+    assert.deepEqual(provider.models["deepseek/deepseek-v4.1-flash-1017"], { name: "dl / DeepSeek V4.1 Flash (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: OPENCODE_CONTEXT_LIMIT, output: 65_536 } });
     assert.deepEqual(Object.keys(provider.models), ["gpt-6-luna", "deepseek/deepseek-v4.1-flash-1017"]);
+  });
+
+  it("keeps a model's own context limit when its window is smaller than the cap", () => {
+    const SMALL_WINDOW = { id: "small-window-model", name: "Small", contextWindow: 131_072, maxOutputTokens: 16_384, vision: false };
+    const config = opencodeConfig({ origin: ORIGIN, models: [SMALL_WINDOW] });
+    const provider = (config.provider as Record<string, any>).dl;
+    assert.deepEqual(provider.models["small-window-model"].limit, { context: 131_072, output: 16_384 });
   });
 
   it("names the plan in the provider's models, and never touches the person's own providers", () => {
