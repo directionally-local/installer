@@ -6247,6 +6247,15 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if (!Number.isInteger(days) || days < 1 || days > 30) return apiError(400, "invalid_request", "Use ?days=1 to 30.");
     return json({ days, tools: await directory(c).toolUsage(now - days * DAY_MS) });
   }
+  if (method === "GET" && rest === "prompt-sizes") {
+    // How big requests are per coding agent (harness), from the request log: ?days= (1 to RAW_LOG_KEEP_DAYS,
+    // default 7). Prompt token counts only: no content and no per-person rows; admins are out.
+    const raw = c.url.searchParams.get("days");
+    const days = raw === null ? 7 : Number(raw);
+    if (!Number.isInteger(days) || days < 1 || days > config.rawLogKeepDays) return apiError(400, "invalid_request", `Use ?days=1 to ${config.rawLogKeepDays}.`);
+    const since = now - days * DAY_MS;
+    return json({ days, since: new Date(since).toISOString(), until: new Date(now).toISOString(), harnesses: await directory(c).promptSizes({ since, until: now }) });
+  }
   if (method === "GET" && rest === "uses") {
     // Recent use descriptions: ?days= (1 to 90, default 7), ?risk= (none: all, the default; low:
     // low and high; high), ?githubId=, ?limit= (1 to 1000, default 200). Newest first.
