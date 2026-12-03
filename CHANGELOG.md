@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.62.0](https://github.com/directionally-local/installer/compare/v0.61.2...v0.62.0) (2026-12-03)
+
+
+### Features
+
+* **free:** count website visits and install-command copies in funnel_events (ENG-151) ([#564](https://github.com/directionally-local/installer/issues/564)) ([42bacd8](https://github.com/directionally-local/installer/commit/42bacd8783c69da73f24d35a4848752094b25365))
+
+
+### Bug Fixes
+
+* **free:** name dl.new web and paid sign-ups in the digest (ENG-164) ([#566](https://github.com/directionally-local/installer/issues/566)) ([e7bd700](https://github.com/directionally-local/installer/commit/e7bd700eb024b941c51c74c9be3ce7001dd939d9))
+
 ## [0.61.2](https://github.com/directionally-local/installer/compare/v0.61.1...v0.61.2) (2026-12-02)
 
 
