@@ -6248,11 +6248,12 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ days, tools: await directory(c).toolUsage(now - days * DAY_MS) });
   }
   if (method === "GET" && rest === "prompt-sizes") {
-    // How big requests are per coding agent (harness), from the request log: ?days= (1 to RAW_LOG_KEEP_DAYS,
-    // default 7). Prompt token counts only: no content and no per-person rows; admins are out.
+    // How big requests are per coding agent (harness), from the request log: ?days= (1 to 30, default 7),
+    // so one call never loads the whole log (same cap as /admin/tool-usage). Prompt token counts only:
+    // no content and no per-person rows; admins are out.
     const raw = c.url.searchParams.get("days");
     const days = raw === null ? 7 : Number(raw);
-    if (!Number.isInteger(days) || days < 1 || days > config.rawLogKeepDays) return apiError(400, "invalid_request", `Use ?days=1 to ${config.rawLogKeepDays}.`);
+    if (!Number.isInteger(days) || days < 1 || days > 30) return apiError(400, "invalid_request", "Use ?days=1 to 30.");
     const since = now - days * DAY_MS;
     return json({ days, since: new Date(since).toISOString(), until: new Date(now).toISOString(), harnesses: await directory(c).promptSizes({ since, until: now }) });
   }

@@ -3264,6 +3264,7 @@ export class DirectoryObject extends DurableObject {
   /**
    * GET /admin/prompt-sizes: how big requests are per coding agent (the request row's `harness`), from
    * the request log. Prompt token counts only: no content and no per-person rows; admins are out.
+   * A request row with no harness is Autopilot's (NULL by design); tool keys record `tool:<name>`.
    */
   async promptSizes(input: { since: number; until: number }): Promise<Array<{ harness: string; requests: number; people: number; p50: number | null; p90: number | null; p99: number | null; max: number | null }>> {
     const rows = this.ctx.storage.sql
@@ -3276,7 +3277,7 @@ export class DirectoryObject extends DurableObject {
       .toArray();
     const byHarness = new Map<string, { sizes: number[]; people: Set<number> }>();
     for (const row of rows) {
-      const name = row.harness ?? "unknown";
+      const name = row.harness ?? "autopilot";
       let group = byHarness.get(name);
       if (!group) byHarness.set(name, (group = { sizes: [], people: new Set() }));
       group.sizes.push(row.prompt_tokens);
