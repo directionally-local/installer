@@ -21,7 +21,7 @@
 import type { Prices } from "./config.js";
 
 /** Who serves a model (see providers.ts). OpenRouter stays for the old setting; the free tier doesn't use it. */
-export type Provider = "openai" | "luminal" | "liquid" | "openrelay" | "openrouter";
+export type Provider = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "openrouter";
 
 /**
  * A model's line, as /v1/providers shows it: what the model is, whoever serves it. Not a
@@ -204,6 +204,10 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // live requests 2026-11-26); it reports its cost, these count only when it doesn't. Its
       // context is 384K: a longer prompt goes on to Luminal (a 400 context_length_exceeded).
       { provider: "openrelay", upstreamModel: "openrelay/deepseek-v4.1-flash", creditPrices: { input: 0.035, cached: 0.01, output: 0.33 } },
+      // DeepInfra, second (after Open Relay, before Luminal). OpenAI-compatible; ids from
+      // https://api.deepinfra.com/v1/openai/models on 2026-12-03. Its list prices, USD per
+      // million tokens: a 51% promo may apply, but the list price is the safe upper bound.
+      { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017", creditPrices: { input: 0.2, cached: 0.0059, output: 0.6 } },
     ],
   },
   // Liquid Inference (an exchange: each request goes to the cheapest seller that passes the
@@ -237,6 +241,9 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // (https://openrelay.inc/models/kimi-k3.1-pro, matched against `cost_nano_usd` on live
       // requests 2026-11-26). Its context is 256K: a longer prompt goes on to Liquid.
       { provider: "openrelay", upstreamModel: "openrelay/kimi-k3.1-pro", creditPrices: { input: 0.24, cached: 0.2, output: 7 } },
+      // DeepInfra, second (after Open Relay, before Liquid). Its list prices, USD per million
+      // tokens (a 51% promo may apply; the list price is the safe upper bound).
+      { provider: "deepinfra", upstreamModel: "moonshotai/Kimi-K3.1-Pro", creditPrices: { input: 1.9, cached: 0.19, output: 9.5 } },
     ],
     exchange: {
       // Sellers that declare zero retention. Unverified: the handle is as the research saw it

@@ -199,6 +199,32 @@ export const RUNTIME_SETTINGS = {
    * everyone. 0 (the default): nobody goes to Open Relay first. Kimi's routing doesn't read it.
    */
   "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** DeepInfra "on" or "paused" (the default: nobody is served by it until the owner turns it on). */
+  "providerStatus.deepinfra": { kind: "providerStatus", env: "DEEPINFRA_STATUS" },
+  /** Prepaid DeepInfra credit, USD ($1,000 of promo credit by default). At 80% one alert; at 100% the model's next upstream serves. */
+  "providerCredit.deepinfra": { kind: "amount", env: "DEEPINFRA_CREDIT_USD" },
+  /** The most DeepInfra credit everyone but admins may use a week, USD; past it the next upstream serves until Monday. "none" for no weekly budget. */
+  "providerWeeklyCredit.deepinfra": { kind: "usd", env: "DEEPINFRA_WEEKLY_CREDIT_USD" },
+  /** One person's weekly DeepInfra spend at most, USD, on every plan. "none" for no cap. */
+  "providerPersonWeeklyUsd.deepinfra": { kind: "usd", env: "DEEPINFRA_PERSON_WEEKLY_USD" },
+  /** DeepInfra opt-in (default false: its models are DeepSeek's and Kimi's second upstream, not a pick of their own). */
+  "providerOptIn.deepinfra": { kind: "flag", env: "DEEPINFRA_OPT_IN" },
+  /** Who gets DeepInfra: "all" (the default) or "pro". */
+  "providerPlans.deepinfra": { kind: "providerPlans", env: "DEEPINFRA_PLANS" },
+  /** The DeepInfra models that are on, by id; [] for none. Both are on by default (DeepSeek and Kimi as their second upstream, after Open Relay). */
+  "providerModels.deepinfra": { kind: "models", env: "DEEPINFRA_MODELS" },
+  /** The most of DeepInfra's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
+  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": { kind: "usd", env: "DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
+  /** The most of DeepInfra's weekly budget Kimi K3.1 Pro may use (everyone but admins), USD; past it Liquid serves. "none": no share of its own. */
+  "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": { kind: "usd", env: "DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO" },
+  /**
+   * The share of people, a whole percent 0 to 100, served DeepSeek by DeepInfra first (after Open
+   * Relay, before Luminal). Sticky like Open Relay's split. 0 (the default): nobody goes to
+   * DeepInfra first.
+   */
+  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** The share of people, a whole percent 0 to 100, served Kimi by DeepInfra first (after Open Relay, before Liquid). 0 (the default): nobody. */
+  "firstChoicePercent.deepinfra.kimi-k3.1-pro": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO" },
   /** The speed probes (probes.ts): one tiny request per model every 10 minutes; false stops them. */
   speedProbes: { kind: "flag", env: "SPEED_PROBES" },
   /** Emails to users (user-emails.ts) on or off; they also need the USER_EMAIL binding or RESEND_API_KEY. */

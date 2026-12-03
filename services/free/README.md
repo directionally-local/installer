@@ -70,21 +70,29 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `luminalCreditUsd` and the weekly ones; `providerCredit.openai`, `providerWeeklyCredit.luminal`
   and so on are aliases that change the same values) and their behaviour when credit runs out
   (OpenAI falls back to DeepSeek; Luminal answers 503 `upstream_credit_exhausted`).
-- **Registry providers** (Liquid Inference and Open Relay) have the generic runtime settings, per provider:
+- **Registry providers** (Liquid Inference, Open Relay and DeepInfra) have the generic runtime settings, per provider:
 
-  | setting | Liquid default | Open Relay default | |
-  |---|---|---|---|
-  | `providerStatus.<id>` | `"paused"` | `"paused"` | `"on"` or `"paused"`; a provider serves nothing until it's turned on |
-  | `providerCredit.<id>` | 100 | 200 | prepaid credit, USD; at or past it the provider is out of credit |
-  | `providerWeeklyCredit.<id>` | 25 | 25 | the most everyone but admins may spend a week; `"none"` for no budget |
-  | `providerOptIn.<id>` | `true` | `false` | served only to people who pick its models, never a default or fallback |
-  | `providerPersonWeeklyUsd.<id>` | 0.25 | 0.5 | one person's weekly spend on its models at most: Liquid's while it's opt-in or Pro-only (then it is Pro's weekly Kimi ration), Open Relay's always (its spec has `capsEveryone`). Not GLM 5.3 Flash: its cap is its own (below) |
-  | `providerPlans.<id>` | `"pro"` | `"all"` | `"pro"`: dl Pro subscribers (and admins, for testing) only; `"all"`: every plan |
-  | `providerModels.<id>` | `["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]` | `["z-ai/glm-5.3-flash"]` | the models that are on there (for GLM 5.3 Flash, each upstream separately) |
+  | setting | Liquid default | Open Relay default | DeepInfra default | |
+  |---|---|---|---|---|
+  | `providerStatus.<id>` | `"paused"` | `"paused"` | `"paused"` | `"on"` or `"paused"`; a provider serves nothing until it's turned on |
+  | `providerCredit.<id>` | 100 | 200 | 1000 | prepaid credit, USD; at or past it the provider is out of credit |
+  | `providerWeeklyCredit.<id>` | 25 | 25 | 25 | the most everyone but admins may spend a week; `"none"` for no budget |
+  | `providerOptIn.<id>` | `true` | `false` | `false` | served only to people who pick its models, never a default or fallback |
+  | `providerPersonWeeklyUsd.<id>` | 0.25 | 0.5 | 0.5 | one person's weekly spend on its models at most: Liquid's while it's opt-in or Pro-only (then it is Pro's weekly Kimi ration), Open Relay's and DeepInfra's always (their specs have `capsEveryone`). Not GLM 5.3 Flash: its cap is its own (below) |
+  | `providerPlans.<id>` | `"pro"` | `"all"` | `"all"` | `"pro"`: dl Pro subscribers (and admins, for testing) only; `"all"`: every plan |
+  | `providerModels.<id>` | `["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]` | `["z-ai/glm-5.3-flash"]` | `["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro"]` | the models that are on there (for GLM 5.3 Flash, each upstream separately) |
 
   Each also reads from env (`LIQUID_STATUS`, `LIQUID_CREDIT_USD`, `LIQUID_WEEKLY_CREDIT_USD`,
   `LIQUID_OPT_IN`, `LIQUID_PERSON_WEEKLY_USD`, `LIQUID_PLANS`, `LIQUID_MODELS`; `OPENRELAY_*`
-  for Open Relay).
+  for Open Relay; `DEEPINFRA_STATUS`, `DEEPINFRA_CREDIT_USD`, `DEEPINFRA_WEEKLY_CREDIT_USD`,
+  `DEEPINFRA_OPT_IN`, `DEEPINFRA_PERSON_WEEKLY_USD`, `DEEPINFRA_PLANS`, `DEEPINFRA_MODELS` for
+  DeepInfra), and the key is the `DEEPINFRA_API_KEY` secret.
+- **DeepInfra** is the second first-choice upstream of DeepSeek and Kimi K3.1 Pro, after Open
+  Relay and before the model's own provider (models.ts `firstChoice`; set
+  `firstChoicePercent.deepinfra.<model key>` to send people to it first). It is OpenAI-compatible
+  (`https://api.deepinfra.com/v1/openai`), ships switched off, and its models are listed on by
+  default, so turning `providerStatus.deepinfra` on is enough. Its credit is charged at its list
+  prices (0.20 / 0.0059 / 0.60 per Mtok on DeepSeek, a promo may make the real bill lower).
 - **Kimi is a dl Pro perk** while `providerPlans.liquid` is `"pro"` (the default). The rule is
   per model (`modelPlans`): `providerPlans.<id>` applies to the provider's models that have no
   `plans` of their own, and GLM 5.3 Flash has `plans: "all"`, so it stays free for everyone on

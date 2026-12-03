@@ -32,8 +32,8 @@ import { openRelayRules, shapeOpenRelayRequest, type ShapedRequest } from "./ope
 import type { FreeConfig, Prices } from "./config.js";
 import { DEEPSEEK_MODEL, FREE_MODELS, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
 
-export type ProviderId = "openai" | "luminal" | "liquid" | "openrelay";
-export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "liquid", "openrelay"];
+export type ProviderId = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra";
+export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "liquid", "openrelay", "deepinfra"];
 
 /** How the service talks to it: OpenAI's Responses API, or chat completions. */
 export type ApiStyle = "openai-chat" | "openai-responses";
@@ -88,10 +88,21 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     kind: "registry",
     capsEveryone: true,
   },
+  {
+    id: "deepinfra",
+    name: "DeepInfra",
+    website: "https://deepinfra.com/",
+    // OpenAI-compatible: POST /chat/completions, GET /models (https://deepinfra.com/docs/openai_api).
+    baseUrl: "https://api.deepinfra.com/v1/openai",
+    apiStyle: "openai-chat",
+    keyEnv: "DEEPINFRA_API_KEY",
+    kind: "registry",
+    capsEveryone: true,
+  },
 ];
 
 /** The registry-style providers: the ones with `provider<Setting>.<id>` settings. */
-export type RegistryProviderId = "liquid" | "openrelay";
+export type RegistryProviderId = "liquid" | "openrelay" | "deepinfra";
 
 export function providerSpec(id: ProviderId): ProviderSpec {
   return PROVIDERS.find((provider) => provider.id === id)!;
@@ -173,6 +184,19 @@ export type RegistrySettingsConfig = {
    * get Luminal first. Only while `providerModels.openrelay` lists DeepSeek and Open Relay can serve.
    */
   "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": number;
+  "providerStatus.deepinfra": ProviderStatus;
+  "providerCredit.deepinfra": number;
+  "providerWeeklyCredit.deepinfra": number | undefined;
+  "providerPersonWeeklyUsd.deepinfra": number | undefined;
+  "providerOptIn.deepinfra": boolean;
+  "providerPlans.deepinfra": ProviderPlans;
+  "providerModels.deepinfra": readonly string[];
+  /** The most of DeepInfra's weekly budget one model may use (everyone but admins), USD; undefined: no share of its own. */
+  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": number | undefined;
+  "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": number | undefined;
+  /** The share of people, 0 to 100, served each model by DeepInfra before its own provider (after Open Relay). */
+  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": number;
+  "firstChoicePercent.deepinfra.kimi-k3.1-pro": number;
 };
 
 /**
@@ -185,6 +209,10 @@ export type RegistrySettingsConfig = {
  * every plan, not opt-in; no per-model share of its week until one is set. GLM 5.3 Flash: $0.50 a person a week across both upstreams (about 15M
  * tokens at the ration mix; about 9M if nothing is a cache read). Past it, or past both
  * upstreams' budgets, DeepSeek serves.
+ * DeepInfra: paused until the owner turns it on, $1,000 of promo credit, $25 a week, every plan,
+ * not opt-in, capped a person a week like Open Relay. The second first-choice upstream for
+ * DeepSeek and Kimi, after Open Relay; nobody is sent to it first until a share is set, and both
+ * its models are on by default (unlike Open Relay's, which are off until listed).
  */
 export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerStatus.liquid": "paused",
@@ -219,6 +247,21 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "modelWeeklyCredit.openrelay.kimi-k3.1-pro": undefined,
   // Nobody is sent to Open Relay first until a share is set.
   "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 0,
+  "providerStatus.deepinfra": "paused",
+  "providerCredit.deepinfra": 1000,
+  "providerWeeklyCredit.deepinfra": 25,
+  "providerPersonWeeklyUsd.deepinfra": 0.5,
+  "providerOptIn.deepinfra": false,
+  "providerPlans.deepinfra": "all",
+  // Both models it is the second first-choice upstream for (DeepSeek, Kimi): on by default.
+  "providerModels.deepinfra": providerModels("deepinfra")
+    .filter((model) => model.enabledByDefault !== false)
+    .map((model) => model.id),
+  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": undefined,
+  "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": undefined,
+  // Nobody is sent to DeepInfra first until a share is set.
+  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 0,
+  "firstChoicePercent.deepinfra.kimi-k3.1-pro": 0,
 };
 
 function exchangeDefaults(upstreamModel: string): { allow: readonly string[]; maxPrices: Prices } {
@@ -262,11 +305,11 @@ export function exchangeRules(config: RegistrySettingsConfig, model: FreeModel):
 
 /** Whether a provider has its API key. */
 export function providerKey(config: ProviderKeys, id: ProviderId): string | undefined {
-  return id === "openai" ? config.openaiApiKey : id === "luminal" ? config.luminalApiKey : id === "liquid" ? config.liquidApiKey : config.openrelayApiKey;
+  return id === "openai" ? config.openaiApiKey : id === "luminal" ? config.luminalApiKey : id === "liquid" ? config.liquidApiKey : id === "openrelay" ? config.openrelayApiKey : config.deepinfraApiKey;
 }
 
 /** The config fields that hold the providers' keys. */
-export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "liquidApiKey" | "openrelayApiKey">;
+export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "liquidApiKey" | "openrelayApiKey" | "deepinfraApiKey">;
 
 /** Credit numbers for every provider: used since the start (everyone, probes included), and this week by everyone but admins. */
 export interface ProviderSpend {
