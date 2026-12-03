@@ -1814,7 +1814,9 @@ export class DirectoryObject extends DurableObject {
   async pendingReferralReward(input: { forId: number; max: number }): Promise<{ referrerId: number } | undefined> {
     const sql = this.ctx.storage.sql;
     if (input.max <= 0) return undefined;
-    if (sql.exec("SELECT 1 FROM person_totals WHERE github_id = ?", input.forId).toArray().length > 0) return undefined;
+    // Its first recorded request: the settle writes the request row (and person_totals with it) before
+    // the reward is decided (ENG-142), so "no row yet" became "at most this one request".
+    if ((sql.exec<{ requests: number }>("SELECT requests FROM person_totals WHERE github_id = ?", input.forId).toArray()[0]?.requests ?? 0) > 1) return undefined;
     if (sql.exec("SELECT 1 FROM referral_rewards WHERE referred_id = ?", input.forId).toArray().length > 0) return undefined;
     const row = sql.exec<{ referrer_id: number }>("SELECT referrer_id FROM referrals WHERE referred_id = ? AND outcome = 'ok' AND referrer_id IS NOT NULL", input.forId).toArray()[0];
     if (!row) return undefined;
@@ -1834,7 +1836,7 @@ export class DirectoryObject extends DurableObject {
     let won = false;
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      if (sql.exec("SELECT 1 FROM person_totals WHERE github_id = ?", input.forId).toArray().length > 0) return;
+      if ((sql.exec<{ requests: number }>("SELECT requests FROM person_totals WHERE github_id = ?", input.forId).toArray()[0]?.requests ?? 0) > 1) return;
       const rewards = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM referral_rewards WHERE referrer_id = ?", input.referrerId).toArray()[0]?.n ?? 0;
       if (rewards >= input.max) return;
       won =
