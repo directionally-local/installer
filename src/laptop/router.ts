@@ -43,6 +43,8 @@ export interface AgentHistory {
   used: Record<string, string>;
   /** When the one-time "First tokens served" line was shown (ISO time). */
   firstTokensShown?: string;
+  /** When the first run's setup check passed here (ISO time); the check never runs again. */
+  selfTestDone?: string;
 }
 
 export function agentHistoryPath(env: Env = process.env): string {
@@ -52,10 +54,10 @@ export function agentHistoryPath(env: Env = process.env): string {
 
 export async function readAgentHistory(path: string = agentHistoryPath()): Promise<AgentHistory> {
   try {
-    const value = JSON.parse(await readFile(path, "utf8")) as { version?: unknown; lastUsed?: unknown; used?: unknown; firstTokensShown?: unknown };
+    const value = JSON.parse(await readFile(path, "utf8")) as { version?: unknown; lastUsed?: unknown; used?: unknown; firstTokensShown?: unknown; selfTestDone?: unknown };
     if (value.version !== 1) return { used: {} };
     const used = Object.fromEntries(Object.entries(value.used && typeof value.used === "object" ? value.used as Record<string, unknown> : {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
-    return { ...(typeof value.lastUsed === "string" ? { lastUsed: value.lastUsed } : {}), used, ...(typeof value.firstTokensShown === "string" ? { firstTokensShown: value.firstTokensShown } : {}) };
+    return { ...(typeof value.lastUsed === "string" ? { lastUsed: value.lastUsed } : {}), used, ...(typeof value.firstTokensShown === "string" ? { firstTokensShown: value.firstTokensShown } : {}), ...(typeof value.selfTestDone === "string" ? { selfTestDone: value.selfTestDone } : {}) };
   } catch {
     return { used: {} };
   }
@@ -73,8 +75,14 @@ export async function markFirstTokensShown(path: string = agentHistoryPath(), no
   await writeAgentHistory(path, { ...history, firstTokensShown: now().toISOString() });
 }
 
+/** Marks the first run's setup check as passed on this computer (it never runs again). */
+export async function markSelfTestDone(path: string = agentHistoryPath(), now: () => Date = () => new Date()): Promise<void> {
+  const history = await readAgentHistory(path);
+  await writeAgentHistory(path, { ...history, selfTestDone: now().toISOString() });
+}
+
 async function writeAgentHistory(path: string, history: AgentHistory): Promise<void> {
-  const next = { version: 1, ...(history.lastUsed ? { lastUsed: history.lastUsed } : {}), used: history.used, ...(history.firstTokensShown ? { firstTokensShown: history.firstTokensShown } : {}) };
+  const next = { version: 1, ...(history.lastUsed ? { lastUsed: history.lastUsed } : {}), used: history.used, ...(history.firstTokensShown ? { firstTokensShown: history.firstTokensShown } : {}), ...(history.selfTestDone ? { selfTestDone: history.selfTestDone } : {}) };
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${process.pid}.tmp`;
   await writeFile(temp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
@@ -175,6 +183,13 @@ export interface RouterDeps {
   /** The model ids the key may use (its GET /v1/models), for the by-hand steps; DeepSeek only when not given or unreadable. Never throws. */
   models?: (key: DlKey) => Promise<readonly string[]>;
   /**
+   * The first run's setup check (selftest.ts), after the sign-in and before anything else: the key,
+   * a model, one token and a temp file, one line each. It prints its own lines; `ok: false` stops
+   * dl (1) before any agent opens. Run once per computer (agents.json selfTestDone), never for
+   * `dl -c`, and not with --skip-check. Never throws.
+   */
+  selfTest?: (key: DlKey) => Promise<{ ok: boolean }>;
+  /**
    * The one-time offer of the Claude Code limit note (claude-code-hook.ts offerHookOnFirstRun),
    * after the sign-in and before the picker; told whether Claude Code was found. It decides
    * whether to ask. Esc or Ctrl-C at its question ends dl (130); any other error is ignored.
@@ -186,11 +201,21 @@ export interface RouterDeps {
 const CONTINUE_ARGS: Record<LaunchCommand, string[]> = { claude: ["--continue"], opencode: ["--continue"], pi: ["--continue"], codex: ["resume", "--last"], grok: [], t3: [] };
 
 /** Bare `dl` (and `dl -c`): sign in if needed, then the picker (or the nothing-found screen), then the agent. */
-export async function routerHome(deps: RouterDeps, options: { continue?: boolean } = {}): Promise<number> {
+export async function routerHome(deps: RouterDeps, options: { continue?: boolean; skipCheck?: boolean } = {}): Promise<number> {
   const { io } = deps;
   const c = palette(io.color === true);
+  // Read before the sign-in: whether the first run's setup check already passed here.
+  const before = await readAgentHistory(deps.historyPath);
   const key = await deps.signIn();
   if (!key) return 1;
+  // The first run here proves the setup before any agent opens (ENG-166): the key, a model, one
+  // token and a temp file. A failure names the step and its fix and stops dl; a pass is marked, so
+  // later runs go straight to the picker.
+  if (!options.continue && !options.skipCheck && !before.selfTestDone && deps.selfTest) {
+    const check = await deps.selfTest(key);
+    if (!check.ok) return 1;
+    await markSelfTestDone(deps.historyPath, deps.now).catch(() => undefined);
+  }
   const [found, autopilotInstalled, history] = await Promise.all([
     deps.detect().catch(() => [] as DetectedAgent[]),
     deps.autopilotInstalled().catch(() => false),

@@ -150,6 +150,7 @@ describe("funnel-events: the rows", () => {
       cancelled: null,
       refunded: null,
       free_refused: null,
+      selftest: null, // a branch event (ENG-166): its own count is what's read
     });
   });
 });
