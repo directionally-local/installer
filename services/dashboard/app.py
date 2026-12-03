@@ -90,6 +90,11 @@ def people_cached(since, until):
     return data.people(since, until)
 
 
+@st.cache_data(ttl=10, show_spinner=False)
+def paid_cached(since, until):
+    return data.paid_checkouts(since, until)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def ga_cached():
     return data.ga()
@@ -156,12 +161,14 @@ def dashboard(window, custom):
     fr = funnel_cached(data.floor5s(data.ms(since)), data.floor5s(data.ms(until)))
     w = web_cached(since, until_minute)
     ppl = people_cached(since, until_minute)
+    pay = paid_cached(since, until_minute)
 
     def event(name):
         entry = (fr.get("events") or {}).get(name)
         return None if entry is None else entry.get("count")
 
     new_accounts = len(ppl["people"]) if ppl.get("ok") else None
+    paid_count = len(pay["paid"]) if pay.get("ok") else None
 
     steps = [
         ("Visits", "Page visits", w.get("visits")),
@@ -171,7 +178,7 @@ def dashboard(window, custom):
         ("Key made", "Keys created", event("key_created")),
         ("First request", "First served request", event("first_request")),
         ("Checkout started", "Checkouts opened", event("checkout_started")),
-        ("Paid", "Paid checkouts", event("paid")),
+        ("Paid", "Paid checkouts (Stripe)", paid_count),
     ]
     converted = data.conversion([(name, value) for name, _, value in steps])
 
@@ -188,6 +195,8 @@ def dashboard(window, custom):
             shown = fmt(value)
             if i == 0:
                 body = '<div class="funnel-conv">window start</div>'
+            elif name == "Paid" and since < FUNNEL_LOG_START:
+                body = '<div class="funnel-conv">Stripe payments</div>'
             elif pct is None:
                 body = '<div class="funnel-conv">—</div>'
             else:
@@ -204,8 +213,9 @@ def dashboard(window, custom):
     st.caption(f"Updated {dt.datetime.now(SGT):%H:%M:%S} SGT · {window_note} · auto every 5s")
     if since < FUNNEL_LOG_START:
         st.caption(
-            "New accounts: admin people list. Key, first request, checkout and paid: the funnel event log, "
-            "which starts 2 Dec 14:00 SGT, so those steps count only from then."
+            "New accounts: admin people list. Key, first request and checkout: the funnel event log, "
+            "which starts 2 Dec 14:00 SGT, so those steps count only from then. Paid: Stripe checkout "
+            "records, so payments before then still count."
         )
 
     if not fr.get("ok"):
@@ -251,6 +261,27 @@ def dashboard(window, custom):
         st.caption(
             "Tokens = this week's tokens across the account's model budgets. First request and tool come from the "
             "funnel log, so accounts created before it show —."
+        )
+
+    # --- payments -----------------------------------------------------------
+    st.markdown("#### Payments")
+    if not pay.get("ok"):
+        st.caption(f"Stripe payments unavailable: {pay.get('error')}")
+    elif not pay["paid"]:
+        st.caption("No payments in this window.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "Paid (SGT)": sgt_time(data.ms(p["paidAt"])),
+                    "Account": p["account"],
+                    "Plan": p["plan"].capitalize(),
+                    "Amount": "$%.2f" % (p["amountCents"] / 100),
+                }
+                for p in pay["paid"]
+            ],
+            hide_index=True,
+            width="stretch",
         )
 
     # --- failures -----------------------------------------------------------

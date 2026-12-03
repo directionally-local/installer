@@ -190,3 +190,39 @@ class Floor5sTests(unittest.TestCase):
 
         self.assertEqual(key(t1), key(t2))
         self.assertNotEqual(key(t1), key(t3))
+
+
+class PaymentsInWindowTests(unittest.TestCase):
+    """Stripe checkout rows, as GET /admin/paid/checkouts?status=all returns them."""
+
+    since = dt.datetime(2026, 12, 1, 17, 0, tzinfo=dt.timezone.utc)
+    until = dt.datetime(2026, 12, 3, 12, 0, tzinfo=dt.timezone.utc)
+
+    def rows(self):
+        return [
+            {"amountCents": 350, "paidAt": "2026-12-02T16:14:36.000Z", "claimedBy": "acct_ciwcntnciy", "plan": "starter", "trial": None},
+            {"amountCents": 350, "paidAt": "2026-12-01T21:49:27.000Z", "claimedBy": "acct_4e1xrn", "plan": "starter", "trial": None},
+            {"amountCents": 0, "paidAt": "2026-12-02T10:00:00.000Z", "claimedBy": "acct_free", "plan": "free", "trial": None},
+            {"amountCents": 700, "paidAt": "2026-12-02T11:00:00.000Z", "claimedBy": "acct_trial", "plan": "starter", "trial": True},
+            {"amountCents": 350, "paidAt": None, "claimedBy": "acct_unpaid", "plan": "starter", "trial": None},
+            {"amountCents": 350, "paidAt": "2026-11-30T10:00:00.000Z", "claimedBy": "acct_before", "plan": "starter", "trial": None},
+            {"amountCents": 350, "paidAt": "2026-12-03T15:00:00.000Z", "claimedBy": "acct_after", "plan": "starter", "trial": None},
+            {"amountCents": 350, "paidAt": "not a date", "claimedBy": "acct_bad", "plan": "starter", "trial": None},
+            "not a row",
+        ]
+
+    def test_keeps_only_real_payments_inside_the_window_newest_first(self):
+        paid = data.payments_in_window(self.rows(), self.since, self.until)
+        self.assertEqual([p["account"] for p in paid], ["acct_ciwcntnciy", "acct_4e1xrn"])
+
+    def test_a_payment_before_the_funnel_log_still_counts(self):
+        # 2026-12-01T21:49Z is 2 Dec 05:49 SGT, before the 14:00 SGT funnel log start.
+        paid = data.payments_in_window(self.rows(), self.since, self.until)
+        self.assertIn("acct_4e1xrn", [p["account"] for p in paid])
+
+    def test_bounds_are_inclusive(self):
+        rows = [{"amountCents": 350, "paidAt": "2026-12-01T17:00:00.000Z", "claimedBy": "acct_edge", "plan": "starter"}]
+        self.assertEqual(len(data.payments_in_window(rows, self.since, self.until)), 1)
+
+    def test_empty_is_empty(self):
+        self.assertEqual(data.payments_in_window([], self.since, self.until), [])
