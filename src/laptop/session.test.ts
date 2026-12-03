@@ -895,12 +895,14 @@ describe("dl the first time on a laptop", () => {
   it("bare dl on a laptop is the router: dl -c continues there; dl -- ARGS and -m stay Autopilot's", async () => {
     const dir = join(root, "router");
     await mkdir(dir);
-    const routed: Array<{ continue?: boolean }> = [];
+    const routed: Array<{ continue?: boolean; skipCheck?: boolean }> = [];
     const options = laptop(undefined, { gpuBox: async () => false, router: async (_deps, run) => (routed.push(run ?? {}), 0) });
     assert.equal(await inside(dir, () => main([], capture(), options)), 0);
     assert.equal(await inside(dir, () => main(["-c"], capture(), options)), 0);
     assert.equal(await inside(dir, () => main(["new"], capture(), options)), 0);
-    assert.deepEqual(routed, [{ continue: false }, { continue: true }, {}]);
+    // --skip-check is the router's (the first run's setup check), not Autopilot's.
+    assert.equal(await inside(dir, () => main(["--skip-check"], capture(), options)), 0);
+    assert.deepEqual(routed, [{ continue: false }, { continue: true }, {}, { continue: false, skipCheck: true }]);
     assert.equal(plain.launches.length, 0);
     assert.equal(await inside(dir, () => main(["--", "--verbose"], capture(), options)), 0);
     assert.equal(await inside(dir, () => main(["-m", "kimi-k2"], capture(), options)), 0);

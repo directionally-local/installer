@@ -34,6 +34,7 @@ import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
 import { dashboardCsv, deniedPage, earlyAccessCsv, healthCsv, isCsvTable, isHealthCsvTable, noGithubCsv, signedInPage, signInPage, toolsPage, type SpendView, type ToolsState } from "./dashboard-page.js";
 import { AGENT_PICK_MAX_BYTES, AGENT_PICK_PATH, parseAgentPick, requestAgent } from "./agent-picks.js";
+import { parseSelfTestReport, SELFTEST_MAX_BYTES, SELFTEST_PATH, SELFTEST_PER_HOUR } from "./selftest-report.js";
 import { AGENT_REQUEST_MAX_BYTES, AGENT_REQUEST_PATH, agentRequestEmail, agentRequestsJson, parseAgentRequest, type AgentRequestAccount } from "./agent-request.js";
 import { PROVIDER_INQUIRY_MAX_BYTES, parseProviderInquiry, providerInquiriesJson, providerInquiryEmail } from "./provider-inquiry.js";
 import { NO_GITHUB_PATH, noGithubBody, noGithubClickAlert, noGithubJson, noGithubLeadAlert, noGithubSource, parseNoGithubLead } from "./no-github.js";
@@ -303,6 +304,8 @@ const LIMITS = {
   agentRequestIp: { capacity: 10, perHour: 10 },
   // dl's router picks (agent-picks.ts): one per `dl` run, so a busy person makes a few an hour.
   agentPickPerson: { capacity: 60, perHour: 60 },
+  // dl's first-run setup check (selftest-report.ts): one report per first run, a few retries.
+  selftestPerson: { capacity: SELFTEST_PER_HOUR, perHour: SELFTEST_PER_HOUR },
   // A personal claim page (personal-notice.ts): its token is 256 random bits, so these only keep it cheap.
   claimViewIp: perMinute(30),
   claimIp: { capacity: 10, perHour: 30 },
@@ -628,6 +631,7 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "POST" && path === "/v1/install-code/exchange") return installCodeExchange(c);
   if (method === "POST" && path === AGENT_REQUEST_PATH) return agentRequest(c);
   if (method === "POST" && path === AGENT_PICK_PATH) return agentPick(c);
+  if (method === "POST" && path === SELFTEST_PATH) return selfTestReport(c);
   if (path.startsWith("/v1/cli-login/")) {
     const handled = paidV1(c, path, method);
     if (handled) return handled;
@@ -8093,6 +8097,34 @@ async function agentPick(c: Ctx): Promise<Response> {
   const retry = await limited(c, `agent-pick:gh:${identity.githubId}`, LIMITS.agentPickPerson);
   if (retry !== undefined) return rateLimited(retry);
   await directory(c).recordAgentPick({ githubId: identity.githubId, pick: parsed.value, now: c.now() });
+  return json({ ok: true }, 202);
+}
+
+/**
+ * POST /v1/selftest {result: "pass" | "fail", step?} → 202 {ok: true}: dl's first-run setup
+ * check (selftest-report.ts), reported once so activation can be measured. Needs the dl key (or
+ * any other key or sign-in of the account); spends nothing, so it isn't held to grants or the
+ * tool keys switch. One funnel row per account per UTC day (selftest:<githubId>:<day>), props
+ * {result} and, on a fail, {step}. 20 an hour per account.
+ */
+async function selfTestReport(c: Ctx): Promise<Response> {
+  if (Number(c.request.headers.get("content-length") ?? 0) > SELFTEST_MAX_BYTES) return apiError(413, "too_large", "A selftest body is under 1 KB.");
+  const identity = await authenticate(c, { keys: true, ungrantedKeys: true, toolKeys: true, harness: true });
+  if (identity instanceof Response) return identity;
+  const text = await c.request.text();
+  if (new TextEncoder().encode(text).length > SELFTEST_MAX_BYTES) return apiError(413, "too_large", "A selftest body is under 1 KB.");
+  const parsed = parseSelfTestReport(parseJson(text));
+  if (!parsed.ok) return apiError(400, "invalid_request", parsed.message);
+  const retry = await limited(c, `selftest:gh:${identity.githubId}`, LIMITS.selftestPerson);
+  if (retry !== undefined) return rateLimited(retry);
+  // One row a day: a re-run after a fix lands the same UTC day keeps the first outcome.
+  await recordFunnel(c, {
+    id: `selftest:${identity.githubId}:${Math.floor(c.now() / DAY_MS)}`,
+    at: c.now(),
+    event: "selftest",
+    account: identity.githubId,
+    props: { result: parsed.value.result, ...(parsed.value.step ? { step: parsed.value.step } : {}) },
+  });
   return json({ ok: true }, 202);
 }
 

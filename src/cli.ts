@@ -42,6 +42,7 @@ import { AUTOPILOT_ID, detectAgents, type DetectedAgent } from "./laptop/agent-c
 import { ensureAutopilot } from "./laptop/autopilot-install.js";
 import { browserSignIn, dlKeyOrSignIn, forgetDlKey, maskKey, planName, readDlKey, reportAgentRequest, type AgentRequest, type DlKey } from "./laptop/dl-key.js";
 import { firstTokens } from "./laptop/onboarding.js";
+import { runSelfTest } from "./laptop/selftest.js";
 import { plainStartLines, startLines, startLinesText } from "./laptop/start-lines.js";
 import { notePick, sendAgentPick, type AgentPickReport } from "./laptop/agent-pick.js";
 import { autopilotKeyEnv, autopilotProvider, orderAgents, readAgentHistory, recordAgentUse, routerHome, type RouterDeps } from "./laptop/router.js";
@@ -79,6 +80,8 @@ On your laptop:
                           Autopilot, dl's own agent, is optional: downloaded when you pick it
   dl -c, --continue       this computer: the last agent's latest session in this folder; a server:
                           reopen the latest session started from this folder there
+  dl --skip-check         the first run checks your key, a model, one token and a temp file before
+                          opening an agent; this skips that check
   dl  (on a server)       talk to an agent on the server; it keeps running when you leave.
                           In a GitHub repo, the repository's agent (--no-local-changes: start
                           from the pushed commit, send no patch); anywhere else, a chat
@@ -335,6 +338,8 @@ export interface MainOptions {
   reportAgent?: (request: AgentRequest, key: DlKey) => Promise<unknown>;
   /** The one-time first-tokens line after the first agent run (onboarding.ts firstTokens) unless replaced. */
   firstTokens?: (key: DlKey) => Promise<{ text?: string; done: boolean }>;
+  /** The first run's setup check (selftest.ts runSelfTest) unless replaced; with `detectAgents` replaced (tests) and this not, nothing is checked. */
+  selfTest?: RouterDeps["selfTest"];
   /**
    * The router's one-time offer of the Claude Code limit note (claude-code-hook.ts) unless
    * replaced; with `detectAgents` replaced (tests) and this not, it's never offered.
@@ -462,6 +467,7 @@ export async function main(
         "auth-format": { type: "string" },
         "no-local-changes": { type: "boolean" },
         continue: { type: "boolean", short: "c" },
+        "skip-check": { type: "boolean" },
         "from-claude-code": { type: "boolean" },
         yes: { type: "boolean", short: "y" },
         gpus: { type: "string" },
@@ -644,7 +650,7 @@ export async function main(
               const toAutopilot = passthrough.length > 0 || values.model !== undefined;
               const gpu = terminal && !toAutopilot ? await (options.gpuBox ?? gpuBox)() : false;
               if (terminal && !toAutopilot && !gpu) {
-                return await (options.router ?? routerHome)(routerDeps(options, laptopIO), { continue: values.continue === true });
+                return await (options.router ?? routerHome)(routerDeps(options, laptopIO), { continue: values.continue === true, ...(values["skip-check"] === true ? { skipCheck: true } : {}) });
               }
               // The GPU first run, as before; one line on where the agent picker is once it's done.
               if (gpu === "first-run") io.err(`  ${colors.dim(GPU_FIRST_RUN_HINT)}\n`);
@@ -1158,6 +1164,8 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
     // The scan's beat only at a terminal with colour; tests and pipes get it all at once.
     ...(io.color === true ? { sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) } : {}),
     firstTokens: options.firstTokens ?? ((key) => firstTokens(key)),
+    // The first run's setup check: with the agents found replaced (tests), nothing goes out.
+    selfTest: options.selfTest ?? (options.detectAgents ? () => Promise.resolve({ ok: true }) : (key) => runSelfTest(key, { color: io.color === true })),
     models: options.agentModels ?? (async (key) => (await freeTierModels((url, init) => fetch(url, init), key.baseUrl, key.key)).map((model) => model.id)),
   };
 }

@@ -2506,6 +2506,27 @@ Which coding agent people pick in dl's router, and whether they stay and pay (`s
 - Every chat request (OpenAI, Anthropic and Responses routes; not abandoned reservations) adds to `agent_daily (day, github_id, agent, requests, tokens)`, admins left out. The agent: a harness key's; else dl's `x-dl-harness` hint; else `autopilot` for an access token or server key; else, for an API key, what the User-Agent / `X-Title` names (`autopilot`, `t3`, `claude-code`, `opencode`, `crush`, `cursor`, …), `other` for a library or an unknown client.
 - `GET /admin/agents?days=30` (or `/v1/admin/agents`; admins; `days` 1 to 366) returns `{days, from, agents, cohorts, paying, found}`. Per agent: `firstRunPicks`, `firstPicks`, `pickers`, `picks`, `current` (latest pick), `activeThisWeek` (requests since Monday UTC), `activeInWindow`, `requests`, `tokens`, `payingPrimary` (paying people, subscription active or past due, whose agent with the most tokens in the last 14 days is this one) and `retention` (week 2: a request on days 7 to 13 after signing up, for people who first picked it and signed up in the window). `cohorts`: the same retention by signup week and first pick. `found`: how many people reported what dl found, and per agent how many have it. Admins left out. The admin home shows it as the "Coding agents" card (last 30 days).
 
+## The first-run setup check (selftest)
+
+The router's first run on a computer runs a short check before it opens an agent, so a refused
+key or a dead model shows up as a named step instead of a person's first prompt failing (ENG-166;
+installer `src/laptop/selftest.ts`). Four steps, one line each, about a minute at most: the key is
+accepted (`GET /v1/me`), the key has a model (`GET /v1/models`), one token comes back
+(`POST /v1/chat/completions`, `max_tokens: 1` on the key's default model), and a temp file is
+written and read back. Only when all four pass does dl print "your key works — you're ready";
+otherwise it names the failing step with its fix and exits non-zero. `dl --skip-check` skips it,
+and a pass is remembered on that computer (dl's `agents.json`), so later runs go straight to the
+agent.
+
+dl reports the outcome: `POST /v1/selftest {"result": "pass" | "fail", "step"?}`, `step` one of
+`key|model|token|file` and required on a fail. Auth: the dl key, any other key or an access token;
+it spends nothing, so it isn't held to grants or the tool keys switch. `202 {ok: true}`;
+`400 invalid_request`; `401`; `429` past 20 an hour per account; `413` over 1 KB. Not sent with
+`DL_NO_TELEMETRY`, `DO_NOT_TRACK` or `CI`. One funnel row per account per UTC day (`funnel_events`
+id `selftest:<githubId>:<day>`, so a re-run after a fix lands that day keeps the first outcome),
+with props `{result}` and, on a fail, `{step}`. It is a branch event at the end of the funnel
+(`funnel-events.ts`), not in the path, because not every run makes it.
+
 ## Install counts
 
 Two public endpoints count the top of the funnel, anonymously. No sign-in; each adds one to a

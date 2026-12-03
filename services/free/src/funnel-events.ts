@@ -15,6 +15,11 @@
  * `web_visit` and `install_copied` (ENG-151) are the two website steps. They are anonymous: a
  * browser sends no account, so a row has no `account` and counts only as a row (the same person
  * counts once a UTC day, under visit:<visitorId>:<day> / copy:<visitorId>:<day>).
+ *
+ * `selftest` (ENG-166) is a branch event at the end: dl's first-run setup check reports its
+ * outcome once per account per UTC day with `result` (pass/fail) and, on a fail, the `step`. It is
+ * not in the path because not every run makes it (it is skippable, and a first `dl <agent>` skips
+ * the router altogether), so it never becomes the denominator of the step after it.
  */
 export const FUNNEL_EVENTS = [
   "web_visit",
@@ -32,6 +37,7 @@ export const FUNNEL_EVENTS = [
   "cancelled",
   "refunded",
   "free_refused",
+  "selftest",
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
@@ -40,7 +46,7 @@ export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
  * `variant` are the website steps' (ENG-151): the page, the link's tags, the referring host and
  * the hero variant (?v=a|b|c|d), never anything about the person.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 

@@ -32,7 +32,7 @@ class Recording implements Prompter {
   }
 }
 
-async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"]; claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"] } = {}) {
+async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"]; claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"]; selfTest?: RouterDeps["selfTest"] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "dl-router-"));
   let out = "";
   const launched: Array<[string, string[]]> = [];
@@ -56,6 +56,7 @@ async function world(found: DetectedAgent[], answers: Record<string, string>, op
     now: () => new Date(clock += 1000),
     ...(options.firstTokens ? { firstTokens: options.firstTokens } : {}),
     ...(options.claudeCodeLimitNote ? { claudeCodeLimitNote: options.claudeCodeLimitNote } : {}),
+    ...(options.selfTest ? { selfTest: options.selfTest } : {}),
   };
   return { deps, prompter, launched, autopilot, reports, picks, text: () => out, path: deps.historyPath! };
 }
@@ -404,5 +405,48 @@ describe("bare dl: the Claude Code limit note, offered before the picker", () =>
     const cancelled = await world([CLAUDE], {}, { claudeCodeLimitNote: async () => { throw new PromptCancelled(); } });
     assert.equal(await routerHome(cancelled.deps), 130);
     assert.equal(cancelled.prompter.shown.length, 0);
+  });
+});
+
+describe("bare dl: the first run's setup check (ENG-166)", () => {
+  it("runs once, after the sign-in and before the picker, and remembers a pass", async () => {
+    let runs = 0;
+    const w = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code", [AGAIN_QUESTION]: "" }, { selfTest: async () => (runs++, { ok: true }) });
+    assert.equal(await routerHome(w.deps), 0);
+    assert.equal(runs, 1);
+    assert.ok((await readAgentHistory(w.path)).selfTestDone, "a pass is marked on this computer");
+    // The next run goes straight to the picker.
+    assert.equal(await routerHome(w.deps), 0);
+    assert.equal(runs, 1);
+  });
+
+  it("a failure stops dl before anything opens, and isn't remembered: the next run checks again", async () => {
+    const w = await world([CLAUDE], {}, { selfTest: async () => ({ ok: false }) });
+    assert.equal(await routerHome(w.deps), 1);
+    assert.equal(w.prompter.shown.length, 0, "no picker");
+    assert.deepEqual(w.launched, []);
+    assert.equal((await readAgentHistory(w.path)).selfTestDone, undefined);
+    assert.equal(await routerHome(w.deps), 1);
+  });
+
+  it("--skip-check skips it, and dl -c never runs it", async () => {
+    let runs = 0;
+    const w = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code" }, { selfTest: async () => (runs++, { ok: true }) });
+    assert.equal(await routerHome(w.deps, { skipCheck: true }), 0);
+    assert.equal(runs, 0);
+    assert.equal((await readAgentHistory(w.path)).selfTestDone, undefined, "skipping doesn't mark a pass");
+
+    const again = await world([CLAUDE], {}, { selfTest: async () => (runs++, { ok: true }) });
+    await recordAgentUse("claude-code", again.path);
+    assert.equal(await routerHome(again.deps, { continue: true }), 0);
+    assert.deepEqual(again.launched, [["claude", ["--continue"]]]);
+    assert.equal(runs, 0);
+  });
+
+  it("isn't run when there's no key yet (the sign-in says why) or when nothing provides it", async () => {
+    const signedOut = await world([CLAUDE], {}, { signedIn: false, selfTest: async () => assert.fail("not run") });
+    assert.equal(await routerHome(signedOut.deps), 1);
+    const bare = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code" });
+    assert.equal(await routerHome(bare.deps), 0);
   });
 });
