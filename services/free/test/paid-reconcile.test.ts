@@ -1,19 +1,22 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { reconcilePayments, stripePaidCheckout } from "../src/paid-reconcile.js";
+import { RECONCILE_SINCE_MS, reconcilePayments, stripePaidCheckout } from "../src/paid-reconcile.js";
 
 /** A paid_checkouts row as the store keeps it (only the columns the reconcile reads). */
-function row(sessionId: string, amountCents = 350, trial = 0) {
-  return { session_id: sessionId, amount_cents: amountCents, trial } as any;
+function row(sessionId: string, amountCents = 350, trial = 0, paidAt = RECONCILE_SINCE_MS + 60_000) {
+  return { session_id: sessionId, amount_cents: amountCents, trial, paid_at: paidAt } as any;
 }
 
-const paidSession = (id: string, amount = 350) => ({
+const AFTER_LAUNCH = Math.floor(RECONCILE_SINCE_MS / 1000) + 3600;
+const BEFORE_LAUNCH = Math.floor(RECONCILE_SINCE_MS / 1000) - 3600;
+
+const paidSession = (id: string, amount = 350, created = AFTER_LAUNCH) => ({
   id,
   mode: "subscription",
   status: "complete",
   payment_status: "paid",
   amount_total: amount,
-  created: 1764700000,
+  created,
   metadata: { product: "plan", plan: "starter" },
   customer_details: { email: "buyer@example.com" },
 });
@@ -24,7 +27,7 @@ describe("stripePaidCheckout", () => {
     assert.equal(out?.sessionId, "cs_1");
     assert.equal(out?.amountCents, 350);
     assert.equal(out?.plan, "starter");
-    assert.equal(out?.paidAt, new Date(1764700000 * 1000).toISOString());
+    assert.equal(out?.paidAt, new Date(AFTER_LAUNCH * 1000).toISOString());
   });
 
   it("leaves out a card trial, an unpaid checkout and other products", () => {
@@ -58,5 +61,12 @@ describe("reconcilePayments", () => {
     assert.equal(out.recorded, 2, "the $0 trial row is not a payment");
     assert.equal(out.ok, false);
     assert.deepEqual(out.extra, ["cs_old"]);
+  });
+
+  it("starts at launch, so pre-launch test purchases are not a permanent mismatch", () => {
+    // Sina's own 29 Nov test checkouts: in Stripe, never in paid_checkouts (and reset since).
+    const out = reconcilePayments([row("cs_1")], [stripePaidCheckout(paidSession("cs_1"))!, stripePaidCheckout(paidSession("cs_test", 1000, BEFORE_LAUNCH))!]);
+    assert.equal(out.ok, true);
+    assert.equal(out.stripePaid, 1);
   });
 });

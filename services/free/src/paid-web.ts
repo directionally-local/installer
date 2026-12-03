@@ -53,7 +53,7 @@ import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription } from "./stripe.js";
 import { claimable, type CheckoutPromo, type PaidCheckoutRow, type UsageRow } from "./paid-store.js";
-import { reconcilePayments, stripePaidCheckout, type StripePaidCheckout } from "./paid-reconcile.js";
+import { RECONCILE_SINCE_MS, reconcilePayments, stripePaidCheckout, type StripePaidCheckout } from "./paid-reconcile.js";
 import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from "./paid-auth.js";
 import { normalizeUserCode } from "./codes.js";
 import { normalizeReferralCode } from "./referrals.js";
@@ -1621,7 +1621,7 @@ async function paidReconcile(c: Ctx): Promise<Response> {
   let startingAfter: string | undefined;
   try {
     for (let page = 0; page < 20; page++) {
-      const query: Record<string, unknown> = { limit: 100 };
+      const query: Record<string, unknown> = { limit: 100, "created[gte]": Math.floor(RECONCILE_SINCE_MS / 1000) };
       if (startingAfter) query.starting_after = startingAfter;
       const listing = await stripeRequest(c.fetch, c.config.stripe.secretKey!, "GET", "/v1/checkout/sessions", query);
       const data = Array.isArray(listing.data) ? (listing.data as Record<string, any>[]) : [];
