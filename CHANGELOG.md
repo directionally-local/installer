@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.64.1](https://github.com/directionally-local/installer/compare/v0.64.0...v0.64.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **laptop:** dl t3 setup finds the macOS desktop app by its server (ENG-179) ([#579](https://github.com/directionally-local/installer/issues/579)) ([f6d716d](https://github.com/directionally-local/installer/commit/f6d716df948a127fb0a4bb0630aa24ff4ab5b4b3))
+
 ## [0.64.0](https://github.com/directionally-local/installer/compare/v0.63.0...v0.64.0) (2026-12-03)
 
 
