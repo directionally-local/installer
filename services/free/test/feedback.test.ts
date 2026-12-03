@@ -162,6 +162,32 @@ describe("POST /v1/feedback, anonymous", () => {
   });
 });
 
+describe("POST /v1/feedback, FEEDBACK_EMAIL_TO", () => {
+  it("also emails the extra address: one email each, same subject and Reply-To", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com" });
+    const response = await send(s, { message: "hi", email: "someone@example.com" });
+    assert.equal(response.status, 200);
+    assert.deepEqual(mails(s).map((m) => m.to), ["owner@example.com", "team@example.com"]);
+    const [owner, extra] = mails(s).map((m) => decodeEmail(m.raw));
+    assert.equal(owner!.headers["subject"], extra!.headers["subject"]);
+    assert.equal(owner!.headers["reply-to"], "<someone@example.com>");
+    assert.equal(extra!.headers["reply-to"], "<someone@example.com>");
+  });
+
+  it("sends one email when both vars name the same address", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "owner@example.com" });
+    assert.equal((await send(s, { message: "hi" })).status, 200);
+    assert.deepEqual(mails(s).map((m) => m.to), ["owner@example.com"]);
+  });
+
+  it("still sends to the extra address when ALERT_EMAIL_TO is empty", async () => {
+    const s = await service({ ALERT_EMAIL_TO: "", FEEDBACK_EMAIL_TO: "team@example.com" });
+    const response = await send(s, { message: "hi" });
+    assert.equal(response.status, 200);
+    assert.deepEqual(mails(s).map((m) => m.to), ["team@example.com"]);
+  });
+});
+
 describe("POST /v1/feedback, validation", () => {
   it("rejects header injection in the email", async () => {
     const s = await service();

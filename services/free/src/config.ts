@@ -202,6 +202,8 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   alertWebhookKind: AlertKind;
   /** Where alert email goes (ALERT_EMAIL_TO); needs the ALERT_EMAIL send_email binding. */
   alertEmailTo: string | undefined;
+  /** An extra address feedback email also goes to (FEEDBACK_EMAIL_TO); ALERT_EMAIL_TO always gets it. */
+  feedbackEmailTo: string | undefined;
   /** The alert email's sender (ALERT_EMAIL_FROM), on a zone with Email Routing on. */
   alertEmailFrom: string;
   /** Telegram's chat id (ALERT_TELEGRAM_CHAT_ID), unless the URL carries `chat_id`. */
@@ -729,6 +731,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     alertWebhookKind: alertKind(env.ALERT_WEBHOOK_KIND),
     alertTelegramChatId: text(env.ALERT_TELEGRAM_CHAT_ID),
     alertEmailTo: emailAddress(env.ALERT_EMAIL_TO, "ALERT_EMAIL_TO"),
+    feedbackEmailTo: emailAddress(env.FEEDBACK_EMAIL_TO, "FEEDBACK_EMAIL_TO"),
     alertEmailFrom: emailAddress(env.ALERT_EMAIL_FROM, "ALERT_EMAIL_FROM") ?? DEFAULTS.alertEmailFrom,
     stripe: {
       secretKey: text(env.STRIPE_SECRET_KEY),

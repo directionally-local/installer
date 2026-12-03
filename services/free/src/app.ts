@@ -4052,8 +4052,9 @@ async function accessRequest(c: Ctx, method: string): Promise<Response> {
 
 /**
  * POST /v1/feedback {message, email?, client?} → {ok: true, replyTo}: one email to the owner
- * (ALERT_EMAIL to ALERT_EMAIL_TO), Reply-To the person when an address is known: the one they
- * gave, else their public GitHub email. Sign-in is optional; a bearer that is sent must be
+ * (ALERT_EMAIL to ALERT_EMAIL_TO, and to FEEDBACK_EMAIL_TO when set), Reply-To the person when
+ * an address is known: the one they gave, else their public GitHub email. Sign-in is optional;
+ * a bearer that is sent must be
  * valid (401 otherwise, so the client can refresh). Nothing is stored: not the message, not the
  * address. Limits: 10 an hour per network; signed in, also 5 an hour and 20 a day per person.
  */
@@ -4076,9 +4077,11 @@ async function feedback(c: Ctx): Promise<Response> {
   if (!body || typeof body !== "object" || Array.isArray(body)) return apiError(400, "invalid_request", "Send {message, email?, client?} as JSON.");
   const parsed = parseFeedback(body as Record<string, unknown>);
   if (!parsed.ok) return apiError(400, parsed.code, parsed.message);
-  const { alertEmailTo, alertEmailFrom } = c.config;
+  const { alertEmailTo, alertEmailFrom, feedbackEmailTo } = c.config;
   const binding = c.env.ALERT_EMAIL;
-  if (!binding || !alertEmailTo) return apiError(503, "feedback_unavailable", "Feedback can't be sent from this service right now.");
+  // ALERT_EMAIL_TO always gets it; FEEDBACK_EMAIL_TO too when set. A Set drops a repeat.
+  const recipients = [...new Set([alertEmailTo, feedbackEmailTo].filter((to): to is string => to !== undefined))];
+  if (!binding || recipients.length === 0) return apiError(503, "feedback_unavailable", "Feedback can't be sent from this service right now.");
 
   // The network's key is a salted hash, so the address isn't kept even in the rate limiter.
   const net = await hashNetwork(c.config, "feedback", c.ipNet);
@@ -4098,21 +4101,25 @@ async function feedback(c: Ctx): Promise<Response> {
   const looked = email === undefined && sender ? await publicGithubEmail(sender.login, c.fetch, at) : null;
   const replyTo = email ?? looked;
   const mail = feedbackEmail({ message, sender, replyTo, replySource: email ? "given" : looked ? "github" : undefined, client, at });
-  try {
-    await sendEmail(binding, {
-      from: alertEmailFrom,
-      to: alertEmailTo,
-      fromName: "dl feedback",
-      subject: mail.subject,
-      body: mail.body,
-      now: at,
-      ...(replyTo ? { replyTo } : {}),
-    });
-  } catch (error) {
-    // The error only: never the message or the address.
-    console.error("feedback email failed", error instanceof Error ? error.name : "error");
-    return apiError(502, "feedback_failed", "The feedback couldn't be sent. Try again in a minute.");
+  let sent = 0;
+  for (const to of recipients) {
+    try {
+      await sendEmail(binding, {
+        from: alertEmailFrom,
+        to,
+        fromName: "dl feedback",
+        subject: mail.subject,
+        body: mail.body,
+        now: at,
+        ...(replyTo ? { replyTo } : {}),
+      });
+      sent++;
+    } catch (error) {
+      // The error only: never the message or the address.
+      console.error("feedback email failed", error instanceof Error ? error.name : "error");
+    }
   }
+  if (sent === 0) return apiError(502, "feedback_failed", "The feedback couldn't be sent. Try again in a minute.");
   queueSlackFeedback(c, { kind: "feedback", at, message, sender, client, replyTo });
   // A count for the admin home; the email went, so a failure here doesn't fail the request.
   await directory(c)
