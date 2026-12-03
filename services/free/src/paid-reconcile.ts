@@ -6,6 +6,14 @@
 
 import type { PaidCheckoutRow } from "./paid-store.js";
 
+/**
+ * When the cross-check starts: dl's launch (1 Dec 2026 17:00 UTC), the same instant the dashboard
+ * and the funnel count from. Checkouts before it are Sina's own test purchases against the plans
+ * while they were being built, and accounts reset after them took their rows with them; counting
+ * them would show a permanent, meaningless mismatch.
+ */
+export const RECONCILE_SINCE_MS = Date.UTC(2026, 11, 1, 17, 0, 0);
+
 /** A Stripe plan Checkout that took money, as the reconcile sees it. */
 export interface StripePaidCheckout {
   sessionId: string;
@@ -29,12 +37,13 @@ export function stripePaidCheckout(session: Record<string, any>): StripePaidChec
   };
 }
 
-/** Stripe's paid plan Checkouts against the recorded rows. `missing` is money Stripe took that paid_checkouts doesn't know about. */
-export function reconcilePayments(recorded: PaidCheckoutRow[], stripe: StripePaidCheckout[]) {
-  const paidRows = recorded.filter((row) => row.amount_cents > 0 && row.trial !== 1);
+/** Stripe's paid plan Checkouts against the recorded rows, both from `sinceMs`. `missing` is money Stripe took that paid_checkouts doesn't know about. */
+export function reconcilePayments(recorded: PaidCheckoutRow[], stripe: StripePaidCheckout[], sinceMs: number = RECONCILE_SINCE_MS) {
+  const paidRows = recorded.filter((row) => row.amount_cents > 0 && row.trial !== 1 && row.paid_at >= sinceMs);
+  const stripePaid = stripe.filter((session) => Date.parse(session.paidAt) >= sinceMs);
   const recordedIds = new Set(paidRows.map((row) => row.session_id));
-  const stripeIds = new Set(stripe.map((session) => session.sessionId));
-  const missing = stripe.filter((session) => !recordedIds.has(session.sessionId));
+  const stripeIds = new Set(stripePaid.map((session) => session.sessionId));
+  const missing = stripePaid.filter((session) => !recordedIds.has(session.sessionId));
   const extra = paidRows.filter((row) => !stripeIds.has(row.session_id)).map((row) => row.session_id);
-  return { ok: missing.length === 0 && extra.length === 0, stripePaid: stripe.length, recorded: paidRows.length, missing, extra };
+  return { ok: missing.length === 0 && extra.length === 0, since: new Date(sinceMs).toISOString(), stripePaid: stripePaid.length, recorded: paidRows.length, missing, extra };
 }
