@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.63.0](https://github.com/directionally-local/installer/compare/v0.62.0...v0.63.0) (2026-12-03)
+
+
+### Features
+
+* **dashboard:** cross-check payments against Stripe (ENG-178) ([#570](https://github.com/directionally-local/installer/issues/570)) ([8202e63](https://github.com/directionally-local/installer/commit/8202e638902b83a0a6b3704ddc6b1fe5cfcb4a05))
+* **free:** also email feedback to FEEDBACK_EMAIL_TO (ENG-196) ([#573](https://github.com/directionally-local/installer/issues/573)) ([badbe69](https://github.com/directionally-local/installer/commit/badbe69a6aa9013929052cd822cfcb42b35575bb))
+* **free:** weekly actives with blocked accounts left out, alongside all accounts ([#567](https://github.com/directionally-local/installer/issues/567)) ([5595318](https://github.com/directionally-local/installer/commit/559531810167273a22e55a10d9d1c1e420796a8f))
+* **laptop:** dl t3 setup puts dl.new in T3 Code's settings (ENG-179) ([#572](https://github.com/directionally-local/installer/issues/572)) ([f7a3f8e](https://github.com/directionally-local/installer/commit/f7a3f8e76732f6a46be0e6e2a9f9fb2f788b3461))
+
+
+### Bug Fixes
+
+* **dashboard:** count paid from Stripe, not the funnel log (ENG-165) ([#568](https://github.com/directionally-local/installer/issues/568)) ([2d08a67](https://github.com/directionally-local/installer/commit/2d08a674c6215705572b241aa3fd287526a507aa))
+* **dashboard:** reconcile payments from launch, not before (ENG-178) ([#571](https://github.com/directionally-local/installer/issues/571)) ([545ea81](https://github.com/directionally-local/installer/commit/545ea812eda42917f8c061caeec41423c6e1287d))
+
 ## [0.62.0](https://github.com/directionally-local/installer/compare/v0.61.2...v0.62.0) (2026-12-03)
 
 
