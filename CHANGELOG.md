@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.66.0](https://github.com/directionally-local/installer/compare/v0.65.0...v0.66.0) (2026-12-03)
+
+
+### Features
+
+* **free:** count web sign-in refusals by reason (ENG-134) ([#585](https://github.com/directionally-local/installer/issues/585)) ([bcd9b1d](https://github.com/directionally-local/installer/commit/bcd9b1dd9bef2252b1d07e67e352fb063df78b20))
+* **free:** DeepInfra as the second upstream for DeepSeek and Kimi (ENG-197) ([#577](https://github.com/directionally-local/installer/issues/577)) ([3b13c16](https://github.com/directionally-local/installer/commit/3b13c16f77c4586ab25814b9ebf1876319541968))
+* **laptop:** compact OpenCode sooner with a 256K context limit (ENG-155) ([#582](https://github.com/directionally-local/installer/issues/582)) ([68a9c1f](https://github.com/directionally-local/installer/commit/68a9c1f12c7c7f6b4c984fca8911646d774e4279))
+* **laptop:** first-run setup check before the agent opens (ENG-166) ([#574](https://github.com/directionally-local/installer/issues/574)) ([7129390](https://github.com/directionally-local/installer/commit/71293900f28820d8b5dea745b204470be4fc8a6d))
+
+
+### Bug Fixes
+
+* **deps:** bump autopilot-ai ([#563](https://github.com/directionally-local/installer/issues/563)) ([701511b](https://github.com/directionally-local/installer/commit/701511b006438e2f0b7d45669dd13f43c66244ff))
+* **free:** write the request record inside the settle so a charge can't land without it (ENG-142) ([#587](https://github.com/directionally-local/installer/issues/587)) ([51a7cee](https://github.com/directionally-local/installer/commit/51a7cee3f521cc239292bbaa74656fa7b56520cf))
+
 ## [0.65.0](https://github.com/directionally-local/installer/compare/v0.64.1...v0.65.0) (2026-12-03)
 
 
