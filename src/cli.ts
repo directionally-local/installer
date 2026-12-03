@@ -22,6 +22,7 @@ import { codexCommand } from "./laptop/codex.js";
 import { grokCommand } from "./laptop/grok.js";
 import { conductorCommand, proxyCommand } from "./laptop/proxy.js";
 import { t3Command } from "./laptop/t3.js";
+import { t3SetupCommand } from "./laptop/t3-setup.js";
 import { acpCommand, zedCommand } from "./laptop/zed.js";
 import { apiKeyCommand, dlKeyFromFreeTier } from "./laptop/api-key.js";
 import { loadRemotes, resolveTarget } from "./laptop/config.js";
@@ -122,6 +123,8 @@ On your laptop:
                           Asks before turning on OpenCode in T3 Code's settings
                           (~/.t3/userdata/settings.json; backs it up); --dl-enable-opencode
                           turns it on without asking
+  dl t3 setup            write dl.new into T3 Code's settings (quit T3 Code first); then pick
+                          dl.new in T3 Code, nothing to paste
   dl zed                  add dl to Zed as an agent (Autopilot over ACP, your own provider or the free
                           tier, signs in first if needed); edits Zed's settings.json after a backup,
                           nothing else in it changes. dl zed remove takes it out
@@ -293,6 +296,8 @@ export interface MainOptions {
   apiKey?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl t3`; the real one unless replaced. */
   t3?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
+  /** `dl t3 setup`; the real one unless replaced. */
+  t3Setup?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl acp`; the real one unless replaced. */
   acp?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl zed`; the real one unless replaced. */
@@ -411,6 +416,8 @@ export async function main(
   if (argv[0] === "conductor") return await conductorCommand(argv.slice(1), io);
   // `dl api-key [NAME|list|revoke ID]`: an API key for the free tier in any other tool.
   if (argv[0] === "api-key") return await (options.apiKey ?? apiKeyCommand)(argv.slice(1), io);
+  // `dl t3 setup`: write dl.new into T3 Code's settings, so T3 Code has dl with nothing pasted.
+  if (argv[0] === "t3" && argv[1] === "setup") return await (options.t3Setup ?? t3SetupCommand)(argv.slice(2), io);
   // `dl t3 ARGS`: like `dl opencode`, for T3 Code's server, whose Claude Code and OpenCode get free tokens.
   if (argv[0] === "t3") return (await used("t3"), await (options.t3 ?? t3Command)(argv.slice(1), io));
   // `dl acp ARGS`: Autopilot as an ACP agent on stdio (editors run it); stdout is the protocol's.
