@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import {
   DONE_LINE,
   RESTART_NOTICE,
+  bundleOf,
   T3_BUNDLED_CLAUDE_SLUGS,
   t3RemoveCommand,
   t3SetupCommand,
@@ -359,3 +360,45 @@ describe("dl t3 setup", () => {
     assert.deepEqual(seen, ["setup ", "remove ", "t3 serve --port 3773"]);
   });
 });
+
+describe("dl t3 setup on the macOS desktop app (found by its server, 3 Dec)", () => {
+  it("reads the app bundle from a command line inside a .app", () => {
+    assert.deepEqual(bundleOf("/Applications/T3 Code.app/Contents/Resources/app/server.js --port 3773"), { name: "T3 Code", path: "/Applications/T3 Code.app" });
+    assert.deepEqual(bundleOf("/Users/s/Applications/T3Code Nightly.app/Contents/MacOS/T3Code"), { name: "T3Code Nightly", path: "/Users/s/Applications/T3Code Nightly.app" });
+    assert.equal(bundleOf("t3 serve --port 3773"), undefined);
+    assert.equal(bundleOf(undefined), undefined);
+  });
+
+  it("treats a server running inside the app bundle as the app: quits it, writes, reopens it by path", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    await writeFile(join(h.home, ".t3", "userdata", "server-runtime.json"), JSON.stringify({ pid: 52735 }));
+    let alive = true;
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "osascript") {
+        assert.equal((await json(h.path)).providerInstances, undefined, "not written before the quit");
+        setTimeout(() => (alive = false), 0);
+        return { code: 0, stdout: "" };
+      }
+      if (command === "open") {
+        assert.ok((await json(h.path)).providerInstances["dl-claude"], "written before the reopen");
+        return { code: 0, stdout: "" };
+      }
+      return { code: 1, stdout: "" }; // pgrep finds nothing by name
+    };
+    const { io, out, err } = capture();
+    const d = h.deps({
+      platform: "darwin",
+      run,
+      pidAlive: (pid) => pid === 52735 && alive,
+      commandLine: async () => "/Applications/T3 Code.app/Contents/Frameworks/T3 Code Helper.app/Contents/MacOS/T3 Code Helper server.js",
+      sleep: async (ms) => (h.calls.push(`sleep ${ms}`), await new Promise((r) => setTimeout(r, 1))),
+    });
+    assert.equal(await t3SetupCommand([], io, d), 0, err());
+    assert.ok(out().startsWith(`${RESTART_NOTICE}\n`));
+    assert.ok(h.calls.includes(`osascript -e quit app "T3 Code"`));
+    assert.equal(h.calls.at(-1), "open -a /Applications/T3 Code.app");
+    assert.ok(!h.calls.some((call) => /pkill|kill /.test(call)));
+  });
+});
+

@@ -359,6 +359,15 @@ async function procCommandLine(pid: number): Promise<string | undefined> {
   }
 }
 
+/** macOS has no /proc: the command line from `ps`. */
+function psCommandLine(runner: (command: string, args: string[]) => Promise<RunResult>): (pid: number) => Promise<string | undefined> {
+  return async (pid) => {
+    const result = await runner("ps", ["-o", "command=", "-p", String(pid)]);
+    const line = result.stdout.trim();
+    return result.code === 0 && line !== "" ? line : undefined;
+  };
+}
+
 interface Resolved {
   env: Env;
   path: string;
@@ -380,7 +389,7 @@ function resolve(deps: T3SetupDeps): Resolved {
     alive: deps.pidAlive ?? pidAlive,
     run: deps.run ?? run,
     sleep: deps.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
-    commandLine: deps.commandLine ?? procCommandLine,
+    commandLine: deps.commandLine ?? ((deps.platform ?? process.platform) === "darwin" ? psCommandLine(deps.run ?? run) : procCommandLine),
   };
 }
 
@@ -395,10 +404,36 @@ async function serverPid(r: Resolved): Promise<number | undefined> {
   }
 }
 
-/** Whether the T3 Code desktop app is running (macOS): a process named exactly "T3 Code". */
-async function appRunning(r: Resolved): Promise<boolean> {
-  if (r.platform !== "darwin") return false;
-  return (await r.run("pgrep", ["-x", T3_APP])).code === 0;
+/** The T3 Code desktop app (macOS): its name for osascript and, when known, its bundle path. */
+interface AppBundle {
+  name: string;
+  path?: string;
+}
+
+/** `/Applications/T3 Code.app/Contents/...` → that bundle; undefined when the line isn't inside a .app. */
+export function bundleOf(commandLine: string | undefined): AppBundle | undefined {
+  const match = commandLine ? /^(.*?\/([^/]+)\.app)\/Contents\//.exec(commandLine) : null;
+  return match ? { name: match[2]!, path: match[1]! } : undefined;
+}
+
+/**
+ * The running T3 Code desktop app (macOS), if any. The desktop app runs T3's server inside its
+ * bundle, so the server's own command line names the app; else a process named "T3 Code", else any
+ * running app bundle whose path names T3. Looks only; never signals anything.
+ */
+async function runningApp(r: Resolved, serverPid?: number): Promise<AppBundle | undefined> {
+  if (r.platform !== "darwin") return undefined;
+  if (serverPid !== undefined) {
+    const own = bundleOf(await r.commandLine(serverPid));
+    if (own) return own;
+  }
+  if ((await r.run("pgrep", ["-x", T3_APP])).code === 0) return { name: T3_APP };
+  const listed = await r.run("pgrep", ["-lf", "\\.app/Contents/MacOS/"]);
+  for (const line of listed.stdout.split("\n")) {
+    const bundle = bundleOf(line.replace(/^\s*\d+\s+/, ""));
+    if (bundle && /t3/i.test(bundle.name)) return bundle;
+  }
+  return undefined;
 }
 
 /**
@@ -407,8 +442,8 @@ async function appRunning(r: Resolved): Promise<boolean> {
  * prints the command that restarts it with the change and writes nothing (1).
  */
 async function withT3Stopped(io: T3SetupIO, r: Resolved, command: string, write: () => Promise<number>): Promise<number> {
-  const app = await appRunning(r);
   const pid = await serverPid(r);
+  const app = await runningApp(r, pid);
   if (!app && pid === undefined) return await write();
 
   if (!app && pid !== undefined) {
@@ -424,9 +459,9 @@ async function withT3Stopped(io: T3SetupIO, r: Resolved, command: string, write:
 
   io.out(`${RESTART_NOTICE}\n`);
   await r.sleep(RESTART_DELAY_MS);
-  await r.run("osascript", ["-e", `quit app "${T3_APP}"`]);
+  await r.run("osascript", ["-e", `quit app "${app!.name}"`]);
   let waited = 0;
-  while ((await appRunning(r)) || (pid !== undefined && r.alive(pid))) {
+  while ((await runningApp(r)) !== undefined || (pid !== undefined && r.alive(pid))) {
     if (waited >= QUIT_TIMEOUT_MS) {
       io.err(`T3 Code didn't quit within ${QUIT_TIMEOUT_MS / 1000}s, so dl didn't change its settings. Quit it and run ${command} again.\n`);
       return 1;
@@ -435,7 +470,7 @@ async function withT3Stopped(io: T3SetupIO, r: Resolved, command: string, write:
     waited += QUIT_POLL_MS;
   }
   const code = await write();
-  if ((await r.run("open", ["-a", T3_APP])).code !== 0) io.out("Open T3 Code again.\n");
+  if ((await r.run("open", ["-a", app!.path ?? app!.name])).code !== 0) io.out("Open T3 Code again.\n");
   return code;
 }
 
