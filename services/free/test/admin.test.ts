@@ -182,6 +182,10 @@ describe("metrics", () => {
     assert.equal((await service.request("POST", "/admin/people/10/block", { token: adminToken })).status, 200);
     const after = await get();
     assert.deepEqual(after.funnel, before.funnel, "the all-accounts funnel is unchanged");
+    assert.deepEqual(after.weeklyActive, [
+      { weekStart: "2026-10-26", activePeople: 3, activePeopleNotBlocked: 2 },
+      { weekStart: "2026-11-02", activePeople: 2, activePeopleNotBlocked: 1 },
+    ], "the all-accounts weekly series is untouched and the not-blocked one drops person 10");
     assert.equal(after.funnelNotBlocked.blocked, 1);
     assert.equal(after.funnelNotBlocked.signedIn, before.funnel.signedIn - 1);
     assert.equal(after.funnelNotBlocked.firstPrOpened, before.funnel.firstPrOpened - 1, "person 10 opened the only PR");
@@ -229,8 +233,8 @@ describe("metrics", () => {
     assert.equal(metrics.daily[2].latencyP50Ms, null);
 
     assert.deepEqual(metrics.weeklyActive, [
-      { weekStart: "2026-10-26", activePeople: 3 },
-      { weekStart: "2026-11-02", activePeople: 2 },
+      { weekStart: "2026-10-26", activePeople: 3, activePeopleNotBlocked: 3 },
+      { weekStart: "2026-11-02", activePeople: 2, activePeopleNotBlocked: 2 },
     ]);
 
     const [october, november] = metrics.retention;

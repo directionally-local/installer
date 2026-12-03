@@ -5407,9 +5407,21 @@ export class DirectoryObject extends DurableObject {
       weekStart(from) / DAY_MS,
       untilDay,
     ).toArray());
+    // The same week counts with blocked accounts (farms, bots, abuse) left out. The blocked list is
+    // this database's, not the window's: a farm blocked last week still inflates the weeks it used.
+    const weeklyActiveNotBlockedMap = countMap(sql.exec<{ k: number; n: number }>(
+      `SELECT ${WEEK_OF_DAY("day")} AS k, COUNT(DISTINCT github_id) AS n FROM ${ACTIVE_DAYS}
+       WHERE day >= ? AND day < ? AND github_id NOT IN (SELECT github_id FROM people WHERE status = 'blocked') GROUP BY k`,
+      weekStart(from) / DAY_MS,
+      untilDay,
+    ).toArray());
     const weeklyActive = [];
     for (let week = weekStart(from); week < until; week += WEEK_MS) {
-      weeklyActive.push({ weekStart: isoDay(week), activePeople: weeklyActiveMap.get(week) ?? 0 });
+      weeklyActive.push({
+        weekStart: isoDay(week),
+        activePeople: weeklyActiveMap.get(week) ?? 0,
+        activePeopleNotBlocked: weeklyActiveNotBlockedMap.get(week) ?? 0,
+      });
     }
 
     // Activity weeks per person, all time: retention and the funnel both need it.
