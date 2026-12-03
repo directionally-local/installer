@@ -1,9 +1,9 @@
 # Free managed tier service
 
 A portable Worker with Durable Objects (SQLite) that gives signed-in people a weekly allowance of
-GPT-6 Luna, GPT-6.1 Sol and GPT-6 Astra (OpenAI) and DeepSeek V4.1 Flash 1017 (Luminal). OpenAI is
-the default provider; DeepSeek is the automatic fallback for Luna and stays selectable by hand. Each
-provider has its own prepaid credit pool, and each model tier its own weekly token pool (see
+GPT-6 Luna, GPT-6.1 Sol and GPT-6 Astra (OpenAI) and DeepSeek V4.1 Flash 1017 (Luminal). DeepSeek
+is the automatic fallback for Luna and stays selectable by hand. Each provider has its own prepaid
+credit pool, and each model tier its own weekly token pool (see
 [Providers, models and pools](#providers-models-and-pools)). Sign-in is GitHub by device code. The
 contract is in `src/app.ts`, and the refusal sentences are in `src/messages.ts`.
 
@@ -12,14 +12,14 @@ and sign in to GitHub there. The terminal polls every 5 seconds.
 
 ## Providers, models and pools
 
-| model id | provider | wire id | weekly dollar budget | weekly token pool | USD per Mtok (input / cached / output) |
-|---|---|---|---|---|---|
-| `gpt-6-luna` (default) | OpenAI | `gpt-6-luna` | GPT-6 | `luna`, 50M | 0.10 / 0.01 / 0.50 |
-| `gpt-6.1-sol` | OpenAI | `gpt-6.1-sol` | GPT-6 | `sol`, 10M | 2 / 0.10 / 10 |
-| `gpt-6-astra` | OpenAI | `gpt-6-astra` | GPT-6 | `astra`, 3M | 10 / 1 / 50 |
-| `deepseek/deepseek-v4.1-flash-1017` | Luminal | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | DeepSeek | `deepseek`, no token cap | 0.035 / 0.006 / 0.315 |
-| `moonshotai/kimi-k3.1-pro` (opt-in) | Liquid Inference | `kimi-k3.1-pro` | DeepSeek (open models) | `deepseek`, no token cap | 2.10 / 0.25 / 10.50 |
-| `z-ai/glm-5.3` (defined, off) | Liquid Inference | `glm-5.3` | DeepSeek (open models) | `deepseek`, no token cap | 0.15 / 0.03 / 0.60 |
+| model id | provider | wire id | weekly dollar budget | weekly token pool |
+|---|---|---|---|---|
+| `gpt-6-luna` (default) | OpenAI | `gpt-6-luna` | GPT-6 | `luna`, 50M |
+| `gpt-6.1-sol` | OpenAI | `gpt-6.1-sol` | GPT-6 | `sol`, 10M |
+| `gpt-6-astra` | OpenAI | `gpt-6-astra` | GPT-6 | `astra`, 3M |
+| `deepseek/deepseek-v4.1-flash-1017` | Luminal | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | DeepSeek | `deepseek`, no token cap |
+| `moonshotai/kimi-k3.1-pro` (opt-in) | Liquid Inference | `kimi-k3.1-pro` | DeepSeek (open models) | `deepseek`, no token cap |
+| `z-ai/glm-5.3` (defined, off) | Liquid Inference | `glm-5.3` | DeepSeek (open models) | `deepseek`, no token cap |
 
 - **Two weekly dollar budgets.** Every person has a GPT-6 budget (all GPT-6 models together) and a
   DeepSeek budget. DeepSeek is much cheaper per token for us and fast, so we give far more of it:
@@ -182,7 +182,7 @@ requirements" comes back as HTTP 400 with `error.code` `no_eligible_offer` (seen
 GLM 5.3 Flash (`z-ai/glm-5.3-flash`) has two upstreams, tried in order (`src/models.ts`
 `backups`, `upstreamsOf`): Liquid Inference (`glm-5.3-flash`), then Open Relay
 (`openrelay/glm-5.3-flash`). It was the fastest and cheapest model of the 24 Nov 2026 bake-off on
-Liquid (about 275 tokens a second, 0.45 s to the first token, ~$0.0006 a coding task), while Open
+Liquid (about 275 tokens a second and 0.45 s to the first token), while Open
 Relay rate-limited our key hard.
 
 - **Which upstream.** The first one that can serve (`registryRoute`: a key, on there in
@@ -194,9 +194,8 @@ Relay rate-limited our key hard.
 - **Liquid's rules.** Sellers `exchangeAllow.glm-5.3-flash` (`["munitoai", "tensorx"]`: the two
   that served it in the bake-off with `privacy.retention: "none"`, checked again live;
   `LIQUID_ALLOW_GLM_5_3_FLASH`) and ceilings `exchangeMaxPrices.glm-5.3-flash` (`[0.2, 0.05,
-  0.5]`, admitting both: munitoai lists $0.02765 / $0.005743 / $0.09571 and wins on price,
-  tensorx $0.20 / $0.05 / $0.50; `LIQUID_MAX_PRICES_GLM_5_3_FLASH`). The exchange also adds about
-  $0.01 a million tokens of fee (seen live); its reported charge is what Liquid's credit pays.
+  0.5]`, admitting both sellers; `LIQUID_MAX_PRICES_GLM_5_3_FLASH`). The exchange also adds a
+  small fee per million tokens (seen live); its reported charge is what Liquid's credit pays.
 - **Free for everyone.** `plans: "all"` on the model: `providerPlans.liquid` "pro" and Liquid's
   opt-in don't apply to it (`access: "free"`).
 - **Caps.** One person: `modelPersonWeeklyUsd.glm-5.3-flash` ($0.50 a week, about 15M tokens at
@@ -235,9 +234,9 @@ hashed id as `user`, and usage on streams. Checked live on 2026-11-24: streams e
 empty-choices chunk carrying `usage` (reasoning tokens inside `completion_tokens`) and
 `openrelay: {cost_nano_usd, priced_at}`; non-streamed answers carry the same block and the
 `OpenRelay-Cost-Nano-USD` header; tool calls stream as standard `tool_calls` deltas. The credit
-is charged the reported cost when above 0, else the usage at the list price ($0.045 input,
-$0.009 cached, $0.18 output per million). 429, 502 and 503 go on to DeepSeek (GLM 5.3 Flash's
-fallback) when it can serve, else back as transient errors with `Retry-After`; a 402 or 403 from
+is charged the reported cost when above 0, else the usage at the list price. 429, 502 and 503 go on
+to DeepSeek (GLM 5.3 Flash's fallback) when it can serve, else back as transient errors with
+`Retry-After`; a 402 or 403 from
 Open Relay (its balance or the key's spend cap) goes on to DeepSeek too.
 
 To turn it on after a deploy: `wrangler secret put OPENRELAY_API_KEY`, check
@@ -246,9 +245,9 @@ To turn it on after a deploy: `wrangler secret put OPENRELAY_API_KEY`, check
 #### Open Relay first for DeepSeek and Kimi
 
 Open Relay can also be the first-choice upstream of DeepSeek V4.1 Flash
-(`openrelay/deepseek-v4.1-flash`, 384K context; $0.035 input, $0.01 cached, $0.33 output per
-million) and Kimi K3.1 Pro (`openrelay/kimi-k3.1-pro`, 256K context; $0.24, $0.20, $7.00), in
-models.ts `firstChoice`. It is off until `providerModels.openrelay` lists them (the default list
+(`openrelay/deepseek-v4.1-flash`, 384K context) and Kimi K3.1 Pro
+(`openrelay/kimi-k3.1-pro`, 256K context), in models.ts `firstChoice`. It is off until
+`providerModels.openrelay` lists them (the default list
 leaves them out) and `providerStatus.openrelay` is `"on"`:
 
 ```
@@ -308,7 +307,7 @@ one tiny streaming request per model that can serve, on the service's key: "Coun
 with at most 120 output tokens. Each records whether it worked, the time to the first token
 (reasoning counts) and tokens a second after it, in `provider_probes` (15 days kept). A provider
 that can't serve (no key, paused, out of credit, weekly budget used) is skipped; a model whose
-output costs $20 a million tokens or more (Astra) is probed once an hour. Probes run one at a time.
+output is expensive per token (Astra) is probed once an hour. Probes run one at a time.
 Their cost is the service's own spend on the provider's credit, never anyone's allowance or the
 free caps. `speedProbes` (`SPEED_PROBES`) turns them off; so does the kill switch.
 
@@ -2063,7 +2062,7 @@ charged = uncached prompt tokens + completion tokens + ceil(cached prompt tokens
 ```
 
 The default weight of 0.02 is OpenRouter's cache-read price divided by its input price for
-`deepseek/deepseek-v4.1-flash-1017`: $0.006/M over $0.30/M, as listed on 2026-11-03.
+`deepseek/deepseek-v4.1-flash-1017`, as listed on 2026-11-03.
 `COUNT_CACHED_TOKENS=false` still works and means a weight of 0, unless `CACHED_TOKEN_WEIGHT`
 is set. The global USD caps count free spend on every provider (see [what the caps count](#upstreams-luminal-and-openrouter)). The per-person
 dollar allowance counts every request: OpenRouter's reported cost, or a Luminal request's tokens
@@ -2163,14 +2162,8 @@ at most 64), `upstreamReason` (e.g. `invalid_request_error`). A 402 from the pro
 `service_paused`, "The model provider paused the service's account. Try again later."
 
 **Credit.** Luminal reports `usage.prompt_tokens_details.cached_tokens` but no cost, so each
-request's credit is computed from its usage at Luminal's list prices (USD per million tokens,
-from luminal.com/pricing):
-
-| | env | default |
-|---|---|---|
-| input | `LUMINAL_PRICE_INPUT` | 0.1425 |
-| cached input | `LUMINAL_PRICE_CACHED` | 0.0029 |
-| output (reasoning included) | `LUMINAL_PRICE_OUTPUT` | 0.57 |
+request's credit is computed from its usage at Luminal's list prices (`LUMINAL_PRICE_INPUT`,
+`LUMINAL_PRICE_CACHED`, `LUMINAL_PRICE_OUTPUT`, per million tokens):
 
 ```
 credit = (uncached prompt × input + cached prompt × cached + completion × output) ÷ 1,000,000
@@ -2194,8 +2187,8 @@ the owner can do that by hand.
   budget (see the queue).
 - **Per-person allowance (every request).** The 50M tokens are charged the same on both
   upstreams. The $5 a week is charged a Luminal request's cost **at the OpenRouter prices we
-  were actually billed** (`OPENROUTER_PRICE_INPUT` 0.035, `OPENROUTER_PRICE_CACHED` 0.006,
-  `OPENROUTER_PRICE_OUTPUT` 0.315 per million tokens), not at Luminal's. These are the prices of
+  were actually billed** (`OPENROUTER_PRICE_INPUT`, `OPENROUTER_PRICE_CACHED`,
+  `OPENROUTER_PRICE_OUTPUT`, per million tokens), not at Luminal's. These are the prices of
   Morph, the cheapest full-precision host that served the free tier, as listed by OpenRouter's
   endpoints API on 2026-11-04, and a real billed request matched them. So a person's week ends
   where it did before the switch to Luminal, and Luminal's prices don't change what the free
