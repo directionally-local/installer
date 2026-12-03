@@ -4,6 +4,7 @@ import datetime as dt
 import os
 import sys
 import unittest
+from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -226,3 +227,42 @@ class PaymentsInWindowTests(unittest.TestCase):
 
     def test_empty_is_empty(self):
         self.assertEqual(data.payments_in_window([], self.since, self.until), [])
+
+
+class PaidReconcileTests(unittest.TestCase):
+    """The Stripe cross-check: a mismatch must be visible, not swallowed."""
+
+    def call_with(self, payload):
+        import types
+
+        fake = types.ModuleType("adm")
+        fake.tok = lambda: "token"
+        fake.call = lambda method, path, body, token: payload
+        with mock.patch.dict(sys.modules, {"adm": fake}):
+            return data.paid_reconcile()
+
+    def test_a_payment_stripe_took_and_we_did_not_record_is_named(self):
+        out = self.call_with(
+            {
+                "ok": False,
+                "stripePaid": 3,
+                "recorded": 2,
+                "missing": [{"sessionId": "cs_9", "amountCents": 350, "paidAt": "2026-12-03T02:00:00.000Z"}],
+                "extra": [],
+            }
+        )
+        self.assertTrue(out["ok"])
+        self.assertFalse(out["match"])
+        self.assertEqual([m["sessionId"] for m in out["missing"]], ["cs_9"])
+
+    def test_agreement(self):
+        out = self.call_with({"ok": True, "stripePaid": 2, "recorded": 2, "missing": [], "extra": []})
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["match"])
+        self.assertEqual(out["stripePaid"], 2)
+
+    def test_a_bad_payload_is_an_error_not_a_crash_and_not_a_pass(self):
+        out = self.call_with({"unexpected": True})
+        self.assertFalse(out["ok"])
+        self.assertIsNone(out["match"])
+        self.assertIn("ValueError", out["error"])

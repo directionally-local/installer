@@ -96,6 +96,11 @@ def paid_cached(since, until):
 
 
 @st.cache_data(ttl=60, show_spinner=False)
+def paid_reconcile_cached():
+    return data.paid_reconcile()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
 def ga_cached():
     return data.ga()
 
@@ -162,6 +167,7 @@ def dashboard(window, custom):
     w = web_cached(since, until_minute)
     ppl = people_cached(since, until_minute)
     pay = paid_cached(since, until_minute)
+    rec = paid_reconcile_cached()
 
     def event(name):
         entry = (fr.get("events") or {}).get(name)
@@ -282,6 +288,19 @@ def dashboard(window, custom):
             ],
             hide_index=True,
             width="stretch",
+        )
+
+    # Stripe against our own records: every payment Stripe took must be here, whether or not a
+    # webhook arrived. Shown in every window, so a missed one can never be read past.
+    if not rec.get("ok"):
+        st.caption(f"Stripe cross-check unavailable: {rec.get('error')}")
+    elif rec.get("match"):
+        st.caption("Cross-check with Stripe: every payment Stripe has (%d) is recorded here." % rec["stripePaid"])
+    else:
+        ids = ", ".join(m.get("sessionId") or "?" for m in rec["missing"]) or "none"
+        st.error(
+            "Stripe cross-check: Stripe has %d payments, our records have %d. Not recorded here: %s. "
+            "That is a missed webhook: it needs recording, not reading past." % (rec["stripePaid"], rec["recorded"], ids)
         )
 
     # --- failures -----------------------------------------------------------
