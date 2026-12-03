@@ -2585,6 +2585,13 @@ pruning. What reads the raw log directly only looks back 30 days at most (the He
 token allocator, the digest, model speeds); `rawLogKeepDays` can't be set lower than 31. The one
 thing that shrinks is the list of a person's 20 latest events in `GET /admin/people/:id`.
 
+`GET /admin/prompt-sizes?days=7` (1 to 30) reads the raw log too: per coding agent
+(the request row's `harness`: `opencode`, `claude-code`, `autopilot`…, and `tool:<name>` for API
+keys; a request row with no harness is Autopilot's by design), the request count, the people, and
+the p50, p90, p99 and max of prompt tokens. Counts
+only: no content, no per-person rows, admins out. It is how a "requests are enormous" report gets
+a size distribution per agent (ENG-155).
+
 `GET /admin/metrics` has `storage`: `databaseBytes` (the database's size, where the runtime
 reports it), `rows` (row counts of the biggest tables), `oldestRequestAt`, `oldestEventAt`,
 `rawLogKeepDays` and `pruned` (`{requests, events, lastAt}`, rows deleted so far).

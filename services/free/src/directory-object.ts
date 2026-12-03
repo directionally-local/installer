@@ -3261,6 +3261,44 @@ export class DirectoryObject extends DurableObject {
       .map((row) => ({ tool: row.tool, requests: row.requests, people: row.people, chargedTokens: row.charged_tokens }));
   }
 
+  /**
+   * GET /admin/prompt-sizes: how big requests are per coding agent (the request row's `harness`), from
+   * the request log. Prompt token counts only: no content and no per-person rows; admins are out.
+   * A request row with no harness is Autopilot's (NULL by design); tool keys record `tool:<name>`.
+   */
+  async promptSizes(input: { since: number; until: number }): Promise<Array<{ harness: string; requests: number; people: number; p50: number | null; p90: number | null; p99: number | null; max: number | null }>> {
+    const rows = this.ctx.storage.sql
+      .exec<{ harness: string | null; github_id: number; prompt_tokens: number }>(
+        `SELECT harness, github_id, prompt_tokens FROM requests
+         WHERE at >= ? AND at < ? AND is_admin = 0 AND prompt_tokens > 0`,
+        input.since,
+        input.until,
+      )
+      .toArray();
+    const byHarness = new Map<string, { sizes: number[]; people: Set<number> }>();
+    for (const row of rows) {
+      const name = row.harness ?? "autopilot";
+      let group = byHarness.get(name);
+      if (!group) byHarness.set(name, (group = { sizes: [], people: new Set() }));
+      group.sizes.push(row.prompt_tokens);
+      group.people.add(row.github_id);
+    }
+    return [...byHarness.entries()]
+      .map(([harness, group]) => {
+        group.sizes.sort((a, b) => a - b);
+        return {
+          harness,
+          requests: group.sizes.length,
+          people: group.people.size,
+          p50: percentile(group.sizes, 50),
+          p90: percentile(group.sizes, 90),
+          p99: percentile(group.sizes, 99),
+          max: group.sizes[group.sizes.length - 1] ?? null,
+        };
+      })
+      .sort((a, b) => b.requests - a.requests);
+  }
+
   async personProviderWeek(githubId: number, now: number): Promise<Partial<Record<string, number>>> {
     return personProviderWeek(this.ctx.storage.sql, githubId, now);
   }
