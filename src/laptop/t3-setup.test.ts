@@ -4,23 +4,53 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { DL_NEW_BASE_URL, t3SetupCommand, type T3SetupDeps } from "./t3-setup.js";
+import {
+  DONE_LINE,
+  RESTART_NOTICE,
+  T3_BUNDLED_CLAUDE_SLUGS,
+  t3RemoveCommand,
+  t3SetupCommand,
+  t3SetupSettingsPath,
+  type RunResult,
+  type T3SetupDeps,
+} from "./t3-setup.js";
 import { main } from "../cli.js";
 
 const KEY = `dl_sk_${"k".repeat(40)}`;
-const HOME = mkdtempSync(join(tmpdir(), "dl-t3-setup-test-"));
+const KEY2 = `dl_sk_${"q".repeat(40)}`;
+const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+const KIMI = "moonshotai/kimi-k3.1-pro";
+const ROOT = mkdtempSync(join(tmpdir(), "dl-t3-setup-test-"));
 let homes = 0;
-after(() => rm(HOME, { recursive: true, force: true }));
+after(() => rm(ROOT, { recursive: true, force: true }));
 
-const ENTRY = {
-  driver: "claudeAgent",
-  displayName: "dl.new",
-  environment: [
-    { name: "ANTHROPIC_BASE_URL", value: DL_NEW_BASE_URL, sensitive: false },
-    { name: "ANTHROPIC_AUTH_TOKEN", value: KEY, sensitive: true },
-    { name: "ANTHROPIC_API_KEY", value: "", sensitive: false },
-  ],
-};
+function expectedInstance(key: string, kimi: boolean) {
+  return {
+    driver: "claudeAgent",
+    displayName: "dl claude",
+    accentColor: "#E2591B",
+    enabled: true,
+    config: {
+      customModels: [
+        { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash", capabilities: {} },
+        ...(kimi ? [{ slug: KIMI, name: "Kimi K3.1", capabilities: {} }] : []),
+      ],
+    },
+    environment: [
+      { name: "ANTHROPIC_BASE_URL", value: "https://api.dl.new/anthropic", sensitive: false },
+      { name: "ANTHROPIC_AUTH_TOKEN", value: key, sensitive: true },
+      { name: "ANTHROPIC_API_KEY", value: "", sensitive: false },
+      { name: "ANTHROPIC_MODEL", value: DEEPSEEK, sensitive: false },
+      { name: "ANTHROPIC_DEFAULT_OPUS_MODEL", value: DEEPSEEK, sensitive: false },
+      { name: "ANTHROPIC_DEFAULT_SONNET_MODEL", value: DEEPSEEK, sensitive: false },
+      { name: "ANTHROPIC_DEFAULT_HAIKU_MODEL", value: DEEPSEEK, sensitive: false },
+      { name: "ANTHROPIC_SMALL_FAST_MODEL", value: DEEPSEEK, sensitive: false },
+      { name: "CLAUDE_CODE_MAX_CONTEXT_TOKENS", value: "1048576", sensitive: false },
+    ],
+  };
+}
+const expectedPrefs = (kimi: boolean) => ({ hiddenModels: [...T3_BUNDLED_CLAUDE_SLUGS], modelOrder: kimi ? [DEEPSEEK, KIMI] : [DEEPSEEK] });
+const OUR_DEFAULT = { instanceId: "dl-claude", model: DEEPSEEK };
 
 function capture() {
   let out = "";
@@ -28,198 +58,304 @@ function capture() {
   return { io: { out: (t: string) => void (out += t), err: (t: string) => void (err += t) }, out: () => out, err: () => err };
 }
 
-function deps(overrides: Partial<T3SetupDeps> = {}): T3SetupDeps {
-  return {
-    env: { HOME: join(HOME, `home-${++homes}`) },
-    readDlKey: async () => ({ key: KEY, baseUrl: "https://api.dl.new", anthropicBaseUrl: DL_NEW_BASE_URL, savedAt: "" }),
-    terminal: false,
-    pidAlive: () => false,
-    ...overrides,
+interface Home {
+  home: string;
+  path: string;
+  statePath: string;
+  calls: string[];
+  deps: (overrides?: Partial<T3SetupDeps>) => T3SetupDeps;
+}
+
+/** A fake HOME, linux, T3 Code not running, a saved key, DeepSeek only, every program run recorded. */
+async function fakeHome(settings?: unknown, options: { kimi?: boolean; key?: string } = {}): Promise<Home> {
+  const home = join(ROOT, `home-${++homes}`);
+  const path = join(home, ".t3", "userdata", "settings.json");
+  await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+  if (settings !== undefined) await writeFile(path, typeof settings === "string" ? settings : JSON.stringify(settings, null, 2));
+  const calls: string[] = [];
+  const h: Home = {
+    home,
+    path,
+    statePath: join(home, ".config", "directionallylocal", "t3-setup.json"),
+    calls,
+    deps: (overrides = {}) => ({
+      env: { HOME: home },
+      readDlKey: async () => ({ key: options.key ?? KEY, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      models: async () => (options.kimi ? [{ id: DEEPSEEK }, { id: KIMI }] : [{ id: DEEPSEEK }]),
+      terminal: false,
+      pidAlive: () => false,
+      platform: "linux",
+      run: async (command, args) => (calls.push(`${command} ${args.join(" ")}`), { code: 1, stdout: "" }),
+      sleep: async (ms) => void calls.push(`sleep ${ms}`),
+      commandLine: async () => undefined,
+      ...overrides,
+    }),
   };
+  return h;
 }
 
 const mode = async (path: string) => (await stat(path)).mode & 0o777;
+const json = async (path: string) => JSON.parse(await readFile(path, "utf8"));
 
 describe("dl t3 setup", () => {
-  it("creates the settings file and its directory with the dl.new entry, mode 600", async () => {
-    const d = deps();
-    const path = join(d.env!.HOME!, ".t3", "userdata", "settings.json");
+  it("writes dl claude into a fresh settings file, mode 600, with its state file, and says Done", async () => {
+    const h = await fakeHome();
     const { io, out, err } = capture();
-    assert.equal(await t3SetupCommand([], io, d), 0);
-    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { providerInstances: { "dl-new": ENTRY } });
-    assert.equal(await mode(path), 0o600);
-    assert.match(out(), /dl\.new was written into T3 Code's settings/);
-    assert.match(out(), /nothing to paste/);
+    assert.equal(await t3SetupCommand([], io, h.deps()), 0);
+    assert.deepEqual(await json(h.path), {
+      providerInstances: { "dl-claude": expectedInstance(KEY, false) },
+      providerModelPreferences: { "dl-claude": expectedPrefs(false) },
+      defaultModelSelection: OUR_DEFAULT,
+    });
+    assert.equal(await mode(h.path), 0o600);
+    assert.equal(await mode(h.statePath), 0o600);
+    assert.deepEqual(await json(h.statePath), {
+      version: 1,
+      settings: h.path,
+      providerInstances: { present: false },
+      providerModelPreferences: { present: false },
+      defaultModelSelection: { present: false },
+    });
+    assert.ok(out().trimEnd().endsWith(DONE_LINE));
+    assert.equal(DONE_LINE, "Done. Open T3 Code: new threads start on dl claude · DeepSeek V4.1 Flash.");
     assert.equal(err(), "");
-    assert.deepEqual((await readdir(join(d.env!.HOME!, ".t3", "userdata"))).sort(), ["settings.json"], "nothing to back up");
+    assert.doesNotMatch(out() + err(), new RegExp(KEY));
+    assert.deepEqual(await readdir(join(h.home, ".t3", "userdata")), ["settings.json"], "nothing to back up");
+    assert.deepEqual(h.calls, [], "nothing run on linux with T3 Code stopped");
   });
 
-  it("keeps every other key and provider instance, and keeps one backup of the existing file", async () => {
-    const dir = join(HOME, "existing");
-    await mkdir(dir, { recursive: true });
-    const path = join(dir, "settings.json");
+  it("lists Kimi only when the plan's models include it", async () => {
+    const h = await fakeHome(undefined, { kimi: true });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    const saved = await json(h.path);
+    assert.deepEqual(saved.providerInstances["dl-claude"], expectedInstance(KEY, true));
+    assert.deepEqual(saved.providerModelPreferences["dl-claude"], expectedPrefs(true));
+    assert.deepEqual(saved.defaultModelSelection, OUR_DEFAULT);
+  });
+
+  it("keeps every other key, backs up once, and dl t3 remove restores the file exactly", async () => {
     const original = {
       theme: "dark",
-      providerInstances: {
-        claude: { driver: "claude", enabled: true },
-        opencode: { driver: "opencode", enabled: false, serverUrl: "" },
-      },
+      providerInstances: { claude: { driver: "claudeAgent", enabled: true } },
+      providerModelPreferences: { claude: { hiddenModels: ["claude-haiku-4-5"] } },
+      defaultModelSelection: { instanceId: "claude", model: "claude-opus-5-5" },
       customModels: [{ slug: "mine", name: "Mine" }],
     };
-    await writeFile(path, JSON.stringify(original));
-    const { io, out } = capture();
-    assert.equal(await t3SetupCommand([], io, deps({ t3Settings: path })), 0);
+    const h = await fakeHome(original);
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    const saved = await json(h.path);
+    assert.equal(saved.theme, "dark");
+    assert.deepEqual(saved.customModels, original.customModels);
+    assert.deepEqual(saved.providerInstances.claude, original.providerInstances.claude);
+    assert.deepEqual(saved.providerModelPreferences.claude, original.providerModelPreferences.claude);
+    assert.deepEqual(saved.defaultModelSelection, OUR_DEFAULT);
+    assert.deepEqual(await json(`${h.path}.bak`), original);
 
-    const saved = JSON.parse(await readFile(path, "utf8"));
-    for (const [key, value] of Object.entries(original)) {
-      if (key === "providerInstances") continue;
-      assert.equal(JSON.stringify(saved[key]), JSON.stringify(value), `${key} is unchanged`);
+    const { io, out } = capture();
+    assert.equal(await t3RemoveCommand([], io, h.deps()), 0);
+    assert.deepEqual(await json(h.path), original);
+    assert.match(out(), /dl claude is removed from T3 Code/);
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" }, "state file removed");
+    assert.deepEqual(await json(`${h.path}.bak`), original, "the backup is the first one");
+  });
+
+  it("restores providerModelPreferences that was absent, null or an object", async () => {
+    for (const prefs of [undefined, null, {}, { other: { hiddenModels: ["x"] } }]) {
+      const original: Record<string, unknown> = { theme: "light" };
+      if (prefs !== undefined) original.providerModelPreferences = prefs;
+      const h = await fakeHome(original);
+      assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+      assert.deepEqual((await json(h.path)).providerModelPreferences["dl-claude"], expectedPrefs(false));
+      assert.equal(await t3RemoveCommand([], capture().io, h.deps()), 0);
+      assert.deepEqual(await json(h.path), original, `prefs ${JSON.stringify(prefs)}`);
     }
-    for (const [id, instance] of Object.entries(original.providerInstances)) {
-      assert.equal(JSON.stringify(saved.providerInstances[id]), JSON.stringify(instance), `providerInstances.${id} is unchanged`);
+  });
+
+  it("restores defaultModelSelection only while it is still dl claude's", async () => {
+    const h = await fakeHome({ defaultModelSelection: { instanceId: "codex", model: "gpt-6" } });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    const changed = await json(h.path);
+    changed.defaultModelSelection = { instanceId: "claude", model: "claude-sonnet-5-5" }; // the person picked another
+    await writeFile(h.path, JSON.stringify(changed));
+    assert.equal(await t3RemoveCommand([], capture().io, h.deps()), 0);
+    const after = await json(h.path);
+    assert.deepEqual(after.defaultModelSelection, { instanceId: "claude", model: "claude-sonnet-5-5" });
+    assert.equal(after.providerInstances, undefined);
+    assert.equal(after.providerModelPreferences, undefined);
+
+    const absent = await fakeHome({ theme: "x" });
+    assert.equal(await t3SetupCommand([], capture().io, absent.deps()), 0);
+    assert.equal(await t3RemoveCommand([], capture().io, absent.deps()), 0);
+    assert.deepEqual(await json(absent.path), { theme: "x" });
+  });
+
+  it("is a no-op on the second run, and only refreshes the key when it changed", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    const first = await readFile(h.path, "utf8");
+    const state = await readFile(h.statePath, "utf8");
+
+    const again = capture();
+    assert.equal(await t3SetupCommand([], again.io, h.deps()), 0);
+    assert.equal(await readFile(h.path, "utf8"), first);
+    assert.match(again.out(), /dl claude is already set up in T3 Code/);
+    assert.doesNotMatch(again.out(), /Done\./);
+
+    // The person picks another default; a new key refreshes the token and leaves their pick.
+    const picked = JSON.parse(first);
+    picked.defaultModelSelection = { instanceId: "claude", model: "claude-opus-5-5" };
+    await writeFile(h.path, JSON.stringify(picked));
+    const refresh = capture();
+    assert.equal(await t3SetupCommand([], refresh.io, h.deps({ readDlKey: async () => ({ key: KEY2, baseUrl: "https://api.dl.new", anthropicBaseUrl: "", savedAt: "" }) })), 0);
+    const saved = await json(h.path);
+    assert.deepEqual(saved.providerInstances["dl-claude"], expectedInstance(KEY2, false));
+    assert.deepEqual(saved.defaultModelSelection, { instanceId: "claude", model: "claude-opus-5-5" });
+    assert.equal(await readFile(h.statePath, "utf8"), state, "what setup replaced is kept from the first run");
+    assert.match(refresh.out(), /Updated dl claude/);
+    assert.doesNotMatch(refresh.out(), new RegExp(KEY2));
+  });
+
+  it("replaces v1's dl-new instance", async () => {
+    const v1 = { driver: "claudeAgent", displayName: "dl.new", environment: [{ name: "ANTHROPIC_AUTH_TOKEN", value: KEY, sensitive: true }] };
+    const h = await fakeHome({ providerInstances: { "dl-new": v1, claude: { driver: "claudeAgent" } } });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    assert.deepEqual(Object.keys((await json(h.path)).providerInstances).sort(), ["claude", "dl-claude"]);
+  });
+
+  it("refuses malformed JSON, and a dl-claude instance that isn't dl's, leaving the file exactly as it was", async () => {
+    for (const text of ["{ not json", "[]", JSON.stringify({ providerInstances: [] }), JSON.stringify({ providerInstances: { "dl-claude": { driver: "codex" } } })]) {
+      const h = await fakeHome(text);
+      const setup = capture();
+      assert.equal(await t3SetupCommand([], setup.io, h.deps()), 1);
+      assert.match(setup.err(), /left it alone/);
+      const remove = capture();
+      assert.equal(await t3RemoveCommand([], remove.io, h.deps()), 1);
+      assert.equal(await readFile(h.path, "utf8"), text);
+      assert.deepEqual(await readdir(join(h.home, ".t3", "userdata")), ["settings.json"]);
     }
-    assert.deepEqual(saved.providerInstances["dl-new"], ENTRY);
-    assert.deepEqual(JSON.parse(await readFile(`${path}.bak`, "utf8")), original);
-    assert.equal(await mode(path), 0o600);
-    assert.deepEqual((await readdir(dir)).sort(), ["settings.json", "settings.json.bak"]);
-    assert.match(out(), /written into T3 Code's settings/);
   });
 
-  it("is a no-op on the second run: the file is unchanged and no second backup appears", async () => {
-    const dir = join(HOME, "second");
-    await mkdir(dir, { recursive: true });
-    const path = join(dir, "settings.json");
-    await writeFile(path, JSON.stringify({ theme: "dark" }));
-    const d = deps({ t3Settings: path });
-    assert.equal(await t3SetupCommand([], capture().io, d), 0);
-    const first = await readFile(path, "utf8");
-    const backup = await readFile(`${path}.bak`, "utf8");
+  it("respects T3CODE_HOME", async () => {
+    const h = await fakeHome();
+    const base = join(h.home, "elsewhere");
+    assert.equal(t3SetupSettingsPath({ HOME: h.home, T3CODE_HOME: base }), join(base, "userdata", "settings.json"));
+    assert.equal(await t3SetupCommand([], capture().io, h.deps({ env: { HOME: h.home, T3CODE_HOME: base } })), 0);
+    assert.ok((await json(join(base, "userdata", "settings.json"))).providerInstances["dl-claude"]);
+  });
 
+  it("macOS: quits the running app, waits for it to exit, writes, then opens it again", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    let running = true;
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "pgrep") return { code: running ? 0 : 1, stdout: "" };
+      if (command === "osascript") {
+        assert.equal((await json(h.path)).providerInstances, undefined, "not written before the quit");
+        // Exits a moment later, while dl polls.
+        setTimeout(() => (running = false), 0);
+        return { code: 0, stdout: "" };
+      }
+      if (command === "open") {
+        assert.ok((await json(h.path)).providerInstances["dl-claude"], "written before the reopen");
+        return { code: 0, stdout: "" };
+      }
+      return { code: 1, stdout: "" };
+    };
     const { io, out } = capture();
+    const d = h.deps({ platform: "darwin", run, sleep: async (ms) => (h.calls.push(`sleep ${ms}`), await new Promise((r) => setTimeout(r, 1))) });
     assert.equal(await t3SetupCommand([], io, d), 0);
-    assert.equal(await readFile(path, "utf8"), first);
-    assert.equal(await readFile(`${path}.bak`, "utf8"), backup);
-    assert.deepEqual((await readdir(dir)).sort(), ["settings.json", "settings.json.bak"]);
-    assert.match(out(), /already set up/);
+    assert.ok(out().startsWith(`${RESTART_NOTICE}\n`));
+    assert.equal(RESTART_NOTICE, "T3 Code needs to restart to load dl claude. Restarting in 3s… (Ctrl-C to cancel)");
+    assert.deepEqual(h.calls.slice(0, 3), ["pgrep -x T3 Code", "sleep 3000", `osascript -e quit app "T3 Code"`]);
+    assert.equal(h.calls.at(-1), "open -a T3 Code");
+    assert.ok(!h.calls.some((call) => /pkill|kill /.test(call)));
+    assert.ok(out().trimEnd().endsWith(DONE_LINE));
   });
 
-  it("leaves an existing dl-new entry alone without reading a key", async () => {
-    const dir = join(HOME, "already");
-    await mkdir(dir, { recursive: true });
-    const path = join(dir, "settings.json");
-    const original = { providerInstances: { "dl-new": ENTRY } };
-    await writeFile(path, JSON.stringify(original));
-    const { io, out } = capture();
-    const d = deps({ t3Settings: path, readDlKey: async () => assert.fail("no key read expected") });
-    assert.equal(await t3SetupCommand([], io, d), 0);
-    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), original);
-    assert.deepEqual((await readdir(dir)).sort(), ["settings.json"], "no backup");
-    assert.match(out(), /already set up/);
-  });
-
-  it("refuses malformed JSON and leaves the file exactly as it was", async () => {
-    const dir = join(HOME, "broken");
-    await mkdir(dir, { recursive: true });
-    const path = join(dir, "settings.json");
-    await writeFile(path, "{ not json");
+  it("macOS: writes nothing and doesn't reopen when the app won't quit within 15 s", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    const run = async (command: string, args: string[]): Promise<RunResult> => (h.calls.push(`${command} ${args.join(" ")}`), { code: 0, stdout: "" });
     const { io, err } = capture();
-    assert.equal(await t3SetupCommand([], io, deps({ t3Settings: path })), 1);
-    assert.equal(await readFile(path, "utf8"), "{ not json");
-    assert.match(err(), /isn't valid JSON/);
-    assert.match(err(), /left it alone/);
-    assert.deepEqual((await readdir(dir)).sort(), ["settings.json"]);
+    assert.equal(await t3SetupCommand([], io, h.deps({ platform: "darwin", run })), 1);
+    assert.match(err(), /didn't quit within 15s/);
+    assert.deepEqual(await json(h.path), { theme: "dark" });
+    assert.ok(!h.calls.some((call) => call.startsWith("open")));
+    assert.equal(h.calls.filter((call) => call === "sleep 500").length, 30);
   });
 
-  it("refuses while T3 Code is running, naming the quit and the retry", async () => {
-    const dir = join(HOME, "running");
-    await mkdir(dir, { recursive: true });
-    const path = join(dir, "settings.json");
-    await writeFile(join(dir, "server-runtime.json"), JSON.stringify({ pid: process.pid }));
-    const { io, err } = capture();
-    assert.equal(await t3SetupCommand([], io, deps({ t3Settings: path, pidAlive: undefined })), 1);
-    assert.match(err(), /T3 Code is running/);
-    assert.match(err(), /would overwrite/);
-    assert.match(err(), /Quit T3 Code \(or stop its server\)/);
-    assert.match(err(), /dl t3 setup again/);
-    await assert.rejects(readFile(path, "utf8"), { code: "ENOENT" }, "nothing written");
-    assert.deepEqual((await readdir(dir)).sort(), ["server-runtime.json"]);
-  });
-
-  it("never prints the key, in output or errors", async () => {
-    const dir = join(HOME, "secret");
-    await mkdir(dir, { recursive: true });
-    const path = join(dir, "settings.json");
+  it("linux: a running t3 server is left alone, with the command to restart it, and nothing written", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    await writeFile(join(h.home, ".t3", "userdata", "server-runtime.json"), JSON.stringify({ pid: 4242 }));
     const { io, out, err } = capture();
-    assert.equal(await t3SetupCommand([], io, deps({ t3Settings: path })), 0);
-    assert.ok(out().length > 0);
-    assert.doesNotMatch(out(), new RegExp(KEY));
-    assert.doesNotMatch(err(), new RegExp(KEY));
-
-    const noKey = capture();
-    const d = deps({ t3Settings: join(dir, "other.json"), readDlKey: async () => undefined });
-    assert.equal(await t3SetupCommand([], noKey.io, d), 1);
-    assert.match(noKey.err(), /Run dl once to sign in/);
-    assert.doesNotMatch(noKey.out() + noKey.err(), new RegExp(KEY));
+    const d = h.deps({ pidAlive: (pid) => pid === 4242, commandLine: async () => "t3 serve --port 3773" });
+    assert.equal(await t3SetupCommand([], io, d), 1);
+    assert.match(err(), /kill 4242 && dl t3 setup && t3 serve --port 3773/);
+    assert.equal(out(), "");
+    assert.deepEqual(await json(h.path), { theme: "dark" });
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" });
+    assert.deepEqual(h.calls, []);
   });
 
-  it("signs in at a terminal when there is no saved key", async () => {
-    const dir = join(HOME, "signin");
-    await mkdir(dir, { recursive: true });
-    const path = join(dir, "settings.json");
-    const { io } = capture();
+  it("dl t3 remove restarts the macOS app the same way", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    let running = true;
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "osascript") running = false;
+      return { code: command === "pgrep" ? (running ? 0 : 1) : 0, stdout: "" };
+    };
+    const { io, out } = capture();
+    assert.equal(await t3RemoveCommand([], io, h.deps({ platform: "darwin", run })), 0);
+    assert.ok(out().startsWith(RESTART_NOTICE));
+    assert.deepEqual(await json(h.path), { theme: "dark" });
+    assert.equal(h.calls.at(-1), "open -a T3 Code");
+    const again = capture();
+    assert.equal(await t3RemoveCommand([], again.io, h.deps()), 0);
+    assert.match(again.out(), /nothing to remove/);
+  });
+
+  it("signs in at a terminal when there's no saved key, and says to sign in otherwise", async () => {
+    const h = await fakeHome();
     let asked = 0;
-    const d = deps({
-      t3Settings: path,
+    const d = h.deps({
       terminal: true,
       readDlKey: async () => undefined,
-      signIn: async () => (++asked, { key: KEY, baseUrl: "https://api.dl.new", anthropicBaseUrl: DL_NEW_BASE_URL, savedAt: "" }),
+      signIn: async () => (++asked, { key: KEY, baseUrl: "https://api.dl.new", anthropicBaseUrl: "", savedAt: "" }),
     });
-    assert.equal(await t3SetupCommand([], io, d), 0);
+    assert.equal(await t3SetupCommand([], capture().io, d), 0);
     assert.equal(asked, 1);
-    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).providerInstances["dl-new"], ENTRY);
+    assert.deepEqual((await json(h.path)).providerInstances["dl-claude"], expectedInstance(KEY, false));
+
+    const none = await fakeHome();
+    const c = capture();
+    assert.equal(await t3SetupCommand([], c.io, none.deps({ readDlKey: async () => undefined })), 1);
+    assert.match(c.err(), /Run dl once to sign in/);
+    await assert.rejects(readFile(none.path), { code: "ENOENT" });
   });
 
-  it("leaves a providerInstances that isn't an object alone, and shows its usage", async () => {
-    const dir = join(HOME, "instances");
-    await mkdir(dir, { recursive: true });
-    const path = join(dir, "settings.json");
-    await writeFile(path, JSON.stringify({ providerInstances: [] }));
-    const { io, err } = capture();
-    assert.equal(await t3SetupCommand([], io, deps({ t3Settings: path })), 1);
-    assert.match(err(), /providerInstances .* isn't an object/);
-    assert.equal(await readFile(path, "utf8"), JSON.stringify({ providerInstances: [] }));
+  it("shows its usage", async () => {
+    const h = await fakeHome();
     const help = capture();
-    assert.equal(await t3SetupCommand(["--help"], help.io, deps({ t3Settings: path })), 0);
-    assert.match(help.out(), /Usage: dl t3 setup/);
-    assert.equal(await t3SetupCommand(["extra"], help.io, deps({ t3Settings: path })), 2);
+    assert.equal(await t3SetupCommand(["--help"], help.io, h.deps()), 0);
+    assert.match(help.out(), /Usage: dl t3 setup \| dl t3 remove/);
+    assert.equal(await t3SetupCommand(["extra"], capture().io, h.deps()), 2);
+    assert.equal(await t3RemoveCommand(["extra"], capture().io, h.deps()), 2);
   });
 
-  it("is reached as dl t3 setup, while every other t3 argument still goes to t3", async () => {
-    let setupArgs: string[] | undefined;
-    let t3Args: string[] | undefined;
+  it("is reached as dl t3 setup and dl t3 remove, while every other t3 argument still goes to t3", async () => {
+    const seen: string[] = [];
     const { io } = capture();
-    const recordAgentUse = async () => undefined;
-    assert.equal(
-      await main(["t3", "setup"], io, {
-        t3Setup: async (args) => ((setupArgs = args), 0),
-        t3: async () => assert.fail("t3 must not run for setup"),
-        recordAgentUse,
-        reportPick: () => undefined,
-      }),
-      0,
-    );
-    assert.deepEqual(setupArgs, []);
-    assert.equal(t3Args, undefined);
-
-    assert.equal(
-      await main(["t3", "serve", "--port", "3773"], io, {
-        t3Setup: async () => assert.fail("setup must not run"),
-        t3: async (args) => ((t3Args = args), 0),
-        recordAgentUse,
-        reportPick: () => undefined,
-      }),
-      0,
-    );
-    assert.deepEqual(t3Args, ["serve", "--port", "3773"]);
+    const options = {
+      t3Setup: async (args: string[]) => (seen.push(`setup ${args.join(" ")}`), 0),
+      t3Remove: async (args: string[]) => (seen.push(`remove ${args.join(" ")}`), 0),
+      t3: async (args: string[]) => (seen.push(`t3 ${args.join(" ")}`), 0),
+      recordAgentUse: async () => undefined,
+      reportPick: () => undefined,
+    };
+    assert.equal(await main(["t3", "setup"], io, options), 0);
+    assert.equal(await main(["t3", "remove"], io, options), 0);
+    assert.equal(await main(["t3", "serve", "--port", "3773"], io, options), 0);
+    assert.deepEqual(seen, ["setup ", "remove ", "t3 serve --port 3773"]);
   });
 });

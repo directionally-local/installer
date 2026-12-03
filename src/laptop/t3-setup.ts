@@ -1,37 +1,70 @@
+import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { browserSignIn, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
-import { t3SettingsPath } from "./t3.js";
+import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL } from "./claude.js";
+import { browserSignIn, dlKeyPath, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
+import { freeTierModels } from "./opencode.js";
+import { hasKimi, KIMI_MODEL, planModelName } from "./plan-models.js";
 
 /**
- * `dl t3 setup`: writes a dl.new provider instance into T3 Code's settings
- * (~/.t3/userdata/settings.json) so a T3 Code user gets dl with nothing pasted.
+ * `dl t3 setup` / `dl t3 remove`: a "dl claude" provider in T3 Code with nothing pasted.
  *
- * T3 Code reads its provider instances from that file. The entry dl writes is T3 Code's own
- * Claude agent driver (`claudeAgent`) pointed at dl's Anthropic-style endpoint, with the
- * person's long-lived dl key as ANTHROPIC_AUTH_TOKEN. Every other key and every other provider
- * instance is kept. The file is written atomically (a 0600 temp file renamed over it), and the
- * first change to an existing file keeps one backup (`settings.json.bak`).
+ * T3 Code reads its provider instances from ~/.t3/userdata/settings.json ($T3CODE_HOME/userdata
+ * when set). dl writes one instance, "dl-claude": T3 Code's own Claude agent driver
+ * (`claudeAgent`) pointed at dl's Anthropic-style endpoint with the person's dl key as
+ * ANTHROPIC_AUTH_TOKEN, listing dl's models (DeepSeek V4.1 Flash; Kimi K3.1 when the plan's
+ * GET /v1/models lists it) and hiding T3 Code's bundled Claude models under it. New threads
+ * start on it: defaultModelSelection is set to dl claude · DeepSeek. What that replaced
+ * (defaultModelSelection, providerModelPreferences) is kept in t3-setup.json next to dl's key,
+ * mode 600, so `dl t3 remove` puts it back exactly.
  *
- * T3 Code's server rewrites this file while it runs, so dl refuses to write while it is up
- * (server-runtime.json names the server's pid). A file that isn't a JSON object is never
- * rewritten. The key is never printed.
+ * T3 Code's server keeps the file in memory and writes it back, so it must not run while dl
+ * writes. The macOS desktop app is quit (osascript), the file written once it has exited, and
+ * the app opened again. A `t3` server (Linux, or the CLI anywhere) isn't restarted by dl: it
+ * prints the command and changes nothing. A file that isn't a JSON object is never rewritten;
+ * the first change keeps one backup (settings.json.bak); writes are a 0600 temp file renamed
+ * over it; every other key is kept. The key is never printed.
  */
 
 type Env = Record<string, string | undefined>;
 
-/** T3 Code's provider instance id for dl.new. */
-export const DL_NEW_INSTANCE = "dl-new";
-export const DL_NEW_DISPLAY_NAME = "dl.new";
-export const DL_NEW_BASE_URL = "https://api.dl.new/anthropic";
+/** T3 Code's provider instance id for dl claude. */
+export const DL_CLAUDE_INSTANCE = "dl-claude";
+export const DL_CLAUDE_DISPLAY_NAME = "dl claude";
+export const DL_CLAUDE_ACCENT = "#E2591B";
+/** The instance v1 of dl t3 setup wrote; replaced by dl-claude. */
+const V1_INSTANCE = "dl-new";
+const V1_DISPLAY_NAME = "dl.new";
+/** The desktop app's name (macOS). */
+export const T3_APP = "T3 Code";
 
-export const T3_SETUP_USAGE = `  Usage: dl t3 setup
+/**
+ * T3 Code lists its bundled Claude catalog under every Claude-type provider; these are hidden
+ * under dl claude so its picker shows dl's models only (T3 Code's model-manifest.json, 3 Dec 2026).
+ */
+export const T3_BUNDLED_CLAUDE_SLUGS = [
+  "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+  "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
+  "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5", "claude-haiku-4-5",
+] as const;
 
-  Puts dl.new into T3 Code's settings (~/.t3/userdata/settings.json): one provider instance
-  ("dl-new") that T3 Code's desktop, web and phone apps use with your dl plan, so nothing is
-  pasted. Quit T3 Code first (its server keeps the file in memory); rerunning it changes nothing,
-  and the first change keeps a backup (settings.json.bak).
+export const RESTART_NOTICE = "T3 Code needs to restart to load dl claude. Restarting in 3s… (Ctrl-C to cancel)";
+export const DONE_LINE = `Done. Open T3 Code: new threads start on dl claude · ${planModelName({ id: CLAUDE_MODEL })}.`;
+const RESTART_DELAY_MS = 3_000;
+const QUIT_TIMEOUT_MS = 15_000;
+const QUIT_POLL_MS = 500;
+
+export const T3_SETUP_USAGE = `  Usage: dl t3 setup | dl t3 remove
+
+  dl t3 setup adds "dl claude" to T3 Code (~/.t3/userdata/settings.json): T3 Code's Claude agent on
+  your dl plan, with DeepSeek V4.1 Flash (and Kimi K3.1 on Plus and Max), and makes it the model new
+  threads start on. Signs in first if needed; nothing is pasted. If the T3 Code app is open it is
+  restarted (macOS); a running t3 server is left alone and the command to restart it is shown.
+  Rerunning it changes nothing. The first change keeps a backup (settings.json.bak).
+
+  dl t3 remove takes dl claude out again and puts back the default model it replaced.
 `;
 
 export interface T3SetupIO {
@@ -40,48 +73,264 @@ export interface T3SetupIO {
   color?: boolean;
 }
 
+export interface RunResult {
+  code: number;
+  stdout: string;
+}
+
 export interface T3SetupDeps {
-  /** The environment HOME comes from; process.env unless replaced. */
+  /** The environment HOME, T3CODE_HOME and XDG_CONFIG_HOME come from; process.env unless replaced. */
   env?: Env;
-  /** T3 Code's settings file; ~/.t3/userdata/settings.json under HOME unless replaced. */
+  /** T3 Code's settings file; t3SetupSettingsPath(env) unless replaced. */
   t3Settings?: string;
+  /** Where what dl replaced is kept; t3SetupStatePath(env) unless replaced. */
+  statePath?: string;
   /** The key saved by dl's own sign-in; readDlKey(env) unless replaced. */
   readDlKey?: () => Promise<DlKey | undefined>;
   /** The browser sign-in, when there's a terminal and no saved key; browserSignIn unless replaced. */
   signIn?: (io: SignInIO) => Promise<DlKey | undefined>;
   /** Whether there's a terminal to sign in on; stdin and stderr being TTYs unless replaced. */
   terminal?: boolean;
+  /** The models the key may use (GET /v1/models); freeTierModels unless replaced. */
+  models?: (key: DlKey) => Promise<readonly { id: string }[]>;
   /** Whether a pid is alive; process.kill(pid, 0) unless replaced. */
   pidAlive?: (pid: number) => boolean;
+  /** process.platform unless replaced. */
+  platform?: NodeJS.Platform;
+  /** Runs a program (pgrep, osascript, open) without a shell; execFile unless replaced. */
+  run?: (command: string, args: string[]) => Promise<RunResult>;
+  sleep?: (ms: number) => Promise<void>;
+  /** A pid's command line, for the restart command; /proc/PID/cmdline unless replaced. */
+  commandLine?: (pid: number) => Promise<string | undefined>;
+}
+
+/** T3 Code's settings file: $T3CODE_HOME/userdata/settings.json, else ~/.t3/userdata/settings.json. */
+export function t3SetupSettingsPath(env: Env): string {
+  const base = env.T3CODE_HOME?.trim() || join(env.HOME || homedir(), ".t3");
+  return join(base, "userdata", "settings.json");
+}
+
+/** What dl t3 setup replaced, next to dl's key: ~/.config/directionallylocal/t3-setup.json. */
+export function t3SetupStatePath(env: Env): string {
+  return join(dirname(dlKeyPath(env)), "t3-setup.json");
 }
 
 /** The provider instance dl writes: T3 Code's Claude agent on dl's Anthropic endpoint. */
-export function dlNewInstance(key: string): Record<string, unknown> {
+export function dlClaudeInstance(input: { key: string; origin: string; kimi: boolean }): Record<string, unknown> {
+  const env = (name: string, value: string, sensitive = false) => ({ name, value, sensitive });
   return {
     driver: "claudeAgent",
-    displayName: DL_NEW_DISPLAY_NAME,
+    displayName: DL_CLAUDE_DISPLAY_NAME,
+    accentColor: DL_CLAUDE_ACCENT,
+    enabled: true,
+    config: {
+      customModels: [
+        { slug: CLAUDE_MODEL, name: planModelName({ id: CLAUDE_MODEL }), capabilities: {} },
+        ...(input.kimi ? [{ slug: KIMI_MODEL, name: planModelName({ id: KIMI_MODEL }), capabilities: {} }] : []),
+      ],
+    },
     environment: [
-      { name: "ANTHROPIC_BASE_URL", value: DL_NEW_BASE_URL, sensitive: false },
-      { name: "ANTHROPIC_AUTH_TOKEN", value: key, sensitive: true },
-      { name: "ANTHROPIC_API_KEY", value: "", sensitive: false },
+      env("ANTHROPIC_BASE_URL", `${input.origin}/anthropic`),
+      env("ANTHROPIC_AUTH_TOKEN", input.key, true),
+      env("ANTHROPIC_API_KEY", ""),
+      env("ANTHROPIC_MODEL", CLAUDE_MODEL),
+      env("ANTHROPIC_DEFAULT_OPUS_MODEL", CLAUDE_MODEL),
+      env("ANTHROPIC_DEFAULT_SONNET_MODEL", CLAUDE_MODEL),
+      env("ANTHROPIC_DEFAULT_HAIKU_MODEL", CLAUDE_MODEL),
+      env("ANTHROPIC_SMALL_FAST_MODEL", CLAUDE_MODEL),
+      env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(CLAUDE_CONTEXT_WINDOW)),
     ],
   };
 }
+
+/** dl claude's providerModelPreferences entry: T3 Code's Claude models hidden, dl's in order. */
+export function dlClaudePreferences(kimi: boolean): Record<string, unknown> {
+  return { hiddenModels: [...T3_BUNDLED_CLAUDE_SLUGS], modelOrder: kimi ? [CLAUDE_MODEL, KIMI_MODEL] : [CLAUDE_MODEL] };
+}
+
+export const DL_CLAUDE_DEFAULT_SELECTION = { instanceId: DL_CLAUDE_INSTANCE, model: CLAUDE_MODEL };
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Whether an instance already carries a non-empty ANTHROPIC_AUTH_TOKEN. */
-function hasAuthToken(instance: Record<string, unknown>): boolean {
-  const environment = instance.environment;
-  if (!Array.isArray(environment)) return false;
-  return environment.some(
-    (entry) => isObject(entry) && entry.name === "ANTHROPIC_AUTH_TOKEN" && typeof entry.value === "string" && entry.value.trim() !== "",
-  );
+/** Whether `actual` has everything `wanted` has (T3 Code may add its own fields when it rewrites). */
+function covers(actual: unknown, wanted: unknown): boolean {
+  if (Array.isArray(wanted)) {
+    return Array.isArray(actual) && actual.length === wanted.length && wanted.every((item, i) => covers(actual[i], item));
+  }
+  if (isObject(wanted)) return isObject(actual) && Object.entries(wanted).every(([key, value]) => covers(actual[key], value));
+  return actual === wanted;
 }
 
-/** Whether a pid is alive: process.kill(pid, 0) succeeds, or fails with EPERM (someone else's). */
+/** A setting's value before dl changed it; `present: false` when the key wasn't there. */
+interface Saved {
+  present: boolean;
+  value?: unknown;
+}
+
+/** t3-setup.json: what dl t3 setup replaced. */
+export interface T3SetupState {
+  version: 1;
+  settings: string;
+  providerInstances: Saved;
+  providerModelPreferences: Saved;
+  defaultModelSelection: Saved;
+}
+
+const saved = (settings: Record<string, unknown>, key: string): Saved =>
+  Object.hasOwn(settings, key) ? { present: true, value: settings[key] } : { present: false };
+
+function isV1Instance(instance: unknown): boolean {
+  return isObject(instance) && instance.driver === "claudeAgent" && instance.displayName === V1_DISPLAY_NAME;
+}
+
+/**
+ * The settings with dl claude in, and what it replaced (only when it wasn't there yet: a refresh
+ * keeps the first record). `changed` is false when everything is already as dl writes it.
+ */
+export function applySetup(
+  settings: Record<string, unknown>,
+  input: { instance: Record<string, unknown>; preferences: Record<string, unknown>; path: string; previous?: T3SetupState },
+): { next: Record<string, unknown>; changed: boolean; fresh: boolean; state?: T3SetupState } {
+  const instances = isObject(settings.providerInstances) ? settings.providerInstances : {};
+  const current = instances[DL_CLAUDE_INSTANCE];
+  const prefs = settings.providerModelPreferences;
+  const currentPrefs = isObject(prefs) ? prefs[DL_CLAUDE_INSTANCE] : undefined;
+  const v1 = isV1Instance(instances[V1_INSTANCE]);
+  const fresh = current === undefined;
+  if (!fresh && !v1 && covers(current, input.instance) && covers(currentPrefs, input.preferences)) {
+    return { next: settings, changed: false, fresh: false };
+  }
+
+  const nextInstances: Record<string, unknown> = { ...instances };
+  if (v1) delete nextInstances[V1_INSTANCE];
+  const base = isObject(current) ? current : {};
+  const baseConfig = isObject(base.config) ? base.config : {};
+  nextInstances[DL_CLAUDE_INSTANCE] = { ...base, ...input.instance, config: { ...baseConfig, ...(input.instance.config as Record<string, unknown>) } };
+  const next: Record<string, unknown> = {
+    ...settings,
+    providerInstances: nextInstances,
+    providerModelPreferences: { ...(isObject(prefs) ? prefs : {}), [DL_CLAUDE_INSTANCE]: input.preferences },
+  };
+  if (!fresh) return { next, changed: true, fresh: false };
+
+  next.defaultModelSelection = { ...DL_CLAUDE_DEFAULT_SELECTION };
+  // A default that's already dl claude's (left from an earlier setup) isn't what it replaced.
+  const ours = isObject(settings.defaultModelSelection) && settings.defaultModelSelection.instanceId === DL_CLAUDE_INSTANCE;
+  const state: T3SetupState = {
+    version: 1,
+    settings: input.path,
+    providerInstances: { present: Object.hasOwn(settings, "providerInstances") },
+    providerModelPreferences: saved(settings, "providerModelPreferences"),
+    defaultModelSelection: ours && input.previous ? input.previous.defaultModelSelection : ours ? { present: false } : saved(settings, "defaultModelSelection"),
+  };
+  return { next, changed: true, fresh: true, state };
+}
+
+/**
+ * The settings without dl claude, with what setup replaced put back: defaultModelSelection only
+ * while it is still dl claude's, providerModelPreferences as it was apart from the person's own
+ * changes since. `changed` is false when there's nothing of dl's in them.
+ */
+export function applyRemove(settings: Record<string, unknown>, state?: T3SetupState): { next: Record<string, unknown>; changed: boolean } {
+  const next: Record<string, unknown> = { ...settings };
+  let changed = false;
+
+  if (isObject(settings.providerInstances) && Object.hasOwn(settings.providerInstances, DL_CLAUDE_INSTANCE)) {
+    const instances = { ...settings.providerInstances };
+    delete instances[DL_CLAUDE_INSTANCE];
+    if (Object.keys(instances).length === 0 && !state?.providerInstances.present) delete next.providerInstances;
+    else next.providerInstances = instances;
+    changed = true;
+  }
+
+  const prefs = settings.providerModelPreferences;
+  if (isObject(prefs) && Object.hasOwn(prefs, DL_CLAUDE_INSTANCE)) {
+    const rest = { ...prefs };
+    delete rest[DL_CLAUDE_INSTANCE];
+    const before = state?.providerModelPreferences;
+    const beforeOurs = before?.present && isObject(before.value) ? before.value[DL_CLAUDE_INSTANCE] : undefined;
+    if (beforeOurs !== undefined) rest[DL_CLAUDE_INSTANCE] = beforeOurs;
+    if (Object.keys(rest).length > 0) next.providerModelPreferences = rest;
+    else if (before?.present && before.value === null) next.providerModelPreferences = null;
+    else if (before?.present) next.providerModelPreferences = rest;
+    else delete next.providerModelPreferences;
+    changed = true;
+  }
+
+  const selection = settings.defaultModelSelection;
+  if (isObject(selection) && selection.instanceId === DL_CLAUDE_INSTANCE) {
+    const before = state?.defaultModelSelection;
+    if (before?.present) next.defaultModelSelection = before.value;
+    else delete next.defaultModelSelection;
+    changed = true;
+  }
+  return { next, changed };
+}
+
+/** Reads T3 Code's settings: {} when there's no file, a message when it isn't a JSON object. */
+async function readSettings(path: string): Promise<{ settings: Record<string, unknown>; exists: boolean } | { problem: string }> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { settings: {}, exists: false };
+    return { problem: `couldn't read ${path}: ${(error as Error).message}` };
+  }
+  if (text.trim() === "") return { settings: {}, exists: true };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { problem: `${path} isn't valid JSON, so dl left it alone.` };
+  }
+  if (!isObject(parsed)) return { problem: `${path} isn't a JSON object, so dl left it alone.` };
+  if (parsed.providerInstances !== undefined && !isObject(parsed.providerInstances)) {
+    return { problem: `providerInstances in ${path} isn't an object, so dl left it alone.` };
+  }
+  const current = isObject(parsed.providerInstances) ? parsed.providerInstances[DL_CLAUDE_INSTANCE] : undefined;
+  if (current !== undefined && !(isObject(current) && current.driver === "claudeAgent")) {
+    return { problem: `providerInstances.${DL_CLAUDE_INSTANCE} in ${path} isn't dl's, so dl left it alone.` };
+  }
+  return { settings: parsed, exists: true };
+}
+
+/** Writes a file atomically, mode 600: a temp file renamed over it. */
+async function writeAtomic(path: string, text: string, dirMode?: number): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, ...(dirMode === undefined ? {} : { mode: dirMode }) });
+  const temp = `${path}.dl-${process.pid}.tmp`;
+  await writeFile(temp, text, { mode: 0o600 });
+  await rename(temp, path);
+}
+
+/** Writes settings atomically, keeping one backup of an existing file; an error message or undefined. */
+async function writeSettings(path: string, settings: Record<string, unknown>, backup: boolean): Promise<string | undefined> {
+  try {
+    if (backup) {
+      await copyFile(path, `${path}.bak`, fsConstants.COPYFILE_EXCL /* only the first time */).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      });
+    }
+    await writeAtomic(path, `${JSON.stringify(settings, null, 2)}\n`);
+    return undefined;
+  } catch (error) {
+    return `couldn't write ${path}: ${(error as Error).message}`;
+  }
+}
+
+async function readState(path: string): Promise<T3SetupState | undefined> {
+  try {
+    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (!isObject(value) || value.version !== 1) return undefined;
+    const ok = (s: unknown) => isObject(s) && typeof s.present === "boolean";
+    if (!ok(value.providerInstances) || !ok(value.providerModelPreferences) || !ok(value.defaultModelSelection)) return undefined;
+    return value as unknown as T3SetupState;
+  } catch {
+    return undefined;
+  }
+}
+
 function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -91,43 +340,110 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-/** Whether T3 Code's server is running: server-runtime.json names a live pid. */
-async function t3Running(stateDir: string, alive: (pid: number) => boolean): Promise<boolean> {
+function run(command: string, args: string[]): Promise<RunResult> {
+  return new Promise((resolve) => {
+    execFile(command, args, { timeout: 10_000 }, (error, stdout) => {
+      const code = error ? (typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : 1) : 0;
+      resolve({ code, stdout: String(stdout ?? "") });
+    });
+  });
+}
+
+async function procCommandLine(pid: number): Promise<string | undefined> {
   try {
-    const parsed: unknown = JSON.parse(await readFile(join(stateDir, "server-runtime.json"), "utf8"));
-    if (!isObject(parsed)) return false;
-    const pid = parsed.pid;
-    return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && alive(pid);
+    const parts = (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0").filter(Boolean);
+    if (parts.length === 0) return undefined;
+    return parts.map((part) => (/^[\w@%+=:,./-]+$/.test(part) ? part : `'${part.replace(/'/g, `'\\''`)}'`)).join(" ");
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-/** Writes settings atomically, keeping one backup of an existing file; an error message or undefined. */
-async function writeSettings(path: string, settings: Record<string, unknown>, options: { backup?: boolean } = {}): Promise<string | undefined> {
+interface Resolved {
+  env: Env;
+  path: string;
+  statePath: string;
+  platform: NodeJS.Platform;
+  alive: (pid: number) => boolean;
+  run: (command: string, args: string[]) => Promise<RunResult>;
+  sleep: (ms: number) => Promise<void>;
+  commandLine: (pid: number) => Promise<string | undefined>;
+}
+
+function resolve(deps: T3SetupDeps): Resolved {
+  const env = deps.env ?? process.env;
+  return {
+    env,
+    path: deps.t3Settings ?? t3SetupSettingsPath(env),
+    statePath: deps.statePath ?? t3SetupStatePath(env),
+    platform: deps.platform ?? process.platform,
+    alive: deps.pidAlive ?? pidAlive,
+    run: deps.run ?? run,
+    sleep: deps.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
+    commandLine: deps.commandLine ?? procCommandLine,
+  };
+}
+
+/** T3 Code's server pid, when server-runtime.json names a live one. */
+async function serverPid(r: Resolved): Promise<number | undefined> {
   try {
-    await mkdir(dirname(path), { recursive: true });
-    if (options.backup) {
-      await copyFile(path, `${path}.bak`, fsConstants.COPYFILE_EXCL /* only the first time */).catch((error) => {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      });
-    }
-    const temp = `${path}.dl-${process.pid}.tmp`;
-    await writeFile(temp, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
-    await rename(temp, path);
+    const parsed: unknown = JSON.parse(await readFile(join(dirname(r.path), "server-runtime.json"), "utf8"));
+    const pid = isObject(parsed) ? parsed.pid : undefined;
+    return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && r.alive(pid) ? pid : undefined;
+  } catch {
     return undefined;
-  } catch (error) {
-    return `couldn't write ${path}: ${(error as Error).message}`;
   }
+}
+
+/** Whether the T3 Code desktop app is running (macOS): a process named exactly "T3 Code". */
+async function appRunning(r: Resolved): Promise<boolean> {
+  if (r.platform !== "darwin") return false;
+  return (await r.run("pgrep", ["-x", T3_APP])).code === 0;
 }
 
 /**
- * `dl t3 setup`: writes dl.new into T3 Code's settings. Refuses while T3 Code runs, and never
- * rewrites a file it can't read as a JSON object. Uses the key dl's sign-in saved, or signs in
- * at a terminal; with neither, says to run `dl` once. Returns 0 when the entry is there (written
- * now or already), 1 when it couldn't be.
+ * Runs `write` with T3 Code not running. Not running: just writes. The macOS app: says so, waits
+ * 3 s (Ctrl-C cancels), quits it, waits for it to exit, writes, opens it again. A t3 server:
+ * prints the command that restarts it with the change and writes nothing (1).
  */
-export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3SetupDeps = {}): Promise<number> {
+async function withT3Stopped(io: T3SetupIO, r: Resolved, command: string, write: () => Promise<number>): Promise<number> {
+  const app = await appRunning(r);
+  const pid = await serverPid(r);
+  if (!app && pid === undefined) return await write();
+
+  if (!app && pid !== undefined) {
+    const start = (await r.commandLine(pid)) ?? "t3 serve";
+    io.err(
+      `T3 Code's server is running (pid ${pid}) and keeps ${r.path} in memory, so dl didn't change it.\n` +
+        `Restart it with this, from the same place you started it:\n\n` +
+        `  kill ${pid} && ${command} && ${start}\n\n` +
+        `(If it runs as T3 Code's service: t3 service stop && ${command} && t3 service start)\n`,
+    );
+    return 1;
+  }
+
+  io.out(`${RESTART_NOTICE}\n`);
+  await r.sleep(RESTART_DELAY_MS);
+  await r.run("osascript", ["-e", `quit app "${T3_APP}"`]);
+  let waited = 0;
+  while ((await appRunning(r)) || (pid !== undefined && r.alive(pid))) {
+    if (waited >= QUIT_TIMEOUT_MS) {
+      io.err(`T3 Code didn't quit within ${QUIT_TIMEOUT_MS / 1000}s, so dl didn't change its settings. Quit it and run ${command} again.\n`);
+      return 1;
+    }
+    await r.sleep(QUIT_POLL_MS);
+    waited += QUIT_POLL_MS;
+  }
+  const code = await write();
+  if ((await r.run("open", ["-a", T3_APP])).code !== 0) io.out("Open T3 Code again.\n");
+  return code;
+}
+
+async function defaultModels(key: DlKey): Promise<readonly { id: string }[]> {
+  return await freeTierModels((url, init) => fetch(url, init), key.baseUrl, key.key);
+}
+
+function usage(args: string[], io: T3SetupIO): number | undefined {
   if (args.includes("--help") || args.includes("-h") || args[0] === "help") {
     io.out(T3_SETUP_USAGE);
     return 0;
@@ -136,78 +452,112 @@ export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3Setu
     io.err(T3_SETUP_USAGE);
     return 2;
   }
-  const env = deps.env ?? process.env;
-  const path = deps.t3Settings ?? t3SettingsPath(env);
-  const alive = deps.pidAlive ?? pidAlive;
-  if (await t3Running(dirname(path), alive)) {
-    io.err(`  T3 Code is running, and its server would overwrite ${path}. Quit T3 Code (or stop its server) and run dl t3 setup again.\n`);
+  return undefined;
+}
+
+/**
+ * `dl t3 setup`: adds dl claude to T3 Code and makes it the model new threads start on. Signs in
+ * first when dl has no key (at a terminal). 0 when dl claude is there (now or already), 1 when it
+ * couldn't be written.
+ */
+export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3SetupDeps = {}): Promise<number> {
+  const shown = usage(args, io);
+  if (shown !== undefined) return shown;
+  const r = resolve(deps);
+
+  const first = await readSettings(r.path);
+  if ("problem" in first) {
+    io.err(`${first.problem}\n`);
     return 1;
   }
 
-  let text: string | undefined;
-  try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      io.err(`  couldn't read ${path}: ${(error as Error).message}\n`);
-      return 1;
-    }
-  }
-  let settings: Record<string, unknown> = {};
-  if (text !== undefined && text.trim() !== "") {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      io.err(`  ${path} isn't valid JSON, so dl left it alone.\n`);
-      return 1;
-    }
-    if (!isObject(parsed)) {
-      io.err(`  ${path} isn't a JSON object, so dl left it alone.\n`);
-      return 1;
-    }
-    settings = parsed;
-  }
-
-  const instances = settings.providerInstances;
-  if (instances !== undefined && !isObject(instances)) {
-    io.err(`  providerInstances in ${path} isn't an object, so dl left it alone.\n`);
-    return 1;
-  }
-  const current = instances?.[DL_NEW_INSTANCE];
-  if (current !== undefined && !isObject(current)) {
-    io.err(`  providerInstances.${DL_NEW_INSTANCE} in ${path} isn't an object, so dl left it alone.\n`);
-    return 1;
-  }
-  if (current !== undefined && hasAuthToken(current)) {
-    io.out(`  dl.new is already set up in T3 Code's settings (${path}). Open T3 Code and pick dl.new.\n`);
-    return 0;
-  }
-
-  let key = await (deps.readDlKey ?? (() => readDlKey(env)))();
+  let key = await (deps.readDlKey ?? (() => readDlKey(r.env)))();
   if (!key) {
     const terminal = deps.terminal ?? (process.stdin.isTTY === true && process.stderr.isTTY === true);
     if (!terminal) {
-      io.err("  dl needs a dl key to write into T3 Code's settings. Run dl once to sign in, then run dl t3 setup again.\n");
+      io.err("dl needs you signed in to add dl claude to T3 Code. Run dl once to sign in, then run dl t3 setup again.\n");
       return 1;
     }
-    key = await (deps.signIn ?? ((signInIO) => browserSignIn(signInIO, { env })))({
+    key = await (deps.signIn ?? ((signInIO) => browserSignIn(signInIO, { env: r.env })))({
       out: io.out,
       err: io.err,
       ...(io.color === undefined ? {} : { color: io.color }),
     });
     if (!key) return 1;
   }
+  const kimi = hasKimi(await (deps.models ?? defaultModels)(key));
+  const input = { instance: dlClaudeInstance({ key: key.key, origin: key.baseUrl, kimi }), preferences: dlClaudePreferences(kimi), path: r.path };
 
-  const next: Record<string, unknown> = {
-    ...settings,
-    providerInstances: { ...instances, [DL_NEW_INSTANCE]: dlNewInstance(key.key) },
-  };
-  const problem = await writeSettings(path, next, { backup: text !== undefined });
-  if (problem) {
-    io.err(`  ${problem}\n`);
+  if (!applySetup(first.settings, input).changed) {
+    io.out(`dl claude is already set up in T3 Code (${r.path}).\n`);
+    return 0;
+  }
+
+  let fresh = false;
+  const code = await withT3Stopped(io, r, "dl t3 setup", async () => {
+    // Read again: T3 Code may have written the file as it quit.
+    const now = await readSettings(r.path);
+    if ("problem" in now) {
+      io.err(`${now.problem}\n`);
+      return 1;
+    }
+    const result = applySetup(now.settings, { ...input, previous: await readState(r.statePath) });
+    if (!result.changed) return 0;
+    fresh = result.fresh;
+    try {
+      if (result.state) await writeAtomic(r.statePath, `${JSON.stringify(result.state, null, 2)}\n`, 0o700);
+    } catch (error) {
+      io.err(`couldn't write ${r.statePath}: ${(error as Error).message}\n`);
+      return 1;
+    }
+    const problem = await writeSettings(r.path, result.next, now.exists);
+    if (problem) {
+      io.err(`${problem}\n`);
+      return 1;
+    }
+    return 0;
+  });
+  if (code !== 0) return code;
+  io.out(fresh ? `Added dl claude to T3 Code (${r.path}).\n` : `Updated dl claude in T3 Code (${r.path}).\n`);
+  io.out(`${DONE_LINE}\n`);
+  return 0;
+}
+
+/** `dl t3 remove`: takes dl claude out of T3 Code and puts back the default it replaced. */
+export async function t3RemoveCommand(args: string[], io: T3SetupIO, deps: T3SetupDeps = {}): Promise<number> {
+  const shown = usage(args, io);
+  if (shown !== undefined) return shown;
+  const r = resolve(deps);
+
+  const first = await readSettings(r.path);
+  if ("problem" in first) {
+    io.err(`${first.problem}\n`);
     return 1;
   }
-  io.out(`  dl.new was written into T3 Code's settings (${path}). Open T3 Code and pick dl.new; there's nothing to paste.\n`);
+  const state = await readState(r.statePath);
+  if (!applyRemove(first.settings, state).changed) {
+    await rm(r.statePath, { force: true });
+    io.out(`dl claude isn't in T3 Code (${r.path}); nothing to remove.\n`);
+    return 0;
+  }
+  const code = await withT3Stopped(io, r, "dl t3 remove", async () => {
+    const now = await readSettings(r.path);
+    if ("problem" in now) {
+      io.err(`${now.problem}\n`);
+      return 1;
+    }
+    const result = applyRemove(now.settings, state);
+    if (result.changed) {
+      const problem = await writeSettings(r.path, result.next, now.exists);
+      if (problem) {
+        io.err(`${problem}\n`);
+        return 1;
+      }
+    }
+    await rm(r.statePath, { force: true });
+    return 0;
+  });
+  if (code !== 0) return code;
+  io.out(`Done. dl claude is removed from T3 Code (${r.path}).\n`);
   return 0;
 }
