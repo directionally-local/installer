@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.65.0](https://github.com/directionally-local/installer/compare/v0.64.1...v0.65.0) (2026-12-03)
+
+
+### Features
+
+* **free:** report request prompt sizes per agent for admins (ENG-155) ([#575](https://github.com/directionally-local/installer/issues/575)) ([66c79a6](https://github.com/directionally-local/installer/commit/66c79a6ad4682299cae688ebc81abf17cbefd376))
+* **laptop:** dl t3 sets up dl claude and opens the T3 Code app (ENG-179) ([#583](https://github.com/directionally-local/installer/issues/583)) ([a1ec770](https://github.com/directionally-local/installer/commit/a1ec770c6d83fcb0723a5fb788f045f97ce2adae))
+
 ## [0.64.1](https://github.com/directionally-local/installer/compare/v0.64.0...v0.64.1) (2026-12-03)
 
 
