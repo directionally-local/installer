@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.64.0](https://github.com/directionally-local/installer/compare/v0.63.0...v0.64.0) (2026-12-03)
+
+
+### Features
+
+* **laptop:** dl t3 setup v2: dl claude with DeepSeek/Kimi, preselected, auto-restart (ENG-179) ([#576](https://github.com/directionally-local/installer/issues/576)) ([1c0fdad](https://github.com/directionally-local/installer/commit/1c0fdad9aa1b6e4955fde94e4bb3a43417b65b25))
+
 ## [0.63.0](https://github.com/directionally-local/installer/compare/v0.62.0...v0.63.0) (2026-12-03)
 
 
