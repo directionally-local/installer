@@ -22,6 +22,7 @@ __all__ = [
     "people",
     "payments_in_window",
     "paid_checkouts",
+    "paid_reconcile",
     "refusals",
     "errors_today",
     "weekly_cohorts",
@@ -319,6 +320,31 @@ def paid_checkouts(since, until):
         return {"ok": True, "paid": payments_in_window(rows, since, until), "error": None}
     except Exception as exc:  # noqa: BLE001 - one source must not take the page down
         return {"ok": False, "paid": [], "error": _error(exc)}
+
+
+def paid_reconcile():
+    """Stripe's own paid plan Checkouts against the rows our webhook recorded (the admin reconcile API).
+
+    A mismatch is the point: a payment Stripe took that our webhook never recorded would otherwise
+    just go missing from every number on this page, with nothing saying so.
+    """
+    try:
+        import adm
+
+        payload = adm.call("GET", "/v1/admin/paid/reconcile", None, adm.tok())
+        if not isinstance(payload, dict) or not isinstance(payload.get("missing"), list):
+            raise ValueError(_payload_error(payload))
+        return {
+            "ok": True,
+            "match": payload.get("ok") is True,
+            "stripePaid": int(payload.get("stripePaid") or 0),
+            "recorded": int(payload.get("recorded") or 0),
+            "missing": [m for m in payload.get("missing") or [] if isinstance(m, dict)],
+            "extra": [str(s) for s in payload.get("extra") or []],
+            "error": None,
+        }
+    except Exception as exc:  # noqa: BLE001 - one source must not take the page down
+        return {"ok": False, "match": None, "stripePaid": 0, "recorded": 0, "missing": [], "extra": [], "error": _error(exc)}
 
 
 # Rows the refusal counter keeps that are a gate's way through, not a refusal

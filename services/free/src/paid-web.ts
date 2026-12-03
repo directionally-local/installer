@@ -53,6 +53,7 @@ import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription } from "./stripe.js";
 import { claimable, type CheckoutPromo, type PaidCheckoutRow, type UsageRow } from "./paid-store.js";
+import { reconcilePayments, stripePaidCheckout, type StripePaidCheckout } from "./paid-reconcile.js";
 import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from "./paid-auth.js";
 import { normalizeUserCode } from "./codes.js";
 import { normalizeReferralCode } from "./referrals.js";
@@ -1613,6 +1614,32 @@ function checkoutAdminView(row: PaidCheckoutRow, now: number) {
   };
 }
 
+/** GET /admin/paid/reconcile: every paid plan Checkout in Stripe against paid_checkouts (read-only). */
+async function paidReconcile(c: Ctx): Promise<Response> {
+  if (!billingOn(c)) return billingUnavailable();
+  const sessions: StripePaidCheckout[] = [];
+  let startingAfter: string | undefined;
+  try {
+    for (let page = 0; page < 20; page++) {
+      const query: Record<string, unknown> = { limit: 100 };
+      if (startingAfter) query.starting_after = startingAfter;
+      const listing = await stripeRequest(c.fetch, c.config.stripe.secretKey!, "GET", "/v1/checkout/sessions", query);
+      const data = Array.isArray(listing.data) ? (listing.data as Record<string, any>[]) : [];
+      for (const session of data) {
+        const paid = stripePaidCheckout(session);
+        if (paid) sessions.push(paid);
+      }
+      const last = data[data.length - 1];
+      if (listing.has_more !== true || typeof last?.id !== "string" || last.id === startingAfter) break;
+      startingAfter = last.id;
+    }
+  } catch (error) {
+    if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe didn't answer: ${error.message}`);
+    throw error;
+  }
+  return json(reconcilePayments(await directory(c).paidCheckouts("all"), sessions));
+}
+
 /** /admin/paid/*: unclaimed payments, refunds and refund requests. The caller is an admin already. */
 export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "GET" && rest === "checkouts") {
@@ -1620,6 +1647,7 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
     if (status !== "unclaimed" && status !== "claimed" && status !== "all") return apiError(400, "invalid_request", "Use ?status=unclaimed|claimed|all.");
     return json({ checkouts: (await directory(c).paidCheckouts(status)).map((row) => checkoutAdminView(row, c.now())) });
   }
+  if (method === "GET" && rest === "reconcile") return paidReconcile(c);
   if (method === "GET" && rest === "refund-requests") {
     return json({
       requests: (await directory(c).refundRequests()).map((row) => ({
