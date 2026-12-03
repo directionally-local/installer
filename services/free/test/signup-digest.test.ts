@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { ADMIN_ID, createInvite, createService, MODEL, NOW, type Service } from "./harness.js";
+import { signupHowText, signupVia } from "../src/alerts.js";
 import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
 
@@ -136,6 +137,26 @@ describe("first sign-up email", () => {
     assert.equal((await admit(service, 801, "later", NOW)).firstSignup, undefined);
     assert.equal((await admit(service, 802, "later2", NOW + 1)).firstSignup, undefined);
     assert.deepEqual(texts(service), []);
+  });
+});
+
+describe("sign-up labels", () => {
+  it("names each way in", () => {
+    assert.equal(signupHowText({ via: "open", referral: false }), "open admission");
+    assert.equal(signupHowText({ via: "web", referral: false }), "dl.new sign-up");
+    assert.equal(signupHowText({ via: "paid", referral: false }), "dl.new paid sign-up");
+    assert.equal(signupHowText({ via: "grant", referral: false }), "admin grant");
+    assert.equal(signupHowText({ via: "invite", referral: false }), "invite code");
+    assert.equal(signupHowText({ via: "invite", referral: true }), "referral link, invite code");
+  });
+
+  it("reads people.admitted_via, anything unknown as an invite", () => {
+    assert.equal(signupVia("open"), "open");
+    assert.equal(signupVia("web"), "web");
+    assert.equal(signupVia("paid"), "paid");
+    assert.equal(signupVia("grant"), "grant");
+    assert.equal(signupVia("invite"), "invite");
+    assert.equal(signupVia("something-else"), "invite");
   });
 });
 
@@ -279,5 +300,19 @@ describe("daily digest", () => {
       const config = JSON.parse(await readFile(new URL(`../${file}`, import.meta.url), "utf8")) as { triggers?: { crons?: string[] } };
       assert.deepEqual(config.triggers?.crons, [DIGEST_CRON, PROBE_CRON], file);
     }
+  });
+});
+
+describe("daily digest sign-up labels", () => {
+
+  it("names a dl.new web sign-up as a web sign-up, not an invite code", async () => {
+    const service = await createService({ ALERT_WEBHOOK_URL: "https://alerts.test/hook" });
+    await service.directory().listPeople();
+    const state = (service.namespaces.DIRECTORY as unknown as { instances: Map<string, { state: { db: { exec(sql: string): void } } }> }).instances.get("directory")!.state;
+    state.db.exec(`INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (900, 'acct_abc', 'active', ${TUESDAY + 12 * HOUR}, 'web')`);
+    service.clock.now = DIGEST_AT;
+    await scheduled(service, DIGEST_AT);
+    assert.equal(texts(service).length, 1);
+    assert.match(texts(service)[0]!, /@acct_abc \(dl\.new sign-up\)/);
   });
 });

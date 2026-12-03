@@ -450,14 +450,25 @@ export function utcAndSingapore(at: number): string {
   return `${utc.slice(0, 10)} ${utc.slice(11, 16)} UTC (${sgt.slice(11, 16)} Singapore${sgt.slice(0, 10) === utc.slice(0, 10) ? "" : `, ${sgt.slice(0, 10)}`})`;
 }
 
-/** How someone got in: open admission or an invite code, and whether they came by a referral link. */
+/** How someone got in: open admission, a dl.new web or paid sign-up, an admin grant or an invite code, and whether they came by a referral link. */
 export interface SignupHow {
-  via: "open" | "invite";
+  via: "open" | "web" | "paid" | "grant" | "invite";
   referral: boolean;
 }
 
+/** A `people.admitted_via` value as a SignupHow's `via`; anything not recognised reads as an invite. */
+export function signupVia(admittedVia: string): SignupHow["via"] {
+  return admittedVia === "open" || admittedVia === "web" || admittedVia === "paid" || admittedVia === "grant" ? admittedVia : "invite";
+}
+
 export function signupHowText(how: SignupHow): string {
-  const base = how.via === "open" ? "open admission" : "invite code";
+  const base = {
+    open: "open admission",
+    web: "dl.new sign-up",
+    paid: "dl.new paid sign-up",
+    grant: "admin grant",
+    invite: "invite code",
+  }[how.via];
   return how.referral ? `referral link, ${base}` : base;
 }
 
