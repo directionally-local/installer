@@ -133,13 +133,12 @@ describe("funnel-events: the rows", () => {
 
     const report = funnelReport(state.storage.sql, { since: 0, until: 10_000 });
     assert.deepEqual(report.conversion, {
-      install_finished: null, // the first step has no previous step
-      // The two website steps are anonymous (0 accounts), so the steps right after them have no
-      // account denominator: in production install_finished is anonymous too, so this was already
-      // null there; the dashboard reads each step's count, not this ratio.
-      web_visit: 0, // 0 / 4
+      // The funnel starts at the website (ENG-151): its two steps are anonymous (0 accounts), so
+      // install_finished has no account denominator either; the dashboard reads each step's count.
+      web_visit: null, // the first step has no previous step
       install_copied: null, // the previous step had 0 accounts
-      cli_started: null, // the previous step had 0 accounts
+      install_finished: null, // the previous step had 0 accounts
+      cli_started: 0.5, // 2 / 4
       signin_finished: 1.5, // 3 / 2
       account_created: 0, // 0 / 3
       key_created: null, // the previous step had 0 accounts

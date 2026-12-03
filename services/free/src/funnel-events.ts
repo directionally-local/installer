@@ -17,9 +17,9 @@
  * counts once a UTC day, under visit:<visitorId>:<day> / copy:<visitorId>:<day>).
  */
 export const FUNNEL_EVENTS = [
-  "install_finished",
   "web_visit",
   "install_copied",
+  "install_finished",
   "cli_started",
   "signin_finished",
   "account_created",
