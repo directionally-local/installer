@@ -20,6 +20,7 @@ import {
   auth,
   blockedError,
   CALLBACK_PATH,
+  countRefusal,
   createKey,
   directory,
   GITHUB_CHECK_TIMEOUT_MS,
@@ -726,7 +727,10 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown): Pro
   }
   const person = await dir.getPerson(accountNumber);
   if (!person) return apiError(403, "no_account", NO_ACCOUNT_MESSAGE);
-  if (person.status === "blocked") return blockedError();
+  if (person.status === "blocked") {
+    await countRefusal(c, "blocked", identity.kind === "github" ? Number(identity.subject) : undefined, "web");
+    return blockedError();
+  }
   // A free-tier account that never gave a contact email gets the verified one.
   if (!person.email) await dir.setEmail(accountNumber, identity.email, false, c.now());
   let claimed: { plan: PlanId; sessionId: string } | null = null;
@@ -994,7 +998,10 @@ async function githubSession(c: Ctx): Promise<Response> {
     }
     const person = await directory(c).getPerson(started.account);
     if (!person) return apiError(403, "no_account", NO_ACCOUNT_MESSAGE);
-    if (person.status === "blocked") return blockedError();
+    if (person.status === "blocked") {
+      await countRefusal(c, "blocked", handoff.githubId, "web");
+      return blockedError();
+    }
     const session = await issueWebSession(c, started.account, person.login);
     return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, freePlanStarted: started.created });
   }
@@ -1004,7 +1011,10 @@ async function githubSession(c: Ctx): Promise<Response> {
     if (started instanceof Response) return started;
     const person = await directory(c).getPerson(started.account);
     if (!person) return apiError(403, "no_account", NO_ACCOUNT_MESSAGE);
-    if (person.status === "blocked") return blockedError();
+    if (person.status === "blocked") {
+      await countRefusal(c, "blocked", handoff.githubId, "web");
+      return blockedError();
+    }
     const session = await issueWebSession(c, started.account, person.login);
     return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, trialStarted: started.created });
   }

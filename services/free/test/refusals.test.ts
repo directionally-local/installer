@@ -17,6 +17,8 @@ import {
   requestRefusalReason,
 } from "../src/refusals.js";
 import { DAY_MS } from "../src/week.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { parseAccountId } from "../src/accounts.js";
 
 /**
  * Every refusal and gate counted per UTC day and reason (refusals.ts): counts and distinct
@@ -228,6 +230,288 @@ describe("refusal counts: sign-in", () => {
     assert.deepEqual(today["email_blocked|signin"], [1, 1]);
     assert.deepEqual(today["email_in_use|signin"], [1, 1]);
     assert.deepEqual(today["email_domain_daily_cap|signin"], [1, 1]);
+  });
+});
+
+describe("refusal counts: web sign-in", () => {
+  async function webService(vars: Record<string, string> = {}) {
+    const service = await createService(
+      { ...PAID_VARS, PAID_PLANS: "true", FREE_PLAN: "on", ...vars },
+      { email: true, userEmail: true },
+    );
+    service.clock.now = NOW;
+    return service;
+  }
+  type GithubUser = {
+    id: number;
+    login: string;
+    email?: string;
+    createdAt?: string;
+    publicRepos?: number;
+    contributions?: number;
+  };
+  async function webGithub(
+    service: Service,
+    user: GithubUser,
+    page = "/signin",
+    extra: Record<string, unknown> = {},
+    ip?: string,
+  ) {
+    const fragment = await githubRoundTrip(
+      service,
+      user,
+      `https://dl.new${page}`,
+      ip ? { ip } : {},
+    );
+    assert.match(fragment, /^signin=/);
+    return service.request("POST", "/web/auth/github/session", {
+      body: {
+        code: fragment.slice("signin=".length),
+        state: PAGE_STATE,
+        ...extra,
+      },
+      headers: DL,
+      ...(ip ? { ip } : {}),
+    });
+  }
+
+  it("counts a Starter-level account as not_full_level", async () => {
+    const service = await webService();
+    const response = await webGithub(service, {
+      id: 9101,
+      login: "fresh",
+      email: "fresh@example.com",
+      createdAt: "2026-10-20T00:00:00Z",
+    });
+    assert.equal(response.status, 403);
+    assert.equal(
+      ((await response.json()) as any).error.code,
+      "no_account",
+      "the held pick-a-plan sign-in",
+    );
+    assert.deepEqual((await counts(service))["not_full_level|web"], [1, 1]);
+  });
+
+  it("counts a basic account below the Free age minimum as account_too_new", async () => {
+    const service = await webService({ BASIC_MIN_ACCOUNT_AGE_DAYS: "30" });
+    const response = await webGithub(service, {
+      id: 9102,
+      login: "sixty",
+      email: "sixty@example.com",
+      createdAt: "2026-09-27T00:00:00Z",
+    });
+    assert.equal(response.status, 403);
+    assert.deepEqual((await counts(service))["account_too_new|web"], [1, 1]);
+  });
+
+  it("counts a creation-batch account as batch", async () => {
+    const service = await webService({
+      BATCH_SIZE: "1",
+      BATCH_DENSITY_FACTOR: "0",
+      NETWORK_SIGNUPS_PER_DAY: "100",
+    });
+    const day = "2026-11-02T00:00:00Z";
+    const owner = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const invite = await createInvite(service, owner.access_token);
+    await service.signIn({ id: 9103, login: "peer", createdAt: day }, { invite });
+    const response = await webGithub(service, {
+      id: 9104,
+      login: "batched",
+      email: "batched@example.com",
+      createdAt: day,
+    });
+    assert.equal(response.status, 403);
+    assert.deepEqual((await counts(service))["batch|web"], [1, 1]);
+  });
+
+  it("counts the network daily limit as network_limit", async () => {
+    const service = await webService();
+    const ip = "198.51.100.20";
+    for (let i = 0; i < 3; i++) {
+      const response = await webGithub(
+        service,
+        {
+          id: 9110 + i,
+          login: `net${i}`,
+          email: `net${i}@example.com`,
+          createdAt: "2016-01-01T00:00:00Z",
+          publicRepos: 0,
+        },
+        "/trial",
+        { trial: true },
+        ip,
+      );
+      assert.equal(response.status, 200, await response.clone().text());
+    }
+    const refused = await webGithub(
+      service,
+      {
+        id: 9113,
+        login: "net3",
+        email: "net3@example.com",
+        createdAt: "2016-01-01T00:00:00Z",
+        publicRepos: 0,
+      },
+      "/trial",
+      { trial: true },
+      ip,
+    );
+    assert.equal(refused.status, 403);
+    assert.deepEqual((await counts(service))["network_limit|web"], [1, 1]);
+  });
+
+  it("counts the email domain daily limit as domain_limit", async () => {
+    const service = await webService({ DOMAIN_SIGNUPS_PER_DAY: "1" });
+    const first = await webGithub(service, {
+      id: 9120,
+      login: "corp1",
+      email: "one@corp.example",
+      createdAt: "2016-01-01T00:00:00Z",
+      publicRepos: 0,
+    });
+    assert.equal(first.status, 200, await first.clone().text());
+    const second = await webGithub(service, {
+      id: 9121,
+      login: "corp2",
+      email: "two@corp.example",
+      createdAt: "2016-01-01T00:00:00Z",
+      publicRepos: 0,
+    });
+    assert.equal(second.status, 403);
+    assert.deepEqual((await counts(service))["domain_limit|web"], [1, 1]);
+  });
+
+  it("counts an inbox already used as email_in_use", async () => {
+    const service = await webService();
+    const first = await webGithub(service, {
+      id: 9130,
+      login: "inbox1",
+      email: "one@example.com",
+    });
+    assert.equal(first.status, 200, await first.clone().text());
+    const second = await webGithub(service, {
+      id: 9131,
+      login: "inbox2",
+      email: "one@example.com",
+    });
+    assert.equal(second.status, 403);
+    assert.deepEqual((await counts(service))["email_in_use|web"], [1, 1]);
+  });
+
+  it("counts a disposable email and a blocked address apart", async () => {
+    const service = await webService({ BLOCKED_EMAILS: "@catchall.example" });
+    const disposable = await webGithub(service, {
+      id: 9140,
+      login: "temp",
+      email: "temp@mailinator.com",
+    });
+    assert.equal(disposable.status, 403);
+    const blocked = await webGithub(service, {
+      id: 9141,
+      login: "catchall",
+      email: "x@catchall.example",
+    });
+    assert.equal(blocked.status, 403);
+    const today = await counts(service);
+    assert.deepEqual(today["disposable_email|web"], [1, 1]);
+    assert.deepEqual(today["email_blocked|web"], [1, 1]);
+  });
+
+  it("counts a sign-in with no GitHub signals as no_signals", async () => {
+    const service = await createService(
+      { ...PAID_VARS, PAID_PLANS: "true" },
+      { email: true, userEmail: true },
+    );
+    service.clock.now = NOW;
+    const fragment = await githubRoundTrip(
+      service,
+      { id: 9150, login: "nosignals", email: "nosignals@example.com" },
+      "https://dl.new/signin",
+    );
+    assert.match(fragment, /^signin=/);
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" }))
+      .access_token;
+    assert.equal(
+      (
+        await service.request("POST", "/admin/config", {
+          token: admin,
+          body: { freePlan: "on" },
+        })
+      ).status,
+      200,
+    );
+    const response = await service.request(
+      "POST",
+      "/web/auth/github/session",
+      {
+        body: { code: fragment.slice("signin=".length), state: PAGE_STATE },
+        headers: DL,
+      },
+    );
+    assert.equal(response.status, 403);
+    assert.deepEqual((await counts(service))["no_signals|web"], [1, 1]);
+  });
+
+  it("counts a blocked account on every attempt, with distinct people", async () => {
+    const service = await webService();
+    const first = await webGithub(
+      service,
+      { id: 9160, login: "blocked", email: "blocked@example.com" },
+      "/trial",
+      { trial: true },
+    );
+    assert.equal(first.status, 200, await first.clone().text());
+    const account = parseAccountId(
+      ((await first.json()) as any).account.accountId,
+    )!;
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" }))
+      .access_token;
+    assert.equal(
+      (
+        await service.request("POST", `/admin/people/${account}/block`, {
+          token: admin,
+        })
+      ).status,
+      200,
+    );
+    const refused = await webGithub(service, {
+      id: 9160,
+      login: "blocked",
+      email: "blocked@example.com",
+    });
+    assert.equal(refused.status, 403);
+    assert.equal(((await refused.json()) as any).error.code, "blocked");
+    assert.deepEqual((await counts(service))["blocked|web"], [1, 1]);
+    const again = await webGithub(service, {
+      id: 9160,
+      login: "blocked",
+      email: "blocked@example.com",
+    });
+    assert.equal(again.status, 403);
+    assert.deepEqual((await counts(service))["blocked|web"], [2, 1]);
+  });
+
+  it("stores no email, login, GitHub id or IP for a web refusal", async () => {
+    const service = await webService();
+    const ip = "198.51.100.77";
+    const response = await webGithub(
+      service,
+      { id: 987654, login: "secretlogin", email: "secret@mailinator.com" },
+      "/signin",
+      {},
+      ip,
+    );
+    assert.equal(response.status, 403);
+    const text = stored(service);
+    assert.match(text, /disposable_email/);
+    for (const secret of [
+      "secretlogin",
+      "secret@",
+      "mailinator",
+      "198.51.100",
+      "987654",
+    ])
+      assert.ok(!text.includes(secret), secret);
   });
 });
 
