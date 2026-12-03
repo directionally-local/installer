@@ -1,6 +1,8 @@
 import { DurableObject, type DurableObjectNamespace, type DurableObjectState } from "cloudflare:workers";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
-import type { DirectoryObject } from "./directory-object.js";
+import type { DirectoryObject, RequestRecord } from "./directory-object.js";
+import type { Policy } from "./queue.js";
+import type { Alert, ServingContext } from "./alerts.js";
 import { DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
 import type { Upstream } from "./config.js";
 import type { Level } from "./admission.js";
@@ -49,6 +51,9 @@ import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccount
  * The alarm only settles reservations whose request never came back (a crash or a dropped
  * connection), charging the person nothing (see sweep).
  */
+
+/** The request row a settle writes (directory-object.ts RequestRecord), minus what the settle itself computes: the token columns, the cost, and whether a paid source paid it. */
+export type SettleRecord = Omit<RequestRecord, "promptTokens" | "completionTokens" | "cachedTokens" | "chargedTokens" | "costUsd" | "paid">;
 
 /** A request that ended without usage (AccountObject.settle): what it was charged as, if anything, and its realistic prompt alone. */
 export interface NoUsageEstimate {
@@ -914,7 +919,22 @@ export class AccountObject extends DurableObject<AccountEnv> {
     meter?: { tool: string; failover: boolean; bonus: boolean; trial?: boolean };
     limits: Limits;
     now: number;
-  }): Promise<{ charged: number; costUsd: number; paid: boolean; allowance: Allowance; estimate?: NoUsageEstimate; trial?: TrialMeter | null }> {
+    /**
+     * The request row to log with this charge, written from here (ENG-142): the charge and its
+     * record are one call, so a caller that goes away between two calls can't leave the person
+     * counted for a request the usage stats never see.
+     */
+    record?: SettleRecord;
+    /** With `record`: the effective settings and serving state its alerts are computed with (directory.recordRequest). */
+    policy?: Policy;
+    serving?: ServingContext;
+    /**
+     * With `record`: what the caller knows about the provider's credit: a charge the provider
+     * reported, a failed upstream, and the serving model's credit prices (provider-specific: the
+     * model object served to the caller carries them, a lookup by id would not).
+     */
+    credit?: { reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices };
+  }): Promise<{ charged: number; costUsd: number; paid: boolean; allowance: Allowance; estimate?: NoUsageEstimate; trial?: TrialMeter | null; alerts?: Alert[] }> {
     const reservation = this.ctx.storage.sql
       .exec<{ amount: number; source: Source; paid: number; pool: Pool; model: string | null; prompt_estimate: number | null }>(
         "SELECT amount, source, paid, pool, model, prompt_estimate FROM reservations WHERE id = ?",
@@ -922,7 +942,12 @@ export class AccountObject extends DurableObject<AccountEnv> {
       )
       .toArray()[0];
     const row = this.#current(input.now);
-    if (!reservation || !row) return { charged: 0, costUsd: 0, paid: false, allowance: this.#allowance(row, input.now, input.limits) };
+    if (!reservation || !row) {
+      // A reservation the alarm already settled: nothing more is charged, but the attempt is still
+      // logged (the record is what the drift ticket is about, so it is written on every path).
+      const alerts = await this.#writeRecord(input, input.usage, 0, 0, false, undefined);
+      return { charged: 0, costUsd: 0, paid: false, allowance: this.#allowance(row, input.now, input.limits), ...(alerts !== undefined ? { alerts } : {}) };
+    }
     let charged = input.charged;
     let costUsd = input.costUsd;
     let rawTokens = input.rawTokens;
@@ -970,15 +995,65 @@ export class AccountObject extends DurableObject<AccountEnv> {
         );
       }
     });
+    const alerts = await this.#writeRecord(input, input.usage ?? estimate?.usage, finalCharged, finalCost, reservation.paid === 1, estimate);
     return {
       charged: finalCharged,
       costUsd: finalCost,
       paid: reservation.paid === 1,
       allowance: this.#allowance(this.#current(input.now), input.now, input.limits, reservation.pool),
       ...(estimate ? { estimate } : {}),
+      ...(alerts !== undefined ? { alerts } : {}),
       // The trial after this request: the caller starts a used card trial's plan (trials.ts).
       ...(input.meter?.trial ? { trial: readAccountTrial(this.ctx.storage.sql, input.now) } : {}),
     };
+  }
+
+  /**
+   * Logs the request row for a settle, from inside the settle call (ENG-142): the token columns are
+   * the ones this call charged, and the provider's credit is estimated here from the usage (or, for
+   * a request that never answered, its realistic prompt). The Directory's own alerts are returned
+   * for the caller to deliver.
+   */
+  async #writeRecord(
+    input: { record?: SettleRecord; policy?: Policy; serving?: ServingContext; usage?: Usage; credit?: { reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices } },
+    counted: Usage | undefined,
+    chargedTokensNow: number,
+    costUsdNow: number,
+    paid: boolean,
+    estimate: NoUsageEstimate | undefined,
+  ): Promise<Alert[] | undefined> {
+    if (!input.record || !this.env.DIRECTORY) return undefined;
+    const upstream = input.record.upstream;
+    const creditUsd =
+      input.credit === undefined
+        ? 0
+        : input.credit.chargeNothing || upstream === "openrouter"
+          ? 0
+          : input.credit.reportedUsd !== undefined
+            ? input.credit.reportedUsd
+            : input.usage
+              ? costAtPrices(input.usage, input.credit.prices)
+              : upstream === "openrelay"
+                ? 0
+                : estimate?.usage
+                  ? costAtPrices(estimate.usage, input.credit.prices)
+                  : !input.credit.upstreamError && estimate
+                    ? costAtPrices(estimate.prompt, input.credit.prices)
+                    : 0;
+    return this.env.DIRECTORY.getByName("directory").recordRequest(
+      {
+        ...input.record,
+        promptTokens: counted?.promptTokens ?? 0,
+        completionTokens: counted?.completionTokens ?? 0,
+        cachedTokens: counted?.cachedTokens ?? 0,
+        chargedTokens: chargedTokensNow,
+        costUsd: costUsdNow,
+        creditUsd,
+        ...(paid ? { paid: true } : {}),
+      },
+      input.policy,
+      input.serving,
+    );
   }
 
   /**

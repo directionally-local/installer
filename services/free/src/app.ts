@@ -8,7 +8,7 @@ import { hmacKey, signJwt, verifyJwt } from "../../shared/src/jwt.js";
 import { hmacHex, subkey } from "../../shared/src/keys.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
 import type { FunnelEventInput } from "./funnel-events.js";
-import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView } from "./account-object.js";
+import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLimitMessage, toolName } from "./tool-keys.js";
 import type { AuthObject, Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
@@ -20,7 +20,7 @@ import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
 import { ConfigError, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
-import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, RequestRecord, SpendSummary, UseClient } from "./directory-object.js";
+import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, SpendSummary, UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { accessRequestAlert, deliverAlerts, isHeaderSafeAddress, pauseAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
@@ -4972,8 +4972,52 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // A backup provider or a fallback model served (a plan's fallback, a provider's failover).
     const failover = model.id !== asked.id || provider !== serving!.provider;
     const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}) };
-    const settled = await person.settle({ reservationId, charged, costUsd: cost, ...(rawTokens !== undefined ? { rawTokens } : {}), ...(usage && !chargeNothing ? { usage } : {}), ...(noUsage ? { noUsage } : {}), meter, limits, now: c.now() });
-    const estimated = settled.estimate?.usage;
+    // The request row. The settle writes it from inside the Account DO (ENG-142): the charge and
+    // its record are then one call, so a client that hangs up (or any other way the request ends
+    // after the charge) can't leave the person counted for a request the usage stats never see.
+    const record: SettleRecord = {
+      githubId: identity.githubId,
+      // An internal service account's requests are admin spend: never the free tier's caps.
+      isAdmin: unmetered,
+      at: started,
+      model: model.id,
+      status,
+      latencyMs: c.now() - started,
+      ...(host ? { host } : {}),
+      ...(host && failure ? { hostFailure: failure } : {}),
+      upstream: provider,
+      ttfbMs: options.ttfbMs ?? null,
+      ttftMs: options.ttftMs ?? null,
+      ...(options.upstreamError ? { upstreamError: true } : {}),
+      ...(options.outcome ? { upstreamOutcome: options.outcome } : {}),
+      ...(failover ? { failover: true } : {}),
+      ...(identity.via === "key" ? { viaKey: true } : {}),
+      ...(recordedClient ? { harness: recordedClient } : {}),
+      agent: trackedAgent,
+      // The requested model's budget paid, even when its fallback served.
+      family: effective.family,
+      ...(sessionKey ? { sessionKey } : {}),
+      // Multi-turn use for GPT-6's trust gate, from any agent: the session id, or the harness key of a dl opencode run.
+      ...(trustSession ? { trustSession } : {}),
+      ...(trialMeter ? { trial: trialMeter.kind } : {}),
+      ...(freeMeter ? { freePlan: true } : {}),
+    };
+    const settled = await person.settle({
+      reservationId,
+      charged,
+      costUsd: cost,
+      ...(rawTokens !== undefined ? { rawTokens } : {}),
+      ...(usage && !chargeNothing ? { usage } : {}),
+      ...(noUsage ? { noUsage } : {}),
+      meter,
+      limits,
+      now: c.now(),
+      record,
+      policy: policyOf(gate.config),
+      serving: servingContext(c, gate.config),
+      credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: creditPrices(model) },
+    });
+    if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
     // Path E (ENG-99): a referred account's first served request pays the referrer 100M and the
     // new account 100M, once, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off unless
     // referralRewardRealTokens is set; never for a blocked, suspended or internal side, and never
@@ -5003,62 +5047,6 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       const task = convertTrial(c, identity.githubId).catch(() => "failed");
       if (c.background) c.background(task);
     }
-    // A provider that reports its charge (Liquid's `exchange.charge.total_usd`) is charged that.
-    // Without usage, the credit gets our best estimate of what the provider billed, apart from
-    // the person's charge: the estimate charged when output was streamed; the prompt alone when
-    // the client went away before any output (the upstream read it; OpenAI bills input on a
-    // cancelled stream); nothing when the upstream itself failed first, or on Open Relay, which
-    // doesn't bill a request it didn't finish.
-    const creditUsd =
-      chargeNothing || provider === "openrouter"
-        ? 0
-        : options.creditUsd !== undefined
-          ? options.creditUsd
-          : usage
-            ? costAtPrices(usage, creditPrices(model))
-            : provider === "openrelay"
-              ? 0
-              : estimated
-                ? costAtPrices(estimated, creditPrices(model))
-                : !options.upstreamError && settled.estimate
-                  ? costAtPrices(settled.estimate.prompt, creditPrices(model))
-                  : 0;
-    const counted = usage ?? estimated;
-    const record: RequestRecord = {
-      githubId: identity.githubId,
-      // An internal service account's requests are admin spend: never the free tier's caps.
-      isAdmin: unmetered,
-      at: started,
-      model: model.id,
-      promptTokens: counted?.promptTokens ?? 0,
-      completionTokens: counted?.completionTokens ?? 0,
-      cachedTokens: counted?.cachedTokens ?? 0,
-      chargedTokens: settled.charged,
-      costUsd: settled.costUsd,
-      ...(settled.paid ? { paid: true } : {}),
-      status,
-      latencyMs: c.now() - started,
-      ...(host ? { host } : {}),
-      ...(host && failure ? { hostFailure: failure } : {}),
-      upstream: provider,
-      creditUsd,
-      ttfbMs: options.ttfbMs ?? null,
-      ttftMs: options.ttftMs ?? null,
-      ...(options.upstreamError ? { upstreamError: true } : {}),
-      ...(options.outcome ? { upstreamOutcome: options.outcome } : {}),
-      ...(failover ? { failover: true } : {}),
-      ...(identity.via === "key" ? { viaKey: true } : {}),
-      ...(recordedClient ? { harness: recordedClient } : {}),
-      agent: trackedAgent,
-      // The requested model's budget paid, even when its fallback served.
-      family: effective.family,
-      ...(sessionKey ? { sessionKey } : {}),
-      // Multi-turn use for GPT-6's trust gate, from any agent: the session id, or the harness key of a dl opencode run.
-      ...(trustSession ? { trustSession } : {}),
-      ...(trialMeter ? { trial: trialMeter.kind } : {}),
-      ...(freeMeter ? { freePlan: true } : {}),
-    };
-    await alert(c, await directory(c).recordRequest(record, policyOf(gate.config), servingContext(c, gate.config)));
     // Most of the week's free tokens used: one email a week, on the settlement that crossed 80%.
     // On the trial, most of the trial instead (once): its weekly allowance isn't what it runs out of.
     // A paying account gets plan_80 per model instead (below), never week_80.
