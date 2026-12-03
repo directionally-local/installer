@@ -321,12 +321,12 @@ describe("GLM 5.3 Flash upstreams: caps", () => {
 });
 
 describe("GLM 5.3 Flash upstreams: alerts", () => {
-  it("Liquid's 80% credit alert says GLM 5.3 Flash moves to Open Relay and Kimi is hidden", async () => {
+  it("Liquid's 80% credit alert says GLM 5.3 Flash moves to Open Relay and Kimi to DeepInfra", async () => {
     const { service, token } = await member({ ...BOTH, LIQUID_PLANS: "all", LIQUID_PERSON_WEEKLY_USD: "none", LIQUID_CREDIT_USD: "0.0005", ALERT_WEBHOOK_URL: "https://alerts.test/hook" });
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     const texts = service.calls.webhooks.map((hook) => String(hook.body.text));
     assert.ok(
-      texts.some((text) => text.includes("Liquid Inference credit used") && text.includes("At 100%: Kimi K3.1 Pro is hidden and requests for it get 402 provider_limit with DeepSeek as the alternative; GLM 5.3 Flash moves to Open Relay, then DeepSeek V4.1 Flash 1017.")),
+      texts.some((text) => text.includes("Liquid Inference credit used") && text.includes("At 100%: Kimi K3.1 Pro moves to DeepInfra; GLM 5.3 Flash moves to Open Relay, then DeepSeek V4.1 Flash 1017.")),
       texts.join("\n"),
     );
   });

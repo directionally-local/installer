@@ -262,6 +262,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   openrelayApiKey: string | undefined;
   /** Seconds to wait for Open Relay's response headers before a transient 503 (OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS). */
   openrelayFirstByteTimeoutSeconds: number;
+  /**
+   * DeepInfra's API key (DEEPINFRA_API_KEY, a secret). Never logged. Its other settings are the
+   * registry ones (`providerCredit.deepinfra` and the like, providers.ts).
+   */
+  deepinfraApiKey: string | undefined;
+  /** Seconds to wait for DeepInfra's response headers before a transient 503 (DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS). */
+  deepinfraFirstByteTimeoutSeconds: number;
   /** The speed probes (SPEED_PROBES, default on; also a runtime setting): one tiny request per model every 10 minutes (probes.ts). */
   speedProbes: boolean;
   /** The kill switch from `env`; the admin endpoint has its own, and either one pauses. */
@@ -758,6 +765,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     liquidFirstByteTimeoutSeconds: timeoutSeconds(env.LIQUID_FIRST_BYTE_TIMEOUT_SECONDS, 30, "LIQUID_FIRST_BYTE_TIMEOUT_SECONDS"),
     openrelayApiKey: text(env.OPENRELAY_API_KEY),
     openrelayFirstByteTimeoutSeconds: timeoutSeconds(env.OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS, 30, "OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS"),
+    deepinfraApiKey: text(env.DEEPINFRA_API_KEY),
+    deepinfraFirstByteTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS, 30, "DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS"),
     speedProbes: flag(env.SPEED_PROBES, true, "SPEED_PROBES"),
     ...registrySettings(env),
     ...planSettings(env),
@@ -924,6 +933,17 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": usd(env.OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017"]!, "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
     "modelWeeklyCredit.openrelay.kimi-k3.1-pro": usd(env.OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.openrelay.kimi-k3.1-pro"]!, "OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
     "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": share("OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.openrelay.deepseek-v4.1-flash-1017"]),
+    "providerStatus.deepinfra": status("DEEPINFRA_STATUS", d["providerStatus.deepinfra"]),
+    "providerCredit.deepinfra": amount(env.DEEPINFRA_CREDIT_USD, d["providerCredit.deepinfra"], "DEEPINFRA_CREDIT_USD"),
+    "providerWeeklyCredit.deepinfra": usd(env.DEEPINFRA_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.deepinfra"]!, "DEEPINFRA_WEEKLY_CREDIT_USD"),
+    "providerPersonWeeklyUsd.deepinfra": usd(env.DEEPINFRA_PERSON_WEEKLY_USD, d["providerPersonWeeklyUsd.deepinfra"]!, "DEEPINFRA_PERSON_WEEKLY_USD"),
+    "providerOptIn.deepinfra": flag(env.DEEPINFRA_OPT_IN, d["providerOptIn.deepinfra"], "DEEPINFRA_OPT_IN"),
+    "providerPlans.deepinfra": plans("DEEPINFRA_PLANS", d["providerPlans.deepinfra"]),
+    "providerModels.deepinfra": list("DEEPINFRA_MODELS", d["providerModels.deepinfra"], isRegistryModelList, "a comma-separated list of DeepInfra model ids"),
+    "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": usd(env.DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017"]!, "DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
+    "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": usd(env.DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.deepinfra.kimi-k3.1-pro"]!, "DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
+    "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": share("DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017"]),
+    "firstChoicePercent.deepinfra.kimi-k3.1-pro": share("DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO", d["firstChoicePercent.deepinfra.kimi-k3.1-pro"]),
   };
 }
 

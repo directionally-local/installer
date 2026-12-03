@@ -223,6 +223,8 @@ export const LUMINAL_URL = "https://flash.luminal.cloud/v1/chat/completions";
 export const LIQUID_URL = `${providerSpec("liquid").baseUrl}/chat/completions`;
 /** Open Relay's chat completions (providers.ts). */
 export const OPENRELAY_URL = `${providerSpec("openrelay").baseUrl}/chat/completions`;
+/** DeepInfra's chat completions (providers.ts): OpenAI-compatible, the body goes as it is. */
+export const DEEPINFRA_URL = `${providerSpec("deepinfra").baseUrl}/chat/completions`;
 /** OpenAI's Responses API: its chat completions API refuses function tools while GPT-6 reasons. */
 export const OPENAI_URL = "https://api.openai.com/v1/responses";
 /** OpenRouter-only request fields Luminal's OpenAI-compatible API doesn't take. */
@@ -5114,6 +5116,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (provider === "openrelay") {
       return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.openrelayFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
+    if (provider === "deepinfra") {
+      return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+    }
     if (provider === "liquid") {
       // Liquid keeps a conversation on the seller that holds its prompt cache by session id: Claude
       // Code's own session id (x-claude-code-session-id, metadata.user_id) when the client sends no x-session-id.
@@ -5770,6 +5775,32 @@ async function openRelayChat(
 }
 
 /**
+ * One request to DeepInfra (providers.ts): OpenAI-compatible, so the client's body goes as it is
+ * with the model's wire id and the reserved output cap, like Luminal's. Failures go back as
+ * Luminal's do (429, 502 and 503 are transient, with Retry-After), or with `retry` go to the
+ * next upstream; past a limit the fallback is decided before this (see chat). The credit is
+ * charged the usage at the upstream's `creditPrices`.
+ */
+async function deepinfraChat(
+  c: Ctx,
+  input: {
+    model: FreeModel;
+    body: Record<string, unknown>;
+    stream: boolean;
+    maxTokens: number;
+    user: string;
+    started: number;
+    settle: Settle;
+    timeoutSeconds: number;
+    reservedAllowance: Allowance;
+    retry?: () => Promise<Response>;
+  },
+): Promise<Response> {
+  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_completion_tokens: input.maxTokens, user: input.user };
+  return compatibleChat(c, { upstream: "deepinfra", url: DEEPINFRA_URL, key: c.config.deepinfraApiKey, payload }, input);
+}
+
+/**
  * One chat completions request to Luminal, Liquid or Open Relay, already in its shape. With
  * `retry`, a failure before anything reaches the client (429, 5xx, a timeout or network error,
  * Liquid's "no eligible offer", or the provider refusing the service's key) is settled as
@@ -5777,7 +5808,7 @@ async function openRelayChat(
  */
 async function compatibleChat(
   c: Ctx,
-  target: { upstream: "luminal" | "liquid" | "openrelay"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
+  target: { upstream: "luminal" | "liquid" | "openrelay" | "deepinfra"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
   input: { stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;
