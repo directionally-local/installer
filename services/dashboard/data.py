@@ -20,6 +20,8 @@ __all__ = [
     "web",
     "ga",
     "people",
+    "payments_in_window",
+    "paid_checkouts",
     "refusals",
     "errors_today",
     "weekly_cohorts",
@@ -269,6 +271,54 @@ def paid_accounts(adm):
         except ValueError:
             continue
     return out
+
+
+def payments_in_window(checkouts, since, until):
+    """Checkouts with a real payment in [since, until], newest first (pure; rows from the admin API).
+
+    The funnel event log starts 2 Dec 14:00 SGT, so a payment before it never appears as a funnel
+    "paid" event; this reads Stripe's own records and so counts every payment in the window.
+    """
+    since, until = _as_utc(since), _as_utc(until)
+    out = []
+    for c in checkouts:
+        if not isinstance(c, dict):
+            continue
+        if (c.get("amountCents") or 0) <= 0 or c.get("trial"):
+            continue
+        paid = c.get("paidAt")
+        if not paid:
+            continue
+        try:
+            at = _parse_iso(paid)
+        except ValueError:
+            continue
+        if not (since <= at <= until):
+            continue
+        out.append(
+            {
+                "account": c.get("claimedBy") or "—",
+                "plan": c.get("plan") or "paid",
+                "amountCents": int(c.get("amountCents") or 0),
+                "paidAt": at,
+            }
+        )
+    out.sort(key=lambda r: r["paidAt"], reverse=True)
+    return out
+
+
+def paid_checkouts(since, until):
+    """The payments in [since, until] from Stripe's checkout records (the admin checkouts API)."""
+    try:
+        import adm
+
+        payload = adm.call("GET", "/v1/admin/paid/checkouts?status=all", None, adm.tok())
+        rows = payload.get("checkouts") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError(_payload_error(payload))
+        return {"ok": True, "paid": payments_in_window(rows, since, until), "error": None}
+    except Exception as exc:  # noqa: BLE001 - one source must not take the page down
+        return {"ok": False, "paid": [], "error": _error(exc)}
 
 
 # Rows the refusal counter keeps that are a gate's way through, not a refusal
