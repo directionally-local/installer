@@ -13,7 +13,7 @@
  */
 
 import { accountIdOf } from "./accounts.js";
-import { account, alert, directory, grantLaunchBonus, networkHash, runtime, spendTrialSignup, userEmail, type Ctx } from "./app.js";
+import { account, alert, countRefusal, directory, grantLaunchBonus, networkHash, runtime, spendTrialSignup, userEmail, type Ctx } from "./app.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { apiError } from "./errors.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
@@ -33,6 +33,7 @@ import type { TrialEmailValues } from "./user-emails.js";
 import { DAY_MS, isoDay } from "./week.js";
 import { FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal, type FreePlanSettingsConfig } from "./free-plan.js";
 import { allowlisted } from "./moderation.js";
+import type { RefusalReason } from "./refusals.js";
 
 type TrialConfig = TrialSettingsConfig & PlanSettingsConfig & { cachedTokenWeight: number; promoPercentOff: number };
 
@@ -362,10 +363,23 @@ export async function noCardTrialSignIn(c: Ctx, input: { githubId: number; login
 // ─── The Free plan (free-plan.ts) ───────────────────────────────────────────
 
 /** Why the Free plan's account checks refused a sign-in (funnel-events.ts free_refused). */
-export type FreePlanRefusalReason = "no_signals" | "starter_level" | "batch" | "network" | "age" | "email_blocked" | "email_used" | "domain_limit";
+export type FreePlanRefusalReason = "no_signals" | "starter_level" | "batch" | "network" | "age" | "email_blocked" | "disposable_email" | "email_used" | "domain_limit";
+
+/** The refusal row each Free plan sign-in gate counts as (refusals.ts), under client "web". */
+const FREE_PLAN_REFUSAL_ROWS: Record<FreePlanRefusalReason, RefusalReason> = {
+  no_signals: "no_signals",
+  starter_level: "not_full_level",
+  batch: "batch",
+  network: "network_limit",
+  age: "account_too_new",
+  email_blocked: "email_blocked",
+  disposable_email: "disposable_email",
+  email_used: "email_in_use",
+  domain_limit: "domain_limit",
+};
 
 /** The signal checks that refuse a Free plan sign-in, by reason, or null when they pass. */
-export function freePlanSignalReason(check: TrialCheck | undefined, config: Pick<FreePlanSettingsConfig, "freePlanMinAccountAgeDays">): Exclude<FreePlanRefusalReason, "email_blocked" | "email_used" | "domain_limit"> | null {
+export function freePlanSignalReason(check: TrialCheck | undefined, config: Pick<FreePlanSettingsConfig, "freePlanMinAccountAgeDays">): Exclude<FreePlanRefusalReason, "email_blocked" | "disposable_email" | "email_used" | "domain_limit"> | null {
   if (!check) return "no_signals";
   if (check.level === "starter") return "starter_level";
   if (check.batchFlagged) return "batch";
@@ -394,6 +408,7 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
     } catch (error) {
       console.error("funnel: free_refused write failed", error instanceof Error ? error.name : "error");
     }
+    await countRefusal(c, FREE_PLAN_REFUSAL_ROWS[why], input.githubId, "web");
     return apiError(403, "free_plan_unavailable", message, { reason, plansUrl: FREE_PLAN_URL });
   };
   const existing = await dir.resolveIdentity("github", String(input.githubId), c.now());
@@ -405,11 +420,19 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   // creation batch, the per-network and per-domain sign-up limits, and the email checks still apply.
   const exempt = allowlisted(config.freePlanAllowlist, input.githubId, input.login);
   const signal = freePlanSignalReason(check, config);
-  if (!check || check.batchFlagged || check.networkLimited || (!exempt && (signal === "starter_level" || signal === "age"))) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, signal ?? "no_signals");
-  if (isDisposableDomain(emailDomain(norm)) || emailBlocked(norm, config.blockedEmails)) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "email_blocked");
+  const gate: FreePlanRefusalReason | null =
+    !check ? "no_signals"
+    : check.batchFlagged ? "batch"
+    : check.networkLimited ? "network"
+    : !exempt && signal === "starter_level" ? "starter_level"
+    : !exempt && signal === "age" ? "age"
+    : null;
+  if (gate !== null) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, gate);
+  if (isDisposableDomain(emailDomain(norm))) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "disposable_email");
+  if (emailBlocked(norm, config.blockedEmails)) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "email_blocked");
   if (await dir.emailInUse(norm, 0)) return refuse("used", FREE_PLAN_EMAIL_USED_MESSAGE, "email_used");
   const domain = emailDomain(norm);
-  if (!PUBLIC_EMAIL_DOMAINS.has(domain) && check.level !== "full" && (await dir.domainSignupsSince(domain, c.now() - DAY_MS)) >= config.domainSignupsPerDay) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "domain_limit");
+  if (!PUBLIC_EMAIL_DOMAINS.has(domain) && check !== undefined && check.level !== "full" && (await dir.domainSignupsSince(domain, c.now() - DAY_MS)) >= config.domainSignupsPerDay) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "domain_limit");
   const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, now: c.now() });
   if (!started.created) return started;
   const person = account(c, started.account);

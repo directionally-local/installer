@@ -39,6 +39,10 @@ export const REFUSAL_REASONS = {
   email_blocked: "Sign-in: email address blocked",
   email_domain_blocked: "Sign-in: email domain blocked",
   email_in_use: "Sign-in: email used by another account (one per inbox)",
+  no_signals: "Sign-in: no GitHub account signals",
+  not_full_level: "Sign-in: GitHub level below Full",
+  batch: "Sign-in: creation batch flagged",
+  disposable_email: "Sign-in: disposable email address",
   email_domain_daily_cap: "Sign-in: email domain daily cap (refused, domainLimitRefuse)",
   signin_paused: "Sign-in: free tier paused",
   // ── Requests (chat, Anthropic Messages, Responses) ──
@@ -78,7 +82,8 @@ export type RefusalReason = keyof typeof REFUSAL_REASONS;
  * token or server key (only dl issues them), GPT-6 requests served through OpenAI's Responses
  * API included; `tool` for an API key for any tool (tool-keys.ts); `other` when the request
  * shape says it isn't dl (dl_only: the token is used from another tool; proxy_not_allowed: an
- * account-pooling router). Sign-in rows are `signin`.
+ * account-pooling router). Sign-in rows are `signin` (the CLI/device flow) or `web` (dl.new's
+ * browser sign-in).
  */
 export const REFUSAL_CLIENTS = [
   "autopilot",
@@ -90,6 +95,7 @@ export const REFUSAL_CLIENTS = [
   "tool",
   "other",
   "signin",
+  "web",
 ] as const;
 export type RefusalClient = (typeof REFUSAL_CLIENTS)[number];
 
@@ -260,7 +266,7 @@ export function refusalsCard(rows: readonly RefusalRow[], now: number): string {
     ? `<table><thead><tr><th>Reason</th><th>Client</th><th class="num">Today</th><th class="num">Last 7 days</th><th class="num">Last 30 days</th></tr></thead><tbody>${body}</tbody></table>`
     : `<p class="empty">No refusals in the last 30 days.</p>`;
   return `<section class="card" id="refusals"><h2>Refusals</h2>
-<p class="empty">Every sign-in refusal and request gate, per UTC day and client (autopilot, opencode, claude-code, pi, tool:&lt;name&gt; for an API key in another tool, other; signin for the browser sign-in). Counts only, no personal data. <a href="/admin/dashboard/refusals.csv">CSV</a></p>
+<p class="empty">Every sign-in refusal and request gate, per UTC day and client (autopilot, opencode, claude-code, pi, tool:&lt;name&gt; for an API key in another tool, other; signin for the CLI sign-in, web for the browser sign-in). Counts only, no personal data. <a href="/admin/dashboard/refusals.csv">CSV</a></p>
 ${table}
 </section>`;
 }

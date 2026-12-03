@@ -7705,7 +7705,7 @@ async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
  * Counts one refusal or gate per UTC day and reason (refusals.ts): counts only, and `githubId`
  * only for the day's distinct-people count (hashed with a daily salt). Never fails the request.
  */
-async function countRefusal(c: Ctx, reason: RefusalReason, githubId?: number, client: RefusalClient | `tool:${string}` = "signin"): Promise<void> {
+export async function countRefusal(c: Ctx, reason: RefusalReason, githubId?: number, client: RefusalClient | `tool:${string}` = "signin"): Promise<void> {
   try {
     await directory(c).countRefusal(reason, client, c.now(), githubId);
   } catch (error) {
