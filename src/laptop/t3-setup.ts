@@ -105,6 +105,8 @@ export interface T3SetupDeps {
   sleep?: (ms: number) => Promise<void>;
   /** How long looking for T3 Code may take before dl says it can't tell; 20 s unless replaced. */
   detectTimeoutMs?: number;
+  /** `dl t3` (not `dl t3 setup`): restart a running T3 Code even when the settings already match. */
+  restartIfUnchanged?: boolean;
   /** `dl t3` with args when the desktop app isn't installed; t3Command unless replaced. */
   t3?: (args: string[], io: T3SetupIO) => Promise<number>;
   /** A pid's command line, for the restart command; /proc/PID/cmdline unless replaced. */
@@ -560,6 +562,13 @@ export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3Setu
   const input = { instance: dlClaudeInstance({ key: key.key, origin: key.baseUrl, kimi }), preferences: dlClaudePreferences(kimi), path: r.path };
 
   if (!applySetup(first.settings, input).changed) {
+    // `dl t3` means "T3 Code on dl, now": the app holds its settings in memory, so one that was
+    // already running still has the old file. Restart it (nothing to write). `dl t3 setup` only
+    // reports, and leaves a running app alone.
+    if (deps.restartIfUnchanged === true) {
+      const restarted = await withT3Stopped(io, r, "dl t3", async () => 0);
+      if (restarted !== 0) return restarted;
+    }
     io.out(`dl claude is already set up in T3 Code (${r.path}).\n`);
     return 0;
   }
@@ -655,7 +664,7 @@ export async function t3OpenCommand(args: string[], io: T3SetupIO, deps: T3Setup
   }
   if (!installed) return await (deps.t3 ?? t3Command)(args, io);
 
-  const code = await t3SetupCommand(args, io, deps);
+  const code = await t3SetupCommand(args, io, { ...deps, restartIfUnchanged: true });
   if (code !== 0) return code;
   const opened = await withTimeout(r.run("open", ["-a", T3_APP]), r.detectTimeoutMs);
   if (opened === "timeout" || opened.code !== 0) {

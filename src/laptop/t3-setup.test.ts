@@ -405,21 +405,31 @@ describe("dl t3 setup on the macOS desktop app (found by its server, 3 Dec)", ()
 });
 
 describe("dl t3", () => {
-  it("macOS: adds dl claude the first time and opens the app", async () => {
+  it("macOS: restarts a running T3 Code when dl claude is already set up", async () => {
+    // The app holds its settings in memory, so a rerun that changes nothing must still restart it.
     const h = await fakeHome();
-    const run = async (command: string, args: string[]): Promise<RunResult> => {
-      h.calls.push(`${command} ${args.join(" ")}`);
-      if (command === "pgrep") return { code: 1, stdout: "" };
-      return { code: 0, stdout: "" };
-    };
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    h.calls.length = 0;
+    let running = true;
+    const deps = h.deps({
+      platform: "darwin",
+      run: async (command, args) => {
+        h.calls.push(`${command} ${args.join(" ")}`);
+        if (command === "osascript") return { code: ((running = false), 0), stdout: "" };
+        if (command === "pgrep" && args[0] === "-x") return { code: running ? 0 : 1, stdout: running ? "4242\n" : "" };
+        if (command === "pgrep") return { code: 1, stdout: "" };
+        return { code: 0, stdout: "" };
+      },
+      sleep: async () => undefined,
+      pidAlive: () => running,
+    });
     const { io, out, err } = capture();
-    assert.equal(await t3OpenCommand([], io, h.deps({ platform: "darwin", run })), 0, err());
-    assert.equal((await json(h.path)).providerInstances["dl-claude"].displayName, "dl claude");
-    assert.deepEqual(h.calls.slice(0, 2), ["open -Ra T3 Code", "pgrep -x T3 Code"]);
-    assert.equal(h.calls.at(-1), "open -a T3 Code");
-    assert.ok(out().startsWith("Checking T3 Code…\n"));
+    assert.equal(await t3OpenCommand([], io, deps), 0, err());
+    assert.ok(h.calls.includes(`osascript -e quit app "T3 Code"`), h.calls.join(" | "));
+    assert.ok(h.calls.some((call) => call.startsWith("open -a")), h.calls.join(" | "));
+    assert.ok(out().includes("already set up"), out());
     assert.ok(out().trimEnd().endsWith(OPEN_DONE_LINE));
-    assert.equal(OPEN_DONE_LINE, "T3 Code is open. New threads start on dl claude.");
+    assert.equal((await json(h.path)).providerInstances["dl-claude"].displayName, "dl claude");
   });
 
   it("without the app it is today's server launch, ARGS included", async () => {
