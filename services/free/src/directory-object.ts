@@ -5801,6 +5801,7 @@ export class DirectoryObject extends DurableObject {
       status: person.status,
       admittedAt: new Date(person.admitted_at).toISOString(),
       admittedVia: person.admitted_via,
+      contact: { address: person.email ?? null, updates: person.email_updates === null ? null : person.email_updates === 1, stopped: person.email_stop === 1 },
       referral,
       weekly,
       sessions: {
