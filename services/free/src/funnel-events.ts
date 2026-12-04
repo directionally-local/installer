@@ -42,11 +42,12 @@ export const FUNNEL_EVENTS = [
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
 /**
- * The only prop keys a row may carry. `path`, `utm_source`, `utm_campaign`, `referrer` and
- * `variant` are the website steps' (ENG-151): the page, the link's tags, the referring host and
- * the hero variant (?v=a|b|c|d), never anything about the person.
+ * The only prop keys a row may carry. `path`, `utm_source`, `utm_campaign`, `referrer`,
+ * `variant` and `method` are the website steps' (ENG-151): the page, the link's tags, the
+ * referring host, the hero variant (?v=a|b|c|d) and the install method the copy button used
+ * (curl or npm), never anything about the person.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 

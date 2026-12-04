@@ -188,6 +188,43 @@ describe("funnel-events: the website's visit and install-command copy (ENG-151)"
     assert.deepEqual(JSON.parse(String(copyRow!.props)), { path: "/", variant: "b" });
   });
 
+  it("keeps the install method the copy button used: curl", async () => {
+    const service = await world();
+    const copy = { visitorId: VISITOR, path: "/", method: "curl" };
+    assert.equal((await service.request("POST", "/v1/telemetry/install-copied", { body: copy, ip: "192.0.2.23" })).status, 204);
+    await service.settle();
+
+    const copyRow = row(service, `copy:${VISITOR}:${Math.floor(service.clock.now / DAY)}`);
+    assert.ok(copyRow, "one row under copy:<visitorId>:<utc-day>");
+    assert.equal(copyRow!.event, "install_copied");
+    assert.deepEqual(JSON.parse(String(copyRow!.props)), { path: "/", method: "curl" });
+  });
+
+  it("keeps the install method the copy button used: npm", async () => {
+    const service = await world();
+    const copy = { visitorId: VISITOR, path: "/", method: "npm" };
+    assert.equal((await service.request("POST", "/v1/telemetry/install-copied", { body: copy, ip: "192.0.2.24" })).status, 204);
+    await service.settle();
+
+    const copyRow = row(service, `copy:${VISITOR}:${Math.floor(service.clock.now / DAY)}`);
+    assert.ok(copyRow, "one row under copy:<visitorId>:<utc-day>");
+    assert.equal(copyRow!.event, "install_copied");
+    assert.deepEqual(JSON.parse(String(copyRow!.props)), { path: "/", method: "npm" });
+  });
+
+  it("leaves out a method that isn't curl or npm instead of refusing the copy", async () => {
+    const service = await world();
+    const copy = { visitorId: VISITOR, path: "/", method: "wget" };
+    assert.equal((await service.request("POST", "/v1/telemetry/install-copied", { body: copy, ip: "192.0.2.25" })).status, 204);
+    await service.settle();
+
+    const copyRow = row(service, `copy:${VISITOR}:${Math.floor(service.clock.now / DAY)}`);
+    assert.ok(copyRow, "the copy still counts");
+    const props = JSON.parse(String(copyRow!.props));
+    assert.deepEqual(props, { path: "/" });
+    assert.equal("method" in props, false, "a bad method is left out, not stored");
+  });
+
   it("counts again the next UTC day, and leaves out a bad optional field instead of the event", async () => {
     const service = await world();
     // Nothing here is a page path, a tag, a referring host or a variant; the email and login keys
