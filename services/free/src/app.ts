@@ -2688,6 +2688,9 @@ async function admitAndFinish(
 ): Promise<Response> {
   const isAdmin = c.config.adminGithubIds.has(identity.githubId);
   const { config } = await runtime(c);
+  // A dl.new sign-up link's first-touch tags (utm_*), kept on a new account (ENG-88). A CLI
+  // sign-in and a paid web checkout carry none: the account's source stays NULL there.
+  const signupCampaign = await auth(c).webCampaign(deviceRef);
   const signupKey = await rateKey(c, `signup:ip:${c.ipNet}`);
   const openEligible = config.openAdmission && inviteCode === undefined;
   // An event code's group signs up from one network: the network limit neither applies nor counts them.
@@ -2712,6 +2715,7 @@ async function admitAndFinish(
     inviteOnly: !config.openAdmission,
     maxActive: config.maxActiveUsers,
     referralCode,
+    ...(signupCampaign ? { signupCampaign } : {}),
     networkHash: await networkHash(c),
     policy: policyOf(config),
     ...(signIn ? { signals: signIn.signals, level, levelReason, batchFlagged: signIn.batchFlagged === true && level !== "full" } : {}),

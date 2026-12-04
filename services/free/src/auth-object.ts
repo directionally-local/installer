@@ -466,6 +466,15 @@ export class AuthObject extends DurableObject {
   }
 
   /**
+   * The link campaign a device code's web sign-up came from (first touch), if any: read before
+   * admission so the account can keep it (`people.signup_source`/`signup_campaign`).
+   */
+  async webCampaign(deviceRef: string): Promise<Campaign | undefined> {
+    const row = this.#byHash(deviceRef);
+    return row?.web_campaign ? parseCampaign(JSON.parse(row.web_campaign)) : undefined;
+  }
+
+  /**
    * A web sign-up that admission just approved: the device code is used up (nobody polls it) and
    * a one-time handoff code is issued for the page to exchange (`claimWebHandoff`). Undefined for
    * a CLI sign-in, which the terminal's poll finishes as before.
