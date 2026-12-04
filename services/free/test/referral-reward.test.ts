@@ -88,11 +88,12 @@ describe("the referral reward: settings and copy", () => {
   });
 
   it("adds the invite line to the Free limit message only when given one", () => {
-    const config = { "planTokens.starter.deepseek": 7_700_000 } as never;
+    const config = { "planTokens.plus.deepseek": 150_000_000 } as never;
     const line = referralInviteLine("https://dl.new/r/ref", REWARD);
-    assert.ok(freePlanLimitMessage(10_000_000, config).includes("Upgrade at https://dl.new"));
-    assert.ok(!freePlanLimitMessage(10_000_000, config).includes("invite a friend"));
-    assert.ok(freePlanLimitMessage(10_000_000, config, line).endsWith(` ${line}`));
+    const message = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realLimit: 10_000_000, config });
+    assert.ok(message.includes("https://dl.new/upgrade?plan=plus"));
+    assert.ok(!message.includes("invite a friend"));
+    assert.ok(freePlanLimitMessage({ counted: 641_000, limit: 641_000, realLimit: 10_000_000, config, referralLine: line }).endsWith(` ${line}`));
   });
 });
 
