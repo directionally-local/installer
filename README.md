@@ -138,6 +138,7 @@ The "fits ~N agents" figure is a conservative estimate: memory left after the ho
 | `dl setup` | Set up or repair where background tasks run. Safe to re-run. `--identity FILE` names the SSH key to use. |
 | `dl new` | The same as bare `dl`: a new session here. Kept as an alias for a release. |
 | `dl status` | Where your agents run, their provider, model and Autopilot and Hotcell versions (next to this laptop's pins), and what they're doing. Works anywhere. |
+| `dl usage` | This week at dl.new: your plan, each model's tokens used and left, the GPT-6 bonus, top-ups and when the week resets — the same numbers as [dl.new/account](https://dl.new/account). `dl usage --json` for scripts. Reads the same sign-in `dl` uses (or Autopilot's free tier sign-in). |
 | `dl connect URL` | Connect to a server someone else set up; approve the code it shows. |
 | `dl run "TASK"` | Run a task in a sandbox on the place, in the background, from inside a GitHub repository; it ends in a pull request. Ctrl-C stops watching, not the task. The first time, it asks where tasks run and sets that up. |
 | `dl runs` | Your tasks and their pull requests. `--json` for scripts. |

@@ -25,6 +25,7 @@ import { t3Command } from "./laptop/t3.js";
 import { t3OpenCommand, t3RemoveCommand, t3SetupCommand } from "./laptop/t3-setup.js";
 import { acpCommand, zedCommand } from "./laptop/zed.js";
 import { apiKeyCommand, dlKeyFromFreeTier } from "./laptop/api-key.js";
+import { usageCommand } from "./laptop/usage.js";
 import { loadRemotes, resolveTarget } from "./laptop/config.js";
 import { dlUpdate } from "./laptop/self-update.js";
 import { PAIRED_NAME } from "./local/layout.js";
@@ -143,6 +144,8 @@ On your laptop:
   dl new                  the same as bare dl
   dl status               where your agents run, their provider, model and versions, and what they're doing
                           (on a GPU box, first: models, coding agent, team chat, agent server and Tailscale)
+  dl usage                this week's tokens used and left for each model, your plan, the
+                          GPT-6 bonus and when the week resets (dl usage --json: as JSON)
   dl connect URL          connect to a server someone else set up (approve the code it shows)
   dl run "TASK"           run a task in a sandbox, in the background, from inside a GitHub
                           repository; it ends in a pull request
@@ -301,6 +304,8 @@ export interface MainOptions {
   grok?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl api-key`; the real one unless replaced. */
   apiKey?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
+  /** `dl usage`; the real one unless replaced. */
+  usage?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl t3`; the real one unless replaced. */
   t3?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl t3` with no arguments; the real one unless replaced. */
@@ -429,6 +434,8 @@ export async function main(
   if (argv[0] === "conductor") return await conductorCommand(argv.slice(1), io);
   // `dl api-key [NAME|list|revoke ID]`: an API key for the free tier in any other tool.
   if (argv[0] === "api-key") return await (options.apiKey ?? apiKeyCommand)(argv.slice(1), io);
+  // `dl usage [--json]`: this week's tokens used and left, from the service the agents already use.
+  if (argv[0] === "usage") return await (options.usage ?? usageCommand)(argv.slice(1), io);
   // `dl t3 setup` / `dl t3 remove`: dl claude in T3 Code's settings, so T3 Code has dl with nothing pasted.
   if (argv[0] === "t3" && argv[1] === "setup") return await (options.t3Setup ?? t3SetupCommand)(argv.slice(2), io);
   if (argv[0] === "t3" && argv[1] === "remove") return await (options.t3Remove ?? t3RemoveCommand)(argv.slice(2), io);
