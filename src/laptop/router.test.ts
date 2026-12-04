@@ -68,7 +68,7 @@ describe("bare dl: the router", () => {
     const { question, options, initial } = w.prompter.shown[0]!;
     assert.match(question, /Which one do you want to use\?/);
     assert.deepEqual(options.map((o) => [o.heading ?? "", o.label, o.accent ?? "", o.detail ?? ""]), [
-      [OUR_AGENT, AUTOPILOT_ROW, AUTOPILOT_PITCH, "(downloads when picked)"],
+      [OUR_AGENT, AUTOPILOT_ROW, `${AUTOPILOT_PITCH} · default`, "(downloads when picked)"],
       [ALSO_FOUND, "Claude Code", "", "claude"],
       ["", "OpenCode", "", "opencode"],
       ["", "Cursor", "", "app · set up by hand"],
@@ -89,13 +89,13 @@ describe("bare dl: the router", () => {
     assert.deepEqual(w.launched, []);
   });
 
-  it("remembers: \"Back to <Agent>?\" stays first and selected, then Autopilot, then the rest; Enter opens it", async () => {
+  it("remembers: \"Resume <Agent> (last session)\" stays first and selected, then Autopilot, then the rest; Enter opens it", async () => {
     const w = await world([CLAUDE, OPENCODE, CURSOR], { [FIRST_QUESTION]: "OpenCode", [AGAIN_QUESTION]: "" });
     await routerHome(w.deps);
     await routerHome(w.deps);
     const again = w.prompter.shown[1]!;
     assert.match(again.question, /Which coding agent\?/);
-    assert.deepEqual(again.options.map((o) => [o.heading ?? "", o.label]), [["", "Back to OpenCode?"], [OUR_AGENT, AUTOPILOT_ROW], [ALSO_FOUND, "Claude Code"], ["", "Cursor"]]);
+    assert.deepEqual(again.options.map((o) => [o.heading ?? "", o.label]), [["", "Resume OpenCode (last session)"], [OUR_AGENT, AUTOPILOT_ROW], [ALSO_FOUND, "Claude Code"], ["", "Cursor"]]);
     assert.equal(again.initial, 0);
     assert.deepEqual(w.launched, [["opencode", []], ["opencode", []]]);
   });
@@ -105,13 +105,27 @@ describe("bare dl: the router", () => {
     assert.deepEqual(options.map((o) => o.label), [AUTOPILOT_ROW, "Claude Code"]);
   });
 
-  it("orders by most recent use, then catalog order; \"Back to Autopilot?\" when it was last used, not listed twice", async () => {
+  it("orders by most recent use, then catalog order; \"Resume Autopilot (last session)\" when it was last used, not listed twice", async () => {
     const history = { lastUsed: "autopilot", used: { cursor: "2026-11-20T00:00:00Z", autopilot: "2026-11-25T00:00:00Z" } };
     assert.deepEqual(orderAgents([CLAUDE, OPENCODE, CURSOR], history).map((a) => a.id), ["cursor", "claude-code", "opencode"]);
     const options = pickerOptions([CLAUDE, CURSOR], history, true);
-    assert.deepEqual(options.map((o) => [o.value, o.label, o.heading ?? ""]), [["autopilot", "Back to Autopilot?", ""], ["cursor", "Cursor", ALSO_FOUND], ["claude-code", "Claude Code", ""]]);
+    assert.deepEqual(options.map((o) => [o.value, o.label, o.heading ?? ""]), [["autopilot", "Resume Autopilot (last session)", ""], ["cursor", "Cursor", ALSO_FOUND], ["claude-code", "Claude Code", ""]]);
     assert.equal(options[0]!.detail, undefined, "installed: nothing to download");
+    assert.equal(options[0]!.accent, "— default", "the resume row is what Enter picks");
     assert.equal(pickerOptions([CLAUDE], history, false)[0]!.detail, "downloads when picked");
+  });
+
+  it("marks only the first Autopilot row as the default", () => {
+    const firstRun = pickerOptions([CLAUDE, OPENCODE], { used: {} }, false);
+    assert.equal(firstRun[0]!.value, "autopilot");
+    assert.equal(firstRun[0]!.accent, `${AUTOPILOT_PITCH} · default`);
+    assert.deepEqual(firstRun.slice(1).map((o) => o.accent), [undefined, undefined], "only the first row");
+
+    const resume = pickerOptions([CLAUDE, OPENCODE], { lastUsed: "opencode", used: { opencode: "2026-11-25T00:00:00Z" } }, false);
+    assert.equal(resume[0]!.label, "Resume OpenCode (last session)");
+    const autopilot = resume.find((o) => o.value === "autopilot")!;
+    assert.equal(autopilot.accent, AUTOPILOT_PITCH, "not the default: the resume row is");
+    assert.doesNotMatch(autopilot.accent!, /default/);
   });
 
   it("an app dl can't start: the exact steps, the key and both base URLs", async () => {
@@ -300,7 +314,7 @@ describe("bare dl with no agent found", () => {
 });
 
 describe("router tracking: each pick is sent", () => {
-  it("the first run's pick, with the agents found; then \"Back to X?\" as a later pick; never dl -c", async () => {
+  it("the first run's pick, with the agents found; then \"Resume X (last session)\" as a later pick; never dl -c", async () => {
     const w = await world([CLAUDE, OPENCODE, CURSOR], { [FIRST_QUESTION]: "Claude Code", [AGAIN_QUESTION]: "" });
     await routerHome(w.deps);
     await routerHome(w.deps);
