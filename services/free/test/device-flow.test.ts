@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, authorize, createInvite, createService, errorCode, startBrowserFlow } from "./harness.js";
+import { PAID_VARS } from "./paid-fixtures.js";
 
 describe("device code", () => {
   it("issues an RFC 8628 code with a verification link", async () => {
@@ -286,5 +287,43 @@ describe("browser sign-in", () => {
     const body = (await (await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } })).json()) as { error: { code: string; message: string } };
     assert.equal(body.error.code, "service_paused");
     assert.ok(html.includes(body.error.message.replace(/'/g, "&#39;")));
+  });
+});
+
+describe("Free plan from the terminal (ENG-152)", () => {
+  const FREE_VARS = { ...PAID_VARS, FREE_PLAN: "on" };
+
+  it("makes the Free account at the device sign-in: command, GitHub, first request", async () => {
+    const service = await createService({ ...FREE_VARS, FREE_PLAN_DEVICE_SIGN_IN: "true" });
+    service.clock.now = Date.UTC(2026, 10, 26, 9);
+    const flow = await startBrowserFlow(service.request, { id: 8101, login: "terminalfree", createdAt: "2026-05-01T00:00:00Z" });
+    assert.match(flow.page, /Signed in as terminalfree\. Return to your terminal; you can close this tab\./);
+    assert.doesNotMatch(flow.page, /pick a plan/i);
+    const token = await service.request("POST", "/v1/device/token", { body: { device_code: flow.deviceCode } });
+    assert.equal(token.status, 200, await token.clone().text());
+    const tokens = (await token.json()) as { access_token?: string };
+    assert.equal(typeof tokens.access_token, "string");
+  });
+
+  it("keeps today's steps while the switch is off", async () => {
+    const service = await createService(FREE_VARS);
+    service.clock.now = Date.UTC(2026, 10, 26, 9);
+    // With the switch off the flow still stops at the details step: today's extra steps.
+    const flow = await startBrowserFlow(service.request, { id: 8102, login: "terminalheld", createdAt: "2026-05-01T00:00:00Z" }, undefined, { stopAtDetails: true });
+    assert.doesNotMatch(flow.page, /Signed in as terminalheld/);
+    assert.match(flow.page, /email/i);
+    const token = await service.request("POST", "/v1/device/token", { body: { device_code: flow.deviceCode } });
+    assert.equal(await errorCode(token), "authorization_pending");
+  });
+
+  it("refuses a GitHub account that can't get Free, and makes no account", async () => {
+    const service = await createService({ ...FREE_VARS, FREE_PLAN_DEVICE_SIGN_IN: "true" });
+    service.clock.now = Date.UTC(2026, 10, 26, 9);
+    // 30 days old: younger than Free's 90-day minimum.
+    const flow = await startBrowserFlow(service.request, { id: 8103, login: "tooyoung", createdAt: "2026-10-27T00:00:00Z" });
+    assert.match(flow.page, /Can(?:&#39;|')t start on the Free plan/);
+    assert.match(flow.page, /older than 90 days/);
+    const token = await service.request("POST", "/v1/device/token", { body: { device_code: flow.deviceCode } });
+    assert.notEqual(token.status, 200);
   });
 });

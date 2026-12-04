@@ -41,6 +41,12 @@ export type FreePlanSettingsConfig = {
   /** GitHub logins or ids let onto Free without the level/age check (ENG-132); the batch, network, email and domain checks still apply. */
   freePlanAllowlist: readonly string[];
   /**
+   * The Free plan from the terminal (ENG-152, default off): a new GitHub sign-in at `/device`
+   * makes a Free account then and there, so `dl` is command → GitHub → first request. Off keeps
+   * today's steps (sign in, then pick a plan on dl.new). A refusal still falls back to them.
+   */
+  freePlanDeviceSignIn: boolean;
+  /**
    * Top a Free account up automatically when it hits the week's cap, once per account ever
    * (default off). The top-up is the admin's token grant (grant.ts, ENG-95) under a fixed id.
    */
@@ -62,6 +68,7 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   freePlanWeeklyUsdCap: 150,
   freePlanMinAccountAgeDays: 90,
   freePlanAllowlist: [] as string[],
+  freePlanDeviceSignIn: false,
   autoTopupOn: false,
   autoTopupRealTokens: 50_000_000,
   referralRewardRealTokens: 0,
@@ -74,6 +81,7 @@ export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig
   freePlanWeeklyUsdCap: "FREE_PLAN_WEEKLY_USD_CAP",
   freePlanMinAccountAgeDays: "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS",
   freePlanAllowlist: "FREE_PLAN_ALLOWLIST",
+  freePlanDeviceSignIn: "FREE_PLAN_DEVICE_SIGN_IN",
   autoTopupOn: "AUTO_TOPUP",
   autoTopupRealTokens: "AUTO_TOPUP_REAL_TOKENS",
   referralRewardRealTokens: "REFERRAL_REWARD_REAL_TOKENS",
