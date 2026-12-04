@@ -366,6 +366,8 @@ export const RUNTIME_SETTINGS = {
   freePlanMinAccountAgeDays: { kind: "count", env: "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS" },
   /** GitHub logins or ids that skip the Free plan's level/age check (the batch, network, email and domain checks still apply; ENG-132). */
   freePlanAllowlist: { kind: "people", env: "FREE_PLAN_ALLOWLIST" },
+  /** The Free plan from the terminal: a new GitHub sign-in at /device makes a Free account instead of sending people to the plan step (ENG-152; default off). */
+  freePlanDeviceSignIn: { kind: "flag", env: "FREE_PLAN_DEVICE_SIGN_IN" },
   /** An automatic top-up when a Free account hits its week's cap, once per account, ever (default off). */
   autoTopupOn: { kind: "flag", env: "AUTO_TOPUP" },
   /** Real tokens (95.5% caching applied) the automatic top-up gives, once per account (default 50M; enforced as counted). */

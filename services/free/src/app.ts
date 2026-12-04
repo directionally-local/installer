@@ -119,8 +119,8 @@ import { failedStream, responseAsStream, responseId, responsesError, streamFailu
 import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
-import { convertTrial, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
+import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
+import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { countedLimit, displayName as planDisplayName, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
@@ -2320,6 +2320,42 @@ async function deviceCallback(c: Ctx): Promise<Response> {
   // An admin gave this account free tokens before it signed up (grant.ts): Full, the admin's choice.
   const level: SignInLevel = (await directory(c).hasPregrant(user.id)) ? { ...read, level: "full", levelReason: "admin" } : read;
   const person = await directory(c).getPerson(user.id);
+  // The Free plan from the terminal (ENG-152, freePlanDeviceSignIn): a new GitHub sign-in with no
+  // account makes its Free account here, so `dl` is command → GitHub → first request, with no plan
+  // step. The admission is freePlanSignIn's, unchanged (level and age checks, creation batch,
+  // per-network and per-domain limits, disposable and blocked emails, one account per verified
+  // email). The signals are the ones this callback already read, so nothing is read twice. A
+  // refusal, or a GitHub account with no email to hold, falls back to the steps below.
+  const { config: signInConfig } = await runtime(c);
+  if (person === undefined && signInConfig.freePlanDeviceSignIn && freePlanOn(signInConfig) && !c.config.adminGithubIds.has(user.id)) {
+    const email = await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS);
+    if (email) {
+      const signupKey = await rateKey(c, `signup:ip:${c.ipNet}`);
+      const signupLimit = { capacity: signInConfig.networkSignupsPerDay, perHour: signInConfig.networkSignupsPerDay / 24 };
+      const signupsLeft = (await c.env.RATE_LIMITER.getByName(signupKey).check(signupKey, signupLimit, 1, c.now())).allowed;
+      const accountAgeDays = read.signals?.accountAgeDays;
+      const started = await freePlanSignIn(c, {
+        githubId: user.id,
+        login: user.login,
+        email,
+        check: {
+          trial: true,
+          level: read.level,
+          batchFlagged: read.batchFlagged === true,
+          networkLimited: !signupsLeft && read.level !== "full",
+          ...(accountAgeDays === undefined ? {} : { accountAgeDays }),
+        },
+      });
+      if (started instanceof Response) {
+        const body = (await started.clone().json().catch(() => undefined)) as { error?: { message?: string; reason?: string } } | undefined;
+        await countRefusal(c, body?.error?.reason === "used" ? "email_in_use" : "not_full_level", user.id);
+        await auth(c).decide(claimed.deviceRef, "denied", identity, c.now(), "free_plan_unavailable");
+        return donePage("Can't start on the Free plan", body?.error?.message ?? FREE_PLAN_NOT_ELIGIBLE_MESSAGE, 403);
+      }
+      await auth(c).decide(claimed.deviceRef, "approved", identity, c.now());
+      return signedInDonePage(`Signed in as ${identity.login}. Return to your terminal; you can close this tab.`);
+    }
+  }
   // The details step: the contact email, asked once, and the level's line with an invite field
   // for a basic or Starter account. A returning Full account that already gave an email goes
   // straight through.
