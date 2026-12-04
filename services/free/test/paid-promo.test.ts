@@ -9,12 +9,13 @@ import { parseSettingsUpdate } from "../src/runtime-config.js";
 
 /**
  * dl.new's launch offer (Black Friday 2026): 50% off the first month on every plan for Checkouts
- * started from Fri 27 Nov 00:00 UTC to Mon 30 Nov 23:59:59 UTC, as a Stripe coupon applied
- * without a code; and `freeForever`, the accounts exempt from the end of free tokens.
+ * started from Fri 27 Nov 00:00 UTC up to Sun 13 Dec 07:59:59 UTC (Sat 12 Dec 11:59:59 PT),
+ * as a Stripe coupon applied without a code; and `freeForever`, the accounts exempt from the
+ * end of free tokens.
  */
 
 const START = Date.UTC(2026, 10, 27);
-const END = Date.UTC(2026, 11, 1);
+const END = Date.UTC(2026, 11, 13, 7, 59, 59);
 const INSIDE = Date.UTC(2026, 10, 28, 15);
 
 async function world(vars: Record<string, string> = {}, now = INSIDE) {
@@ -58,25 +59,25 @@ function alerts(service: Service): string[] {
 const config = readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" });
 
 describe("the launch offer: window", () => {
-  it("defaults to 50% off with coupon dlnew-bf-2026 from 27 Nov 00:00 UTC up to 1 Dec 00:00 UTC", () => {
+  it("defaults to 50% off with coupon dlnew-bf-2026 from 27 Nov 00:00 UTC up to 13 Dec 07:59:59 UTC", () => {
     assert.equal(config.promoCouponId, "dlnew-bf-2026");
     assert.equal(config.promoStartsAt, START);
     assert.equal(config.promoEndsAt, END);
     assert.equal(config.promoPercentOff, 50);
-    assert.equal(config.promoLabel, "first month, ends Mon 30 Nov");
-    assert.deepEqual({ ...PROMO_DEFAULTS }, { promoCouponId: "dlnew-bf-2026", promoStartsAt: START, promoEndsAt: END, promoPercentOff: 50, promoLabel: "first month, ends Mon 30 Nov" });
+    assert.equal(config.promoLabel, "first month, ends Sat 12 Dec PT");
+    assert.deepEqual({ ...PROMO_DEFAULTS }, { promoCouponId: "dlnew-bf-2026", promoStartsAt: START, promoEndsAt: END, promoPercentOff: 50, promoLabel: "first month, ends Sat 12 Dec PT" });
   });
 
-  it("is on from the first millisecond of Fri 27 Nov to the last of Mon 30 Nov, and off either side", () => {
+  it("is on from the first millisecond of Fri 27 Nov to 12 Dec 11:59:59 PT, and off either side", () => {
     assert.equal(activePromoCoupon(config, START - 1), undefined, "Thu 26 Nov 23:59:59.999");
     assert.equal(activePromoCoupon(config, START), "dlnew-bf-2026", "Fri 27 Nov 00:00");
-    assert.equal(activePromoCoupon(config, Date.UTC(2026, 10, 30, 23, 59, 59)), "dlnew-bf-2026", "Mon 30 Nov 23:59:59");
+    assert.equal(activePromoCoupon(config, Date.UTC(2026, 11, 6, 12)), "dlnew-bf-2026", "Sun 6 Dec 12:00, inside the window");
     assert.equal(activePromoCoupon(config, END - 1), "dlnew-bf-2026");
-    assert.equal(activePromoCoupon(config, END), undefined, "Tue 1 Dec 00:00");
+    assert.equal(activePromoCoupon(config, END), undefined, "Sun 13 Dec 07:59:59 UTC");
     assert.equal(activePromoCoupon({ ...config, promoCouponId: undefined }, INSIDE), undefined, "coupon none: off");
     assert.equal(activePromoCoupon({ ...config, promoStartsAt: undefined }, INSIDE), undefined);
     assert.deepEqual(promoView(config, END), { active: false, percentOff: null, label: null, endsAt: null });
-    assert.deepEqual(promoView(config, START), { active: true, percentOff: 50, label: "first month, ends Mon 30 Nov", endsAt: "2026-12-01T00:00:00.000Z" });
+    assert.deepEqual(promoView(config, START), { active: true, percentOff: 50, label: "first month, ends Sat 12 Dec PT", endsAt: "2026-12-13T07:59:59.000Z" });
   });
 
   it("prices the first month at 3.50, 10 and 30", () => {
@@ -118,7 +119,7 @@ describe("the launch offer: plan cards", () => {
   it("shows the offer and each plan's first-month price inside it, on /web/plans and /v1/plans", async () => {
     const { service } = await world();
     const body = await plans(service);
-    assert.deepEqual(body.promo, { active: true, percentOff: 50, label: "first month, ends Mon 30 Nov", endsAt: "2026-12-01T00:00:00.000Z" });
+    assert.deepEqual(body.promo, { active: true, percentOff: 50, label: "first month, ends Sat 12 Dec PT", endsAt: "2026-12-13T07:59:59.000Z" });
     assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd, plan.promoPriceUsd]), [["starter", 7, 3.5], ["plus", 20, 10], ["max", 60, 30]]);
     const pub = (await (await service.request("GET", "/v1/plans")).json()) as Record<string, any>;
     assert.equal(pub.promo.active, true);

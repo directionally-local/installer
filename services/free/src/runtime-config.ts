@@ -334,11 +334,11 @@ export const RUNTIME_SETTINGS = {
   promoCouponId: { kind: "couponId", env: "PROMO_COUPON_ID" },
   /** The offer's start, inclusive (default 2026-11-27T00:00:00Z). */
   promoStartsAt: { kind: "instant", env: "PROMO_STARTS_AT" },
-  /** The offer's end, exclusive (default 2026-12-01T00:00:00Z). */
+  /** The offer's end, exclusive (default 2026-12-13T07:59:59Z). */
   promoEndsAt: { kind: "instant", env: "PROMO_ENDS_AT" },
   /** The percent the pages and the welcome email show (default 50); the coupon decides what Stripe takes off. */
   promoPercentOff: { kind: "percent", env: "PROMO_PERCENT_OFF" },
-  /** The cards' line (default "first month, ends Mon 30 Nov"). */
+  /** The cards' line (default "first month, ends Sat 12 Dec PT"). */
   promoLabel: { kind: "label", env: "PROMO_LABEL" },
   /** Card trials on every plan's Checkout (trials.ts): $0 now, the first cardTrialTokens free; default on. */
   cardTrial: { kind: "flag", env: "CARD_TRIAL" },

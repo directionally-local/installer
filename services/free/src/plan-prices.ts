@@ -178,15 +178,16 @@ export function plansView(input: {
 /**
  * The offer's defaults (runtime settings `promoCouponId`, `promoStartsAt`, `promoEndsAt`,
  * `promoPercentOff`, `promoLabel`): 50% off the first month on every plan for Checkouts started
- * from Fri 27 Nov 2026 00:00 UTC up to (not including) Tue 1 Dec 2026 00:00 UTC. The coupon is
+ * from Fri 27 Nov 2026 00:00 UTC up to (not including) Sun 13 Dec 2026 07:59:59 UTC (Sat 12 Dec
+ * 11:59:59 PT). The coupon is
  * Stripe's (duration "once", so renewals are full price); the owner creates it in Stripe.
  */
 export const PROMO_DEFAULTS = {
   promoCouponId: "dlnew-bf-2026",
   promoStartsAt: Date.UTC(2026, 10, 27),
-  promoEndsAt: Date.UTC(2026, 11, 1),
+  promoEndsAt: Date.UTC(2026, 11, 13, 7, 59, 59),
   promoPercentOff: 50,
-  promoLabel: "first month, ends Mon 30 Nov",
+  promoLabel: "first month, ends Sat 12 Dec PT",
 } as const;
 
 export interface PromoSettingsConfig {
@@ -198,7 +199,7 @@ export interface PromoSettingsConfig {
   promoEndsAt: number | undefined;
   /** What the pages and emails say, 1 to 100 (the coupon itself decides what Stripe takes off). */
   promoPercentOff: number;
-  /** "first month, ends Mon 30 Nov". */
+  /** "first month, ends Sat 12 Dec PT". */
   promoLabel: string;
 }
 
