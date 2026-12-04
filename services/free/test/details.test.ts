@@ -15,9 +15,9 @@ async function open(): Promise<{ service: Service; admin: string }> {
   return { service, admin };
 }
 
-async function person(service: Service, admin: string, id: number): Promise<{ level: string; levelReason: string; contact: { address: string | null; updates: boolean | null } }> {
+async function person(service: Service, admin: string, id: number): Promise<{ level: string; levelReason: string; contact: { address: string | null; updates: boolean | null; stopped: boolean } }> {
   const body = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as {
-    people: Array<{ githubId: number; level: string; levelReason: string; contact: { address: string | null; updates: boolean | null } }>;
+    people: Array<{ githubId: number; level: string; levelReason: string; contact: { address: string | null; updates: boolean | null; stopped: boolean } }>;
   };
   const row = body.people.find((p) => p.githubId === id);
   assert.ok(row, `person ${id} listed`);
@@ -50,7 +50,7 @@ describe("the sign-in details step", () => {
     const done = await submitDetails(service.request, flow.page, { email: "alice@home.example", updates: true });
     assert.match(done.page, /signed in/);
     assert.equal(await token(service, flow.deviceCode), 200);
-    assert.deepEqual((await person(service, admin, 100)).contact, { address: "alice@home.example", updates: true });
+    assert.deepEqual((await person(service, admin, 100)).contact, { address: "alice@home.example", updates: true, stopped: false });
   });
 
   it("leaves the field empty when GitHub has only a noreply or no verified address", async () => {

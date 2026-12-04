@@ -6600,7 +6600,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         // Which checks the stored signals pass under today's settings: why someone is Starter.
         checks: checks.get(person.github_id),
         // The contact email from the sign-in step, and whether they asked for product updates.
-        contact: { address: person.email ?? null, updates: person.email_updates === null ? null : person.email_updates === 1 },
+        contact: { address: person.email ?? null, updates: person.email_updates === null ? null : person.email_updates === 1, stopped: person.email_stop === 1 },
         networks: networks.get(person.github_id) ?? 0,
         allowance: allowanceView(allowance),
         // An admin's own weekly caps for this person (a grant, or POST /admin/people/:id/grant); null: the level's.
