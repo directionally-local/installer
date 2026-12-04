@@ -12,11 +12,12 @@ import { DAY_MS } from "./week.js";
  *   GET    /v1/claim/:token  (public, CORS for dl.new) → ClaimView; opening it sets clickedAt
  *   POST   /v1/claim/:token {contact?} → applies the grant once, keeps the contact → ClaimView
  *
- * Shown as "[dl.new] <text> <claimUrl>" on the person's next 200 answer, at most once a UTC day,
- * until it expires, its link is opened, it is claimed, or deleted. The Directory keeps the notices
- * (one current per person; a replaced or deleted one is kept, marked, and its link is dead); the
- * person's AccountObject keeps a copy of the current one, so the request path reads it in the
- * reservation it makes anyway (no extra call unless one is due).
+ * Shown out of band, never in the answer: the text (no claim URL) rides in the response's
+ * `x-dl-notice` header, and the claim link is on the person's dl.new/usage card. At most once a
+ * UTC day, until it expires, its link is opened, it is claimed, or deleted. The Directory keeps
+ * the notices (one current per person; a replaced or deleted one is kept, marked, and its link is
+ * dead); the person's AccountObject keeps a copy of the current one, so the request path reads it
+ * in the reservation it makes anyway (no extra call unless one is due).
  */
 
 /** grantTokens when the admin leaves it out: real tokens, like ENG-95's realTokens. */
@@ -61,7 +62,7 @@ export function parseNotice(body: Record<string, unknown>, now: number, maxGrant
   const grantTokens = body.grantTokens === undefined || body.grantTokens === null ? DEFAULT_CLAIM_GRANT_TOKENS : body.grantTokens;
   const grantExpiresAt = body.grantExpiresAt === undefined || body.grantExpiresAt === null ? null : body.grantExpiresAt;
   if (typeof githubId !== "number" || !Number.isSafeInteger(githubId) || githubId <= 0) return "invalid";
-  // One line of printable text (no control characters): it goes in front of a model's answer.
+  // One line of printable text (no control characters): it goes in the x-dl-notice header.
   if (text === "" || text.length > NOTICE_TEXT_MAX || /[\u0000-\u001f\u007f]/.test(text)) return "invalid";
   if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= now || expiresAt > now + NOTICE_MAX_MS) return "invalid";
   if (typeof grantTokens !== "number" || !Number.isSafeInteger(grantTokens) || grantTokens <= 0 || grantTokens > maxGrant) return "invalid";
@@ -80,7 +81,7 @@ export function parseContact(value: unknown): { kind: ContactKind; value: string
   return { kind: kind as ContactKind, value: text };
 }
 
-/** The line shown in the tool (after the "[dl.new] " prefix). */
+/** The stored line: the text and its claim URL (the URL is stripped before the header). */
 export function noticeLine(text: string, claimUrl: string): string {
   return `${text} ${claimUrl}`;
 }
@@ -166,6 +167,13 @@ export function deleteNotice(sql: Sql, githubId: number, now: number): string | 
 /** The current (not deleted) notice with this token. */
 export function currentNotice(sql: Sql, token: string): NoticeRow | undefined {
   return sql.exec<NoticeRow>("SELECT * FROM personal_notices WHERE token = ? AND deleted_at IS NULL", token).toArray()[0];
+}
+
+/** The person's current notice: not deleted, not claimed, not expired. */
+export function currentNoticeFor(sql: Sql, githubId: number, now: number): NoticeRow | undefined {
+  return sql
+    .exec<NoticeRow>("SELECT * FROM personal_notices WHERE github_id = ? AND deleted_at IS NULL AND claimed_at IS NULL AND expires_at > ?", githubId, now)
+    .toArray()[0];
 }
 
 export function noticeSeen(sql: Sql, token: string, now: number): void {

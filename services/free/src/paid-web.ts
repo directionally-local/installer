@@ -49,7 +49,7 @@ import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, type PlanId } from "./plan-prices.js";
-import { approxTokens, planLimits, PLAN_MIX_LABEL, type PlanSettingsConfig } from "./plans.js";
+import { approxTokens, countedLimit, planLimits, PLAN_MIX_LABEL, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription } from "./stripe.js";
@@ -68,6 +68,7 @@ import { sendPlainEmail } from "./user-email-send.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign } from "./web-signup.js";
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
 import { DAY_MS, weekEnd, weekStart, WEEK_MS } from "./week.js";
+import { DEFAULT_CLAIM_GRANT_MS } from "./personal-notice.js";
 
 const HOUR_MS = 3_600_000;
 import { METER_KEEP_DAYS } from "./plan-meter.js";
@@ -170,6 +171,7 @@ const ROUTES: Record<string, PaidRoute> = {
   "/web/auth/pending/session": { POST: pendingSession },
   "/web/signout": { POST: signOut },
   "/web/account": { GET: webAccount },
+  "/web/account/notice/claim": { POST: claimAccountNotice },
   "/web/account/email": { POST: contactEmailStart },
   "/web/account/email/verify": { POST: contactEmailVerify },
   "/web/settings": { GET: getSettings, PUT: putSettings },
@@ -1117,7 +1119,7 @@ function planView(billing: BillingState, config: PlanSettingsConfig & { cachedTo
 /** GET /web/account's body (also in every session response). */
 async function accountView(c: Ctx, accountNumber: number) {
   const person = account(c, accountNumber);
-  const [stored, identities, billing, settings, plan, gate, bars] = await Promise.all([
+  const [stored, identities, billing, settings, plan, gate, bars, noticeRow] = await Promise.all([
     directory(c).getPerson(accountNumber),
     directory(c).identities(accountNumber),
     person.billing(),
@@ -1125,6 +1127,7 @@ async function accountView(c: Ctx, accountNumber: number) {
     person.plan(c.now()),
     runtime(c),
     planAccountFor(c, accountNumber),
+    directory(c).personalNoticeFor(accountNumber, c.now()),
   ]);
   const trial = trialView(bars.state.trial, gate.config, c.now());
   const current = planView(billing, gate.config);
@@ -1149,6 +1152,9 @@ async function accountView(c: Ctx, accountNumber: number) {
     trial,
     // The Free plan's week (free-plan.ts), or null for an account not on it (or with a paid plan).
     freePlan: tier === null && bars.state.freePlan ? freePlanView({ on: freePlanOn(gate.config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config: gate.config, now: c.now() }) : null,
+    // The person's current personal notice (personal-notice.ts, ENG-97), or null: its text and
+    // grant, for the usage card's claim button (the claim URL itself is never in an answer).
+    notice: noticeRow ? { text: noticeRow.text, expiresAt: new Date(noticeRow.expires_at).toISOString(), grantTokens: noticeRow.grant_tokens } : null,
     upgrade: PLAN_IDS.filter((id) => tier === null || isUpgrade(tier, id)).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd })),
   };
 }
@@ -1156,6 +1162,32 @@ async function accountView(c: Ctx, accountNumber: number) {
 async function webAccount(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);
   if (caller instanceof Response) return caller;
+  return json(await accountView(c, caller.account));
+}
+
+/**
+ * POST /web/account/notice/claim: applies the caller's current personal notice grant (ENG-97)
+ * from the signed-in account page, exactly as POST /v1/claim/:token does. No contact here.
+ */
+async function claimAccountNotice(c: Ctx): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  const now = c.now();
+  const notice = await directory(c).personalNoticeFor(caller.account, now);
+  if (!notice) return apiError(404, "notice_missing", "There's no notice to claim.");
+  const person = await directory(c).getPerson(caller.account);
+  if (person?.status === "blocked") return blockedError();
+  if (person?.status !== "active") return apiError(403, "suspended", "This account can't claim tokens now.");
+  const grantExpiresAt = notice.grant_expires_at ?? now + DEFAULT_CLAIM_GRANT_MS;
+  if (notice.expires_at <= now || grantExpiresAt <= now) return apiError(410, "claim_expired", "This claim link has expired.");
+  const { config } = await runtime(c);
+  const tokens = countedLimit(notice.grant_tokens, config.cachedTokenWeight);
+  const grant = await account(c, caller.account).grantTopup({ id: `claim:${notice.token}`, tokens, createdAt: now, expiresAt: grantExpiresAt, model: DEEPSEEK_MODEL });
+  if (grant.created) {
+    await directory(c).logTokenGrant(caller.account, { id: `claim:${notice.token.slice(0, 8)}`, realTokens: notice.grant_tokens, tokens, expiresAt: new Date(grant.expiresAt).toISOString(), via: "claim" }, { githubId: caller.account, login: caller.login, now });
+  }
+  await directory(c).personalNoticeClaimed(notice.token, now, undefined);
+  await account(c, caller.account).stopPersonalNotice(notice.token);
   return json(await accountView(c, caller.account));
 }
 
