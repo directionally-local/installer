@@ -54,6 +54,22 @@ describe("admin endpoints", () => {
     assert.equal(body.people.find((person) => person.login === "owner")!.contact.stopped, false);
   });
 
+  it("shows the contact email and unsubscribe state on one person", async () => {
+    const { service, adminToken } = await setup();
+    await service.directory().setEmailStop(100);
+    type Contact = { address: string | null; updates: boolean | null; stopped: boolean };
+    const detail = (await (await service.request("GET", "/admin/people/100", { token: adminToken })).json()) as { contact: Contact };
+    assert.equal(detail.contact.stopped, true, "alice stopped emails");
+    assert.deepEqual(Object.keys(detail.contact).sort(), ["address", "stopped", "updates"]);
+    assert.ok(detail.contact.address === null || typeof detail.contact.address === "string");
+    assert.ok(detail.contact.updates === null || typeof detail.contact.updates === "boolean");
+    assert.equal(typeof detail.contact.stopped, "boolean");
+    const owner = (await (await service.request("GET", `/admin/people/${ADMIN_ID}`, { token: adminToken })).json()) as { contact: Contact };
+    assert.equal(owner.contact.stopped, false, "the owner has not stopped emails");
+    const list = (await (await service.request("GET", "/admin/people", { token: adminToken })).json()) as { people: Array<{ githubId: number; contact: Contact }> };
+    assert.deepEqual(list.people.find((person) => person.githubId === 100)!.contact, detail.contact, "the list and the detail agree");
+  });
+
   it("creates and lists invites without revealing stored codes", async () => {
     const { service, adminToken } = await setup();
     const created = await service.request("POST", "/admin/invites", { token: adminToken, body: { count: 3, note: "first cohort" } });
