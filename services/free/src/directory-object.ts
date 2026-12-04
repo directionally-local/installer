@@ -1,5 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, type FunnelEventInput } from "./funnel-events.js";
+import { countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, type CopyMethodCounts, type FunnelEventInput } from "./funnel-events.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, saveAgentPick, type AgentPick, type AgentsReport } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
 import { SLACK_FEEDBACK_SCHEMA, takeSlackPost as takeSlackPostRow } from "./slack-feedback.js";
@@ -3590,6 +3590,12 @@ export class DirectoryObject extends DurableObject {
   /** GET /admin/funnel: per-event counts and the accounts created in the window. */
   async funnelReport(since: number, until: number): Promise<ReturnType<typeof readFunnelReport>> {
     return readFunnelReport(this.ctx.storage.sql, { since, until });
+  }
+
+  /** GET /admin/funnel/copies: the install_copied rows in the window, by the copy button's method. */
+  async copyMethods(since: number, until: number): Promise<CopyMethodCounts> {
+    const rows = this.ctx.storage.sql.exec<{ props: string | null }>("SELECT props FROM funnel_events WHERE event = 'install_copied' AND at >= ? AND at <= ?", since, until).toArray();
+    return countCopyMethods(rows);
   }
 
   /**
