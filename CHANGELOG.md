@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.69.0](https://github.com/directionally-local/installer/compare/v0.68.0...v0.69.0) (2026-12-04)
+
+
+### Features
+
+* **free:** cap message shows exact gap and Plus upgrade (ENG-192) ([#607](https://github.com/directionally-local/installer/issues/607)) ([f02723d](https://github.com/directionally-local/installer/commit/f02723d54c82c12c8df2ab82065fcba260b543d5))
+
+
+### Bug Fixes
+
+* **free:** return personal notice out of band (ENG-234) ([#608](https://github.com/directionally-local/installer/issues/608)) ([14cfc9d](https://github.com/directionally-local/installer/commit/14cfc9d441e32528776b917ade1bb0d87c62d0ec))
+
 ## [0.68.0](https://github.com/directionally-local/installer/compare/v0.67.0...v0.68.0) (2026-12-04)
 
 
