@@ -4093,6 +4093,16 @@ async function accessRequest(c: Ctx, method: string): Promise<Response> {
 // ─── Feedback ───────────────────────────────────────────────────────────────
 
 /**
+ * An error's message (or name) for a log line, with anything address-shaped redacted and one
+ * line at most: the provider's code, such as E_RECIPIENT_NOT_VERIFIED, is the useful part.
+ */
+function errorDetail(error: unknown): string {
+  const raw = error instanceof Error ? error.message || error.name : String(error);
+  const text = raw.replace(/[\w.+-]+@[\w.-]+/g, "<address>").replace(/\s+/g, " ").trim().slice(0, 200);
+  return text || "error";
+}
+
+/**
  * POST /v1/feedback {message, email?, client?} → {ok: true, replyTo}: one email to the owner
  * (ALERT_EMAIL to ALERT_EMAIL_TO, and to FEEDBACK_EMAIL_TO when set), Reply-To the person when
  * an address is known: the one they gave, else their public GitHub email. Sign-in is optional;
@@ -4156,9 +4166,37 @@ async function feedback(c: Ctx): Promise<Response> {
         ...(replyTo ? { replyTo } : {}),
       });
       sent++;
+      console.log("feedback email sent");
     } catch (error) {
-      // The error only: never the message or the address.
-      console.error("feedback email failed", error instanceof Error ? error.name : "error");
+      // The error only, never the feedback text; anything address-shaped is redacted.
+      console.error("feedback email failed", errorDetail(error));
+      // A destination not verified in Email Routing answers E_RECIPIENT_*: Resend is verified
+      // for the service's own domain (config.emailFrom), and our Cloudflare token has no Email
+      // Routing scope to fix the destination. So the FEEDBACK_EMAIL_TO copy goes through Resend
+      // instead; the owner's copy is never retried.
+      if (to === c.config.feedbackEmailTo && to !== c.config.alertEmailTo) {
+        const resendApiKey = c.config.resendApiKey;
+        if (resendApiKey === undefined) {
+          // Lost, as before: the request still succeeds on the owner's copy.
+          console.error("feedback email lost: no Resend fallback configured");
+        } else {
+          const outcome = await sendPlainEmail(
+            { provider: "resend", apiKey: resendApiKey, fetch: c.fetch },
+            c.config,
+            {
+              to,
+              subject: mail.subject,
+              text: mail.body,
+              idempotencyKey: `dl-feedback-${at}-${crypto.randomUUID()}`,
+              from: c.config.emailFrom,
+              replyTo: replyTo ?? c.config.emailReplyTo,
+              kind: "feedback",
+            },
+          );
+          if (outcome.ok) sent++;
+          console.log(outcome.ok ? "feedback email sent through Resend" : `feedback email Resend fallback failed: ${outcome.code ?? "error"}`);
+        }
+      }
     }
   }
   if (sent === 0) return apiError(502, "feedback_failed", "The feedback couldn't be sent. Try again in a minute.");

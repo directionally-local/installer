@@ -188,6 +188,63 @@ describe("POST /v1/feedback, FEEDBACK_EMAIL_TO", () => {
   });
 });
 
+describe("POST /v1/feedback, FEEDBACK_EMAIL_TO refused by Email Routing", () => {
+  /** The binding as production has it: a destination not verified in Email Routing is refused. */
+  function refuse(s: Service, addresses: string[]): void {
+    s.env.ALERT_EMAIL = {
+      async send(message: { from: string; to: string; raw: string }) {
+        if (addresses.includes(message.to)) throw Object.assign(new Error("refused"), { code: "E_RECIPIENT_NOT_VERIFIED" });
+        s.calls.emails.push({ from: message.from, to: message.to, raw: message.raw });
+      },
+    };
+  }
+
+  it("sends the extra copy through Resend when the binding refuses it", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com", RESEND_API_KEY: "re_test_key", EMAIL_FROM: "dl <feedback@dl.new>" });
+    refuse(s, ["team@example.com"]);
+    const response = await send(s, { message: "hi" });
+    assert.equal(response.status, 200);
+    assert.deepEqual(mails(s).map((m) => m.to), ["owner@example.com"]);
+    assert.equal(s.calls.resend.length, 1);
+    const [resend] = s.calls.resend;
+    assert.deepEqual(resend!.body.to, ["team@example.com"]);
+    const owner = decodeEmail(mails(s)[0]!.raw);
+    assert.equal(resend!.body.subject, owner.headers["subject"]);
+    assert.equal(resend!.body.text, owner.body);
+    assert.equal(resend!.body.from, "dl <feedback@dl.new>");
+    assert.ok(resend!.headers["idempotency-key"]);
+    assert.ok(!JSON.stringify(s.calls.resend.map((call) => call.body)).includes("owner@example.com"));
+  });
+
+  it("without RESEND_API_KEY: no Resend call, and the owner's copy still answers 200", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com" });
+    refuse(s, ["team@example.com"]);
+    const response = await send(s, { message: "hi" });
+    assert.equal(response.status, 200);
+    assert.equal(s.calls.resend.length, 0);
+    assert.deepEqual(mails(s).map((m) => m.to), ["owner@example.com"]);
+  });
+
+  it("never retries the owner's copy through Resend", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com", RESEND_API_KEY: "re_test_key" });
+    refuse(s, ["owner@example.com", "team@example.com"]);
+    const response = await send(s, { message: "hi" });
+    assert.equal(response.status, 200);
+    assert.equal(s.calls.resend.length, 1);
+    assert.deepEqual(s.calls.resend[0]!.body.to, ["team@example.com"]);
+    assert.ok(!JSON.stringify(s.calls.resend.map((call) => call.body)).includes("owner@example.com"));
+  });
+
+  it("with only the owner's address, a refusal is still 502 and no Resend call", async () => {
+    const s = await service({ RESEND_API_KEY: "re_test_key" });
+    refuse(s, ["owner@example.com"]);
+    const response = await send(s, { message: "hi" });
+    assert.equal(response.status, 502);
+    assert.equal(await errorCode(response), "feedback_failed");
+    assert.equal(s.calls.resend.length, 0);
+  });
+});
+
 describe("POST /v1/feedback, validation", () => {
   it("rejects header injection in the email", async () => {
     const s = await service();
