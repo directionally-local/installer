@@ -4,7 +4,7 @@ import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL,
 import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
-import { capacityFull, freeCapacityFullMessage, FREE_PLAN_DEFAULTS, freePlanCountedLimit, freePlanLimitMessage, freePlanLine, freePlanWarning, oldEnough, starterLine } from "../src/free-plan.js";
+import { capacityFull, freeCapacityFullMessage, FREE_PLAN_DEFAULTS, FREE_PLAN_UPGRADE_URL, freePlanCountedLimit, freePlanLimitMessage, freePlanLine, freePlanWarning, oldEnough, plusLine, starterLine } from "../src/free-plan.js";
 import { renderUserEmail } from "../src/user-emails.js";
 
 /**
@@ -22,6 +22,8 @@ const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-l
 // real-token week (95.5% caching applied) is 321 counted: the 2nd request crosses 80%, the 3rd is refused.
 const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
 const STARTER = "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)";
+const PLUS_CTA = "Plus is $20/mo and takes you to ~150M/week: https://dl.new/upgrade?plan=plus";
+const PLUS_LINE = "Plus $20/mo, ~150M/week (95.5% caching applied)";
 const config = readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" });
 
 async function world(vars: Record<string, string> = {}) {
@@ -102,7 +104,22 @@ describe("the Free plan: settings, math and copy", () => {
   it("says exactly what the owner wrote, with dl.new and the cheapest plan on every upgrade prompt", () => {
     assert.equal(starterLine(config), STARTER);
     assert.equal(freePlanLine(config), "Start free (no card) — 10M tokens/week (95.5% caching applied). Sign in with GitHub.");
-    assert.equal(freePlanLimitMessage(10_000_000, config), `Your Free plan's 10M tokens this week (95.5% caching applied) are used. They reset Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
+    // The exact gap and a one-click upgrade to Plus (ENG-192), numbers from config.
+    const message = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realLimit: 10_000_000, config });
+    assert.equal(message, `You've used 10M of your 10M Free tokens this week (95.5% caching applied). They reset Mon 00:00 UTC. ${PLUS_CTA}`);
+    assert.ok(message.includes("10M"), "the used count is in the message");
+    assert.ok(message.includes(FREE_PLAN_UPGRADE_URL), "the one-click upgrade link is in the message");
+    assert.equal(
+      freePlanLimitMessage({ counted: 628_180, limit: 641_000, realLimit: 10_000_000, config }),
+      `You've used 9.8M of your 10M Free tokens this week (95.5% caching applied). They reset Mon 00:00 UTC. ${PLUS_CTA}`,
+    );
+    // The same copy when the owner configures Plus at 300M a week.
+    assert.equal(
+      freePlanLimitMessage({ counted: 641_000, limit: 641_000, realLimit: 10_000_000, config: { ...config, "planTokens.plus.deepseek": 300_000_000 } }),
+      `You've used 10M of your 10M Free tokens this week (95.5% caching applied). They reset Mon 00:00 UTC. Plus is $20/mo and takes you to ~300M/week: https://dl.new/upgrade?plan=plus`,
+    );
+    assert.equal(plusLine(config), PLUS_LINE);
+    assert.equal(plusLine({ "planTokens.plus.deepseek": 300_000_000 }), "Plus $20/mo, ~300M/week (95.5% caching applied)");
     assert.equal(freePlanWarning({ counted: 520_000, limit: 641_000, realLimit: 10_000_000, config }), `Free plan: 81% of this week used (~8.1M of 10M at 95.5% caching), ~1.9M left until Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
     assert.equal(freeCapacityFullMessage(config), `Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $7/mo: Upgrade at https://dl.new: ${STARTER}.`);
     for (const kind of ["free_80", "free_100"] as const) {
@@ -347,8 +364,8 @@ describe("the Free plan: switched on", () => {
     assert.equal(third.status, 402);
     const error = ((await third.json()) as any).error;
     assert.equal(error.code, "free_plan_limit");
-    assert.equal(error.message, `Your Free plan's 5K tokens this week (95.5% caching applied) are used. They reset Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
-    assert.deepEqual(error.upgrade, { url: "https://dl.new", line: STARTER });
+    assert.equal(error.message, `You've used 5K of your 5K Free tokens this week (95.5% caching applied). They reset Mon 00:00 UTC. ${PLUS_CTA}`);
+    assert.deepEqual(error.upgrade, { url: FREE_PLAN_UPGRADE_URL, line: PLUS_LINE });
     assert.equal((await chat(service, key)).status, 402);
     await service.settle();
     const emails = emailsTo(service, "small@example.com");
@@ -360,7 +377,8 @@ describe("the Free plan: switched on", () => {
     for (const mail of at100) assert.ok(mail.text.includes(`https://dl.new/?utm_source=email&utm_medium=email&utm_campaign=free_100\n${STARTER}`), mail.text);
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.state, "used_up");
-    assert.match(usage.freePlan.line, /are used\. They reset Mon 00:00 UTC\. Upgrade at https:\/\/dl\.new/);
+    assert.match(usage.freePlan.line, /You've used 5K of your 5K Free tokens this week \(95\.5% caching applied\)\. They reset Mon 00:00 UTC\./);
+    assert.ok(usage.freePlan.line.includes(FREE_PLAN_UPGRADE_URL));
     // Next week: a fresh cap.
     service.clock.now = NOW + WEEK;
     assert.equal((await chat(service, key)).status, 200);
@@ -421,7 +439,8 @@ describe("the Free plan: the old free tier's accounts at freeEndsAt", () => {
     assert.equal(third.status, 402);
     const error = ((await third.json()) as any).error;
     assert.equal(error.code, "free_plan_limit");
-    assert.equal(error.upgrade.line, STARTER);
+    assert.equal(error.upgrade.line, PLUS_LINE);
+    assert.equal(error.upgrade.url, FREE_PLAN_UPGRADE_URL);
     assert.equal((await service.account(9001).planState(service.clock.now, [MODEL])).freePlan, true);
 
     // A Starter-level account with no free tokens gets the Free plan too, not below_bar.

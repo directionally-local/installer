@@ -120,7 +120,7 @@ import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { countedLimit, displayName as planDisplayName, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
@@ -4473,14 +4473,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // The Free plan's week used up (the 402 with the upgrade line, and free_100 once a week), then
   // its global weekly dollar cap (every Free account together).
-  const freeRefusal = async (extraHeaders: Record<string, string>) => {
+  const freeRefusal = async (extraHeaders: Record<string, string>, counted: number, limit: number) => {
     await countLimitHit("free_plan_limit");
     if (await person.claimPlanNotice("free:100", c.now())) {
       const task = userEmail(c, gate.config, "free_100", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted: freePlanCountedLimit(gate.config), config: gate.config }) }).catch(() => "failed");
       if (c.background) c.background(task);
       else await task;
     }
-    return apiError(402, "free_plan_limit", freePlanLimitMessage(gate.config.freePlanWeeklyRealTokens, gate.config, referralLine), { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, extraHeaders);
+    return apiError(402, "free_plan_limit", freePlanLimitMessage({ counted, limit, realLimit: gate.config.freePlanWeeklyRealTokens, config: gate.config, referralLine }), { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_UPGRADE_URL, line: plusLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, extraHeaders);
   };
   let freeMeter: { limit: number; counted: number } | undefined;
   // Set when this request's automatic top-up serves it (Path E, ENG-104): the notice below.
@@ -4521,7 +4521,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
           grantLeft = await person.grantTokensLeft(c.now());
         }
       }
-      if (grantLeft <= 0) return freeRefusal(await headers());
+      if (grantLeft <= 0) return freeRefusal(await headers(), counted, limit);
     } else if (capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) {
       if ((await person.grantTokensLeft(c.now())) <= 0) {
         await countLimitHit("free_capacity_full");
@@ -4872,7 +4872,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
    */
   const planLimitError = async (failed: Extract<Awaited<ReturnType<typeof reserveFor>>, { code: "plan_limit" }>): Promise<Response | undefined> => {
     const quota = quotaHeaders(failed.allowance);
-    if (freeMeter) return freeRefusal(quota);
+    if (freeMeter) return freeRefusal(quota, freeMeter.counted, freeMeter.limit);
     if (trialMeter?.kind === "nocard") {
       await countLimitHit("trial_used_up");
       return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, quota);
@@ -4896,7 +4896,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     return apiError(503, "trial_converting", TRIAL_CONVERTING_MESSAGE, { retryable: true }, { ...quotaHeaders(reservation.allowance), "retry-after": "30" });
   }
   // The Free plan's week filled up between the read and the reservation (requests in parallel).
-  if (!reservation.ok && reservation.code === "plan_limit" && freeMeter) return freeRefusal(quotaHeaders(reservation.allowance));
+  if (!reservation.ok && reservation.code === "plan_limit" && freeMeter) return freeRefusal(quotaHeaders(reservation.allowance), freeMeter.counted, freeMeter.limit);
   // The meter filled up between the plan's read and the reservation (requests in parallel):
   // DeepSeek in its place when allowed, else the plan's refusal.
   if (!reservation.ok && reservation.code === "plan_limit" && planServe && paidPlan && planState) {

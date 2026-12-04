@@ -91,6 +91,8 @@ export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig
 /** The share of the week's cap that sends the 80% notice and email. */
 export const FREE_PLAN_WARN_SHARE = 0.8;
 export const FREE_PLAN_URL = "https://dl.new";
+/** The one-click upgrade to Plus the Free limit refusal points at. */
+export const FREE_PLAN_UPGRADE_URL = "https://dl.new/upgrade?plan=plus";
 const CACHING = `(${PLAN_MIX_LABEL})`;
 
 export function freePlanOn(config: Pick<FreePlanSettingsConfig, "freePlan">): boolean {
@@ -154,6 +156,11 @@ export function upgradeLine(config: Pick<PlanSettingsConfig, "planTokens.starter
   return `Upgrade at ${FREE_PLAN_URL}: ${starterLine(config)}.`;
 }
 
+/** The refusal JSON's upgrade line: "Plus $20/mo, ~150M/week (95.5% caching applied)". */
+export function plusLine(config: Pick<PlanSettingsConfig, "planTokens.plus.deepseek">): string {
+  return `Plus $${PLANS.plus.priceUsd}/mo, ${approxTokens(config["planTokens.plus.deepseek"])}/week ${CACHING}`;
+}
+
 /** The plan page's one no-card option: "Start free (no card) — 10M tokens/week (95.5% caching applied). Sign in with GitHub." */
 export function freePlanLine(config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens">): string {
   return `Start free (no card) — ${exact(config.freePlanWeeklyRealTokens)} tokens/week ${CACHING}. Sign in with GitHub.`;
@@ -167,13 +174,23 @@ export function freePlanWarning(input: { counted: number; limit: number; realLim
 }
 
 /**
- * 402 free_plan_limit: "Your Free plan's 10M tokens this week (95.5% caching applied) are used.
- * They reset Mon 00:00 UTC. Upgrade at https://dl.new: ...", plus the referral invite line when
- * the reward is on and this person has a link (ENG-99).
+ * 402 free_plan_limit: "You've used 10M of your 10M Free tokens this week (95.5% caching applied).
+ * They reset Mon 00:00 UTC. Plus is $20/mo and takes you to ~150M/week:
+ * https://dl.new/upgrade?plan=plus", plus the referral invite line when the reward is on and this
+ * person has a link (ENG-99). The used and limit numbers are exact (no tilde); the Plus amount is
+ * the configured weekly limit.
  */
-export function freePlanLimitMessage(realLimit: number, config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek">, referralLine?: string): string {
-  const base = `Your Free plan's ${exact(realLimit)} tokens this week ${CACHING} are used. They reset Mon 00:00 UTC. ${upgradeLine(config)}`;
-  return referralLine ? `${base} ${referralLine}` : base;
+export function freePlanLimitMessage(input: {
+  counted: number;
+  limit: number;
+  realLimit: number;
+  config: Pick<PlanSettingsConfig, "planTokens.plus.deepseek">;
+  referralLine?: string;
+}): string {
+  const used = freePlanRealUsed(input.counted, input.limit, input.realLimit);
+  const plusOffer = `Plus is $${PLANS.plus.priceUsd}/mo and takes you to ${approxTokens(input.config["planTokens.plus.deepseek"])}/week: ${FREE_PLAN_UPGRADE_URL}`;
+  const base = `You've used ${exact(used)} of your ${exact(input.realLimit)} Free tokens this week ${CACHING}. They reset Mon 00:00 UTC. ${plusOffer}`;
+  return input.referralLine ? `${base} ${input.referralLine}` : base;
 }
 
 /** 402 free_capacity_full: the global weekly cap is reached. */
@@ -241,7 +258,7 @@ export function freePlanView(input: { on: boolean; counted: number; config: Free
       state === "off"
         ? `The Free plan is paused. Pick a plan at ${FREE_PLAN_URL} to keep going.`
         : state === "used_up"
-          ? freePlanLimitMessage(realLimit, config)
+          ? freePlanLimitMessage({ counted: input.counted, limit, realLimit, config })
           : `Free plan: ${approxTokens(used)} of ${exact(realLimit)} tokens this week ${CACHING}. Resets Mon 00:00 UTC.${state === "warning" ? ` ${upgradeLine(config)}` : ""}`,
     upgrade: { url: FREE_PLAN_URL, line: starterLine(config) },
   };
