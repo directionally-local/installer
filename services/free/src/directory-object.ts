@@ -1135,6 +1135,11 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["people", "outside_contributions", "INTEGER"],
   ["people", "oldest_repo_at", "INTEGER"],
   ["people", "social", "INTEGER"],
+  // When the account's first served request happened (ENG-88: time to first request), and the
+  // sign-up link's first-touch tags. Write once; no backfill from the raw request log.
+  ["people", "first_request_at", "INTEGER"],
+  ["people", "signup_source", "TEXT"],
+  ["people", "signup_campaign", "TEXT"],
   // The contact email from the sign-in step, and whether the person wants product updates.
   ["people", "email", "TEXT"],
   ["people", "email_updates", "INTEGER"],
@@ -1233,6 +1238,13 @@ export class DirectoryObject extends DurableObject {
         added.add(`${table}.${column}`);
       }
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
+      // ENG-88: the first request's time, taken from the same `first_request` funnel rows the
+      // service has written since 2 Dec, for accounts whose stored time is still NULL (the
+      // funnel rows and the column are one definition; nothing is read from the raw log).
+      this.ctx.storage.sql.exec(
+        `UPDATE people SET first_request_at = (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_request' AND f.account = people.github_id)
+         WHERE first_request_at IS NULL AND EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'first_request' AND f.account = people.github_id)`,
+      );
       // The creation day for rows read before it was stored: the age in days when the signals
       // were read, counted back from then (exact to the day, give or take one).
       this.ctx.storage.sql.exec(
@@ -1522,6 +1534,11 @@ export class DirectoryObject extends DurableObject {
     maxActive: number;
     /** A referral code the sign-up carried (normalized). */
     referralCode?: string | undefined;
+    /**
+     * The link campaign a dl.new web sign-up came from (first touch), kept on a new account as
+     * `signup_source`/`signup_campaign` (ENG-88). Paid web sign-ups carry none: NULL.
+     */
+    signupCampaign?: Campaign | undefined;
     /** A keyed hash of the network the sign-in came from (referral anti-abuse). */
     networkHash?: string | undefined;
     /** The effective settings; without them nobody is queued. */
@@ -1565,6 +1582,15 @@ export class DirectoryObject extends DurableObject {
       const levelValues = [level, reason, sig?.accountAgeDays ?? null, sig?.publicRepos ?? null, sig?.followers ?? null, sig?.contributions ?? null, sig?.restrictedContributions ?? null, sig ? input.now : null] as const;
       const admitted = (via: "existing" | "admin" | "open" | "invite" | "grant", created: boolean, createdLevel: Level = level): AdmitResult => {
         if (created) recordFunnelEvent(sql, { id: `acct:${input.githubId}`, at: input.now, event: "account_created", account: input.githubId, props: { via, level: createdLevel } });
+        // ENG-88: where a new account came from, kept once and never overwritten by a later sign-in.
+        if (created && input.signupCampaign) {
+          sql.exec(
+            "UPDATE people SET signup_source = ?, signup_campaign = ? WHERE github_id = ? AND signup_source IS NULL",
+            input.signupCampaign.source,
+            input.signupCampaign.campaign,
+            input.githubId,
+          );
+        }
         if (sig) this.#storeExtraSignals(input.githubId, sig);
         // The batch flag follows the rules, except on a level an admin or an invite set: that stands as it is.
         if (sig) sql.exec("UPDATE people SET batch_flag = ? WHERE github_id = ? AND (level_reason IS NULL OR level_reason NOT IN ('admin', 'invite'))", input.batchFlagged ? 1 : 0, input.githubId);
@@ -3731,6 +3757,9 @@ export class DirectoryObject extends DurableObject {
         .toArray()[0];
       // The account's first served request (the row this insert created), for the funnel.
       if (totals?.requests === 1) {
+        // ENG-88: the same event, once, on the person. The UPDATE is inside the existing write
+        // path (no extra round trip, nothing new that could slow the request).
+        this.ctx.storage.sql.exec("UPDATE people SET first_request_at = ? WHERE github_id = ? AND first_request_at IS NULL", record.at, record.githubId);
         recordFunnelEvent(this.ctx.storage.sql, {
           id: `first:${record.githubId}`,
           at: record.at,
@@ -5524,6 +5553,82 @@ export class DirectoryObject extends DurableObject {
     const funnel = funnelOf(ids);
     const funnelNotBlocked = { ...funnelOf(ids.filter((id) => !blockedIds.has(id))), blocked: blockedIds.size };
 
+    // ENG-88: per sign-up week, the time to the first request, the agent that first request came
+    // from, and the first-touch tags each sign-up carried. `firstAgentFrom` says where each row's
+    // agent came from: the funnel's `first_request` row (what they ran), else the dl router's
+    // first pick (self-reported), else unknown. The time comes from `people.first_request_at`
+    // (written with that same funnel row); `withFirstRequestAt` says how many of each week's
+    // sign-ups carry it (it is never backfilled from the raw request log, so older sign-ups may
+    // have made a request without a stored time).
+    const signupPeople = sql.exec<{ github_id: number; admitted_at: number; first_request_at: number | null; signup_source: string | null; signup_campaign: string | null }>(
+      "SELECT github_id, admitted_at, first_request_at, signup_source, signup_campaign FROM people WHERE admitted_at >= ? AND admitted_at < ?",
+      from,
+      until,
+    ).toArray();
+    // The agent from the first `first_request` funnel row (props.tool), earliest first.
+    const funnelAgent = new Map<number, string>();
+    for (const row of sql.exec<{ account: number; props: string | null }>(
+      "SELECT account, props FROM funnel_events WHERE event = 'first_request' AND account IS NOT NULL ORDER BY at, id",
+    ).toArray()) {
+      if (funnelAgent.has(row.account) || !row.props) continue;
+      let props: Record<string, unknown> | undefined;
+      try {
+        props = JSON.parse(row.props) as Record<string, unknown>;
+      } catch {
+        props = undefined;
+      }
+      const tool = props?.["tool"];
+      if (typeof tool === "string" && tool !== "") funnelAgent.set(row.account, tool);
+    }
+    const firstPicks = new Map<number, string>();
+    for (const row of sql.exec<{ github_id: number; first_agent: string }>("SELECT github_id, first_agent FROM agent_pick_people").toArray()) firstPicks.set(row.github_id, row.first_agent);
+    const topCounts = (counts: Map<string, number>, name: string) => {
+      const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      const kept = sorted.slice(0, 5).map(([key, people]) => ({ [name]: key, people }));
+      const rest = sorted.slice(5).reduce((sum, [, n]) => sum + n, 0);
+      return rest > 0 ? [...kept, { [name]: "other", people: rest }] : kept;
+    };
+    const median = (values: number[]): number | null => {
+      if (values.length === 0) return null;
+      const sorted = [...values].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      return round(sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2, 1);
+    };
+    const signupWeeks = new Map<number, { signedUp: number; firstRequest: number; withFirstRequestAt: number; times: number[]; agents: Map<string, number>; agentFrom: { funnel: number; pick: number; unknown: number }; sources: Map<string, number>; campaigns: Map<string, number> }>();
+    for (const person of signupPeople) {
+      const week = weekStart(person.admitted_at);
+      const row = signupWeeks.get(week) ?? { signedUp: 0, firstRequest: 0, withFirstRequestAt: 0, times: [] as number[], agents: new Map(), agentFrom: { funnel: 0, pick: 0, unknown: 0 }, sources: new Map(), campaigns: new Map() };
+      signupWeeks.set(week, row);
+      row.signedUp++;
+      if (requested.has(person.github_id)) row.firstRequest++;
+      if (person.first_request_at !== null) {
+        row.withFirstRequestAt++;
+        row.times.push(Math.max(0, person.first_request_at - person.admitted_at) / 60_000);
+      }
+      const ran = funnelAgent.get(person.github_id);
+      const picked = firstPicks.get(person.github_id);
+      const agent = ran ?? picked ?? "unknown";
+      row.agents.set(agent, (row.agents.get(agent) ?? 0) + 1);
+      row.agentFrom[ran ? "funnel" : picked ? "pick" : "unknown"]++;
+      const source = person.signup_source ?? "unknown";
+      const campaign = person.signup_campaign ?? "unknown";
+      row.sources.set(source, (row.sources.get(source) ?? 0) + 1);
+      row.campaigns.set(campaign, (row.campaigns.get(campaign) ?? 0) + 1);
+    }
+    const signupFirst = [...signupWeeks.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([week, row]) => ({
+        signupWeek: isoDay(week),
+        signedUp: row.signedUp,
+        firstRequest: row.firstRequest,
+        withFirstRequestAt: row.withFirstRequestAt,
+        medianMinutesToFirstRequest: median(row.times),
+        firstAgent: topCounts(row.agents, "agent"),
+        firstAgentFrom: row.agentFrom,
+        source: topCounts(row.sources, "source"),
+        campaign: topCounts(row.campaigns, "campaign"),
+      }));
+
     type TopRow = { github_id: number; login: string | null; is_admin: number; tokens: number; tokens_in: number; cached: number; cost: number; requests: number };
     const byPerson = (order: "tokens" | "cost", limit: number) =>
       sql
@@ -5584,6 +5689,10 @@ export class DirectoryObject extends DurableObject {
       weeklyActive,
       retention,
       retentionNotBlocked,
+      // ENG-88, per sign-up week: time to the first request, the agent it came from (and where
+      // that came from), and the sign-up link's first-touch source/campaign ("unknown" when the
+      // sign-up carried none, e.g. paid-web checkouts; those rows are kept, never dropped).
+      signupFirst,
       // Daily retention as the dashboard shows it (the last sign-up days, whatever from and to say):
       // the share of each cohort that made a request on day N after signing up; null until that day
       // has ended. Only people who could use dl: they had free tokens at sign-up.

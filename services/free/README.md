@@ -2691,6 +2691,20 @@ of everyone: signed up, got tokens, refused, and refused but opened dl that day 
 a refused chat request, from `refused_days`); `GET /admin/metrics` has it as
 `signupFunnel: [{day, signedUp, gotTokens, refused, refusedOpened}]`.
 
+**First request and first touch, per sign-up week** (ENG-88): `GET /admin/metrics` returns
+`signupFirst: [{signupWeek, signedUp, firstRequest, withFirstRequestAt, medianMinutesToFirstRequest,
+firstAgent: [{agent, people}], firstAgentFrom: {funnel, pick, unknown}, source: [{source, people}],
+campaign: [{campaign, people}]}]`, one row per Monday (UTC) with sign-ups in the window. The time
+comes from `people.first_request_at`, written once when the account's first served request records
+the `first_request` funnel row (the same event; never backfilled from the raw request log, so
+`withFirstRequestAt` says how many of the week's sign-ups carry it, and older ones may have made a
+request without a stored time). The agent is the one on that funnel row's `tool` prop (what they
+actually ran); where it has none, the dl router's first pick (`agent_pick_people.first_agent`);
+else `unknown`. `firstAgentFrom` counts which source each person's row used. `source`/`campaign`
+come from `people.signup_source`/`signup_campaign`, copied once at admission from a dl.new
+sign-up link's `utm_*` tags; a sign-up with none (a CLI sign-in, a paid web checkout) stays NULL
+and is shown as `unknown`, never dropped. The top 5 of each list show, the rest as `other`.
+
 **Upstreams** (`upstreams.csv`): per upstream for today, this week and all time: requests,
 errors, median and p90 time to first token, median time to first byte, cache-hit share, tokens,
 credit and cash. These count admin requests too, since they measure the upstream. The routing
