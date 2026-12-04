@@ -1343,11 +1343,14 @@ export class AccountObject extends DurableObject<AccountEnv> {
   }
 
   /**
-   * Removes a token top-up or grant by id (ENG-141): the admin's undo for a mistaken grant.
-   * Returns what the row held, or null when there is no such row. In-flight holds are left to
-   * release on their own; nothing else (sessions, keys, usage) is touched.
+   * Removes one admin token grant by its full id (`grant:` + the id the grant route was given),
+   * the admin's undo for a mistaken grant (ENG-141). Grants only: any other id (an old paid
+   * top-up, a referral or claim row) is left alone and answers null. Returns what the row held,
+   * or null when there is no such grant. In-flight holds are left to release on their own;
+   * nothing else (sessions, keys, usage) is touched.
    */
   async revokeGrant(id: string): Promise<{ tokens: number; used: number; expiresAt: number; model: string | null } | null> {
+    if (!id.startsWith("grant:")) return null;
     const row = this.ctx.storage.sql
       .exec<{ tokens: number; used: number; expires_at: number; model: string | null }>("DELETE FROM topups WHERE id = ? RETURNING tokens, used, expires_at, model", id)
       .toArray()[0];

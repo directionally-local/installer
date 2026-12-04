@@ -6622,13 +6622,21 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   }
 
   // DELETE /admin/people/:githubId/grants/:grantId (ENG-141): removes one token grant, the undo
-  // for a mistaken one. The id is the one the grant route and GET /admin/people/:id return
-  // (`grant:<id>`, or an old top-up's id), so take the rest of the path as it is.
+  // for a mistaken one. Grants only: the DB stores each as `grant:` + id, while the grant route
+  // answers with the bare id, so a bare id is prefixed here (never falling back to the raw form).
+  // Old top-ups, referral and claim rows are not grants and are never removed by this route.
   const revokeGrant = /^people\/(\d+)\/grants\/(.+)$/.exec(rest);
   if (revokeGrant) {
     if (method !== "DELETE") return apiError(405, "method_not_allowed", "DELETE /admin/people/:githubId/grants/:grantId.");
     const githubId = Number(revokeGrant[1]);
-    const grantId = decodeURIComponent(revokeGrant[2]!);
+    let segment: string;
+    try {
+      segment = decodeURIComponent(revokeGrant[2]!).trim();
+    } catch (error) {
+      if (error instanceof URIError) return apiError(400, "invalid_request", "The grant id in the path is not valid percent-encoding.");
+      throw error;
+    }
+    const grantId = segment.startsWith("grant:") ? segment : `grant:${segment}`;
     const person = await directory(c).getPerson(githubId);
     if (!person) return apiError(404, "not_found", "No such person.");
     const removed = await account(c, githubId).revokeGrant(grantId);
