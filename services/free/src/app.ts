@@ -6621,6 +6621,24 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ people: rows, nextCursor, total: ordered.length });
   }
 
+  // DELETE /admin/people/:githubId/grants/:grantId (ENG-141): removes one token grant, the undo
+  // for a mistaken one. The id is the one the grant route and GET /admin/people/:id return
+  // (`grant:<id>`, or an old top-up's id), so take the rest of the path as it is.
+  const revokeGrant = /^people\/(\d+)\/grants\/(.+)$/.exec(rest);
+  if (revokeGrant) {
+    if (method !== "DELETE") return apiError(405, "method_not_allowed", "DELETE /admin/people/:githubId/grants/:grantId.");
+    const githubId = Number(revokeGrant[1]);
+    const grantId = decodeURIComponent(revokeGrant[2]!);
+    const person = await directory(c).getPerson(githubId);
+    if (!person) return apiError(404, "not_found", "No such person.");
+    const removed = await account(c, githubId).revokeGrant(grantId);
+    if (!removed) return apiError(404, "not_found", `No grant ${JSON.stringify(grantId)} for GitHub id ${githubId}. Check GET /admin/people/${githubId}.`);
+    const left = Math.max(0, removed.tokens - removed.used);
+    const revoked = { id: grantId, model: removed.model, tokens: removed.tokens, used: removed.used, left, expiresAt: new Date(removed.expiresAt).toISOString() };
+    await directory(c).logGrantRevoked(githubId, revoked, actor);
+    return json({ githubId, revoked });
+  }
+
   const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|delete|reset))?$/.exec(rest);
   if (match) {
     const githubId = Number(match[1]);

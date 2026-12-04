@@ -1342,6 +1342,18 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return { created, tokens: row?.tokens ?? input.tokens, used: row?.used ?? 0, expiresAt: row?.expires_at ?? input.expiresAt };
   }
 
+  /**
+   * Removes a token top-up or grant by id (ENG-141): the admin's undo for a mistaken grant.
+   * Returns what the row held, or null when there is no such row. In-flight holds are left to
+   * release on their own; nothing else (sessions, keys, usage) is touched.
+   */
+  async revokeGrant(id: string): Promise<{ tokens: number; used: number; expiresAt: number; model: string | null } | null> {
+    const row = this.ctx.storage.sql
+      .exec<{ tokens: number; used: number; expires_at: number; model: string | null }>("DELETE FROM topups WHERE id = ? RETURNING tokens, used, expires_at, model", id)
+      .toArray()[0];
+    return row ? { tokens: row.tokens, used: row.used, expiresAt: row.expires_at, model: row.model ?? null } : null;
+  }
+
   /** The token top-ups (and grants) with tokens left, for the admin's view of one person. */
   async tokenGrants(now: number): Promise<Array<{ id: string; model: string | null; tokens: number; used: number; left: number; createdAt: number; expiresAt: number }>> {
     return this.ctx.storage.sql

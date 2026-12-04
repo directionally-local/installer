@@ -246,3 +246,58 @@ describe("an admin's one-time token grant: a family budget of zero stays off (EN
     assert.equal(((await refused.json()) as any).error.code, "free_plan_limit");
   });
 });
+
+describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)", () => {
+  it("removes the grant from the view and the allowance, and leaves sessions and keys alone", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { key, account } = await freeAccount(service, { id: 8800, login: "mistake", email: "mistake@example.com" });
+    assert.equal((await grant(service, adminToken, account, { id: "eng141-oops", realTokens: 10_000, days: 30 })).status, 200);
+    const before = await personView(service, adminToken, account);
+    assert.equal(before.tokenGrants.length, 1);
+    assert.equal(before.allowance.topups.tokensLeft, 641);
+    assert.equal((await service.request("POST", `/admin/people/${account}/grant`, { token: adminToken, body: { id: "eng141-keep", realTokens: 10_000, days: 30 } })).status, 200);
+
+    // The grant id is the one the grant route answers with; it carries a colon, so the route takes the rest of the path.
+    const revoked = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-oops")}`, { token: adminToken });
+    assert.equal(revoked.status, 200, await revoked.clone().text());
+    const body = (await revoked.json()) as Record<string, any>;
+    assert.equal(body.revoked.id, "grant:eng141-oops");
+    assert.equal(body.revoked.tokens, 641);
+    assert.equal(body.revoked.left, 641);
+    assert.equal(body.revoked.model, MODEL);
+
+    const after = await personView(service, adminToken, account);
+    assert.equal(after.tokenGrants.length, 1, "only the other grant is left");
+    assert.equal(after.tokenGrants[0].id, "grant:eng141-keep");
+    assert.equal(after.allowance.topups.tokensLeft, 641);
+
+    // Sessions and keys are untouched: the web token still works and the key still counts.
+    assert.equal((await service.request("GET", "/admin/people", { token: adminToken })).status, 200);
+    assert.equal(after.serverKeys, before.serverKeys);
+    assert.equal(after.toolKeys, before.toolKeys);
+    assert.equal((await chat(service, key)).status, 200, "the revoked grant does not break the person's key");
+    // And the admin's own web session is still valid (the DELETE did not end any session).
+    assert.equal((await service.request("GET", `/admin/people/${account}`, { token: adminToken })).status, 200);
+  });
+
+  it("404 for a grant that is not there and for a person that is not there, 403 for a non-admin, 405 for POST", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { token, account } = await freeAccount(service, { id: 8810, login: "nogrunt", email: "nogrunt@example.com" });
+    assert.equal((await grant(service, adminToken, account, { id: "eng141-once", realTokens: 1000 })).status, 200);
+    const missing = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:not-here")}`, { token: adminToken });
+    assert.equal(missing.status, 404);
+    assert.equal(((await missing.json()) as any).error.code, "not_found");
+    assert.equal((await service.request("DELETE", `/admin/people/999999/grants/${encodeURIComponent("grant:eng141-once")}`, { token: adminToken })).status, 404);
+    // The real grant is still there after the misses.
+    assert.equal((await personView(service, adminToken, account)).tokenGrants.length, 1);
+    // A signed-in non-admin gets 403, from the admin gate, before any lookup. (The web session
+    // token is not an access token, so use the non-admin's access token here.)
+    const nonAdmin = (await service.signIn({ id: 8810, login: "nogrunt" })).access_token;
+    assert.equal((await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-once")}`, { token: nonAdmin })).status, 403);
+    assert.equal((await service.request("POST", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-once")}`, { token: adminToken })).status, 405);
+  });
+});

@@ -2639,6 +2639,14 @@ export class DirectoryObject extends DurableObject {
     return true;
   }
 
+  /** Logs an admin's revocation of one token grant (DELETE /admin/people/:id/grants/:grantId) in the config log. False for no such person. */
+  async logGrantRevoked(githubId: number, grant: Record<string, unknown>, actor: { githubId: number; login: string; now: number }): Promise<boolean> {
+    const found = this.ctx.storage.sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", githubId).toArray()[0];
+    if (!found) return false;
+    this.#log(`token_grant_revoke:${githubId}:${found.login}`, null, grant, actor);
+    return true;
+  }
+
   /** An admin sets a person's level; it stands until they change it again. False for no such person. */
   /**
    * Logs an admin's complimentary plan change for one person (ENG-26). The billing side is applied
