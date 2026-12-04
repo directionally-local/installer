@@ -4123,6 +4123,27 @@ async function feedback(c: Ctx): Promise<Response> {
     } catch (error) {
       // The error only: never the message or the address.
       console.error("feedback email failed", error instanceof Error ? error.name : "error");
+      // A destination not verified in Email Routing answers E_RECIPIENT_*: Resend is verified
+      // for the service's own domain (config.emailFrom), and our Cloudflare token has no Email
+      // Routing scope to fix the destination. So the FEEDBACK_EMAIL_TO copy goes through Resend
+      // instead; the owner's copy is never retried.
+      const resendApiKey = c.config.resendApiKey;
+      if (to === c.config.feedbackEmailTo && to !== c.config.alertEmailTo && resendApiKey !== undefined) {
+        const outcome = await sendPlainEmail(
+          { provider: "resend", apiKey: resendApiKey, fetch: c.fetch },
+          c.config,
+          {
+            to,
+            subject: mail.subject,
+            text: mail.body,
+            idempotencyKey: `dl-feedback-${at}-${crypto.randomUUID()}`,
+            from: c.config.emailFrom,
+            replyTo: replyTo ?? c.config.emailReplyTo,
+            kind: "feedback",
+          },
+        );
+        if (outcome.ok) sent++;
+      }
     }
   }
   if (sent === 0) return apiError(502, "feedback_failed", "The feedback couldn't be sent. Try again in a minute.");
