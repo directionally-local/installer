@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.68.0](https://github.com/directionally-local/installer/compare/v0.67.0...v0.68.0) (2026-12-04)
+
+
+### Features
+
+* **cli:** dl usage — plan, per-model used/left, GPT-6 bonus and reset time (ENG-55) ([#600](https://github.com/directionally-local/installer/issues/600)) ([78158d2](https://github.com/directionally-local/installer/commit/78158d243e1114350b19208a403a8991158c0b19))
+* **free:** admin route to revoke a token grant (ENG-141) ([#601](https://github.com/directionally-local/installer/issues/601)) ([b5f2fbc](https://github.com/directionally-local/installer/commit/b5f2fbc33fd1a078d91726395161cf569d3ab7c3))
+* **free:** return contact email and unsubscribe state on admin person detail (ENG-254) ([#606](https://github.com/directionally-local/installer/issues/606)) ([a5f40e5](https://github.com/directionally-local/installer/commit/a5f40e520f23d1c167c78607a99fbac5d3c61edb))
+* **free:** show email unsubscribe state in admin people list (ENG-212) ([#602](https://github.com/directionally-local/installer/issues/602)) ([b72d453](https://github.com/directionally-local/installer/commit/b72d453f937f7b31ac26f28d48619842ae9478ba))
+
+
+### Bug Fixes
+
+* **deps:** install Autopilot 3.37.4 (ENG-55) ([#603](https://github.com/directionally-local/installer/issues/603)) ([31c3b79](https://github.com/directionally-local/installer/commit/31c3b79c11b774b79dd4f326abe15cc00452d3d7))
+* **free:** refuse non-grant rows and keep the audit line when revoking a grant (ENG-141) ([#605](https://github.com/directionally-local/installer/issues/605)) ([e3638b4](https://github.com/directionally-local/installer/commit/e3638b42afd3d00ea50440af8f768c425e88c9f4))
+
 ## [0.67.0](https://github.com/directionally-local/installer/compare/v0.66.0...v0.67.0) (2026-12-04)
 
 
