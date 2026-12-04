@@ -1,16 +1,20 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, luminalUsage, MODEL, sse, type Service } from "./harness.js";
+import { DL, githubRoundTrip, PAGE_STATE } from "./paid-fixtures.js";
 import { clubFor, parseContact, parseNotice } from "../src/personal-notice.js";
 
 /**
- * A personal in-tool notice with a claim page (ENG-97): POST /admin/notice for one person, shown
- * as "[dl.new] <text> <claimUrl>" on their next answer at most once a UTC day until it expires,
- * its link is opened or it is claimed; GET/POST /v1/claim/:token for the dl.new claim page.
+ * A personal in-tool notice with a claim page (ENG-97): POST /admin/notice for one person. The
+ * notice is delivered out of band, never in the answer: its text (no claim URL) rides in the
+ * response's x-dl-notice header, and the claim link is on the person's dl.new/usage card. At most
+ * once a UTC day until it expires, its link is opened or it is claimed; GET/POST /v1/claim/:token
+ * for the dl.new claim page, and POST /web/account/notice/claim for the signed-in account page.
  */
 
 const DAY = 86_400_000;
 const ALICE = 100;
+const NOTICE_TEXT = "You crossed 100M tokens, thank you.";
 
 /** Moves the clock and signs alice in again (an access token lasts less than a day). */
 async function later(service: Service, ms: number): Promise<string> {
@@ -51,15 +55,32 @@ async function answerText(response: Response): Promise<string> {
 /** A fresh admin sign-in (the clock moves in these tests; an access token lasts less than a day). */
 const asAdmin = async (service: Service) => (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
 
-async function makeNotice(service: Service, _admin: string, body: Record<string, unknown> = {}) {
-  const response = await service.request("POST", "/admin/notice", { token: await asAdmin(service), body: { githubId: ALICE, text: "You crossed 100M tokens, thank you.", expiresAt: service.clock.now + 7 * DAY, ...body } });
+async function makeNotice(service: Service, _admin: string, overrides: Record<string, unknown> = {}) {
+  const text = typeof overrides.text === "string" ? overrides.text : NOTICE_TEXT;
+  const response = await service.request("POST", "/admin/notice", { token: await asAdmin(service), body: { githubId: ALICE, text, expiresAt: service.clock.now + 7 * DAY, ...overrides } });
   assert.equal(response.status, 200, await response.clone().text());
-  return (await response.json()) as { token: string; claimUrl: string };
+  const body = (await response.json()) as { token: string; claimUrl: string; line: string };
+  // The admin's line is the text only: the claim URL is a bearer link, never in an answer.
+  assert.equal(body.line, `[dl.new] ${text}`);
+  assert.equal(body.line.includes(body.claimUrl), false);
+  return body;
 }
 
 const view = (service: Service, token: string, origin = "https://dl.new") => service.request("GET", `/v1/claim/${token}`, { headers: { origin } });
 const claim = (service: Service, token: string, body: Record<string, unknown> = {}) => service.request("POST", `/v1/claim/${token}`, { body, headers: { origin: "https://dl.new" } });
 const list = async (service: Service, _admin: string) => ((await (await service.request("GET", "/admin/notices", { token: await asAdmin(service) })).json()) as { notices: Array<Record<string, any>> }).notices;
+
+/** A dl.new web session for an existing account (the same GitHub sign-in the pages use). */
+async function webSession(service: Service, user: { id: number; login: string; email?: string }) {
+  const fragment = await githubRoundTrip(service, user, "https://dl.new/account");
+  assert.match(fragment, /^signin=/);
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  assert.equal(response.status, 200, await response.clone().text());
+  return (await response.json()) as { token: string; account: Record<string, any> };
+}
+
+const personView = async (service: Service, token: string, githubId: number) =>
+  (await (await service.request("GET", `/admin/people/${githubId}`, { token })).json()) as Record<string, any>;
 
 describe("personal notice: parsing", () => {
   it("takes one line, a future expiry and an optional grant", () => {
@@ -80,7 +101,7 @@ describe("personal notice: parsing", () => {
 });
 
 describe("personal notice in the tool", () => {
-  it("shows once a UTC day (JSON and stream), records seenAt, and stops when the link is opened", async () => {
+  it("rides in x-dl-notice once a UTC day (JSON and stream), records seenAt, and stops when the link is opened", async () => {
     const { service, admin } = await world();
     let alice = await later(service, 0);
     const { token, claimUrl } = await makeNotice(service, admin);
@@ -88,19 +109,32 @@ describe("personal notice in the tool", () => {
     assert.equal(claimUrl, `https://dl.new/claim/${token}`);
     // Only this person sees it.
     const bob = (await service.signIn({ id: 101, login: "bob" })).access_token;
-    assert.equal(await answerText(await chat(service, bob)), "hi");
+    const bobAnswer = await chat(service, bob);
+    assert.equal(await answerText(bobAnswer), "hi");
+    assert.equal(bobAnswer.headers.get("x-dl-notice"), null);
     const first = await chat(service, alice);
-    assert.equal(await answerText(first), `[dl.new] You crossed 100M tokens, thank you. ${claimUrl}\n\nhi`);
+    const firstBody = await first.clone().text();
+    assert.equal(await answerText(first), "hi");
+    assert.equal(firstBody.includes(NOTICE_TEXT), false);
+    assert.equal(firstBody.includes(claimUrl), false);
+    assert.equal(first.headers.get("x-dl-notice"), NOTICE_TEXT);
     await service.settle();
     // Not again the same day.
-    assert.equal(await answerText(await chat(service, alice)), "hi");
+    const second = await chat(service, alice);
+    assert.equal(await answerText(second), "hi");
+    assert.equal(second.headers.get("x-dl-notice"), null);
     let row = (await list(service, admin))[0]!;
     assert.equal(row.seenAt, service.clock.now);
     assert.equal(row.seenCount, 1);
     assert.equal(row.clickedAt, null);
     // The next day, once more, streamed.
     alice = await later(service, DAY);
-    assert.equal(await answerText(await chat(service, alice, true)), `[dl.new] You crossed 100M tokens, thank you. ${claimUrl}\n\nhi`);
+    const streamed = await chat(service, alice, true);
+    const streamedBody = await streamed.clone().text();
+    assert.equal(await answerText(streamed), "hi");
+    assert.equal(streamedBody.includes(NOTICE_TEXT), false);
+    assert.equal(streamedBody.includes(claimUrl), false);
+    assert.equal(streamed.headers.get("x-dl-notice"), NOTICE_TEXT);
     await service.settle();
     row = (await list(service, admin))[0]!;
     assert.equal(row.seenCount, 2);
@@ -108,36 +142,48 @@ describe("personal notice in the tool", () => {
     assert.equal((await view(service, token)).status, 200);
     assert.equal((await list(service, admin))[0]!.clickedAt, service.clock.now);
     alice = await later(service, DAY);
-    assert.equal(await answerText(await chat(service, alice)), "hi");
+    const stopped = await chat(service, alice);
+    assert.equal(await answerText(stopped), "hi");
+    assert.equal(stopped.headers.get("x-dl-notice"), null);
   });
 
   it("stops at expiry, on a claim, and when deleted; a replaced notice's link is dead", async () => {
     const { service, admin } = await world();
     let alice = await later(service, 0);
     await makeNotice(service, admin, { expiresAt: service.clock.now + DAY + 1000 });
-    assert.match(await answerText(await chat(service, alice)), /^\[dl\.new\] /);
+    const shown = await chat(service, alice);
+    assert.equal(await answerText(shown), "hi");
+    assert.equal(shown.headers.get("x-dl-notice"), NOTICE_TEXT);
     alice = await later(service, 2 * DAY);
-    assert.equal(await answerText(await chat(service, alice)), "hi");
+    const expired = await chat(service, alice);
+    assert.equal(await answerText(expired), "hi");
+    assert.equal(expired.headers.get("x-dl-notice"), null);
     // Claimed: stops.
     const claimed = await makeNotice(service, admin);
     assert.equal((await claim(service, claimed.token)).status, 200);
-    assert.equal(await answerText(await chat(service, alice)), "hi");
+    const afterClaim = await chat(service, alice);
+    assert.equal(await answerText(afterClaim), "hi");
+    assert.equal(afterClaim.headers.get("x-dl-notice"), null);
     // Replaced: the old link is a 404, the new one shows.
     const old = await makeNotice(service, admin);
-    const fresh = await makeNotice(service, admin, { text: "Second." });
+    await makeNotice(service, admin, { text: "Second." });
     assert.equal((await view(service, old.token)).status, 404);
-    assert.equal(await answerText(await chat(service, alice)), `[dl.new] Second. ${fresh.claimUrl}\n\nhi`);
+    const replaced = await chat(service, alice);
+    assert.equal(await answerText(replaced), "hi");
+    assert.equal(replaced.headers.get("x-dl-notice"), "Second.");
     // Deleted: stops, and its link is a 404.
     const deleted = await makeNotice(service, admin);
     assert.equal((await service.request("DELETE", `/admin/notice/${ALICE}`, { token: await asAdmin(service) })).status, 200);
     alice = await later(service, DAY);
-    assert.equal(await answerText(await chat(service, alice)), "hi");
+    const afterDelete = await chat(service, alice);
+    assert.equal(await answerText(afterDelete), "hi");
+    assert.equal(afterDelete.headers.get("x-dl-notice"), null);
     assert.equal((await view(service, deleted.token)).status, 404);
     assert.equal((await claim(service, deleted.token)).status, 404);
     assert.equal((await service.request("DELETE", `/admin/notice/${ALICE}`, { token: await asAdmin(service) })).status, 404);
   });
 
-  it("shows on /anthropic (Claude Code), JSON and stream", async () => {
+  it("rides in x-dl-notice on /anthropic (Claude Code), JSON and stream", async () => {
     const { service, admin, alice } = await world();
     const mint = async (token: string) => {
       const minted = await service.request("POST", "/v1/harness-keys", { token, body: { harness: "claude-code" } });
@@ -153,12 +199,17 @@ describe("personal notice in the tool", () => {
       });
     const answer = await ask(false);
     assert.equal(answer.status, 200, await answer.clone().text());
+    assert.equal(answer.headers.get("x-dl-notice"), NOTICE_TEXT);
     const json = (await answer.json()) as { content: Array<{ type: string; text?: string }> };
-    assert.equal(json.content.map((block) => block.text ?? "").join(""), `[dl.new] You crossed 100M tokens, thank you. ${claimUrl}\n\nhi`);
+    assert.equal(json.content.map((block) => block.text ?? "").join(""), "hi");
+    assert.equal(JSON.stringify(json).includes(claimUrl), false);
     key = await mint(await later(service, DAY));
-    const text = await (await ask(true)).text();
+    const streamed = await ask(true);
+    assert.equal(streamed.headers.get("x-dl-notice"), NOTICE_TEXT);
+    const text = await streamed.text();
     const deltas = [...text.matchAll(/^data: (.+)$/gm)].map((match) => JSON.parse(match[1]!) as { delta?: { text?: string } }).map((event) => event.delta?.text ?? "").join("");
-    assert.equal(deltas, `[dl.new] You crossed 100M tokens, thank you. ${claimUrl}\n\nhi`);
+    assert.equal(deltas, "hi");
+    assert.equal(text.includes(claimUrl), false);
   });
 });
 
@@ -236,5 +287,40 @@ describe("the claim page's API", () => {
     assert.equal((await service.request("POST", "/admin/notice", { token: alice, body: { githubId: ALICE, text: "x", expiresAt: service.clock.now + DAY } })).status, 403);
     assert.equal((await service.request("POST", "/admin/notice", { token: admin, body: { githubId: ALICE, text: "x" } })).status, 400);
     assert.equal((await service.request("POST", "/admin/notice", { token: admin, body: { githubId: 999, text: "x", expiresAt: service.clock.now + DAY } })).status, 404);
+  });
+});
+
+describe("the account page's notice", () => {
+  it("shows the notice and claims its grant once, then it is gone", async () => {
+    const { service, admin } = await world();
+    await later(service, 0);
+    const { token, claimUrl } = await makeNotice(service, admin, { grantTokens: 20_000_000 });
+    const session = await webSession(service, { id: ALICE, login: "alice" });
+    const account = await service.request("GET", "/web/account", { token: session.token, headers: DL });
+    assert.equal(account.status, 200, await account.clone().text());
+    const view = (await account.json()) as Record<string, any>;
+    assert.deepEqual(view.notice, { text: NOTICE_TEXT, expiresAt: new Date(service.clock.now + 7 * DAY).toISOString(), grantTokens: 20_000_000 });
+    assert.equal(JSON.stringify(view).includes(claimUrl), false);
+
+    const before = await personView(service, admin, ALICE);
+    assert.equal((before.tokenGrants as Array<{ id: string }>).filter((grant) => grant.id === `claim:${token}`).length, 0);
+    const beforeLeft = before.allowance.topups.tokensLeft as number;
+
+    const claimed = await service.request("POST", "/web/account/notice/claim", { token: session.token, headers: DL });
+    assert.equal(claimed.status, 200, await claimed.clone().text());
+    const after = (await claimed.json()) as Record<string, any>;
+    assert.equal(after.notice, null);
+
+    const person = await personView(service, admin, ALICE);
+    const grants = (person.tokenGrants as Array<{ id: string; tokens: number }>).filter((grant) => grant.id === `claim:${token}`);
+    assert.equal(grants.length, 1);
+    assert.ok(grants[0]!.tokens > 0);
+    assert.equal(person.allowance.topups.tokensLeft, beforeLeft + grants[0]!.tokens);
+
+    const again = await service.request("POST", "/web/account/notice/claim", { token: session.token, headers: DL });
+    assert.equal(again.status, 404);
+    assert.equal(((await again.json()) as any).error.code, "notice_missing");
+    const afterView = (await (await service.request("GET", "/web/account", { token: session.token, headers: DL })).json()) as Record<string, any>;
+    assert.equal(afterView.notice, null);
   });
 });

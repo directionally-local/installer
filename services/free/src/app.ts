@@ -5257,11 +5257,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (c.background) c.background(task);
     else await task;
   }
-  // A personal notice (personal-notice.ts), at most once a UTC day: first, before the plan's own.
+  // A personal notice (personal-notice.ts), at most once a UTC day: out of band, in x-dl-notice.
+  // Its text only: the claim URL is a bearer link, so it never enters the answer or the header.
+  let personalNotice: string | undefined;
   if (reservation.ok && reservation.noticeDue && answered.status === 200) {
     const shown = await bestEffort("personal notice: not shown", () => person.claimPersonalNotice(c.now()));
     if (shown) {
-      notices.unshift(shown.line);
+      const suffix = ` ${claimUrlFor(webOrigin(c), shown.token)}`;
+      personalNotice = (shown.line.endsWith(suffix) ? shown.line.slice(0, -suffix.length) : shown.line).replace(/[^\x20-\x7e]/g, "");
       const task = bestEffort("personal notice: seen not kept", () => directory(c).personalNoticeSeen(shown.token, c.now()));
       if (c.background) c.background(task);
       else await task;
@@ -5271,13 +5274,20 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // Compared with what the client asked for (`asked`), not `requested`, which a plan's fallback
   // (Kimi used up → DeepSeek), a trial or the Free plan has already moved to the model that serves.
   const fellBackTo = serving.fallback ? serving.model.id : effective.id !== asked.id ? effective.id : undefined;
-  if (!fellBackTo) return response;
   // Another model than the one asked for answered (its provider couldn't serve it, or the plan
   // moved the request): say which, and why when it was a provider's limit (a header value:
   // printable ASCII only; a plan's reason is in x-dl-notice already).
   const outHeaders = new Headers(response.headers);
-  outHeaders.set("x-dl-fallback", fellBackTo);
-  if (fallbackNotice) outHeaders.set("x-dl-notice", fallbackNotice.replace(/[^\x20-\x7e]/g, ""));
+  if (fellBackTo) {
+    outHeaders.set("x-dl-fallback", fellBackTo);
+    if (fallbackNotice) outHeaders.set("x-dl-notice", fallbackNotice.replace(/[^\x20-\x7e]/g, ""));
+  }
+  // After the fallback's own x-dl-notice, so a plan's reason and the personal notice both stay.
+  if (personalNotice !== undefined) {
+    const existing = outHeaders.get("x-dl-notice");
+    outHeaders.set("x-dl-notice", `${existing ? `${existing} ` : ""}${personalNotice}`);
+  }
+  if (!fellBackTo && personalNotice === undefined) return response;
   return new Response(response.body, { status: response.status, headers: outHeaders });
 
 }
@@ -6156,8 +6166,9 @@ function upstreamDetails(status: number, text: string): Record<string, unknown> 
 // ─── Admin ──────────────────────────────────────────────────────────────────
 
 /**
- * POST /admin/notice {githubId, text, expiresAt, grantTokens?, grantExpiresAt?} → {token, claimUrl}:
- * the person's personal notice (replacing their current one, whose link stops working).
+ * POST /admin/notice {githubId, text, expiresAt, grantTokens?, grantExpiresAt?} → {token, claimUrl, line}:
+ * the person's personal notice (replacing their current one, whose link stops working). `line` is
+ * the text as the tool shows it, with no claim URL: that is out of band, in x-dl-notice.
  * GET /admin/notices: every notice, newest first, with when it was seen, opened and claimed.
  * DELETE /admin/notice/:githubId: ends the person's current notice (its link stops working).
  */
@@ -6176,7 +6187,7 @@ async function adminNotice(c: Ctx, rest: string, method: string, actor: { github
     const claimUrl = claimUrlFor(webOrigin(c), token);
     await directory(c).savePersonalNotice({ ...parsed, token }, actor);
     await account(c, parsed.githubId).setPersonalNotice({ token, line: noticeLine(parsed.text, claimUrl), expiresAt: parsed.expiresAt });
-    return json({ token, claimUrl, githubId: parsed.githubId, login: person.login, line: `${NOTICE_PREFIX}${noticeLine(parsed.text, claimUrl)}` });
+    return json({ token, claimUrl, githubId: parsed.githubId, login: person.login, line: `${NOTICE_PREFIX}${parsed.text}` });
   }
   const match = /^notice\/([1-9][0-9]{0,15})$/.exec(rest);
   if (match && method === "DELETE") {

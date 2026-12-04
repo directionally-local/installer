@@ -70,7 +70,7 @@ import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
 import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudget, type EmailBudget, type EmailClass, type EmailCounts } from "./email-budget.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
-import { PERSONAL_NOTICE_SCHEMA, currentNotice, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
+import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
 import {
   endTrialRow,
@@ -5099,6 +5099,11 @@ export class DirectoryObject extends DurableObject {
   /** The notice was shown in the tool. */
   async personalNoticeSeen(token: string, now: number): Promise<void> {
     noticeSeen(this.ctx.storage.sql, token, now);
+  }
+
+  /** The person's current notice (not deleted, not claimed, not expired), for the account page. */
+  async personalNoticeFor(githubId: number, now: number): Promise<NoticeRow | undefined> {
+    return currentNoticeFor(this.ctx.storage.sql, githubId, now);
   }
 
   /**
