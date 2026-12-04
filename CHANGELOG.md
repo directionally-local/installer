@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.69.1](https://github.com/directionally-local/installer/compare/v0.69.0...v0.69.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **dl:** dl t3 restarts a running T3 Code so it loads dl claude ([#611](https://github.com/directionally-local/installer/issues/611)) ([a06bde2](https://github.com/directionally-local/installer/commit/a06bde255ab760a0990f5b14c334c5a8454ba3b7))
+
 ## [0.69.0](https://github.com/directionally-local/installer/compare/v0.68.0...v0.69.0) (2026-12-04)
 
 
