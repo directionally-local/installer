@@ -1,21 +1,28 @@
 import { readFile } from "node:fs/promises";
 import { palette } from "../ui.js";
 import { readDlKey, type DlKey } from "./dl-key.js";
-import { autopilotConfigFile, formatLocalTime, formatTokens, formatUsd, FREE_TIER_PROVIDER } from "./free-tier.js";
+import { autopilotConfigFile, formatLocalTime, formatTokens, formatUsd, FREE_TIER_PROVIDER, serviceOrigin } from "./free-tier.js";
 
 /**
  * `dl usage`: this week at dl.new, in the person's own terminal: their plan, each model's tokens
- * used and left, the GPT-6 bonus, top-ups and when the week resets. It reads the service
- * (GET /v1/me and GET /v1/usage, the same data the dashboard shows) and never computes a quota
- * of its own, so the numbers always match https://dl.new/account.
+ * used and left, the GPT-6 bonus, top-ups and when the week resets.
+ *
+ * The two service answers it renders, as they send them:
+ *  - `GET /v1/usage`: a paid plan's per-model bars (`realLimit`, `usedAtPlanMix`), the GPT-6 bonus
+ *    and the reset time. A Free account's rows there carry no bar, so they are not shown.
+ *  - `GET /v1/me?week=1`: the Free plan's week (`week`: tokens, used, left), the shared free pool's
+ *    state (`queue`, and the zeroed `allowance.remaining`) and top-ups.
+ *
+ * Nothing is computed here: no `Math.min`, no `limit - used`, no `used ?? 0`. What the service
+ * sends is printed as it sends it, and a number it does not send is shown as "unknown". That is
+ * the point of the command: the figures match https://dl.new/account because they are its figures.
  *
  * Whose week: dl's own sign-in (a dl key from `dl login`) when there is one, else Autopilot's
  * free tier sign-in (~/.config/autopilot/config.json), the same account `dl` and `dl claude` use.
  * The key is only sent to the service; it is never printed.
  *
- * Real tokens are what people see ("19.6M of 300M"); the service enforces counted tokens
- * (cached input at 2%), and the two convert at the plan mix ("95.5% caching applied"). A paid
- * plan's rows come from /v1/usage (its per-model bars); a Free account's from /v1/me's pools.
+ * Real tokens are what people see ("19.6M of 300M"); the service enforces counted tokens (cached
+ * input at 2%), and the two convert at the plan mix ("95.5% caching applied").
  */
 
 type Env = Record<string, string | undefined>;
@@ -32,13 +39,29 @@ export interface UsageDeps {
   terminal?: boolean;
 }
 
-/** One model's week: real tokens at the plan mix, as the service reports them. */
+/**
+ * One model's week, exactly as the service reports it (real tokens at the plan mix). A null is a
+ * number the service did not send: it is shown as unknown, never guessed.
+ */
 export interface UsageModel {
   name: string;
-  used: number;
-  /** The weekly limit; null when the service sends none (a model outside the plan). */
+  used: number | null;
   limit: number | null;
+  /** Left this week, only where the service states it (`/v1/me` `week.leftAtMix`); never derived. */
   left: number | null;
+}
+
+/** The shared Free pool being full: their own week is untouched but no request is served. */
+export interface UsageCapacityFull {
+  /** When it opens again (ISO time). */
+  reopensAt?: string;
+  /** Their place in the line, when the service gives one (1 is next). */
+  position?: number;
+  /** How many people are waiting. */
+  waiting?: number;
+  /** Their own week's allowance, as the service states it. */
+  left?: number;
+  limit?: number;
 }
 
 export interface UsageView {
@@ -52,6 +75,8 @@ export interface UsageView {
   topupUsdLeft?: number;
   /** When the week's allowance comes back (ISO time). */
   resetsAt?: string;
+  /** Present only while the shared Free pool is full. */
+  capacityFull?: UsageCapacityFull;
 }
 
 export const USAGE_USAGE = `  Usage: dl usage [--json]
@@ -90,6 +115,25 @@ function poolLabel(pool: string): string {
   }
 }
 
+/** A plan as people see it, from the service's own name for it ("none" is the Free plan). */
+function planLabel(value: unknown): string | undefined {
+  switch (value) {
+    case "none":
+    case "free":
+      return "Free";
+    case "starter":
+      return "Starter";
+    case "plus":
+      return "Plus";
+    case "max":
+      return "Max";
+    case "pro":
+      return "dl Pro";
+    default:
+      return undefined;
+  }
+}
+
 /** The service's origin from a saved base URL: no trailing slash, no /v1. */
 function origin(raw: string): string {
   return raw.replace(/\/+$/, "").replace(/\/v1$/, "");
@@ -100,22 +144,27 @@ async function credentials(deps: UsageDeps, env: Env, now: number): Promise<{ or
   const key = await (deps.dlKey ?? (() => readDlKey(env)))();
   if (key?.key) return { origin: origin(key.baseUrl), token: key.key };
   // Autopilot's saved sign-in (or the pre-rename kimiflare config): its token, when not expired.
+  // The origin is chosen exactly as free-tier.ts chooses it (`AUTOPILOT_DL_FREE_URL` first), so
+  // `dl usage` can never read a different service than `dl status` and `dl` itself connect to.
   try {
     const saved = JSON.parse(await readFile(autopilotConfigFile(env), "utf8")) as { providers?: Record<string, { apiKey?: unknown; expiresAt?: unknown; baseUrl?: unknown }> };
     const dl = saved.providers?.[FREE_TIER_PROVIDER];
     const token = typeof dl?.apiKey === "string" ? dl.apiKey.trim() : "";
     const expiresAt = typeof dl?.expiresAt === "number" ? dl.expiresAt : undefined;
     if (!token || (expiresAt !== undefined && expiresAt <= now)) return undefined;
-    const base = str(dl?.baseUrl) ?? "https://free.directionallylocal.com";
-    return { origin: origin(base), token };
+    const base = serviceOrigin(env, dl?.baseUrl);
+    return base ? { origin: base, token } : undefined;
   } catch {
     return undefined;
   }
 }
 
+/** `{error: {code}}` from a refusal body, when there is one. */
+const errorCode = (body: unknown): string | undefined => str(rec(rec(body).error).code);
+
 /**
- * `dl usage [--json]`. Exit codes: 0 shown, 1 not signed in / the key was refused / the service
- * couldn't be read, 2 a bad argument.
+ * `dl usage [--json]`. Exit codes: 0 shown, 1 not signed in / the key was refused / the account
+ * has no dl.new access / the service couldn't be read, 2 a bad argument.
  */
 export async function usageCommand(args: string[], io: { out: (text: string) => void; err: (text: string) => void }, deps: UsageDeps = {}): Promise<number> {
   const env = deps.env ?? process.env;
@@ -148,52 +197,72 @@ export async function usageCommand(args: string[], io: { out: (text: string) => 
     return 1;
   }
   const meResponse = meAnswer.response;
-  if (meResponse.status === 401 || meResponse.status === 403) {
+  if (meResponse.status === 401) {
     io.err("  Your dl key was not accepted (expired or revoked). Run `dl login` to sign in again.\n");
     return 1;
   }
-  if (!meResponse.ok) {
-    io.err(`  Could not read your usage from dl.new (HTTP ${meResponse.status}).\n`);
-    return 1;
+  let me: Rec = {};
+  let refused: { status: number; code?: string } | undefined;
+  if (meResponse.ok) {
+    me = rec(await meResponse.json().catch(() => undefined));
+  } else {
+    refused = { status: meResponse.status, code: errorCode(await meResponse.json().catch(() => undefined)) };
   }
-  const me = rec(await meResponse.json().catch(() => undefined));
   const usage = usageAnswer && usageAnswer.response.ok ? rec(await usageAnswer.response.json().catch(() => undefined)) : {};
   const view = usageView(me, usage);
+  if (refused) {
+    // A paid account can have no Free-tier row (403 not_invited) and still have /v1/usage: when
+    // the service did send figures, show them rather than the refusal.
+    if (view.models.length === 0 && view.bonus === undefined) {
+      if (refused.code === "not_invited") {
+        io.err("  This account isn't on the free tier, so dl.new has no usage to show. Pick a plan at https://dl.new/pricing.\n");
+      } else {
+        io.err(`  Could not read your usage from dl.new (HTTP ${refused.status}${refused.code ? ` ${refused.code}` : ""}).\n`);
+      }
+      return 1;
+    }
+  }
   const color = palette(!env.NO_COLOR && env.TERM !== "dumb" && (deps.terminal ?? process.stdout.isTTY === true));
   io.out(json ? `${JSON.stringify(view, null, 2)}\n` : usageText(view, { now, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, color }));
   return 0;
 }
 
-/** The view from the service's two answers; every field optional, nothing thrown. */
+/** The view from the service's two answers; every field optional, nothing thrown, nothing derived. */
 export function usageView(me: Rec, usage: Rec): UsageView {
   const login = str(me.login) ?? "your account";
-  const tier = str(usage.plan);
-  const plan = tier === "starter" ? "Starter" : tier === "plus" ? "Plus" : tier === "max" ? "Max" : str(me.plan) === "pro" ? "dl Pro" : "Free";
-  // A paid plan's bars (real tokens at the plan mix); then a Free account's pools; then the
-  // older service's single `week` figure. The first that yields any row wins.
+  const tier = str(usage.plan) ?? str(me.plan);
+  const plan = planLabel(usage.plan) ?? planLabel(me.plan) ?? "your account";
+  const freePlan = tier === "none" || tier === "free";
+  const week = rec(me.week);
+  const weekLimit = num(week.tokensPerWeek);
+  const weekUsed = num(week.usedAtMix);
+  const weekLeft = num(week.leftAtMix);
+
+  // A paid plan's bars, as /v1/usage sends them. A Free account's rows there carry no limit and no
+  // bar (its allowance is /v1/me's), so rows with neither number are left out.
   const rows: UsageModel[] = [];
   for (const entry of Array.isArray(usage.models) ? usage.models : []) {
     const model = rec(entry);
     const limit = num(model.realLimit);
-    if (limit === undefined || limit <= 0) continue;
-    const used = num(model.usedAtPlanMix) ?? 0;
-    rows.push({ name: str(model.name) ?? str(model.model) ?? "model", used: Math.min(used, limit), limit, left: Math.max(0, limit - used) });
+    const used = num(model.usedAtPlanMix);
+    if (limit === undefined && used === undefined) continue;
+    rows.push({ name: str(model.name) ?? str(model.model) ?? "model", used: used ?? null, limit: limit ?? null, left: null });
   }
+  // The Free plan's own week, from /v1/me: the service's used, limit and left, as they are.
+  if (rows.length === 0 && (weekLimit !== undefined || weekUsed !== undefined || weekLeft !== undefined)) {
+    rows.push({ name: "DeepSeek", used: weekUsed ?? null, limit: weekLimit ?? null, left: weekLeft ?? null });
+  }
+  // An older service that sends neither: its token pools (on the old free tier, Luna's was the week).
   if (rows.length === 0) {
     for (const [pool, entry] of Object.entries(rec(me.pools))) {
       const view = rec(entry);
       const limit = num(view.realTokensPerWeek);
-      if (limit === undefined || limit <= 0) continue;
-      const used = num(view.realUsedThisWeek) ?? 0;
-      rows.push({ name: poolLabel(pool), used: Math.min(used, limit), limit, left: Math.max(0, limit - used) });
+      const used = num(view.realUsedThisWeek);
+      if (limit === undefined && used === undefined) continue;
+      rows.push({ name: poolLabel(pool), used: used ?? null, limit: limit ?? null, left: null });
     }
   }
-  if (rows.length === 0) {
-    const week = rec(me.week);
-    const limit = num(week.tokensPerWeek);
-    const used = num(week.usedAtMix);
-    if (limit !== undefined && limit > 0 && used !== undefined) rows.push({ name: "DeepSeek", used: Math.min(used, limit), limit, left: Math.max(0, limit - used) });
-  }
+
   const bonusBody = rec(usage.bonus);
   const weeklyUsd = num(bonusBody.weeklyUsd);
   const bonusLeft = num(bonusBody.leftUsd);
@@ -201,6 +270,28 @@ export function usageView(me: Rec, usage: Rec): UsageView {
   const topupTokensLeft = num(me.topupTokensLeft);
   const topupUsdLeft = num(me.topupUsdLeft);
   const resetsAt = resetsAtOf(usage, me);
+
+  // The shared Free pool is full: the service says so with a queue place, or by reporting nothing
+  // left in any of the shared pools while their own week still has room. A pool used up on its
+  // own (one they were smashing) is not that: every pool must be empty for this to be the shared cap.
+  const queue = rec(me.queue);
+  const queued = me.queue !== null && typeof me.queue === "object";
+  const remaining = Object.values(rec(me.pools))
+    .map((pool) => num(rec(pool).remaining))
+    .filter((value): value is number => value !== undefined);
+  const sharedEmpty = remaining.length > 0 && remaining.every((value) => value === 0) && weekLeft !== undefined && weekLeft > 0;
+  const position = num(queue.position);
+  const waiting = num(queue.waiting);
+  const capacityFull: UsageCapacityFull | undefined = freePlan && (queued || sharedEmpty)
+    ? {
+        ...(resetsAt ? { reopensAt: resetsAt } : {}),
+        ...(position !== undefined && position > 0 ? { position } : {}),
+        ...(waiting !== undefined && waiting > 0 ? { waiting } : {}),
+        ...(weekLeft !== undefined && weekLeft > 0 ? { left: weekLeft } : {}),
+        ...(weekLimit !== undefined && weekLimit > 0 ? { limit: weekLimit } : {}),
+      }
+    : undefined;
+
   return {
     login,
     plan,
@@ -209,6 +300,7 @@ export function usageView(me: Rec, usage: Rec): UsageView {
     ...(topupTokensLeft !== undefined && topupTokensLeft > 0 ? { topupTokensLeft } : {}),
     ...(topupUsdLeft !== undefined && topupUsdLeft > 0 ? { topupUsdLeft } : {}),
     ...(resetsAt ? { resetsAt } : {}),
+    ...(capacityFull ? { capacityFull } : {}),
   };
 }
 
@@ -226,12 +318,20 @@ function resetsAtOf(usage: Rec, me: Rec): string | undefined {
  *
  *   @sina · Plus
  *
- *   DeepSeek  19.6M of 300M used · 280.4M left this week
- *   Kimi      300k of 1.5M used · 1.2M left this week
+ *   DeepSeek  295M of 300M used
+ *   Kimi      300k of 1.5M used
  *   GPT-6 bonus  $7.60 of $10 left this week
  *
  *   resets Mon 09:00 (your time)
  *   Real tokens at the plan mix (95.5% caching applied) · https://dl.new/account
+ *
+ * A Free week, while the shared pool is full:
+ *
+ *   @sina · Free
+ *
+ *   DeepSeek  3.2M of 10M used
+ *   Free capacity is full this week. It opens again Mon 08:00 (your time).
+ *   You're #3 in line (1,204 waiting). Your own allowance is untouched: 6.8M of 10M left this week.
  */
 export function usageText(view: UsageView, options: { now?: number; timeZone?: string; color?: ReturnType<typeof palette> } = {}): string {
   const color = options.color;
@@ -240,14 +340,28 @@ export function usageText(view: UsageView, options: { now?: number; timeZone?: s
   // runs on with a single space rather than pushing its numbers out of line.
   const label = (name: string) => (name.length < LABEL_WIDTH ? name.padEnd(LABEL_WIDTH) : `${name} `);
   for (const model of view.models) {
-    if (model.limit === null || model.left === null) lines.push(`  ${label(model.name)}${formatTokens(model.used)} used this week`);
-    else if (model.left === 0) lines.push(`  ${label(model.name)}${formatTokens(model.used)} of ${formatTokens(model.limit)} used · used up`);
-    else lines.push(`  ${label(model.name)}${formatTokens(model.used)} of ${formatTokens(model.limit)} used · ${formatTokens(model.left)} left this week`);
+    if (model.limit === null) {
+      // No weekly cap (the service sent none): the used figure alone, or nothing known.
+      lines.push(`  ${label(model.name)}${model.used === null ? "used unknown" : `${formatTokens(model.used)} used this week`}`);
+      continue;
+    }
+    const used = model.used === null ? `${formatTokens(model.limit)} limit · used unknown` : `${formatTokens(model.used)} of ${formatTokens(model.limit)} used`;
+    // Left is printed only where the service states it, and not while a full shared pool is the
+    // thing blocking: the capacity line below says what is left of their own week instead.
+    const tail = view.capacityFull || model.left === null ? "" : model.left > 0 ? ` · ${formatTokens(model.left)} left this week` : " · used up";
+    lines.push(`  ${label(model.name)}${used}${tail}`);
   }
   if (view.bonus) lines.push(`  ${label("GPT-6 bonus")}${formatUsd(view.bonus.leftUsd)} of ${formatUsd(view.bonus.weeklyUsd)} left this week`);
   if (view.topupTokensLeft !== undefined) lines.push(`  ${label("Top-up")}${formatTokens(view.topupTokensLeft)} tokens left`);
   if (view.topupUsdLeft !== undefined) lines.push(`  ${label("Top-up")}${formatUsd(view.topupUsdLeft)} credit left`);
-  if (view.resetsAt) {
+  if (view.capacityFull) {
+    const full = view.capacityFull;
+    const opens = full.reopensAt ? ` It opens again ${formatLocalTime(Date.parse(full.reopensAt), { now: options.now, timeZone: options.timeZone })} (your time).` : "";
+    lines.push(`  Free capacity is full this week.${opens}`);
+    const place = full.position !== undefined ? `You're #${full.position} in line${full.waiting !== undefined ? ` (${full.waiting} waiting)` : ""}. ` : "";
+    const own = full.left !== undefined && full.limit !== undefined ? `Your own allowance is untouched: ${formatTokens(full.left)} of ${formatTokens(full.limit)} left this week.` : "Your own allowance is untouched.";
+    lines.push(`  ${place}${own}`);
+  } else if (view.resetsAt) {
     lines.push("", `  resets ${formatLocalTime(Date.parse(view.resetsAt), { now: options.now, timeZone: options.timeZone })} (your time)`);
   }
   const footer = "  Real tokens at the plan mix (95.5% caching applied) · https://dl.new/account";
