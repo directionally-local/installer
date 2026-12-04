@@ -35,7 +35,7 @@ describe("dl usage", () => {
     const result = await run([], { fetch: fake.fetch });
     assert.equal(result.code, 0, result.err);
     assert.match(result.out, /@sina · Free/);
-    assert.match(result.out, /DeepSeek {2}3\.2M of 10M used · 6\.8M left this week/);
+    assert.match(result.out, /DeepSeek {4}3\.2M of 10M used · 6\.8M left this week/);
     assert.match(result.out, /resets /);
     assert.equal(fake.calls.length, 2);
     assert.ok(fake.calls.every((call) => call.auth === "Bearer dl_sk_test"), "the key is sent to the service");
@@ -56,9 +56,9 @@ describe("dl usage", () => {
     const result = await run([], { fetch: fake.fetch });
     assert.equal(result.code, 0, result.err);
     assert.match(result.out, /@sina · Plus/);
-    assert.match(result.out, /DeepSeek {2}295M of 300M used · 5M left this week/);
-    assert.match(result.out, /Kimi {6}300k of 1\.5M used · 1\.2M left this week/);
-    assert.match(result.out, /GPT-6 bonus {2}\$7\.60 of \$10 left this week/);
+    assert.match(result.out, /DeepSeek {4}295M of 300M used · 5M left this week/);
+    assert.match(result.out, /Kimi {8}300k of 1\.5M used · 1\.2M left this week/);
+    assert.match(result.out, /GPT-6 bonus \$7\.60 of \$10 left this week/);
   });
 
   it("says used up at the limit and clamps a reported overuse", async () => {

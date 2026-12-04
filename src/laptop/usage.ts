@@ -64,6 +64,8 @@ export const USAGE_USAGE = `  Usage: dl usage [--json]
 `;
 
 const REQUEST_TIMEOUT_MS = 5_000;
+/** The label column of `dl usage`'s lines: model names and "GPT-6 bonus" line their numbers up. */
+const LABEL_WIDTH = 12;
 
 type Rec = Record<string, unknown>;
 const rec = (value: unknown): Rec => (value && typeof value === "object" && !Array.isArray(value) ? (value as Rec) : {});
@@ -234,15 +236,17 @@ function resetsAtOf(usage: Rec, me: Rec): string | undefined {
 export function usageText(view: UsageView, options: { now?: number; timeZone?: string; color?: ReturnType<typeof palette> } = {}): string {
   const color = options.color;
   const lines = [`  ${color ? color.bold(`@${view.login} · ${view.plan}`) : `@${view.login} · ${view.plan}`}`, ""];
+  // One label column, wide enough for "GPT-6 bonus"; a longer model name ("DeepSeek V4.1 Flash")
+  // runs on with a single space rather than pushing its numbers out of line.
+  const label = (name: string) => (name.length < LABEL_WIDTH ? name.padEnd(LABEL_WIDTH) : `${name} `);
   for (const model of view.models) {
-    const name = model.name.length <= 9 ? model.name.padEnd(10) : `${model.name} `;
-    if (model.limit === null || model.left === null) lines.push(`  ${name}${formatTokens(model.used)} used this week`);
-    else if (model.left === 0) lines.push(`  ${name}${formatTokens(model.used)} of ${formatTokens(model.limit)} used · used up`);
-    else lines.push(`  ${name}${formatTokens(model.used)} of ${formatTokens(model.limit)} used · ${formatTokens(model.left)} left this week`);
+    if (model.limit === null || model.left === null) lines.push(`  ${label(model.name)}${formatTokens(model.used)} used this week`);
+    else if (model.left === 0) lines.push(`  ${label(model.name)}${formatTokens(model.used)} of ${formatTokens(model.limit)} used · used up`);
+    else lines.push(`  ${label(model.name)}${formatTokens(model.used)} of ${formatTokens(model.limit)} used · ${formatTokens(model.left)} left this week`);
   }
-  if (view.bonus) lines.push(`  ${"GPT-6 bonus".padEnd(10)}  ${formatUsd(view.bonus.leftUsd)} of ${formatUsd(view.bonus.weeklyUsd)} left this week`);
-  if (view.topupTokensLeft !== undefined) lines.push(`  ${"Top-up".padEnd(10)}  ${formatTokens(view.topupTokensLeft)} tokens left`);
-  if (view.topupUsdLeft !== undefined) lines.push(`  ${"Top-up".padEnd(10)}  ${formatUsd(view.topupUsdLeft)} credit left`);
+  if (view.bonus) lines.push(`  ${label("GPT-6 bonus")}${formatUsd(view.bonus.leftUsd)} of ${formatUsd(view.bonus.weeklyUsd)} left this week`);
+  if (view.topupTokensLeft !== undefined) lines.push(`  ${label("Top-up")}${formatTokens(view.topupTokensLeft)} tokens left`);
+  if (view.topupUsdLeft !== undefined) lines.push(`  ${label("Top-up")}${formatUsd(view.topupUsdLeft)} credit left`);
   if (view.resetsAt) {
     lines.push("", `  resets ${formatLocalTime(Date.parse(view.resetsAt), { now: options.now, timeZone: options.timeZone })} (your time)`);
   }
