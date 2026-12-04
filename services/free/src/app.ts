@@ -6628,7 +6628,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // DELETE /admin/people/:githubId/grants/:grantId (ENG-141): removes one token grant, the undo
   // for a mistaken one. Grants only: the DB stores each as `grant:` + id, while the grant route
   // answers with the bare id, so a bare id is prefixed here (never falling back to the raw form).
-  // Old top-ups, referral and claim rows are not grants and are never removed by this route.
+  // Old top-ups, referral and claim rows are not grants and are never removed by this route, and
+  // neither is a paid dollar top-up (the DB delete refuses any row with dollars). A grant is never
+  // removed without its audit line: if that cannot be written, the row is put back.
   const revokeGrant = /^people\/(\d+)\/grants\/(.+)$/.exec(rest);
   if (revokeGrant) {
     if (method !== "DELETE") return apiError(405, "method_not_allowed", "DELETE /admin/people/:githubId/grants/:grantId.");
@@ -6646,8 +6648,13 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const removed = await account(c, githubId).revokeGrant(grantId);
     if (!removed) return apiError(404, "not_found", `No grant ${JSON.stringify(grantId)} for GitHub id ${githubId}. Check GET /admin/people/${githubId}.`);
     const left = Math.max(0, removed.tokens - removed.used);
-    const revoked = { id: grantId, model: removed.model, tokens: removed.tokens, used: removed.used, left, expiresAt: new Date(removed.expiresAt).toISOString() };
-    await directory(c).logGrantRevoked(githubId, revoked, actor);
+    const revoked = { id: grantId, model: removed.model, tokens: removed.tokens, used: removed.used, left, expiresAt: new Date(removed.expires_at).toISOString() };
+    // Never remove a grant without its audit line: the person row can be gone by now (raced away
+    // after the check above), so put the deleted row back and answer as if there were no person.
+    if (!(await directory(c).logGrantRevoked(githubId, revoked, actor))) {
+      await account(c, githubId).restoreGrant(removed);
+      return apiError(404, "not_found", "No such person.");
+    }
     return json({ githubId, revoked });
   }
 

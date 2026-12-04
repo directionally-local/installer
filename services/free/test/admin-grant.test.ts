@@ -13,6 +13,9 @@ import { DEFAULT_GRANT_DAYS, MAX_GRANT_REAL_TOKENS, parseTokenGrant, TOKEN_GRANT
  * Free plan's week and a paid plan's model meter. A family budget of zero is still off (ENG-52).
  */
 
+/** A top-up row as stored (account-object.ts TopupRow), for the DO calls the admin routes make. */
+type TopupRow = { id: string; tokens: number; used: number; created_at: number; expires_at: number; usd: number | null; used_usd: number; model: string | null };
+
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 // One request of luminalUsage(4000, 10, 3800) counts 200 x 1 + 3800 x 0.02 + 10 = 286.
@@ -350,5 +353,97 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
 
     const after = await personView(service, adminToken, account);
     assert.ok(after.tokenGrants.some((row: any) => row.id === "12345"), "the legacy top-up is still there");
+  });
+
+  it("404 for a paid dollar top-up id, and the row is left alone", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { account } = await freeAccount(service, { id: 8850, login: "usdtopup", email: "usdtopup@example.com" });
+    // A paid dollar top-up: dollars bought, no tokens. The admin grant path never makes one.
+    await (service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as { grantCredit(input: unknown): Promise<unknown> }).grantCredit({
+      id: "cs_eng141_usd",
+      usd: 2.5,
+      createdAt: service.clock.now,
+      expiresAt: service.clock.now + 86_400_000,
+    });
+
+    const refused = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("cs_eng141_usd")}`, { token: adminToken });
+    assert.equal(refused.status, 404);
+    assert.equal(((await refused.json()) as any).error.code, "not_found");
+
+    assert.equal((await personView(service, adminToken, account)).allowance.topups.usdLeft, 2.5, "the paid top-up is still there");
+  });
+
+  it("404 for a grant: id that carries dollars, and the row is left alone", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { account } = await freeAccount(service, { id: 8860, login: "usdgrant", email: "usdgrant@example.com" });
+    // The id looks like a grant, but the row carries dollars: the DB delete's usd IS NULL refuses
+    // it. Give it tokens too, so the refusal is the usd guard, not the tokens > 0 one.
+    await (service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as { grantCredit(input: unknown): Promise<unknown> }).grantCredit({
+      id: "grant:eng141-usd",
+      usd: 3.25,
+      createdAt: service.clock.now,
+      expiresAt: service.clock.now + 86_400_000,
+    });
+    const state = (service.namespaces.ACCOUNT!.instances.get(accountObjectName(account)) as { state: { db: { prepare(sql: string): { run(...values: unknown[]): unknown } } } }).state;
+    state.db.prepare("UPDATE topups SET tokens = 100 WHERE id = ?").run("grant:eng141-usd");
+
+    const refused = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-usd")}`, { token: adminToken });
+    assert.equal(refused.status, 404);
+    assert.equal(((await refused.json()) as any).error.code, "not_found");
+
+    const after = await personView(service, adminToken, account);
+    assert.equal(after.allowance.topups.usdLeft, 3.25, "the paid top-up is still there");
+    assert.equal(after.allowance.topups.tokensLeft, 100, "its tokens are still there too");
+  });
+
+  it("a grant id belonging to someone else is refused and left alone", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const a = await freeAccount(service, { id: 8870, login: "owner-a", email: "owner-a@example.com" });
+    const b = await freeAccount(service, { id: 8871, login: "owner-b", email: "owner-b@example.com" });
+    assert.equal((await grant(service, adminToken, b.account, { id: "eng141-b", realTokens: 10_000, days: 30 })).status, 200);
+
+    // B's grant id on A's path: A's account has no such row, so nothing is removed.
+    const refused = await service.request("DELETE", `/admin/people/${a.account}/grants/${encodeURIComponent("grant:eng141-b")}`, { token: adminToken });
+    assert.equal(refused.status, 404);
+    assert.equal(((await refused.json()) as any).error.code, "not_found");
+
+    const bView = await personView(service, adminToken, b.account);
+    assert.ok(bView.tokenGrants.some((row: any) => row.id === "grant:eng141-b"), "B's grant is still there");
+  });
+
+  it("restoreGrant puts a deleted grant back exactly as it was", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { account } = await freeAccount(service, { id: 8880, login: "restore", email: "restore@example.com" });
+    const doAccount = service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as {
+      grantTopup(input: unknown): Promise<unknown>;
+      revokeGrant(id: string): Promise<TopupRow | null>;
+      restoreGrant(row: TopupRow): Promise<void>;
+    };
+    await doAccount.grantTopup({ id: "grant:eng141-restore", tokens: 500, createdAt: service.clock.now, expiresAt: service.clock.now + 86_400_000, model: MODEL });
+    assert.ok((await personView(service, adminToken, account)).tokenGrants.some((row: any) => row.id === "grant:eng141-restore"));
+
+    const row = await doAccount.revokeGrant("grant:eng141-restore");
+    assert.ok(row, "the revoke answers with the whole row");
+    assert.equal(row.id, "grant:eng141-restore");
+    assert.equal(row.tokens, 500);
+    assert.equal(row.usd, null);
+    assert.equal((await personView(service, adminToken, account)).tokenGrants.some((r: any) => r.id === "grant:eng141-restore"), false, "gone after the revoke");
+
+    await doAccount.restoreGrant(row);
+    const after = await personView(service, adminToken, account);
+    const back = after.tokenGrants.find((r: any) => r.id === "grant:eng141-restore");
+    assert.ok(back, "back after the restore");
+    assert.equal(back.tokens, 500);
+    assert.equal(back.left, 500);
+    assert.equal(back.model, MODEL);
+    assert.equal(after.allowance.topups.tokensLeft, 500);
   });
 });
