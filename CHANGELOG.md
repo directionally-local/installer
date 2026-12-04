@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.67.0](https://github.com/directionally-local/installer/compare/v0.66.0...v0.67.0) (2026-12-04)
+
+
+### Features
+
+* **free:** count install_copied rows by method at GET /admin/funnel/copies (ENG-222) ([#598](https://github.com/directionally-local/installer/issues/598)) ([5b2bffb](https://github.com/directionally-local/installer/commit/5b2bffb9b5ced8ad4eb53f8e639231142c272c88))
+* **free:** keep the install method on install_copied funnel rows (ENG-222) ([#595](https://github.com/directionally-local/installer/issues/595)) ([37270c9](https://github.com/directionally-local/installer/commit/37270c9aaa935ebd92d4b9ffac33ba8e3aece44d))
+* **free:** store time to first request and each sign-up's first touch (ENG-88) ([#599](https://github.com/directionally-local/installer/issues/599)) ([430df63](https://github.com/directionally-local/installer/commit/430df63fa0a8116f05c1b3775f9bfeea5fb175f3))
+* **laptop:** make the agent picker's selection obvious (ENG-210) ([#594](https://github.com/directionally-local/installer/issues/594)) ([8733492](https://github.com/directionally-local/installer/commit/87334920a5020765942c78dfdc731c623a33fd12))
+
+
+### Bug Fixes
+
+* **free:** send the FEEDBACK_EMAIL_TO feedback copy through Resend when Email Routing refuses it (ENG-202) ([#591](https://github.com/directionally-local/installer/issues/591)) ([9971ca0](https://github.com/directionally-local/installer/commit/9971ca0672397d0984563c7eab0dbcf03f37e764))
+
 ## [0.66.0](https://github.com/directionally-local/installer/compare/v0.65.0...v0.66.0) (2026-12-03)
 
 
