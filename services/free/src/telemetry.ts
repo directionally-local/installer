@@ -107,11 +107,14 @@ export function cleanInstall(input: unknown): InstallCount | string {
  * The website's two funnel steps (ENG-151), sent by dl.new's own pages with navigator.sendBeacon
  * as text/plain (no preflight): a unique visit, and the install command copied. The browser sends
  * only a random first-party id (the dl_vid cookie), the page path, the link's utm tags, the
- * referring host and the hero variant; never a login, email, IP or prompt. Everything is
- * allowlisted again here before a row is written, and the visitor id only goes into the row's id
+ * referring host, the hero variant and, on a copy, the install method (curl or npm); never a
+ * login, email, IP or prompt. Everything is allowlisted again here before a row is written, and
+ * the visitor id only goes into the row's id
  * (visit:<id>:<utc-day> / copy:<id>:<utc-day>), never into the props.
  */
 export const VISIT_VARIANTS = ["a", "b", "c", "d"] as const;
+/** The install command the copy button copied: the curl one-liner or the npm one. */
+export const INSTALL_METHODS = ["curl", "npm"] as const;
 /** A page the beacon runs on: the public marketing pages (never /account, /signin or /claim/<token>). */
 const VISIT_PATH = /^\/(?:pricing|plan|continue|providers|trial|blog\/[a-z0-9][a-z0-9-]{0,80})?$/;
 /** A random first-party cookie value: 8 to 64 letters, digits, "-" or "_" (a UUID fits). */
@@ -129,6 +132,8 @@ export interface WebEventInput {
   /** The referring site's hostname (news.ycombinator.com); the page's own host is left out. */
   referrer?: string;
   variant?: (typeof VISIT_VARIANTS)[number];
+  /** The install command the copy button copied (install_copied only). */
+  method?: (typeof INSTALL_METHODS)[number];
 }
 
 /**
@@ -153,5 +158,7 @@ export function cleanWebEvent(input: unknown): WebEventInput | string {
   if (host && host !== "dl.new" && host !== "www.dl.new" && REFERRER_HOST.test(host)) event.referrer = host;
   const variant = value("variant").toLowerCase();
   if ((VISIT_VARIANTS as readonly string[]).includes(variant)) event.variant = variant as WebEventInput["variant"];
+  const method = oneOf(INSTALL_METHODS, raw.method);
+  if (method) event.method = method;
   return event;
 }
