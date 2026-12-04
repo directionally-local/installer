@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
-import { parseAccountId } from "../src/accounts.js";
+import { accountObjectName, parseAccountId } from "../src/accounts.js";
 import { DEFAULT_GRANT_DAYS, MAX_GRANT_REAL_TOKENS, parseTokenGrant, TOKEN_GRANT_USAGE } from "../src/grant.js";
 
 /**
@@ -244,5 +244,111 @@ describe("an admin's one-time token grant: a family budget of zero stays off (EN
     const refused = await chat(service, key);
     assert.equal(refused.status, 402);
     assert.equal(((await refused.json()) as any).error.code, "free_plan_limit");
+  });
+});
+
+describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)", () => {
+  it("removes the grant from the view and the allowance, and leaves sessions and keys alone", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { key, account } = await freeAccount(service, { id: 8800, login: "mistake", email: "mistake@example.com" });
+    assert.equal((await grant(service, adminToken, account, { id: "eng141-oops", realTokens: 10_000, days: 30 })).status, 200);
+    const before = await personView(service, adminToken, account);
+    assert.equal(before.tokenGrants.length, 1);
+    assert.equal(before.allowance.topups.tokensLeft, 641);
+    assert.equal((await service.request("POST", `/admin/people/${account}/grant`, { token: adminToken, body: { id: "eng141-keep", realTokens: 10_000, days: 30 } })).status, 200);
+
+    // The grant id is the one the grant route answers with; it carries a colon, so the route takes the rest of the path.
+    const revoked = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-oops")}`, { token: adminToken });
+    assert.equal(revoked.status, 200, await revoked.clone().text());
+    const body = (await revoked.json()) as Record<string, any>;
+    assert.equal(body.revoked.id, "grant:eng141-oops");
+    assert.equal(body.revoked.tokens, 641);
+    assert.equal(body.revoked.left, 641);
+    assert.equal(body.revoked.model, MODEL);
+
+    const after = await personView(service, adminToken, account);
+    assert.equal(after.tokenGrants.length, 1, "only the other grant is left");
+    assert.equal(after.tokenGrants[0].id, "grant:eng141-keep");
+    assert.equal(after.allowance.topups.tokensLeft, 641);
+
+    // Sessions and keys are untouched: the web token still works and the key still counts.
+    assert.equal((await service.request("GET", "/admin/people", { token: adminToken })).status, 200);
+    assert.equal(after.serverKeys, before.serverKeys);
+    assert.equal(after.toolKeys, before.toolKeys);
+    assert.equal((await chat(service, key)).status, 200, "the revoked grant does not break the person's key");
+    // And the admin's own web session is still valid (the DELETE did not end any session).
+    assert.equal((await service.request("GET", `/admin/people/${account}`, { token: adminToken })).status, 200);
+  });
+
+  it("404 for a grant that is not there and for a person that is not there, 403 for a non-admin, 405 for POST", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { token, account } = await freeAccount(service, { id: 8810, login: "nogrunt", email: "nogrunt@example.com" });
+    assert.equal((await grant(service, adminToken, account, { id: "eng141-once", realTokens: 1000 })).status, 200);
+    const missing = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:not-here")}`, { token: adminToken });
+    assert.equal(missing.status, 404);
+    assert.equal(((await missing.json()) as any).error.code, "not_found");
+    assert.equal((await service.request("DELETE", `/admin/people/999999/grants/${encodeURIComponent("grant:eng141-once")}`, { token: adminToken })).status, 404);
+    // The real grant is still there after the misses.
+    assert.equal((await personView(service, adminToken, account)).tokenGrants.length, 1);
+    // A signed-in non-admin gets 403, from the admin gate, before any lookup. (The web session
+    // token is not an access token, so use the non-admin's access token here.)
+    const nonAdmin = (await service.signIn({ id: 8810, login: "nogrunt" })).access_token;
+    assert.equal((await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-once")}`, { token: nonAdmin })).status, 403);
+    assert.equal((await service.request("POST", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-once")}`, { token: adminToken })).status, 405);
+  });
+
+  it("takes the bare id the grant route answers with (the DB stores grant:<id>)", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { account } = await freeAccount(service, { id: 8820, login: "bareid", email: "bareid@example.com" });
+    const made = await grant(service, adminToken, account, { id: "eng141-bare", realTokens: 10_000, days: 30 });
+    assert.equal(made.status, 200);
+    // POST answers with the bare id; the row is stored as grant:<id>.
+    const bareId = made.body.grant.id as string;
+    assert.equal(bareId, "eng141-bare");
+
+    const revoked = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent(bareId)}`, { token: adminToken });
+    assert.equal(revoked.status, 200, await revoked.clone().text());
+    const body = (await revoked.json()) as Record<string, any>;
+    assert.equal(body.revoked.id, `grant:${bareId}`);
+
+    const after = await personView(service, adminToken, account);
+    assert.equal(after.tokenGrants.some((row: any) => row.id === `grant:${bareId}`), false, "the grant is gone from the view");
+  });
+
+  it("400 for a path segment that is not valid percent-encoding", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { account } = await freeAccount(service, { id: 8830, login: "badpct", email: "badpct@example.com" });
+    const bad = await service.request("DELETE", `/admin/people/${account}/grants/%`, { token: adminToken });
+    assert.equal(bad.status, 400);
+    assert.equal(((await bad.json()) as any).error.code, "invalid_request");
+  });
+
+  it("404 for a legacy top-up id, and the row is left alone (grants only)", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { account } = await freeAccount(service, { id: 8840, login: "legacy", email: "legacy@example.com" });
+    // An old paid Stripe top-up: id is the bare object id, not a grant.
+    await (service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as { grantTopup(input: unknown): Promise<unknown> }).grantTopup({
+      id: "12345",
+      tokens: 100,
+      createdAt: service.clock.now,
+      expiresAt: service.clock.now + 86_400_000,
+    });
+
+    const refused = await service.request("DELETE", `/admin/people/${account}/grants/12345`, { token: adminToken });
+    assert.equal(refused.status, 404);
+    assert.equal(((await refused.json()) as any).error.code, "not_found");
+
+    const after = await personView(service, adminToken, account);
+    assert.ok(after.tokenGrants.some((row: any) => row.id === "12345"), "the legacy top-up is still there");
   });
 });

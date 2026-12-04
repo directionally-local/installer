@@ -6625,6 +6625,32 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ people: rows, nextCursor, total: ordered.length });
   }
 
+  // DELETE /admin/people/:githubId/grants/:grantId (ENG-141): removes one token grant, the undo
+  // for a mistaken one. Grants only: the DB stores each as `grant:` + id, while the grant route
+  // answers with the bare id, so a bare id is prefixed here (never falling back to the raw form).
+  // Old top-ups, referral and claim rows are not grants and are never removed by this route.
+  const revokeGrant = /^people\/(\d+)\/grants\/(.+)$/.exec(rest);
+  if (revokeGrant) {
+    if (method !== "DELETE") return apiError(405, "method_not_allowed", "DELETE /admin/people/:githubId/grants/:grantId.");
+    const githubId = Number(revokeGrant[1]);
+    let segment: string;
+    try {
+      segment = decodeURIComponent(revokeGrant[2]!).trim();
+    } catch (error) {
+      if (error instanceof URIError) return apiError(400, "invalid_request", "The grant id in the path is not valid percent-encoding.");
+      throw error;
+    }
+    const grantId = segment.startsWith("grant:") ? segment : `grant:${segment}`;
+    const person = await directory(c).getPerson(githubId);
+    if (!person) return apiError(404, "not_found", "No such person.");
+    const removed = await account(c, githubId).revokeGrant(grantId);
+    if (!removed) return apiError(404, "not_found", `No grant ${JSON.stringify(grantId)} for GitHub id ${githubId}. Check GET /admin/people/${githubId}.`);
+    const left = Math.max(0, removed.tokens - removed.used);
+    const revoked = { id: grantId, model: removed.model, tokens: removed.tokens, used: removed.used, left, expiresAt: new Date(removed.expiresAt).toISOString() };
+    await directory(c).logGrantRevoked(githubId, revoked, actor);
+    return json({ githubId, revoked });
+  }
+
   const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|delete|reset))?$/.exec(rest);
   if (match) {
     const githubId = Number(match[1]);
