@@ -63,6 +63,18 @@ export interface NoUsageEstimate {
   prompt: Usage;
 }
 
+/** A top-up row as stored (the snake_case columns), the whole row a grant's revoke deletes and its restore puts back. */
+export interface TopupRow {
+  id: string;
+  tokens: number;
+  used: number;
+  created_at: number;
+  expires_at: number;
+  usd: number | null;
+  used_usd: number;
+  model: string | null;
+}
+
 export const RESERVATION_TTL_MS = 30 * 60_000;
 /** Pro stays on this long past the paid period's end, so a renewal webhook that runs late doesn't cut anyone off. */
 export const PRO_GRACE_MS = 3 * 86_400_000;
@@ -1344,17 +1356,37 @@ export class AccountObject extends DurableObject<AccountEnv> {
 
   /**
    * Removes one admin token grant by its full id (`grant:` + the id the grant route was given),
-   * the admin's undo for a mistaken grant (ENG-141). Grants only: any other id (an old paid
-   * top-up, a referral or claim row) is left alone and answers null. Returns what the row held,
-   * or null when there is no such grant. In-flight holds are left to release on their own;
-   * nothing else (sessions, keys, usage) is touched.
+   * the admin's undo for a mistaken grant (ENG-141). Grants only: the id must start with `grant:`,
+   * and the row must be one the grant route made (no dollars, tokens to spend), so a paid dollar
+   * top-up can never match. Any other id (an old paid top-up, a referral or claim row) is left
+   * alone and answers null. Returns the whole deleted row, or null when there is no such grant.
+   * In-flight holds are left to release on their own; nothing else (sessions, keys, usage) is touched.
    */
-  async revokeGrant(id: string): Promise<{ tokens: number; used: number; expiresAt: number; model: string | null } | null> {
+  async revokeGrant(id: string): Promise<TopupRow | null> {
     if (!id.startsWith("grant:")) return null;
     const row = this.ctx.storage.sql
-      .exec<{ tokens: number; used: number; expires_at: number; model: string | null }>("DELETE FROM topups WHERE id = ? RETURNING tokens, used, expires_at, model", id)
+      .exec<TopupRow>("DELETE FROM topups WHERE id = ? AND usd IS NULL AND tokens > 0 RETURNING id, tokens, used, created_at, expires_at, usd, used_usd, model", id)
       .toArray()[0];
-    return row ? { tokens: row.tokens, used: row.used, expiresAt: row.expires_at, model: row.model ?? null } : null;
+    return row ?? null;
+  }
+
+  /**
+   * Puts a grant `revokeGrant` deleted back exactly as it was (ENG-141): the route restores it when
+   * the audit line cannot be written, so a grant is never removed without one. Every column comes
+   * back; an id already there again is left as it is.
+   */
+  async restoreGrant(row: TopupRow): Promise<void> {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO topups (id, tokens, used, created_at, expires_at, usd, used_usd, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+      row.id,
+      row.tokens,
+      row.used,
+      row.created_at,
+      row.expires_at,
+      row.usd,
+      row.used_usd,
+      row.model,
+    );
   }
 
   /** The token top-ups (and grants) with tokens left, for the admin's view of one person. */
