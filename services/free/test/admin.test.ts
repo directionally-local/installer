@@ -44,6 +44,16 @@ describe("admin endpoints", () => {
     assert.equal(pools.deepseek.usedThisWeek, 200 + 20 + 2);
   });
 
+  it("shows whether a person has stopped emails", async () => {
+    const { service, adminToken } = await setup();
+    await service.directory().setEmailStop(100);
+    const body = (await (await service.request("GET", "/admin/people", { token: adminToken })).json()) as {
+      people: Array<{ login: string; contact: { address: string | null; updates: boolean | null; stopped: boolean } }>;
+    };
+    assert.equal(body.people.find((person) => person.login === "alice")!.contact.stopped, true);
+    assert.equal(body.people.find((person) => person.login === "owner")!.contact.stopped, false);
+  });
+
   it("creates and lists invites without revealing stored codes", async () => {
     const { service, adminToken } = await setup();
     const created = await service.request("POST", "/admin/invites", { token: adminToken, body: { count: 3, note: "first cohort" } });
