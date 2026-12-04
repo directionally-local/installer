@@ -774,9 +774,10 @@ Sends one email to the owner (the `ALERT_EMAIL` binding, from `ALERT_EMAIL_FROM`
 same from, subject, body and `Reply-To`). **Feedback isn't stored**: the message and the reply
 address go into those emails and nowhere else (no rows, no logs). The only state it leaves is
 the rate-limit buckets: the person's GitHub id, and a salted hash of the network, with a token
-count. `FEEDBACK_EMAIL_TO` is for a second person (customer success): unless it is also a
-verified Email Routing destination, each copy to it counts against the account's Email Service
-daily limit like mail to a user.
+count. `FEEDBACK_EMAIL_TO` is for a second person (customer success). The binding only serves
+destinations verified for Email Routing, so when it refuses that copy (the alert address's own
+copy is untouched) and `RESEND_API_KEY` is set, the same email goes through Resend instead;
+without the key, or if Resend fails too, the copy is lost as before.
 
 ```
 POST /v1/feedback

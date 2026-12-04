@@ -188,6 +188,84 @@ describe("POST /v1/feedback, FEEDBACK_EMAIL_TO", () => {
   });
 });
 
+describe("POST /v1/feedback, the extra copy falls back to Resend", () => {
+  /** A binding that serves `ok` and refuses every other address the way Cloudflare does for an unverified destination. */
+  function refuseExcept(s: Service, ok: string): string[] {
+    const accepted: string[] = [];
+    s.env.ALERT_EMAIL = {
+      async send(message: { to: string }) {
+        if (message.to !== ok) throw Object.assign(new Error("refused"), { code: "E_RECIPIENT_NOT_VERIFIED" });
+        accepted.push(message.to);
+      },
+    };
+    return accepted;
+  }
+
+  it("sends the refused extra copy through Resend: same from, subject, text and Reply-To", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com", RESEND_API_KEY: "re_test" });
+    const accepted = refuseExcept(s, "owner@example.com");
+    const response = await send(s, { message: "hi", email: "someone@example.com" });
+    assert.equal(response.status, 200);
+    assert.deepEqual(accepted, ["owner@example.com"], "the alert copy stays on the binding");
+    assert.equal(s.calls.resend.length, 1);
+    const body = s.calls.resend[0]!.body;
+    assert.deepEqual(body["to"], ["team@example.com"]);
+    assert.equal(body["from"], "dl feedback <alerts@dl.new>");
+    assert.equal(body["subject"], "dl feedback (not signed in)");
+    assert.equal(body["reply_to"], "someone@example.com");
+    assert.match(String(body["text"]), /^hi\n/);
+    assert.ok(s.calls.resend[0]!.headers["idempotency-key"]);
+  });
+
+  it("leaves Reply-To out when there is no address to reply to", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com", RESEND_API_KEY: "re_test" });
+    refuseExcept(s, "owner@example.com");
+    assert.equal((await send(s, { message: "hi" })).status, 200);
+    assert.equal(s.calls.resend[0]!.body["reply_to"], undefined);
+  });
+
+  it("falls back for the extra copy alone when the binding refuses both", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com", RESEND_API_KEY: "re_test" });
+    refuseExcept(s, "nobody@example.com");
+    const response = await send(s, { message: "hi" });
+    assert.equal(response.status, 200);
+    assert.deepEqual(s.calls.resend.map((call) => call.body["to"]), [["team@example.com"]], "the alert copy never falls back");
+  });
+
+  it("never calls Resend when the binding sent both copies", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com" });
+    assert.equal((await send(s, { message: "hi" })).status, 200);
+    assert.equal(mails(s).length, 2);
+    assert.equal(s.calls.resend.length, 0);
+  });
+
+  it("still fails 502 when the binding refuses and there is no Resend key", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com" });
+    refuseExcept(s, "nobody@example.com");
+    const response = await send(s, { message: "hi" });
+    assert.equal(response.status, 502);
+    assert.equal(await errorCode(response), "feedback_failed");
+    assert.equal(s.calls.resend.length, 0);
+  });
+
+  it("fails 502 when Resend refuses too", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "team@example.com", RESEND_API_KEY: "re_test" });
+    refuseExcept(s, "nobody@example.com");
+    s.setResend(() => new Response("nope", { status: 422 }));
+    const response = await send(s, { message: "hi" });
+    assert.equal(response.status, 502);
+    assert.equal(await errorCode(response), "feedback_failed");
+  });
+
+  it("does not fall back when the extra address is also the alert address", async () => {
+    const s = await service({ FEEDBACK_EMAIL_TO: "owner@example.com", RESEND_API_KEY: "re_test" });
+    refuseExcept(s, "nobody@example.com");
+    const response = await send(s, { message: "hi" });
+    assert.equal(response.status, 502);
+    assert.equal(s.calls.resend.length, 0);
+  });
+});
+
 describe("POST /v1/feedback, validation", () => {
   it("rejects header injection in the email", async () => {
     const s = await service();

@@ -153,6 +153,7 @@ import {
   type WeeklyResetSkip,
   TIPS_AFTER_MS,
   TIPS_WINDOW_MS,
+  sendResendPlain,
 } from "./user-email-send.js";
 import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { emailBudgetOf } from "./email-budget.js";
@@ -4083,7 +4084,7 @@ async function feedback(c: Ctx): Promise<Response> {
   if (!body || typeof body !== "object" || Array.isArray(body)) return apiError(400, "invalid_request", "Send {message, email?, client?} as JSON.");
   const parsed = parseFeedback(body as Record<string, unknown>);
   if (!parsed.ok) return apiError(400, parsed.code, parsed.message);
-  const { alertEmailTo, alertEmailFrom, feedbackEmailTo } = c.config;
+  const { alertEmailTo, alertEmailFrom, feedbackEmailTo, resendApiKey } = c.config;
   const binding = c.env.ALERT_EMAIL;
   // ALERT_EMAIL_TO always gets it; FEEDBACK_EMAIL_TO too when set. A Set drops a repeat.
   const recipients = [...new Set([alertEmailTo, feedbackEmailTo].filter((to): to is string => to !== undefined))];
@@ -4108,12 +4109,14 @@ async function feedback(c: Ctx): Promise<Response> {
   const replyTo = email ?? looked;
   const mail = feedbackEmail({ message, sender, replyTo, replySource: email ? "given" : looked ? "github" : undefined, client, at });
   let sent = 0;
+  // The binding's From is "<fromName> <from>" (mimeMessage); Resend is given the same.
+  const fromName = "dl feedback";
   for (const to of recipients) {
     try {
       await sendEmail(binding, {
         from: alertEmailFrom,
         to,
-        fromName: "dl feedback",
+        fromName,
         subject: mail.subject,
         body: mail.body,
         now: at,
@@ -4121,8 +4124,31 @@ async function feedback(c: Ctx): Promise<Response> {
       });
       sent++;
     } catch (error) {
-      // The error only: never the message or the address.
-      console.error("feedback email failed", error instanceof Error ? error.name : "error");
+      // The error only: never the message or the address. A code (E_RECIPIENT_NOT_VERIFIED
+      // and the like) is the useful part; errors without one log their name.
+      const code = (error as { code?: unknown } | null)?.code;
+      console.error("feedback email failed", typeof code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : error instanceof Error ? error.name : "error");
+      // The extra copy falls back to Resend, whose recipient list is its own: the binding only
+      // serves the alert address (and any other destination verified for Email Routing). The
+      // alert copy above never falls back, so its path stays exactly as it was.
+      if (to === feedbackEmailTo && to !== alertEmailTo && resendApiKey !== undefined) {
+        const outcome = await sendResendPlain({
+          apiKey: resendApiKey,
+          fetch: c.fetch,
+          from: `${fromName} <${alertEmailFrom}>`,
+          to,
+          subject: mail.subject,
+          text: mail.body,
+          ...(replyTo ? { replyTo } : {}),
+          idempotencyKey: crypto.randomUUID(),
+        });
+        if (outcome.ok) {
+          sent++;
+          console.log("feedback email sent through Resend");
+        } else {
+          console.error("feedback email resend failed", outcome.code ?? "error");
+        }
+      }
     }
   }
   if (sent === 0) return apiError(502, "feedback_failed", "The feedback couldn't be sent. Try again in a minute.");

@@ -214,7 +214,8 @@ export async function stopUrl(base: string, key: CryptoKey, githubId: number): P
 export function resendRequest(input: {
   apiKey: string;
   from: string;
-  replyTo: string;
+  /** Left out when there is nowhere to reply to (`sendResendPlain`); a user email always has one. */
+  replyTo?: string;
   to: string;
   subject: string;
   text: string;
@@ -230,7 +231,7 @@ export function resendRequest(input: {
     body: JSON.stringify({
       from: input.from,
       to: [input.to],
-      reply_to: input.replyTo,
+      ...(input.replyTo ? { reply_to: input.replyTo } : {}),
       subject: input.subject,
       text: input.text,
       ...(input.kind ? { tags: [{ name: "kind", value: input.kind }] } : {}),
@@ -314,6 +315,32 @@ export async function sendPlainEmail(
   const fields = { from: input.from ?? config.emailFrom, replyTo: input.replyTo ?? config.emailReplyTo, to: input.to, subject: input.subject, text: input.text, unsubscribeUrl: input.unsubscribeUrl };
   if (transport.provider === "cloudflare") return sendThroughBinding(transport.binding, bindingMessage(fields));
   return post(transport.fetch, resendRequest({ ...fields, apiKey: transport.apiKey, idempotencyKey: input.idempotencyKey, ...(input.kind ? { kind: input.kind } : {}) }));
+}
+
+/**
+ * One plain-text email straight through Resend's API, with no List-Unsubscribe headers and
+ * Reply-To only when there is one to give (no config default): the fallback for an alert copy
+ * the Email Service binding refused (app.ts feedback). Never throws.
+ */
+export async function sendResendPlain(input: {
+  apiKey: string;
+  fetch: Fetch;
+  from: string;
+  to: string;
+  subject: string;
+  text: string;
+  replyTo?: string;
+  idempotencyKey: string;
+}): Promise<SendOutcome> {
+  return post(input.fetch, resendRequest({
+    apiKey: input.apiKey,
+    from: input.from,
+    to: input.to,
+    subject: input.subject,
+    text: input.text,
+    idempotencyKey: input.idempotencyKey,
+    ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+  }));
 }
 
 /**
