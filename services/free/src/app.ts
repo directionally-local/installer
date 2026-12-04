@@ -6253,6 +6253,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
 
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
+  if (method === "GET" && rest === "funnel/copies") return adminFunnelCopies(c);
   if (method === "GET" && rest === "no-github") {
     // "Don't have GitHub?" clicks per day and source over ?days= (1 to 366, default 30), and the answers.
     const raw = c.url.searchParams.get("days");
@@ -7191,6 +7192,17 @@ async function adminFunnel(c: Ctx): Promise<Response> {
   const until = untilRaw === null ? now : Number(untilRaw);
   if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
   return json(await directory(c).funnelReport(since, until));
+}
+
+/** GET /admin/funnel/copies?since=<ms>&until=<ms>: the install_copied rows in the window, by the copy button's method (curl, npm or none). */
+async function adminFunnelCopies(c: Ctx): Promise<Response> {
+  const now = c.now();
+  const sinceRaw = c.url.searchParams.get("since");
+  const untilRaw = c.url.searchParams.get("until");
+  const since = sinceRaw === null ? now - DAY_MS : Number(sinceRaw);
+  const until = untilRaw === null ? now : Number(untilRaw);
+  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
+  return json({ since, until, ...(await directory(c).copyMethods(since, until)) });
 }
 
 async function adminMetrics(c: Ctx): Promise<Response> {

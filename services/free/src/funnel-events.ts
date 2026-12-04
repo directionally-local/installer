@@ -177,3 +177,26 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
     }));
   return { events, conversion, newAccounts };
 }
+
+export interface CopyMethodCounts {
+  curl: number;
+  npm: number;
+  none: number;
+}
+
+/** Counts install_copied rows by the copy button's method (curl or npm); a missing, other or unreadable one is none. */
+export function countCopyMethods(rows: Array<{ props: string | null }>): CopyMethodCounts {
+  const counts: CopyMethodCounts = { curl: 0, npm: 0, none: 0 };
+  for (const row of rows) {
+    let method: unknown;
+    try {
+      method = row.props === null ? undefined : (JSON.parse(row.props) as Record<string, unknown>).method;
+    } catch {
+      method = undefined;
+    }
+    if (method === "curl") counts.curl += 1;
+    else if (method === "npm") counts.npm += 1;
+    else counts.none += 1;
+  }
+  return counts;
+}

@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, FakeState, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
-import { FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelReport, recordFunnelEvent, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
+import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelReport, recordFunnelEvent, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
 import { parseAccountId } from "../src/accounts.js";
 
 /**
@@ -59,6 +59,12 @@ async function funnel(service: Service, query = ""): Promise<any> {
   return response.json();
 }
 
+async function copies(service: Service, query = ""): Promise<any> {
+  const response = await service.request("GET", `/admin/funnel/copies${query}`, { token: await adminToken(service) });
+  assert.equal(response.status, 200, await response.clone().text());
+  return response.json();
+}
+
 describe("funnel-events: the rows", () => {
   it("keeps one row per id: a retry returns false and writes nothing", () => {
     const state = funnelState();
@@ -99,6 +105,11 @@ describe("funnel-events: the rows", () => {
     assert.equal(freePlanSignalReason({ trial: true, level: "full", batchFlagged: false, networkLimited: false, accountAgeDays: 10 }, config), "age");
     assert.equal(freePlanSignalReason({ trial: true, level: "full", batchFlagged: false, networkLimited: false }, config), "age");
     assert.equal(freePlanSignalReason({ trial: true, level: "full", batchFlagged: false, networkLimited: false, accountAgeDays: 400 }, config), null);
+  });
+
+  it("counts install_copied rows by the copy button's method, and anything else as none", () => {
+    const rows = [{ props: '{"method":"curl"}' }, { props: '{"method":"npm"}' }, { props: '{"method":"bogus"}' }, { props: null }, { props: "not json" }, { props: "{}" }];
+    assert.deepEqual(countCopyMethods(rows), { curl: 1, npm: 1, none: 4 });
   });
 
   it("counts per event and distinct accounts in the window, and lists the accounts created in it", () => {
@@ -186,6 +197,26 @@ describe("funnel-events: the website's visit and install-command copy (ENG-151)"
     assert.equal(copyRow!.event, "install_copied");
     assert.equal(copyRow!.account, null);
     assert.deepEqual(JSON.parse(String(copyRow!.props)), { path: "/", variant: "b" });
+  });
+
+  it("reports the curl, npm and none copy counts for a window, and each goes up by one", async () => {
+    const service = await world();
+    const now = service.clock.now;
+    const window = `?since=${now - 60_000}&until=${now + 60_000}`;
+    const before = await copies(service, window);
+    assert.deepEqual({ since: before.since, until: before.until }, { since: now - 60_000, until: now + 60_000 });
+
+    const post = (visitorId: string, method?: string) =>
+      service.request("POST", "/v1/telemetry/install-copied", { body: { visitorId, path: "/", ...(method === undefined ? {} : { method }) }, ip: "192.0.2.26" });
+    assert.equal((await post("11111111-1111-4111-8111-111111111111", "curl")).status, 204);
+    assert.equal((await post("22222222-2222-4222-8222-222222222222", "npm")).status, 204);
+    assert.equal((await post("33333333-3333-4333-8333-333333333333")).status, 204);
+    await service.settle();
+
+    const after = await copies(service, window);
+    assert.equal(after.curl, before.curl + 1);
+    assert.equal(after.npm, before.npm + 1);
+    assert.equal(after.none, before.none + 1);
   });
 
   it("keeps the install method the copy button used: curl", async () => {
