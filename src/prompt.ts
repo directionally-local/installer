@@ -182,7 +182,7 @@ export class TtyPrompter implements Prompter {
     const full = (option: SelectOption) => `${option.label}${option.accent ? ` ${option.accent}` : ""}`;
     const shown = (option: SelectOption) => `${option.label}${option.accent ? ` ${c.accent(option.accent)}` : ""}`;
     const widths = sectionWidths(options, (option) => full(option).length);
-    const list = options.map((option, index) => `${option.heading ? `${index > 0 ? "\n" : ""}  ${c.bold(option.heading)}\n` : ""}  ${c.cyan(String(index + 1))}  ${option.detail
+    const list = options.map((option, index) => `${option.heading ? `${index > 0 ? "\n" : ""}  ${c.dim(option.heading)}\n` : ""}  ${c.cyan(String(index + 1))}  ${option.detail
       ? option.detailBelow ? `${shown(option)}\n     ${c.dim(option.detail)}` : `${shown(option)}${" ".repeat(widths[index]! - full(option).length)} ${c.dim(option.detail)}`
       : shown(option)}`).join("\n");
     const typed = options.find((option) => option.input);
@@ -307,7 +307,7 @@ class ArrowSelect {
     question: string,
     private readonly options: SelectOption[],
     start: number,
-    color: boolean,
+    private readonly color: boolean,
     private readonly settleMs = 0,
   ) {
     this.c = palette(color);
@@ -371,7 +371,7 @@ class ArrowSelect {
       input.setRawMode!(true);
       input.on("data", onData);
       input.resume();
-      output.write(`${HIDE_CURSOR}${this.fit(this.head, this.c.dim("  ↑/↓ to move · Enter to pick"))}\n`);
+      output.write(HIDE_CURSOR);
       this.draw();
     });
   }
@@ -441,7 +441,7 @@ class ArrowSelect {
     const full = (option: SelectOption) => `${option.label}${option.accent ? ` ${option.accent}` : ""}`;
     const widths = sectionWidths(this.options, (option) => full(option).length);
     return this.options.flatMap((option, index) => {
-      const head = option.heading ? ["", `  ${this.c.bold(option.heading)}`] : [];
+      const head = option.heading ? ["", `  ${this.c.dim(option.heading)}`] : [];
       return [...head, ...this.row(option, index, widths[index]!, full)];
     });
   }
@@ -452,20 +452,44 @@ class ArrowSelect {
     if (option.input?.inline) {
       // The field itself: what's typed so far, or the dim placeholder.
       const shown = this.text ? (selected ? `${this.text}${this.caret}` : this.text) : selected ? `${this.caret}${this.c.dim(option.input.placeholder)}` : this.c.dim(option.label);
-      return [`  ${selected ? this.c.cyan("›") : " "} ${shown}`];
+      const line = `  ${selected ? this.c.cyan("›") : " "} ${shown}`;
+      return [selected ? this.highlight(line) : line];
     }
     const label = selected ? this.c.bold(option.label) : option.quiet ? this.c.dim(option.label) : option.label;
     const accent = option.accent ? ` ${this.c.accent(option.accent)}` : "";
     const pad = option.detail && !option.detailBelow ? " ".repeat(width - full(option).length) : "";
     const line = `  ${selected ? this.c.cyan("›") : " "} ${label}${accent}${pad}`;
     // Two-line options: the note on its own line, a blank line between options.
-    if (option.detailBelow) return [line, ...(option.detail ? [this.fit("", this.c.dim(`    ${option.detail}`))] : []), ...(index < this.options.length - 1 ? [""] : [])];
-    return [this.fit(line, option.detail ? this.c.dim(option.detail) : "")];
+    if (option.detailBelow) {
+      const note = option.detail ? this.fit("", this.c.dim(`    ${option.detail}`)) : undefined;
+      return [
+        selected ? this.highlight(line) : line,
+        ...(note ? [selected ? this.highlight(note) : note] : []),
+        ...(index < this.options.length - 1 ? [""] : []),
+      ];
+    }
+    const fullLine = this.fit(line, option.detail ? this.c.dim(option.detail) : "");
+    return [selected ? this.highlight(fullLine) : fullLine];
   }
 
-  /** Redraws the lines under the question in place; lines never wrap, so the count holds. */
+  /**
+   * The current row as a full-width inverse-video bar (colour only): the visible text padded to
+   * the terminal's width. Without colour the `›` marker is the only cue.
+   */
+  private highlight(line: string): string {
+    if (!this.color) return line;
+    const columns = this.terminal.output.columns || 80;
+    const visible = line.replace(/\x1b\[[0-9;]*m/g, "");
+    // The bar is inverse already: the caret's own inverse toggles would end it early.
+    const body = line.replace(/\x1b\[(?:7|27)m/g, "");
+    return `\x1b[7m${body}${" ".repeat(Math.max(0, columns - 1 - visible.length))}\x1b[27m`;
+  }
+
+  /** Redraws the header and the lines under it in place; lines never wrap, so the count holds. */
   private draw(): void {
-    const lines = this.lines();
+    // A question can start with a blank line (the router's "\n  Which coding agent?"), so the
+    // header is more than one physical row: write and count each row, or every redraw rewinds short.
+    const lines = [...this.header().split("\n"), ...this.lines()];
     const rewind = this.drawn > 0 ? `\x1b[${this.drawn}F` : "";
     // When there are fewer lines than last time (typing mode), clear what's left below.
     const stale = this.drawn > lines.length ? "\x1b[J" : "";
@@ -473,10 +497,21 @@ class ArrowSelect {
     this.drawn = lines.length;
   }
 
+  /** The question and where the cursor is: "1 of 7 · Enter to pick". */
+  private header(): string {
+    return this.fit(this.head, this.c.dim(`  ${this.cursor + 1} of ${this.options.length} · Enter to pick`));
+  }
+
   /** Erases the list (and, when cancelling, the question too). */
   private erase(all: boolean): void {
-    const up = this.drawn + (all ? 1 : 0);
-    this.terminal.output.write(`${up > 0 ? `\x1b[${up}F` : ""}\x1b[J`);
+    const headRows = this.header().split("\n").length;
+    // A pick keeps the header rows (the question), rewritten with the position at pick time, and
+    // leaves the cursor on the first list row for the answer; a cancel takes the question too,
+    // leaving any blank line above it.
+    const up = all ? this.drawn - headRows + 1 : this.drawn;
+    const rewind = up > 0 ? `\x1b[${up}F` : "";
+    const header = this.header().split("\n").map((line) => `\x1b[2K${line}\n`).join("");
+    this.terminal.output.write(all ? `${rewind}\x1b[J` : `${rewind}${header}\x1b[J`);
     this.drawn = 0;
   }
 

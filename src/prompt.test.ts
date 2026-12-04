@@ -12,9 +12,14 @@ const SERVERS: SelectOption[] = [
   { value: "another", label: "Another server", input: { prompt: "  Server address\n  › ", placeholder: "user@host[:port], e.g. root@203.0.113.10" } },
 ];
 const QUESTION = "  Where\n  › ";
+const SECTIONS: SelectOption[] = [
+  { value: "ours", label: "Autopilot", accent: "— recommended", detail: "(downloads when picked)", heading: "Use our coding agent" },
+  { value: "a", label: "Claude Code", detail: "claude", heading: "I also found these on your computer" },
+  { value: "b", label: "OpenCode", detail: "opencode" },
+];
 
 /** A terminal in a test: keys go in, what's drawn comes out. `raw: false` is a pipe or dumb terminal. */
-function fakeTerminal(raw = true) {
+function fakeTerminal(raw = true, color = false) {
   const input = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: (mode: boolean) => unknown };
   const rawModes: boolean[] = [];
   if (raw) {
@@ -25,7 +30,7 @@ function fakeTerminal(raw = true) {
   const output = new Writable({ write(chunk, _encoding, done) { written += String(chunk); done(); } }) as Writable & { columns?: number };
   output.columns = 80;
   const terminal: PromptTerminal = { input, output, close: () => {} };
-  const prompter = new TtyPrompter({ open: () => terminal, color: false, env: {} });
+  const prompter = new TtyPrompter({ open: () => terminal, color, env: {} });
   return { prompter, input, rawModes, out: () => written, type: (keys: string) => input.write(keys) };
 }
 
@@ -64,7 +69,7 @@ describe("select on a terminal", () => {
     const picked = tty.prompter.select(QUESTION, PLACES, 0);
     await tick();
     assert.deepEqual(screen(tty.out()), [
-      "  Where  ↑/↓ to move · Enter to pick",
+      "  Where  1 of 2 · Enter to pick",
       "  › On this computer  start now · nothing to rent",
       "    On my own server  needs SSH access",
     ]);
@@ -75,9 +80,30 @@ describe("select on a terminal", () => {
     tty.type("\r");
     assert.deepEqual(await picked, { value: "server" });
     // What's left is what an answered prompt leaves, for ui.answered() to replace.
-    assert.deepEqual(screen(tty.out()), ["  Where  ↑/↓ to move · Enter to pick", "  › On my own server"]);
+    assert.deepEqual(screen(tty.out()), ["  Where  2 of 2 · Enter to pick", "  › On my own server"]);
     assert.deepEqual(tty.rawModes, [true, false]);
     assert.ok(tty.out().endsWith("\x1b[?25h"), "the cursor is back");
+  });
+
+  it("keeps a question that starts with a blank line on one frame (the router's shape)", async () => {
+    const tty = fakeTerminal();
+    const options: SelectOption[] = [{ value: "a", label: "A" }, { value: "b", label: "B" }];
+    const picked = tty.prompter.select("\n  Which?\n  › ", options, 0);
+    await tick();
+    assert.deepEqual(screen(tty.out()), ["", "  Which?  1 of 2 · Enter to pick", "  › A", "    B"]);
+    // ↓, ↓, ↑: the frame keeps its four rows (blank, question, two options) and the question
+    // stays the second line, so no redraw leaves a blank line behind.
+    for (const key of ["\x1b[B", "\x1b[B", "\x1b[A"]) {
+      tty.type(key);
+      await tick();
+      const frame = screen(tty.out());
+      assert.equal(frame.length, 4, "the frame keeps its rows");
+      assert.match(frame[1]!, /^ {2}Which\?  \d of 2 · Enter to pick$/);
+    }
+    tty.type("\r");
+    assert.deepEqual(await picked, { value: "b" });
+    // The pick leaves the blank line and the question, with the answer on the first list row.
+    assert.deepEqual(screen(tty.out()), ["", "  Which?  2 of 2 · Enter to pick", "  › B"]);
   });
 
   it("wraps around, takes j/k, and jumps to a typed number", async () => {
@@ -127,7 +153,7 @@ describe("select on a terminal", () => {
     tty.type("2\r");
     await tick();
     assert.deepEqual(screen(tty.out()), [
-      "  Server  ↑/↓ to move · Enter to pick",
+      "  Server  2 of 2 · Enter to pick",
       "  Another server · Esc to go back",
       "  › ▏user@host[:port], e.g. root@203.0.113.10",
     ]);
@@ -141,7 +167,7 @@ describe("select on a terminal", () => {
     assert.equal(screen(tty.out())[2], "  › root@203.0.113.97:2222▏");
     tty.type("\r");
     assert.deepEqual(await picked, { value: "another", text: "root@203.0.113.97:2222" });
-    assert.deepEqual(screen(tty.out()), ["  Server  ↑/↓ to move · Enter to pick", "  › root@203.0.113.97:2222"]);
+    assert.deepEqual(screen(tty.out()), ["  Server  2 of 2 · Enter to pick", "  › root@203.0.113.97:2222"]);
   });
 
   it("keeps each line within the terminal's width", async () => {
@@ -301,7 +327,7 @@ describe("select: an accent and notes below the label", () => {
     const picked = t.prompter.select("  How should this GPU serve glm-flash?\n  › ", ENGINES, 1);
     await waitFor(() => t.out().includes("what most providers run"));
     assert.deepEqual(screen(t.out()), [
-      "  How should this GPU serve glm-flash?  ↑/↓ to move · Enter to pick",
+      "  How should this GPU serve glm-flash?  2 of 2 · Enter to pick",
       "    First engine (an accent)",
       "    a note under the label · recommended",
       "",
@@ -310,7 +336,7 @@ describe("select: an accent and notes below the label", () => {
     ]);
     t.type("\x1b[A\r");
     assert.deepEqual(await picked, { value: "first" });
-    assert.deepEqual(screen(t.out()), ["  How should this GPU serve glm-flash?  ↑/↓ to move · Enter to pick", "  › First engine"]);
+    assert.deepEqual(screen(t.out()), ["  How should this GPU serve glm-flash?  1 of 2 · Enter to pick", "  › First engine"]);
   });
 
   it("the numbered fallback shows the accent and the note under the label", async () => {
@@ -323,18 +349,12 @@ describe("select: an accent and notes below the label", () => {
 });
 
 describe("select: section headings", () => {
-  const SECTIONS: SelectOption[] = [
-    { value: "ours", label: "Autopilot", accent: "— recommended", detail: "(downloads when picked)", heading: "Use our coding agent" },
-    { value: "a", label: "Claude Code", detail: "claude", heading: "I also found these on your computer" },
-    { value: "b", label: "OpenCode", detail: "opencode" },
-  ];
-
   it("draws each heading over its section, notes aligned within it, and ↑/↓ skips the headings", async () => {
     const tty = fakeTerminal();
     const picked = tty.prompter.select(QUESTION, SECTIONS, 0);
     await tick();
     assert.deepEqual(screen(tty.out()), [
-      "  Where  ↑/↓ to move · Enter to pick",
+      "  Where  1 of 3 · Enter to pick",
       "",
       "  Use our coding agent",
       "  › Autopilot — recommended  (downloads when picked)",
@@ -357,5 +377,68 @@ describe("select: section headings", () => {
     assert.match(tty.out(), /^ {2}Use our coding agent\n {2}1 {2}Autopilot — recommended {3}\(downloads when picked\)\n\n {2}I also found these on your computer\n {2}2 {2}Claude Code {3}claude\n {2}3 {2}OpenCode {6}opencode/);
     tty.type("3\n");
     assert.deepEqual(await picked, { value: "b" });
+  });
+});
+
+describe("select: the current row is obvious", () => {
+  /** The one line of `output` wrapped in inverse video, with ANSI stripped. */
+  const bar = (output: string) => output.split("\n").find((line) => line.includes("\x1b[7m"))!.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trimEnd();
+
+  it("with colour, exactly one row is inverse video: the current one", async () => {
+    const tty = fakeTerminal(true, true);
+    const picked = tty.prompter.select(QUESTION, PLACES, 0);
+    await tick();
+    const first = tty.out();
+    assert.equal((first.match(/\x1b\[7m/g) ?? []).length, 1, "one bar");
+    assert.equal(bar(first), "  › On this computer  start now · nothing to rent");
+    const before = first.length;
+    tty.type("\x1b[B");
+    await tick();
+    const next = tty.out().slice(before);
+    assert.equal((next.match(/\x1b\[7m/g) ?? []).length, 1, "one bar after ↓");
+    assert.equal(bar(next), "  › On my own server  needs SSH access");
+    tty.type("\r");
+    assert.deepEqual(await picked, { value: "server" });
+  });
+
+  it("the header counts the cursor: 1 of 2, 2 of 2, and back", async () => {
+    const tty = fakeTerminal();
+    const picked = tty.prompter.select(QUESTION, PLACES, 0);
+    await tick();
+    assert.equal(screen(tty.out())[0], "  Where  1 of 2 · Enter to pick");
+    tty.type("\x1b[B");
+    await tick();
+    assert.equal(screen(tty.out())[0], "  Where  2 of 2 · Enter to pick");
+    tty.type("\x1b[A");
+    await tick();
+    assert.equal(screen(tty.out())[0], "  Where  1 of 2 · Enter to pick");
+    tty.type("\r");
+    await picked;
+  });
+
+  it("headings are dim, and ↑/↓ and digits skip them", async () => {
+    const tty = fakeTerminal(true, true);
+    const picked = tty.prompter.select(QUESTION, SECTIONS, 0);
+    await tick();
+    assert.match(tty.out(), /\x1b\[2mUse our coding agent\x1b\[22m/);
+    assert.match(tty.out(), /\x1b\[2mI also found these on your computer\x1b\[22m/);
+    assert.doesNotMatch(tty.out(), /\x1b\[1mUse our coding agent/);
+    // ↓ goes to the first option under the next heading, not the heading itself.
+    tty.type("\x1b[B");
+    await tick();
+    assert.equal(screen(tty.out())[0], "  Where  2 of 3 · Enter to pick");
+    assert.match(screen(tty.out())[6]!, /^ {2}› Claude Code/);
+    // ↑ from the first wraps to the last option.
+    tty.type("\x1b[A\x1b[A");
+    await tick();
+    assert.equal(screen(tty.out())[0], "  Where  3 of 3 · Enter to pick");
+    assert.match(screen(tty.out())[7]!, /^ {2}› OpenCode/);
+    // A digit jumps to an option, never a heading.
+    tty.type("2");
+    await tick();
+    assert.equal(screen(tty.out())[0], "  Where  2 of 3 · Enter to pick");
+    assert.match(screen(tty.out())[6]!, /^ {2}› Claude Code/);
+    tty.type("\r");
+    assert.deepEqual(await picked, { value: "a" });
   });
 });

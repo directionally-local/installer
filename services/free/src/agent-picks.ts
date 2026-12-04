@@ -4,8 +4,8 @@ import { harnessHint, toolName } from "./tool-keys.js";
 import { DAY_MS, isoDay, weekStart } from "./week.js";
 
 /**
- * Router tracking: which coding agent people pick in dl's router (bare `dl`, "Back to X?",
- * `dl <agent>`), and whether they stay with it and pay. Counts and agent ids only, never content.
+ * Router tracking: which coding agent people pick in dl's router (bare `dl`, "Resume X (last
+ * session)", `dl <agent>`), and whether they stay with it and pay. Counts and agent ids only, never content.
  *
  *   POST /v1/agent-pick {agent, firstRun, found?, dlVersion?} → 202 {ok: true}
  *     with the dl key (dl_sk_), a server or tool key, or an access token. 400 invalid_request.

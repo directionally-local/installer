@@ -18,8 +18,8 @@ const origin = (openai: string) => openai.replace(/\/v1\/?$/, "");
  * Bare `dl` on a laptop: a router for the person's own coding agent. dl signs in once (dl.new,
  * in the browser: dl-key.ts), finds the coding agents on this computer (agent-catalog.ts), and
  * asks which one to use; picking one sets it up on the dl key and, for a CLI dl knows, starts it.
- * dl remembers the choice: the next `dl` puts "Back to <the last one>?" on top, already selected,
- * so Enter opens it again. `dl claude` (and dl opencode, pi, codex, grok, t3, autopilot)
+ * dl remembers the choice: the next `dl` puts "Resume <the last one> (last session)" on top,
+ * already selected, so Enter opens it again. `dl claude` (and dl opencode, pi, codex, grok, t3, autopilot)
  * opens one directly and becomes the last used.
  *
  * Autopilot, dl's own agent, is the recommendation at the top ("Use our coding agent", included in
@@ -113,8 +113,8 @@ export const AUTOPILOT_ROW = "Autopilot";
 export const AUTOPILOT_PITCH = "— recommended · included in your plan";
 export const AUTOPILOT_DOWNLOADS = "(downloads when picked)";
 export const THANKS = "Never heard of it — telling Sina.";
-/** The first row when an agent was used before: "Back to Claude Code?". */
-export const backTo = (name: string) => `Back to ${name}?`;
+/** The first row when an agent was used before: "Resume Claude Code (last session)". */
+export const backTo = (name: string) => `Resume ${name} (last session)`;
 
 /** Autopilot's row: dl's recommendation, first under "Use our coding agent". */
 function autopilotRow(autopilotInstalled: boolean, heading?: string): SelectOption {
@@ -122,10 +122,10 @@ function autopilotRow(autopilotInstalled: boolean, heading?: string): SelectOpti
 }
 
 /**
- * The picker's rows. With an agent used before and still here, "Back to <Agent>?" first (already
- * selected, so Enter opens it again); then Autopilot under "Use our coding agent" (first, and so
- * selected, when nothing was used before); then the other agents found, under "I also found these
- * on your computer", most recently used first.
+ * The picker's rows. With an agent used before and still here, "Resume <Agent> (last session)"
+ * first (already selected, so Enter opens it again); then Autopilot under "Use our coding agent"
+ * (first, and so selected, when nothing was used before); then the other agents found, under
+ * "I also found these on your computer", most recently used first.
  */
 export function pickerOptions(found: readonly DetectedAgent[], history: AgentHistory, autopilotInstalled: boolean): SelectOption[] {
   const ordered = orderAgents(found, history);
@@ -140,7 +140,13 @@ export function pickerOptions(found: readonly DetectedAgent[], history: AgentHis
     detail: describe(agent),
     ...(index === 0 ? { heading: ALSO_FOUND } : {}),
   }));
-  return [...back, ...autopilot, ...others];
+  const rows = [...back, ...autopilot, ...others];
+  // Row 0 is what Enter picks: say so. The resume row is already the last session, so it's just
+  // the default; a first-run Autopilot row keeps its pitch and adds that it's the default.
+  if (rows[0]?.value === AUTOPILOT_ID) {
+    rows[0] = { ...rows[0], accent: history.lastUsed === AUTOPILOT_ID ? "— default" : `${AUTOPILOT_PITCH} · default` };
+  }
+  return rows;
 }
 
 function describe(agent: DetectedAgent): string {
@@ -318,10 +324,13 @@ async function scanLines(deps: RouterDeps, agents: readonly DetectedAgent[]): Pr
 
 /** The nothing-found screen's rows: Autopilot first (selected), then a field for the agent they use. */
 export function nothingFoundOptions(autopilotInstalled: boolean): SelectOption[] {
-  return [
+  const rows: SelectOption[] = [
     autopilotRow(autopilotInstalled, OUR_AGENT),
     { value: "name", label: TYPE_NAME, heading: ANOTHER_AGENT, input: { prompt: `  ${TYPE_NAME} (Enter to skip)\n  › `, placeholder: `${TYPE_NAME} (Enter to skip)`, inline: true, allowEmpty: true } },
   ];
+  // Autopilot is first here too, so Enter picks it: say it's the default.
+  if (rows[0]?.value === AUTOPILOT_ID) rows[0] = { ...rows[0], accent: `${AUTOPILOT_PITCH} · default` };
+  return rows;
 }
 
 async function nothingFound(

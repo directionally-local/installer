@@ -2,8 +2,8 @@ import { readDlKey, type DlKey } from "./dl-key.js";
 import { telemetryOff } from "./telemetry.js";
 
 /**
- * Router tracking: which coding agent someone picks in dl's router (bare `dl`, "Back to X?") or
- * opens with `dl <agent>`, sent to the service (POST /v1/agent-pick, services/free/src/agent-picks.ts)
+ * Router tracking: which coding agent someone picks in dl's router (bare `dl`, "Resume X (last
+ * session)") or opens with `dl <agent>`, sent to the service (POST /v1/agent-pick, services/free/src/agent-picks.ts)
  * with the dl key, so the owner can see which agents people choose and whether they stay and pay.
  * Agent ids only: the one picked, whether it's dl's first run here, and the ids of the agents dl
  * found on this computer (catalog ids, never paths). Never content.
