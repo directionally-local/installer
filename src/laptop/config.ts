@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -16,6 +16,11 @@ export interface RemoteServer {
    * so entries written by `dl connect` or Autopilot's `remote add` stay exactly as they were.
    */
   ssh?: SshAccess;
+  /**
+   * Set by `dl setup` on the places it pairs, so `dl uninstall` removes only those. Absent on
+   * entries written by `dl connect` or Autopilot's `remote add` (a person's own places).
+   */
+  managedBy?: "dl-setup";
 }
 
 /** How to reach a server over SSH: a destination ssh understands (an alias or user@host). */
@@ -92,6 +97,67 @@ export async function saveRemote(remote: RemoteServer, path = remotesPath()): Pr
   const remotes = file.remotes.filter((entry) => entry.name !== remote.name);
   remotes.push(remote);
   await writeRemotes({ ...file, remotes, default: file.default ?? file.remotes[0]?.name ?? remote.name }, path);
+}
+
+/**
+ * Removes every remote matching `match`. Other remotes, their order, and a default/last-used
+ * pointer that doesn't name a removed entry are kept. When every raw entry was a valid remote
+ * that matched and the file has no unknown top-level keys, the file (which dl setup created for
+ * them) is deleted instead of left empty. Unknown top-level keys and entries that aren't valid
+ * remotes are preserved verbatim, so a person's own data is never dropped.
+ * Never throws: a missing file removes nothing; an unreadable/malformed file returns undefined.
+ */
+export async function removeSavedRemotes(
+  match: (remote: RemoteServer) => boolean,
+  path = remotesPath(),
+): Promise<{ removed: RemoteServer[]; fileRemoved: boolean; problem?: string } | undefined> {
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { removed: [], fileRemoved: false };
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!isObject(parsed) || !Array.isArray(parsed.remotes)) return undefined;
+
+  const removed: RemoteServer[] = [];
+  const keptRaw: unknown[] = [];
+  for (const entry of parsed.remotes) {
+    if (isRemote(entry) && match(entry)) removed.push(entry);
+    else keptRaw.push(entry);
+  }
+  if (removed.length === 0) return { removed: [], fileRemoved: false };
+
+  const names = new Set(removed.map((entry) => entry.name));
+  const knownKeys = new Set(["version", "remotes", "default", "lastUsed"]);
+  const unknownKeys = Object.keys(parsed).filter((key) => !knownKeys.has(key));
+  // Only a file that held nothing but the matched remotes (and no unknown keys) is dl's to delete.
+  if (keptRaw.length === 0 && unknownKeys.length === 0) {
+    try {
+      await rm(path, { force: true });
+      return { removed, fileRemoved: true };
+    } catch (error) {
+      return { removed, fileRemoved: false, problem: `couldn't remove ${path}: ${(error as Error).message}` };
+    }
+  }
+
+  const body: Record<string, unknown> = { ...parsed, version: parsed.version ?? 1, remotes: keptRaw };
+  if (typeof parsed.default === "string" && !names.has(parsed.default)) body.default = parsed.default;
+  else delete body.default;
+  if (typeof parsed.lastUsed === "string" && !names.has(parsed.lastUsed)) body.lastUsed = parsed.lastUsed;
+  else delete body.lastUsed;
+  try {
+    await writeRemotesBody(body, path);
+  } catch (error) {
+    return { removed, fileRemoved: false, problem: `couldn't write ${path}: ${(error as Error).message}` };
+  }
+  return { removed, fileRemoved: false };
 }
 
 export async function removeRemote(name: string, path = remotesPath()): Promise<boolean> {
@@ -199,18 +265,35 @@ export function normalizeServerUrl(input: string): string {
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
-async function writeRemotes(file: Remotes, path: string): Promise<void> {
+/**
+ * Writes a remotes body atomically: 0700 directory, 0600 temp file, renamed over the file. On any
+ * failure the temp file (which may hold bearer tokens) is removed before the error is rethrown.
+ */
+export async function writeRemotesBody(body: unknown, path: string, renameImpl: typeof rename = rename): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${process.pid}.tmp`;
+  try {
+    await writeFile(temp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 });
+    await chmod(temp, 0o600);
+    await renameImpl(temp, path);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function writeRemotes(file: Remotes, path: string): Promise<void> {
   const body: RemotesFile = {
     version: 1,
     remotes: file.remotes,
     ...(file.default ? { default: file.default } : {}),
     ...(file.lastUsed ? { lastUsed: file.lastUsed } : {}),
   };
-  await writeFile(temp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 });
-  await chmod(temp, 0o600);
-  await rename(temp, path);
+  await writeRemotesBody(body, path);
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isRemote(value: unknown): value is RemoteServer {

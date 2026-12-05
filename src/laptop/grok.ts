@@ -1,4 +1,4 @@
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, existsSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -442,4 +442,95 @@ export function grokLaunch(deps: GrokDeps = {}): HarnessLaunch {
 /** `dl grok [args...]`: Grok Build on the person's dl plan. */
 export async function grokCommand(args: string[], io: LaunchIO, deps: GrokDeps = {}): Promise<number> {
   return launchHarness(grokLaunch(deps), args, io, deps);
+}
+
+/** What removeGrokSetupQuietly did. */
+export interface GrokSetupRemoval {
+  /** dl-owned pieces taken out of the config (table headers, dl's session_summary). */
+  removed: number;
+  /** The config file was deleted because nothing but dl's content was in it. */
+  fileRemoved: boolean;
+  /** config.toml.dl-backup was removed. */
+  backupRemoved: boolean;
+  /** The .dl-grok run registry was removed. */
+  registryRemoved: boolean;
+  /** The config was missing, so dl's backup of the person's original was copied back to it. */
+  restoredBackup?: boolean;
+  /** A message when a config it could read and restore couldn't be written, or a warning. */
+  problem?: string;
+}
+
+/**
+ * Takes dl out of Grok Build's own config (`dl uninstall`): removes only dl-marked pieces
+ * (`withoutDlModels`), deletes the config when nothing else is left, and prunes the run registry.
+ * dl's first-change backup is deleted after a confirmed restore of a present config, or after the
+ * backup itself was copied back to a missing config (the target then holds those exact bytes).
+ * Never throws; a failed write or a backup left in place is reported.
+ */
+export async function removeGrokSetupQuietly(
+  deps: { env?: Env; grokConfig?: string } = {},
+): Promise<GrokSetupRemoval> {
+  const env = deps.env ?? process.env;
+  const path = deps.grokConfig ?? grokConfigPath(env);
+  const none: GrokSetupRemoval = { removed: 0, fileRemoved: false, backupRemoved: false, registryRemoved: false };
+  const backupPath = `${path}${GROK_TABLES_BACKUP_SUFFIX}`;
+  let existing: string | undefined;
+  try {
+    existing = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ...none, problem: `couldn't read ${path}: ${(error as Error).message}` };
+    }
+  }
+
+  let removed = 0;
+  let fileRemoved = false;
+  let restoredBackup = false;
+  let problem: string | undefined;
+  if (existing !== undefined) {
+    const result = withoutDlModels(existing);
+    removed = result.removed;
+    if (removed > 0) {
+      if (result.text === "") {
+        try { await rm(path, { force: true }); fileRemoved = true; } catch (error) {
+          return { ...none, removed, problem: `couldn't remove ${path}: ${(error as Error).message}` };
+        }
+      } else {
+        const writeProblem = await writeGrokConfig(path, result.text, { backup: false, existed: true });
+        if (writeProblem) return { ...none, removed, problem: writeProblem };
+      }
+    } else if (existsSync(backupPath)) {
+      // Nothing of dl's to take out, so the backup is the person's only copy: leave it.
+      problem = `${path} has no dl content; left its backup ${backupPath} in place.`;
+    }
+  } else if (existsSync(backupPath)) {
+    // The config is gone but dl's backup of the person's original is still there: put it back.
+    try {
+      await copyFile(backupPath, path, fsConstants.COPYFILE_EXCL);
+      restoredBackup = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        problem = `couldn't restore ${path} from ${backupPath}: ${(error as Error).message}`;
+      }
+      // EEXIST: something appeared at path meanwhile; leave both alone.
+    }
+  }
+
+  // Only a confirmed restore (of a present config, or of the backup itself) lets dl delete it.
+  // On the fileRemoved path the backup is dl's first-change copy of a file that held only dl's
+  // content, so it was empty/whitespace: deleting it loses no person's bytes.
+  const restored = existing !== undefined && removed > 0 && problem === undefined;
+  const backupRemoved = (restored || (restoredBackup && problem === undefined)) && existsSync(backupPath) &&
+    (await rm(backupPath, { force: true }).then(() => true, () => false));
+  const registry = join(dirname(path), ".dl-grok");
+  const registryRemoved = existsSync(registry) &&
+    (await rm(registry, { recursive: true, force: true }).then(() => true, () => false));
+  return {
+    removed,
+    fileRemoved,
+    backupRemoved,
+    registryRemoved,
+    ...(restoredBackup ? { restoredBackup } : {}),
+    ...(problem ? { problem } : {}),
+  };
 }

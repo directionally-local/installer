@@ -1,5 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { ScriptedPrompter } from "../prompt.js";
 import { RecordingUi, palette } from "../ui.js";
 import { computerProblems, checkComputer, stableNodePath, type ComputerFacts } from "./check.js";
@@ -462,6 +466,60 @@ describe("on this computer: status and uninstall", () => {
     const again = await setUpOnThisComputer({ ui: new RecordingUi(), prompter: new ScriptedPrompter({}), ...options(system) });
     assert.deepEqual(again.needs, []);
     assert.ok(system.running.has("com.directionallylocal.autopilot"));
+  });
+
+  it("forgets this computer's remote under the injected home, never the real home", async () => {
+    const injected = await mkdtemp(join(tmpdir(), "dl-injected-home-"));
+    const sentinel = await mkdtemp(join(tmpdir(), "dl-sentinel-home-"));
+    const savedHome = process.env.HOME;
+    process.env.HOME = sentinel;
+    try {
+      const remotesFile = join(injected, ".config", "autopilot", "remotes.json");
+      await mkdir(dirname(remotesFile), { recursive: true });
+      await writeFile(remotesFile, JSON.stringify({ version: 1, remotes: [
+        { name: "this-computer", url: "http://127.0.0.1:4096", token: "t", credentialId: "c", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-01T00:00:00.000Z" },
+      ] }));
+      const system = new FakeComputer();
+      await setUp(system);
+      await uninstallFromThisComputer({ ui: new RecordingUi(), ...options(system), home: injected });
+      const after = JSON.parse(await readFile(remotesFile, "utf8")) as { remotes: Array<{ name: string }> };
+      assert.deepEqual(after.remotes, [], "the injected home's place was forgotten");
+      assert.equal(existsSync(join(sentinel, ".config", "autopilot", "remotes.json")), false, "the real home was never touched");
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      await rm(injected, { recursive: true, force: true });
+      await rm(sentinel, { recursive: true, force: true });
+    }
+  });
+
+  it("forgets this computer's remote under an injected env HOME, never the real home", async () => {
+    const injected = await mkdtemp(join(tmpdir(), "dl-injected-env-home-"));
+    const sentinel = await mkdtemp(join(tmpdir(), "dl-sentinel-env-home-"));
+    const savedHome = process.env.HOME;
+    process.env.HOME = sentinel;
+    try {
+      const remotesFile = join(injected, ".config", "autopilot", "remotes.json");
+      await mkdir(dirname(remotesFile), { recursive: true });
+      await writeFile(remotesFile, JSON.stringify({ version: 1, remotes: [
+        { name: "this-computer", url: "http://127.0.0.1:4096", token: "t", credentialId: "c", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-01T00:00:00.000Z" },
+      ] }));
+      const sentinelFile = join(sentinel, ".config", "autopilot", "remotes.json");
+      await mkdir(dirname(sentinelFile), { recursive: true });
+      await writeFile(sentinelFile, JSON.stringify({ version: 1, remotes: [
+        { name: "this-computer", url: "http://127.0.0.1:4096", token: "t", credentialId: "c", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-01T00:00:00.000Z" },
+      ] }));
+      const system = new FakeComputer();
+      await setUp(system);
+      // home omitted: the injected env HOME decides where the remotes file is.
+      await uninstallFromThisComputer({ ui: new RecordingUi(), ...options(system, { home: undefined, env: { HOME: injected } }) });
+      const after = JSON.parse(await readFile(remotesFile, "utf8")) as { remotes: Array<{ name: string }> };
+      assert.deepEqual(after.remotes, [], "the injected env home's place was forgotten");
+      assert.match(await readFile(sentinelFile, "utf8"), /this-computer/, "the real home's file is untouched");
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      await rm(injected, { recursive: true, force: true });
+      await rm(sentinel, { recursive: true, force: true });
+    }
   });
 
   it("--purge also deletes keys, data, and the sandbox image", async () => {

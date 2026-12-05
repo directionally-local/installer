@@ -130,7 +130,7 @@ async function setUpHere(deps: SetupDeps): Promise<RemoteServer> {
   // Saved only once the keys are stored, as the server path does: a run killed at the
   // picker leaves no place behind, so `dl setup` again resumes at the picker instead of
   // sending work to a place that has no provider and can't serve a turn.
-  await saveRemote(remote, remotesFile);
+  await saveRemote({ ...remote, managedBy: "dl-setup" }, remotesFile);
   await offerThisComputer(deps, remote, remotesFile, isNew);
   await ready(deps, remote, capacity);
   return remote;
@@ -169,7 +169,7 @@ async function setUpServer(deps: SetupDeps): Promise<RemoteServer> {
   const known = await loadRemotes(remotesFile);
   const saved = known.find((entry) => sameServer(entry, access));
   let remote: RemoteServer | undefined;
-  if (saved && await stillWorks({ ...saved, ssh: access }, deps.open)) remote = { ...saved, ssh: access };
+  if (saved && await stillWorks({ ...saved, ssh: access }, deps.open)) remote = { ...saved, ssh: access, managedBy: "dl-setup" };
   if (!remote) {
     const pairing = await pairLaptop(access, facts, deps.ssh, `${laptopName(deps.hostname)} (dl)`);
     remote = {
@@ -180,6 +180,7 @@ async function setUpServer(deps: SetupDeps): Promise<RemoteServer> {
       expiresAt: pairing.expiresAt,
       addedAt: (deps.now?.() ?? new Date()).toISOString(),
       ssh: access,
+      managedBy: "dl-setup",
     };
   }
   const connectedUi = deps.newUi();
