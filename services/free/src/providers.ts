@@ -116,7 +116,7 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     apiStyle: "openai-chat",
     keyEnv: "FIREWORKS_API_KEY",
     kind: "registry",
-    // A per-person pilot (ENG-266): one investor's Ultra-fast DeepSeek. Never a default or a
+    // A per-person pilot (ENG-266): one named person's Ultra-fast DeepSeek. Never a default or a
     // backup for anyone else, and never named in a public list.
     allowlistedOnly: true,
     hidden: true,
