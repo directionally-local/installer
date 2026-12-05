@@ -501,8 +501,9 @@ export function registryRoute(config: ProviderConfig & ProviderKeys, model: Free
 }
 
 /**
- * The GitHub ids a provider serves, when it is an `allowlistedOnly` pilot: `providerAllowlist.<id>`
- * (empty: nobody). [] for every other provider, which its allowlist (if any) doesn't gate.
+ * The account numbers (personId) a provider serves, when it is an `allowlistedOnly` pilot:
+ * `providerAllowlist.<id>` (empty: nobody). [] for every other provider, which its allowlist (if
+ * any) doesn't gate.
  */
 export function providerAllowlist(config: Partial<RegistrySettingsConfig>, id: ProviderId): readonly number[] {
   if (providerSpec(id).allowlistedOnly !== true) return [];
@@ -512,8 +513,8 @@ export function providerAllowlist(config: Partial<RegistrySettingsConfig>, id: P
 
 /**
  * Whether `provider` may serve this caller at all: always true for a provider that isn't gated,
- * else a GitHub id on its `providerAllowlist`, or — for the Fast plans' upstream (`fastTier`) —
- * an account on a Fast plan. Never for an unknown caller, and never a standard plan.
+ * else an account number (personId) on its `providerAllowlist`, or — for the Fast plans' upstream
+ * (`fastTier`) — an account on a Fast plan. Never for an unknown caller, and never a standard plan.
  */
 export function providerAllows(config: Partial<RegistrySettingsConfig>, id: ProviderId, personId: number | undefined, fast = false): boolean {
   if (providerSpec(id).allowlistedOnly !== true) return true;

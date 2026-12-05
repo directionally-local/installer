@@ -3182,6 +3182,22 @@ export class DirectoryObject extends DurableObject {
     });
   }
 
+  /**
+   * Makes a Free plan account (free-plan.ts) for an allowlisted pilot sign-in of any identity
+   * kind, in one step with its record; the existing account when the identity already has one.
+   */
+  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number }): Promise<{ account: number; created: boolean }> {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
+      if (existing !== undefined) return { account: existing, created: false };
+      const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
+      insertFreePlan(sql, { account, githubId: account, emailNorm: normalizeEmail(input.email), now: input.now });
+      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "pilot" } });
+      return { account, created: true };
+    });
+  }
+
   /** This week's Free plan totals (the global cap's spend) and how many Free accounts there are. */
   async freePlanWeek(now: number): Promise<{ usd: number; counted: number; requests: number; accounts: number }> {
     return freePlanWeek(this.ctx.storage.sql, now);
