@@ -1,5 +1,5 @@
 import { detectHost, MIN_DISK_GB } from "./detect.js";
-import { findLeftoverDlSetup, type LeftoverFinding } from "./laptop/leftover-setup.js";
+import { CODEX_TAIL, findLeftoverDlSetup, type LeftoverFinding } from "./laptop/leftover-setup.js";
 import { nodeAdvisory } from "./node-advisory.js";
 import { AUTOPILOT_PORT, AUTO_UPGRADES, HOTCELL_PORT, NODE_AUTO_UPDATES, PATHS, SERVICES, parseEnvFile } from "./layout.js";
 import { fileMtime, modelPricesHealth } from "./model-prices.js";
@@ -108,6 +108,11 @@ export async function doctor(system: System, now = new Date(), options: DoctorOp
   return checks;
 }
 
+/** Each codex fix is just its specific step: dedupe them, then say the shared CODEX_TAIL once. */
+function codexFix(fixes: string[]): string {
+  return [...new Set(fixes), CODEX_TAIL].join(", ");
+}
+
 /** One check per source with findings; notes (breaks false) warn instead of failing. */
 function leftoverChecks(findings: LeftoverFinding[]): Check[] {
   const groups: Array<{ source: LeftoverFinding["source"]; name: string }> = [
@@ -125,8 +130,8 @@ function leftoverChecks(findings: LeftoverFinding[]): Check[] {
       name,
       ok,
       warn: ok,
-      detail: group.map((finding) => `${finding.where} ${finding.what}`).join("; "),
-      fix: [...new Set(group.map((finding) => finding.fix))].join(" "),
+      detail: group.map((finding) => `${finding.where}: ${finding.what}`).join("; "),
+      fix: source === "codex" ? codexFix(group.map((finding) => finding.fix)) : [...new Set(group.map((finding) => finding.fix))].join(" "),
     });
   }
   return checks;
