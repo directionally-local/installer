@@ -1,4 +1,5 @@
 import { detectHost, MIN_DISK_GB } from "./detect.js";
+import { findLeftoverDlSetup, type LeftoverFinding } from "./laptop/leftover-setup.js";
 import { nodeAdvisory } from "./node-advisory.js";
 import { AUTOPILOT_PORT, AUTO_UPGRADES, HOTCELL_PORT, NODE_AUTO_UPDATES, PATHS, SERVICES, parseEnvFile } from "./layout.js";
 import { fileMtime, modelPricesHealth } from "./model-prices.js";
@@ -19,10 +20,16 @@ export interface Check {
   warn?: boolean;
 }
 
+export interface DoctorOptions {
+  env?: Record<string, string | undefined>;
+  home?: string;
+  cwd?: string;
+}
+
 /** `directionallylocal doctor`: every moving part, with a fix for each failure. */
-export async function doctor(system: System, now = new Date()): Promise<Check[]> {
+export async function doctor(system: System, now = new Date(), options: DoctorOptions = {}): Promise<Check[]> {
   const checks: Check[] = [];
-  const add = (check: Check) => checks.push(check);
+  const add = (...items: Check[]) => checks.push(...items);
   const state = await readState(system);
   add(state
     ? { name: "installed", ok: true, detail: `${state.release}, ${state.access.mode === "ssh" ? describeAccess(state.access) : `${state.access.mode} at ${state.access.url}`}` }
@@ -89,6 +96,39 @@ export async function doctor(system: System, now = new Date()): Promise<Check[]>
     const remote = await system.probe("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10", `${state.access.url}/api/v1/health`]);
     add({ name: "reachable", ok: remote.stdout.trim() === "401", detail: `${state.access.url}: HTTP ${remote.stdout.trim() || "none"}`, fix: `turn on HTTPS certificates at ${HTTPS_CERTS_URL}` });
   }
+
+  // Leftover by-hand setup that redirects plain claude/codex/t3 to dl: read-only, never edited.
+  const findings = await findLeftoverDlSetup({
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.home ? { home: options.home } : {}),
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+    readFile: (path) => system.readFile(path).catch(() => undefined),
+  });
+  add(...leftoverChecks(findings));
+  return checks;
+}
+
+/** One check per source with findings; notes (breaks false) warn instead of failing. */
+function leftoverChecks(findings: LeftoverFinding[]): Check[] {
+  const groups: Array<{ source: LeftoverFinding["source"]; name: string }> = [
+    { source: "codex", name: "codex config" },
+    { source: "claude", name: "claude settings" },
+    { source: "shell", name: "shell environment" },
+    { source: "t3", name: "T3 Code" },
+  ];
+  const checks: Check[] = [];
+  for (const { source, name } of groups) {
+    const group = findings.filter((finding) => finding.source === source);
+    if (group.length === 0) continue;
+    const ok = !group.some((finding) => finding.breaks);
+    checks.push({
+      name,
+      ok,
+      warn: ok,
+      detail: group.map((finding) => `${finding.where} ${finding.what}`).join("; "),
+      fix: [...new Set(group.map((finding) => finding.fix))].join(" "),
+    });
+  }
   return checks;
 }
 
@@ -97,7 +137,7 @@ export function formatChecks(checks: Check[], color = false): string {
   const width = Math.max(...checks.map((check) => check.name.length)) + 2;
   const rows = checks.map((check) => {
     const glyph = !check.ok ? c.red("✗") : check.warn ? c.yellow("!") : c.green("✓");
-    const fix = !check.ok && check.fix ? `\n     ${c.dim(`fix: ${check.fix}`)}` : "";
+    const fix = check.fix && (!check.ok || check.warn) ? `\n     ${c.dim(`fix: ${check.fix}`)}` : "";
     return `  ${glyph} ${check.name.padEnd(width)}${!check.ok ? c.red(check.detail) : check.warn ? c.yellow(check.detail) : c.dim(check.detail)}${fix}`;
   });
   const failed = checks.filter((check) => !check.ok).length;

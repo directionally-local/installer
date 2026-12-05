@@ -338,7 +338,8 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
 
   const diagnostics = spec.stdoutDiagnostics;
   const divert = diagnostics?.when(prepared.args, deps.stdoutIsTerminal ?? process.stdout.isTTY === true) === true;
-  const child = spawnAgent(binary, prepared.args, { stdio: divert ? ["inherit", "pipe", "inherit"] : "inherit", env: prepared.env as NodeJS.ProcessEnv }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
+  // DL_HARNESS tells dl doctor this process's provider variables were set by dl for this run, not left behind by hand.
+  const child = spawnAgent(binary, prepared.args, { stdio: divert ? ["inherit", "pipe", "inherit"] : "inherit", env: { ...prepared.env, DL_HARNESS: spec.harness } as NodeJS.ProcessEnv }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
   let drained: Promise<void> = Promise.resolve();
   if (divert && diagnostics && child.stdout) {
     const lines = diverter(diagnostics.prefix, io.out, io.err);

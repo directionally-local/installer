@@ -29,10 +29,10 @@ describe("Node.js advisory (CVE-2026-111497)", () => {
     system.nodeVersion = "22.23.3";
     await assert.rejects(() => up(system, { prompter: new ScriptedPrompter({}), sleep: async () => {} }), /22\.23\.3 is vulnerable for CVE-2026-111497[\s\S]*Re-run install\.sh/);
     assert.deepEqual(system.commands, [], "preflight changes nothing");
-    const node = (await doctor(system)).find((check) => check.name === "node")!;
+    const node = (await doctor(system, undefined, { env: {} })).find((check) => check.name === "node")!;
     assert.equal(node.ok, false);
 
     system.nodeVersion = "24.22.1";
-    assert.equal((await doctor(system)).find((check) => check.name === "node")?.ok, true);
+    assert.equal((await doctor(system, undefined, { env: {} })).find((check) => check.name === "node")?.ok, true);
   });
 });

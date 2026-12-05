@@ -714,6 +714,8 @@ On a machine set up with `DL_MODE=server` (or `dl up`), run these as root. `dl` 
 | `dl status` | Show the installed versions and where to reach the server. |
 | `dl uninstall` | Remove the services and software but keep configuration and data. Add `--purge` to delete those too, plus the service accounts and the sandbox image. |
 
+`dl doctor` also reports leftover by-hand setup that redirects plain `claude`, `codex`, or T3 Code to dl — a `base_url` in `~/.codex/config.toml`, an `env` block in `~/.claude/settings.json`, or exported variables in your shell profile. It never edits anything; it prints the file and line to remove.
+
 ### Unattended installs
 
 Set the answers as environment variables: `DL_TAILSCALE_AUTH_KEY`, `DL_PROVIDER` (a provider id; `openrouter` when unset) with `DL_PROVIDER_API_KEY` (and `DL_PROVIDER_BASE_URL` for a provider Hotcell has no built-in route for; `DL_OPENROUTER_API_KEY` is the OpenRouter shorthand), and `DL_GITHUB_TOKEN`. `DL_ACCESS` picks how the server is reached: `tailscale` (the default), `loopback` (this machine only), or `ssh` (what the laptop's setup uses). `DL_SKIP_CREDENTIAL_CHECK=1` skips the online key checks for offline installs. The install script holds the four secrets (and `DL_INSTALL_CODE`) back from everything it runs but `dl up`: apt and `npm install -g` never see them, and through `sudo` root's commands get an explicit list of the non-secret variables instead of `sudo -E`. `dl up` adds Docker's and Tailscale's signed apt repositories with a scrubbed environment, checking each key's pinned fingerprint before apt trusts it.

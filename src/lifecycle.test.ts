@@ -37,24 +37,49 @@ async function installed(): Promise<FakeSystem> {
 describe("doctor", () => {
   it("passes on a healthy install and names a fix for each failure", async () => {
     const system = await installed();
-    const healthy = await doctor(system);
+    const healthy = await doctor(system, undefined, { env: {} });
     assert.deepEqual(healthy.filter((check) => !check.ok).map((check) => check.name), [], formatChecks(healthy));
 
     system.enabled.delete("hotcell.service");
     system.hotcellKeys.clear();
-    const broken = await doctor(system);
+    const broken = await doctor(system, undefined, { env: {} });
     const failed = broken.filter((check) => !check.ok);
     assert.deepEqual(failed.map((check) => check.name), ["sandboxes", "model key"]);
     // Fixes are dl commands, never Tailscale, systemd, or journalctl.
     assert.match(formatChecks(broken), /✗ sandboxes[\s\S]*fix: dl logs hotcell · then dl up/);
     assert.doesNotMatch(formatChecks(broken), /journalctl|systemctl|tailscale serve/);
   });
+
+  it("names leftover by-hand setup and points at the exact line", async () => {
+    const system = new FakeSystem();
+    system.files.set("/home/alice/.codex/config.toml", { content: 'model_provider = "dl"\n\n[model_providers.dl]\nbase_url = "https://api.dl.new/v1"\n', mode: 0o644 });
+    const checks = await doctor(system, new Date(), { env: { HOME: "/home/alice" } });
+    const codex = checks.find((check) => check.name === "codex config");
+    assert.ok(codex, "a codex config check is added");
+    assert.equal(codex.ok, false);
+    assert.match(codex.detail, /~\/\.codex\/config\.toml:1/);
+    assert.match(codex.detail, /model_provider/);
+  });
+
+  it("warns about dl claude in T3 Code and shows how to remove it", async () => {
+    const system = await installed();
+    system.files.set("/home/alice/.t3/userdata/settings.json", {
+      content: JSON.stringify({ providerInstances: { "dl-claude": { driver: "claudeAgent" } } }),
+      mode: 0o644,
+    });
+    const checks = await doctor(system, new Date(), { env: { HOME: "/home/alice" } });
+    const t3 = checks.find((check) => check.name === "T3 Code");
+    assert.ok(t3, "a T3 Code check is added");
+    assert.equal(t3.ok, true);
+    assert.equal(t3.warn, true);
+    assert.match(formatChecks(checks), /! T3 Code [\s\S]*dl t3 remove/);
+  });
 });
 
 describe("doctor: model prices", () => {
   it("counts the models, warns (not fails) after a week, and fails when the list is missing", async () => {
     const system = await installed();
-    const check = async (now = new Date()) => (await doctor(system, now)).find((entry) => entry.name === "model prices")!;
+    const check = async (now = new Date()) => (await doctor(system, now, { env: {} })).find((entry) => entry.name === "model prices")!;
     assert.deepEqual(await check(), { name: "model prices", ok: true, detail: "3 models · updated today", fix: "sudo dl up (downloads them from openrouter.ai)" });
 
     const later = new Date(Date.now() + 10 * 86_400_000);
@@ -62,14 +87,14 @@ describe("doctor: model prices", () => {
     assert.equal(stale.ok, true);
     assert.equal(stale.warn, true);
     assert.equal(stale.detail, "3 models · 10 days old; dl up refreshes it");
-    const text = formatChecks(await doctor(system, later));
+    const text = formatChecks(await doctor(system, later, { env: {} }));
     assert.match(text, /! model prices +3 models · 10 days old; dl up refreshes it\n/);
     assert.match(text, /All good/);
 
     system.files.delete(PATHS.modelPrices);
     const missing = await check();
     assert.equal(missing.ok, false);
-    assert.match(formatChecks(await doctor(system)), /✗ model prices +missing; tasks fail with "model not priced"\n +fix: sudo dl up/);
+    assert.match(formatChecks(await doctor(system, undefined, { env: {} })), /✗ model prices +missing; tasks fail with "model not priced"\n +fix: sudo dl up/);
   });
 });
 
@@ -79,7 +104,7 @@ describe("doctor over SSH access", () => {
     const state = (await readState(system))!;
     await writeState(system, { ...state, access: { mode: "ssh", url: "http://127.0.0.1:4096" } });
     const commands = system.commands.length;
-    const checks = await doctor(system);
+    const checks = await doctor(system, undefined, { env: {} });
     assert.deepEqual(checks.filter((check) => !check.ok).map((check) => check.name), []);
     assert.ok(!checks.some((check) => check.name === "private access" || check.name === "reachable"));
     assert.match(checks.find((check) => check.name === "installed")!.detail, /, over SSH from your laptop$/);
