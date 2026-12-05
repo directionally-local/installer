@@ -7,7 +7,9 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { approxTokens, countedFactor, PLAN_MODEL_KEYS, displayName, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { approxTokens, countedFactor, isFastPlan, PLAN_MODEL_KEYS, displayName, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type FastPlan, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { dollars, exactTokens, nextFastPlan, smallestPack } from "./fast-topup.js";
+import type { FastTopupSettings } from "./config.js";
 import { weekEnd } from "./week.js";
 
 /** Where the upgrade line points (shown without the scheme). */
@@ -69,6 +71,21 @@ export function limitMessage(name: string, now: number, upgrade: { plan: PaidPla
   return upgrade ? `${base} Upgrade to ${planName(upgrade.plan)} for ${approxTokens(upgrade.realTokens)}/week: ${UPGRADE_SHOWN}` : base;
 }
 
+/**
+ * The Fast plans' 100% error: what was used, when it resets, and the two ways on: the smallest
+ * top-up pack, and the next Fast plan. Every number comes from config.
+ */
+export function fastLimitMessage(plan: FastPlan, meter: ModelMeter, config: PlanDecisionConfig): string {
+  const base = `You've used ${exactTokens(meter.realLimit)} of ${exactTokens(meter.realLimit)} this week. Resets ${RESET_LABEL}.`;
+  const pack = smallestPack(config.offers?.fastTopup?.packs ?? []);
+  const topup = pack ? `Top up ${exactTokens(pack.tokens)} for ${dollars(pack.priceUsd)}` : undefined;
+  const next = nextFastPlan(plan, config);
+  const upgrade = next ? `move to ${planName(next.plan)}: ${exactTokens(next.realTokens)}/week for ${dollars(next.priceUsd)}` : undefined;
+  if (topup && upgrade) return `${base} ${topup}, or ${upgrade}.`;
+  if (topup) return `${base} ${topup}.`;
+  return base;
+}
+
 /** A model the plan doesn't include. */
 export function notInPlanMessage(name: string, plan: PaidPlan, included: readonly string[], upgrade: PaidPlan | undefined): string {
   const list = included.join(" and ");
@@ -104,7 +121,7 @@ export type PlanDecision =
     }
   | { kind: "refuse"; status: 402; code: "plan_limit" | "provider_limit"; message: string; details: Record<string, unknown> };
 
-export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: number };
+export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: number; offers?: { fastTopup?: FastTopupSettings } };
 
 /** A model's meter on a plan, from this week's counted tokens; undefined when the plan doesn't include it. */
 export function meterFor(plan: PaidPlan, modelId: string, counted: number, config: PlanDecisionConfig): ModelMeter | undefined {
@@ -158,11 +175,13 @@ export function decide(input: {
 export function limitRefusal(plan: PaidPlan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true): Extract<PlanDecision, { kind: "refuse" }> {
   const upgrade = upgradeFor(plan, meter.model, config);
   const resetsAt = new Date(weekEnd(now)).toISOString();
+  const fast = isFastPlan(plan);
+  const pack = fast ? smallestPack(config.offers?.fastTopup?.packs ?? []) : undefined;
   return {
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined),
+    message: fast ? fastLimitMessage(plan, meter, config) : limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined),
     details: {
       plan,
       model: meter.model,
@@ -172,6 +191,7 @@ export function limitRefusal(plan: PaidPlan, meter: ModelMeter, now: number, con
       countedLimit: meter.limit,
       fallback,
       ...(upgrade ? { upgradeUrl: UPGRADE_URL, upgradePlan: upgrade.plan } : {}),
+      ...(pack ? { topUp: { tokens: pack.tokens, priceUsd: pack.priceUsd } } : {}),
     },
   };
 }

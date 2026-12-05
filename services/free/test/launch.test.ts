@@ -117,6 +117,13 @@ const chat = (service: Service, token: string) => service.request("POST", "/v1/c
 const OFFERS = {
   pro: { priceUsdMonthly: 7, price: "$7/month", tokensPerWeek: 300_000_000, usdPerWeek: 2, deepseekUsdPerWeek: 32, openModelsMultiplier: 4, valueLine: "Higher limits and early access to new models." },
   topup: { unitPriceUsd: 1, minQuantity: 2, maxQuantity: 20, usageMultiplier: 1.25, validDays: 90, fromPrice: "$2" },
+  fastTopup: {
+    validDays: 90,
+    packs: [
+      { tokens: 50_000_000, tokensLabel: "50M", priceUsd: 6, price: "$6" },
+      { tokens: 100_000_000, tokensLabel: "100M", priceUsd: 12, price: "$12" },
+    ],
+  },
 };
 
 describe("queue maths", () => {
