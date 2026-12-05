@@ -182,6 +182,23 @@ describe("POST /anthropic/v1/messages", () => {
     ]);
   });
 
+  it("holds Claude Code to DeepSeek: a dl model it can't get is refused by name, and GPT-6 is answered by DeepSeek", async () => {
+    const { service, token } = await world();
+    const { key } = await mint(service, token);
+    // Kimi K3.1 is a dl.new model (Plus and Max), but nothing here offers it to this account: the
+    // refusal names it, and lists only the one model a Claude Code key can use.
+    const kimi = await messages(service, key, { model: "moonshotai/kimi-k3.1-pro" });
+    assert.equal(kimi.status, 400);
+    const refusal = await anthropicError(kimi);
+    assert.equal(refusal.code, "model_not_allowed");
+    assert.equal(refusal.message, `This key serves ${MODEL} only, and it can't serve "moonshotai/kimi-k3.1-pro". Your client is pointed at dl: start it without dl, or pick a model dl serves.`);
+    // A dl model of another family (GPT-6) never reaches Claude Code: DeepSeek answers the request.
+    const gpt = await messages(service, key, { model: "gpt-6-astra" });
+    assert.equal(gpt.status, 200, await gpt.clone().text());
+    assert.equal(gpt.headers.get("x-dl-served-model"), MODEL);
+    assert.equal(service.calls.openai.length, 0, "nothing reached OpenAI");
+  });
+
   it("streams Anthropic's event sequence, tool calls included, and settles the usage", async () => {
     const { service, token } = await world();
     const { key } = await mint(service, token);

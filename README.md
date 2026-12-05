@@ -436,6 +436,12 @@ server or tmux), `dl t3 ./my-project` starts in that folder.
   (`dl/deepseek/deepseek-v4.1-flash-1017`). T3 Code's Claude picker names its rows
   `dl / <Model> (<Plan>)` too (`dl / DeepSeek V4.1 Flash (Free)`, or `dl / Kimi K3.1 (Plus)` for
   Opus on Plus and Max); whichever row you pick, the free tier serves it with that model.
+- **Models from another provider:** while `dl t3` runs, T3 Code's Claude Code and OpenCode agents
+  talk to dl, so a model picked from another provider (or left behind by a tool that pointed T3
+  Code at dl) can't be served. The request is refused by name, with the way out: `This key serves
+  … only, and it can't serve "claude-opus-5-5". Your client is pointed at dl: start it without
+  dl, or pick a model dl serves.` Start T3 Code without `dl t3` to use those models, and remove a
+  provider entry you didn't mean to keep in `~/.t3/userdata/settings.json`.
 - **OpenCode is off in new T3 Code installs:** at a terminal, `dl t3` asks before turning it on in
   `~/.t3/userdata/settings.json` (the first change keeps a `.dl-backup`). Without a terminal it
   leaves the file alone unless you pass `--dl-enable-opencode` (dl takes that flag out; `t3` never
