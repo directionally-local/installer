@@ -62,6 +62,7 @@ import {
   queuedMessage,
   gptLimitMessage,
   freeLimitName,
+  modelNotAllowedMessage,
   proPromptMessage,
   proPromptText,
   quotaMessage,
@@ -4570,7 +4571,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const allowed = (await modelsFor(c, gate.config, identity.githubId, gate.person))
       .filter((model) => families.includes(model.family) && !heldFromClient(model, gate.config.gpt6Clients, agent, isAdmin))
       .map((model) => model.id);
-    return apiError(400, "model_not_allowed", `This key serves ${allowed.join(", ")} only.`, { allowed }, await headers());
+    return apiError(400, "model_not_allowed", modelNotAllowedMessage(body.model, allowed), { allowed }, await headers());
   }
   let requested = modelById(body.model)!;
   // What the client asked for, whatever serves (a plan's fallback, a provider's failover).

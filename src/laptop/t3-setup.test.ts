@@ -192,6 +192,36 @@ describe("dl t3 setup", () => {
     assert.deepEqual(await json(absent.path), { theme: "x" });
   });
 
+  it("dl t3 remove cleans up when the provider was deleted in T3 Code first", async () => {
+    const h = await fakeHome({ theme: "dark", providerInstances: { claude: { driver: "claudeAgent", enabled: true } } });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    // T3 Code's UI deletes the provider instance; its prefs and the default it set stay behind.
+    const edited = await json(h.path);
+    delete edited.providerInstances["dl-claude"];
+    await writeFile(h.path, JSON.stringify(edited));
+    assert.equal(await t3RemoveCommand([], capture().io, h.deps()), 0);
+    const after = await json(h.path);
+    assert.equal(after.providerModelPreferences, undefined, "dl's prefs are gone");
+    assert.equal(after.defaultModelSelection, undefined, "dl's default is gone");
+    assert.deepEqual(after.providerInstances, { claude: { driver: "claudeAgent", enabled: true } }, "no other keys lost");
+    assert.equal(after.theme, "dark");
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" }, "state file removed");
+  });
+
+  it("dl t3 remove keeps a person's own default while clearing dl's prefs", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    const edited = await json(h.path);
+    delete edited.providerInstances["dl-claude"];
+    edited.defaultModelSelection = { instanceId: "claude", model: "claude-opus-5-5" };
+    await writeFile(h.path, JSON.stringify(edited));
+    assert.equal(await t3RemoveCommand([], capture().io, h.deps()), 0);
+    const after = await json(h.path);
+    assert.deepEqual(after.defaultModelSelection, { instanceId: "claude", model: "claude-opus-5-5" });
+    assert.equal(after.providerModelPreferences, undefined);
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" });
+  });
+
   it("is a no-op on the second run, and only refreshes the key when it changed", async () => {
     const h = await fakeHome({ theme: "dark" });
     assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);

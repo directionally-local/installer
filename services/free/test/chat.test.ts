@@ -266,7 +266,33 @@ describe("chat completions", () => {
     const listed = ((await (await service.request("GET", "/v1/models", { token })).json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
     const error = ((await (await chat(service, token, { model: "openai/gpt-5" })).json()) as { error: { message: string; allowed: string[] } }).error;
     assert.deepEqual(error.allowed, listed);
-    assert.equal(error.message, `This key serves ${listed.join(", ")} only.`);
+    assert.equal(error.message, `This key serves ${listed.join(", ")} only, and it can't serve "openai/gpt-5". Your client is pointed at dl: start it without dl, or pick a model dl serves.`);
+  });
+
+  it("names the asked model and the way out when refusing it", async () => {
+    const { service, token } = await member();
+    const listed = ((await (await service.request("GET", "/v1/models", { token })).json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
+    const response = await chat(service, token, { model: "gpt-6.2-astra" });
+    assert.equal(response.status, 400);
+    const error = ((await response.json()) as { error: { code: string; message: string } }).error;
+    assert.equal(error.code, "model_not_allowed");
+    assert.equal(
+      error.message,
+      `This key serves ${listed.join(", ")} only, and it can't serve "gpt-6.2-astra". Your client is pointed at dl: start it without dl, or pick a model dl serves.`,
+    );
+  });
+
+  it("caps and cleans a hostile model id in the refusal", async () => {
+    const { service, token } = await member();
+    const hostile = `evil\u0000\u0007\n\r\t ${"x".repeat(300)}`;
+    const response = await chat(service, token, { model: hostile });
+    assert.equal(response.status, 400);
+    const error = ((await response.json()) as { error: { code: string; message: string } }).error;
+    assert.equal(error.code, "model_not_allowed");
+    assert.doesNotMatch(error.message, /[\u0000-\u001f\u007f]/);
+    const quoted = /"([^"]*)"/.exec(error.message);
+    assert.ok(quoted, error.message);
+    assert.ok(quoted[1]!.length <= 64, `the quoted id is ${quoted[1]!.length} characters`);
   });
 
   it("rate-limits each person to 60 requests a minute", async () => {

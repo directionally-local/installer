@@ -358,7 +358,7 @@ describe("GPT-6 trust gate", () => {
     // An unknown model's refusal names only what they can use.
     const unknown = await errorOf(await chat(service, token, { ...AUTOPILOT, model: "not-a-model" }, "s-1"));
     assert.equal(unknown.code, "model_not_allowed");
-    assert.equal(unknown.message, `This key serves ${MODEL} only.`);
+    assert.equal(unknown.message, `This key serves ${MODEL} only, and it can't serve "not-a-model". Your client is pointed at dl: start it without dl, or pick a model dl serves.`);
     assert.deepEqual(unknown.allowed, [MODEL]);
   });
 
