@@ -4574,7 +4574,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // A client still pointed at dl that names another provider's model: say which model, and the
     // way out, so the refusal doesn't read as dl breaking the app (ENG-268).
     const message = askedId
-      ? `${askedId} isn't a dl.new model. This key serves ${allowed.join(", ")}. If you picked ${askedId} in your client, that client is still pointed at dl.new - point it at the provider that model belongs to to use it.`
+      ? `${askedId} isn't a dl.new model. This dl.new key serves ${allowed.join(", ")}. Your client is still pointed at dl.new; point it at the provider that model belongs to, or use one of the dl models.`
       : `This key serves ${allowed.join(", ")} only.`;
     return apiError(400, "model_not_allowed", message, askedId ? { allowed, requested: askedId } : { allowed }, await headers());
   }
