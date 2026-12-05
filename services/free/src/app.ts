@@ -3675,14 +3675,18 @@ async function modelsByBudget(c: Ctx, config: FreeConfig, githubId: number, pers
 
 /**
  * Under paid plans, only what the account's plan serves: a paying account its plan's models
- * (Starter DeepSeek; Plus and Max DeepSeek and Kimi), a free trial DeepSeek. A client reading the
- * list (dl claude maps Opus to Kimi only when it's here) then never offers a model the plan
- * refuses. Admins and accounts without a plan see the list as it was.
+ * (Starter DeepSeek, Hy4 Flash and GLM 5.3 Flash; Plus and Max those and Kimi), a free trial or a
+ * Free plan account DeepSeek only. A client reading the list (dl claude maps Opus to Kimi only when
+ * it's here) then never offers a model the plan refuses or serves in another model's place.
+ * Admins and accounts without a plan see the list as it was.
  */
 async function planModels(c: Ctx, config: FreeConfig, githubId: number, isAdmin: boolean, listed: readonly FreeModel[]): Promise<readonly FreeModel[]> {
   if (!config.paidPlans || isAdmin) return listed;
   const state = await account(c, githubId).planState(c.now(), []);
   if (state.trial?.active) return listed.filter((model) => model.id === DEEPSEEK_MODEL);
+  // The Free plan serves DeepSeek V4.1 Flash only (a request for another model is served by
+  // DeepSeek with a notice, ENG-287): list only what it serves, as Kimi always is for them.
+  if (state.tier === "none" && state.freePlan === true && config.freePlan === "on") return listed.filter((model) => model.id === DEEPSEEK_MODEL);
   if (state.tier === "none" || !isPaidPlan(state.tier)) return listed;
   const tier = state.tier;
   return listed.filter((model) => planLimitFor(tier, model.id, config) !== undefined);
