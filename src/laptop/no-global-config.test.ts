@@ -9,7 +9,8 @@ import { claudeCommand, type ClaudeDeps } from "./claude.js";
 import { codexCommand } from "./codex.js";
 import { FREE_TIER_MODELS, opencodeCommand, type OpencodeDeps } from "./opencode.js";
 import { piCommand, type PiDeps } from "./pi.js";
-import { t3Command, type T3Deps } from "./t3.js";
+import { t3OpenCommand, type T3SetupDeps } from "./t3-setup.js";
+import type { DlKey } from "./dl-key.js";
 import type { LaunchDeps } from "./harness-launch.js";
 
 const ORIGIN = "https://free.test";
@@ -84,8 +85,20 @@ function piDeps(home: string, tmp: string): PiDeps {
   return { env: { PATH: "/usr/bin", HOME: home }, find: async () => "/usr/local/bin/pi", token, signIn, tmp, fetch: fakeService().fetch, spawn: fakeSpawn().spawn, ...timers };
 }
 
-function t3Deps(home: string, project: string, settings: string): T3Deps {
-  return { env: { PATH: "/usr/bin", HOME: home }, cwd: project, t3Settings: settings, find: async () => "/home/alice/.local/bin/t3", token, signIn, confirm: null, fetch: fakeService().fetch, spawn: fakeSpawn().spawn, ...timers };
+function t3Deps(home: string, scratch: string): T3SetupDeps {
+  const key: DlKey = { key: KEY, baseUrl: ORIGIN, anthropicBaseUrl: `${ORIGIN}/anthropic`, savedAt: new Date(0).toISOString() };
+  return {
+    env: { PATH: "/usr/bin", HOME: home },
+    t3Settings: join(scratch, "t3", "userdata", "settings.json"),
+    statePath: join(scratch, "t3-setup.json"),
+    platform: "darwin",
+    readDlKey: async () => key,
+    models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+    // "open -Ra" finds the app and "open -a" opens it; nothing else is running.
+    run: async (command) => ({ code: command === "open" ? 0 : 1, stdout: "" }),
+    sleep: async () => undefined,
+    pidAlive: () => false,
+  };
 }
 
 interface CommandCase {
@@ -104,7 +117,7 @@ const COMMANDS: CommandCase[] = [
   { name: "opencode", run: (home) => runWith((io) => opencodeCommand([], io, opencodeDeps(home))) },
   { name: "codex", run: (home) => runWith((io) => codexCommand([], io, codexDeps(home))) },
   { name: "pi", run: (home, scratch) => runWith((io) => piCommand([], io, piDeps(home, join(scratch, "tmp")))) },
-  { name: "t3", run: (home, scratch) => runWith((io) => t3Command([], io, t3Deps(home, join(scratch, "project"), join(scratch, "t3", "userdata", "settings.json")))) },
+  { name: "t3", run: (home, scratch) => runWith((io) => t3OpenCommand([], io, t3Deps(home, scratch))) },
 ];
 
 describe("dl never writes global claude/codex config", () => {

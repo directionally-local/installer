@@ -445,4 +445,39 @@ describe("removeGrokSetupQuietly (dl uninstall)", () => {
 
     assert.deepEqual(await removeGrokSetupQuietly({ grokConfig: path }), { removed: 0, fileRemoved: false, backupRemoved: false, registryRemoved: false });
   });
+
+  it("restores the backup when the config is gone, then removes the backup and is a no-op", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const person = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\n`;
+    const backup = `${path}${GROK_TABLES_BACKUP_SUFFIX}`;
+    await writeFile(backup, person);
+    assert.equal(existsSync(path), false);
+
+    const result = await removeGrokSetupQuietly({ grokConfig: path });
+    assert.equal(result.problem, undefined);
+    assert.equal(result.restoredBackup, true);
+    assert.equal(result.backupRemoved, true);
+    assert.equal(await readFile(path, "utf8"), person, "the person's config is back");
+    assert.equal(existsSync(backup), false, "the target holds those exact bytes, so the backup goes");
+
+    // A second uninstall finds nothing to do and reports no problem.
+    assert.deepEqual(await removeGrokSetupQuietly({ grokConfig: path }), { removed: 0, fileRemoved: false, backupRemoved: false, registryRemoved: false });
+  });
+
+  it("leaves the backup alone when the config has no dl content", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const person = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\n`;
+    const backup = `${path}${GROK_TABLES_BACKUP_SUFFIX}`;
+    await writeFile(path, person);
+    await writeFile(backup, "an older copy\n");
+
+    const result = await removeGrokSetupQuietly({ grokConfig: path });
+    assert.equal(result.removed, 0);
+    assert.equal(result.backupRemoved, false);
+    assert.ok(result.problem, "warns instead of deleting");
+    assert.equal(await readFile(path, "utf8"), person);
+    assert.equal(existsSync(backup), true);
+  });
 });

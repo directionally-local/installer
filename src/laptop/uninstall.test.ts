@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFile as fsCopyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -6,10 +7,10 @@ import assert from "node:assert/strict";
 import { main } from "../cli.js";
 import type { InstallState } from "../state.js";
 import { hookEntry, installHook } from "./claude-code-hook.js";
-import { saveRemote } from "./config.js";
+import { removeSavedRemotes, saveRemote } from "./config.js";
 import { DL_TABLE_MARKER, setGrokModels } from "./grok.js";
-import { t3SetupCommand } from "./t3-setup.js";
-import { laptopUninstall, laptopUninstallPlan, RC_MARKER, withoutRcLines, type LaptopUninstallOptions } from "./uninstall.js";
+import { t3RemoveCommand, t3SetupCommand } from "./t3-setup.js";
+import { laptopUninstall, laptopUninstallPlan, isDlSetupRemote, localAgentUninstallOptions, RC_MARKER, withoutRcLines, type LaptopUninstallOptions } from "./uninstall.js";
 
 let home: string;
 let dlHome: string;
@@ -200,13 +201,56 @@ describe("dl uninstall on a laptop", () => {
   });
 
   it("resolves dl's files under the injected home, never the real user's", () => {
-    // remotesPath() falls back to homedir(); the plan must still stay inside `home` for callers
-    // (tests) that answer HOME but not XDG_CONFIG_HOME.
-    const plan = laptopUninstallPlan({ env: { HOME: home }, home });
+    // remotesPath() and autopilotConfigFile() fall back to homedir(); with no HOME in env, every
+    // path must still stay inside the injected `home` for callers (tests) that pass only `home`.
+    const plan = laptopUninstallPlan({ env: {}, home });
+    for (const path of [plan.autopilotConfig, plan.t3Settings, plan.t3State, plan.grokConfig, plan.remotesFile, plan.dlStateDir]) {
+      assert.ok(path === home || path.startsWith(`${home}/`), `${path} is outside the injected home`);
+    }
+    assert.equal(plan.autopilotConfig, join(home, ".config", "autopilot", "config.json"));
     assert.equal(plan.remotesFile, join(home, ".config", "autopilot", "remotes.json"));
     assert.equal(plan.t3Settings, join(home, ".t3", "userdata", "settings.json"));
+    assert.equal(plan.t3State, join(home, ".config", "directionallylocal", "t3-setup.json"));
     assert.equal(plan.grokConfig, join(home, ".grok", "config.toml"));
     assert.equal(plan.dlStateDir, join(home, ".local", "state", "directionallylocal"));
+  });
+
+  it("only dl setup's places are dl's to remove: the stamp, or the two legacy shapes", async () => {
+    const base = { url: "https://x.example.com", token: "t", credentialId: "c", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-01T00:00:00.000Z" };
+    // A person's own remote, no ssh and not dl's name: not dl's.
+    assert.equal(isDlSetupRemote({ ...base, name: "work" }), false, "a person's own remote");
+    // Legacy local pair: dl setup wrote this-computer with no ssh (src/local/setup.ts).
+    assert.equal(isDlSetupRemote({ ...base, name: "this-computer" }), true, "legacy local this-computer");
+    // Legacy server pair: dl setup wrote <alias> with ssh and an aster_ token (src/laptop/setup.ts).
+    assert.equal(isDlSetupRemote({ ...base, name: "dl-box", ssh: { target: "box" }, token: "aster_box" }), true, "legacy server pair");
+    assert.equal(isDlSetupRemote({ ...base, name: "stamped", managedBy: "dl-setup" }), true, "stamped by dl setup");
+
+    const remotesFile = join(home, ".config", "autopilot", "remotes.json");
+    write(remotesFile, JSON.stringify({ version: 1, remotes: [
+      { ...base, name: "work" },
+      { ...base, name: "this-computer" },
+      { ...base, name: "dl-box", ssh: { target: "box" }, token: "aster_box" },
+    ] }));
+    const plan = laptopUninstallPlan({ env: { HOME: home, XDG_CONFIG_HOME: join(home, ".config") }, home });
+    assert.deepEqual(plan.setupRemotes, ["this-computer", "dl-box"], "both legacy shapes are planned for removal, not the person's");
+
+    const removed = await removeSavedRemotes(isDlSetupRemote, remotesFile);
+    assert.deepEqual(removed?.removed.map((entry) => entry.name), ["this-computer", "dl-box"]);
+    const after = JSON.parse(readFileSync(remotesFile, "utf8")) as { remotes: Array<{ name: string; token: string }> };
+    assert.deepEqual(after.remotes.map((entry) => entry.name), ["work"], "the person's remote survives");
+    assert.equal(after.remotes[0]!.token, "t");
+    assert.equal(readFileSync(remotesFile, "utf8").includes("aster_box"), false, "the server bearer token is gone");
+  });
+
+  it("finds v1 dl-new and dl's own dl-claude shape, but not a person's instance with dl's id", () => {
+    const t3 = join(home, ".t3", "userdata", "settings.json");
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+    write(t3, JSON.stringify({ providerInstances: { "dl-new": { driver: "claudeAgent", displayName: "dl.new" } } }));
+    assert.equal(laptopUninstallPlan({ env, home }).t3Setup, true, "v1 dl-new is detected");
+    write(t3, JSON.stringify({ providerInstances: { "dl-claude": { driver: "claudeAgent", displayName: "my claude" } } }));
+    assert.equal(laptopUninstallPlan({ env, home }).t3Setup, false, "a person's own instance with dl's id isn't dl's");
+    write(t3, JSON.stringify({ providerInstances: { "dl-claude": { driver: "claudeAgent", displayName: "dl claude" } } }));
+    assert.equal(laptopUninstallPlan({ env, home }).t3Setup, true, "dl's own instance is detected");
   });
 
   it("stops agents set up on this computer first; a sign-out that can't reach the service doesn't block", async () => {
@@ -227,6 +271,9 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await laptopUninstall(options({ io: io.io, yes: true, fetch: fakeFetch().fetch })), 0);
     assert.match(io.out(), /couldn't edit ~\/\.zshrc .*remove the "# Directionally Local \(dl\)" line and the PATH line after it yourself/);
     assert.ok(!existsSync(dlHome));
+    // A problem remains, so dl doesn't claim it is fully removed.
+    assert.doesNotMatch(io.out(), /dl is removed from this computer\./);
+    assert.match(io.out(), /dl is not fully removed; see the problems above\./);
   });
 
   it("undoes dl setup, dl grok, dl t3 setup and the Claude Code hook, leaving nothing of dl's outside DL_HOME", async () => {
@@ -255,7 +302,7 @@ describe("dl uninstall on a laptop", () => {
 
     const remotesFile = join(home, ".config", "autopilot", "remotes.json");
     await saveRemote({ name: "work", url: "https://work.example.com", token: "aster_work", credentialId: "cred-work", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-01T00:00:00.000Z" }, remotesFile);
-    await saveRemote({ name: "box", url: "http://127.0.0.1:4096", token: "aster_box", credentialId: "cred-box", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-01T00:00:00.000Z", ssh: { target: "box" } }, remotesFile);
+    await saveRemote({ name: "box", url: "http://127.0.0.1:4096", token: "aster_box", credentialId: "cred-box", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-01T00:00:00.000Z", ssh: { target: "box" }, managedBy: "dl-setup" }, remotesFile);
 
     const stateDir = join(home, ".local", "state", "directionallylocal");
     write(join(stateDir, "agent.json"), "{}");
@@ -306,6 +353,11 @@ describe("dl uninstall on a laptop", () => {
       yes: true,
       fetch: fakeFetch().fetch,
       now: () => new Date("2026-11-05T00:00:00Z"),
+      // Injected so no real process is inspected or signalled.
+      pidAlive: () => false,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
     };
     assert.equal(await laptopUninstall(options), 0, io.err());
 
@@ -337,6 +389,295 @@ describe("dl uninstall on a laptop", () => {
     // Idempotent: a second run removes nothing and still succeeds.
     const again = capture();
     assert.equal(await laptopUninstall({ ...options, io: again.io }), 0, again.err());
+  });
+
+  it("keeps t3-setup.json and dl installed (and warns) when T3 Code is running and the undo can't run", async () => {
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+    const t3Path = join(home, ".t3", "userdata", "settings.json");
+    write(t3Path, `${JSON.stringify({ theme: "dark" }, null, 2)}\n`);
+    assert.equal(await t3SetupCommand([], capture().io, {
+      env,
+      readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      terminal: false,
+      platform: "linux",
+      pidAlive: () => false,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
+    }), 0);
+    // DL_HOME exists, as the install script leaves it.
+    const dlHome = join(home, ".directionallylocal");
+    write(join(dlHome, "bin", "dl"), "#!/bin/sh\n# Written by the Directionally Local install script.\n");
+    // T3 Code's server is running now (a fake pid, so no real process is inspected).
+    write(join(home, ".t3", "userdata", "server-runtime.json"), JSON.stringify({ pid: 4242 }));
+
+    const io = capture();
+    assert.equal(await laptopUninstall({
+      io: io.io,
+      env,
+      home,
+      platform: "linux",
+      packageRoot: join(home, ".directionallylocal", "dl", "lib", "node_modules", "directionallylocal"),
+      installedWithNpm: false,
+      yes: true,
+      fetch: fakeFetch().fetch,
+      now: () => new Date("2026-11-05T00:00:00Z"),
+      pidAlive: (pid) => pid === 4242,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => "t3 serve --port 3773",
+    }), 0, io.err());
+
+    const statePath = join(home, ".config", "directionallylocal", "t3-setup.json");
+    assert.ok(existsSync(statePath), "the state a later dl t3 remove needs is kept");
+    assert.match(readFileSync(t3Path, "utf8"), /dl-claude/, "T3 Code's settings were left alone");
+    assert.ok(existsSync(dlHome), "dl is left installed so the person can quit T3 Code and retry");
+    assert.match(io.out(), /couldn't remove dl claude from T3 Code/);
+    // The guidance must be runnable: dl is still installed, so it says to quit and retry, never
+    // to run `kill <pid> && dl uninstall` (which would race the dl it is still running from).
+    assert.match(io.out(), /Quit T3 Code \(Cmd\+Q\) and run dl uninstall again to finish; dl is left installed until it succeeds\./);
+    assert.doesNotMatch(io.out(), /kill 4242 && dl uninstall/);
+    assert.match(io.out(), /kept .*t3-setup\.json/);
+  });
+
+  it("names the recorded settings path, not the env default, when the T3 undo fails", async () => {
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+    const base = join(home, "custom-t3");
+    const customPath = join(base, "userdata", "settings.json");
+    mkdirSync(join(base, "userdata"), { recursive: true });
+    write(customPath, `${JSON.stringify({ theme: "dark" }, null, 2)}\n`);
+    assert.equal(await t3SetupCommand([], capture().io, {
+      env: { ...env, T3CODE_HOME: base },
+      readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      terminal: false,
+      platform: "linux",
+      pidAlive: () => false,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
+    }), 0);
+    // A live server keeps the custom settings in memory.
+    write(join(base, "userdata", "server-runtime.json"), JSON.stringify({ pid: 4242 }));
+
+    const io = capture();
+    assert.equal(await laptopUninstall({
+      io: io.io,
+      env, // no T3CODE_HOME: only the recorded path can find dl's instance
+      home,
+      platform: "linux",
+      packageRoot: join(home, ".directionallylocal", "dl", "lib", "node_modules", "directionallylocal"),
+      installedWithNpm: false,
+      yes: true,
+      fetch: fakeFetch().fetch,
+      now: () => new Date("2026-11-05T00:00:00Z"),
+      pidAlive: (pid) => pid === 4242,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => "t3 serve --port 3773",
+    }), 0, io.err());
+
+    // The by-hand line must name the path dl actually wrote, not the env-derived default (the
+    // target listing above legitimately names both, so check the warning line itself).
+    const byHand = io.out().split("\n").find((line) => line.includes("remove providerInstances.dl-claude from"));
+    assert.ok(byHand, io.out());
+    assert.match(byHand!, /custom-t3\/userdata\/settings\.json/, "the warning names the path dl actually wrote");
+    assert.doesNotMatch(byHand!, /~\/\.t3\/userdata\/settings\.json/, "the warning doesn't name the env default");
+  });
+
+  it("keeps only t3-setup.json when the T3 undo fails, removing the sign-in and other settings", async () => {
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+    const t3Path = join(home, ".t3", "userdata", "settings.json");
+    write(t3Path, `${JSON.stringify({ theme: "dark" }, null, 2)}\n`);
+    assert.equal(await t3SetupCommand([], capture().io, {
+      env,
+      readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      terminal: false,
+      platform: "linux",
+      pidAlive: () => false,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
+    }), 0);
+    const configDir = join(home, ".config", "directionallylocal");
+    write(join(configDir, "dl-key.json"), JSON.stringify({ key: "dl_sk_secret" }));
+    write(join(configDir, "config.json"), "{}");
+    write(join(configDir, "sessions.json"), "{}");
+    write(join(home, ".t3", "userdata", "server-runtime.json"), JSON.stringify({ pid: 4242 }));
+
+    const io = capture();
+    assert.equal(await laptopUninstall({
+      io: io.io,
+      env,
+      home,
+      platform: "linux",
+      packageRoot: join(home, ".directionallylocal", "dl", "lib", "node_modules", "directionallylocal"),
+      installedWithNpm: false,
+      yes: true,
+      fetch: fakeFetch().fetch,
+      now: () => new Date("2026-11-05T00:00:00Z"),
+      pidAlive: (pid) => pid === 4242,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => "t3 serve --port 3773",
+    }), 0, io.err());
+
+    assert.ok(existsSync(join(configDir, "t3-setup.json")), "the restore record is kept");
+    for (const gone of ["dl-key.json", "config.json", "sessions.json"]) {
+      assert.equal(existsSync(join(configDir, gone)), false, `${gone} is gone`);
+    }
+    assert.match(io.out(), /removed dl's sign-in and other settings/);
+    assert.match(io.out(), /kept .*t3-setup\.json/);
+
+    // Keeping only the state is enough: dl t3 remove still restores T3 Code's settings.
+    write(join(home, ".t3", "userdata", "server-runtime.json"), "{}");
+    const remove = capture();
+    assert.equal(await t3RemoveCommand([], remove.io, {
+      env,
+      platform: "linux",
+      pidAlive: () => false,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
+    }), 0);
+    assert.deepEqual(JSON.parse(readFileSync(t3Path, "utf8")), { theme: "dark" });
+  });
+
+  it("darwin: reports a running server without ever calling osascript when deps are injected", async () => {
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+    const t3Path = join(home, ".t3", "userdata", "settings.json");
+    write(t3Path, `${JSON.stringify({ theme: "dark" }, null, 2)}\n`);
+    assert.equal(await t3SetupCommand([], capture().io, {
+      env,
+      readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      terminal: false,
+      platform: "linux",
+      pidAlive: () => false,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
+    }), 0);
+    write(join(home, ".t3", "userdata", "server-runtime.json"), JSON.stringify({ pid: 4242 }));
+
+    const calls: string[] = [];
+    const io = capture();
+    assert.equal(await laptopUninstall({
+      io: io.io,
+      env,
+      home,
+      platform: "darwin",
+      packageRoot: join(home, ".directionallylocal", "dl", "lib", "node_modules", "directionallylocal"),
+      installedWithNpm: false,
+      yes: true,
+      fetch: fakeFetch().fetch,
+      now: () => new Date("2026-11-05T00:00:00Z"),
+      pidAlive: (pid) => pid === 4242,
+      run: async (command, args) => {
+        calls.push(`${command} ${args.join(" ")}`);
+        if (command === "osascript") throw new Error("osascript must not run in a test");
+        return { code: 1, stdout: "" };
+      },
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
+    }), 0, io.err());
+
+    // The injected darwin platform must be used (so the pgrep lookups run through the injected
+    // runner); if it fell back to the host's platform on Linux, no pgrep would run at all.
+    assert.ok(calls.length > 0, `no injected runner calls: ${calls.join(" | ")}`);
+    assert.ok(calls.every((call) => call.startsWith("pgrep")), calls.join(" | "));
+    assert.match(io.out(), /T3 Code's server is running|quit T3 Code and run dl uninstall again/i);
+    assert.match(readFileSync(t3Path, "utf8"), /dl-claude/, "settings untouched");
+  });
+
+  it("forwards an injected copyFile to the T3 backup restore", async () => {
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+    const t3Path = join(home, ".t3", "userdata", "settings.json");
+    const original = `${JSON.stringify({ theme: "dark" }, null, 2)}\n`;
+    write(t3Path, original);
+    assert.equal(await t3SetupCommand([], capture().io, {
+      env,
+      readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      terminal: false,
+      platform: "linux",
+      pidAlive: () => false,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
+    }), 0);
+    assert.ok(existsSync(`${t3Path}.bak`));
+    rmSync(t3Path, { force: true }); // the settings vanished; dl's backup has the person's bytes
+
+    const copies: Array<{ from: string; to: string }> = [];
+    const io = capture();
+    assert.equal(await laptopUninstall({
+      io: io.io,
+      env,
+      home,
+      platform: "linux",
+      packageRoot: join(home, ".directionallylocal", "dl", "lib", "node_modules", "directionallylocal"),
+      installedWithNpm: false,
+      yes: true,
+      fetch: fakeFetch().fetch,
+      now: () => new Date("2026-11-05T00:00:00Z"),
+      pidAlive: () => false,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
+      copyFile: async (from, to, mode) => {
+        copies.push({ from: String(from), to: String(to) });
+        return fsCopyFile(from, to, mode);
+      },
+    }), 0, io.err());
+
+    assert.equal(copies.length, 1, "the injected copyFile did the T3 restore, not the real one");
+    assert.equal(copies[0]!.from, `${t3Path}.bak`);
+    assert.equal(copies[0]!.to, t3Path);
+    assert.equal(readFileSync(t3Path, "utf8"), original, "the person's bytes are back");
+  });
+
+  it("localAgentUninstallOptions carries both the home and the supplied env", () => {
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, "xdg") };
+    const opts = localAgentUninstallOptions(home, env);
+    assert.equal(opts.home, home);
+    assert.equal(opts.env, env);
+    assert.equal(opts.env.XDG_CONFIG_HOME, join(home, "xdg"));
+    assert.equal(opts.purge, true);
+  });
+
+  it("restores Grok Build's config from its backup once, then a second uninstall is clean", async () => {
+    const grokPath = join(home, ".grok", "config.toml");
+    const person = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\n`;
+    write(grokPath, person);
+    const run = await setGrokModels(grokPath, { origin: "https://free.test", models: [{ id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash", contextWindow: 1000, maxOutputTokens: 100, vision: false }] }, { runId: "42" });
+    assert.ok(!("error" in run));
+    // The config vanished, leaving dl's backup of the person's original.
+    rmSync(grokPath, { force: true });
+    assert.ok(existsSync(`${grokPath}.dl-backup`));
+
+    const first = capture();
+    assert.equal(await laptopUninstall(options({ io: first.io, yes: true, fetch: fakeFetch().fetch })), 0, first.err());
+    assert.equal(readFileSync(grokPath, "utf8"), person, "the person's config is back");
+    assert.equal(existsSync(`${grokPath}.dl-backup`), false, "the backup is gone after the restore");
+    assert.doesNotMatch(first.out(), /couldn't restore Grok Build's config/);
+
+    const second = capture();
+    assert.equal(await laptopUninstall(options({ io: second.io, yes: true, fetch: fakeFetch().fetch })), 0, second.err());
+    assert.equal(existsSync(`${grokPath}.dl-backup`), false);
+    assert.doesNotMatch(second.out(), /couldn't restore Grok Build's config/);
   });
 
   it("from npm, says how to remove that copy", async () => {
