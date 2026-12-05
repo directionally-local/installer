@@ -1,11 +1,12 @@
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  defaultRemoteName, loadRemotes, loadRemotesFile, normalizeServerUrl, recordLastUsed, removeRemote, renameRemote, resolveRemote, resolveTarget, saveRemote,
-  setDefaultRemote, type RemoteServer,
+  defaultRemoteName, loadRemotes, loadRemotesFile, normalizeServerUrl, recordLastUsed, removeRemote, removeSavedRemotes, renameRemote, resolveRemote, resolveTarget,
+  saveRemote, setDefaultRemote, type RemoteServer,
 } from "./config.js";
 
 const roots: string[] = [];
@@ -84,6 +85,36 @@ describe("remote server config", () => {
     assert.deepEqual(await resolveTarget(undefined, path).then((target) => [target.remote.name, target.reason]), ["spare", "only"]);
     await saveRemote(remote("again"), path);
     assert.equal((await loadRemotesFile(path)).default, "spare", "with no default, the existing first entry becomes it");
+  });
+
+  it("removes only the matching remotes, keeping the rest and the default, and deletes a file that held only them", async () => {
+    const root = await mkdtemp(join(tmpdir(), "autopilot-remotes-"));
+    roots.push(root);
+    const path = join(root, "autopilot", "remotes.json");
+    await saveRemote(remote("home"), path);
+    await saveRemote({ ...remote("box"), ssh: { target: "box" } }, path);
+
+    const removed = await removeSavedRemotes((entry) => entry.name === "box", path);
+    assert.deepEqual(removed?.removed.map((entry) => entry.name), ["box"]);
+    assert.equal(removed?.fileRemoved, false);
+    assert.deepEqual((await loadRemotes(path)).map((entry) => entry.name), ["home"], "the person's remote stays");
+    assert.equal((await loadRemotesFile(path)).default, "home");
+
+    // A file that held only the matched entry is deleted, not left empty.
+    const only = join(root, "only", "remotes.json");
+    await saveRemote({ ...remote("box"), ssh: { target: "box" } }, only);
+    const gone = await removeSavedRemotes((entry) => entry.name === "box", only);
+    assert.deepEqual(gone?.removed.map((entry) => entry.name), ["box"]);
+    assert.equal(gone?.fileRemoved, true);
+    assert.equal(existsSync(only), false);
+
+    // A missing file removes nothing; a malformed one is left alone.
+    assert.deepEqual(await removeSavedRemotes(() => true, join(root, "missing", "remotes.json")), { removed: [], fileRemoved: false });
+    const malformed = join(root, "malformed", "remotes.json");
+    await mkdir(join(root, "malformed"), { recursive: true });
+    await writeFile(malformed, "{ not json");
+    assert.equal(await removeSavedRemotes(() => true, malformed), undefined);
+    assert.equal(await readFile(malformed, "utf8"), "{ not json");
   });
 
   it("asks for --server or dl use when several are set up and none is the default", async () => {

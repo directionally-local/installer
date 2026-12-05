@@ -1,4 +1,4 @@
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, existsSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -442,4 +442,62 @@ export function grokLaunch(deps: GrokDeps = {}): HarnessLaunch {
 /** `dl grok [args...]`: Grok Build on the person's dl plan. */
 export async function grokCommand(args: string[], io: LaunchIO, deps: GrokDeps = {}): Promise<number> {
   return launchHarness(grokLaunch(deps), args, io, deps);
+}
+
+/** What removeGrokSetupQuietly did. */
+export interface GrokSetupRemoval {
+  /** dl-owned pieces taken out of the config (table headers, dl's session_summary). */
+  removed: number;
+  /** The config file was deleted because nothing but dl's content was in it. */
+  fileRemoved: boolean;
+  /** config.toml.dl-backup was removed. */
+  backupRemoved: boolean;
+  /** The .dl-grok run registry was removed. */
+  registryRemoved: boolean;
+  /** A message when a config it could read and restore couldn't be written. */
+  problem?: string;
+}
+
+/**
+ * Takes dl out of Grok Build's own config (`dl uninstall`): removes only dl-marked pieces
+ * (`withoutDlModels`), deletes the config when nothing else is left, removes dl's first-change
+ * backup, and prunes the run registry. Never throws; only a failed write is reported.
+ */
+export async function removeGrokSetupQuietly(
+  deps: { env?: Env; grokConfig?: string } = {},
+): Promise<GrokSetupRemoval> {
+  const env = deps.env ?? process.env;
+  const path = deps.grokConfig ?? grokConfigPath(env);
+  const none: GrokSetupRemoval = { removed: 0, fileRemoved: false, backupRemoved: false, registryRemoved: false };
+  let existing: string | undefined;
+  try {
+    existing = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ...none, problem: `couldn't read ${path}: ${(error as Error).message}` };
+    }
+  }
+  let removed = 0;
+  let fileRemoved = false;
+  if (existing !== undefined) {
+    const result = withoutDlModels(existing);
+    removed = result.removed;
+    if (removed > 0) {
+      if (result.text === "") {
+        try { await rm(path, { force: true }); fileRemoved = true; } catch (error) {
+          return { ...none, removed, problem: `couldn't remove ${path}: ${(error as Error).message}` };
+        }
+      } else {
+        const problem = await writeGrokConfig(path, result.text, { backup: false, existed: true });
+        if (problem) return { ...none, removed, problem };
+      }
+    }
+  }
+  const backupPath = `${path}${GROK_TABLES_BACKUP_SUFFIX}`;
+  const backupRemoved = existsSync(backupPath) &&
+    (await rm(backupPath, { force: true }).then(() => true, () => false));
+  const registry = join(dirname(path), ".dl-grok");
+  const registryRemoved = existsSync(registry) &&
+    (await rm(registry, { recursive: true, force: true }).then(() => true, () => false));
+  return { removed, fileRemoved, backupRemoved, registryRemoved };
 }

@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { chmodQuietly } from "../system.js";
@@ -93,6 +93,38 @@ export async function saveRemote(remote: RemoteServer, path = remotesPath()): Pr
   const remotes = file.remotes.filter((entry) => entry.name !== remote.name);
   remotes.push(remote);
   await writeRemotes({ ...file, remotes, default: file.default ?? file.remotes[0]?.name ?? remote.name }, path);
+}
+
+/**
+ * Removes every remote matching `match`. Other remotes, their order, and a default/last-used
+ * pointer that doesn't name a removed entry are kept. When the removed entries were the only
+ * ones in the file, the file (which dl setup created for them) is deleted instead of left empty.
+ * Never throws: a missing file removes nothing; an unreadable/malformed file returns undefined.
+ */
+export async function removeSavedRemotes(
+  match: (remote: RemoteServer) => boolean,
+  path = remotesPath(),
+): Promise<{ removed: RemoteServer[]; fileRemoved: boolean } | undefined> {
+  let file: Remotes;
+  try {
+    file = await loadRemotesFile(path);
+  } catch {
+    return undefined;
+  }
+  const removed = file.remotes.filter(match);
+  if (removed.length === 0) return { removed: [], fileRemoved: false };
+  const names = new Set(removed.map((entry) => entry.name));
+  const kept = file.remotes.filter((entry) => !match(entry));
+  if (kept.length === 0) {
+    await rm(path, { force: true });
+    return { removed, fileRemoved: true };
+  }
+  await writeRemotes({
+    remotes: kept,
+    ...(file.default && !names.has(file.default) ? { default: file.default } : {}),
+    ...(file.lastUsed && !names.has(file.lastUsed) ? { lastUsed: file.lastUsed } : {}),
+  }, path);
+  return { removed, fileRemoved: false };
 }
 
 export async function removeRemote(name: string, path = remotesPath()): Promise<boolean> {

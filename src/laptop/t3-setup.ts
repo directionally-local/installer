@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -200,6 +200,8 @@ export interface T3SetupState {
   providerInstances: Saved;
   providerModelPreferences: Saved;
   defaultModelSelection: Saved;
+  /** Whether dl t3 setup created settings.json.bak on its first change (a .bak already there is the person's). */
+  backupCreated?: boolean;
 }
 
 const saved = (settings: Record<string, unknown>, key: string): Saved =>
@@ -593,6 +595,7 @@ export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3Setu
     const result = applySetup(now.settings, { ...input, previous: await readState(r.statePath) });
     if (!result.changed) return 0;
     fresh = result.fresh;
+    if (result.state) result.state.backupCreated = now.exists && !existsSync(`${r.path}.bak`);
     try {
       if (result.state) await writeAtomic(r.statePath, `${JSON.stringify(result.state, null, 2)}\n`, 0o700);
     } catch (error) {
@@ -734,6 +737,38 @@ async function findApp(r: Resolved, folders: readonly string[]): Promise<AppLook
   const running = await runningApp(r);
   if (running) return { app: running, launchServicesCode, looked };
   return { launchServicesCode, looked };
+}
+
+/**
+ * Takes dl claude out of T3 Code without a word (`dl uninstall`): puts back what dl t3 setup
+ * replaced (t3-setup.json), writes only when dl's entry is there, removes the first-change
+ * backup only when dl recorded creating it, and drops the state file. Never throws.
+ */
+export async function removeT3SetupQuietly(
+  deps: Pick<T3SetupDeps, "env" | "t3Settings" | "statePath"> = {},
+): Promise<{ removed: boolean; backupRemoved: boolean; problem?: string }> {
+  const r = resolve(deps);
+  const first = await readSettings(r.path);
+  if ("problem" in first) return { removed: false, backupRemoved: false, problem: first.problem };
+  const state = await readState(r.statePath);
+  const result = applyRemove(first.settings, state);
+  if (!result.changed) {
+    await rm(r.statePath, { force: true }).catch(() => undefined);
+    return { removed: false, backupRemoved: false };
+  }
+  const problem = await writeSettings(r.path, result.next, false);
+  if (problem) return { removed: false, backupRemoved: false, problem };
+  let backupRemoved = false;
+  if (state?.backupCreated === true) {
+    backupRemoved = await rm(`${r.path}.bak`, { force: true }).then(() => true, () => false);
+  }
+  await rm(r.statePath, { force: true }).catch(() => undefined);
+  return { removed: true, backupRemoved };
+}
+
+/** Whether the T3 Code desktop app is installed (macOS); `open -Ra` finds it without launching it. */
+async function appInstalled(r: Resolved): Promise<boolean> {
+  return (await r.run("open", ["-Ra", T3_APP])).code === 0;
 }
 
 export const OPEN_DONE_LINE = "T3 Code is open. New threads start on dl claude.";

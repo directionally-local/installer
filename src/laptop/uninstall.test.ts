@@ -1,11 +1,14 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { main } from "../cli.js";
 import type { InstallState } from "../state.js";
-import { hookEntry } from "./claude-code-hook.js";
+import { hookEntry, installHook } from "./claude-code-hook.js";
+import { saveRemote } from "./config.js";
+import { DL_TABLE_MARKER, setGrokModels } from "./grok.js";
+import { t3SetupCommand } from "./t3-setup.js";
 import { laptopUninstall, laptopUninstallPlan, RC_MARKER, withoutRcLines, type LaptopUninstallOptions } from "./uninstall.js";
 
 let home: string;
@@ -50,6 +53,20 @@ function capture() {
   return { io: { out: (t: string) => { out += t; }, err: (t: string) => { err += t; } }, out: () => out, err: () => err };
 }
 
+/** Every file under `root`, by path, read as utf8. */
+function snapshot(root: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile()) files[path] = readFileSync(path, "utf8");
+    }
+  };
+  walk(root);
+  return files;
+}
+
 function fakeFetch() {
   const calls: Array<{ url: string; init: RequestInit }> = [];
   const fetch = async (url: string, init: RequestInit) => {
@@ -61,7 +78,7 @@ function fakeFetch() {
 
 function options(extra: Partial<LaptopUninstallOptions> & { io: LaptopUninstallOptions["io"] }): LaptopUninstallOptions {
   return {
-    env: { HOME: home },
+    env: { HOME: home, XDG_CONFIG_HOME: join(home, ".config") },
     home,
     platform: "linux",
     packageRoot: join(dlHome, "dl", "lib", "node_modules", "directionallylocal"),
@@ -164,7 +181,7 @@ describe("dl uninstall on a laptop", () => {
     const elsewhere = join(home, "work");
     write(join(elsewhere, "notes.txt"), "mine");
     const io = capture();
-    await laptopUninstall(options({ io: io.io, yes: true, env: { HOME: home, DL_HOME: elsewhere }, fetch: fakeFetch().fetch }));
+    await laptopUninstall(options({ io: io.io, yes: true, env: { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), DL_HOME: elsewhere }, fetch: fakeFetch().fetch }));
     assert.ok(existsSync(join(elsewhere, "notes.txt")));
     assert.match(io.out(), /kept ~\/work: it doesn't look like the install script's folder/);
 
@@ -176,10 +193,20 @@ describe("dl uninstall on a laptop", () => {
     const custom = join(home, "tools", "dl");
     write(join(custom, "bin", "dl"), "#!/bin/sh\n# Written by the Directionally Local install script.\n");
     write(join(home, ".profile"), `x\n\n${RC_MARKER}\nexport PATH="${custom}/bin:$PATH"\n`);
-    const plan = laptopUninstallPlan({ env: { HOME: home }, home, packageRoot: join(custom, "dl", "lib", "node_modules", "directionallylocal") });
+    const plan = laptopUninstallPlan({ env: { HOME: home, XDG_CONFIG_HOME: join(home, ".config") }, home, packageRoot: join(custom, "dl", "lib", "node_modules", "directionallylocal") });
     assert.equal(plan.dlHome, custom);
     assert.ok(plan.dlHomeIsOurs);
     assert.deepEqual(plan.rcFiles, [join(home, ".profile")]);
+  });
+
+  it("resolves dl's files under the injected home, never the real user's", () => {
+    // remotesPath() falls back to homedir(); the plan must still stay inside `home` for callers
+    // (tests) that answer HOME but not XDG_CONFIG_HOME.
+    const plan = laptopUninstallPlan({ env: { HOME: home }, home });
+    assert.equal(plan.remotesFile, join(home, ".config", "autopilot", "remotes.json"));
+    assert.equal(plan.t3Settings, join(home, ".t3", "userdata", "settings.json"));
+    assert.equal(plan.grokConfig, join(home, ".grok", "config.toml"));
+    assert.equal(plan.dlStateDir, join(home, ".local", "state", "directionallylocal"));
   });
 
   it("stops agents set up on this computer first; a sign-out that can't reach the service doesn't block", async () => {
@@ -200,6 +227,116 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await laptopUninstall(options({ io: io.io, yes: true, fetch: fakeFetch().fetch })), 0);
     assert.match(io.out(), /couldn't edit ~\/\.zshrc .*remove the "# Directionally Local \(dl\)" line and the PATH line after it yourself/);
     assert.ok(!existsSync(dlHome));
+  });
+
+  it("undoes dl setup, dl grok, dl t3 setup and the Claude Code hook, leaving nothing of dl's outside DL_HOME", async () => {
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+
+    const t3Path = join(home, ".t3", "userdata", "settings.json");
+    const originalT3 = {
+      theme: "dark",
+      customModels: [{ slug: "mine", name: "Mine" }],
+      providerInstances: { claude: { driver: "claudeAgent", enabled: true } },
+      providerModelPreferences: { claude: { hiddenModels: ["claude-haiku-4-5"] } },
+      defaultModelSelection: { instanceId: "claude", model: "claude-opus-5-5" },
+    };
+    write(t3Path, `${JSON.stringify(originalT3, null, 2)}\n`);
+    const t3Before = readFileSync(t3Path, "utf8");
+
+    const grokPath = join(home, ".grok", "config.toml");
+    const grokBefore = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\nbase_url = "https://api.x.ai/v1"\n\n[model.dl-mine]\nmodel = "mine"\nbase_url = "https://example.test/v1"\n`;
+    write(grokPath, grokBefore);
+
+    const claudePath = join(home, ".claude", "settings.json");
+    write(claudePath, `${JSON.stringify({ theme: "dark", permissions: { allow: ["Bash"] } }, null, 2)}\n`);
+    const claudeBefore = readFileSync(claudePath, "utf8");
+
+    const remotesFile = join(home, ".config", "autopilot", "remotes.json");
+    await saveRemote({ name: "work", url: "https://work.example.com", token: "aster_work", credentialId: "cred-work", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-01T00:00:00.000Z" }, remotesFile);
+    await saveRemote({ name: "box", url: "http://127.0.0.1:4096", token: "aster_box", credentialId: "cred-box", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-01T00:00:00.000Z", ssh: { target: "box" } }, remotesFile);
+
+    const stateDir = join(home, ".local", "state", "directionallylocal");
+    write(join(stateDir, "agent.json"), "{}");
+    write(join(stateDir, "model.json"), "{}");
+    write(join(stateDir, "proxy", "token"), "t");
+    write(join(stateDir, "proxy", "pid"), "1");
+    write(join(stateDir, "proxy", "log"), "");
+
+    // dl t3 setup
+    assert.equal(await t3SetupCommand([], capture().io, {
+      env,
+      readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      terminal: false,
+      platform: "linux",
+      pidAlive: () => false,
+      run: async () => ({ code: 1, stdout: "" }),
+      sleep: async () => undefined,
+      commandLine: async () => undefined,
+    }), 0);
+
+    // dl grok: a run that left dl's tables behind (no cleanup).
+    const grok = await setGrokModels(grokPath, { origin: "https://free.test", models: [{ id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash", contextWindow: 1000, maxOutputTokens: 100, vision: false }] }, { runId: "42" });
+    assert.ok(!("error" in grok));
+
+    // The Claude Code hook.
+    assert.equal(await installHook({ io: capture().io, file: claudePath, confirm: async () => true, now: () => new Date("2026-11-05T00:00:00Z") }), 0);
+
+    // dl's pieces are there.
+    assert.match(readFileSync(t3Path, "utf8"), /dl-claude/);
+    assert.ok(readFileSync(grokPath, "utf8").includes(DL_TABLE_MARKER));
+    assert.ok(existsSync(`${t3Path}.bak`));
+    assert.ok(existsSync(`${grokPath}.dl-backup`));
+    assert.match(readFileSync(claudePath, "utf8"), /dl claude-code hook notify/);
+    assert.match(readFileSync(remotesFile, "utf8"), /"box"/);
+
+    const before = snapshot(home);
+    assert.ok(Object.values(before).some((text) => text.includes("dl-claude")), "the snapshot has dl's pieces");
+
+    const io = capture();
+    const options = {
+      io: io.io,
+      env,
+      home,
+      platform: "linux" as const,
+      packageRoot: join(home, ".directionallylocal", "dl", "lib", "node_modules", "directionallylocal"),
+      installedWithNpm: false,
+      yes: true,
+      fetch: fakeFetch().fetch,
+      now: () => new Date("2026-11-05T00:00:00Z"),
+    };
+    assert.equal(await laptopUninstall(options), 0, io.err());
+
+    // (a) nothing of dl's left in any file.
+    for (const [file, text] of Object.entries(snapshot(home))) {
+      for (const needle of ["dl-claude", "managed by dl (dl grok)", "DL_GROK_API_KEY", "dl_sk_", "dl_ak_", "dl claude-code hook notify"]) {
+        assert.equal(text.includes(needle), false, `${file} still has ${needle}`);
+      }
+    }
+    // (b) T3 Code's settings are back exactly.
+    assert.equal(readFileSync(t3Path, "utf8"), t3Before);
+    // (c) Grok Build's config is back exactly, the person's unmarked dl-mine table included.
+    assert.equal(readFileSync(grokPath, "utf8"), grokBefore);
+    // (d) The person's remote stays; dl setup's is gone.
+    assert.ok(existsSync(remotesFile));
+    const remotes = JSON.parse(readFileSync(remotesFile, "utf8")) as { remotes: Array<{ name: string }>; default?: string };
+    assert.deepEqual(remotes.remotes.map((entry) => entry.name), ["work"]);
+    assert.equal(remotes.default, "work");
+    // (e) Claude Code's settings are back exactly.
+    assert.equal(readFileSync(claudePath, "utf8"), claudeBefore);
+    // (f) No backups or run registry left.
+    for (const file of Object.keys(snapshot(home))) assert.equal(basename(file).includes(".dl-backup"), false, file);
+    assert.equal(existsSync(`${t3Path}.bak`), false);
+    assert.equal(existsSync(`${grokPath}.dl-backup`), false);
+    assert.equal(existsSync(join(home, ".grok", ".dl-grok")), false);
+    assert.equal(existsSync(join(home, ".config", "directionallylocal")), false);
+    assert.equal(existsSync(join(home, ".local", "state", "directionallylocal")), false);
+
+    // Idempotent: a second run removes nothing and still succeeds.
+    const again = capture();
+    assert.equal(await laptopUninstall({ ...options, io: again.io }), 0, again.err());
   });
 
   it("from npm, says how to remove that copy", async () => {

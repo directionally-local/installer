@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +21,7 @@ import {
   grokConfigPath,
   mergeGrokConfig,
   modelTableId,
+  removeGrokSetupQuietly,
   setGrokModels,
   withoutDlModels,
   type GrokDeps,
@@ -403,5 +404,45 @@ describe("dl grok", () => {
     assert.equal(modelTableId({ id: "Acme/Weird Model" }), "dl-acme");
     assert.equal(modelTableId({ id: "My_Vendor/x" }), "dl-my-vendor");
     assert.equal(grokConfigPath({ HOME: "/home/alice" }), "/home/alice/.grok/config.toml");
+  });
+});
+
+describe("removeGrokSetupQuietly (dl uninstall)", () => {
+  it("restores the person's bytes, including an unmarked dl-mine table, and removes the backup and registry", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const person = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\nbase_url = "https://api.x.ai/v1"\n\n[model.dl-mine]\nmodel = "mine"\nbase_url = "https://example.test/v1"\n`;
+    await writeFile(path, person);
+    const run = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }, { runId: "1" });
+    if ("error" in run) assert.fail(run.error);
+    assert.notEqual(await readFile(path, "utf8"), person);
+    assert.ok(existsSync(`${path}${GROK_TABLES_BACKUP_SUFFIX}`));
+    assert.ok(existsSync(join(dir, ".dl-grok", "runs", "1")));
+
+    const result = await removeGrokSetupQuietly({ grokConfig: path });
+    assert.equal(result.problem, undefined);
+    assert.ok(result.removed > 0);
+    assert.equal(result.backupRemoved, true);
+    assert.equal(result.registryRemoved, true);
+    assert.equal(await readFile(path, "utf8"), person);
+    assert.equal(existsSync(`${path}${GROK_TABLES_BACKUP_SUFFIX}`), false);
+    assert.equal(existsSync(join(dir, ".dl-grok")), false);
+
+    assert.deepEqual(await removeGrokSetupQuietly({ grokConfig: path }), { removed: 0, fileRemoved: false, backupRemoved: false, registryRemoved: false });
+  });
+
+  it("deletes a config dl created, and is a no-op the second time", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const run = await setGrokModels(path, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null }, { runId: "1" });
+    if ("error" in run) assert.fail(run.error);
+    assert.ok(existsSync(path));
+
+    const result = await removeGrokSetupQuietly({ grokConfig: path });
+    assert.equal(result.fileRemoved, true);
+    assert.equal(existsSync(path), false);
+    assert.equal(existsSync(join(dir, ".dl-grok")), false);
+
+    assert.deepEqual(await removeGrokSetupQuietly({ grokConfig: path }), { removed: 0, fileRemoved: false, backupRemoved: false, registryRemoved: false });
   });
 });
