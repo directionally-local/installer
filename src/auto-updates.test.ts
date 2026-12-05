@@ -24,7 +24,7 @@ describe("automatic Node.js security updates", () => {
     assert.match(system.files.get(NODE_AUTO_UPDATES)?.content ?? "", /Origins-Pattern \{\s+"site=deb\.nodesource\.com";\s+\};/);
     assert.match(system.files.get(AUTO_UPGRADES)?.content ?? "", /\/\/ mine/, "an existing schedule is left alone");
     assert.ok(!system.ran.some((command) => command.startsWith("apt-get install") && command.includes("unattended-upgrades")), "unattended-upgrades is already installed");
-    assert.equal((await doctor(system)).find((check) => check.name === "security updates")?.ok, true);
+    assert.equal((await doctor(system, undefined, { env: {} })).find((check) => check.name === "security updates")?.ok, true);
   });
 
   it("installs and enables unattended-upgrades where they're missing", async () => {
@@ -41,7 +41,7 @@ describe("automatic Node.js security updates", () => {
     await install(system);
     assert.equal(system.files.has(NODE_AUTO_UPDATES), false);
     assert.ok(system.logs.some((line) => line.includes("isn't from NodeSource here, so it won't update itself")));
-    assert.equal((await doctor(system)).find((check) => check.name === "security updates")?.detail, "Node.js isn't included");
+    assert.equal((await doctor(system, undefined, { env: {} })).find((check) => check.name === "security updates")?.detail, "Node.js isn't included");
   });
 
   it("uninstall removes only its own addition", async () => {
