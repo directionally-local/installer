@@ -409,12 +409,12 @@ describe("removeT3SetupQuietly (dl uninstall)", () => {
     assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
     assert.ok(existsSync(`${h.path}.bak`));
 
-    assert.deepEqual(await removeT3SetupQuietly(h.deps()), { removed: true, backupRemoved: true });
+    assert.deepEqual(await removeT3SetupQuietly(h.deps()), { removed: true, backupRemoved: true, settingsPath: h.path });
     assert.equal(await readFile(h.path, "utf8"), before);
     assert.equal(existsSync(`${h.path}.bak`), false);
     await assert.rejects(readFile(h.statePath), { code: "ENOENT" });
 
-    assert.deepEqual(await removeT3SetupQuietly(h.deps()), { removed: false, backupRemoved: false });
+    assert.deepEqual(await removeT3SetupQuietly(h.deps()), { removed: false, backupRemoved: false, settingsPath: h.path });
   });
 
   it("keeps a .bak the person already had, and never overwrites it", async () => {
@@ -423,7 +423,7 @@ describe("removeT3SetupQuietly (dl uninstall)", () => {
     assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
     assert.equal(await readFile(`${h.path}.bak`, "utf8"), "the person's own backup\n");
 
-    assert.deepEqual(await removeT3SetupQuietly(h.deps()), { removed: true, backupRemoved: false });
+    assert.deepEqual(await removeT3SetupQuietly(h.deps()), { removed: true, backupRemoved: false, settingsPath: h.path });
     assert.equal(await readFile(`${h.path}.bak`, "utf8"), "the person's own backup\n");
   });
 
@@ -434,6 +434,163 @@ describe("removeT3SetupQuietly (dl uninstall)", () => {
     assert.equal(result.backupRemoved, false);
     assert.ok(result.problem);
     assert.equal(await readFile(h.path, "utf8"), "{ not json");
+  });
+
+  it("uses the settings file recorded in the state, so a custom T3CODE_HOME is undone without it", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    const base = join(h.home, "custom-t3");
+    const customPath = join(base, "userdata", "settings.json");
+    await mkdir(join(base, "userdata"), { recursive: true });
+    await writeFile(customPath, `${JSON.stringify({ theme: "dark" }, null, 2)}\n`);
+    assert.equal(await t3SetupCommand([], capture().io, h.deps({ env: { HOME: h.home, T3CODE_HOME: base } })), 0);
+    assert.equal((await json(h.statePath)).settings, customPath, "the state records where dl wrote");
+    assert.match(await readFile(customPath, "utf8"), /dl-claude/);
+
+    // Uninstall runs with no T3CODE_HOME; only the recorded path can find dl's instance.
+    const result = await removeT3SetupQuietly(h.deps({ env: { HOME: h.home } }));
+    assert.equal(result.problem, undefined, result.problem);
+    assert.equal(result.removed, true);
+    assert.deepEqual(await json(customPath), { theme: "dark" });
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" }, "the state goes only after the restore");
+  });
+
+  it("keeps the state file when the recorded settings file can't be restored", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    const base = join(h.home, "custom-t3");
+    const customPath = join(base, "userdata", "settings.json");
+    assert.equal(await t3SetupCommand([], capture().io, h.deps({ env: { HOME: h.home, T3CODE_HOME: base } })), 0);
+    await writeFile(customPath, "{ not json");
+    const result = await removeT3SetupQuietly(h.deps({ env: { HOME: h.home } }));
+    assert.ok(result.problem);
+    assert.equal(result.removed, false);
+    assert.ok(existsSync(h.statePath), "a later dl t3 remove needs the state");
+  });
+
+  it("leaves T3 Code alone and keeps the state and backup when its server is running", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    assert.ok(existsSync(`${h.path}.bak`));
+    await writeFile(join(h.home, ".t3", "userdata", "server-runtime.json"), JSON.stringify({ pid: 4242 }));
+
+    const result = await removeT3SetupQuietly(h.deps({
+      pidAlive: (pid) => pid === 4242,
+      run: async () => ({ code: 1, stdout: "" }),
+      commandLine: async () => "t3 serve --port 3773",
+    }));
+    assert.ok(result.problem);
+    assert.match(result.problem!, /T3 Code's server is running|kill 4242/);
+    assert.equal(result.removed, false);
+    assert.ok((await json(h.path)).providerInstances["dl-claude"], "settings untouched");
+    assert.ok(existsSync(h.statePath), "state kept");
+    assert.ok(existsSync(`${h.path}.bak`), "backup kept");
+  });
+
+  it("restores the backup when the settings file is gone, then removes the backup and the state", async () => {
+    const original = { theme: "dark", providerInstances: { claude: { driver: "claudeAgent", enabled: true } } };
+    const h = await fakeHome(original);
+    const before = await readFile(h.path, "utf8");
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    assert.ok(existsSync(`${h.path}.bak`));
+    // The settings file vanished, but dl's backup and the state are still there.
+    await rm(h.path, { force: true });
+
+    const result = await removeT3SetupQuietly(h.deps());
+    assert.equal(result.problem, undefined);
+    assert.equal(result.removed, false);
+    assert.equal(result.restoredBackup, true);
+    assert.equal(result.backupRemoved, true);
+    assert.equal(await readFile(h.path, "utf8"), before, "the person's original bytes are back");
+    assert.equal(existsSync(`${h.path}.bak`), false, "the backup is gone once restored");
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" }, "the change was undone, so the state goes");
+  });
+
+  it("keeps the state when the settings file and its backup are both gone", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    await rm(h.path, { force: true });
+    await rm(`${h.path}.bak`, { force: true });
+
+    const result = await removeT3SetupQuietly(h.deps());
+    assert.ok(result.problem, "dl can't confirm T3 Code is clean");
+    assert.equal(result.removed, false);
+    assert.ok(existsSync(h.statePath), "the state is left in place when the outcome is uncertain");
+  });
+
+  it("does not claim a backup (or write the state) when the first copy fails", async () => {
+    const original = { theme: "dark" };
+    const h = await fakeHome(original);
+    const copyFile = async () => {
+      const error = new Error("disk full") as NodeJS.ErrnoException;
+      error.code = "EIO";
+      throw error;
+    };
+    const { io, err } = capture();
+    assert.equal(await t3SetupCommand([], io, h.deps({ copyFile })), 1);
+    assert.match(err(), /couldn't back up/);
+    assert.deepEqual(await json(h.path), original, "settings unchanged");
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" }, "no state claiming a backup");
+    assert.equal(existsSync(`${h.path}.bak`), false);
+  });
+
+  it("leaves nothing applied when the settings write fails: no state, no .pending, no .bak", async () => {
+    const original = { theme: "dark" };
+    const h = await fakeHome(original);
+    const before = await readFile(h.path, "utf8");
+    // A directory where the atomic settings write's temp file goes makes writeFile fail, for root too.
+    await mkdir(`${h.path}.dl-${process.pid}.tmp`);
+
+    const { io, err } = capture();
+    assert.equal(await t3SetupCommand([], io, h.deps()), 1);
+    assert.match(err(), /couldn't write/);
+    assert.equal(await readFile(h.path, "utf8"), before, "settings unchanged");
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" }, "no state file");
+    assert.equal(existsSync(`${h.statePath}.pending`), false, "no .pending left");
+    assert.equal(existsSync(`${h.path}.bak`), false, "no orphan .bak");
+  });
+
+  it("rolls the settings back when the state rename fails: no state, no .pending, no .bak", async () => {
+    const original = { theme: "dark" };
+    const h = await fakeHome(original);
+    const before = await readFile(h.path, "utf8");
+
+    const { io, err } = capture();
+    const rename = async () => { throw new Error("rename failed"); };
+    assert.equal(await t3SetupCommand([], io, h.deps({ rename })), 1);
+    assert.match(err(), /rename failed/);
+    assert.equal(await readFile(h.path, "utf8"), before, "settings rolled back to their original bytes");
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" }, "no state file");
+    assert.equal(existsSync(`${h.statePath}.pending`), false, "no .pending left");
+    assert.equal(existsSync(`${h.path}.bak`), false, "no orphan .bak");
+  });
+
+  it("removes v1's dl-new instance and restores what it replaced", async () => {
+    const v1 = { driver: "claudeAgent", displayName: "dl.new", environment: [{ name: "ANTHROPIC_AUTH_TOKEN", value: KEY, sensitive: true }] };
+    const original = {
+      providerInstances: { "dl-new": v1, claude: { driver: "claudeAgent" } },
+      providerModelPreferences: { "dl-new": { hiddenModels: ["x"] } },
+      defaultModelSelection: { instanceId: "dl-new", model: "dl.new" },
+    };
+    const h = await fakeHome(original);
+    const result = await removeT3SetupQuietly(h.deps());
+    assert.equal(result.removed, true);
+    const after = await json(h.path);
+    assert.deepEqual(Object.keys(after.providerInstances), ["claude"]);
+    assert.equal(after.defaultModelSelection, undefined);
+    assert.equal(after.providerModelPreferences, undefined);
+  });
+
+  it("leaves a person's own dl-claude instance (not dl's shape) untouched", async () => {
+    const person = { driver: "claudeAgent", displayName: "my claude", enabled: true };
+    const original = {
+      providerInstances: { "dl-claude": person },
+      providerModelPreferences: { "dl-claude": { hiddenModels: ["x"] } },
+      defaultModelSelection: { instanceId: "dl-claude", model: "mine" },
+    };
+    const h = await fakeHome(original);
+    const result = await removeT3SetupQuietly(h.deps());
+    assert.equal(result.removed, false);
+    assert.ok(result.problem, "reported, not silently changed");
+    assert.deepEqual(await json(h.path), original);
   });
 });
 

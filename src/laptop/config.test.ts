@@ -6,7 +6,7 @@ import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   defaultRemoteName, loadRemotes, loadRemotesFile, normalizeServerUrl, recordLastUsed, removeRemote, removeSavedRemotes, renameRemote, resolveRemote, resolveTarget,
-  saveRemote, setDefaultRemote, type RemoteServer,
+  saveRemote, setDefaultRemote, writeRemotesBody, type RemoteServer,
 } from "./config.js";
 
 const roots: string[] = [];
@@ -115,6 +115,71 @@ describe("remote server config", () => {
     await writeFile(malformed, "{ not json");
     assert.equal(await removeSavedRemotes(() => true, malformed), undefined);
     assert.equal(await readFile(malformed, "utf8"), "{ not json");
+  });
+
+  it("keeps an entry it doesn't understand and unknown top-level keys when removing dl's", async () => {
+    const root = await mkdtemp(join(tmpdir(), "autopilot-remotes-"));
+    roots.push(root);
+    const path = join(root, "autopilot", "remotes.json");
+    await mkdir(join(root, "autopilot"), { recursive: true });
+    const weird = { name: "weird", custom: true }; // not a valid RemoteServer: loadRemotesFile would drop it
+    const dl = { ...remote("box"), ssh: { target: "box" }, managedBy: "dl-setup" as const };
+    await writeFile(path, JSON.stringify({ version: 1, theme: "dark", remotes: [dl, weird] }));
+
+    const result = await removeSavedRemotes((entry) => entry.name === "box", path);
+    assert.deepEqual(result?.removed.map((entry) => entry.name), ["box"]);
+    assert.equal(result?.fileRemoved, false, "not every raw entry matched, so the file stays");
+    const after = JSON.parse(await readFile(path, "utf8")) as { theme?: string; remotes?: unknown[] };
+    assert.equal(after.theme, "dark", "the unknown top-level key is preserved");
+    assert.deepEqual(after.remotes, [weird], "the entry the loader can't parse is preserved verbatim");
+  });
+
+  it("tolerates and preserves any managedBy value, not just dl-setup's", async () => {
+    const root = await mkdtemp(join(tmpdir(), "autopilot-remotes-"));
+    roots.push(root);
+    const path = join(root, "autopilot", "remotes.json");
+    await mkdir(join(root, "autopilot"), { recursive: true });
+    // Written by hand (raw JSON), as another tool might: a valid remote with a foreign stamp.
+    const keepMe = { ...remote("keep-me"), managedBy: "someone-else" };
+    await writeFile(path, JSON.stringify({ version: 1, remotes: [remote("box"), keepMe] }));
+
+    assert.deepEqual((await loadRemotesFile(path)).remotes.map((entry) => entry.name), ["box", "keep-me"], "a foreign managedBy is still a valid remote");
+
+    await saveRemote(remote("new"), path);
+    const written = JSON.parse(await readFile(path, "utf8")) as { remotes: Array<{ name: string; managedBy?: string }> };
+    const kept = written.remotes.find((entry) => entry.name === "keep-me");
+    assert.ok(kept, "the foreign-stamped entry survives a rewrite");
+    assert.equal(kept!.managedBy, "someone-else", "its managedBy is preserved verbatim");
+
+    await removeSavedRemotes((entry) => entry.name === "box", path);
+    assert.ok((await loadRemotesFile(path)).remotes.some((entry) => entry.name === "keep-me"), "removing another entry leaves it");
+  });
+
+  it("reports a write failure instead of throwing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "autopilot-remotes-"));
+    roots.push(root);
+    const path = join(root, "autopilot", "remotes.json");
+    await mkdir(join(root, "autopilot"), { recursive: true });
+    await writeFile(path, JSON.stringify({ version: 1, remotes: [remote("box"), remote("home")] }));
+    // A directory where the atomic write's temp file goes makes the write fail, for root as well.
+    await mkdir(`${path}.${process.pid}.tmp`);
+
+    const result = await removeSavedRemotes((entry) => entry.name === "box", path);
+    assert.ok(result?.problem, "the failure is returned as a problem");
+    assert.equal(result?.fileRemoved, false);
+    assert.match(await readFile(path, "utf8"), /"box"/, "the file is untouched");
+  });
+
+  it("removes the temp file when the atomic rename fails, so no token-bearing file is left", async () => {
+    const root = await mkdtemp(join(tmpdir(), "autopilot-remotes-"));
+    roots.push(root);
+    const path = join(root, "autopilot", "remotes.json");
+    const temp = `${path}.${process.pid}.tmp`;
+    await assert.rejects(
+      () => writeRemotesBody({ version: 1, remotes: [remote("box")] }, path, async () => { throw new Error("rename failed"); }),
+      /rename failed/,
+    );
+    assert.equal(existsSync(temp), false, "the temp file is cleaned up");
   });
 
   it("asks for --server or dl use when several are set up and none is the default", async () => {

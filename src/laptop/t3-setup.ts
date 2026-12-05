@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { constants as fsConstants, existsSync } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL } from "./claude.js";
 import { browserSignIn, dlKeyPath, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
 import { freeTierModels } from "./opencode.js";
@@ -36,7 +36,7 @@ export const DL_CLAUDE_INSTANCE = "dl-claude";
 export const DL_CLAUDE_DISPLAY_NAME = "dl claude";
 export const DL_CLAUDE_ACCENT = "#E2591B";
 /** The instance v1 of dl t3 setup wrote; replaced by dl-claude. */
-const V1_INSTANCE = "dl-new";
+export const V1_INSTANCE = "dl-new";
 const V1_DISPLAY_NAME = "dl.new";
 /** The desktop app's name (macOS). */
 export const T3_APP = "T3 Code";
@@ -113,6 +113,10 @@ export interface T3SetupDeps {
   t3?: (args: string[], io: T3SetupIO) => Promise<number>;
   /** A pid's command line, for the restart command; /proc/PID/cmdline unless replaced. */
   commandLine?: (pid: number) => Promise<string | undefined>;
+  /** Copies a file (the first-change backup); copyFile unless replaced. */
+  copyFile?: typeof copyFile;
+  /** Renames a file (the state file's pending write); node:fs/promises rename unless replaced. */
+  rename?: typeof rename;
 }
 
 /** T3 Code's settings file: $T3CODE_HOME/userdata/settings.json, else ~/.t3/userdata/settings.json. */
@@ -194,7 +198,13 @@ export interface T3SetupState {
 const saved = (settings: Record<string, unknown>, key: string): Saved =>
   Object.hasOwn(settings, key) ? { present: true, value: settings[key] } : { present: false };
 
-function isV1Instance(instance: unknown): boolean {
+/** Whether `instance` is dl claude's own provider instance (not just any instance with its id). */
+export function isDlClaudeInstance(instance: unknown): boolean {
+  return isObject(instance) && instance.driver === "claudeAgent" && instance.displayName === DL_CLAUDE_DISPLAY_NAME;
+}
+
+/** Whether `instance` is the one v1 of dl t3 setup wrote (dl-new). */
+export function isV1Instance(instance: unknown): boolean {
   return isObject(instance) && instance.driver === "claudeAgent" && instance.displayName === V1_DISPLAY_NAME;
 }
 
@@ -250,30 +260,47 @@ export function applyRemove(settings: Record<string, unknown>, state?: T3SetupSt
   const next: Record<string, unknown> = { ...settings };
   let changed = false;
 
-  if (isObject(settings.providerInstances) && Object.hasOwn(settings.providerInstances, DL_CLAUDE_INSTANCE)) {
-    const instances = { ...settings.providerInstances };
-    delete instances[DL_CLAUDE_INSTANCE];
-    if (Object.keys(instances).length === 0 && !state?.providerInstances.present) delete next.providerInstances;
-    else next.providerInstances = instances;
+  const instances = isObject(settings.providerInstances) ? settings.providerInstances : undefined;
+  // Only dl's own shape counts: a person's instance that happens to use the id stays.
+  const hasCurrent = isDlClaudeInstance(instances?.[DL_CLAUDE_INSTANCE]);
+  const hasV1 = isV1Instance(instances?.[V1_INSTANCE]);
+
+  if (instances && (hasCurrent || hasV1)) {
+    const rest = { ...instances };
+    if (hasCurrent) delete rest[DL_CLAUDE_INSTANCE];
+    if (hasV1) delete rest[V1_INSTANCE];
+    if (Object.keys(rest).length === 0 && !state?.providerInstances.present) delete next.providerInstances;
+    else next.providerInstances = rest;
     changed = true;
   }
 
   const prefs = settings.providerModelPreferences;
-  if (isObject(prefs) && Object.hasOwn(prefs, DL_CLAUDE_INSTANCE)) {
+  if (isObject(prefs)) {
     const rest = { ...prefs };
-    delete rest[DL_CLAUDE_INSTANCE];
-    const before = state?.providerModelPreferences;
-    const beforeOurs = before?.present && isObject(before.value) ? before.value[DL_CLAUDE_INSTANCE] : undefined;
-    if (beforeOurs !== undefined) rest[DL_CLAUDE_INSTANCE] = beforeOurs;
-    if (Object.keys(rest).length > 0) next.providerModelPreferences = rest;
-    else if (before?.present && before.value === null) next.providerModelPreferences = null;
-    else if (before?.present) next.providerModelPreferences = rest;
-    else delete next.providerModelPreferences;
-    changed = true;
+    let prefsChanged = false;
+    if (hasCurrent && Object.hasOwn(prefs, DL_CLAUDE_INSTANCE)) {
+      delete rest[DL_CLAUDE_INSTANCE];
+      const before = state?.providerModelPreferences;
+      const beforeOurs = before?.present && isObject(before.value) ? before.value[DL_CLAUDE_INSTANCE] : undefined;
+      if (beforeOurs !== undefined) rest[DL_CLAUDE_INSTANCE] = beforeOurs;
+      prefsChanged = true;
+    }
+    if (hasV1 && Object.hasOwn(prefs, V1_INSTANCE)) {
+      delete rest[V1_INSTANCE];
+      prefsChanged = true;
+    }
+    if (prefsChanged) {
+      const before = state?.providerModelPreferences;
+      if (Object.keys(rest).length > 0) next.providerModelPreferences = rest;
+      else if (before?.present && before.value === null) next.providerModelPreferences = null;
+      else if (before?.present) next.providerModelPreferences = rest;
+      else delete next.providerModelPreferences;
+      changed = true;
+    }
   }
 
   const selection = settings.defaultModelSelection;
-  if (isObject(selection) && selection.instanceId === DL_CLAUDE_INSTANCE) {
+  if (isObject(selection) && ((hasCurrent && selection.instanceId === DL_CLAUDE_INSTANCE) || (hasV1 && selection.instanceId === V1_INSTANCE))) {
     const before = state?.defaultModelSelection;
     if (before?.present) next.defaultModelSelection = before.value;
     else delete next.defaultModelSelection;
@@ -320,7 +347,7 @@ async function readSettings(path: string): Promise<{ settings: Record<string, un
     return { problem: `providerInstances in ${path} isn't an object, so dl left it alone.` };
   }
   const current = isObject(parsed.providerInstances) ? parsed.providerInstances[DL_CLAUDE_INSTANCE] : undefined;
-  if (current !== undefined && !(isObject(current) && current.driver === "claudeAgent")) {
+  if (current !== undefined && !isDlClaudeInstance(current)) {
     return { problem: `providerInstances.${DL_CLAUDE_INSTANCE} in ${path} isn't dl's, so dl left it alone.` };
   }
   return { settings: parsed, exists: true };
@@ -332,6 +359,17 @@ async function writeAtomic(path: string, text: string, dirMode?: number): Promis
   const temp = `${path}.dl-${process.pid}.tmp`;
   await writeFile(temp, text, { mode: 0o600 });
   await rename(temp, path);
+}
+
+/** Copies `path` to `<path>.bak` once (COPYFILE_EXCL); `created` is true only when this call made it. */
+async function backupOnce(path: string, copy: typeof copyFile): Promise<{ created: boolean } | { problem: string }> {
+  try {
+    await copy(path, `${path}.bak`, fsConstants.COPYFILE_EXCL);
+    return { created: true };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return { created: false };
+    return { problem: `couldn't back up ${path}: ${(error as Error).message}` };
+  }
 }
 
 /** Writes settings atomically, keeping one backup of an existing file; an error message or undefined. */
@@ -349,9 +387,9 @@ async function writeSettings(path: string, settings: Record<string, unknown>, ba
   }
 }
 
-async function readState(path: string): Promise<T3SetupState | undefined> {
+function parseState(text: string): T3SetupState | undefined {
   try {
-    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    const value: unknown = JSON.parse(text);
     if (!isObject(value) || value.version !== 1) return undefined;
     const ok = (s: unknown) => isObject(s) && typeof s.present === "boolean";
     if (!ok(value.providerInstances) || !ok(value.providerModelPreferences) || !ok(value.defaultModelSelection)) return undefined;
@@ -359,6 +397,25 @@ async function readState(path: string): Promise<T3SetupState | undefined> {
   } catch {
     return undefined;
   }
+}
+
+async function readState(path: string): Promise<T3SetupState | undefined> {
+  try {
+    return parseState(await readFile(path, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The state file, and whether it exists at all (a malformed one is `exists: true, state: undefined`). */
+async function readStateFile(path: string): Promise<{ exists: boolean; state?: T3SetupState }> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch {
+    return { exists: false };
+  }
+  return { exists: true, state: parseState(text) };
 }
 
 function pidAlive(pid: number): boolean {
@@ -408,6 +465,8 @@ interface Resolved {
   sleep: (ms: number) => Promise<void>;
   detectTimeoutMs: number;
   commandLine: (pid: number) => Promise<string | undefined>;
+  copyFile: typeof copyFile;
+  rename: typeof rename;
 }
 
 function resolve(deps: T3SetupDeps): Resolved {
@@ -422,6 +481,8 @@ function resolve(deps: T3SetupDeps): Resolved {
     sleep: deps.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
     detectTimeoutMs: deps.detectTimeoutMs ?? DETECT_TIMEOUT_MS,
     commandLine: deps.commandLine ?? ((deps.platform ?? process.platform) === "darwin" ? psCommandLine(deps.run ?? run) : procCommandLine),
+    copyFile: deps.copyFile ?? copyFile,
+    rename: deps.rename ?? rename,
   };
 }
 
@@ -489,6 +550,14 @@ async function withT3Stopped(io: T3SetupIO, r: Resolved, command: string, write:
   if (!app && pid === undefined) return await write();
 
   if (!app && pid !== undefined) {
+    if (command === "dl uninstall") {
+      // Uninstall removes dl, so "kill && dl uninstall && start" would be unusable.
+      io.err(
+        `T3 Code's server is running (pid ${pid}) and keeps ${r.path} in memory, so dl didn't change it.\n` +
+          `Quit T3 Code (Cmd+Q) and run dl uninstall again to finish; dl is left installed until it succeeds.\n`,
+      );
+      return 1;
+    }
     const start = (await r.commandLine(pid)) ?? "t3 serve";
     io.err(
       `T3 Code's server is running (pid ${pid}) and keeps ${r.path} in memory, so dl didn't change it.\n` +
@@ -588,17 +657,55 @@ export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3Setu
     const result = applySetup(now.settings, { ...input, previous: await readState(r.statePath) });
     if (!result.changed) return 0;
     fresh = result.fresh;
-    if (result.state) result.state.backupCreated = now.exists && !existsSync(`${r.path}.bak`);
-    try {
-      if (result.state) await writeAtomic(r.statePath, `${JSON.stringify(result.state, null, 2)}\n`, 0o700);
-    } catch (error) {
-      io.err(`couldn't write ${r.statePath}: ${(error as Error).message}\n`);
-      return 1;
+    // Back up first, and record only what actually happened: a failed copy must not leave a
+    // state file claiming dl created a .bak it didn't (uninstall would delete the person's).
+    let backupCreated = false;
+    if (now.exists) {
+      const backup = await backupOnce(r.path, r.copyFile);
+      if ("problem" in backup) {
+        io.err(`${backup.problem}\n`);
+        return 1;
+      }
+      backupCreated = backup.created;
     }
-    const problem = await writeSettings(r.path, result.next, now.exists);
+    if (result.state) result.state.backupCreated = backupCreated;
+    const removeBackup = async () => {
+      if (backupCreated) await rm(`${r.path}.bak`, { force: true }).catch(() => undefined);
+    };
+    // Write the state to a .pending file first, then the settings, then rename the state into
+    // place. A failure at any step leaves nothing applied: no state, no orphan .pending or .bak.
+    const pendingPath = `${r.statePath}.pending`;
+    if (result.state) {
+      try {
+        await writeAtomic(pendingPath, `${JSON.stringify(result.state, null, 2)}\n`, 0o700);
+      } catch (error) {
+        io.err(`couldn't write ${pendingPath}: ${(error as Error).message}\n`);
+        await removeBackup();
+        return 1;
+      }
+    }
+    const problem = await writeSettings(r.path, result.next, false);
     if (problem) {
       io.err(`${problem}\n`);
+      if (result.state) await rm(pendingPath, { force: true }).catch(() => undefined);
+      await removeBackup();
       return 1;
+    }
+    if (result.state) {
+      try {
+        await r.rename(pendingPath, r.statePath);
+      } catch (error) {
+        io.err(`couldn't write ${r.statePath}: ${(error as Error).message}\n`);
+        await rm(pendingPath, { force: true }).catch(() => undefined);
+        // Roll the settings back so nothing is applied.
+        if (now.exists && backupCreated) {
+          await r.copyFile(`${r.path}.bak`, r.path).catch(() => undefined);
+        } else if (!now.exists) {
+          await rm(r.path, { force: true }).catch(() => undefined);
+        }
+        await removeBackup();
+        return 1;
+      }
     }
     return 0;
   });
@@ -647,31 +754,127 @@ export async function t3RemoveCommand(args: string[], io: T3SetupIO, deps: T3Set
   return 0;
 }
 
+/** A recorded settings path is usable only when it looks like a T3 Code settings file. */
+function recordedSettingsPath(state: T3SetupState | undefined): string | undefined {
+  const settings = state?.settings;
+  if (typeof settings !== "string" || !isAbsolute(settings)) return undefined;
+  if (basename(settings) !== "settings.json") return undefined;
+  if (basename(dirname(settings)) !== "userdata") return undefined;
+  return settings;
+}
+
 /**
  * Takes dl claude out of T3 Code without a word (`dl uninstall`): puts back what dl t3 setup
  * replaced (t3-setup.json), writes only when dl's entry is there, removes the first-change
  * backup only when dl recorded creating it, and drops the state file. Never throws.
+ *
+ * The state file names the settings file dl wrote (a custom T3CODE_HOME included), so it is
+ * preferred over the environment. T3 Code's server keeps the file in memory, so the write runs
+ * with T3 Code stopped; if it can't be stopped, nothing is written and the state and backup stay.
  */
 export async function removeT3SetupQuietly(
-  deps: Pick<T3SetupDeps, "env" | "t3Settings" | "statePath"> = {},
-): Promise<{ removed: boolean; backupRemoved: boolean; problem?: string }> {
+  deps: Pick<T3SetupDeps, "env" | "t3Settings" | "statePath" | "platform" | "pidAlive" | "run" | "sleep" | "commandLine" | "detectTimeoutMs" | "copyFile"> = {},
+): Promise<{ removed: boolean; backupRemoved: boolean; settingsPath: string; restoredBackup?: boolean; problem?: string }> {
   const r = resolve(deps);
-  const first = await readSettings(r.path);
-  if ("problem" in first) return { removed: false, backupRemoved: false, problem: first.problem };
-  const state = await readState(r.statePath);
-  const result = applyRemove(first.settings, state);
-  if (!result.changed) {
-    await rm(r.statePath, { force: true }).catch(() => undefined);
-    return { removed: false, backupRemoved: false };
+  const recorded = await readStateFile(r.statePath);
+  let chosenPath = r.path;
+  if (recorded.exists) {
+    const settings = recordedSettingsPath(recorded.state);
+    if (settings === undefined) {
+      return {
+        removed: false,
+        backupRemoved: false,
+        settingsPath: chosenPath,
+        problem: `${r.statePath} doesn't say where dl wrote T3 Code's settings, so dl left it alone. Remove providerInstances.${DL_CLAUDE_INSTANCE} from T3 Code's settings by hand.`,
+      };
+    }
+    chosenPath = settings;
   }
-  const problem = await writeSettings(r.path, result.next, false);
-  if (problem) return { removed: false, backupRemoved: false, problem };
+  const state = recorded.state;
+
+  const first = await readSettings(chosenPath);
+  if ("problem" in first) return { removed: false, backupRemoved: false, settingsPath: chosenPath, problem: first.problem };
+  if (!applyRemove(first.settings, state).changed) {
+    if (first.exists) {
+      // Confirmed clean: nothing of dl's is there, so the state file has nothing left to undo.
+      await rm(r.statePath, { force: true }).catch(() => undefined);
+      return { removed: false, backupRemoved: false, settingsPath: chosenPath };
+    }
+    // Absent is not confirmed clean: dl's first-change backup may still hold the person's file.
+    const backupPath = `${chosenPath}.bak`;
+    try {
+      await r.copyFile(backupPath, chosenPath, fsConstants.COPYFILE_EXCL);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") {
+        // Something appeared meanwhile: clean only if it has no dl content.
+        const again = await readSettings(chosenPath);
+        if (!("problem" in again) && !applyRemove(again.settings, state).changed) {
+          await rm(r.statePath, { force: true }).catch(() => undefined);
+          return { removed: false, backupRemoved: false, settingsPath: chosenPath };
+        }
+        return {
+          removed: false,
+          backupRemoved: false,
+          settingsPath: chosenPath,
+          problem: `${chosenPath} appeared while dl was restoring it, and dl can't confirm T3 Code is clean; left ${r.statePath} in place.`,
+        };
+      }
+      if (code === "ENOENT") {
+        return {
+          removed: false,
+          backupRemoved: false,
+          settingsPath: chosenPath,
+          problem: `dl can't confirm T3 Code is clean: ${chosenPath} is gone and there's no backup to restore; left ${r.statePath} in place.`,
+        };
+      }
+      return {
+        removed: false,
+        backupRemoved: false,
+        settingsPath: chosenPath,
+        problem: `couldn't restore ${chosenPath} from ${backupPath}: ${(error as Error).message}; left ${r.statePath} in place.`,
+      };
+    }
+    // Restored: the target now holds those exact bytes, so dl's backup is no longer needed.
+    const backupRemoved = state?.backupCreated === true
+      && (await rm(backupPath, { force: true }).then(() => true, () => false));
+    await rm(r.statePath, { force: true }).catch(() => undefined);
+    return { removed: false, backupRemoved, settingsPath: chosenPath, restoredBackup: true };
+  }
+
+  let instruction = "";
+  let innerProblem: string | undefined;
+  let wrote = false;
+  const quietIo: T3SetupIO = { out: () => {}, err: (text) => { instruction += text; } };
+  const code = await withT3Stopped(quietIo, { ...r, path: chosenPath }, "dl uninstall", async () => {
+    // Read again: T3 Code may have written the file as it quit.
+    const now = await readSettings(chosenPath);
+    if ("problem" in now) {
+      innerProblem = now.problem;
+      return 1;
+    }
+    const result = applyRemove(now.settings, state);
+    if (!result.changed) return 0;
+    const problem = await writeSettings(chosenPath, result.next, false);
+    if (problem) {
+      innerProblem = problem;
+      return 1;
+    }
+    wrote = true;
+    return 0;
+  });
+  if (code !== 0) {
+    const problem = [innerProblem, instruction.trim()].filter(Boolean).join(" ")
+      || `couldn't remove dl claude from T3 Code (${chosenPath})`;
+    return { removed: false, backupRemoved: false, settingsPath: chosenPath, problem };
+  }
+
   let backupRemoved = false;
-  if (state?.backupCreated === true) {
-    backupRemoved = await rm(`${r.path}.bak`, { force: true }).then(() => true, () => false);
+  if (wrote && state?.backupCreated === true) {
+    backupRemoved = await rm(`${chosenPath}.bak`, { force: true }).then(() => true, () => false);
   }
   await rm(r.statePath, { force: true }).catch(() => undefined);
-  return { removed: true, backupRemoved };
+  return { removed: wrote, backupRemoved, settingsPath: chosenPath };
 }
 
 /** Whether the T3 Code desktop app is installed (macOS); `open -Ra` finds it without launching it. */

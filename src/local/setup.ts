@@ -92,6 +92,13 @@ interface Context {
   sleep: (ms: number) => Promise<void>;
 }
 
+/** The remotes file for an injected home/env, so a test's home never reads the real user's config. */
+function remotesFileFor(home: string, env: NodeJS.ProcessEnv | undefined): string {
+  if (env?.AUTOPILOT_REMOTES_FILE) return env.AUTOPILOT_REMOTES_FILE;
+  const configHome = env?.XDG_CONFIG_HOME?.trim() || join(home, ".config");
+  return join(configHome, "autopilot", "remotes.json");
+}
+
 /** Stops on a platform the local setup can't run on (Windows), before any command runs. */
 export function assertLocalSupported(platform: NodeJS.Platform = process.platform): void {
   const unsupported = localUnsupported(platform);
@@ -99,7 +106,7 @@ export function assertLocalSupported(platform: NodeJS.Platform = process.platfor
 }
 
 function context(options: LocalOptions, logName?: string): Context & { rawPlatform: NodeJS.Platform } {
-  const home = options.home ?? homedir();
+  const home = options.home ?? (options.env?.HOME?.trim() || homedir());
   const rawPlatform = options.platform ?? process.platform;
   // Callers refuse unsupported platforms first (assertLocalSupported); this only keeps types simple.
   const platform = supportedPlatform(rawPlatform) ?? "linux";
@@ -371,7 +378,12 @@ export async function uninstallFromThisComputer(input: UninstallInput): Promise<
     await system.remove(paths.current);
     await system.remove(paths.releases);
     await system.remove(paths.state);
-    await (input.forgetRemote ?? ((name: string) => removeRemote(name)))(PAIRED_NAME).catch(() => false);
+    const forget = input.forgetRemote ?? ((name: string) => {
+      // An injected home/env must never fall back to the real user's config.
+      if (input.home === undefined && input.env === undefined) return removeRemote(name);
+      return removeRemote(name, remotesFileFor(ctx.home, input.env));
+    });
+    await forget(PAIRED_NAME).catch(() => false);
     return input.purge ? undefined : `kept keys and data in ${tilde(paths.root, ctx.home)}`;
   });
 

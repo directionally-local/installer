@@ -144,7 +144,7 @@ describe("dl setup on a laptop", () => {
     assert.deepEqual((await loadSettings(join(root, "config.json"))).placeModels, { box: "deepseek-v4-pro" });
 
     const expected: RemoteServer = {
-      name: "box", url: "http://127.0.0.1:4096", token: TOKEN, credentialId: "cred-1", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-28T09:00:00.000Z", ssh: { target: "box" },
+      name: "box", url: "http://127.0.0.1:4096", token: TOKEN, credentialId: "cred-1", expiresAt: "2027-01-01T00:00:00.000Z", addedAt: "2026-10-28T09:00:00.000Z", ssh: { target: "box" }, managedBy: "dl-setup",
     };
     assert.deepEqual(remote, expected);
     assert.deepEqual(await loadRemotes(join(root, "remotes.json")), [expected]);
@@ -343,7 +343,7 @@ describe("dl setup on a laptop", () => {
     assert.deepEqual(await setupWizard(run.deps), local);
     assert.deepEqual(fake.installs, [undefined], "installed without keys");
     assert.deepEqual(fake.configured, [{ provider: { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com", apiKey: DEEPSEEK.apiKey, apiKeyEnv: "DEEPSEEK_API_KEY" }, githubToken: GH }]);
-    assert.deepEqual(await loadRemotes(join(root, "remotes.json")), [local]);
+    assert.deepEqual(await loadRemotes(join(root, "remotes.json")), [{ ...local, managedBy: "dl-setup" }], "dl setup stamps its own place");
     const events = run.ui.events;
     assert.ok(events.includes("line done Provider | DeepSeek · deepseek-v4-pro · key stays on this computer"), events.join("\n"));
     assert.ok(run.prompter.asked.includes("Use your GitHub CLI login (sinameraji)? It stays on this computer."), run.prompter.asked.join("\n"));
@@ -379,7 +379,7 @@ describe("dl setup on a laptop", () => {
     await setupWizard(again.deps);
     assert.deepEqual(again.connects, [{}], "the picker is shown again");
     assert.deepEqual(again.sessions, [local]);
-    assert.deepEqual(await loadRemotes(join(root, "remotes.json")), [local]);
+    assert.deepEqual(await loadRemotes(join(root, "remotes.json")), [{ ...local, managedBy: "dl-setup" }]);
   });
 
   it("without a session to open (no terminal), ends on the Ready line and what to type", async () => {
