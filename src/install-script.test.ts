@@ -512,6 +512,38 @@ describe("install.sh on a laptop", () => {
     assert.match(result.stdout, /Then run: \. ~\/\.profile && dl\n {2}dl signs you in at dl\.new, then opens your own coding agent \(Claude Code, OpenCode, Cursor…\) on your plan\.\n$/);
   });
 
+  it("only ever adds the PATH line to a startup file: no provider or dl keys", () => {
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    const candidates = [".zshrc", ".bashrc", ".bash_profile", ".profile", join(".config", "fish", "conf.d", "directionallylocal.fish")];
+    const forbidden = ["ANTHROPIC_", "OPENAI_", "DL_API_KEY", "dl_ak_", "export ANTHROPIC", "set -gx ANTHROPIC", "set -gx OPENAI"];
+    for (const rel of candidates) {
+      const text = result.read(join(result.home, rel));
+      if (text === undefined) continue;
+      for (const needle of forbidden) assert.ok(!text.includes(needle), `${rel} must not contain ${needle}`);
+      const lines = text.split("\n").filter((line) => line.trim() !== "");
+      assert.equal(lines.length, 2, `${rel}: only the marker and one PATH line`);
+      assert.equal(lines[0], "# Directionally Local (dl)", `${rel}: the marker first`);
+      assert.match(lines[1]!, /^(export PATH=".*\.directionallylocal\/bin:\$PATH"|set -gx PATH ".*\.directionallylocal\/bin" \$PATH)$/, `${rel}: one PATH line`);
+    }
+    // The sandbox home starts empty, so the only startup file is the one install.sh made.
+    assert.equal(result.read(join(result.home, ".zshrc")), `\n# Directionally Local (dl)\nexport PATH="${join(result.home, ".directionallylocal", "bin")}:$PATH"\n`);
+  });
+
+  it("for sh, writes the one marker+PATH pair into ~/.profile", () => {
+    const result = run({ os: "Linux", shell: "/bin/sh" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.read(join(result.home, ".profile")), `\n# Directionally Local (dl)\nexport PATH="${join(result.home, ".directionallylocal", "bin")}:$PATH"\n`);
+    assert.ok(!existsSync(join(result.home, ".zshrc")), "sh reads .profile, not .zshrc");
+  });
+
+  it("honours a valid ZDOTDIR: writes .zshrc there, not in $HOME", () => {
+    const result = run({ envIn: (root) => ({ ZDOTDIR: join(root, "zdot") }), home: (home) => mkdirSync(join(home, "..", "zdot"), { recursive: true }) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.read(join(result.dir, "zdot", ".zshrc")), `\n# Directionally Local (dl)\nexport PATH="${join(result.home, ".directionallylocal", "bin")}:$PATH"\n`);
+    assert.ok(!existsSync(join(result.home, ".zshrc")), "ZDOTDIR moves .zshrc out of $HOME");
+  });
+
   it("passes on dl's exit code, after the reminder", () => {
     const result = run({ terminal: true, dlExit: 3 });
     assert.equal(result.status, 3);
