@@ -61,16 +61,16 @@ function findLine(text: string, needle: string): number | undefined {
   return undefined;
 }
 
-const CODEX_TAIL =
+export const CODEX_TAIL =
   "then use dl codex — it sets the provider for one run and leaves ~/.codex/config.toml alone. Keep them only if you want plain codex on dl, where just the DeepSeek model works.";
 
 function codexBaseUrlFix(id: string | undefined, start: number, end: number): string {
-  if (id === undefined || start === end) return `delete this line, ${CODEX_TAIL}`;
-  return `delete this line and the [model_providers.${id}] table (lines ${start}-${end}), ${CODEX_TAIL}`;
+  if (id === undefined || start === end) return "delete this line";
+  return `delete the [model_providers.${id}] table (lines ${start}-${end})`;
 }
 
-function codexModelProviderFix(id: string, start: number, end: number): string {
-  return `delete this line (and the [model_providers.${id}] table, lines ${start}-${end}), ${CODEX_TAIL}`;
+function codexModelProviderFix(line: number): string {
+  return `delete the model_provider line (line ${line})`;
 }
 
 /**
@@ -156,13 +156,12 @@ export function codexFindings(text: string, file: string): LeftoverFinding[] {
 
   const findings = [...baseUrlFindings];
   for (const hit of modelProviderHits) {
-    const range = dlProviders.get(hit.id);
-    if (!range) continue;
+    if (!dlProviders.has(hit.id)) continue;
     findings.push({
       source: "codex",
       what: `model_provider = "${hit.id}"`,
       where: `${file}:${hit.line}`,
-      fix: codexModelProviderFix(hit.id, range.start, range.end),
+      fix: codexModelProviderFix(hit.line),
       breaks: true,
     });
   }
@@ -262,7 +261,7 @@ function shellEnvFindings(env: Env): LeftoverFinding[] {
     const launchctl = names.map((name) => `launchctl unsetenv ${name}`).join("; ");
     findings.push({
       source: "shell",
-      what: `${names.join(", ")} set to dl`,
+      what: "set to dl",
       where: `environment: ${names.join(", ")}`,
       fix: `unset ${names.join(" ")} in this shell and delete their export lines from your shell profile; if they were set with launchctl, run ${launchctl}. dl claude sets them only for its own runs.`,
       breaks: true,
@@ -271,7 +270,7 @@ function shellEnvFindings(env: Env): LeftoverFinding[] {
   if (env.DL_API_KEY !== undefined && env.DL_API_KEY !== "") {
     findings.push({
       source: "shell",
-      what: "DL_API_KEY",
+      what: "set",
       where: "environment: DL_API_KEY",
       fix: "if you exported it by hand for another tool, unset DL_API_KEY (and launchctl unsetenv DL_API_KEY); dl codex and dl claude set it only for their own runs.",
       breaks: false,
