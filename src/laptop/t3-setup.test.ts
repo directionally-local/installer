@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import {
   RESTART_NOTICE,
   bundleOf,
   T3_BUNDLED_CLAUDE_SLUGS,
+  removeT3SetupQuietly,
   t3OpenCommand,
   t3RemoveCommand,
   t3SetupCommand,
@@ -118,6 +119,7 @@ describe("dl t3 setup", () => {
       providerInstances: { present: false },
       providerModelPreferences: { present: false },
       defaultModelSelection: { present: false },
+      backupCreated: false,
     });
     assert.ok(out().trimEnd().endsWith(DONE_LINE));
     assert.equal(DONE_LINE, "Done. Open T3 Code: new threads start on dl claude · DeepSeek V4.1 Flash.");
@@ -390,6 +392,48 @@ describe("dl t3 setup", () => {
     assert.equal(await main(["t3", "remove"], io, options), 0);
     assert.equal(await main(["t3", "serve", "--port", "3773"], io, options), 0);
     assert.deepEqual(seen, ["setup ", "remove ", "t3 serve --port 3773"]);
+  });
+});
+
+describe("removeT3SetupQuietly (dl uninstall)", () => {
+  it("restores the file exactly, removes dl's backup and the state file, and is a no-op the second time", async () => {
+    const original = {
+      theme: "dark",
+      providerInstances: { claude: { driver: "claudeAgent", enabled: true } },
+      providerModelPreferences: { claude: { hiddenModels: ["claude-haiku-4-5"] } },
+      defaultModelSelection: { instanceId: "claude", model: "claude-opus-5-5" },
+      customModels: [{ slug: "mine", name: "Mine" }],
+    };
+    const h = await fakeHome(`${JSON.stringify(original, null, 2)}\n`);
+    const before = await readFile(h.path, "utf8");
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    assert.ok(existsSync(`${h.path}.bak`));
+
+    assert.deepEqual(await removeT3SetupQuietly(h.deps()), { removed: true, backupRemoved: true });
+    assert.equal(await readFile(h.path, "utf8"), before);
+    assert.equal(existsSync(`${h.path}.bak`), false);
+    await assert.rejects(readFile(h.statePath), { code: "ENOENT" });
+
+    assert.deepEqual(await removeT3SetupQuietly(h.deps()), { removed: false, backupRemoved: false });
+  });
+
+  it("keeps a .bak the person already had, and never overwrites it", async () => {
+    const h = await fakeHome({ theme: "dark" });
+    await writeFile(`${h.path}.bak`, "the person's own backup\n");
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    assert.equal(await readFile(`${h.path}.bak`, "utf8"), "the person's own backup\n");
+
+    assert.deepEqual(await removeT3SetupQuietly(h.deps()), { removed: true, backupRemoved: false });
+    assert.equal(await readFile(`${h.path}.bak`, "utf8"), "the person's own backup\n");
+  });
+
+  it("leaves malformed settings alone and reports it, never throwing", async () => {
+    const h = await fakeHome("{ not json");
+    const result = await removeT3SetupQuietly(h.deps());
+    assert.equal(result.removed, false);
+    assert.equal(result.backupRemoved, false);
+    assert.ok(result.problem);
+    assert.equal(await readFile(h.path, "utf8"), "{ not json");
   });
 });
 
