@@ -264,9 +264,15 @@ describe("chat completions", () => {
   it("names only the models this person can use when refusing one", async () => {
     const { service, token } = await member();
     const listed = ((await (await service.request("GET", "/v1/models", { token })).json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
-    const error = ((await (await chat(service, token, { model: "openai/gpt-5" })).json()) as { error: { message: string; allowed: string[] } }).error;
+    const error = ((await (await chat(service, token, { model: "openai/gpt-5" })).json()) as { error: { message: string; allowed: string[]; requested: string } }).error;
     assert.deepEqual(error.allowed, listed);
-    assert.equal(error.message, `This key serves ${listed.join(", ")} only.`);
+    assert.equal(error.requested, "openai/gpt-5");
+    assert.equal(error.message, `openai/gpt-5 isn't a dl.new model. This key serves ${listed.join(", ")}. If you picked openai/gpt-5 in your client, that client is still pointed at dl.new - point it at the provider that model belongs to to use it.`);
+    // A client still wired to dl that picks another provider's model: named, with the way out.
+    const foreign = ((await (await chat(service, token, { model: "claude-opus-5-5" })).json()) as { error: { message: string; requested: string } }).error;
+    assert.equal(foreign.requested, "claude-opus-5-5");
+    assert.match(foreign.message, /^claude-opus-5-5 isn't a dl\.new model\. This key serves /);
+    assert.match(foreign.message, /point it at the provider that model belongs to/);
   });
 
   it("rate-limits each person to 60 requests a minute", async () => {

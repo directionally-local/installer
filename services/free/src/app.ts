@@ -4570,7 +4570,13 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const allowed = (await modelsFor(c, gate.config, identity.githubId, gate.person))
       .filter((model) => families.includes(model.family) && !heldFromClient(model, gate.config.gpt6Clients, agent, isAdmin))
       .map((model) => model.id);
-    return apiError(400, "model_not_allowed", `This key serves ${allowed.join(", ")} only.`, { allowed }, await headers());
+    const askedId = typeof body.model === "string" ? body.model.slice(0, 80) : "";
+    // A client still pointed at dl that names another provider's model: say which model, and the
+    // way out, so the refusal doesn't read as dl breaking the app (ENG-268).
+    const message = askedId
+      ? `${askedId} isn't a dl.new model. This key serves ${allowed.join(", ")}. If you picked ${askedId} in your client, that client is still pointed at dl.new - point it at the provider that model belongs to to use it.`
+      : `This key serves ${allowed.join(", ")} only.`;
+    return apiError(400, "model_not_allowed", message, askedId ? { allowed, requested: askedId } : { allowed }, await headers());
   }
   let requested = modelById(body.model)!;
   // What the client asked for, whatever serves (a plan's fallback, a provider's failover).
