@@ -21,7 +21,7 @@
 import type { Prices } from "./config.js";
 
 /** Who serves a model (see providers.ts). OpenRouter stays for the old setting; the free tier doesn't use it. */
-export type Provider = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "openrouter";
+export type Provider = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "openrouter";
 
 /**
  * A model's line, as /v1/providers shows it: what the model is, whoever serves it. Not a
@@ -198,6 +198,12 @@ export const FREE_MODELS: readonly FreeModel[] = [
     reasoning: true,
     line: "deepseek",
     firstChoice: [
+      // Fireworks Ultra-fast (ENG-266): a per-person pilot for the GitHub ids in
+      // `providerAllowlist.fireworks`, and nobody else (providers.ts providerAllows). It is a
+      // first-choice upstream, not a fallback: for everyone off its list it never appears in
+      // routing. Orders first so an allowlisted person always starts here. Fireworks list prices,
+      // USD per million tokens (input / cache read / output), 2026-12-05.
+      { provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast", creditPrices: { input: 1.2, cached: 0.024, output: 4.8 } },
       // Open Relay, before Luminal while `providerModels.openrelay` lists it, for the people in
       // `firstChoicePercent.openrelay.deepseek-v4.1-flash-1017` (providers.ts firstChoiceFor). Its prices
       // (https://openrelay.inc/models/deepseek-v4.1-flash, matched against `cost_nano_usd` on

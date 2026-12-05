@@ -32,8 +32,8 @@ import { openRelayRules, shapeOpenRelayRequest, type ShapedRequest } from "./ope
 import type { FreeConfig, Prices } from "./config.js";
 import { DEEPSEEK_MODEL, FREE_MODELS, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
 
-export type ProviderId = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra";
-export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "liquid", "openrelay", "deepinfra"];
+export type ProviderId = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks";
+export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks"];
 
 /** How the service talks to it: OpenAI's Responses API, or chat completions. */
 export type ApiStyle = "openai-chat" | "openai-responses";
@@ -62,6 +62,14 @@ export interface ProviderSpec {
    * or Pro-only (Liquid).
    */
   capsEveryone?: boolean;
+  /**
+   * A per-person pilot (ENG-266): only the GitHub ids in `providerAllowlist.<id>` are served by
+   * it, and nobody else ever is — not as a default, a first choice or a backup. An empty list
+   * serves nobody. It is never a general fallback for a model.
+   */
+  allowlistedOnly?: boolean;
+  /** Never shown in the public provider list (/v1/providers): a per-person pilot customers can't choose. */
+  hidden?: boolean;
 }
 
 export const PROVIDERS: readonly ProviderSpec[] = [
@@ -99,10 +107,24 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     kind: "registry",
     capsEveryone: true,
   },
+  {
+    id: "fireworks",
+    name: "Fireworks",
+    website: "https://fireworks.ai/",
+    // OpenAI-compatible chat completions (https://docs.fireworks.ai/api-reference/).
+    baseUrl: "https://api.fireworks.ai/inference/v1",
+    apiStyle: "openai-chat",
+    keyEnv: "FIREWORKS_API_KEY",
+    kind: "registry",
+    // A per-person pilot (ENG-266): one investor's Ultra-fast DeepSeek. Never a default or a
+    // backup for anyone else, and never named in a public list.
+    allowlistedOnly: true,
+    hidden: true,
+  },
 ];
 
 /** The registry-style providers: the ones with `provider<Setting>.<id>` settings. */
-export type RegistryProviderId = "liquid" | "openrelay" | "deepinfra";
+export type RegistryProviderId = "liquid" | "openrelay" | "deepinfra" | "fireworks";
 
 export function providerSpec(id: ProviderId): ProviderSpec {
   return PROVIDERS.find((provider) => provider.id === id)!;
@@ -197,6 +219,19 @@ export type RegistrySettingsConfig = {
   /** The share of people, 0 to 100, served each model by DeepInfra before its own provider (after Open Relay). */
   "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": number;
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": number;
+  "providerStatus.fireworks": ProviderStatus;
+  "providerCredit.fireworks": number;
+  "providerWeeklyCredit.fireworks": number | undefined;
+  "providerPersonWeeklyUsd.fireworks": number | undefined;
+  "providerOptIn.fireworks": boolean;
+  "providerPlans.fireworks": ProviderPlans;
+  "providerModels.fireworks": readonly string[];
+  /**
+   * The GitHub ids this per-person pilot serves (`allowlistedOnly`), and only they. Empty: nobody.
+   * Not a public setting and never a fallback: a person not on the list keeps the model's normal
+   * upstreams with no error.
+   */
+  "providerAllowlist.fireworks": readonly number[];
 };
 
 /**
@@ -262,6 +297,17 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   // Nobody is sent to DeepInfra first until a share is set.
   "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 0,
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": 0,
+  // Fireworks Ultra-fast (ENG-266): a per-person pilot. On by default, but an empty allowlist
+  // serves nobody, so a deploy changes nothing until the owner names the people. No weekly budget
+  // and no per-person cap: the provider credit is the only stop (billed monthly at cost).
+  "providerStatus.fireworks": "on",
+  "providerCredit.fireworks": 100000,
+  "providerWeeklyCredit.fireworks": undefined,
+  "providerPersonWeeklyUsd.fireworks": undefined,
+  "providerOptIn.fireworks": false,
+  "providerPlans.fireworks": "pro",
+  "providerModels.fireworks": providerModels("fireworks").map((model) => model.id),
+  "providerAllowlist.fireworks": [],
 };
 
 function exchangeDefaults(upstreamModel: string): { allow: readonly string[]; maxPrices: Prices } {
@@ -305,11 +351,24 @@ export function exchangeRules(config: RegistrySettingsConfig, model: FreeModel):
 
 /** Whether a provider has its API key. */
 export function providerKey(config: ProviderKeys, id: ProviderId): string | undefined {
-  return id === "openai" ? config.openaiApiKey : id === "luminal" ? config.luminalApiKey : id === "liquid" ? config.liquidApiKey : id === "openrelay" ? config.openrelayApiKey : config.deepinfraApiKey;
+  switch (id) {
+    case "openai":
+      return config.openaiApiKey;
+    case "luminal":
+      return config.luminalApiKey;
+    case "liquid":
+      return config.liquidApiKey;
+    case "openrelay":
+      return config.openrelayApiKey;
+    case "deepinfra":
+      return config.deepinfraApiKey;
+    case "fireworks":
+      return config.fireworksApiKey;
+  }
 }
 
 /** The config fields that hold the providers' keys. */
-export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "liquidApiKey" | "openrelayApiKey" | "deepinfraApiKey">;
+export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "liquidApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "fireworksApiKey">;
 
 /** Credit numbers for every provider: used since the start (everyone, probes included), and this week by everyone but admins. */
 export interface ProviderSpend {
@@ -435,14 +494,34 @@ export function registryRoute(config: ProviderConfig & ProviderKeys, model: Free
 }
 
 /**
- * The `firstChoice` upstreams (models.ts) of a model whose own provider isn't a registry one
- * (DeepSeek on Luminal) that can serve it now, in order; [] when none can or it has none. A
- * registry model's are in registryRoute.
+ * The GitHub ids a provider serves, when it is an `allowlistedOnly` pilot: `providerAllowlist.<id>`
+ * (empty: nobody). [] for every other provider, which its allowlist (if any) doesn't gate.
  */
-export function firstChoiceUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend): RegistryProviderId[] {
+export function providerAllowlist(config: Partial<RegistrySettingsConfig>, id: ProviderId): readonly number[] {
+  if (providerSpec(id).allowlistedOnly !== true) return [];
+  const value = (config as Record<string, unknown>)[`providerAllowlist.${id}`];
+  return Array.isArray(value) ? value.filter((entry): entry is number => typeof entry === "number" && Number.isSafeInteger(entry) && entry > 0) : [];
+}
+
+/**
+ * Whether `provider` may serve this person at all: always true for a provider that isn't an
+ * `allowlistedOnly` pilot, else only for a GitHub id on its list (and never for an unknown caller).
+ */
+export function providerAllows(config: Partial<RegistrySettingsConfig>, id: ProviderId, personId: number | undefined): boolean {
+  if (providerSpec(id).allowlistedOnly !== true) return true;
+  return typeof personId === "number" && providerAllowlist(config, id).includes(personId);
+}
+
+/**
+ * The `firstChoice` upstreams (models.ts) of a model whose own provider isn't a registry one
+ * (DeepSeek on Luminal) that can serve this caller now, in order; [] when none can or it has
+ * none. An `allowlistedOnly` pilot (Fireworks) is left out for everyone not on its list, so it
+ * is never a default or a backup for them. A registry model's own are in registryRoute.
+ */
+export function firstChoiceUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, personId?: number): RegistryProviderId[] {
   return (model.firstChoice ?? [])
     .map((upstream) => upstream.provider)
-    .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && upstreamBlock(config, model, provider, spend) === undefined);
+    .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && providerAllows(config, provider, personId) && upstreamBlock(config, model, provider, spend) === undefined);
 }
 
 /** A `firstChoicePercent` value: a whole percent, 0 to 100. */
@@ -475,8 +554,11 @@ export function splitBucket(personId: string | number, provider: string, modelId
  * Whether `provider`, a `firstChoice` upstream of `model` (DeepSeek: Open Relay), is tried first
  * for this person: their place in the split is under `firstChoicePercent` (100: everyone; 0:
  * nobody). A caller without an id (availability checks) is outside the split unless it is 100.
+ * An `allowlistedOnly` pilot (Fireworks) is first for exactly the people on its list, whatever
+ * the percent says (and for nobody else, whatever their bucket).
  */
 export function firstChoiceFor(config: Partial<RegistrySettingsConfig>, model: FreeModel, provider: ProviderId, personId: string | number | undefined): boolean {
+  if (providerSpec(provider).allowlistedOnly === true) return typeof personId === "number" && providerAllows(config, provider, personId);
   const percent = firstChoicePercent(config, model, provider);
   if (percent >= 100) return true;
   if (percent <= 0 || personId === undefined) return false;
@@ -559,11 +641,12 @@ export function offeredModels(config: ProviderConfig & ProviderKeys): FreeModel[
 /**
  * The upstreams a registry model is configured on (a key, and on in `providerModels.<id>`), in
  * order, whatever their credit: the first is where /v1/providers lists it, the rest its backups.
+ * A `hidden` provider (a per-person pilot) is never listed or named here.
  */
 export function configuredUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel): RegistryProviderId[] {
   return upstreamsOf(model)
     .map((upstream) => upstream.provider)
-    .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && providerKey(config, provider) !== undefined && providerSettings(config, provider).models.includes(model.id));
+    .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && providerSpec(provider).hidden !== true && providerKey(config, provider) !== undefined && providerSettings(config, provider).models.includes(model.id));
 }
 
 /**

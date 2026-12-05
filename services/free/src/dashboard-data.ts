@@ -246,7 +246,7 @@ export interface UpstreamStats {
   creditUsd: number;
 }
 
-export const UPSTREAM_NAMES = ["openai", "luminal", "liquid", "openrelay", "deepinfra", "openrouter"] as const;
+export const UPSTREAM_NAMES = ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks", "openrouter"] as const;
 
 export type UpstreamWindowName = "today" | "week" | "all_time" | `${number}d`;
 

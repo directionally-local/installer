@@ -225,6 +225,22 @@ export const RUNTIME_SETTINGS = {
   "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
   /** The share of people, a whole percent 0 to 100, served Kimi by DeepInfra first (after Open Relay, before Liquid). 0 (the default): nobody. */
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO" },
+  /** Fireworks "on" or "paused" (ENG-266): a per-person Ultra-fast pilot. On, but it serves only `providerAllowlist.fireworks`. */
+  "providerStatus.fireworks": { kind: "providerStatus", env: "FIREWORKS_STATUS" },
+  /** Prepaid Fireworks credit, USD (default $100,000: the pilot is billed monthly at cost, so the credit is only a stop). */
+  "providerCredit.fireworks": { kind: "amount", env: "FIREWORKS_CREDIT_USD" },
+  /** The most Fireworks credit everyone but admins may use a week, USD; "none" (the default) for no weekly budget. */
+  "providerWeeklyCredit.fireworks": { kind: "usd", env: "FIREWORKS_WEEKLY_CREDIT_USD" },
+  /** One person's weekly Fireworks spend at most, USD; "none" (the default) for no per-person cap. */
+  "providerPersonWeeklyUsd.fireworks": { kind: "usd", env: "FIREWORKS_PERSON_WEEKLY_USD" },
+  /** Fireworks opt-in (default false: it is reached by allowlist, not by picking one of its models). */
+  "providerOptIn.fireworks": { kind: "flag", env: "FIREWORKS_OPT_IN" },
+  /** Who gets Fireworks: "pro" (the default; the allowlist still gates it) or "all". */
+  "providerPlans.fireworks": { kind: "providerPlans", env: "FIREWORKS_PLANS" },
+  /** The Fireworks models that are on, by id; [] for none. Default: DeepSeek V4.1 Flash Ultra-fast. */
+  "providerModels.fireworks": { kind: "models", env: "FIREWORKS_MODELS" },
+  /** The GitHub ids the Fireworks Ultra-fast pilot serves, and only they; [] (the default) serves nobody. */
+  "providerAllowlist.fireworks": { kind: "githubIds", env: "FIREWORKS_ALLOWLIST" },
   /** The speed probes (probes.ts): one tiny request per model every 10 minutes; false stops them. */
   speedProbes: { kind: "flag", env: "SPEED_PROBES" },
   /** Emails to users (user-emails.ts) on or off; they also need the USER_EMAIL binding or RESEND_API_KEY. */

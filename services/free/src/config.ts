@@ -269,6 +269,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   deepinfraApiKey: string | undefined;
   /** Seconds to wait for DeepInfra's response headers before a transient 503 (DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS). */
   deepinfraFirstByteTimeoutSeconds: number;
+  /**
+   * Fireworks' API key (FIREWORKS_API_KEY, a secret), for the per-person Ultra-fast pilot (ENG-266).
+   * Never logged. Its other settings are the registry ones (`providerAllowlist.fireworks` and the like).
+   */
+  fireworksApiKey: string | undefined;
+  /** Seconds to wait for Fireworks' response headers before a transient 503 (FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS). */
+  fireworksFirstByteTimeoutSeconds: number;
   /** The speed probes (SPEED_PROBES, default on; also a runtime setting): one tiny request per model every 10 minutes (probes.ts). */
   speedProbes: boolean;
   /** The kill switch from `env`; the admin endpoint has its own, and either one pauses. */
@@ -767,6 +774,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     openrelayFirstByteTimeoutSeconds: timeoutSeconds(env.OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS, 30, "OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS"),
     deepinfraApiKey: text(env.DEEPINFRA_API_KEY),
     deepinfraFirstByteTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS, 30, "DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS"),
+    fireworksApiKey: text(env.FIREWORKS_API_KEY),
+    fireworksFirstByteTimeoutSeconds: timeoutSeconds(env.FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS"),
     speedProbes: flag(env.SPEED_PROBES, true, "SPEED_PROBES"),
     ...registrySettings(env),
     ...planSettings(env),
@@ -906,6 +915,14 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     if (!isFirstChoicePercent(value)) throw new ConfigError(`${name} must be a whole percent, 0 to 100 (got "${raw}").`);
     return value;
   };
+  const idList = (name: string, fallback: readonly number[]): readonly number[] => {
+    const raw = text(env[name]);
+    if (raw === undefined) return fallback;
+    const parts = raw.toLowerCase() === "none" ? [] : raw.split(/[\s,]+/).map((part) => part.trim()).filter(Boolean);
+    const ids = [...new Set(parts.map((part) => Number(part)))];
+    if (!ids.every((id) => Number.isSafeInteger(id) && id > 0)) throw new ConfigError(`${name} must be numeric GitHub ids (got "${raw}").`);
+    return ids;
+  };
   const sellers = "a comma-separated list of up to 10 seller handles";
   return {
     "providerStatus.liquid": status("LIQUID_STATUS", d["providerStatus.liquid"]),
@@ -945,6 +962,14 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": usd(env.DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.deepinfra.kimi-k3.1-pro"]!, "DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
     "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": share("DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017"]),
     "firstChoicePercent.deepinfra.kimi-k3.1-pro": share("DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO", d["firstChoicePercent.deepinfra.kimi-k3.1-pro"]),
+    "providerStatus.fireworks": status("FIREWORKS_STATUS", d["providerStatus.fireworks"]),
+    "providerCredit.fireworks": amount(env.FIREWORKS_CREDIT_USD, d["providerCredit.fireworks"], "FIREWORKS_CREDIT_USD"),
+    "providerWeeklyCredit.fireworks": usd(env.FIREWORKS_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.fireworks"]!, "FIREWORKS_WEEKLY_CREDIT_USD"),
+    "providerPersonWeeklyUsd.fireworks": usd(env.FIREWORKS_PERSON_WEEKLY_USD, d["providerPersonWeeklyUsd.fireworks"]!, "FIREWORKS_PERSON_WEEKLY_USD"),
+    "providerOptIn.fireworks": flag(env.FIREWORKS_OPT_IN, d["providerOptIn.fireworks"], "FIREWORKS_OPT_IN"),
+    "providerPlans.fireworks": plans("FIREWORKS_PLANS", d["providerPlans.fireworks"]),
+    "providerModels.fireworks": list("FIREWORKS_MODELS", d["providerModels.fireworks"], isRegistryModelList, "a comma-separated list of Fireworks model ids"),
+    "providerAllowlist.fireworks": idList("FIREWORKS_ALLOWLIST", d["providerAllowlist.fireworks"]),
   };
 }
 

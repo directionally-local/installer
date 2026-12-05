@@ -182,6 +182,8 @@ export interface Service {
     openrelay: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
     /** Calls to DeepInfra's chat completions (a fake: nothing leaves the process). */
     deepinfra: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
+    /** Calls to Fireworks' chat completions (a fake: nothing leaves the process). */
+    fireworks: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
     /** Calls to OpenAI's Responses API (a fake: nothing leaves the process). */
     openai: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
     /** Calls to OpenAI's Moderation API (a fake: nothing leaves the process). */
@@ -221,6 +223,8 @@ export interface Service {
   setOpenRelay(handler: OpenRouterHandler): void;
   /** Answers calls to DeepInfra (default: a completion with Luminal-shaped usage, no cost). */
   setDeepInfra(handler: OpenRouterHandler): void;
+  /** Answers calls to Fireworks (default: a completion with Luminal-shaped usage, no cost). */
+  setFireworks(handler: OpenRouterHandler): void;
   /** Answers calls to OpenAI's Responses API (default: a "hi" response, streamed when asked, with Responses usage). */
   setOpenAI(handler: OpenRouterHandler): void;
   /** Answers calls to OpenAI's Moderation API (default: nothing flagged). */
@@ -441,7 +445,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     ...namespaces,
   };
   const clock = { now: NOW };
-  const calls: Service["calls"] = { openRouter: [], luminal: [], liquid: [], openrelay: [], deepinfra: [], openai: [], moderations: [], githubTokens: [], githubGraphql: [], githubProfiles: [], webhooks: [], emails: [], stripe: [], resend: [], userEmail: [] };
+  const calls: Service["calls"] = { openRouter: [], luminal: [], liquid: [], openrelay: [], deepinfra: [], fireworks: [], openai: [], moderations: [], githubTokens: [], githubGraphql: [], githubProfiles: [], webhooks: [], emails: [], stripe: [], resend: [], userEmail: [] };
   let resend = (_body: Record<string, unknown>): Response | Promise<Response> => Response.json({ id: `email-${calls.resend.length}` });
   let stripe = (path: string, _form?: URLSearchParams, _method?: string): Response | Promise<Response> =>
     path === "/v1/checkout/sessions"
@@ -472,6 +476,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
   let liquid: OpenRouterHandler = (body) => (body.stream ? liquidStream(luminalUsage(100, 10)) : liquidCompletion(luminalUsage(100, 10)));
   let openrelay: OpenRouterHandler = (body) => (body.stream ? openRelayStream(openRelayUsage(100, 10)) : openRelayCompletion(openRelayUsage(100, 10)));
   let deepinfra: OpenRouterHandler = () => completion(luminalUsage(100, 10));
+  let fireworks: OpenRouterHandler = () => completion(luminalUsage(100, 10));
   let moderations: OpenRouterHandler = () => Response.json({ id: "modr-1", model: "omni-moderation-latest", results: [{ flagged: false, categories: {}, category_scores: {} }] });
   let openai: OpenRouterHandler = (body) => (body.stream ? responsesSse(responsesTextEvents("hi", responsesUsage(100, 10))) : openaiResponse(responsesUsage(100, 10)));
 
@@ -562,6 +567,11 @@ export async function createService(vars: Record<string, string> = {}, options: 
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       calls.deepinfra.push({ body, headers: Object.fromEntries(new Headers(init.headers).entries()) });
       return deepinfra(body, init);
+    }
+    if (url === "https://api.fireworks.ai/inference/v1/chat/completions") {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      calls.fireworks.push({ body, headers: Object.fromEntries(new Headers(init.headers).entries()) });
+      return fireworks(body, init);
     }
     if (url === "https://api.openai.com/v1/responses") {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
@@ -657,6 +667,9 @@ export async function createService(vars: Record<string, string> = {}, options: 
     },
     setDeepInfra: (next) => {
       deepinfra = next;
+    },
+    setFireworks: (next) => {
+      fireworks = next;
     },
     setOpenAI: (next) => {
       openai = next;
