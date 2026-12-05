@@ -77,9 +77,9 @@ import { METER_KEEP_DAYS } from "./plan-meter.js";
 export const PAID_WEB_SESSION_TTL_S = 7 * 86_400;
 const ACCOUNT_OAUTH_COOKIE = "__Host-dl_account_oauth";
 /** The pages a dl.new GitHub sign-in may return to (paths on WEB_SIGNUP_URL's origin). */
-export const GITHUB_RETURN_PATHS = ["/account", "/signin", "/cli-login", "/trial"] as const;
+export const GITHUB_RETURN_PATHS = ["/account", "/signin", "/cli-login", "/trial", "/pilot"] as const;
 /** The pages "Continue with Google" may return to: GitHub's but /trial (the no-card trial stays GitHub-only: its anti-farm checks read GitHub). */
-export const GOOGLE_RETURN_PATHS = ["/account", "/signin", "/cli-login"] as const;
+export const GOOGLE_RETURN_PATHS = ["/account", "/signin", "/cli-login", "/pilot"] as const;
 const GOOGLE_OAUTH_COOKIE = "__Host-dl_google_oauth";
 const PAGE_STATE = /^[A-Za-z0-9_-]{16,128}$/;
 const HANDOFF_CODE = /^[A-Za-z0-9_-]{22,64}$/;
@@ -706,6 +706,19 @@ interface SignInIdentity {
   email: string;
 }
 
+/** Whether the pilot sign-up gate (PILOT_SIGNUP + PILOT_EMAILS) lets this verified address in. */
+function pilotAllowed(config: { pilotSignup: boolean; pilotEmails: readonly string[] }, email: string): boolean {
+  if (!config.pilotSignup) return false;
+  const norm = normalizeEmail(email);
+  const domain = emailDomain(norm);
+  return config.pilotEmails.some((entry) => {
+    const value = entry.trim().toLowerCase();
+    if (!value) return false;
+    if (value.startsWith("@")) return domain === value.slice(1);
+    return normalizeEmail(value) === norm;
+  });
+}
+
 /**
  * Signs an identity in: its account, or (with a paid, unclaimed Checkout) a new account, and the
  * Checkout claimed onto it. Answers the session response.
@@ -722,15 +735,59 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown): Pro
   }
   let created = false;
   if (accountNumber === undefined) {
-    if (!checkout) return noAccount(c, identity);
-    // A card trial's Checkout took no money: its account is an unpaid web sign-up ("web"), and
-    // only a paid Checkout admits as "paid".
-    const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, now: c.now(), via: checkout.trial ? "web" : "paid" });
-    accountNumber = made.account;
-    created = made.created;
-    if (created) {
-      const person = await dir.getPerson(accountNumber);
-      await account(c, accountNumber).activate({ githubId: accountNumber, login: person?.login ?? accountIdOf(accountNumber), isAdmin: false, now: c.now() });
+    if (!checkout) {
+      // The invite-only pilot (PILOT_SIGNUP + PILOT_EMAILS): a listed verified address gets a
+      // Free account with no plan picker, card or Stripe. Everyone else keeps the pending sign-in.
+      // A runtime read that fails treats the pilot as off (noAccount), so a refusal stays a 403.
+      const state = await Promise.resolve()
+        .then(() => runtime(c))
+        .catch(() => undefined);
+      if (!state || !pilotAllowed(state.config, identity.email)) return noAccount(c, identity);
+      const config = state.config;
+      const norm = normalizeEmail(identity.email);
+      // The Free plan's email checks (free-plan.ts): a blocked or disposable address is refused.
+      if (isDisposableDomain(emailDomain(norm)) || emailBlocked(norm, config.blockedEmails)) return noAccount(c, identity);
+      // The address may already have an account from a verified email identity (an email-code
+      // sign-up, say): link this identity to it instead of making a second one. people.email_norm
+      // is not proof of ownership (it is writable without verification), so it never matches here.
+      // An email-kind sign-in already resolved its own identity above.
+      const byEmail = identity.kind === "email" ? undefined : await dir.resolveIdentity("email", norm, c.now());
+      if (byEmail !== undefined) {
+        const linked = await dir.linkIdentity({ kind: identity.kind, subject: identity.subject, account: byEmail, label: identity.label, now: c.now() });
+        if (linked === "taken") {
+          // The identity already points at another account: never sign into an account whose
+          // link did not happen. Use the one the identity now resolves to, or refuse.
+          const own = await dir.resolveIdentity(identity.kind, identity.subject, c.now());
+          if (own === undefined) return noAccount(c, identity);
+          accountNumber = own;
+        } else {
+          accountNumber = byEmail;
+        }
+        created = false;
+      } else {
+        const started = await dir.startPilotPlan({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, now: c.now() });
+        accountNumber = started.account;
+        created = started.created;
+        if (created) {
+          const person = await dir.getPerson(accountNumber);
+          await account(c, accountNumber).activate({ githubId: accountNumber, login: person?.login ?? accountIdOf(accountNumber), isAdmin: false, now: c.now() });
+          await account(c, accountNumber).startFreePlan(c.now());
+          // An email-code sign-in later lands on this account too (the reverse of the link above).
+          if (identity.kind === "google" || identity.kind === "github") {
+            await dir.linkIdentity({ kind: "email", subject: norm, account: accountNumber, label: identity.email, now: c.now() });
+          }
+        }
+      }
+    } else {
+      // A card trial's Checkout took no money: its account is an unpaid web sign-up ("web"), and
+      // only a paid Checkout admits as "paid".
+      const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, now: c.now(), via: checkout.trial ? "web" : "paid" });
+      accountNumber = made.account;
+      created = made.created;
+      if (created) {
+        const person = await dir.getPerson(accountNumber);
+        await account(c, accountNumber).activate({ githubId: accountNumber, login: person?.login ?? accountIdOf(accountNumber), isAdmin: false, now: c.now() });
+      }
     }
   }
   const person = await dir.getPerson(accountNumber);

@@ -239,7 +239,7 @@ export const RUNTIME_SETTINGS = {
   "providerPlans.fireworks": { kind: "providerPlans", env: "FIREWORKS_PLANS" },
   /** The Fireworks models that are on, by id; [] for none. Default: DeepSeek V4.1 Flash Ultra-fast. */
   "providerModels.fireworks": { kind: "models", env: "FIREWORKS_MODELS" },
-  /** The GitHub ids the Fireworks Ultra-fast pilot serves, and only they; [] (the default) serves nobody. */
+  /** The account numbers (personId) the Fireworks Ultra-fast pilot serves, and only they; [] (the default) serves nobody. */
   "providerAllowlist.fireworks": { kind: "githubIds", env: "FIREWORKS_ALLOWLIST" },
   /** The speed probes (probes.ts): one tiny request per model every 10 minutes; false stops them. */
   speedProbes: { kind: "flag", env: "SPEED_PROBES" },
@@ -390,6 +390,10 @@ export const RUNTIME_SETTINGS = {
   freePlanAllowlist: { kind: "people", env: "FREE_PLAN_ALLOWLIST" },
   /** The Free plan from the terminal: a new GitHub sign-in at /device makes a Free account instead of sending people to the plan step (ENG-152; default off). */
   freePlanDeviceSignIn: { kind: "flag", env: "FREE_PLAN_DEVICE_SIGN_IN" },
+  /** Invite-only pilot sign-up (default off; needs FREE_PLAN on, since pilot accounts are Free-plan accounts and chat refuses free_ended when the Free switch is off): a listed email signs in with Google or an email code and gets a Free account, with no plan picker or card. */
+  pilotSignup: { kind: "flag", env: "PILOT_SIGNUP" },
+  /** The addresses the pilot sign-up lets in (comma-separated; an entry starting with "@" matches that domain); [] for none. */
+  pilotEmails: { kind: "emails", env: "PILOT_EMAILS" },
   /** An automatic top-up when a Free account hits its week's cap, once per account, ever (default off). */
   autoTopupOn: { kind: "flag", env: "AUTO_TOPUP" },
   /** Real tokens (95.5% caching applied) the automatic top-up gives, once per account (default 50M; enforced as counted). */

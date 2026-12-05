@@ -42,6 +42,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * Moderation, caps, suspensions and blocks still apply.
    */
   freeForever: readonly number[];
+  /**
+   * Invite-only pilot sign-up (PILOT_SIGNUP, default off; also a runtime setting): a listed email
+   * signs in with Google or an email code and gets a Free account, with no plan picker or card.
+   */
+  pilotSignup: boolean;
+  /** The addresses the pilot sign-up lets in (PILOT_EMAILS, comma-separated; an entry starting with "@" matches that domain). */
+  pilotEmails: string[];
   /** Optional: without it the service never calls OpenRouter (Luminal serves, or nothing does). */
   openRouterApiKey: string | undefined;
   githubClientId: string;
@@ -569,6 +576,8 @@ export const DEFAULTS = {
   basicDeepseekWeeklyUsdCap: 8,
   networkSignupsPerDay: 3,
   blockedEmails: [],
+  pilotSignup: false,
+  pilotEmails: [] as string[],
   domainSignupsPerDay: 10,
   domainLimitRefuse: false,
   openAdmission: false,
@@ -814,6 +823,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     freePlanMinAccountAgeDays: whole(env.FREE_PLAN_MIN_ACCOUNT_AGE_DAYS, FREE_PLAN_DEFAULTS.freePlanMinAccountAgeDays, "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS"),
     freePlanAllowlist: freePlanAllowlist(env.FREE_PLAN_ALLOWLIST),
     freePlanDeviceSignIn: flag(env.FREE_PLAN_DEVICE_SIGN_IN, FREE_PLAN_DEFAULTS.freePlanDeviceSignIn, "FREE_PLAN_DEVICE_SIGN_IN"),
+    pilotSignup: flag(env.PILOT_SIGNUP, DEFAULTS.pilotSignup, "PILOT_SIGNUP"),
+    pilotEmails: pilotEmails(env.PILOT_EMAILS),
     autoTopupOn: flag(env.AUTO_TOPUP, FREE_PLAN_DEFAULTS.autoTopupOn, "AUTO_TOPUP"),
     autoTopupRealTokens: whole(env.AUTO_TOPUP_REAL_TOKENS, FREE_PLAN_DEFAULTS.autoTopupRealTokens, "AUTO_TOPUP_REAL_TOKENS"),
     referralRewardRealTokens: whole(env.REFERRAL_REWARD_REAL_TOKENS, FREE_PLAN_DEFAULTS.referralRewardRealTokens, "REFERRAL_REWARD_REAL_TOKENS"),
@@ -1322,6 +1333,11 @@ function freePlanMode(value: unknown): FreePlanMode {
   if (raw === undefined) return FREE_PLAN_DEFAULTS.freePlan;
   if ((FREE_PLAN_MODES as readonly string[]).includes(raw)) return raw as FreePlanMode;
   throw new ConfigError(`FREE_PLAN must be "on" or "off" (got "${raw}").`);
+}
+
+/** Comma-separated addresses the pilot sign-up lets in (PILOT_EMAILS); an entry starting with "@" matches that domain. */
+function pilotEmails(value: unknown): string[] {
+  return (text(value) ?? "").split(",").map((entry) => entry.trim().toLowerCase()).filter(Boolean);
 }
 
 function allocatorMode(value: unknown): AllocatorMode {

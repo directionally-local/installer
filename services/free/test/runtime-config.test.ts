@@ -177,6 +177,8 @@ describe("runtime settings (units)", () => {
       freePlanMinAccountAgeDays: 90,
       freePlanAllowlist: [],
       freePlanDeviceSignIn: false,
+      pilotSignup: false,
+      pilotEmails: [],
       freePlanWeeklyRealTokens: 10_000_000,
       freePlanWeeklyUsdCap: 150,
       autoTopupOn: false,
