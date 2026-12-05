@@ -253,6 +253,18 @@ describe("the Free plan: switched on", () => {
     assert.deepEqual(usage.models.map((m: any) => m.model), ["deepseek/deepseek-v4.1-flash-1017"]);
   });
 
+  it("lists DeepSeek only on /v1/models while Free serves DeepSeek only (ENG-287)", async () => {
+    // The launch models are on (DeepInfra), so they are offered to everyone else; a Free account
+    // still lists just what it is served, as Kimi always is for them.
+    const service = await world({ DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" });
+    await setConfig(service, { freePlan: "on" });
+    const { key } = await freeAccount(service, { id: 8031, login: "listfree", email: "listfree@example.com" });
+    const response = await service.request("GET", "/v1/models", { token: key });
+    assert.equal(response.status, 200, await response.clone().text());
+    const listed = ((await response.json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
+    assert.deepEqual(listed, [MODEL]);
+  });
+
   it("signs up from the terminal: dl's cli-login, a GitHub sign-in that makes a Free account, approve, and dl gets its key", async () => {
     const service = await world();
     await setConfig(service, { freePlan: "on" });
