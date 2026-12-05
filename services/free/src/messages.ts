@@ -76,6 +76,21 @@ export const BLOCKED_MESSAGE = "This account is blocked from the free tier. Cont
 /** The dl-only refusal (code dl_only): free tokens were used from another tool. */
 export const DL_ONLY_MESSAGE = "Your dl sign-in works inside dl only. To use free tokens in another tool, make an API key for it: run dl api-key. Or use your own API key in that tool.";
 
+/**
+ * The refusal (code model_not_allowed) for a model this key can't serve. `asked` comes from the
+ * request body, so it is sanitised: only [A-Za-z0-9._:/-], at most 64 characters, in double
+ * quotes; anything else (or a non-string) reads "that model".
+ */
+export function modelNotAllowedMessage(asked: unknown, allowed: readonly string[]): string {
+  const id = typeof asked === "string" ? asked.replace(/[^A-Za-z0-9._:/-]/g, "").slice(0, 64) : "";
+  const named = id === "" ? "that model" : `"${id}"`;
+  const first =
+    allowed.length > 0
+      ? `This key serves ${allowed.join(", ")} only, and it can't serve ${named}.`
+      : `This key can't serve ${named}, and it has no model available right now.`;
+  return `${first} Your client is pointed at dl: start it without dl, or pick a model dl serves.`;
+}
+
 /** The refusal (code server_keys_unavailable) for creating or using a server key without being granted them. */
 export const SERVER_KEYS_UNAVAILABLE_MESSAGE =
   "Server keys on the free tier are by request. Type /request in dl and say what server you want to run it on, or use your own API key on the server.";
