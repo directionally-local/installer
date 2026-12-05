@@ -64,6 +64,8 @@ describe("GET /v1/status", () => {
       { id: "gpt-6.1-sol", available: false },
       { id: "gpt-6-astra", available: false },
       { id: "deepseek/deepseek-v4.1-flash-1017", available: true },
+      { id: "tencent/hy4-flash", available: true },
+      { id: "minimax/minimax-m3.1-flash", available: true },
     ]);
     assertNoNumbers(text, body);
     const preflight = await service.request("OPTIONS", "/v1/status");

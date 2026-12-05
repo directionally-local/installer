@@ -330,14 +330,32 @@ export const RUNTIME_SETTINGS = {
   checkoutTermsConsent: { kind: "flag", env: "CHECKOUT_TERMS_CONSENT" },
   /** Starter's DeepSeek V4.1 Flash a week (default 62M). */
   "planTokens.starter.deepseek": { kind: "tokens", env: "PLAN_TOKENS_STARTER_DEEPSEEK" },
+  /** Starter's Hy4 Flash a week (default 100M, ENG-286). */
+  "planTokens.starter.hy4": { kind: "tokens", env: "PLAN_TOKENS_STARTER_HY4" },
+  /** Starter's GLM 5.3 Flash a week (default 20M, ENG-286). */
+  "planTokens.starter.glm": { kind: "tokens", env: "PLAN_TOKENS_STARTER_GLM" },
+  /** Starter's MiniMax M3.1 Flash a week (default 30M, ENG-286). */
+  "planTokens.starter.minimax": { kind: "tokens", env: "PLAN_TOKENS_STARTER_MINIMAX" },
   /** Plus's DeepSeek V4.1 Flash a week (default 150M). */
   "planTokens.plus.deepseek": { kind: "tokens", env: "PLAN_TOKENS_PLUS_DEEPSEEK" },
   /** Plus's Kimi K3.1 a week (default 1.5M). */
   "planTokens.plus.kimi": { kind: "tokens", env: "PLAN_TOKENS_PLUS_KIMI" },
+  /** Plus's Hy4 Flash a week (default 450M, ENG-286). */
+  "planTokens.plus.hy4": { kind: "tokens", env: "PLAN_TOKENS_PLUS_HY4" },
+  /** Plus's GLM 5.3 Flash a week (default 90M, ENG-286). */
+  "planTokens.plus.glm": { kind: "tokens", env: "PLAN_TOKENS_PLUS_GLM" },
+  /** Plus's MiniMax M3.1 Flash a week (default 150M, ENG-286). */
+  "planTokens.plus.minimax": { kind: "tokens", env: "PLAN_TOKENS_PLUS_MINIMAX" },
   /** Max's DeepSeek V4.1 Flash a week (default 450M). */
   "planTokens.max.deepseek": { kind: "tokens", env: "PLAN_TOKENS_MAX_DEEPSEEK" },
   /** Max's Kimi K3.1 a week (default 4M). */
   "planTokens.max.kimi": { kind: "tokens", env: "PLAN_TOKENS_MAX_KIMI" },
+  /** Max's Hy4 Flash a week (default 1.5B, ENG-286). */
+  "planTokens.max.hy4": { kind: "tokens", env: "PLAN_TOKENS_MAX_HY4" },
+  /** Max's GLM 5.3 Flash a week (default 300M, ENG-286). */
+  "planTokens.max.glm": { kind: "tokens", env: "PLAN_TOKENS_MAX_GLM" },
+  /** Max's MiniMax M3.1 Flash a week (default 500M, ENG-286). */
+  "planTokens.max.minimax": { kind: "tokens", env: "PLAN_TOKENS_MAX_MINIMAX" },
   /** Fast $20's DeepSeek V4.1 Flash a week on the Ultra-fast route (default 40M, ENG-274). */
   "planTokens.fast20.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST20_DEEPSEEK" },
   /** Fast $60's DeepSeek V4.1 Flash a week (default 120M). */
@@ -382,6 +400,12 @@ export const RUNTIME_SETTINGS = {
   freePlan: { kind: "freePlanMode", env: "FREE_PLAN" },
   /** Real tokens a week (95.5% caching applied) of DeepSeek V4.1 Flash on Free (default 10M; enforced as counted). */
   freePlanWeeklyRealTokens: { kind: "tokens", env: "FREE_PLAN_WEEKLY_REAL_TOKENS" },
+  /** Free's Hy4 Flash a week (default 16M; enforced as counted; ENG-286). */
+  "freePlanTokens.hy4": { kind: "tokens", env: "FREE_PLAN_TOKENS_HY4" },
+  /** Free's GLM 5.3 Flash a week (default 3M; ENG-286). */
+  "freePlanTokens.glm": { kind: "tokens", env: "FREE_PLAN_TOKENS_GLM" },
+  /** Free's MiniMax M3.1 Flash a week (default 5M; ENG-286). */
+  "freePlanTokens.minimax": { kind: "tokens", env: "FREE_PLAN_TOKENS_MINIMAX" },
   /** What every Free account together may cost a week, USD (default 150); past it new Free requests are refused. */
   freePlanWeeklyUsdCap: { kind: "amount", env: "FREE_PLAN_WEEKLY_USD_CAP" },
   /** A GitHub account at least this many days old gets the Free plan (default 90). */

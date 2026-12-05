@@ -66,9 +66,9 @@ describe("tips_d0: the plan line", () => {
   it("is built from the live limits: Free reads the Free line, each paid plan its own, every number labelled", () => {
     const config = readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" });
     assert.equal(tipsPlanLine("free", config), "your free plan has 10M tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week.");
-    assert.equal(tipsPlanLine("starter", config), "your starter plan has ~62M tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week.");
-    assert.equal(tipsPlanLine("plus", config), "your plus plan has ~150M tokens of deepseek v4.1 flash and ~1.5M tokens of kimi k3.1 a week (95.5% caching applied), and it resets every week.");
-    assert.equal(tipsPlanLine("max", config), "your max plan has ~450M tokens of deepseek v4.1 flash and ~4M tokens of kimi k3.1 a week (95.5% caching applied), and it resets every week.");
+    assert.equal(tipsPlanLine("starter", config), "your starter plan has ~62M tokens of deepseek v4.1 flash, ~100M tokens of hy4 flash, ~20M tokens of glm 5.3 flash and ~30M tokens of minimax m3.1 flash a week (95.5% caching applied), and it resets every week.");
+    assert.equal(tipsPlanLine("plus", config), "your plus plan has ~150M tokens of deepseek v4.1 flash, ~1.5M tokens of kimi k3.1, ~450M tokens of hy4 flash, ~90M tokens of glm 5.3 flash and ~150M tokens of minimax m3.1 flash a week (95.5% caching applied), and it resets every week.");
+    assert.equal(tipsPlanLine("max", config), "your max plan has ~450M tokens of deepseek v4.1 flash, ~4M tokens of kimi k3.1, ~1.5B tokens of hy4 flash, ~300M tokens of glm 5.3 flash and ~500M tokens of minimax m3.1 flash a week (95.5% caching applied), and it resets every week.");
     for (const plan of ["free", "starter", "plus", "max"] as const) assert.match(tipsPlanLine(plan, config), /\(95\.5% caching applied\)/);
   });
 
@@ -99,7 +99,7 @@ describe("tips_d0: who gets it and when", () => {
     assert.equal(plus.length, 1, "the paid account the same day as its welcome");
     assert.match(String(free[0]!.text), /your free plan has 10M tokens of deepseek v4\.1 flash a week \(95\.5% caching applied\), and it resets every week\./);
     assert.match(String(free[0]!.text), /^hey,\n\ni'm nicole, i look after dl users\./);
-    assert.match(String(plus[0]!.text), /your plus plan has ~150M tokens of deepseek v4\.1 flash and ~1\.5M tokens of kimi k3\.1 a week \(95\.5% caching applied\)/);
+    assert.match(String(plus[0]!.text), /your plus plan has ~150M tokens of deepseek v4\.1 flash, ~1\.5M tokens of kimi k3\.1, ~450M tokens of hy4 flash/);
     assert.doesNotMatch(String(plus[0]!.text), /free plan/, "a paid account never reads the Free line");
     const sent = tipsSent(s);
     for (const call of sent) {

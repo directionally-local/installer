@@ -646,8 +646,13 @@ function round6(value: number): number {
  * model once one of its upstreams has a key and the model is on there. Before then a registry
  * model is invisible: not in /v1/status, /v1/me or /v1/models, as if it weren't defined.
  */
-export function offeredModels(config: ProviderConfig & ProviderKeys): FreeModel[] {
-  return FREE_MODELS.filter((model) => !isRegistryProvider(model.provider) || listedUpstream(config, model) !== undefined);
+export function offeredModels(config: ProviderConfig & ProviderKeys & { openRouterApiKey?: string }): FreeModel[] {
+  return FREE_MODELS.filter(
+    (model) =>
+      (!isRegistryProvider(model.provider) || listedUpstream(config, model) !== undefined) &&
+      // A model OpenRouter alone serves is offered only while its key is set (ENG-286).
+      (model.provider !== "openrouter" || config.openRouterApiKey !== undefined),
+  );
 }
 
 /**

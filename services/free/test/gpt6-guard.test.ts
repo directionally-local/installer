@@ -354,12 +354,12 @@ describe("GPT-6 trust gate", () => {
     // DeepSeek is unaffected, and GPT-6 isn't listed for them.
     assert.equal((await chat(service, token, { ...AUTOPILOT, model: MODEL }, "s-1")).status, 200);
     const models = (await (await service.request("GET", "/v1/models", { token })).json()) as { data: Array<{ id: string }> };
-    assert.deepEqual(models.data.map((model) => model.id), [MODEL]);
+    assert.deepEqual(models.data.map((model) => model.id), [MODEL, "tencent/hy4-flash", "minimax/minimax-m3.1-flash"]);
     // An unknown model's refusal names only what they can use.
     const unknown = await errorOf(await chat(service, token, { ...AUTOPILOT, model: "not-a-model" }, "s-1"));
     assert.equal(unknown.code, "model_not_allowed");
-    assert.equal(unknown.message, `This key serves ${MODEL} only, and it can't serve "not-a-model". Your client is pointed at dl: start it without dl, or pick a model dl serves.`);
-    assert.deepEqual(unknown.allowed, [MODEL]);
+    assert.equal(unknown.message, `This key serves ${MODEL}, tencent/hy4-flash, minimax/minimax-m3.1-flash only, and it can't serve "not-a-model". Your client is pointed at dl: start it without dl, or pick a model dl serves.`);
+    assert.deepEqual(unknown.allowed, [MODEL, "tencent/hy4-flash", "minimax/minimax-m3.1-flash"]);
   });
 
   it("never trusts a person for paying: a top-up, a Pro payment or an active Pro subscription leaves GPT-6 refused", async () => {

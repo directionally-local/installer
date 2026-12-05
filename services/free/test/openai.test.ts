@@ -11,6 +11,8 @@ const LUNA = "gpt-6-luna";
 const SOL = "gpt-6.1-sol";
 const ASTRA = "gpt-6-astra";
 const DEEPSEEK = MODEL;
+const HY4 = "tencent/hy4-flash";
+const MINIMAX = "minimax/minimax-m3.1-flash";
 
 const OPENAI = { OPENAI_API_KEY: "sk-openai-test" };
 const BOTH = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test" };
@@ -129,7 +131,7 @@ describe("weekly pools", () => {
     assert.equal(body.pools.sol!.tokensPerWeek, 10_000_000);
     assert.equal(body.pools.astra!.tokensPerWeek, 3_000_000);
     assert.deepEqual(body.pools.luna!.models, [LUNA]);
-    assert.deepEqual(body.pools.deepseek!.models, [DEEPSEEK]);
+    assert.deepEqual(body.pools.deepseek!.models, [DEEPSEEK, HY4, MINIMAX]);
     assert.equal(body.pools.deepseek!.tokensPerWeek, null);
     assert.equal(body.pools.deepseek!.remaining, null);
     assert.deepEqual(body.pools.sol!.models, [SOL]);
@@ -174,14 +176,16 @@ describe("status and models", () => {
       [SOL, "openai"],
       [ASTRA, "openai"],
       [DEEPSEEK, "luminal"],
+      [HY4, "openrouter"],
+      [MINIMAX, "openrouter"],
     ]);
   });
 
   it("leaves GPT-6 out while the person's GPT-6 budget is zero, but not for the admin", async () => {
     const { service, token, adminToken } = await member({ ...OPENAI, PER_PERSON_WEEKLY_USD_CAP: "0" });
     const ids = async (t: string) => ((await (await service.request("GET", "/v1/models", { token: t })).json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
-    assert.deepEqual(await ids(token), [DEEPSEEK]);
-    assert.deepEqual(await ids(adminToken), [LUNA, SOL, ASTRA, DEEPSEEK]);
+    assert.deepEqual(await ids(token), [DEEPSEEK, HY4, MINIMAX]);
+    assert.deepEqual(await ids(adminToken), [LUNA, SOL, ASTRA, DEEPSEEK, HY4, MINIMAX]);
   });
 
   it("says which models can serve now, without amounts", async () => {

@@ -27,7 +27,7 @@ export type Provider = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfr
  * A model's line, as /v1/providers shows it: what the model is, whoever serves it. Not a
  * budget: DeepSeek, GLM and Kimi all spend the one open-models budget (`family` "deepseek").
  */
-export type ModelLine = "gpt6" | "deepseek" | "glm" | "kimi";
+export type ModelLine = "gpt6" | "deepseek" | "glm" | "kimi" | "hy4" | "minimax";
 
 /**
  * A marketplace provider's per-request rules (Liquid Inference): the sellers that may serve the
@@ -327,6 +327,47 @@ export const FREE_MODELS: readonly FreeModel[] = [
     ],
     plans: "all",
     ownCaps: true,
+  },
+  // Two more open models for the Product Hunt launch (ENG-286), served by OpenRouter, which has
+  // both live today (checked at https://openrouter.ai/api/v1/models on 2026-12-05; its list
+  // prices, what its credit is charged). DeepInfra also lists Hy4, but is not configured for it;
+  // MiniMax is on Liquid and Fireworks too, and both are off for general use (Liquid paused,
+  // Fireworks a per-person pilot). Each gets its own weekly cap per plan (plans.ts) and falls
+  // back to DeepSeek when that cap is spent (plan-limits.ts).
+  {
+    id: "tencent/hy4-flash",
+    name: "Hy4 Flash",
+    provider: "openrouter",
+    upstreamModel: "tencent/hy4-flash",
+    pool: "deepseek",
+    family: "deepseek",
+    prices: { input: 0.07, cached: 0.003, output: 0.281 },
+    contextWindow: 1_048_576,
+    // The smallest output cap among its hosts (Tencent's); a request stays within every host's window.
+    maxOutputTokens: 65_536,
+    // Image input on every host.
+    vision: true,
+    reasoning: true,
+    fallback: "deepseek/deepseek-v4.1-flash-1017",
+    line: "hy4",
+  },
+  {
+    id: "minimax/minimax-m3.1-flash",
+    name: "MiniMax M3.1 Flash",
+    provider: "openrouter",
+    upstreamModel: "minimax/minimax-m3.1-flash",
+    pool: "deepseek",
+    family: "deepseek",
+    // The un-discounted list price (MiniMax's own host is half off 15:00–01:00 UTC); the safe
+    // upper bound for the allowance, while the provider reports what it actually billed.
+    prices: { input: 0.15, cached: 0.015, output: 0.6 },
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    // Image and video input.
+    vision: true,
+    reasoning: true,
+    fallback: "deepseek/deepseek-v4.1-flash-1017",
+    line: "minimax",
   },
 ];
 

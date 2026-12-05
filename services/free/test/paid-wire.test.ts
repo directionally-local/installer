@@ -20,6 +20,9 @@ const { DIGEST_CRON } = await import("../src/app.js");
 
 const SOL = "gpt-6.1-sol";
 const KIMI = "moonshotai/kimi-k3.1-pro";
+const HY4 = "tencent/hy4-flash";
+const GLM = "z-ai/glm-5.3-flash";
+const MINIMAX = "minimax/minimax-m3.1-flash";
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
@@ -71,16 +74,23 @@ describe("parts A and B: one plan", () => {
     assert.deepEqual(me.limits.map((bar: any) => [bar.model, bar.tokensPerWeek, bar.countedTokensPerWeek]), [
       [MODEL, 150_000_000, 9_615_000],
       [KIMI, 1_500_000, 96_150],
+      [HY4, 450_000_000, 28_845_000],
+      [GLM, 90_000_000, 5_769_000],
+      [MINIMAX, 150_000_000, 9_615_000],
     ]);
     assert.equal(me.limits[0].countedUsed, 200 + 76 + 10);
     assert.equal(me.limits[0].state, "ok");
     assert.equal(me.gpt6Bonus, null, "the bonus is off by default");
-    assert.match(me.plan.description, /^DeepSeek V4\.1 Flash ~150M\/week \+ Kimi K3\.1 ~1\.5M\/week \(95\.5% caching applied\)/);
+    assert.match(me.plan.description, /^DeepSeek V4\.1 Flash ~150M\/week \+ Kimi K3\.1 ~1\.5M\/week \+ Hy4 Flash ~450M\/week/);
+    assert.match(me.plan.description, /\(95\.5% caching applied\)\. Weekly limits reset Mon 00:00 UTC\.$/);
     const week = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(week.plan, "plus");
     assert.deepEqual(week.models.map((model: any) => [model.model, model.limit?.tokensPerWeek]), [
       [MODEL, 150_000_000],
       [KIMI, 1_500_000],
+      [HY4, 450_000_000],
+      [GLM, 90_000_000],
+      [MINIMAX, 150_000_000],
     ]);
     assert.equal(week.models[0].countedTokens, 286);
     assert.deepEqual(week.tools.map((tool: any) => tool.tool), ["other"]);
@@ -104,8 +114,9 @@ describe("parts A and B: one plan", () => {
     assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd]), [["starter", 7], ["plus", 20], ["max", 60]]);
     assert.equal(body.plans[0].models[0].tokensPerWeek, 70_000_000);
     assert.equal(body.plans[0].models[0].text, "DeepSeek V4.1 Flash ~70M/week (95.5% caching applied)");
-    assert.equal(body.plans[0].description, "DeepSeek V4.1 Flash ~70M/week (95.5% caching applied). Weekly limits reset Mon 00:00 UTC.");
-    assert.equal(body.plans[2].models.length, 2);
+    assert.match(body.plans[0].description, /^DeepSeek V4\.1 Flash ~70M\/week \+ Hy4 Flash ~100M\/week/);
+    assert.match(body.plans[0].description, /\(95\.5% caching applied\)\. Weekly limits reset Mon 00:00 UTC\.$/);
+    assert.equal(body.plans[2].models.length, 5);
     assert.equal(body.caching.realToCounted, 0.0641);
     assert.equal(body.gpt6Bonus.enabled, false);
     // No public refund promise: the window is the admin refund's alone.
@@ -369,6 +380,9 @@ describe("the Monday email to paying accounts (plan_reset)", () => {
       sessions: 0,
     });
     assert.equal(values.tokens, "~150M");
-    assert.equal(values.models, "- DeepSeek V4.1 Flash, weekly limit ~150M (95.5% caching applied): not used last week\n- Kimi K3.1, weekly limit ~1.5M (95.5% caching applied): not used last week");
+    assert.equal(
+      values.models,
+      "- DeepSeek V4.1 Flash, weekly limit ~150M (95.5% caching applied): not used last week\n- Kimi K3.1, weekly limit ~1.5M (95.5% caching applied): not used last week\n- Hy4 Flash, weekly limit ~450M (95.5% caching applied): not used last week\n- GLM 5.3 Flash, weekly limit ~90M (95.5% caching applied): not used last week\n- MiniMax M3.1 Flash, weekly limit ~150M (95.5% caching applied): not used last week",
+    );
   });
 });

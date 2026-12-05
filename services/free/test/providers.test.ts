@@ -19,6 +19,8 @@ import { signatureHeader } from "../src/stripe.js";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const GLM = "z-ai/glm-5.3";
 const GLM_FLASH = "z-ai/glm-5.3-flash";
+const HY4 = "tencent/hy4-flash";
+const MINIMAX = "minimax/minimax-m3.1-flash";
 const LIQUID_KEY = "sk-architect-test-secret";
 const HOOK = "https://alerts.test/hook";
 /** Liquid with a key and on, for every plan (the Pro-only default has its own tests below). */
@@ -113,14 +115,14 @@ describe("provider registry: OpenAI and Luminal unchanged", () => {
 
   it("without a Liquid key, nothing about Liquid shows: models, status, /v1/me, and a request for Kimi is an unknown model", async () => {
     const { service, token } = await member();
-    assert.deepEqual(await listed(service, token), ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", MODEL]);
+    assert.deepEqual(await listed(service, token), ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", MODEL, HY4, MINIMAX]);
     const status = (await (await service.request("GET", "/v1/status", { ip: ip() })).json()) as { models: Array<{ id: string }> };
     assert.deepEqual(
       status.models.map((model) => model.id),
-      ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", MODEL],
+      ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", MODEL, HY4, MINIMAX],
     );
     const me = (await (await service.request("GET", "/v1/me", { token, ip: ip() })).json()) as { models: string[]; pools: Record<string, { models: string[] }> };
-    assert.deepEqual(me.pools.deepseek!.models, [MODEL]);
+    assert.deepEqual(me.pools.deepseek!.models, [MODEL, HY4, MINIMAX]);
     assert.ok(!me.models.includes(KIMI));
     const refused = await chat(service, token, KIMI);
     assert.equal(refused.status, 400);

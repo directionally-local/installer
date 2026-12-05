@@ -810,6 +810,9 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     // dl.new's Free plan (free-plan.ts): off until the owner turns it on.
     freePlan: freePlanMode(env.FREE_PLAN),
     freePlanWeeklyRealTokens: whole(env.FREE_PLAN_WEEKLY_REAL_TOKENS, FREE_PLAN_DEFAULTS.freePlanWeeklyRealTokens, "FREE_PLAN_WEEKLY_REAL_TOKENS"),
+    "freePlanTokens.hy4": whole(env.FREE_PLAN_TOKENS_HY4, FREE_PLAN_DEFAULTS["freePlanTokens.hy4"], "FREE_PLAN_TOKENS_HY4"),
+    "freePlanTokens.glm": whole(env.FREE_PLAN_TOKENS_GLM, FREE_PLAN_DEFAULTS["freePlanTokens.glm"], "FREE_PLAN_TOKENS_GLM"),
+    "freePlanTokens.minimax": whole(env.FREE_PLAN_TOKENS_MINIMAX, FREE_PLAN_DEFAULTS["freePlanTokens.minimax"], "FREE_PLAN_TOKENS_MINIMAX"),
     freePlanWeeklyUsdCap: amount(env.FREE_PLAN_WEEKLY_USD_CAP, FREE_PLAN_DEFAULTS.freePlanWeeklyUsdCap, "FREE_PLAN_WEEKLY_USD_CAP"),
     freePlanMinAccountAgeDays: whole(env.FREE_PLAN_MIN_ACCOUNT_AGE_DAYS, FREE_PLAN_DEFAULTS.freePlanMinAccountAgeDays, "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS"),
     freePlanAllowlist: freePlanAllowlist(env.FREE_PLAN_ALLOWLIST),

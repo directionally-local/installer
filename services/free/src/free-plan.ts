@@ -23,6 +23,7 @@
  */
 
 import { approxTokens, countedLimit, PLAN_MIX_LABEL, WEEKS_PER_MONTH, type PlanSettingsConfig } from "./plans.js";
+import { DEEPSEEK_MODEL } from "./models.js";
 import { PLANS } from "./plan-prices.js";
 import { weekEnd, weekStart } from "./week.js";
 
@@ -34,6 +35,14 @@ export type FreePlanSettingsConfig = {
   freePlan: FreePlanMode;
   /** Real tokens a week (95.5% caching applied) of DeepSeek V4.1 Flash; enforced as counted. Default 10M. */
   freePlanWeeklyRealTokens: number;
+  /**
+   * The other models the Free plan serves (ENG-286), each with its own weekly cap in real tokens
+   * (95.5% caching applied; enforced as counted): Hy4 Flash 16M, GLM 5.3 Flash 3M, MiniMax M3.1
+   * Flash 5M. DeepSeek stays on `freePlanWeeklyRealTokens`.
+   */
+  "freePlanTokens.hy4": number;
+  "freePlanTokens.glm": number;
+  "freePlanTokens.minimax": number;
   /** What every Free account together may cost a week, USD (default 150). */
   freePlanWeeklyUsdCap: number;
   /** A GitHub account at least this many days old gets the Free plan (default 90). */
@@ -65,6 +74,10 @@ export type FreePlanSettingsConfig = {
 export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   freePlan: "off",
   freePlanWeeklyRealTokens: 10_000_000,
+  // ENG-286: each launch model's own Free cap, at about what the 10M DeepSeek cap costs us.
+  "freePlanTokens.hy4": 16_000_000,
+  "freePlanTokens.glm": 3_000_000,
+  "freePlanTokens.minimax": 5_000_000,
   freePlanWeeklyUsdCap: 150,
   freePlanMinAccountAgeDays: 90,
   freePlanAllowlist: [] as string[],
@@ -78,6 +91,9 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
 export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig, string>> = {
   freePlan: "FREE_PLAN",
   freePlanWeeklyRealTokens: "FREE_PLAN_WEEKLY_REAL_TOKENS",
+  "freePlanTokens.hy4": "FREE_PLAN_TOKENS_HY4",
+  "freePlanTokens.glm": "FREE_PLAN_TOKENS_GLM",
+  "freePlanTokens.minimax": "FREE_PLAN_TOKENS_MINIMAX",
   freePlanWeeklyUsdCap: "FREE_PLAN_WEEKLY_USD_CAP",
   freePlanMinAccountAgeDays: "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS",
   freePlanAllowlist: "FREE_PLAN_ALLOWLIST",
@@ -95,6 +111,14 @@ export const FREE_PLAN_URL = "https://dl.new";
 export const FREE_PLAN_UPGRADE_URL = "https://dl.new/upgrade?plan=plus";
 const CACHING = `(${PLAN_MIX_LABEL})`;
 
+/** The Free plan's other models (ENG-286), by their setting name. Each has its own weekly cap. */
+export const FREE_PLAN_MODEL_KEYS = {
+  hy4: "tencent/hy4-flash",
+  glm: "z-ai/glm-5.3-flash",
+  minimax: "minimax/minimax-m3.1-flash",
+} as const;
+export type FreePlanModelKey = keyof typeof FREE_PLAN_MODEL_KEYS;
+
 export function freePlanOn(config: Pick<FreePlanSettingsConfig, "freePlan">): boolean {
   return config.freePlan === "on";
 }
@@ -102,6 +126,34 @@ export function freePlanOn(config: Pick<FreePlanSettingsConfig, "freePlan">): bo
 /** The week's cap as the counted tokens it is enforced at. */
 export function freePlanCountedLimit(config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens"> & { cachedTokenWeight: number }): number {
   return countedLimit(config.freePlanWeeklyRealTokens, config.cachedTokenWeight);
+}
+
+/**
+ * A model's own weekly cap on Free, in real tokens (95.5% caching applied): DeepSeek's is
+ * `freePlanWeeklyRealTokens`, the launch models' are `freePlanTokens.<key>` (ENG-286).
+ * Undefined for a model the Free plan doesn't serve.
+ */
+export function freePlanRealTokensFor(config: FreePlanSettingsConfig, modelId: string): number | undefined {
+  if (modelId === DEEPSEEK_MODEL) return config.freePlanWeeklyRealTokens;
+  for (const [key, id] of Object.entries(FREE_PLAN_MODEL_KEYS) as Array<[FreePlanModelKey, string]>) {
+    if (id === modelId) return config[`freePlanTokens.${key}`];
+  }
+  return undefined;
+}
+
+/** A model's cap on Free as the counted tokens it is enforced at; undefined when the plan doesn't serve it. */
+export function freePlanCountedLimitFor(config: FreePlanSettingsConfig & { cachedTokenWeight: number }, modelId: string): number | undefined {
+  const realTokens = freePlanRealTokensFor(config, modelId);
+  return realTokens === undefined ? undefined : countedLimit(realTokens, config.cachedTokenWeight);
+}
+
+/** Every model the Free plan serves, DeepSeek first, with its weekly cap (real and counted). */
+export function freePlanModelLimits(config: FreePlanSettingsConfig & { cachedTokenWeight: number }): Array<{ model: string; realTokens: number; countedTokens: number }> {
+  const entries: Array<{ model: string; realTokens: number }> = [
+    { model: DEEPSEEK_MODEL, realTokens: config.freePlanWeeklyRealTokens },
+    ...Object.entries(FREE_PLAN_MODEL_KEYS).map(([key, model]) => ({ model, realTokens: config[`freePlanTokens.${key as FreePlanModelKey}`] })),
+  ];
+  return entries.filter((entry) => entry.realTokens > 0).map((entry) => ({ ...entry, countedTokens: countedLimit(entry.realTokens, config.cachedTokenWeight) }));
 }
 
 /** The automatic top-up as the counted tokens it is enforced at (the plan mix, like the week's cap). */

@@ -39,7 +39,7 @@ describe("accounts: ids and keys", () => {
   it("converts real tokens to counted at the cached weight (0.0641 at 0.02)", () => {
     assert.equal(Math.round(realToCounted(0.02) * 10_000) / 10_000, 0.0641);
     assert.equal(countedTokens(62_000_000, 0.02), 3_974_200);
-    assert.equal(planDescription(planLimits("plus", { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 })), "DeepSeek V4.1 Flash ~150M/week + Kimi K3.1 ~1.5M/week (95.5% caching applied). Weekly limits reset Mon 00:00 UTC.");
+    assert.equal(planDescription(planLimits("plus", { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 })), "DeepSeek V4.1 Flash ~150M/week + Kimi K3.1 ~1.5M/week + Hy4 Flash ~450M/week + GLM 5.3 Flash ~90M/week + MiniMax M3.1 Flash ~150M/week (95.5% caching applied). Weekly limits reset Mon 00:00 UTC.");
   });
 });
 

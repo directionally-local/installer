@@ -83,7 +83,7 @@ describe("account", () => {
     assert.equal(body.allowance.usedThisWeek, 0);
     assert.equal(body.allowance.remaining, 50_000_000);
     assert.equal(body.allowance.resetsAt, "2026-11-09T00:00:00.000Z");
-    assert.deepEqual(body.models, ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "deepseek/deepseek-v4.1-flash-1017"]);
+    assert.deepEqual(body.models, ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "deepseek/deepseek-v4.1-flash-1017", "tencent/hy4-flash", "minimax/minimax-m3.1-flash"]);
 
     const models = (await (await service.request("GET", "/v1/models", { token: access_token })).json()) as { object: string; data: Array<{ id: string; object: string }> };
     assert.equal(models.object, "list");
@@ -92,6 +92,8 @@ describe("account", () => {
       ["gpt-6.1-sol", "model"],
       ["gpt-6-astra", "model"],
       ["deepseek/deepseek-v4.1-flash-1017", "model"],
+      ["tencent/hy4-flash", "model"],
+      ["minimax/minimax-m3.1-flash", "model"],
     ]);
   });
 });
