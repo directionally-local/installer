@@ -271,7 +271,7 @@ describe("chat completions", () => {
     // A client still wired to dl that picks another provider's model: named, with the way out.
     const foreign = ((await (await chat(service, token, { model: "claude-opus-5-5" })).json()) as { error: { message: string; requested: string } }).error;
     assert.equal(foreign.requested, "claude-opus-5-5");
-    assert.match(foreign.message, /^claude-opus-5-5 isn't a dl\.new model\. This key serves /);
+    assert.match(foreign.message, /^claude-opus-5-5 isn't a dl\.new model\. This dl\.new key serves /);
     assert.match(foreign.message, /point it at the provider that model belongs to, or use one of the dl models/);
   });
 
