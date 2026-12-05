@@ -63,6 +63,14 @@ async function call(fetcher: Fetch, secretKey: string, path: string, body: Recor
   return parsed;
 }
 
+/** A Fast top-up pack at Checkout: real tokens, the inline price in cents, and the counted tokens it grants. */
+export interface FastTopupCheckout {
+  tokens: number;
+  priceCents: number;
+  countedTokens: number;
+  plan: string;
+}
+
 /** The Checkout Session parameters for a product (exported for tests). */
 export function checkoutParams(input: {
   product: Product;
@@ -74,18 +82,33 @@ export function checkoutParams(input: {
   proPriceCents?: number;
   /** A top-up: how many $1 units to start at, and the range the buyer may change it to on the page. */
   topup?: TopupQuantity;
+  /** A Fast top-up pack: priced inline, no Stripe Price needed. */
+  fastTopup?: FastTopupCheckout;
 }): Record<string, unknown> {
   const { product, config } = input;
   const price = config.priceTopup;
-  // `topup_kind: usd`: a dollar top-up (usage dollars); a top-up session without it is the old token kind.
-  const metadata = { github_id: String(input.githubId), github_login: input.login, product, ...(product === "topup" ? { topup_kind: "usd" } : {}) };
+  const fast = input.fastTopup;
+  // `topup_kind: usd`: a dollar top-up (usage dollars); `tokens`: a Fast pack (counted tokens);
+  // a top-up session without it is the old token kind.
+  const metadata = {
+    github_id: String(input.githubId),
+    github_login: input.login,
+    product,
+    ...(product === "topup"
+      ? fast
+        ? { topup_kind: "tokens", topup_tokens: String(fast.tokens), topup_counted: String(fast.countedTokens), plan: fast.plan }
+        : { topup_kind: "usd" }
+      : {}),
+  };
   const topup = input.topup;
   const line =
-    product === "topup" && topup
-      ? { price, quantity: topup.quantity, adjustable_quantity: { enabled: true, minimum: topup.minQuantity, maximum: topup.maxQuantity } }
-      : product === "pro"
-        ? { price_data: proPriceData(input.proPriceCents), quantity: 1 }
-        : { price, quantity: 1 };
+    product === "topup" && fast
+      ? { price_data: fastTopupPriceData(fast), quantity: 1 }
+      : product === "topup" && topup
+        ? { price, quantity: topup.quantity, adjustable_quantity: { enabled: true, minimum: topup.minQuantity, maximum: topup.maxQuantity } }
+        : product === "pro"
+          ? { price_data: proPriceData(input.proPriceCents), quantity: 1 }
+          : { price, quantity: 1 };
   return {
     mode: product === "pro" ? "subscription" : "payment",
     line_items: [line],
@@ -127,6 +150,23 @@ export function proPriceData(cents: number | undefined): Record<string, unknown>
   };
 }
 
+/**
+ * A Fast top-up pack's inline price: USD, tax added on top (exclusive), the same tax code as the
+ * other products. No Stripe Product or Price has to exist.
+ */
+export function fastTopupPriceData(fast: FastTopupCheckout): Record<string, unknown> {
+  return {
+    currency: "usd",
+    unit_amount: fast.priceCents,
+    tax_behavior: "exclusive",
+    product_data: {
+      name: `dl.new Fast top-up, ${fast.tokens / 1_000_000}M tokens`,
+      tax_code: "txcd_10000000",
+      metadata: { product: "topup", plan: fast.plan },
+    },
+  };
+}
+
 /** A dollar top-up's quantity ($1 units) and the range Checkout lets the buyer adjust it in. */
 export interface TopupQuantity {
   quantity: number;
@@ -136,7 +176,7 @@ export interface TopupQuantity {
 
 export async function createCheckout(
   fetcher: Fetch,
-  input: { product: Product; config: StripeConfig; githubId: number; login: string; customerId: string | null; idempotencyKey: string; proPriceCents?: number; topup?: TopupQuantity },
+  input: { product: Product; config: StripeConfig; githubId: number; login: string; customerId: string | null; idempotencyKey: string; proPriceCents?: number; topup?: TopupQuantity; fastTopup?: FastTopupCheckout },
 ): Promise<{ id: string; url: string }> {
   let session: Record<string, unknown>;
   try {

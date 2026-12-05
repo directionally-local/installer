@@ -19,13 +19,20 @@
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
 import type { Prices } from "./config.js";
 
-export const PAID_PLANS = ["starter", "plus", "max"] as const;
+export const PAID_PLANS = ["starter", "plus", "max", "fast20", "fast60", "fast129"] as const;
 export type PaidPlan = (typeof PAID_PLANS)[number];
 /** An account's plan: one of the paid plans, or "none" (not paying). */
 export type PlanTier = PaidPlan | "none";
 
 export function isPaidPlan(value: unknown): value is PaidPlan {
   return typeof value === "string" && (PAID_PLANS as readonly string[]).includes(value);
+}
+
+// TEMP ENG-274: replaced by the plan-config commit.
+export const FAST_PLANS = ["fast20", "fast60", "fast129"] as const;
+export type FastPlan = (typeof FAST_PLANS)[number];
+export function isFastPlan(value: unknown): value is FastPlan {
+  return typeof value === "string" && (FAST_PLANS as readonly string[]).includes(value);
 }
 
 /** The models a plan can include, by their short setting name. */
@@ -60,6 +67,9 @@ export type PlanSettingsConfig = {
   "planTokens.plus.kimi": number;
   "planTokens.max.deepseek": number;
   "planTokens.max.kimi": number;
+  "planTokens.fast20.deepseek": number;
+  "planTokens.fast60.deepseek": number;
+  "planTokens.fast129.deepseek": number;
 };
 
 /**
@@ -72,6 +82,9 @@ export const PLAN_DEFAULTS: PlanSettingsConfig = {
   "planTokens.plus.kimi": 1_500_000,
   "planTokens.max.deepseek": 450_000_000,
   "planTokens.max.kimi": 4_000_000,
+  "planTokens.fast20.deepseek": 40_000_000,
+  "planTokens.fast60.deepseek": 120_000_000,
+  "planTokens.fast129.deepseek": 260_000_000,
 };
 
 /** Every plan setting name, with its env var. */
@@ -81,6 +94,9 @@ export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>
   "planTokens.plus.kimi": "PLAN_TOKENS_PLUS_KIMI",
   "planTokens.max.deepseek": "PLAN_TOKENS_MAX_DEEPSEEK",
   "planTokens.max.kimi": "PLAN_TOKENS_MAX_KIMI",
+  "planTokens.fast20.deepseek": "PLAN_TOKENS_FAST20_DEEPSEEK",
+  "planTokens.fast60.deepseek": "PLAN_TOKENS_FAST60_DEEPSEEK",
+  "planTokens.fast129.deepseek": "PLAN_TOKENS_FAST129_DEEPSEEK",
 };
 
 /** The models of each plan, in the order they're shown (the default model first). */
@@ -88,6 +104,9 @@ const PLAN_MODELS: Readonly<Record<PaidPlan, readonly PlanModelKey[]>> = {
   starter: ["deepseek"],
   plus: ["deepseek", "kimi"],
   max: ["deepseek", "kimi"],
+  fast20: ["deepseek"],
+  fast60: ["deepseek"],
+  fast129: ["deepseek"],
 };
 
 /** One model's weekly limit on a plan. */
@@ -139,9 +158,22 @@ export function displayName(model: Pick<FreeModel, "id" | "name">): string {
   return model.name;
 }
 
-/** "Starter", "Plus", "Max". */
+/** "Starter", "Plus", "Max", "Fast", "Fast Plus", "Fast Max". */
 export function planName(plan: PaidPlan): string {
-  return plan === "starter" ? "Starter" : plan === "plus" ? "Plus" : "Max";
+  switch (plan) {
+    case "starter":
+      return "Starter";
+    case "plus":
+      return "Plus";
+    case "max":
+      return "Max";
+    case "fast20":
+      return "Fast";
+    case "fast60":
+      return "Fast Plus";
+    case "fast129":
+      return "Fast Max";
+  }
 }
 
 /**

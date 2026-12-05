@@ -19,10 +19,10 @@ import { applyPlanEvent, githubCallback, githubStart, googleCallback, googleStar
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
-import { ConfigError, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
+import { ConfigError, readFreeConfig, type FastTopupPack, type FreeConfig, type Upstream } from "./config.js";
 import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, SpendSummary, UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
-import { createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
+import { createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type FastTopupCheckout, type Product, type StripeEvent } from "./stripe.js";
 import { accessRequestAlert, deliverAlerts, isHeaderSafeAddress, pauseAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { policyOf, waitText } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
@@ -120,13 +120,14 @@ import { failedStream, responseAsStream, responseId, responsesError, streamFailu
 import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
+import { dollars, exactTokens, fastPackCounted, fastTopupPack } from "./fast-topup.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { countedLimit, displayName as planDisplayName, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
+import { countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { isPlanId, PLAN_IDS, PLANS, plansView, promoPrice, promoView } from "./plan-prices.js";
+import { isPlanId, PLAN_IDS, PLANS, plansView, promoPrice, promoView, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -1450,7 +1451,7 @@ export function usdLabel(amount: number): string {
  * see their plan in `plan` and manage it from the billing portal.
  */
 export interface SubscriptionOffer {
-  id: "starter" | "plus" | "max";
+  id: PlanId;
   name: string;
   priceUsd: number;
   promoPriceUsd: number | null;
@@ -1461,7 +1462,7 @@ export interface SubscriptionOffer {
 /** dl.new's Starter, Plus and Max plans: the same prices, promo and limits the web Checkout shows. */
 export async function subscriptionOffers(c: Ctx, config: FreeConfig): Promise<SubscriptionOffer[]> {
   const prices = c.config.stripe.prices ?? {};
-  if (!config.paidPlans || !c.config.stripe.secretKey || PLAN_IDS.some((id) => !prices[id])) return [];
+  if (!config.paidPlans || !c.config.stripe.secretKey || PLAN_IDS.some((id) => !isFastPlan(id) && !prices[id])) return [];
   const catalog = await planCatalogFor(c);
   return plansView({ catalog, available: true, promo: promoView(config, c.now()) }).plans.map((plan) => ({
     id: plan.id,
@@ -1474,7 +1475,7 @@ export async function subscriptionOffers(c: Ctx, config: FreeConfig): Promise<Su
 }
 
 export function offers(config: FreeConfig) {
-  const { pro, topup } = config.offers;
+  const { pro, topup, fastTopup } = config.offers;
   return {
     ...(config.proOffered ? { pro: proOffer(config, pro) } : {}),
     // A dollar top-up: whole units of `unitPriceUsd`, each adding `usageMultiplier` times its price in usage.
@@ -1485,6 +1486,11 @@ export function offers(config: FreeConfig) {
       usageMultiplier: topup.usageMultiplier,
       validDays: topup.validDays,
       fromPrice: usdLabel(topup.unitPriceUsd * topup.minQuantity),
+    },
+    // Fast top-up packs: real tokens for a price, valid `validDays`.
+    fastTopup: {
+      validDays: fastTopup.validDays,
+      packs: fastTopup.packs.map((pack) => ({ tokens: pack.tokens, tokensLabel: exactTokens(pack.tokens), priceUsd: pack.priceUsd, price: dollars(pack.priceUsd) })),
     },
   };
 }
@@ -3406,10 +3412,10 @@ function trialView(allowance: Allowance): { tokens: number; used: number; remain
 
 // ─── Billing ────────────────────────────────────────────────────────────────
 
-function billingReady(c: Ctx, product?: Product): Response | undefined {
+function billingReady(c: Ctx, product?: Product, fastPack = false): Response | undefined {
   const { stripe } = c.config;
-  // Pro is priced inline (stripe.ts proPriceData): only the top-up needs a Stripe Price id.
-  const price = product === "topup" ? stripe.priceTopup : "n/a";
+  // Pro and Fast packs are priced inline (stripe.ts): only the dollar top-up needs a Stripe Price id.
+  const price = product === "topup" && !fastPack ? stripe.priceTopup : "n/a";
   if (!stripe.secretKey || !price) return apiError(503, "billing_unavailable", "Paid plans aren't available yet. Your own key and the free tier still work.");
   return undefined;
 }
@@ -3426,13 +3432,22 @@ async function billingCheckout(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const product = body.product;
   if (product !== "pro" && product !== "topup") return apiError(400, "invalid_request", 'Send {product: "pro"} or {product: "topup"}.');
+  // A Fast top-up pack, by its token count: one of the configured packs.
+  const rawPack = body.pack === undefined || body.pack === null ? undefined : body.pack;
+  let pack: FastTopupPack | undefined;
+  if (rawPack !== undefined) {
+    if (product !== "topup") return apiError(400, "invalid_request", 'pack is only for {product: "topup"}.');
+    if (typeof rawPack !== "number" || !Number.isSafeInteger(rawPack) || rawPack <= 0) return apiError(400, "invalid_request", "pack must be a Fast top-up pack's token count.");
+    pack = fastTopupPack(c.config.offers.fastTopup.packs, rawPack);
+    if (!pack) return apiError(400, "invalid_request", "pack must be one of the Fast top-up packs' token counts.");
+  }
   // A top-up's quantity in $1 units (default the minimum); the buyer can still change it on Checkout, within the range.
   const range = c.config.offers.topup;
   const quantity = body.quantity === undefined || body.quantity === null ? range.minQuantity : Number(body.quantity);
   if (product === "topup" && (!Number.isInteger(quantity) || quantity < range.minQuantity || quantity > range.maxQuantity)) {
     return apiError(400, "invalid_request", `quantity must be a whole number from ${range.minQuantity} to ${range.maxQuantity}.`);
   }
-  return checkoutFor(c, identity, product, quantity, c.config.stripe);
+  return checkoutFor(c, identity, product, quantity, c.config.stripe, pack);
 }
 
 /**
@@ -3444,9 +3459,9 @@ function proNotOffered(): Response {
 }
 
 /** A Stripe Checkout page for `product`, returning to the URLs in `stripe` (the CLI's, or dl.new's web sign-up). */
-async function checkoutFor(c: Ctx, identity: Identity, product: Product, quantity: number, stripe: FreeConfig["stripe"]): Promise<Response> {
+async function checkoutFor(c: Ctx, identity: Identity, product: Product, quantity: number, stripe: FreeConfig["stripe"], pack?: FastTopupPack): Promise<Response> {
   const range = c.config.offers.topup;
-  const unavailable = billingReady(c, product);
+  const unavailable = billingReady(c, product, pack !== undefined);
   if (unavailable) return unavailable;
   const person = account(c, identity.githubId);
   const { config } = await runtime(c);
@@ -3459,6 +3474,13 @@ async function checkoutFor(c: Ctx, identity: Identity, product: Product, quantit
   // dl Pro's funnel: an Upgrade click (from Autopilot's /upgrade, the limit's screen, or dl.new).
   if (product === "pro") await countPro(c, "clicked", identity.githubId);
   const billing = await person.billing();
+  // A Fast pack: only a Fast plan may buy one, and it grants counted tokens at the plan mix.
+  let fastTopup: FastTopupCheckout | undefined;
+  if (product === "topup" && pack) {
+    const state = await person.planState(c.now());
+    if (!isFastPlan(state.tier)) return apiError(403, "fast_topup_unavailable", "Fast top-ups come with the Fast plans. Pick a Fast plan at dl.new to top up.");
+    fastTopup = { tokens: pack.tokens, priceCents: Math.round(pack.priceUsd * 100), countedTokens: fastPackCounted(pack, config.cachedTokenWeight), plan: state.tier };
+  }
   try {
     const session = await createCheckout(c.fetch, {
       product,
@@ -3468,7 +3490,7 @@ async function checkoutFor(c: Ctx, identity: Identity, product: Product, quantit
       customerId: billing.customerId,
       idempotencyKey: crypto.randomUUID(),
       proPriceCents: Math.round(config.offers.pro.priceUsdMonthly * 100),
-      ...(product === "topup" ? { topup: { quantity, minQuantity: range.minQuantity, maxQuantity: range.maxQuantity } } : {}),
+      ...(fastTopup ? { fastTopup } : product === "topup" ? { topup: { quantity, minQuantity: range.minQuantity, maxQuantity: range.maxQuantity } } : {}),
     });
     return json({ url: session.url });
   } catch (error) {
@@ -3555,6 +3577,15 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
         const { legacyTokens, usageMultiplier, validDays } = c.config.offers.topup;
         const createdAt = eventAt * 1000;
         const paidCents = cents(object.amount_subtotal ?? object.amount_total);
+        if (object.metadata?.topup_kind === "tokens") {
+          // A Fast pack: the counted tokens it was sold with, scoped to DeepSeek, for the pack's validity.
+          const tokens = positiveInt(object.metadata?.topup_tokens);
+          const counted = positiveInt(object.metadata?.topup_counted);
+          if (tokens === undefined || counted === undefined) return "ignored";
+          await account(c, githubId).grantTopup({ id: String(object.id), tokens: counted, model: DEEPSEEK_MODEL, createdAt, expiresAt: createdAt + c.config.offers.fastTopup.validDays * DAY_MS });
+          await alert(c, [await directory(c).recordPayment({ id: String(object.id), githubId, kind: "topup", amountCents: paidCents, at: createdAt })].filter(isAlert));
+          return "topup_granted";
+        }
         if (object.metadata?.topup_kind === "usd") {
           // Usage dollars: what was paid before tax (quantity × the unit price) times the multiplier.
           const usd = topupUsage(paidCents, usageMultiplier);
@@ -3614,6 +3645,12 @@ function isAlert(value: Alert | undefined): value is Alert {
 
 function cents(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : 0;
+}
+
+/** A positive whole number from a webhook's metadata (a string or a number), else undefined. */
+function positiveInt(value: unknown): number | undefined {
+  const parsed = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 /**

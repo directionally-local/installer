@@ -13,7 +13,7 @@ import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type
 import { PLAN_DEFAULTS, PLAN_SETTING_ENV, type PlanSettingsConfig } from "./plans.js";
 import { GPT6_BONUS_DEFAULTS, type Gpt6BonusSettingsConfig } from "./gpt6-bonus.js";
 import { FREE_ENDS_AT } from "./plan-limits.js";
-import { PROMO_DEFAULTS, REFUND_WINDOW_HOURS, type PromoSettingsConfig } from "./plan-prices.js";
+import { PROMO_DEFAULTS, REFUND_WINDOW_HOURS, type PlanId, type PromoSettingsConfig } from "./plan-prices.js";
 import { MAX_TRIAL_DAYS, TRIAL_DEFAULTS, type TrialSettingsConfig } from "./trials.js";
 import { FREE_PLAN_DEFAULTS, FREE_PLAN_MODES, type FreePlanMode, type FreePlanSettingsConfig } from "./free-plan.js";
 import { BROADCAST_EMAIL_PROVIDERS, EMAIL_BUDGET_DEFAULTS, type BroadcastEmailProvider, type EmailBudgetSettingsConfig } from "./email-budget.js";
@@ -504,6 +504,18 @@ export interface Prices {
 
 export type AlertKind = "auto" | "discord" | "slack" | "telegram";
 
+/** One Fast top-up pack: real tokens for a price in USD. */
+export interface FastTopupPack {
+  readonly tokens: number;
+  readonly priceUsd: number;
+}
+
+/** The Fast top-up packs and how long a pack's tokens last. */
+export interface FastTopupSettings {
+  readonly packs: readonly FastTopupPack[];
+  readonly validDays: number;
+}
+
 export interface Offers {
   /** `valueLine`: one short sentence a client shows next to the price (PRO_VALUE_LINE). */
   pro: { priceUsdMonthly: number; tokensPerWeek: number; valueLine: string };
@@ -513,6 +525,8 @@ export interface Offers {
    * `legacyTokens`: what a checkout started under the old token top-up still grants.
    */
   topup: { unitPriceUsd: number; minQuantity: number; maxQuantity: number; usageMultiplier: number; validDays: number; legacyTokens: number };
+  /** Fast top-up packs (FAST_TOPUP_PACKS, FAST_TOPUP_VALID_DAYS): real tokens for a price, valid `validDays`. */
+  fastTopup: FastTopupSettings;
 }
 
 export interface StripeConfig {
@@ -520,7 +534,7 @@ export interface StripeConfig {
   webhookSecret: string | undefined;
   priceTopup: string | undefined;
   /** dl.new's plans (plan-prices.ts): STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX, monthly Prices made in Stripe by the owner. */
-  prices?: { starter?: string; plus?: string; max?: string };
+  prices?: Partial<Record<PlanId, string>>;
   successUrl: string;
   cancelUrl: string;
   portalReturnUrl: string;
@@ -638,6 +652,13 @@ export const DEFAULTS = {
   topupValidDays: 90,
   /** The old token top-up ($3 for 50M tokens): checkouts started before dollar top-ups still get what they paid for. */
   topupLegacyTokens: 50_000_000,
+  /** Fast top-up packs: 50M real tokens for $6, 100M for $12 (FAST_TOPUP_PACKS, "tokens:USD" pairs). */
+  fastTopupPacks: [
+    { tokens: 50_000_000, priceUsd: 6 },
+    { tokens: 100_000_000, priceUsd: 12 },
+  ] as readonly FastTopupPack[],
+  /** How long a Fast top-up's tokens last (FAST_TOPUP_VALID_DAYS). */
+  fastTopupValidDays: 90,
   alertEmailFrom: "alerts@dl.new",
   billingSuccessUrl: "https://dl.new/billing/success",
   billingCancelUrl: "https://dl.new/billing/cancel",
@@ -739,6 +760,10 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
         usageMultiplier: multiplier(env.TOPUP_USAGE_MULTIPLIER),
         validDays: whole(env.TOPUP_VALID_DAYS, DEFAULTS.topupValidDays, "TOPUP_VALID_DAYS"),
         legacyTokens: whole(env.TOPUP_TOKENS, DEFAULTS.topupLegacyTokens, "TOPUP_TOKENS"),
+      },
+      fastTopup: {
+        packs: fastTopupPacks(env.FAST_TOPUP_PACKS),
+        validDays: whole(env.FAST_TOPUP_VALID_DAYS, DEFAULTS.fastTopupValidDays, "FAST_TOPUP_VALID_DAYS"),
       },
     },
     alertWebhookUrl: webhookUrl(env.ALERT_WEBHOOK_URL),
@@ -1108,6 +1133,31 @@ function quantities(env: Record<string, unknown>): { minQuantity: number; maxQua
     throw new ConfigError(`TOPUP_MIN_QUANTITY and TOPUP_MAX_QUANTITY must be 1 to 100 with the minimum no more than the maximum (got ${minQuantity} and ${maxQuantity}).`);
   }
   return { minQuantity, maxQuantity };
+}
+
+/**
+ * FAST_TOPUP_PACKS: "50000000:6,100000000:12" (tokens:USD), sorted by tokens ascending. Missing or
+ * empty: the defaults. Every entry must be a positive whole number of tokens and a finite positive
+ * price.
+ */
+function fastTopupPacks(value: unknown): readonly FastTopupPack[] {
+  const raw = text(value);
+  if (raw === undefined) return DEFAULTS.fastTopupPacks;
+  const packs = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const [tokensRaw, usdRaw, ...rest] = entry.split(":");
+      const tokens = Number(tokensRaw);
+      const priceUsd = Number(usdRaw);
+      if (rest.length > 0 || !Number.isSafeInteger(tokens) || tokens <= 0 || !Number.isFinite(priceUsd) || priceUsd <= 0) {
+        throw new ConfigError(`FAST_TOPUP_PACKS must be tokens:USD pairs like "50000000:6,100000000:12" (got "${raw}").`);
+      }
+      return { tokens, priceUsd };
+    });
+  if (packs.length === 0) return DEFAULTS.fastTopupPacks;
+  return packs.sort((a, b) => a.tokens - b.tokens);
 }
 
 /** TOPUP_USAGE_MULTIPLIER: usage dollars per dollar paid, 0.5 to 5. */
