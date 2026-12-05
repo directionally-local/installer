@@ -291,7 +291,7 @@ export function applyRemove(settings: Record<string, unknown>, state?: T3SetupSt
   if (isObject(prefs)) {
     const rest = { ...prefs };
     let prefsChanged = false;
-    if (hasCurrent && Object.hasOwn(prefs, DL_CLAUDE_INSTANCE)) {
+    if (Object.hasOwn(prefs, DL_CLAUDE_INSTANCE)) {
       delete rest[DL_CLAUDE_INSTANCE];
       const before = state?.providerModelPreferences;
       const beforeOurs = before?.present && isObject(before.value) ? before.value[DL_CLAUDE_INSTANCE] : undefined;
@@ -313,7 +313,7 @@ export function applyRemove(settings: Record<string, unknown>, state?: T3SetupSt
   }
 
   const selection = settings.defaultModelSelection;
-  if (isObject(selection) && ((hasCurrent && selection.instanceId === DL_CLAUDE_INSTANCE) || (hasV1 && selection.instanceId === V1_INSTANCE))) {
+  if (isObject(selection) && (selection.instanceId === DL_CLAUDE_INSTANCE || (hasV1 && selection.instanceId === V1_INSTANCE))) {
     const before = state?.defaultModelSelection;
     if (before?.present) next.defaultModelSelection = before.value;
     else delete next.defaultModelSelection;
