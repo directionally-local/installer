@@ -20,7 +20,7 @@ import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
-import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
+import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 import { DEEPSEEK_MODEL, familyOf, FREE_MODELS, isFirstChoice, upstreamsOf, type Family } from "./models.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
@@ -5322,7 +5322,8 @@ export class DirectoryObject extends DurableObject {
       credit: { balanceUsd: policy.luminalCreditUsd, leftUsd: Math.max(0, round(policy.luminalCreditUsd - live.creditUsedUsd)) },
       providers: this.#providersAdmin(now, policy)
         // OpenAI and Luminal have their own lines; a registry provider once it's on or has spent.
-        .filter((provider) => provider.kind === "registry" && (provider.status === "on" || provider.usedUsd > 0))
+        // A hidden provider (a per-person pilot) is never in the digest.
+        .filter((provider) => provider.kind === "registry" && providerSpec(provider.id).hidden !== true && (provider.status === "on" || provider.usedUsd > 0))
         .map((provider) => ({ name: provider.name, status: provider.status, balanceUsd: provider.balanceUsd, leftUsd: provider.leftUsd, weekUsd: provider.userWeekUsd, weeklyUsd: provider.weeklyBudgetUsd ?? undefined })),
       queueWaiting: data.queue.waiting,
       paused: envPaused || this.#paused(),

@@ -93,6 +93,18 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   (`https://api.deepinfra.com/v1/openai`), ships switched off, and its models are listed on by
   default, so turning `providerStatus.deepinfra` on is enough. Its credit is charged at its list
   prices (0.20 / 0.0059 / 0.60 per Mtok on DeepSeek, a promo may make the real bill lower).
+- **Fireworks** is a per-person pilot (ENG-266), not a public route: DeepSeek V4.1 Flash on its
+  Ultra-fast router (`accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast`, >1,000
+  tok/s) for just the GitHub ids in `providerAllowlist.fireworks` (env `FIREWORKS_ALLOWLIST`),
+  and nobody else. It is a `firstChoice` upstream of DeepSeek, so an allowlisted person keeps
+  asking for DeepSeek and gets the fast route; everyone else keeps the normal DeepSeek upstreams
+  with no error. Its spec is `hidden` (never in /v1/providers) and `allowlistedOnly`. On by
+  default with $100,000 of credit, no weekly budget and no per-person cap (the pilot is billed
+  monthly at cost from its `ProviderSpend`); `FIREWORKS_API_KEY` is the secret and
+  `FIREWORKS_STATUS`, `FIREWORKS_CREDIT_USD`, `FIREWORKS_WEEKLY_CREDIT_USD`,
+  `FIREWORKS_PERSON_WEEKLY_USD`, `FIREWORKS_OPT_IN`, `FIREWORKS_PLANS`, `FIREWORKS_MODELS`,
+  `FIREWORKS_ALLOWLIST` are the env names. Its credit is charged at its list prices
+  (1.20 / 0.024 / 4.80 per Mtok).
 - **Kimi is a dl Pro perk** while `providerPlans.liquid` is `"pro"` (the default). The rule is
   per model (`modelPlans`): `providerPlans.<id>` applies to the provider's models that have no
   `plans` of their own, and GLM 5.3 Flash has `plans: "all"`, so it stays free for everyone on

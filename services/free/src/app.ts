@@ -226,6 +226,8 @@ export const LIQUID_URL = `${providerSpec("liquid").baseUrl}/chat/completions`;
 export const OPENRELAY_URL = `${providerSpec("openrelay").baseUrl}/chat/completions`;
 /** DeepInfra's chat completions (providers.ts): OpenAI-compatible, the body goes as it is. */
 export const DEEPINFRA_URL = `${providerSpec("deepinfra").baseUrl}/chat/completions`;
+/** Fireworks' chat completions (providers.ts): OpenAI-compatible (ENG-266 per-person pilot). */
+export const FIREWORKS_URL = `${providerSpec("fireworks").baseUrl}/chat/completions`;
 /** OpenAI's Responses API: its chat completions API refuses function tools while GPT-6 reasons. */
 export const OPENAI_URL = "https://api.openai.com/v1/responses";
 /** OpenRouter-only request fields Luminal's OpenAI-compatible API doesn't take. */
@@ -1310,7 +1312,7 @@ export function routeServing(
   if (!isRegistryProvider(requested.provider) && requested.firstChoice) {
     // The first-choice upstreams that can serve now (on, listed, inside their credit and weekly
     // budgets), split into the ones this person is sent to first and the rest.
-    const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} });
+    const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId);
     const chosen = ready.filter((provider) => firstChoiceFor(config, requested, provider, personId));
     const rest = ready.filter((provider) => !chosen.includes(provider));
     const usual = usualServing(requested, gate, config);
@@ -2985,6 +2987,8 @@ function publicProviders(gate: Runtime, measures: Record<string, { tokensPerSeco
   const { config } = gate;
   const providers: PublicProviders["providers"] = [];
   for (const spec of PROVIDERS) {
+    // A hidden provider (a per-person pilot) is never in a public list.
+    if (spec.hidden === true) continue;
     if (providerKey(config, spec.id) === undefined) continue;
     const settings = providerSettings(config, spec.id);
     // A registry model is listed under the first upstream it's configured on (listedUpstream).
@@ -5189,6 +5193,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (provider === "deepinfra") {
       return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
+    if (provider === "fireworks") {
+      return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.fireworksFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+    }
     if (provider === "liquid") {
       // Liquid keeps a conversation on the seller that holds its prompt cache by session id: Claude
       // Code's own session id (x-claude-code-session-id, metadata.user_id) when the client sends no x-session-id.
@@ -5881,14 +5888,45 @@ async function deepinfraChat(
 }
 
 /**
- * One chat completions request to Luminal, Liquid or Open Relay, already in its shape. With
+ * One request to Fireworks (providers.ts, ENG-266): OpenAI-compatible chat completions. The
+ * client's body goes as it is with the model's wire id and the reserved output cap as
+ * `max_tokens` (Fireworks' name; `max_completion_tokens` is OpenAI's). Failures go back as
+ * Luminal's do, or with `retry` go to the next upstream; past a limit the fallback is decided
+ * before this (see chat). The credit is charged the usage at the upstream's `creditPrices`.
+ */
+async function fireworksChat(
+  c: Ctx,
+  input: {
+    model: FreeModel;
+    body: Record<string, unknown>;
+    stream: boolean;
+    maxTokens: number;
+    user: string;
+    started: number;
+    settle: Settle;
+    timeoutSeconds: number;
+    reservedAllowance: Allowance;
+    retry?: () => Promise<Response>;
+  },
+): Promise<Response> {
+  const { max_completion_tokens: _maxCompletion, reasoning, ...rest } = input.body;
+  const payload: Record<string, unknown> = { ...rest, model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user };
+  // OpenRouter's `reasoning: {effort}` is `reasoning_effort` in the OpenAI shape; the object itself isn't sent.
+  const effort = (reasoning as { effort?: unknown } | null | undefined)?.effort;
+  if (typeof effort === "string" && payload.reasoning_effort === undefined) payload.reasoning_effort = effort;
+  return compatibleChat(c, { upstream: "fireworks", url: FIREWORKS_URL, key: c.config.fireworksApiKey, payload }, input);
+}
+
+/**
+ * One chat completions request to Luminal, Liquid, Open Relay, DeepInfra or Fireworks, already in
+ * its shape. With
  * `retry`, a failure before anything reaches the client (429, 5xx, a timeout or network error,
  * Liquid's "no eligible offer", or the provider refusing the service's key) is settled as
  * nothing charged and handed to it instead of going back.
  */
 async function compatibleChat(
   c: Ctx,
-  target: { upstream: "luminal" | "liquid" | "openrelay" | "deepinfra"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
+  target: { upstream: "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
   input: { stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;
