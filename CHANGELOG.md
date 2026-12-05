@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.70.0](https://github.com/directionally-local/installer/compare/v0.69.1...v0.70.0) (2026-12-05)
+
+
+### Features
+
+* **doctor:** flag leftover by-hand setup that hijacks claude, codex or T3 Code (ENG-267) ([#618](https://github.com/directionally-local/installer/issues/618)) ([fdd0538](https://github.com/directionally-local/installer/commit/fdd05389532778ae8c1aec5183778e4ed9b74443))
+* **free:** Fast plans with ultra-fast routing (ENG-274) ([#622](https://github.com/directionally-local/installer/issues/622)) ([b5bc72f](https://github.com/directionally-local/installer/commit/b5bc72f9f334746a150fd3af51b0cd1a16828ca1))
+* **free:** invite-only pilot signup (ENG-266) ([#625](https://github.com/directionally-local/installer/issues/625)) ([c7be614](https://github.com/directionally-local/installer/commit/c7be6148953e9808d6edcbc8148ab802c4162538))
+* **free:** per-person Fireworks Ultra-fast route (ENG-266) ([#613](https://github.com/directionally-local/installer/issues/613)) ([413f1fe](https://github.com/directionally-local/installer/commit/413f1fed64eaa878698805b056df6fddbce6fb29))
+* **free:** serve Hy4 Flash and GLM 5.3 Flash on DeepInfra with per-plan caps (ENG-287) ([#627](https://github.com/directionally-local/installer/issues/627)) ([d2dd386](https://github.com/directionally-local/installer/commit/d2dd386f02f318a40812db37da71e71bb046cf3b))
+
+
+### Bug Fixes
+
+* **free:** explain the model_not_allowed refusal and pin t3 remove cleanup (ENG-268) ([#616](https://github.com/directionally-local/installer/issues/616)) ([239a851](https://github.com/directionally-local/installer/commit/239a85127375ad3c986dd71b1960ea1986fe3d7b))
+* **free:** list DeepSeek only to Free plan accounts (ENG-287) ([#628](https://github.com/directionally-local/installer/issues/628)) ([d3fe07a](https://github.com/directionally-local/installer/commit/d3fe07aa5cc2f3ba5f4d4d169eb7a1c2743d8bbd))
+* **free:** name the plans Ultra Fast (ENG-274) ([#624](https://github.com/directionally-local/installer/issues/624)) ([1fe8915](https://github.com/directionally-local/installer/commit/1fe8915059538717fb3d0f3df1ebfbefa54b435f))
+
 ## [0.69.1](https://github.com/directionally-local/installer/compare/v0.69.0...v0.69.1) (2026-12-04)
 
 
