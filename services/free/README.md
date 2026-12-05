@@ -914,6 +914,17 @@ The HTTP contract the site calls is [docs/web-api-paid.md](docs/web-api-paid.md)
   `checkout.session.completed` keeps the paid session unclaimed and emails "Finish setting up
   dl.new" (`dl.new/account?session_id=…`, 7 days). The account step claims it: the customer and
   subscription are linked, the plan starts, Stripe's customer gets the verified email.
+- **Fast plans (ENG-274).** `fast20` / `fast60` / `fast129` ($20 / $60 / $129 a month) are
+  DeepSeek-only plans on the Fireworks Ultra-fast route: 40M / 120M / 260M real tokens a week at
+  the plan mix (`planTokens.fast20|fast60|fast129.deepseek`), enforced as the same hard weekly
+  cap, no overage, no Kimi. They check out through the same `POST /web/checkout/plan` with the
+  Stripe Prices `STRIPE_PRICE_FAST20` / `STRIPE_PRICE_FAST60` / `STRIPE_PRICE_FAST129`
+  (`stripe.prices.fast20|fast60|fast129`). The plan is the only switch: `chat` passes it to
+  `servingModel`, which picks the gated Fireworks upstream for DeepSeek; standard plans, Free and
+  trials never reach it, and there is no speed flag, model id or endpoint a client can use. If
+  Fireworks is paused or out of credit, DeepSeek is served by the normal upstreams. `/web/plans`
+  returns the three cards in `fastPlans` (the site's Standard/Fast toggle) and `fastAvailable`
+  says whether their prices are all set.
 - **Plan state** lives in the Account object's `billing` row (`tier`, `payment_failed`, the first
   invoice for the refund). A plan stays on while past due (Stripe's retries decide);
   `unpaid`, `canceled` and `customer.subscription.deleted` end it. Upgrades are prorated and

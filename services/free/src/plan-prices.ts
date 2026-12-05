@@ -9,10 +9,14 @@
  * enforced is counted tokens.
  */
 
-import { PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, type PlanModelLimit } from "./plans.js";
+import { FAST_PLANS, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, isFastPlan, type PlanModelLimit } from "./plans.js";
 
-export const PLAN_IDS = ["starter", "plus", "max"] as const;
+export const PLAN_IDS = PAID_PLANS;
+export const STANDARD_PLAN_IDS = STANDARD_PLANS;
+export const FAST_PLAN_IDS = FAST_PLANS;
 export type PlanId = (typeof PLAN_IDS)[number];
+export type StandardPlanId = (typeof STANDARD_PLAN_IDS)[number];
+export type FastPlanId = (typeof FAST_PLAN_IDS)[number];
 
 export interface PlanSpec {
   id: PlanId;
@@ -20,11 +24,14 @@ export interface PlanSpec {
   priceUsd: number;
 }
 
-/** In card order. */
+/** In card order: the standard line first, then the Fast line (ENG-274). */
 export const PLANS: Record<PlanId, PlanSpec> = {
   starter: { id: "starter", name: "dl.new Starter", priceUsd: 7 },
   plus: { id: "plus", name: "dl.new Plus", priceUsd: 20 },
   max: { id: "max", name: "dl.new Max", priceUsd: 60 },
+  fast20: { id: "fast20", name: "dl.new Fast $20", priceUsd: 20 },
+  fast60: { id: "fast60", name: "dl.new Fast $60", priceUsd: 60 },
+  fast129: { id: "fast129", name: "dl.new Fast $129", priceUsd: 129 },
 };
 
 /** The caching mix the shown numbers assume: 95.5% cached input, 3.8% fresh input, 0.7% output (plans.ts PLAN_MIX). */
@@ -104,9 +111,15 @@ export function isPlanId(value: unknown): value is PlanId {
   return typeof value === "string" && (PLAN_IDS as readonly string[]).includes(value);
 }
 
-/** Whether `to` is a higher plan than `from`. */
+/**
+ * Whether `to` is a higher plan than `from`, on the same product line. Standard and Fast are
+ * separate lines (ENG-274): moving between them isn't an "upgrade" and never shows in the
+ * upgrade list; the bigger Fast plan is an upgrade of a smaller one.
+ */
 export function isUpgrade(from: PlanId, to: PlanId): boolean {
-  return PLAN_IDS.indexOf(to) > PLAN_IDS.indexOf(from);
+  if (isFastPlan(from) !== isFastPlan(to)) return false;
+  const line: readonly PlanId[] = isFastPlan(from) ? FAST_PLAN_IDS : STANDARD_PLAN_IDS;
+  return line.indexOf(to) > line.indexOf(from);
 }
 
 /**
@@ -128,41 +141,50 @@ export function planOfPrice(prices: Partial<Record<PlanId, string>>, priceId: un
  * The public catalog (GET /web/plans): A's prices and names with part B's catalogue
  * (`planCatalog()`: each model's real and counted tokens a week, its `text`, the bonus offer).
  */
+type PlanCatalogEntry = { id: string; models: ReadonlyArray<{ model: string; name: string; realTokensPerWeek: number; countedTokensPerWeek: number; text: string }> };
+
 export function plansView(input: {
   catalog: {
-    plans: ReadonlyArray<{ id: string; models: ReadonlyArray<{ model: string; name: string; realTokensPerWeek: number; countedTokensPerWeek: number; text: string }> }>;
+    plans: ReadonlyArray<PlanCatalogEntry>;
+    /** The Fast plans (ENG-274), a separate line; [] or left out when they aren't offered. */
+    fastPlans?: ReadonlyArray<PlanCatalogEntry>;
     mix: { cachedTokenWeight: number; countedFactor: number };
     bonus: unknown;
     resets: string;
   };
   available: boolean;
+  /** Whether the Fast plans can be checked out (all their Stripe prices are set). */
+  fastAvailable?: boolean;
   /** The launch offer now (promoView); inactive when left out. */
   promo?: PromoView;
 }) {
   const { catalog } = input;
   const promo = input.promo ?? INACTIVE_PROMO;
+  const card = (id: PlanId, found: PlanCatalogEntry | undefined) => {
+    const plan = PLANS[id];
+    const models = found?.models ?? [];
+    return {
+      id,
+      name: plan.name,
+      priceUsd: plan.priceUsd,
+      /** The first month's price while the offer runs (3.5 / 10 / 30 at 50%), else null. */
+      promoPriceUsd: promo.active && promo.percentOff !== null ? promoPrice(plan.priceUsd, promo.percentOff) : null,
+      interval: "month",
+      description: planDescription(models.map((model) => ({ name: model.name, realTokens: model.realTokensPerWeek }))),
+      models: models.map((model) => ({
+        id: model.model,
+        name: model.name,
+        tokensPerWeek: model.realTokensPerWeek,
+        approx: approxTokens(model.realTokensPerWeek),
+        countedTokensPerWeek: model.countedTokensPerWeek,
+        text: model.text,
+      })),
+    };
+  };
   return {
-    plans: PLAN_IDS.map((id) => {
-      const plan = PLANS[id];
-      const models = catalog.plans.find((entry) => entry.id === id)?.models ?? [];
-      return {
-        id,
-        name: plan.name,
-        priceUsd: plan.priceUsd,
-        /** The first month's price while the offer runs (3.5 / 10 / 30 at 50%), else null. */
-        promoPriceUsd: promo.active && promo.percentOff !== null ? promoPrice(plan.priceUsd, promo.percentOff) : null,
-        interval: "month",
-        description: planDescription(models.map((model) => ({ name: model.name, realTokens: model.realTokensPerWeek }))),
-        models: models.map((model) => ({
-          id: model.model,
-          name: model.name,
-          tokensPerWeek: model.realTokensPerWeek,
-          approx: approxTokens(model.realTokensPerWeek),
-          countedTokensPerWeek: model.countedTokensPerWeek,
-          text: model.text,
-        })),
-      };
-    }),
+    plans: STANDARD_PLAN_IDS.map((id) => card(id, catalog.plans.find((entry) => entry.id === id))),
+    /** The Fast line: three cards, shown behind the Standard/Fast toggle (the site's job). */
+    fastPlans: FAST_PLAN_IDS.map((id) => card(id, catalog.fastPlans?.find((entry) => entry.id === id))),
     caching: { assumedCachedShare: ASSUMED_MIX.cached, label: CACHING_LABEL, cachedTokenWeight: catalog.mix.cachedTokenWeight, realToCounted: Math.round(catalog.mix.countedFactor * 10_000) / 10_000 },
     resets: catalog.resets,
     /** The GPT-6 launch bonus offer (plan-usage.ts bonusOffer): `fullyClaimed` shows "GPT-6 launch bonus: fully claimed". */
@@ -170,6 +192,7 @@ export function plansView(input: {
     /** The launch offer: {active, percentOff, label, endsAt}; only `active: true` may show a discount. */
     promo,
     available: input.available,
+    fastAvailable: input.fastAvailable ?? input.available,
   };
 }
 

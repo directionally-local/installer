@@ -8,7 +8,7 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
-import { PAID_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, planLimits, planName, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, planLimits, planName, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -40,18 +40,21 @@ export function bonusOffer(config: Config, fullyClaimed: boolean, now: number) {
  * a Checkout line item or the welcome email shows per model.
  */
 export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, now: number) {
-  return {
-    plans: PAID_PLANS.map((plan) => ({
-      id: plan,
-      name: planName(plan),
-      models: planLimits(plan, config).map((limit) => ({
-        model: limit.model,
-        name: limit.name,
-        realTokensPerWeek: limit.realTokens,
-        countedTokensPerWeek: limit.countedTokens,
-        text: `${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`,
-      })),
+  const entry = (plan: PaidPlan) => ({
+    id: plan,
+    name: planName(plan),
+    models: planLimits(plan, config).map((limit) => ({
+      model: limit.model,
+      name: limit.name,
+      realTokensPerWeek: limit.realTokens,
+      countedTokensPerWeek: limit.countedTokens,
+      text: `${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`,
     })),
+  });
+  return {
+    plans: STANDARD_PLANS.map(entry),
+    // The Fast line (ENG-274), a separate set of cards behind the site's toggle.
+    fastPlans: FAST_PLANS.map(entry),
     mix: mixView(config.cachedTokenWeight),
     resets: "Mon 00:00 UTC",
     bonus: bonusOffer(config, bonus.fullyClaimed, now),

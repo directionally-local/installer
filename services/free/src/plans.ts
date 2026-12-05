@@ -1,6 +1,7 @@
 /**
- * dl.new's paid plans (Starter, Plus, Max): which models each one includes and its fixed weekly
- * limit per model. No multipliers and no shared pool: every model has its own meter.
+ * dl.new's paid plans (Starter, Plus, Max and the Fast line: Fast $20/$60/$129, ENG-274): which
+ * models each one includes and its fixed weekly limit per model. No multipliers and no shared
+ * pool: every model has its own meter.
  *
  * Limits are set and shown in REAL tokens with caching applied ("~62M a week (95.5% caching
  * applied)"), and enforced in COUNTED tokens: cached input at `cachedTokenWeight` (0.02 live),
@@ -19,13 +20,27 @@
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
 import type { Prices } from "./config.js";
 
-export const PAID_PLANS = ["starter", "plus", "max"] as const;
+/** The standard plans. */
+export const STANDARD_PLANS = ["starter", "plus", "max"] as const;
+/**
+ * The Fast plans (ENG-274): DeepSeek only, served by the Fireworks Ultra-fast route, with a hard
+ * weekly real-token cap and no overage. Same endpoint and model id as every other plan; the plan
+ * is what selects the upstream (app.ts routeServing), never a client flag.
+ */
+export const FAST_PLANS = ["fast20", "fast60", "fast129"] as const;
+export const PAID_PLANS = [...STANDARD_PLANS, ...FAST_PLANS] as const;
 export type PaidPlan = (typeof PAID_PLANS)[number];
+export type StandardPlan = (typeof STANDARD_PLANS)[number];
+export type FastPlan = (typeof FAST_PLANS)[number];
 /** An account's plan: one of the paid plans, or "none" (not paying). */
 export type PlanTier = PaidPlan | "none";
 
 export function isPaidPlan(value: unknown): value is PaidPlan {
   return typeof value === "string" && (PAID_PLANS as readonly string[]).includes(value);
+}
+
+export function isFastPlan(value: unknown): value is FastPlan {
+  return typeof value === "string" && (FAST_PLANS as readonly string[]).includes(value);
 }
 
 /** The models a plan can include, by their short setting name. */
@@ -60,6 +75,10 @@ export type PlanSettingsConfig = {
   "planTokens.plus.kimi": number;
   "planTokens.max.deepseek": number;
   "planTokens.max.kimi": number;
+  /** The Fast plans' weekly DeepSeek cap, real tokens: what is enforced (counted) follows the mix. */
+  "planTokens.fast20.deepseek": number;
+  "planTokens.fast60.deepseek": number;
+  "planTokens.fast129.deepseek": number;
 };
 
 /**
@@ -72,6 +91,11 @@ export const PLAN_DEFAULTS: PlanSettingsConfig = {
   "planTokens.plus.kimi": 1_500_000,
   "planTokens.max.deepseek": 450_000_000,
   "planTokens.max.kimi": 4_000_000,
+  // Fast plans (ENG-274): real tokens a week on DeepSeek at the plan mix. The caps cost
+  // $17.68 / $53.05 / $114.95 a month at Fireworks list prices (~11–12% margin at $20/$60/$129).
+  "planTokens.fast20.deepseek": 40_000_000,
+  "planTokens.fast60.deepseek": 120_000_000,
+  "planTokens.fast129.deepseek": 260_000_000,
 };
 
 /** Every plan setting name, with its env var. */
@@ -81,6 +105,9 @@ export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>
   "planTokens.plus.kimi": "PLAN_TOKENS_PLUS_KIMI",
   "planTokens.max.deepseek": "PLAN_TOKENS_MAX_DEEPSEEK",
   "planTokens.max.kimi": "PLAN_TOKENS_MAX_KIMI",
+  "planTokens.fast20.deepseek": "PLAN_TOKENS_FAST20_DEEPSEEK",
+  "planTokens.fast60.deepseek": "PLAN_TOKENS_FAST60_DEEPSEEK",
+  "planTokens.fast129.deepseek": "PLAN_TOKENS_FAST129_DEEPSEEK",
 };
 
 /** The models of each plan, in the order they're shown (the default model first). */
@@ -88,6 +115,10 @@ const PLAN_MODELS: Readonly<Record<PaidPlan, readonly PlanModelKey[]>> = {
   starter: ["deepseek"],
   plus: ["deepseek", "kimi"],
   max: ["deepseek", "kimi"],
+  // Fast plans are DeepSeek only: Kimi is a standard-plan perk.
+  fast20: ["deepseek"],
+  fast60: ["deepseek"],
+  fast129: ["deepseek"],
 };
 
 /** One model's weekly limit on a plan. */
@@ -122,14 +153,30 @@ export function planDefaultModel(_plan: PaidPlan): string {
   return DEEPSEEK_MODEL;
 }
 
-/** The cheapest plan that includes `modelId` with more than `plan` gives, for the upgrade line; undefined at the top. */
+/**
+ * The next plan that includes `modelId` with more than `plan` gives, for the upgrade line;
+ * undefined at the top of its line. Standard and Fast plans are separate product lines: a
+ * standard account is never told to upgrade to a Fast plan, and a Fast account only ever sees
+ * the bigger Fast plans.
+ */
 export function upgradeFor(plan: PaidPlan, modelId: string, config: PlanSettingsConfig & { cachedTokenWeight: number }): { plan: PaidPlan; limit: PlanModelLimit } | undefined {
   const mine = planLimitFor(plan, modelId, config)?.realTokens ?? 0;
-  for (const next of PAID_PLANS.slice(PAID_PLANS.indexOf(plan) + 1)) {
+  for (const next of upgradesAfter(plan)) {
     const limit = planLimitFor(next, modelId, config);
     if (limit && limit.realTokens > mine) return { plan: next, limit };
   }
   return undefined;
+}
+
+/** The plans above `plan` on its own line (standard or Fast), in ascending order. */
+function upgradesAfter(plan: PaidPlan): readonly PaidPlan[] {
+  const line: readonly PaidPlan[] = isFastPlan(plan) ? FAST_PLANS : STANDARD_PLANS;
+  return line.slice(line.indexOf(plan) + 1);
+}
+
+/** The plans above `plan` on its own line, for the account page's upgrade list. */
+export function plansAfter(plan: PaidPlan): readonly PaidPlan[] {
+  return upgradesAfter(plan);
 }
 
 /** The name users see: "Kimi K3.1" and "DeepSeek V4.1 Flash", without the catalogue's suffixes. */
@@ -139,9 +186,12 @@ export function displayName(model: Pick<FreeModel, "id" | "name">): string {
   return model.name;
 }
 
-/** "Starter", "Plus", "Max". */
+/** "Starter", "Plus", "Max", "Fast $20", "Fast $60", "Fast $129". */
 export function planName(plan: PaidPlan): string {
-  return plan === "starter" ? "Starter" : plan === "plus" ? "Plus" : "Max";
+  if (plan === "starter") return "Starter";
+  if (plan === "plus") return "Plus";
+  if (plan === "max") return "Max";
+  return `Fast $${plan === "fast20" ? 20 : plan === "fast60" ? 60 : 129}`;
 }
 
 /**

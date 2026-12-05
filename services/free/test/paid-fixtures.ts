@@ -8,7 +8,14 @@ import type { Service } from "./harness.js";
  */
 
 export const WEBHOOK_SECRET = "whsec_test_paid_0123456789";
-export const PRICES = { starter: "price_starter123", plus: "price_plus123", max: "price_max123" } as const;
+export const PRICES = {
+  starter: "price_starter123",
+  plus: "price_plus123",
+  max: "price_max123",
+  fast20: "price_fast20123",
+  fast60: "price_fast60123",
+  fast129: "price_fast129123",
+} as const;
 export const PAID_VARS = {
   OPEN_ADMISSION: "true",
   LUMINAL_API_KEY: "lum-test",
@@ -17,6 +24,9 @@ export const PAID_VARS = {
   STRIPE_PRICE_STARTER: PRICES.starter,
   STRIPE_PRICE_PLUS: PRICES.plus,
   STRIPE_PRICE_MAX: PRICES.max,
+  STRIPE_PRICE_FAST20: PRICES.fast20,
+  STRIPE_PRICE_FAST60: PRICES.fast60,
+  STRIPE_PRICE_FAST129: PRICES.fast129,
 };
 export const DL = { origin: "https://dl.new" };
 export const PAGE_STATE = "page-state-0123456789abcdef";
