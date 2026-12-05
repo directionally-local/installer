@@ -29,9 +29,9 @@ export const PLANS: Record<PlanId, PlanSpec> = {
   starter: { id: "starter", name: "dl.new Starter", priceUsd: 7 },
   plus: { id: "plus", name: "dl.new Plus", priceUsd: 20 },
   max: { id: "max", name: "dl.new Max", priceUsd: 60 },
-  fast20: { id: "fast20", name: "dl.new Fast $20", priceUsd: 20 },
-  fast60: { id: "fast60", name: "dl.new Fast $60", priceUsd: 60 },
-  fast129: { id: "fast129", name: "dl.new Fast $129", priceUsd: 129 },
+  fast20: { id: "fast20", name: "dl.new Ultra Fast $20", priceUsd: 20 },
+  fast60: { id: "fast60", name: "dl.new Ultra Fast $60", priceUsd: 60 },
+  fast129: { id: "fast129", name: "dl.new Ultra Fast $129", priceUsd: 129 },
 };
 
 /** The caching mix the shown numbers assume: 95.5% cached input, 3.8% fresh input, 0.7% output (plans.ts PLAN_MIX). */
