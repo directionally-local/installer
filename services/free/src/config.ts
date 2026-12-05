@@ -519,8 +519,12 @@ export interface StripeConfig {
   secretKey: string | undefined;
   webhookSecret: string | undefined;
   priceTopup: string | undefined;
-  /** dl.new's plans (plan-prices.ts): STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX, monthly Prices made in Stripe by the owner. */
-  prices?: { starter?: string; plus?: string; max?: string };
+  /**
+   * dl.new's plans (plan-prices.ts), monthly Prices made in Stripe by the owner:
+   * STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX, and the Fast line's
+   * STRIPE_PRICE_FAST20, STRIPE_PRICE_FAST60, STRIPE_PRICE_FAST129 (ENG-274).
+   */
+  prices?: { starter?: string; plus?: string; max?: string; fast20?: string; fast60?: string; fast129?: string };
   successUrl: string;
   cancelUrl: string;
   portalReturnUrl: string;
@@ -1144,7 +1148,14 @@ function valueLine(value: unknown): string {
 /** The plans' Stripe Price ids; a missing one leaves that plan unavailable. */
 function planPrices(env: Record<string, unknown>): NonNullable<StripeConfig["prices"]> {
   const prices: NonNullable<StripeConfig["prices"]> = {};
-  for (const [plan, name] of [["starter", "STRIPE_PRICE_STARTER"], ["plus", "STRIPE_PRICE_PLUS"], ["max", "STRIPE_PRICE_MAX"]] as const) {
+  for (const [plan, name] of [
+    ["starter", "STRIPE_PRICE_STARTER"],
+    ["plus", "STRIPE_PRICE_PLUS"],
+    ["max", "STRIPE_PRICE_MAX"],
+    ["fast20", "STRIPE_PRICE_FAST20"],
+    ["fast60", "STRIPE_PRICE_FAST60"],
+    ["fast129", "STRIPE_PRICE_FAST129"],
+  ] as const) {
     const id = stripeId(env[name], "price_", name);
     if (id) prices[plan] = id;
   }

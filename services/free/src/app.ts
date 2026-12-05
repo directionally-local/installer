@@ -123,10 +123,10 @@ import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fal
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { countedLimit, displayName as planDisplayName, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
+import { countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { isPlanId, PLAN_IDS, PLANS, plansView, promoPrice, promoView } from "./plan-prices.js";
+import { isPlanId, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -1279,14 +1279,17 @@ function providerCredit(provider: Upstream, config: FreeConfig): number {
  * `firstChoice` upstreams is served by the first that can (DeepSeek: Open Relay, when on) for the
  * people in its `firstChoicePercent` split (`personId`, the caller's stable id), with its usual
  * provider as the backup; everyone else gets the usual provider first and those upstreams as backups.
+ * `fast` (ENG-274): the account is on a Fast plan, so the gated Ultra-fast upstream serves it
+ * first; a standard plan never sets it, and the upstream is never reachable client-side.
  */
 function servingModel(
   requested: FreeModel,
   gate: ProviderGate,
   config: FreeConfig,
   personId?: number,
+  fast = false,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId), gate.cooledDown ?? []);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast), gate.cooledDown ?? []);
 }
 
 /**
@@ -1309,12 +1312,14 @@ export function routeServing(
   gate: ProviderGate,
   config: FreeConfig,
   personId?: number,
+  fast = false,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   if (!isRegistryProvider(requested.provider) && requested.firstChoice) {
     // The first-choice upstreams that can serve now (on, listed, inside their credit and weekly
-    // budgets), split into the ones this person is sent to first and the rest.
-    const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId);
-    const chosen = ready.filter((provider) => firstChoiceFor(config, requested, provider, personId));
+    // budgets), split into the ones this person is sent to first and the rest. A Fast plan
+    // (`fast`) reaches the gated Ultra-fast upstream; a standard plan never does.
+    const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId, fast);
+    const chosen = ready.filter((provider) => firstChoiceFor(config, requested, provider, personId, fast));
     const rest = ready.filter((provider) => !chosen.includes(provider));
     const usual = usualServing(requested, gate, config);
     // The usual provider is a backup only when it serves the same model (not the model's fallback).
@@ -1450,7 +1455,8 @@ export function usdLabel(amount: number): string {
  * see their plan in `plan` and manage it from the billing portal.
  */
 export interface SubscriptionOffer {
-  id: "starter" | "plus" | "max";
+  /** A plan's id (plan-prices.ts); the Fast plans (ENG-274) included. */
+  id: PlanId;
   name: string;
   priceUsd: number;
   promoPriceUsd: number | null;
@@ -1458,10 +1464,11 @@ export interface SubscriptionOffer {
   checkoutUrl: string;
 }
 
-/** dl.new's Starter, Plus and Max plans: the same prices, promo and limits the web Checkout shows. */
+/** dl.new's standard plans (Starter, Plus, Max): the same prices, promo and limits the web Checkout shows. */
 export async function subscriptionOffers(c: Ctx, config: FreeConfig): Promise<SubscriptionOffer[]> {
   const prices = c.config.stripe.prices ?? {};
-  if (!config.paidPlans || !c.config.stripe.secretKey || PLAN_IDS.some((id) => !prices[id])) return [];
+  // The standard plans' Checkout must work; a Fast price not set yet only hides the Fast offers.
+  if (!config.paidPlans || !c.config.stripe.secretKey || STANDARD_PLAN_IDS.some((id) => !prices[id])) return [];
   const catalog = await planCatalogFor(c);
   return plansView({ catalog, available: true, promo: promoView(config, c.now()) }).plans.map((plan) => ({
     id: plan.id,
@@ -4460,6 +4467,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     paidPlan = gate.config.paidPlans && planState.tier !== "none" ? planState.tier : undefined;
     trialMeter = undefined;
   }
+  // A Fast plan (ENG-274): DeepSeek is served by the gated Ultra-fast upstream for this account
+  // only. Standard plans, Free and trials never set it; nothing client-side can ask for it.
+  const fastPlan = paidPlan !== undefined && isFastPlan(paidPlan);
   // dl.new's Free plan (free-plan.ts): no plan, on Free, and the switch on. With the switch off a
   // Free account is refused below like any account without a plan.
   let onFree = !unmetered && !trialMeter && planState !== undefined && planState.tier === "none" && planState.freePlan && freePlanOn(gate.config);
@@ -4792,7 +4802,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (gate.paused) return pausedError(await headers());
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, fastPlan);
   if (!serving) {
     if (providerExhausted(requested.provider, gate.config, gate)) {
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
@@ -4911,7 +4921,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return apiError(next.status, next.code, next.message, next.details, quotaHeaders(reservation.allowance));
     }
     const nextModel = modelById(next.model)!;
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, fastPlan);
     if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     planServe = next;
     requested = nextModel;

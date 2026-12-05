@@ -338,6 +338,12 @@ export const RUNTIME_SETTINGS = {
   "planTokens.max.deepseek": { kind: "tokens", env: "PLAN_TOKENS_MAX_DEEPSEEK" },
   /** Max's Kimi K3.1 a week (default 4M). */
   "planTokens.max.kimi": { kind: "tokens", env: "PLAN_TOKENS_MAX_KIMI" },
+  /** Fast $20's DeepSeek V4.1 Flash a week on the Ultra-fast route (default 40M, ENG-274). */
+  "planTokens.fast20.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST20_DEEPSEEK" },
+  /** Fast $60's DeepSeek V4.1 Flash a week (default 120M). */
+  "planTokens.fast60.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST60_DEEPSEEK" },
+  /** Fast $129's DeepSeek V4.1 Flash a week (default 260M). */
+  "planTokens.fast129.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST129_DEEPSEEK" },
   /** When free tokens end for non-paying accounts (default 2026-12-08T00:00:00Z); "none": never. */
   freeEndsAt: { kind: "instant", env: "FREE_ENDS_AT" },
   /** GitHub ids that keep their free allowance past freeEndsAt (default none); moderation, caps and blocks still apply. */
