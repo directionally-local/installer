@@ -67,7 +67,9 @@ export const T3_SETUP_USAGE = `  Usage: dl t3 setup | dl t3 remove
   restarted (macOS); a running t3 server is left alone and the command to restart it is shown.
   Rerunning it changes nothing. The first change keeps a backup (settings.json.bak).
 
-  dl t3 remove takes dl claude out again and puts back the default model it replaced.
+  dl t3 remove takes dl claude out again and puts back the default model it replaced. A model picked
+  inside T3 Code that dl doesn't serve won't work while it runs on dl; dl t3 remove undoes what
+  setup wrote.
 `;
 
 export interface T3SetupIO {
