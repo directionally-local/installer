@@ -218,15 +218,15 @@ describe("a failed attempt and then a backup", () => {
     assert.equal(served!.status, "ok");
   });
 
-  it("charges only the backup that answered: GLM 5.3 Flash on Liquid failing over to Open Relay", async () => {
-    const { service, token } = await member({ OPEN_ADMISSION: "true", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", OPENRELAY_API_KEY: "or_test", OPENRELAY_STATUS: "on" });
-    service.setLiquid(() => Response.json({ error: { message: "busy" } }, { status: 503 }));
+  it("charges only the backup that answered: GLM 5.3 Flash on DeepInfra failing over to Open Relay", async () => {
+    const { service, token } = await member({ OPEN_ADMISSION: "true", DEEPINFRA_API_KEY: "sk-di", DEEPINFRA_STATUS: "on", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", OPENRELAY_API_KEY: "or_test", OPENRELAY_STATUS: "on" });
+    service.setDeepInfra(() => Response.json({ error: { message: "busy" } }, { status: 503 }));
     service.setOpenRelay(() => openRelayCompletion(openRelayUsage(5_000, 100)));
     const response = await chat(service, token, { model: "z-ai/glm-5.3-flash", messages: [{ role: "user", content: "hello" }] });
     assert.equal(response.status, 200);
     await response.text();
     const [failed, served] = allRows(service);
-    assert.deepEqual([failed!.upstream, failed!.charged_tokens, failed!.cost_usd, failed!.credit_usd], ["liquid", 0, 0, 0]);
+    assert.deepEqual([failed!.upstream, failed!.charged_tokens, failed!.cost_usd, failed!.credit_usd], ["deepinfra", 0, 0, 0]);
     assert.deepEqual([served!.upstream, served!.status], ["openrelay", "ok"]);
     assert.equal(served!.charged_tokens, 5_100);
   });

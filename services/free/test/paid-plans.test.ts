@@ -18,6 +18,8 @@ import { bonusAccountView, planLimitsView } from "../src/plan-usage.js";
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
+const HY4 = "tencent/hy4-flash";
+const GLM = "z-ai/glm-5.3-flash";
 const SOL = "gpt-6.1-sol";
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
 const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on" };
@@ -64,18 +66,28 @@ describe("paid plans: the numbers", () => {
     assert.equal(countedLimit(62_000_000, 0.02), 3_974_200);
     const limits = Object.fromEntries((["starter", "plus", "max"] as const).map((plan) => [plan, planLimits(plan, config()).map((limit) => [limit.model, limit.realTokens, limit.countedTokens])]));
     assert.deepEqual(limits, {
-      starter: [[MODEL, 62_000_000, 3_974_200]],
+      starter: [
+        [MODEL, 62_000_000, 3_974_200],
+        [HY4, 100_000_000, 6_410_000],
+        [GLM, 20_000_000, 1_282_000],
+      ],
       plus: [
         [MODEL, 150_000_000, 9_615_000],
         [KIMI, 1_500_000, 96_150],
+        [HY4, 450_000_000, 28_845_000],
+        [GLM, 90_000_000, 5_769_000],
       ],
       max: [
         [MODEL, 450_000_000, 28_845_000],
         [KIMI, 4_000_000, 256_400],
+        [HY4, 1_500_000_000, 96_150_000],
+        [GLM, 300_000_000, 19_230_000],
       ],
     });
-    // Max is DeepSeek and Kimi only for launch: no GLM on any plan.
-    assert.ok(!Object.keys(PLAN_DEFAULTS).some((key) => key.includes("glm")));
+    // Every standard plan carries both launch models on their own caps (ENG-287).
+    for (const key of ["hy4", "glm"] as const) {
+      assert.ok(Object.keys(PLAN_DEFAULTS).some((setting) => setting.endsWith(`.${key}`)));
+    }
   });
 
   it("follows the live cachedTokenWeight and the runtime settings", () => {
@@ -83,7 +95,8 @@ describe("paid plans: the numbers", () => {
     const changed = config({ PLAN_TOKENS_STARTER_DEEPSEEK: "70000000" });
     assert.equal(planLimits("starter", changed)[0]!.realTokens, 70_000_000);
     // 0 takes a model out of a plan.
-    assert.deepEqual(planLimits("plus", config({ PLAN_TOKENS_PLUS_KIMI: "0" })).map((limit) => limit.model), [MODEL]);
+    assert.deepEqual(planLimits("plus", config({ PLAN_TOKENS_PLUS_KIMI: "0" })).map((limit) => limit.model), [MODEL, HY4, GLM]);
+    assert.deepEqual(planLimits("plus", config({ PLAN_TOKENS_PLUS_GLM: "0" })).map((limit) => limit.model), [MODEL, KIMI, HY4]);
   });
 
   it("costs a fully used Max more than $30 a month: DeepSeek alone at the measured cost", () => {
@@ -126,7 +139,15 @@ describe("paid plans: the numbers", () => {
     const top = decide({ ...base, plan: "max", requested: MODEL, counted: { [MODEL]: 28_845_000 } });
     assert.equal(top.kind === "refuse" && top.message, "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h).");
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
-    assert.equal(starter.kind === "refuse" && starter.message, "Kimi K3.1 isn't in your Starter plan, which includes DeepSeek V4.1 Flash. Upgrade to Plus to use it: dl.new/upgrade");
+    assert.equal(
+      starter.kind === "refuse" && starter.message,
+      "Kimi K3.1 isn't in your Starter plan, which includes DeepSeek V4.1 Flash and Hy4 Flash and GLM 5.3 Flash. Upgrade to Plus to use it: dl.new/upgrade",
+    );
+    // A launch model at its cap falls back to DeepSeek with the notice; with fallback off, it refuses.
+    const hy4 = decide({ ...base, requested: HY4, counted: { [HY4]: 28_845_000 } });
+    assert.deepEqual(hy4.kind === "serve" && [hy4.model, hy4.fellBack, hy4.fallbackNotice], [MODEL, true, "Hy4 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash."]);
+    const hy4Off = decide({ ...base, fallback: false, requested: HY4, counted: { [HY4]: 28_845_000 } });
+    assert.equal(hy4Off.kind === "refuse" && hy4Off.code, "plan_limit");
   });
 });
 
@@ -290,9 +311,9 @@ describe("paid plans: through the API", () => {
     assert.ok(view.tools.some((row: Record<string, unknown>) => String(row.tool).startsWith("tool:")));
   });
 
-  it("lists on /v1/models only what the plan serves: Starter DeepSeek, Plus and Max DeepSeek and Kimi", async () => {
+  it("lists on /v1/models only what the plan serves: its own models, each on its own cap", async () => {
     const ids = async (tier?: "starter" | "plus" | "max") => {
-      const { service, token } = await world({ TOOL_KEYS: "true" });
+      const { service, token } = await world({ TOOL_KEYS: "true", DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" });
       if (tier) await subscribe(service, tier);
       const made = await service.request("POST", "/v1/keys", { token, ip: ip(), body: { name: "dl", kind: "tool" } });
       const key = ((await made.json()) as { key: string }).key;
@@ -300,9 +321,9 @@ describe("paid plans: through the API", () => {
       assert.equal(response.status, 200);
       return ((await response.json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
     };
-    assert.deepEqual(await ids("starter"), [MODEL]);
-    assert.deepEqual(await ids("plus"), [MODEL, KIMI]);
-    assert.deepEqual(await ids("max"), [MODEL, KIMI]);
+    assert.deepEqual(await ids("starter"), [MODEL, GLM, HY4]);
+    assert.deepEqual(await ids("plus"), [MODEL, KIMI, GLM, HY4]);
+    assert.deepEqual(await ids("max"), [MODEL, KIMI, GLM, HY4]);
     assert.ok(!(await ids()).includes(KIMI), "no plan: no Kimi");
   });
 
@@ -336,9 +357,32 @@ describe("paid plans: through the API", () => {
     assert.deepEqual(
       body.plans.map((plan: Record<string, any>) => [plan.id, plan.models.map((model: Record<string, unknown>) => model.text)]),
       [
-        ["starter", ["DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)"]],
-        ["plus", ["DeepSeek V4.1 Flash ~150M/week (95.5% caching applied)", "Kimi K3.1 ~1.5M/week (95.5% caching applied)"]],
-        ["max", ["DeepSeek V4.1 Flash ~450M/week (95.5% caching applied)", "Kimi K3.1 ~4M/week (95.5% caching applied)"]],
+        [
+          "starter",
+          [
+            "DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)",
+            "Hy4 Flash ~100M/week (95.5% caching applied)",
+            "GLM 5.3 Flash ~20M/week (95.5% caching applied)",
+          ],
+        ],
+        [
+          "plus",
+          [
+            "DeepSeek V4.1 Flash ~150M/week (95.5% caching applied)",
+            "Kimi K3.1 ~1.5M/week (95.5% caching applied)",
+            "Hy4 Flash ~450M/week (95.5% caching applied)",
+            "GLM 5.3 Flash ~90M/week (95.5% caching applied)",
+          ],
+        ],
+        [
+          "max",
+          [
+            "DeepSeek V4.1 Flash ~450M/week (95.5% caching applied)",
+            "Kimi K3.1 ~4M/week (95.5% caching applied)",
+            "Hy4 Flash ~1.5B/week (95.5% caching applied)",
+            "GLM 5.3 Flash ~300M/week (95.5% caching applied)",
+          ],
+        ],
       ],
     );
     assert.equal(body.mix.countedFactor, 0.0641);
