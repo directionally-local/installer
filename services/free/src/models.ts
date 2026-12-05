@@ -2,15 +2,17 @@
  * The models the free tier serves, and the weekly allowance each one draws from.
  *
  * The providers (providers.ts), each on its own prepaid credit: OpenAI (the default), Luminal,
- * which serves DeepSeek, Liquid Inference, which serves Kimi, GLM 5.3 Flash (and GLM 5.3, off for
- * now), and Open Relay, GLM 5.3 Flash's backup upstream and, when on for them, the first-choice
- * upstream of DeepSeek and Kimi (`firstChoice`). A model's
+ * which serves DeepSeek, DeepInfra, which serves Hy4 Flash and GLM 5.3 Flash while its credit
+ * lasts, Liquid Inference, which serves Kimi and GLM 5.3 (off for now) and is GLM 5.3 Flash's
+ * last upstream while it is paused, and Open Relay, GLM 5.3 Flash's backup upstream and, when on
+ * for them, the first-choice upstream of DeepSeek and Kimi (`firstChoice`). A model's
  * `family` is the weekly dollar budget it spends: every GPT-6 model shares the GPT-6 budget, and
- * the open models (DeepSeek, Kimi, GLM) share the "deepseek" one, much larger (DeepSeek costs a
+ * the open models (DeepSeek, Kimi, GLM, Hy4) share the "deepseek" one, much larger (DeepSeek costs a
  * fraction as much per token). A model's `pool` is its weekly token allowance inside that: Luna, Sol and
  * Astra each have one; DeepSeek has no token cap, only its dollar budget.
  *
- * Prices are USD per million tokens, from the providers' own pages on 2026-11-06:
+ * Prices are USD per million tokens, from the providers' own pages on 2026-11-06 (DeepInfra's on
+ * 2026-12-05):
  *   - OpenAI: https://developers.openai.com/api/docs/models/<id> (input / cached input / output)
  *   - Luminal: https://luminal.com/pricing
  * `prices` is what the person's weekly dollar allowance is charged; `creditPrices` is what the
