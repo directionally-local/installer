@@ -49,7 +49,7 @@ import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, type PlanId } from "./plan-prices.js";
-import { approxTokens, countedLimit, planLimits, PLAN_MIX_LABEL, type PlanSettingsConfig } from "./plans.js";
+import { approxTokens, countedLimit, isFastPlan, planLimits, PLAN_MIX_LABEL, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription } from "./stripe.js";
@@ -221,7 +221,7 @@ async function webPlans(c: Ctx): Promise<Response> {
   const budgets = await directory(c).trialBudgets(config, c.now());
   // The free trials (trials.ts): `trials.card.available` puts the line on every card; `fullyClaimed` shows "Free trial: fully claimed".
   return json({
-    ...plansView({ catalog, available: billingOn(c) && PLAN_IDS.every((plan) => planPrice(c, plan) !== undefined), promo: promoView(config, c.now()) }),
+    ...plansView({ catalog, available: billingOn(c) && PLAN_IDS.every((plan) => isFastPlan(plan) || planPrice(c, plan) !== undefined), promo: promoView(config, c.now()) }),
     trials: trialsOffer(config, budgets),
     // dl.new's Free plan (free-plan.ts), only while its switch is on: the plan step's one no-card option.
     ...(freePlanOn(config) ? { freePlan: freePlanOffer(config, capacityFull((await directory(c).freePlanWeek(c.now())).usd, config)) } : {}),
@@ -1155,7 +1155,8 @@ async function accountView(c: Ctx, accountNumber: number) {
     // The person's current personal notice (personal-notice.ts, ENG-97), or null: its text and
     // grant, for the usage card's claim button (the claim URL itself is never in an answer).
     notice: noticeRow ? { text: noticeRow.text, expiresAt: new Date(noticeRow.expires_at).toISOString(), grantTokens: noticeRow.grant_tokens } : null,
-    upgrade: PLAN_IDS.filter((id) => tier === null || isUpgrade(tier, id)).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd })),
+    // The standard upgrade ladder; the Fast plans are their own line (sold at dl.new).
+    upgrade: PLAN_IDS.filter((id) => !isFastPlan(id) && (tier === null || isUpgrade(tier, id))).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd })),
   };
 }
 

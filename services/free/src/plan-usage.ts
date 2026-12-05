@@ -8,7 +8,7 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
-import { PAID_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, planLimits, planName, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { PAID_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, isFastPlan, planLimits, planName, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -41,7 +41,8 @@ export function bonusOffer(config: Config, fullyClaimed: boolean, now: number) {
  */
 export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, now: number) {
   return {
-    plans: PAID_PLANS.map((plan) => ({
+    // The Fast plans are their own line (sold at dl.new), not part of this Stripe Price catalogue.
+    plans: PAID_PLANS.filter((plan) => !isFastPlan(plan)).map((plan) => ({
       id: plan,
       name: planName(plan),
       models: planLimits(plan, config).map((limit) => ({

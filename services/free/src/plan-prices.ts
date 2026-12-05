@@ -9,9 +9,10 @@
  * enforced is counted tokens.
  */
 
-import { PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, type PlanModelLimit } from "./plans.js";
+import { PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, isFastPlan, type PlanModelLimit } from "./plans.js";
 
-export const PLAN_IDS = ["starter", "plus", "max"] as const;
+// TEMP ENG-274: replaced by the plan-config commit.
+export const PLAN_IDS = ["starter", "plus", "max", "fast20", "fast60", "fast129"] as const;
 export type PlanId = (typeof PLAN_IDS)[number];
 
 export interface PlanSpec {
@@ -25,6 +26,9 @@ export const PLANS: Record<PlanId, PlanSpec> = {
   starter: { id: "starter", name: "dl.new Starter", priceUsd: 7 },
   plus: { id: "plus", name: "dl.new Plus", priceUsd: 20 },
   max: { id: "max", name: "dl.new Max", priceUsd: 60 },
+  fast20: { id: "fast20", name: "dl.new Fast", priceUsd: 20 },
+  fast60: { id: "fast60", name: "dl.new Fast Plus", priceUsd: 60 },
+  fast129: { id: "fast129", name: "dl.new Fast Max", priceUsd: 129 },
 };
 
 /** The caching mix the shown numbers assume: 95.5% cached input, 3.8% fresh input, 0.7% output (plans.ts PLAN_MIX). */
@@ -142,7 +146,8 @@ export function plansView(input: {
   const { catalog } = input;
   const promo = input.promo ?? INACTIVE_PROMO;
   return {
-    plans: PLAN_IDS.map((id) => {
+    // The Fast plans are sold at dl.new (their own line), not through this Stripe Price catalogue.
+    plans: PLAN_IDS.filter((id) => !isFastPlan(id)).map((id) => {
       const plan = PLANS[id];
       const models = catalog.plans.find((entry) => entry.id === id)?.models ?? [];
       return {
