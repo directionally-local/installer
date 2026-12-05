@@ -68,13 +68,13 @@ describe("Open Relay: settings and defaults", () => {
     const config = readFreeConfig({ ...BASE_ENV });
     assert.deepEqual(providerSettings(config, "openrelay"), { status: "paused", creditUsd: 200, weeklyCreditUsd: 25, optIn: false, personWeeklyUsd: 0.5, plans: "all", models: [GLM_FLASH] });
     const glm = modelById(GLM_FLASH)!;
-    assert.deepEqual({ family: glm.family, pool: glm.pool, line: glm.line, context: glm.contextWindow, fallback: glm.fallback }, { family: "deepseek", pool: "deepseek", line: "glm", context: 262_144, fallback: MODEL });
-    // Liquid first, then Open Relay.
-    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["liquid", "glm-5.3-flash"], ["openrelay", "openrelay/glm-5.3-flash"]]);
+    assert.deepEqual({ family: glm.family, pool: glm.pool, line: glm.line, context: glm.contextWindow, fallback: glm.fallback }, { family: "deepseek", pool: "deepseek", line: "glm", context: 1_048_576, fallback: MODEL });
+    // DeepInfra first (ENG-287), then Open Relay, then Liquid (paused).
+    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"], ["liquid", "glm-5.3-flash"]]);
     // $0.50 a person a week, its own cap across both upstreams.
     assert.equal(config["modelPersonWeeklyUsd.glm-5.3-flash"], 0.5);
     // About 15M tokens a week at the ration mix (mostly cache reads).
-    assert.equal(approxTokens(glm, 0.5), 15_000_000);
+    assert.equal(approxTokens(glm, 0.5), 4_700_000);
   });
 
   it("reads the OPENRELAY_* env names", () => {
@@ -141,7 +141,7 @@ describe("Open Relay: routing", () => {
     assert.deepEqual({ upstream: row.upstream, model: row.model, status: row.status }, { upstream: "openrelay", model: GLM_FLASH, status: "ok" });
     assert.equal(row.credit_usd, 0.000023355);
     // The person's open-models allowance: GLM 5.3 Flash's list price.
-    assert.ok(Math.abs(row.cost_usd - (100 * 0.045 + 10 * 0.18) / 1e6) < 1e-12);
+    assert.ok(Math.abs(row.cost_usd - (100 * 0.15 + 10 * 0.5) / 1e6) < 1e-12);
     const view = (await (await service.request("GET", "/v1/admin/providers", { token: (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token })).json()) as { providers: Array<Record<string, any>> };
     assert.equal(view.providers.find((provider) => provider.id === "openrelay")!.usedUsd, 0.000023);
   });
@@ -155,7 +155,7 @@ describe("Open Relay: routing", () => {
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     const credits = (db(service).prepare("SELECT credit_usd FROM requests ORDER BY id").all() as Array<{ credit_usd: number }>).map((row) => row.credit_usd);
     assert.deepEqual(credits.slice(0, 2), [0.000023355, 0.000005]);
-    assert.ok(Math.abs(credits[2]! - 0.045) < 1e-9);
+    assert.ok(Math.abs(credits[2]! - 0.15) < 1e-9);
   });
 
   it("on 429, 502 and 503 retries on DeepSeek, its fallback, before anything reaches the client", async () => {
@@ -193,7 +193,7 @@ describe("Open Relay: what the endpoints say", () => {
     const glm = (await models(service, token)).find((model) => model.id === GLM_FLASH)!;
     assert.deepEqual(
       { name: glm.name, owner: glm.owned_by, context: glm.context_window, access: glm.access, perWeek: glm.ration.approxTokensPerWeek, left: glm.ration.remainingUsd },
-      { name: "GLM 5.3 Flash", owner: "openrelay", context: 262_144, access: "free", perWeek: 15_000_000, left: 0.5 },
+      { name: "GLM 5.3 Flash", owner: "openrelay", context: 1_048_576, access: "free", perWeek: 4_700_000, left: 0.5 },
     );
     const body = await me(service, token);
     assert.ok(body.models.includes(GLM_FLASH));
@@ -201,7 +201,7 @@ describe("Open Relay: what the endpoints say", () => {
     assert.equal(body.cappedModels.length, 1);
     const capped = body.cappedModels[0];
     assert.deepEqual({ id: capped.id, provider: capped.provider, access: capped.access, usd: capped.usdPerWeek, fallback: capped.fallback }, { id: GLM_FLASH, provider: "openrelay", access: "free", usd: 0.5, fallback: MODEL });
-    assert.match(capped.text, /^GLM 5\.3 Flash: about 15M of 15M free tokens left this week \(resets Monday \d+ \w+, 00:00 UTC\), then DeepSeek V4\.1 Flash 1017\.$/);
+    assert.match(capped.text, /^GLM 5\.3 Flash: about 4\.7M of 4\.7M free tokens left this week \(resets Monday \d+ \w+, 00:00 UTC\), then DeepSeek V4\.1 Flash 1017\.$/);
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
     const openrelay = pub.providers.find((provider) => provider.id === "openrelay")!;
     assert.deepEqual(
@@ -279,7 +279,7 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     const texts = service.calls.webhooks.map((hook) => String(hook.body.text));
-    assert.ok(texts.some((text) => text.includes("Open Relay credit used") && text.includes("At 100%: GLM 5.3 Flash moves to Liquid Inference, then DeepSeek V4.1 Flash 1017.") && text.includes("providerCredit.openrelay")), texts.join("\n"));
+    assert.ok(texts.some((text) => text.includes("Open Relay credit used") && text.includes("At 100%: GLM 5.3 Flash moves to DeepInfra or Liquid Inference, then DeepSeek V4.1 Flash 1017.") && text.includes("providerCredit.openrelay")), texts.join("\n"));
     const refused = await errorOf(await chat(service, token, GLM_FLASH));
     assert.deepEqual({ reason: refused.reason, resetsAt: refused.resetsAt, alternative: refused.alternative }, { reason: "out_of_credit", resetsAt: null, alternative: MODEL });
     const key = await opencodeKey(service, token);
@@ -315,7 +315,7 @@ describe("Open Relay: dl Pro", () => {
     // A $0.50 free open-models week, so Pro's is $2; each GLM request here costs $0.60 of it.
     const { service, token } = await member({ ...BILLING, ...ON, DEEPSEEK_WEEKLY_USD_CAP: "0.5", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "none" });
     await makePro(service, 100);
-    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(0, 3_333_334), 1000));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(0, 1_200_000), 1000));
     const budget = async () => (await me(service, token)).budgets.deepseek as { spentUsd: number; usdPerWeek: number };
     assert.equal((await budget()).usdPerWeek, 2);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);

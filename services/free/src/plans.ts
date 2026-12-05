@@ -44,7 +44,12 @@ export function isFastPlan(value: unknown): value is FastPlan {
 }
 
 /** The models a plan can include, by their short setting name. */
-export const PLAN_MODEL_KEYS = { deepseek: DEEPSEEK_MODEL, kimi: "moonshotai/kimi-k3.1-pro" } as const;
+export const PLAN_MODEL_KEYS = {
+  deepseek: DEEPSEEK_MODEL,
+  kimi: "moonshotai/kimi-k3.1-pro",
+  hy4: "tencent/hy4-flash",
+  glm: "z-ai/glm-5.3-flash",
+} as const;
 export type PlanModelKey = keyof typeof PLAN_MODEL_KEYS;
 
 /** The caching mix the plan numbers are quoted at: share of real tokens that are cached input, fresh input and output. */
@@ -71,10 +76,16 @@ export function countedLimit(realTokens: number, cachedTokenWeight: number): num
 /** The plan settings as the config keeps them: `planTokens.<plan>.<model>`, real tokens a week. */
 export type PlanSettingsConfig = {
   "planTokens.starter.deepseek": number;
+  "planTokens.starter.hy4": number;
+  "planTokens.starter.glm": number;
   "planTokens.plus.deepseek": number;
   "planTokens.plus.kimi": number;
+  "planTokens.plus.hy4": number;
+  "planTokens.plus.glm": number;
   "planTokens.max.deepseek": number;
   "planTokens.max.kimi": number;
+  "planTokens.max.hy4": number;
+  "planTokens.max.glm": number;
   /** The Fast plans' weekly DeepSeek cap, real tokens: what is enforced (counted) follows the mix. */
   "planTokens.fast20.deepseek": number;
   "planTokens.fast60.deepseek": number;
@@ -82,15 +93,28 @@ export type PlanSettingsConfig = {
 };
 
 /**
- * The owner's numbers (25 Nov 2026), real tokens a week at the plan mix. A model a plan doesn't
- * list isn't in it: Starter is DeepSeek only. Max is DeepSeek and Kimi only for launch (no GLM).
+ * The owner's numbers (25 Nov 2026), real tokens a week at the plan mix. Every standard plan
+ * carries its own weekly cap per model; the Fast plans are DeepSeek only.
+ *
+ * Hy4 Flash and GLM 5.3 Flash (ENG-287, served by DeepInfra) are priced so each cap costs about
+ * what the plan's DeepSeek allowance does, so a person who uses them instead of DeepSeek keeps
+ * the same blended cost to us: Hy4 $0.0075, GLM 5.3 Flash $0.0379 per 1M real tokens.
  */
 export const PLAN_DEFAULTS: PlanSettingsConfig = {
   "planTokens.starter.deepseek": 62_000_000,
+  // ENG-287: 100M / 20M at the same blended cost as the 62M DeepSeek cap.
+  "planTokens.starter.hy4": 100_000_000,
+  "planTokens.starter.glm": 20_000_000,
   "planTokens.plus.deepseek": 150_000_000,
   "planTokens.plus.kimi": 1_500_000,
+  // ENG-287: 450M / 90M.
+  "planTokens.plus.hy4": 450_000_000,
+  "planTokens.plus.glm": 90_000_000,
   "planTokens.max.deepseek": 450_000_000,
   "planTokens.max.kimi": 4_000_000,
+  // ENG-287: 1.5B / 300M.
+  "planTokens.max.hy4": 1_500_000_000,
+  "planTokens.max.glm": 300_000_000,
   // Fast plans (ENG-274): real tokens a week on DeepSeek at the plan mix. The caps cost
   // $17.68 / $53.05 / $114.95 a month at Fireworks list prices (~11–12% margin at $20/$60/$129).
   "planTokens.fast20.deepseek": 40_000_000,
@@ -101,10 +125,16 @@ export const PLAN_DEFAULTS: PlanSettingsConfig = {
 /** Every plan setting name, with its env var. */
 export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>> = {
   "planTokens.starter.deepseek": "PLAN_TOKENS_STARTER_DEEPSEEK",
+  "planTokens.starter.hy4": "PLAN_TOKENS_STARTER_HY4",
+  "planTokens.starter.glm": "PLAN_TOKENS_STARTER_GLM",
   "planTokens.plus.deepseek": "PLAN_TOKENS_PLUS_DEEPSEEK",
   "planTokens.plus.kimi": "PLAN_TOKENS_PLUS_KIMI",
+  "planTokens.plus.hy4": "PLAN_TOKENS_PLUS_HY4",
+  "planTokens.plus.glm": "PLAN_TOKENS_PLUS_GLM",
   "planTokens.max.deepseek": "PLAN_TOKENS_MAX_DEEPSEEK",
   "planTokens.max.kimi": "PLAN_TOKENS_MAX_KIMI",
+  "planTokens.max.hy4": "PLAN_TOKENS_MAX_HY4",
+  "planTokens.max.glm": "PLAN_TOKENS_MAX_GLM",
   "planTokens.fast20.deepseek": "PLAN_TOKENS_FAST20_DEEPSEEK",
   "planTokens.fast60.deepseek": "PLAN_TOKENS_FAST60_DEEPSEEK",
   "planTokens.fast129.deepseek": "PLAN_TOKENS_FAST129_DEEPSEEK",
@@ -112,9 +142,10 @@ export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>
 
 /** The models of each plan, in the order they're shown (the default model first). */
 const PLAN_MODELS: Readonly<Record<PaidPlan, readonly PlanModelKey[]>> = {
-  starter: ["deepseek"],
-  plus: ["deepseek", "kimi"],
-  max: ["deepseek", "kimi"],
+  // ENG-287: every standard plan now carries the two launch models, each on its own cap.
+  starter: ["deepseek", "hy4", "glm"],
+  plus: ["deepseek", "kimi", "hy4", "glm"],
+  max: ["deepseek", "kimi", "hy4", "glm"],
   // Fast plans are DeepSeek only: Kimi is a standard-plan perk.
   fast20: ["deepseek"],
   fast60: ["deepseek"],

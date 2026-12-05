@@ -11,8 +11,11 @@ const LUNA = "gpt-6-luna";
 const SOL = "gpt-6.1-sol";
 const ASTRA = "gpt-6-astra";
 const DEEPSEEK = MODEL;
+const KIMI = "moonshotai/kimi-k3.1-pro";
+const HY4 = "tencent/hy4-flash";
+const GLM = "z-ai/glm-5.3-flash";
 
-const OPENAI = { OPENAI_API_KEY: "sk-openai-test" };
+const OPENAI = { OPENAI_API_KEY: "sk-openai-test", DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" };
 const BOTH = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test" };
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; adminToken: string }> {
@@ -129,7 +132,7 @@ describe("weekly pools", () => {
     assert.equal(body.pools.sol!.tokensPerWeek, 10_000_000);
     assert.equal(body.pools.astra!.tokensPerWeek, 3_000_000);
     assert.deepEqual(body.pools.luna!.models, [LUNA]);
-    assert.deepEqual(body.pools.deepseek!.models, [DEEPSEEK]);
+    assert.deepEqual(body.pools.deepseek!.models, [DEEPSEEK, KIMI, GLM, HY4]);
     assert.equal(body.pools.deepseek!.tokensPerWeek, null);
     assert.equal(body.pools.deepseek!.remaining, null);
     assert.deepEqual(body.pools.sol!.models, [SOL]);
@@ -174,14 +177,16 @@ describe("status and models", () => {
       [SOL, "openai"],
       [ASTRA, "openai"],
       [DEEPSEEK, "luminal"],
+      [GLM, "deepinfra"],
+      [HY4, "deepinfra"],
     ]);
   });
 
   it("leaves GPT-6 out while the person's GPT-6 budget is zero, but not for the admin", async () => {
     const { service, token, adminToken } = await member({ ...OPENAI, PER_PERSON_WEEKLY_USD_CAP: "0" });
     const ids = async (t: string) => ((await (await service.request("GET", "/v1/models", { token: t })).json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
-    assert.deepEqual(await ids(token), [DEEPSEEK]);
-    assert.deepEqual(await ids(adminToken), [LUNA, SOL, ASTRA, DEEPSEEK]);
+    assert.deepEqual(await ids(token), [DEEPSEEK, GLM, HY4]);
+    assert.deepEqual(await ids(adminToken), [LUNA, SOL, ASTRA, DEEPSEEK, KIMI, GLM, HY4]);
   });
 
   it("says which models can serve now, without amounts", async () => {
@@ -191,7 +196,10 @@ describe("status and models", () => {
       { id: LUNA, available: true },
       { id: SOL, available: true },
       { id: ASTRA, available: true },
-      { id: DEEPSEEK, available: false },
+      { id: DEEPSEEK, available: true },
+      { id: KIMI, available: true },
+      { id: GLM, available: true },
+      { id: HY4, available: true },
     ]);
 
     // OpenAI out of credit: every OpenAI model still serves through DeepSeek.

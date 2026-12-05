@@ -27,7 +27,7 @@ export type Provider = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfr
  * A model's line, as /v1/providers shows it: what the model is, whoever serves it. Not a
  * budget: DeepSeek, GLM and Kimi all spend the one open-models budget (`family` "deepseek").
  */
-export type ModelLine = "gpt6" | "deepseek" | "glm" | "kimi";
+export type ModelLine = "gpt6" | "deepseek" | "glm" | "kimi" | "hy4";
 
 /**
  * A marketplace provider's per-request rules (Liquid Inference): the sellers that may serve the
@@ -284,49 +284,70 @@ export const FREE_MODELS: readonly FreeModel[] = [
     // Defined, off: Kimi is the Liquid model the free tier starts with.
     enabledByDefault: false,
   },
-  // GLM 5.3 Flash, free for everyone: two upstreams, tried in order (`upstreamsOf`). Liquid
-  // Inference first (fastest and cheapest in the 24 Nov bake-off: about 275 tokens a second,
-  // 0.45 s to the first token, ~$0.0006 a coding task), then Open Relay (OpenRelay Inc.,
-  // https://openrelay.inc/) when Liquid is at a limit or fails before anything reaches the client.
-  // Past both, DeepSeek (its `fallback`). Its access and per-person cap are its own (`plans`,
-  // `ownCaps`), not Liquid's Pro-only settings or Open Relay's cap.
+  // GLM 5.3 Flash, in every plan with its own weekly cap (ENG-287). Served by DeepInfra
+  // (https://deepinfra.com/zai-org/GLM-5.3-Flash), which lists it live on 2026-12-05; its list
+  // prices, USD per million tokens (input / cached input / output), what the credit is charged:
+  // $0.15 / $0.03 / $0.50, about $0.0379 per million real tokens at the plan mix (plans.ts).
+  // Open Relay stays a backup while `providerModels.openrelay` lists it; past both, DeepSeek
+  // (its `fallback`). Its access and per-person cap are its own (`plans`, `ownCaps`).
   {
     id: "z-ai/glm-5.3-flash",
     name: "GLM 5.3 Flash",
-    provider: "liquid",
-    upstreamModel: "glm-5.3-flash",
+    provider: "deepinfra",
+    upstreamModel: "zai-org/GLM-5.3-Flash",
     pool: "deepseek",
     family: "deepseek",
-    // Open Relay's list price, for the person's allowance whichever upstream serves (Liquid's
-    // cheapest seller is below it).
-    prices: { input: 0.045, cached: 0.009, output: 0.18 },
-    // Liquid's credit is charged what the exchange reports; these, the ceilings plus about
-    // $0.01 a million tokens of exchange fee (seen live), only when it doesn't.
-    creditPrices: { input: 0.21, cached: 0.06, output: 0.51 },
-    // 256K: Open Relay's (its models page). Liquid's offers take 1M in and up to 131K out, but a
-    // conversation has to fit the backup too.
-    contextWindow: 262_144,
+    prices: { input: 0.15, cached: 0.03, output: 0.5 },
+    // 1M in on DeepInfra's catalog; 131K out there is its assistant cap, 32K here keeps a
+    // request well inside it and inside Open Relay's window.
+    contextWindow: 1_048_576,
     maxOutputTokens: 32_768,
-    // Both list image input; not tried with an image yet.
+    // DeepInfra lists image input; not tried with an image yet.
     vision: false,
     // Reasons before it answers; billed as output.
     reasoning: true,
     fallback: "deepseek/deepseek-v4.1-flash-1017",
     line: "glm",
-    exchange: {
-      // The sellers that served it in the 24 Nov bake-off with `privacy.retention: "none"`, both
-      // checked again by a live request on 2026-11-24: munitoai (the cheapest, $0.02765 /
-      // $0.005743 / $0.09571, region "global") and tensorx ($0.20 / $0.05 / $0.50, region "eu").
-      allow: ["munitoai", "tensorx"],
-      // Admits both; the exchange picks the cheapest (munitoai) and keeps a session there.
-      maxPrices: { input: 0.2, cached: 0.05, output: 0.5 },
-    },
     backups: [
-      // Open Relay: the list price is its credit price; it reports its cost (`openrelay.cost_nano_usd`).
+      // Open Relay: its list price is its credit price; it reports its cost (`openrelay.cost_nano_usd`).
       { provider: "openrelay", upstreamModel: "openrelay/glm-5.3-flash" },
+      // Liquid Inference (paused today), with its own sellers and price ceilings, back when it
+      // returns. Its settings (`exchangeAllow.glm-5.3-flash`, `exchangeMaxPrices...`) stay as they were.
+      {
+        provider: "liquid",
+        upstreamModel: "glm-5.3-flash",
+        exchange: {
+          // The sellers that served it in the 24 Nov bake-off with `privacy.retention: "none"`, both
+          // checked again by a live request on 2026-11-24: munitoai (the cheapest, $0.02765 /
+          // $0.005743 / $0.09571, region "global") and tensorx ($0.20 / $0.05 / $0.50, region "eu").
+          allow: ["munitoai", "tensorx"],
+          // Admits both; the exchange picks the cheapest (munitoai) and keeps a session there.
+          maxPrices: { input: 0.2, cached: 0.05, output: 0.5 },
+        },
+      },
     ],
     plans: "all",
     ownCaps: true,
+  },
+  // Hy4 Flash, in every standard plan with its own weekly cap (ENG-287). Served by DeepInfra
+  // (https://deepinfra.com/tencent/Hy4-flash), which lists it live on 2026-12-05; its list prices,
+  // USD per million tokens: $0.07 / $0.003 / $0.281, about $0.0075 per million real tokens at the
+  // plan mix (plans.ts). Falls back to DeepSeek when its cap is spent (plan-limits.ts).
+  {
+    id: "tencent/hy4-flash",
+    name: "Hy4 Flash",
+    provider: "deepinfra",
+    upstreamModel: "tencent/Hy4-flash",
+    pool: "deepseek",
+    family: "deepseek",
+    prices: { input: 0.07, cached: 0.003, output: 0.281 },
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    // DeepInfra lists image input; not tried with an image yet.
+    vision: false,
+    reasoning: true,
+    fallback: "deepseek/deepseek-v4.1-flash-1017",
+    line: "hy4",
   },
 ];
 
