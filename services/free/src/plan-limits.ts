@@ -9,6 +9,7 @@
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
 import { approxTokens, countedFactor, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
 import { weekEnd } from "./week.js";
+import { planRatesText } from "./plan-prices.js";
 
 /** Where the upgrade line points (shown without the scheme). */
 export const UPGRADE_URL = "https://dl.new/upgrade";
@@ -171,9 +172,13 @@ export function decide(input: {
   return limitRefusal(plan, meter, now, config, input.fallback);
 }
 
-/** The refusal for a plan whose shared weekly budget is spent, with the rates that spend it. */
-export function budgetMessage(usedReal: number, limitReal: number, now: number, upgrade?: { plan: PaidPlan; realTokens: number }): string {
-  const base = `Weekly budget used: ${approxTokens(Math.min(usedReal, limitReal))} of ${approxTokens(limitReal)} DeepSeek-token units. DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x. Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+/**
+ * The refusal for a plan whose shared weekly budget is spent, with the rates that spend it. The
+ * rates come from planRatesText(plan) - the same words and order as every other surface - so the
+ * message names only the models this plan includes.
+ */
+export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: PaidPlan, upgrade?: { plan: PaidPlan; realTokens: number }): string {
+  const base = `Weekly budget used: ${approxTokens(Math.min(usedReal, limitReal))} of ${approxTokens(limitReal)} DeepSeek-token units. ${planRatesText(plan)}. Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
   return upgrade ? `${base} Upgrade to ${planName(upgrade.plan)} for ${approxTokens(upgrade.realTokens)} units a week: ${UPGRADE_SHOWN}` : base;
 }
 
@@ -192,7 +197,7 @@ export function budgetRefusal(
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: budgetMessage(usedReal, budget.realUnits, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined),
+    message: budgetMessage(usedReal, budget.realUnits, now, plan, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined),
     details: {
       plan,
       model: meter.model,
