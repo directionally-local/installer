@@ -193,14 +193,14 @@ sina`,
   },
 
   // 3a. A paid plan at 80% of its one weekly budget (ENG-281; once a week, plan-prices.ts budgetWarning).
-  // {share} the percent used, {used} {limit} {left} real units at the plan mix, like "~50M", and
-  // {allowances} the plan's allowances as dl.new/pricing writes them, "300M DeepSeek, or 450M Hy4,
-  // or 90M GLM a week, plus 1.5M Kimi on top" (plan-prices.ts planAllowanceText).
+  // {share} the percent used only, like the budget refusal, never a token count; {allowances} the
+  // plan's allowances as dl.new/pricing writes them, "300M DeepSeek, or 450M Hy4, or 90M GLM a
+  // week, plus 1.5M Kimi on top" (plan-prices.ts planAllowanceText).
   plan_80: {
     subject: "{share}% of this week's budget used",
     body: `hey,
 
-you've used {share}% of this week's budget ({used} of {limit} at 95.5% caching). {left} left until mon 00:00 utc.
+you've used {share}% of this week's budget. it resets mon 00:00 utc.
 
 your plan: {allowances}. when the budget runs out, requests pause until monday. there are no overage charges.
 
@@ -531,15 +531,12 @@ export interface WeeklyResetValues {
 
 /**
  * plan_80's values (plan-prices.ts budgetWarning): the plan, the share of the one weekly budget
- * used, the used, limit and left real units at the plan mix, and the plan's allowances as
- * dl.new/pricing writes them.
+ * used (the percentage only, never a token count), and the plan's allowances as dl.new/pricing
+ * writes them.
  */
 export interface PlanWarningValues {
   plan: PaidPlan;
   share: string;
-  used: string;
-  limit: string;
-  left: string;
   allowances: string;
 }
 

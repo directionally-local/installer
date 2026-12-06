@@ -332,7 +332,8 @@ describe("paid plans: through the API", () => {
     assert.equal(first.headers.get("x-dl-notice"), null, "0% when it was reserved");
     service.setLuminal(() => completion(luminalUsage(100, 10)));
     const second = await chat(service, token, MODEL);
-    assert.equal(await contentOf(second), "[dl.new] Weekly budget: 80% used (~53.4M of ~66.7M at 95.5% caching). ~13.3M left until Mon 00:00 UTC. 62M DeepSeek, or 100M Hy4, or 20M GLM a week.\n\nhi");
+    const notice = await contentOf(second);
+    assert.equal(notice, "[dl.new] Weekly budget: 80% used. 62M DeepSeek, or 100M Hy4, or 20M GLM a week. Resets Mon 00:00 UTC.\n\nhi");
     await service.settle();
     const third = await chat(service, token, MODEL);
     assert.equal(await contentOf(third), "hi", "once a week");
@@ -341,8 +342,13 @@ describe("paid plans: through the API", () => {
     const sent = service.calls.resend.filter((call) => String(call.body.subject).includes("of this week's budget used"));
     assert.equal(sent.length, 1);
     assert.equal(sent[0]!.body.subject, "80% of this week's budget used");
-    assert.match(String(sent[0]!.body.text), /you've used 80% of this week's budget \(~53\.4M of ~66\.7M at 95\.5% caching\)\. ~13\.3M left until mon 00:00 utc\./);
+    assert.match(String(sent[0]!.body.text), /you've used 80% of this week's budget\. it resets mon 00:00 utc\./);
     assert.match(String(sent[0]!.body.text), /your plan: 62M DeepSeek, or 100M Hy4, or 20M GLM a week\./);
+    // The 80% warning shows only the percentage used: never the budget's token count, in the
+    // answer, the subject or the body (a Starter account must not read "~53.4M of ~66.7M").
+    for (const text of [notice, String(sent[0]!.body.subject), String(sent[0]!.body.text)]) {
+      assert.doesNotMatch(text, /66\.7M|67M/, `the 80% warning shows a budget token count: ${text}`);
+    }
   });
 
   it("does not warn on a model's safety cap under the one budget: Hy4-only at 60% of its cap", async () => {
