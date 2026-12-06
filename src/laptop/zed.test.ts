@@ -60,6 +60,59 @@ describe("dl acp", () => {
     assert.equal(await acpCommand([], t.io, { autopilot: async () => undefined }), 1);
     assert.match(t.err.join(""), /dl autopilot downloads it/);
   });
+
+  it("hands Autopilot the saved dl key, with dl's plan as its provider when it has none (its picker)", async () => {
+    const calls: Array<{ env: Record<string, string | undefined> }> = [];
+    const keys: Array<{ key?: string; version?: string }> = [];
+    const t = io();
+    const code = await acpCommand([], t.io, {
+      autopilot: async () => autopilot,
+      supportsAcp: async () => true,
+      readKey: async () => ({ key: "dl_sk_saved", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      provider: async () => undefined,
+      version: async () => "3.37.4",
+      withKey: async (key, version, env, run) => (keys.push({ key: key.key, version }), await run()),
+      run: async (_command, _args, env) => (calls.push({ env }), 0),
+      env: { PATH: "/usr/bin", HOME: "/nonexistent-home" },
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(keys, [{ key: "dl_sk_saved", version: "3.37.4" }]);
+    assert.equal(calls[0]!.env.AUTOPILOT_DL_FREE_TOKEN, "dl_sk_saved");
+    assert.equal(calls[0]!.env.AUTOPILOT_PROVIDER, "directionally-local", "dl's plan, when Autopilot has no provider of its own");
+    assert.equal(calls[0]!.env.AUTOPILOT_LAUNCHED_BY, "dl");
+  });
+
+  it("keeps Autopilot's own provider when it has one, and leaves Autopilot alone with no dl key", async () => {
+    const calls: Array<{ env: Record<string, string | undefined> }> = [];
+    const base = { autopilot: async () => autopilot, supportsAcp: async () => true, env: { PATH: "/usr/bin", HOME: "/nonexistent-home" } };
+    await acpCommand([], io().io, {
+      ...base,
+      readKey: async () => ({ key: "dl_sk_saved", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      provider: async () => "openrouter",
+      version: async () => "3.37.4",
+      withKey: async (_key, _version, env, run) => await run(),
+      run: async (_command, _args, env) => (calls.push({ env }), 0),
+    });
+    assert.equal(calls[0]!.env.AUTOPILOT_DL_FREE_TOKEN, "dl_sk_saved");
+    assert.equal(calls[0]!.env.AUTOPILOT_PROVIDER, undefined, "an Autopilot with a provider of its own keeps it");
+
+    let withKeyCalled = false;
+    const t = io();
+    assert.equal(
+      await acpCommand([], t.io, {
+        ...base,
+        readKey: async () => undefined,
+        withKey: async (_key, _version, _env, run) => {
+          withKeyCalled = true;
+          return await run();
+        },
+        run: async (_command, _args, env) => (calls.push({ env }), 0),
+      }),
+      0,
+    );
+    assert.equal(withKeyCalled, false);
+    assert.equal(calls[1]!.env.AUTOPILOT_DL_FREE_TOKEN, undefined);
+  });
 });
 
 describe("zedSettingsPath", () => {
@@ -80,12 +133,15 @@ describe("dl zed", () => {
     settingsPath: settings,
     node: "/usr/bin/node",
     dlScript: "/opt/dl/bin/directionallylocal.mjs",
+    env: {},
     autopilot: async () => autopilot,
     supportsAcp: async () => true,
     auth: async () => ({ active: "directionally-local", setUp: true }),
     signIn: async () => {
       throw new Error("not expected");
     },
+    readKey: async () => undefined,
+    provider: async () => undefined,
     interactive: true,
     now,
   });
@@ -176,6 +232,26 @@ describe("dl zed", () => {
     assert.equal(await zedCommand(["--print"], t.io, base()), 0);
     assert.deepEqual(JSON.parse(t.out.join("")), { agent_servers: { [ZED_AGENT_NAME]: entry } });
     await assert.rejects(readFile(settings, "utf8"));
+  });
+
+  it("needs no sign-in when dl has a key: Autopilot runs on the person's plan (and the line says so)", async () => {
+    settings = join(dir, "key", "settings.json");
+    let signedIn = 0;
+    const env: Record<string, string | undefined> = {};
+    const t = io();
+    const code = await zedCommand([], t.io, {
+      ...base(),
+      env,
+      readKey: async () => ({ key: "dl_sk_saved", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      // Autopilot itself has no provider saved: it's dl acp that hands the key over.
+      auth: async () => ({ active: "directionally-local", setUp: true }),
+      signIn: async () => (signedIn++, 0),
+    });
+    assert.equal(code, 0);
+    assert.equal(signedIn, 0);
+    assert.equal(env.AUTOPILOT_DL_FREE_TOKEN, "dl_sk_saved", "the key is in place for the check and for what Zed runs");
+    assert.equal(env.AUTOPILOT_PROVIDER, "directionally-local");
+    assert.match(t.out.join(""), /Autopilot's provider: your dl plan \(Zed uses the same\)/);
   });
 });
 

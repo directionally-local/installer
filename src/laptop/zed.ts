@@ -5,8 +5,12 @@ import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { spawnAgent } from "./agent-stdio.js";
 import { promisify } from "node:util";
-import { autopilotAuth, type AutopilotAuth, type AutopilotCommand } from "./autopilot.js";
+import { autopilotAuth, installedAutopilotVersion, pathAutopilotVersion, type AutopilotAuth, type AutopilotCommand } from "./autopilot.js";
 import { ensureAutopilot } from "./autopilot-install.js";
+import { withAutopilotKey } from "./autopilot-key.js";
+import { readDlKey, type DlKey } from "./dl-key.js";
+import { autopilotConfigFile } from "./free-tier.js";
+import { autopilotKeyEnv, autopilotProvider } from "./router.js";
 import { referralForAutopilot, withReferral } from "./referral.js";
 import { DL_UPDATE } from "./self-update.js";
 import { dlVersion } from "../versions.js";
@@ -17,16 +21,20 @@ import type { LaptopIO } from "./commands.js";
  * `dl acp` and `dl zed`: dl's Autopilot as an ACP (Agent Client Protocol) agent in editors.
  *
  * `dl acp [ARGS]` is `autopilot acp [ARGS]` with the Autopilot dl bundles, started the way plain
- * `dl` starts it (AUTOPILOT_LAUNCHED_BY=dl, so its hints name dl's commands). It's the command an
- * editor runs: Zed (`dl zed` writes it into Zed's settings), T3 Code ("Local ACP command"), the
- * ACP registry's npx entry. stdout belongs to the protocol, so dl itself prints only to stderr.
- * It is Autopilot itself, with the person's own Autopilot config and provider: on the free tier
- * its requests are Autopilot's own (the full allowance), not another agent's.
+ * `dl` starts it (AUTOPILOT_LAUNCHED_BY=dl, so its hints name dl's commands) and on the person's
+ * saved dl key (as plain `dl` starts Autopilot: the same key env, and the Autopilot key for GPT-6
+ * while it runs). It's the command an editor runs: Zed (`dl zed` writes it into Zed's settings),
+ * T3 Code ("Local ACP command"), the ACP registry's npx entry. stdout belongs to the protocol, so
+ * dl itself prints only to stderr. It is Autopilot itself, with the person's own Autopilot config
+ * and provider: on the free tier its requests are Autopilot's own (the full allowance), not
+ * another agent's; on a dl plan its model picker is the plan's models (Autopilot reads them from
+ * the key's GET /v1/models), which only works when the key is there.
  *
  * `dl zed` adds dl to Zed as an external agent: one entry under `agent_servers` in Zed's
  * settings.json, after a backup, leaving every other setting, comment and the formatting as they
- * were. Before that it makes sure Autopilot can start: if no provider is set up, it runs the free
- * tier sign-in (`autopilot auth directionally-local`) here. `dl zed remove` takes the entry out.
+ * were. Before that it makes sure Autopilot can start: with a saved dl key there is nothing to do
+ * (dl acp hands it over); without one, if no provider is set up, it runs the free tier sign-in
+ * (`autopilot auth directionally-local`) here. `dl zed remove` takes the entry out.
  */
 
 /** The entry's name in Zed (what its agent menu shows), and the ACP registry's display name. */
@@ -43,6 +51,14 @@ export interface AcpDeps {
   /** Starts Autopilot with the terminal's stdio; the real spawn unless replaced (tests). */
   run?: (command: string, args: string[], env: Env) => Promise<number>;
   env?: Env;
+  /** dl's saved key (readDlKey unless replaced); Autopilot runs on it, as plain `dl` starts it. */
+  readKey?: () => Promise<DlKey | undefined>;
+  /** The provider Autopilot has saved for itself (its config's `provider`), when it has one. */
+  provider?: (file: string) => Promise<string | undefined>;
+  /** The Autopilot's version, to know whether it reads an Autopilot key (`dl_ak_`). */
+  version?: () => Promise<string | undefined>;
+  /** Runs Autopilot on the key (withAutopilotKey unless replaced). */
+  withKey?: typeof withAutopilotKey;
 }
 
 const realRun = (command: string, args: string[], env: Env): Promise<number> =>
@@ -65,6 +81,31 @@ async function autopilotEnv(env: Env): Promise<Env> {
   return withReferral({ ...(env as NodeJS.ProcessEnv), AUTOPILOT_LAUNCHED_BY: "dl", DL_VERSION: dlVersion(), DL_UPDATE_COMMAND: DL_UPDATE }, referral);
 }
 
+/** What editor-process deps share: the key to hand Autopilot, and what it needs for it. */
+type KeyDeps = Pick<AcpDeps, "readKey" | "provider">;
+
+/**
+ * Hands Autopilot the person's saved dl key, in `env`, exactly as plain `dl` starts it
+ * (autopilotKeyEnv): the key always, and dl's plan as Autopilot's provider only when Autopilot
+ * has no provider of its own. Returns the key, or undefined when dl has none saved.
+ *
+ * Without it an editor's Autopilot has no provider at all (its thread asks to sign in), and its
+ * model picker shows the free catalog instead of the plan's models: Autopilot builds that list
+ * from the key's GET /v1/models (ENG-320).
+ */
+async function handDlKey(env: Env, deps: KeyDeps): Promise<DlKey | undefined> {
+  const key = await (deps.readKey ?? (() => readDlKey(env)))().catch(() => undefined);
+  if (!key) return undefined;
+  const own = await (deps.provider ?? autopilotProvider)(autopilotConfigFile(env as NodeJS.ProcessEnv)).catch(() => undefined);
+  Object.assign(env, autopilotKeyEnv(key, own));
+  return key;
+}
+
+/** The version of the Autopilot dl runs, from dl's own files first, then PATH; undefined when it can't be told. */
+async function autopilotVersion(deps: AcpDeps): Promise<string | undefined> {
+  return (await (deps.version ?? (async () => installedAutopilotVersion() ?? (await pathAutopilotVersion().catch(() => undefined))))().catch(() => undefined));
+}
+
 /** `dl acp [ARGS]`: `autopilot acp [ARGS]` on stdio. */
 export async function acpCommand(args: string[], io: LaptopIO, deps: AcpDeps = {}): Promise<number> {
   // Autopilot is optional: downloaded the first time it's needed (autopilot-install.ts).
@@ -79,7 +120,12 @@ export async function acpCommand(args: string[], io: LaptopIO, deps: AcpDeps = {
     return 1;
   }
   const env = await autopilotEnv(deps.env ?? process.env);
-  return (deps.run ?? realRun)(autopilot.command, [...autopilot.args, "acp", ...args], env);
+  const run = () => (deps.run ?? realRun)(autopilot.command, [...autopilot.args, "acp", ...args], env);
+  // The person's dl key, as plain dl starts Autopilot (GPT-6 is served in Autopilot only, so an
+  // Autopilot key stands in for the dl key while it runs). No saved key: Autopilot as it is.
+  const key = await handDlKey(env, deps);
+  if (!key) return await run();
+  return await (deps.withKey ?? withAutopilotKey)(key, await autopilotVersion(deps), env, run);
 }
 
 /**
@@ -126,6 +172,10 @@ export interface ZedDeps {
   auth?: (autopilot: AutopilotCommand | undefined) => Promise<AutopilotAuth | undefined>;
   /** Runs the free tier sign-in in this terminal; the real one unless replaced. */
   signIn?: (autopilot: AutopilotCommand) => Promise<number>;
+  /** dl's saved key (readDlKey unless replaced); with one, no sign-in is needed or offered. */
+  readKey?: () => Promise<DlKey | undefined>;
+  /** The provider Autopilot has saved for itself (its config's `provider`), when it has one. */
+  provider?: (file: string) => Promise<string | undefined>;
   interactive?: boolean;
   now?: () => Date;
   env?: Env;
@@ -199,8 +249,12 @@ export async function zedCommand(args: string[], io: LaptopIO, deps: ZedDeps = {
     io.err(`dl's Autopilot is too old for Zed (no autopilot acp yet). Run ${DL_UPDATE}, then dl zed again.\n`);
     return 1;
   }
+  // With dl's saved key there is nothing to sign in to: dl acp hands it to Autopilot, which then
+  // runs on the person's dl plan (its picker lists the plan's models). Set it before the check so
+  // `autopilot auth status` says so, and Autopilot's own GitHub sign-in is never offered on top.
+  const key = await handDlKey(deps.env ?? process.env, deps);
   const auth = await (deps.auth ?? ((a) => autopilotAuth(a)))(autopilot);
-  if (auth && !auth.setUp) {
+  if (auth && !auth.setUp && !key) {
     if (deps.interactive ?? (process.stdin.isTTY === true && process.stdout.isTTY === true)) {
       io.out("Signing in to dl's free tier first (Autopilot has no provider yet).\n");
       const code = await (deps.signIn ?? realSignIn(deps.env ?? process.env))(autopilot);
@@ -212,7 +266,8 @@ export async function zedCommand(args: string[], io: LaptopIO, deps: ZedDeps = {
       io.err("Autopilot has no provider yet: Zed's first thread will offer \"Sign in to dl\" (or run dl first).\n");
     }
   } else if (auth) {
-    io.out(`Autopilot's provider: ${auth.active === "directionally-local" ? "dl free tier" : auth.active} (Zed uses the same).\n`);
+    const provider = auth.active !== "directionally-local" ? auth.active : key ? "your dl plan" : "dl free tier";
+    io.out(`Autopilot's provider: ${provider} (Zed uses the same).\n`);
   }
 
   if (JSON.stringify(current) === JSON.stringify(entry)) {
