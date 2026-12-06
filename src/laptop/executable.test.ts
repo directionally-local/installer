@@ -50,6 +50,13 @@ describe("agentSpawn", () => {
     assert.equal(plan.windowsVerbatimArguments, true);
   });
 
+  it("wraps the whole cmd line so a spaced path survives cmd /s", () => {
+    const spawn = agentSpawn("C:\\Program Files\\npm\\claude.cmd", ["a b"], "win32");
+    assert.equal(spawn.args[3], '""C:\\Program Files\\npm\\claude.cmd" "a b""');
+    // cmd /s strips that outer quote pair, leaving the inner quoting intact.
+    assert.equal(spawn.args[3]!.slice(1, -1), '"C:\\Program Files\\npm\\claude.cmd" "a b"');
+  });
+
   it("win32 .cmd: ComSpec when the environment sets it", () => {
     const plan = agentSpawn("C:\\x\\claude.cmd", [], "win32", { ComSpec: "C:\\Windows\\System32\\cmd.exe" });
     assert.equal(plan.command, "C:\\Windows\\System32\\cmd.exe");

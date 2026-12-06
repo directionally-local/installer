@@ -50,6 +50,8 @@ export interface AgentSpawn {
  * Quotes one argument for cmd.exe. Safe characters pass through; anything else is wrapped in
  * double quotes with embedded quotes doubled. Arguments are handed to cmd.exe verbatim, so
  * passing untrusted arguments through a .cmd shim is out of scope.
+ * Note: %VAR% inside an argument is still expanded by cmd even inside quotes, so this is not a
+ * general-purpose escaper.
  */
 function quoteForCmd(argument: string): string {
   if (argument === "") return '""';
@@ -66,10 +68,10 @@ export function agentSpawn(command: string, args: string[], platform: NodeJS.Pla
   if (platform !== "win32") return { command, args };
   const lower = command.toLowerCase();
   if (!lower.endsWith(".cmd") && !lower.endsWith(".bat")) return { command, args };
-  const cmdLine = `${quoteForCmd(command)} ${args.map(quoteForCmd).join(" ")}`;
+  const cmdLine = `${quoteForCmd(command)}${args.length ? ` ${args.map(quoteForCmd).join(" ")}` : ""}`;
   return {
     command: env.ComSpec || process.env.ComSpec || "cmd.exe",
-    args: ["/d", "/s", "/c", cmdLine],
+    args: ["/d", "/s", "/c", `"${cmdLine}"`],
     windowsVerbatimArguments: true,
   };
 }

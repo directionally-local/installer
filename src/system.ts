@@ -53,16 +53,13 @@ export interface System {
 }
 
 /**
- * chmod that never fails the caller: the mode is advisory on FAT/exFAT and ignored on Windows,
- * where chmod can throw EPERM. On win32 it does nothing.
+ * chmod is advisory on FAT/exFAT and ignored on Windows, where chmod can throw EPERM. This is
+ * therefore a no-op on win32. On every other platform it throws exactly like a plain chmod: a
+ * failed chmod must not leave a secret with the wrong mode unnoticed.
  */
 export async function chmodQuietly(path: string, mode: number, platform: NodeJS.Platform = process.platform): Promise<void> {
   if (platform === "win32") return;
-  try {
-    await chmod(path, mode);
-  } catch {
-    // advisory mode: FAT/exFAT and Windows ignore unix modes
-  }
+  await chmod(path, mode);
 }
 
 export class CommandError extends Error {
