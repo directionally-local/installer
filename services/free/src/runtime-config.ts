@@ -45,6 +45,12 @@ export const RUNTIME_SETTINGS = {
   openAdmission: { kind: "flag", env: "OPEN_ADMISSION" },
   /** ENG-281: paid plans' models share one weekly budget at fixed rates (off: per-model allowances only). */
   planBudgetOn: { kind: "flag", env: "PLAN_BUDGET_ON" },
+  /** Starter's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 66.7M). */
+  "planBudget.starter": { kind: "tokens", env: "PLAN_BUDGET_STARTER" },
+  /** Plus's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 300M). */
+  "planBudget.plus": { kind: "tokens", env: "PLAN_BUDGET_PLUS" },
+  /** Max's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 1B). */
+  "planBudget.max": { kind: "tokens", env: "PLAN_BUDGET_MAX" },
   /**
    * ENG-331: accounts (numeric id as a string) that get per-model weekly caps instead of the
    * shared budget until their moment (Unix ms). Set here, not from env.

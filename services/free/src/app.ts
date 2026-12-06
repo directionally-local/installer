@@ -5264,8 +5264,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   );
   // A paid plan's notices: its fallback's, and the 80% warning once a week (also by email). A
   // standard plan warns on its one weekly budget ONLY (ENG-281): its per-model caps are safety
-  // nets that bind below the budget (Plus Hy4 450M, GLM 90M, both under budget/rate), so a
-  // per-model warning would fire early and report a cap as if it were the budget. The Fast line,
+  // nets inside the budget (Plus Hy4 450M and GLM 90M each spend it exactly at their cap,
+  // ENG-334), so a per-model warning would report a cap as if it were the budget. The Fast line,
   // DeepSeek only, keeps its own meter's warning.
   const notices = [...(planServe?.notices ?? [])];
   const budgetOn = gate.config.planBudgetOn !== false;

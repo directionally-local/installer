@@ -3,8 +3,8 @@
  * names Stripe shows, the claim and refund windows, and the Price ids from config
  * (STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX; never created by the service).
  *
- * A standard plan has ONE weekly budget, its DeepSeek allowance (ENG-281, `plans.ts`
- * `planBudget()`): DeepSeek, Hy4 and GLM spend it at their own rates, and each one's own cap
+ * A standard plan has ONE weekly budget (ENG-281, `plans.ts` `planBudget()`), its own
+ * planBudget setting (ENG-334): DeepSeek, Hy4 and GLM spend it at their own rates, and each one's own cap
  * stays only as a safety net. Kimi K3.1 (Plus and Max) is outside it (ENG-310): its own weekly
  * allowance, written as "Kimi K3.1 ~1.5M/week, on top of the budget". The copy here and in the
  * emails never sums the budget models; it says the budget and the rates. The Fast plans are DeepSeek only and keep
@@ -12,7 +12,10 @@
  * CACHING_LABEL; what is enforced is counted tokens.
  */
 
-import { FAST_PLANS, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, type PaidPlan, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { FAST_PLANS, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type PaidPlan, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+
+/** The rate helpers live in plans.ts; re-exported so every copy surface imports them from here. */
+export { rateDisplay, rateText } from "./plans.js";
 
 export const PLAN_IDS = PAID_PLANS;
 export const STANDARD_PLAN_IDS = STANDARD_PLANS;
@@ -160,9 +163,9 @@ function keyOf(model: string): PlanModelKey | undefined {
 }
 
 /**
- * What one token of a model spends from the week's budget: DeepSeek 1, Hy4 0.6, GLM 3. Undefined
- * for Kimi K3.1, which is its own weekly allowance outside the budget (ENG-310), and for any
- * model that isn't a plan model.
+ * What one token of a model spends from the week's budget: DeepSeek 1, Hy4 0.667, GLM 3.33.
+ * Undefined for Kimi K3.1, which is its own weekly allowance outside the budget (ENG-310), and
+ * for any model that isn't a plan model.
  */
 export function rateOf(model: string): number | undefined {
   const key = keyOf(model);
@@ -271,8 +274,8 @@ export function plansView(input: {
       description: planDescription(models.map((model) => ({ model: model.model, name: model.name, realTokens: model.realTokensPerWeek }))),
       /** The one weekly budget the models share (ENG-281): real and counted units, and each model's rate. */
       budget: found?.budget ? { realUnits: found.budget.realUnits, countedUnits: found.budget.countedUnits } : null,
-      /** What one token of each budget model spends from the budget: [{model: "<id>", rate: 3}, …]. Never Kimi (ENG-310). */
-      rates: models.filter((model) => inBudget(model.model)).map((model) => ({ model: model.model, rate: rateOf(model.model)! })),
+      /** What one token of each budget model spends from the budget: [{model: "<id>", rate: 3.33, rateText: "3.33x"}, …]. Never Kimi (ENG-310). */
+      rates: models.filter((model) => inBudget(model.model)).map((model) => ({ model: model.model, rate: rateDisplay(rateOf(model.model)!), rateText: rateText(rateOf(model.model)!) })),
       models: models.map((model) => ({
         id: model.model,
         name: model.name,
