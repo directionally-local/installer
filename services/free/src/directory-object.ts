@@ -731,6 +731,11 @@ const SCHEMA = [
      event_id TEXT PRIMARY KEY,
      at       INTEGER NOT NULL
    )`,
+  // Stripe events a #growth post went out for (growth-payments.ts): one post per event id.
+  `CREATE TABLE IF NOT EXISTS growth_payment_notices (
+     event_id TEXT PRIMARY KEY,
+     at       INTEGER NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS customers (
      customer_id TEXT PRIMARY KEY,
      github_id   INTEGER NOT NULL
@@ -3586,6 +3591,11 @@ export class DirectoryObject extends DurableObject {
   /** Claims the owner's payment email for a Stripe event; false when it was already sent (or is being sent). */
   async markOwnerPaymentAlert(eventId: string, now: number): Promise<boolean> {
     return this.ctx.storage.sql.exec("INSERT INTO owner_payment_alerts (event_id, at) VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING RETURNING event_id", eventId, now).toArray().length > 0;
+  }
+
+  /** Claims the #growth post for a Stripe event; false when it was already posted (or is being posted). */
+  async markGrowthPaymentNotice(eventId: string, now: number): Promise<boolean> {
+    return this.ctx.storage.sql.exec("INSERT INTO growth_payment_notices (event_id, at) VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING RETURNING event_id", eventId, now).toArray().length > 0;
   }
 
   async mapCustomer(customerId: string, githubId: number): Promise<void> {
