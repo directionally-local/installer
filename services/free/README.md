@@ -1440,6 +1440,12 @@ text people typed has &, < and > escaped, and long text is cut at about 2,500 ch
 "(truncated)" note. Only the daily count is stored; feedback's message and reply address are
 still not stored anywhere, and the webhook URL is never logged.
 
+**Payments to Slack.** `GROWTH_WEBHOOK_URL` (a secret: a Slack Incoming Webhook for #growth)
+posts on every real Stripe payment on dl.new: a new plan subscription, a renewal, a plan change
+and a top-up. Each post gives the plan, the amount and whether it is new or a renewal, once per
+Stripe event id (a webhook retry never double-posts). It never contains a customer's email or
+name, and the webhook URL is never logged. A failed post never fails the billing webhook.
+
 ## Token allocator
 
 `src/allocator.ts`, stored by `src/allocator-store.ts`. With `allocator` on, every account that

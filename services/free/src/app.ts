@@ -15,6 +15,7 @@ import { normalizeUserCode } from "./codes.js";
 import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, parseApiKey, parseAutopilotKey } from "./accounts.js";
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
+import { sendGrowthPaymentNotice } from "./growth-payments.js";
 import { applyPlanEvent, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
@@ -361,6 +362,8 @@ export interface Env {
   ALERT_WEBHOOK_KIND?: string;
   /** A secret: a Slack Incoming Webhook for new feedback, agent requests and provider inquiries. Never logged. */
   SLACK_FEEDBACK_WEBHOOK_URL?: string;
+  /** A secret: a Slack Incoming Webhook for #growth, posted on every real payment. Never logged. Unused when unset. */
+  GROWTH_WEBHOOK_URL?: string;
   ALERT_TELEGRAM_CHAT_ID?: string;
   ALERT_EMAIL_TO?: string;
   ALERT_EMAIL_FROM?: string;
@@ -3531,6 +3534,11 @@ async function billingWebhook(c: Ctx): Promise<Response> {
   // The owner's email about dl.new plan money (trial, payment, plan change, cancellation): once per
   // event id, and never fails the webhook (owner-payment-alerts.ts).
   await sendOwnerPaymentAlert(c, event);
+  // #growth: every payment (new sub, renewal, top-up), once per event id, never fails the
+  // webhook (growth-payments.ts). Skips an orphaned renewal that was just refunded. A top-up
+  // posts even when the handler ignored it: the money reached Stripe, and #growth should see a
+  // payment we may not have granted.
+  await sendGrowthPaymentNotice(c, event, outcome);
   await directory(c).markBillingEvent(event.id, event.type, c.now());
   return json({ received: true, outcome });
 }
