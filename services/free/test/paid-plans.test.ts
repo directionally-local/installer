@@ -150,7 +150,7 @@ describe("paid plans: the numbers", () => {
     assert.equal(top.kind === "refuse" && top.details.reason, "budget");
     assert.equal(
       top.kind === "refuse" && top.message,
-      "Weekly budget used: ~1B of ~1B DeepSeek-token units. DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x. Resets Mon 00:00 UTC (in 4d 12h).",
+      "Weekly budget used: ~1B of ~1B DeepSeek-token units. DeepSeek 1x, Kimi 20x, Hy4 0.6x, GLM 3x. Resets Mon 00:00 UTC (in 4d 12h).",
     );
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
@@ -188,7 +188,8 @@ describe("paid plans: through the API", () => {
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
-    assert.equal(error.message, "Weekly budget used: ~62M of ~62M DeepSeek-token units. DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for ~300M units a week: dl.new/upgrade");
+    // Starter has no Kimi, so the rates name only its three models (the old message listed all four).
+    assert.equal(error.message, "Weekly budget used: ~62M of ~62M DeepSeek-token units. DeepSeek 1x, Hy4 0.6x, GLM 3x. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for ~300M units a week: dl.new/upgrade");
     assert.equal(error.upgradeUrl, "https://dl.new/upgrade");
     // Monday 00:00 UTC: a new week.
     service.clock.now = Date.UTC(2026, 10, 9);
