@@ -123,10 +123,10 @@ import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fal
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
+import { countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { isPlanId, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { budgetWarning, isPlanId, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -4669,7 +4669,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         served = {
           kind: "serve",
           model: DEEPSEEK_MODEL,
-          meter: tokenMeter(view, gate.config.cachedTokenWeight),
+          meter: tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config)),
           view,
           notices: requested.id === DEEPSEEK_MODEL ? [] : [planFallbackNotice(planDisplayName(requested), planDisplayName(modelById(DEEPSEEK_MODEL)!))],
           fellBack: requested.id !== DEEPSEEK_MODEL,
@@ -4867,7 +4867,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!planServe || !paidPlan || !planState) return undefined;
     if (modelId === planServe.model) return planServe.meter;
     const view = meterFor(paidPlan, modelId, planState.counted[modelId] ?? 0, gate.config);
-    return view ? tokenMeter(view, gate.config.cachedTokenWeight) : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
+    return view ? tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config)) : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
   };
   const reserveFor = (pool: Pool, serves: { model: FreeModel; provider: Upstream }) => {
     const meter = meterOf(serves.model.id);
@@ -5252,15 +5252,31 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     await attempt(serving.model, serving.provider, reservation, retries),
     { model: serving.model.id, provider: serving.provider, messages: Array.isArray(body.messages) ? body.messages.length : 0, repair: historyRepair },
   );
-  // A paid plan's notices: its fallback's, and the 80% warning once per model per week (also by email).
+  // A paid plan's notices: its fallback's, and the 80% warning once a week (also by email). A
+  // standard plan warns on its one weekly budget ONLY (ENG-281): its per-model caps are safety
+  // nets that bind below the budget (Plus Hy4 450M, GLM 90M, both under budget/rate), so a
+  // per-model warning would fire early and report a cap as if it were the budget. The Fast line,
+  // DeepSeek only, keeps its own meter's warning.
   const notices = [...(planServe?.notices ?? [])];
-  const warning = planServe ? dueWarning(planServe) : undefined;
-  if (warning && planServe?.view && answered.status === 200 && (await person.claimPlanNotice(`warn:${planServe.view.model}`, c.now()))) {
+  const budgetOn = gate.config.planBudgetOn !== false;
+  const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
+  let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
+  if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
+    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config);
+  }
+  const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
+  const warning = budgetWarn ? budgetWarn.text : dueWarn;
+  const warnKey = budgetWarn !== undefined ? "warn:budget" : dueWarn !== undefined && planServe?.view ? `warn:${planServe.view.model}` : undefined;
+  if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
-    const values = warningEmailValues(planServe.view);
-    const task = userEmail(c, gate.config, "plan_80", identity.githubId, `${weekStart(c.now())}:${planServe.view.model}`, { planWarning: values });
-    if (c.background) c.background(task);
-    else await task;
+    // The Fast line keeps its own meter's numbers (DeepSeek only); plan_80 still needs its plan for the rate.
+    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan } : undefined;
+    if (values) {
+      const period = budgetWarn !== undefined ? `${weekStart(c.now())}:budget` : `${weekStart(c.now())}:${planServe!.view!.model}`;
+      const task = userEmail(c, gate.config, "plan_80", identity.githubId, period, { planWarning: values });
+      if (c.background) c.background(task);
+      else await task;
+    }
   }
   // A trial's 80% notice, once per trial (and, for a card trial, the trial_card_80 email).
   if (trialMeter && answered.status === 200 && trialMeter.counted >= trialMeter.limit * TRIAL_WARN_SHARE && trialMeter.counted < trialMeter.limit && (await person.claimTrialWarning())) {
@@ -6687,6 +6703,24 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     });
     // Without `limit`, everyone (as before) and `nextCursor: null`; with it, pass `nextCursor` back as `cursor`.
     return json({ people: rows, nextCursor, total: ordered.length });
+  }
+
+  // GET /admin/people/:id/meters (read-only): one account's own plan meter this week, as its
+  // dashboard reads it: the plan, each model's counted tokens against its limit (and the
+  // trial-counted share), and the per-model rows the meter keeps. `?at=<ISO>` reads an earlier
+  // week (this week and the four before it are kept). Paid accounts created at Checkout have no
+  // GitHub id, so this is the only admin view of their meter.
+  const metersFor = /^people\/(\d+)\/meters$/.exec(rest);
+  if (metersFor) {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/people/:id/meters.");
+    const githubId = Number(metersFor[1]);
+    const atParam = new URL(c.request.url).searchParams.get("at");
+    const at = atParam ? Date.parse(atParam) : c.now();
+    if (!Number.isFinite(at)) return apiError(400, "invalid_request", "at must be an ISO date.");
+    const person = account(c, githubId);
+    const [state, meters] = await Promise.all([person.planState(c.now(), PLAN_METER_MODELS), person.meters(c.now(), at)]);
+    const gate = await runtime(c);
+    return json({ githubId, state, meters, usage: planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, now: at }) });
   }
 
   // DELETE /admin/people/:githubId/grants/:grantId (ENG-141): removes one token grant, the undo

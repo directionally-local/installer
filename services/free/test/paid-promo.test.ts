@@ -8,7 +8,8 @@ import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 
 /**
- * dl.new's launch offer (Black Friday 2026): 50% off the first month on every plan for Checkouts
+ * dl.new's launch offer (Black Friday 2026): 50% off the first month on the Standard plans (not
+ * Ultra Fast) for Checkouts
  * started from Fri 27 Nov 00:00 UTC up to Sun 13 Dec 07:59:59 UTC (Sat 12 Dec 11:59:59 PT),
  * as a Stripe coupon applied without a code; and `freeForever`, the accounts exempt from the
  * end of free tokens.
@@ -64,8 +65,8 @@ describe("the launch offer: window", () => {
     assert.equal(config.promoStartsAt, START);
     assert.equal(config.promoEndsAt, END);
     assert.equal(config.promoPercentOff, 50);
-    assert.equal(config.promoLabel, "first month, ends Sat 12 Dec PT");
-    assert.deepEqual({ ...PROMO_DEFAULTS }, { promoCouponId: "dlnew-bf-2026", promoStartsAt: START, promoEndsAt: END, promoPercentOff: 50, promoLabel: "first month, ends Sat 12 Dec PT" });
+    assert.equal(config.promoLabel, "first month on Standard plans, ends Sat 12 Dec PT");
+    assert.deepEqual({ ...PROMO_DEFAULTS }, { promoCouponId: "dlnew-bf-2026", promoStartsAt: START, promoEndsAt: END, promoPercentOff: 50, promoLabel: "first month on Standard plans, ends Sat 12 Dec PT" });
   });
 
   it("is on from the first millisecond of Fri 27 Nov to 12 Dec 11:59:59 PT, and off either side", () => {
@@ -77,7 +78,7 @@ describe("the launch offer: window", () => {
     assert.equal(activePromoCoupon({ ...config, promoCouponId: undefined }, INSIDE), undefined, "coupon none: off");
     assert.equal(activePromoCoupon({ ...config, promoStartsAt: undefined }, INSIDE), undefined);
     assert.deepEqual(promoView(config, END), { active: false, percentOff: null, label: null, endsAt: null });
-    assert.deepEqual(promoView(config, START), { active: true, percentOff: 50, label: "first month, ends Sat 12 Dec PT", endsAt: "2026-12-13T07:59:59.000Z" });
+    assert.deepEqual(promoView(config, START), { active: true, percentOff: 50, label: "first month on Standard plans, ends Sat 12 Dec PT", endsAt: "2026-12-13T07:59:59.000Z" });
   });
 
   it("prices the first month at 3.50, 10 and 30", () => {
@@ -119,11 +120,17 @@ describe("the launch offer: plan cards", () => {
   it("shows the offer and each plan's first-month price inside it, on /web/plans and /v1/plans", async () => {
     const { service } = await world();
     const body = await plans(service);
-    assert.deepEqual(body.promo, { active: true, percentOff: 50, label: "first month, ends Sat 12 Dec PT", endsAt: "2026-12-13T07:59:59.000Z" });
+    assert.deepEqual(body.promo, { active: true, percentOff: 50, label: "first month on Standard plans, ends Sat 12 Dec PT", endsAt: "2026-12-13T07:59:59.000Z" });
     assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd, plan.promoPriceUsd]), [["starter", 7, 3.5], ["plus", 20, 10], ["max", 60, 30]]);
     const pub = (await (await service.request("GET", "/v1/plans")).json()) as Record<string, any>;
     assert.equal(pub.promo.active, true);
     assert.deepEqual(pub.plans.map((plan: any) => [plan.id, plan.priceUsd, plan.promoPriceUsd]), [["starter", 7, 3.5], ["plus", 20, 10], ["max", 60, 30]]);
+  });
+
+  it("never discounts the Fast plans: their route costs about 10% of the price at full use", async () => {
+    const { service } = await world();
+    const body = await plans(service);
+    assert.deepEqual(body.fastPlans.map((plan: any) => [plan.id, plan.promoPriceUsd]), [["fast20", null], ["fast60", null], ["fast129", null]]);
   });
 
   it("stops showing it when the owner turns it off", async () => {
@@ -143,6 +150,18 @@ describe("the launch offer: Checkout", () => {
     assert.equal(form.get("metadata[promo]"), "dlnew-bf-2026");
     assert.equal(form.get("metadata[plan]"), "max");
     assert.equal(form.get("line_items[0][price]"), "price_max123", "the full price; the coupon takes off the first month");
+  });
+
+  it("never puts the coupon on an Ultra Fast Checkout (Sina, 6 Dec)", async () => {
+    const { service, stripe } = await world();
+    for (const plan of ["fast20", "fast60", "fast129"]) {
+      const form = await checkoutForm(service, stripe, plan);
+      assert.equal(form.get("discounts[0][coupon]"), null, plan);
+      assert.equal(form.get("metadata[promo]"), null, plan);
+      assert.equal(form.get("metadata[plan]"), plan);
+    }
+    // The Standard plan beside it still gets the offer.
+    assert.equal((await checkoutForm(service, stripe, "plus")).get("discounts[0][coupon]"), "dlnew-bf-2026");
   });
 
   it("uses no coupon before or after the window", async () => {

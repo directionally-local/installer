@@ -17,8 +17,8 @@ import { account, alert, countRefusal, directory, grantLaunchBonus, networkHash,
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { apiError } from "./errors.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
-import { PLANS, isPlanId, type PlanId } from "./plan-prices.js";
-import { approxTokens, PLAN_MIX_LABEL, planLimits, type PlanSettingsConfig } from "./plans.js";
+import { PLANS, isPlanId, planBudgetLines, type PlanId } from "./plan-prices.js";
+import { approxTokens, type PlanSettingsConfig } from "./plans.js";
 import { attachCoupon, endTrialNow, invoiceDiscountPercent, isCouponRefusal, periodEnd, planState, promoEligible, StripeError, subscriptionTrial } from "./stripe.js";
 import {
   countedText,
@@ -40,9 +40,8 @@ type TrialConfig = TrialSettingsConfig & PlanSettingsConfig & { cachedTokenWeigh
 // ─── Emails ─────────────────────────────────────────────────────────────────
 
 function limitsText(plan: PlanId, config: PlanSettingsConfig & { cachedTokenWeight: number }): string {
-  return planLimits(plan, config)
-    .map((limit) => `- ${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`)
-    .join("\n");
+  // ENG-281: one weekly budget and the models' rates, never a sum of per-model allowances.
+  return planBudgetLines(plan, config);
 }
 
 /** The card trial emails' common values: the plan, its price, the launch offer line, the trial's size and end. */

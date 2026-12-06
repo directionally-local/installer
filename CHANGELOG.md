@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.71.0](https://github.com/directionally-local/installer/compare/v0.70.1...v0.71.0) (2026-12-06)
+
+
+### Features
+
+* **site:** Windows install.ps1 and /install.ps1 route (ENG-246) ([#630](https://github.com/directionally-local/installer/issues/630)) ([0745524](https://github.com/directionally-local/installer/commit/0745524bfbb1798acb4cfe891d364f5e0fbaa69d))
+
+## [0.70.1](https://github.com/directionally-local/installer/compare/v0.70.0...v0.70.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **local:** Windows routes agents, hosting stays macOS/Linux (ENG-246) ([#629](https://github.com/directionally-local/installer/issues/629)) ([17b713a](https://github.com/directionally-local/installer/commit/17b713ab18c0d28ecc4d2b8170ea0b41d04566ec))
+
 ## [0.70.0](https://github.com/directionally-local/installer/compare/v0.69.1...v0.70.0) (2026-12-05)
 
 

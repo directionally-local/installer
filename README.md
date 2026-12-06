@@ -28,6 +28,16 @@ Open one directly with `dl claude`, `dl opencode`, `dl pi`, `dl codex`, `dl grok
 
 Update: `dl update`. It updates `dl` when npm has a newer one, with the same installer you used (the install script or npm, so rerunning `curl -fsSL https://dl.new | sh` still works too; for the install script it runs the copy that shipped in the installed `dl` package, never one downloaded at update time), and makes sure the Autopilot it pins is installed. `dl update --check` only says whether there's a newer `dl`. Every "update dl" hint, Autopilot's included, says `dl update`.
 
+### Windows
+
+```powershell
+irm https://dl.new/install.ps1 | iex
+```
+
+Then `dl claude` (or `dl opencode`, `dl codex`, `dl pi`, `dl grok`, `dl t3`). It needs Node 22+. Claude Code, OpenCode and Codex all run natively on Windows; Git for Windows is optional (it only adds the Bash tool); WSL 2 is only needed for sandboxed commands or a Linux toolchain.
+
+Hosting background tasks on this computer stays macOS and Linux; on Windows use WSL 2 with systemd and Docker, where dl takes the Linux path.
+
 Background tasks are the part that needs setting up, and `dl` sets them up the first time you ask for one. `dl run "task"` with nowhere to send it asks one question:
 
 ```
@@ -37,7 +47,7 @@ Background tasks are the part that needs setting up, and `dl` sets them up the f
 ```
 
 - **My own server** — keeps going when your laptop is closed; needs SSH access. `dl` lists the hosts in `~/.ssh/config` (or takes `user@host[:port]`), checks it over SSH, installs itself there, and pairs this laptop. Nothing is exposed on the server: `dl` reaches it through an SSH tunnel.
-- **This computer** — nothing to rent; tasks pause while it sleeps. macOS and Linux, with Docker; not offered on Windows yet (use a server, or WSL 2, which takes the Linux path).
+- **This computer** — nothing to rent; tasks pause while it sleeps. macOS and Linux, with Docker; on Windows, WSL 2 takes the Linux path.
 
 Then it installs Hotcell and Autopilot on the place, builds the sandbox image, starts the services, takes the provider (reusing the one you already picked in Autopilot, or opening Autopilot's picker if there isn't one) and the GitHub token, and sends the task. `dl setup` does the same without a task, for when you'd rather set things up first. What it shows, for this computer:
 

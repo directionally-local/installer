@@ -22,7 +22,8 @@
  * When each one goes out is in user-email-send.ts.
  */
 
-import { approxTokens, planLimits, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { approxTokens, planBudgetRealTokens, planLimits, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { planRatesText, rateOf, rateText } from "./plan-prices.js";
 
 export type UserEmailKind =
   | "welcome"
@@ -191,16 +192,17 @@ if you're building something cool with it, reply and tell me. i'm curious.
 sina`,
   },
 
-  // 3a. A paid plan's model at 80% of its weekly limit (once per model per week; plan-limits.ts).
-  // {model} is the model's name, {share} the percent used, {used} {limit} {left} real tokens at
-  // the plan mix, like "~50M".
+  // 3a. A paid plan at 80% of its one weekly budget (ENG-281; once a week, plan-prices.ts budgetWarning).
+  // {share} the percent used, {used} {limit} {left} real (DeepSeek-token) units at the plan mix,
+  // like "~50M", and {rates} the plan's budget models and what one token of each spends, "DeepSeek
+  // 1x, Hy4 0.6x, GLM 3x" (Kimi K3.1 is its own allowance, outside the budget, ENG-310).
   plan_80: {
-    subject: "{model}: {share}% of this week used",
+    subject: "{share}% of this week's budget used",
     body: `hey,
 
-{model}: {share}% used ({used} of {limit} at 95.5% caching). {left} left until mon 00:00 utc.
+you've used {share}% of this week's budget ({used} of {limit} at 95.5% caching). {left} left until mon 00:00 utc.
 
-when it runs out, dl.new switches to deepseek v4.1 flash while your plan has some left (you can turn that off in settings), or pauses until monday. there are no overage charges.
+spent at these rates: {rates}. when the budget runs out, requests pause until monday. there are no overage charges.
 
 need more room every week? https://dl.new/upgrade
 your usage: https://dl.new/usage
@@ -249,7 +251,8 @@ sina here, i built dl.new. thanks for subscribing, it means a lot this early. yo
   // 3d. dl.new's card trial (trials.ts): right after a trial Checkout is claimed. {plan} the plan's
   // name, {price} "$7/mo", {promo} " (first month 50% off)" when the Checkout was in the launch
   // offer's window, else nothing, {tokens} the trial's size ("20M", real tokens at 95.5% caching),
-  // {ends} the day the plan starts at the latest ("26 dec"), {limits} the plan's weekly limits.
+  // {ends} the day the plan starts at the latest ("26 dec"), {limits} the plan's one weekly budget
+  // and its rates (plan-prices.ts planBudgetLines).
   welcome_trial_card: {
     subject: "you're all set on dl.new",
     body: `hey,
@@ -272,7 +275,7 @@ other tools (opencode, cline, cursor, any openai sdk): use the base url https://
 
 to sign in again, go to https://dl.new/signin and use github or a code we email you.
 
-once your plan starts, its weekly limits, reset every monday 00:00 utc:
+once your plan starts, one weekly budget, any mix, reset every monday 00:00 utc:
 {limits}
 
 if anything breaks or feels off, just reply. it comes straight to me.
@@ -348,14 +351,15 @@ sina`,
   },
 
   // 3f. A card trial at 80% (once per trial; real tokens at 95.5% caching). {share} the percent, {used}
-  // "16.2M", {tokens} "20M", {left} "~3.8M", {plan}, {price}, {promo}, {limits} as above.
+  // "16.2M", {tokens} "20M", {left} "~3.8M", {plan}, {price}, {promo}, {limits} as above (the
+  // budget and rates the plan gives once it starts).
   trial_card_80: {
     subject: "your free trial is {share}% used",
     body: `hey,
 
 your free trial is {share}% used ({used} of {tokens} tokens at 95.5% caching). your plan starts at {tokens}, {left} left.
 
-when it starts, your card is charged {price}{promo} for {plan}, with these weekly limits:
+when it starts, your card is charged {price}{promo} for {plan}, with one weekly budget, any mix:
 {limits}
 
 don't want it? cancel before then at https://dl.new/billing and you won't be charged.
@@ -366,7 +370,8 @@ sina`,
 
   // 3g. A card trial converted: the plan started and the first real charge went through.
   // {plan}, {price} "$7/mo", {promo} " first month 50% off." when the launch offer applied, else
-  // nothing, {reason} why it started now, {limits}, {bonus} as in welcome_paid.
+  // nothing, {reason} why it started now, {limits} the plan's budget and rates, {bonus} as in
+  // welcome_paid.
   trial_converted: {
     subject: "your dl.new plan started",
     body: `hey,
@@ -375,7 +380,7 @@ your plan started: {plan}, {price}.{promo}
 
 {reason}
 
-its weekly limits, reset every monday 00:00 utc:
+its weekly budget, reset every monday 00:00 utc, any mix:
 {limits}
 {bonus}
 manage or cancel: https://dl.new/billing
@@ -405,14 +410,14 @@ nicole / customer success at dl`,
   },
 
   // 5b. dl.new: every Monday, to paying accounts only, once free tokens have ended (freeEndsAt)
-  // and while weeklyResetEmail is on (app.ts scheduledPlanReset). {tokens} is the plan's main
-  // model's weekly limit ("~62M"), {plan} its name, {models} last week per model with the
-  // counted math, {sessions} and {failovers} last week's counts.
+  // and while weeklyResetEmail is on (app.ts scheduledPlanReset). {tokens} is the plan's weekly
+  // budget ("~62M"), {plan} its name, {models} last week per model with the counted math,
+  // {sessions} and {failovers} last week's counts.
   plan_reset: {
     subject: "Your {tokens} tokens reset.",
     body: `hey,
 
-new week: your {plan} limits are back to full.
+new week: your {plan} weekly budget is back to full.
 
 last week:
 {models}
@@ -511,16 +516,25 @@ export interface TipsEmailValues {
 }
 
 /**
- * tips_d0's plan line, the one that changes with the account's plan. Built from the live limits
- * (planLimits; real tokens at the plan mix, every number labelled "(95.5% caching applied)") so it
- * never drifts from the plans, and a paid account never reads the Free line.
+ * tips_d0's plan line, the one that changes with the account's plan. A standard plan has one
+ * weekly budget (ENG-281, plans.ts planBudget): its DeepSeek allowance, which DeepSeek, Hy4 and
+ * GLM spend at their own rates, so the line names the budget and the rates, never a sum of
+ * per-model allowances; Kimi K3.1 follows as its own weekly allowance (ENG-310). Built from the live settings so it never drifts from the plans, and a paid account
+ * never reads the Free line.
  */
 export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cachedTokenWeight: number; freePlanWeeklyRealTokens: number }): string {
   if (plan === "free") return `your free plan has ${shortTokens(config.freePlanWeeklyRealTokens)} tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week.`;
-  const parts = planLimits(plan, config).map((limit) => `${approxTokens(limit.realTokens)} tokens of ${limit.name.toLowerCase()}`);
-  if (parts.length === 0) return `your ${plan} plan is active, and your weekly tokens reset every week.`;
-  const list = parts.length === 1 ? parts[0]! : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]!}`;
-  return `your ${plan} plan has ${list} a week (95.5% caching applied), and it resets every week.`;
+  const limits = planLimits(plan, config);
+  if (limits.length === 0) return `your ${plan} plan is active, and your weekly tokens reset every week.`;
+  if (limits.length === 1) return `your ${plan} plan has ${approxTokens(limits[0]!.realTokens)} tokens of ${limits[0]!.name.toLowerCase()} a week (95.5% caching applied), and it resets every week.`;
+  const budget = approxTokens(planBudgetRealTokens(plan, config));
+  const rates = limits.flatMap((limit) => {
+    const rate = rateOf(limit.model);
+    return rate === undefined ? [] : [`${limit.name.toLowerCase()} ${rateText(rate)}`];
+  }).join(", ");
+  // Kimi K3.1 is its own weekly allowance, outside the budget (ENG-310).
+  const own = limits.filter((limit) => rateOf(limit.model) === undefined).map((limit) => `, plus ${limit.name.toLowerCase()} ${approxTokens(limit.realTokens)} a week on top of the budget`).join("");
+  return `your ${plan} plan has one weekly budget of ${budget} deepseek-token units, any mix: ${rates} (95.5% caching applied)${own}, and it resets every week.`;
 }
 
 /** weekly_reset's own values: the person's weekly tokens, Full's, and their invite code. */
@@ -530,9 +544,13 @@ export interface WeeklyResetValues {
   login: string;
 }
 
-/** plan_80's values (plan-limits.ts warningEmailValues). */
+/**
+ * plan_80's values (plan-limits.ts budgetEmailValues): the plan (so its rates can be written),
+ * the share of the one weekly budget used, and the used, limit and left real (DeepSeek-token)
+ * units at the plan mix.
+ */
 export interface PlanWarningValues {
-  model: string;
+  plan: PaidPlan;
   share: string;
   used: string;
   limit: string;
@@ -595,7 +613,7 @@ export function renderUserEmail(
           login: reset.login,
         }
       : {}),
-    ...(values.planWarning ?? {}),
+    ...(values.planWarning ? { ...values.planWarning, rates: planRatesText(values.planWarning.plan) } : {}),
     ...(values.planWelcome ?? {}),
     ...(values.planReset ?? {}),
     ...(values.trial ?? {}),
