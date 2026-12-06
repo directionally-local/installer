@@ -149,7 +149,8 @@ describe("ENG-287: a spent cap falls back to DeepSeek, never overage", () => {
       const off = decide({ ...base, fallback: false, counted: { [model]: limit.countedTokens } });
       assert.equal(off.kind === "refuse" && off.status, 402);
       assert.equal(off.kind === "refuse" && off.code, "plan_limit");
-      assert.match(off.kind === "refuse" ? off.message : "", /weekly limit reached, resumes Mon 00:00 UTC/);
+      // A standard plan's model cap is a safety net inside the one budget, not a weekly limit of its own.
+      assert.match(off.kind === "refuse" ? off.message : "", /safety cap reached for this week \(inside your one weekly budget\)/);
       assert.match(off.kind === "refuse" ? off.message : "", /Upgrade to Max for ~[\d.]+[MB]\/week: dl\.new\/upgrade/);
     });
   }

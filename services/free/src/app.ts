@@ -5253,12 +5253,20 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     { model: serving.model.id, provider: serving.provider, messages: Array.isArray(body.messages) ? body.messages.length : 0, repair: historyRepair },
   );
   // A paid plan's notices: its fallback's, and the 80% warning once a week (also by email). A
-  // standard plan warns on its one weekly budget (ENG-281); the Fast line, DeepSeek only, keeps
-  // its own meter's warning.
+  // standard plan warns on its one weekly budget ONLY (ENG-281): its per-model caps are safety
+  // nets that bind below the budget (Plus Hy4 450M, GLM 90M, both under budget/rate), so a
+  // per-model warning would fire early and report a cap as if it were the budget. The Fast line,
+  // DeepSeek only, keeps its own meter's warning.
   const notices = [...(planServe?.notices ?? [])];
-  const budgetWarn = planServe && paidPlan && planState && !planServe.bonus && gate.config.planBudgetOn !== false ? budgetWarning(paidPlan, planState.counted, gate.config) : undefined;
-  const warning = planServe ? (budgetWarn ? budgetWarn.text : dueWarning(planServe)) : undefined;
-  const warnKey = budgetWarn !== undefined ? "warn:budget" : planServe?.view ? `warn:${planServe.view.model}` : undefined;
+  const budgetOn = gate.config.planBudgetOn !== false;
+  const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
+  let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
+  if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
+    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config);
+  }
+  const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
+  const warning = budgetWarn ? budgetWarn.text : dueWarn;
+  const warnKey = budgetWarn !== undefined ? "warn:budget" : dueWarn !== undefined && planServe?.view ? `warn:${planServe.view.model}` : undefined;
   if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
     // The Fast line keeps its own meter's numbers (DeepSeek only); plan_80 still needs its plan for the rate.

@@ -177,18 +177,32 @@ export function rateName(model: string): string {
   return key === "deepseek" ? "DeepSeek" : key === "hy4" ? "Hy4" : key === "glm" ? "GLM" : "Kimi";
 }
 
-/** "DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x": the models a plan includes, in its own order. */
-export function planRatesText(plan: PlanId): string {
-  return planModelRates(plan)
-    .map((entry) => `${rateName(entry.model)} ${rateText(entry.rate)}`)
+/**
+ * The models' rates in PLAN_MODEL_KEYS order (DeepSeek, Kimi, Hy4, GLM): the one order every
+ * surface uses, so no two pages list them differently.
+ */
+function ratesInOrder(models: readonly string[]): string {
+  const order: readonly string[] = Object.values(PLAN_MODEL_KEYS);
+  const rank = (model: string) => {
+    const index = order.indexOf(model);
+    return index === -1 ? order.length : index;
+  };
+  return [...models]
+    .sort((a, b) => rank(a) - rank(b))
+    .map((model) => `${rateName(model)} ${rateText(rateOf(model))}`)
     .join(", ");
+}
+
+/** "DeepSeek 1x, Kimi 20x, Hy4 0.6x, GLM 3x": the models a plan includes, in ratesInOrder order. */
+export function planRatesText(plan: PlanId): string {
+  return ratesInOrder(planModelRates(plan).map((entry) => entry.model));
 }
 
 /**
  * The plan's line for receipts, emails and the account page, from its limits (`planLimits()`).
  * A standard plan has ONE weekly budget (ENG-281), its DeepSeek allowance, which every model
  * spends at its own rate, so it is never written as a sum: "One weekly budget of ~300M
- * DeepSeek-token units, any mix: DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x (95.5% caching
+ * DeepSeek-token units, any mix: DeepSeek 1x, Kimi 20x, Hy4 0.6x, GLM 3x (95.5% caching
  * applied). Weekly budget resets Mon 00:00 UTC." Only the models the plan includes are named. A
  * one-model plan (the Fast line) keeps its single figure.
  */
@@ -196,7 +210,8 @@ export function planDescription(limits: readonly Pick<PlanModelLimit, "model" | 
   if (limits.length === 0) return `Weekly budget resets Mon 00:00 UTC.`;
   if (limits.length === 1) return `${limits[0]!.name} ${approxTokens(limits[0]!.realTokens)}/week ${CACHING_LABEL}. Weekly limit resets Mon 00:00 UTC.`;
   const budget = limits.find((limit) => limit.model === DEEPSEEK_MODEL) ?? limits[0]!;
-  const rates = limits.map((limit) => `${rateName(limit.model)} ${rateText(rateOf(limit.model))}`).join(", ");
+  // The same order planRatesText uses, filtered to the models this plan actually shows.
+  const rates = ratesInOrder(limits.map((limit) => limit.model));
   return `One weekly budget of ${approxTokens(budget.realTokens)} DeepSeek-token units, any mix: ${rates} ${CACHING_LABEL}. Weekly budget resets Mon 00:00 UTC.`;
 }
 

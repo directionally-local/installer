@@ -61,11 +61,19 @@ export function warningNotice(name: string, usedReal: number, limitReal: number)
 }
 
 /**
- * The 100% error: "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h).
- * Upgrade to Plus for ~150M/week: dl.new/upgrade". No upgrade line on the top plan.
+ * The 100% error. On a standard plan with the one budget on (`safetyCap`), a model's cap is a
+ * ceiling inside that budget, not an allowance of its own: "Hy4 Flash safety cap reached for this
+ * week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h). Your other models draw
+ * on the same weekly budget." The week is not over, so the other models still serve. On the Fast
+ * line the model IS the plan's allowance: "DeepSeek V4.1 Flash weekly limit reached, resumes Mon
+ * 00:00 UTC (in 4d 12h)." Either way, the upgrade line follows when a bigger plan has more. No
+ * upgrade line on the top plan.
  */
-export function limitMessage(name: string, now: number, upgrade: { plan: PaidPlan; realTokens: number } | undefined): string {
-  const base = `${name} weekly limit reached, resumes ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+export function limitMessage(name: string, now: number, upgrade: { plan: PaidPlan; realTokens: number } | undefined, safetyCap = false): string {
+  const reset = `${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))})`;
+  const base = safetyCap
+    ? `${name} safety cap reached for this week (inside your one weekly budget). Resets ${reset}. Your other models draw on the same weekly budget.`
+    : `${name} weekly limit reached, resumes ${reset}.`;
   return upgrade ? `${base} Upgrade to ${planName(upgrade.plan)} for ${approxTokens(upgrade.realTokens)}/week: ${UPGRADE_SHOWN}` : base;
 }
 
@@ -204,11 +212,14 @@ export function budgetRefusal(
 export function limitRefusal(plan: PaidPlan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true): Extract<PlanDecision, { kind: "refuse" }> {
   const upgrade = upgradeFor(plan, meter.model, config);
   const resetsAt = new Date(weekEnd(now)).toISOString();
+  // On a standard plan with the budget on, a model cap is a safety net inside the budget, not an
+  // allowance of its own (the Fast line's single model is the plan's whole allowance).
+  const safetyCap = config.planBudgetOn !== false && !isFastPlan(plan);
   return {
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined),
+    message: limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined, safetyCap),
     details: {
       plan,
       model: meter.model,
