@@ -71,21 +71,21 @@ describe("parts A and B: one plan", () => {
     assert.equal((await chat(service, key, MODEL)).status, 200);
     const me = (await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as any;
     assert.deepEqual(me.limits.map((bar: any) => [bar.model, bar.tokensPerWeek, bar.countedTokensPerWeek]), [
-      [MODEL, 150_000_000, 9_615_000],
-      [KIMI, 1_500_000, 96_150],
+      [MODEL, 300_000_000, 19_230_000],
+      [KIMI, 15_000_000, 961_500],
       [HY4, 450_000_000, 28_845_000],
       [GLM, 90_000_000, 5_769_000],
     ]);
     assert.equal(me.limits[0].countedUsed, 200 + 76 + 10);
     assert.equal(me.limits[0].state, "ok");
     assert.equal(me.gpt6Bonus, null, "the bonus is off by default");
-    assert.match(me.plan.description, /^DeepSeek V4\.1 Flash ~150M\/week \+ Kimi K3\.1 ~1\.5M\/week \+ Hy4 Flash ~450M\/week/);
+    assert.match(me.plan.description, /^One weekly budget of ~300M DeepSeek-token units/);
     assert.match(me.plan.description, /\(95\.5% caching applied\)\. Weekly limits reset Mon 00:00 UTC\.$/);
     const week = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(week.plan, "plus");
     assert.deepEqual(week.models.map((model: any) => [model.model, model.limit?.tokensPerWeek]), [
-      [MODEL, 150_000_000],
-      [KIMI, 1_500_000],
+      [MODEL, 300_000_000],
+      [KIMI, 15_000_000],
       [HY4, 450_000_000],
       [GLM, 90_000_000],
     ]);
@@ -111,7 +111,7 @@ describe("parts A and B: one plan", () => {
     assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd]), [["starter", 7], ["plus", 20], ["max", 60]]);
     assert.equal(body.plans[0].models[0].tokensPerWeek, 70_000_000);
     assert.equal(body.plans[0].models[0].text, "DeepSeek V4.1 Flash ~70M/week (95.5% caching applied)");
-    assert.match(body.plans[0].description, /^DeepSeek V4\.1 Flash ~70M\/week \+ Hy4 Flash ~100M\/week/);
+    assert.match(body.plans[0].description, /^One weekly budget of ~70M DeepSeek-token units/);
     assert.match(body.plans[0].description, /\(95\.5% caching applied\)\. Weekly limits reset Mon 00:00 UTC\.$/);
     assert.equal(body.plans[2].models.length, 4);
     assert.equal(body.caching.realToCounted, 0.0641);
@@ -376,10 +376,10 @@ describe("the Monday email to paying accounts (plan_reset)", () => {
       config: { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 },
       sessions: 0,
     });
-    assert.equal(values.tokens, "~150M");
+    assert.equal(values.tokens, "~300M");
     assert.equal(
       values.models,
-      "- DeepSeek V4.1 Flash, weekly limit ~150M (95.5% caching applied): not used last week\n- Kimi K3.1, weekly limit ~1.5M (95.5% caching applied): not used last week\n- Hy4 Flash, weekly limit ~450M (95.5% caching applied): not used last week\n- GLM 5.3 Flash, weekly limit ~90M (95.5% caching applied): not used last week",
+      "- DeepSeek V4.1 Flash, weekly limit ~300M (95.5% caching applied): not used last week\n- Kimi K3.1, weekly limit ~15M (95.5% caching applied): not used last week\n- Hy4 Flash, weekly limit ~450M (95.5% caching applied): not used last week\n- GLM 5.3 Flash, weekly limit ~90M (95.5% caching applied): not used last week",
     );
   });
 });

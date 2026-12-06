@@ -22,8 +22,8 @@ const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-l
 // real-token week (95.5% caching applied) is 321 counted: the 2nd request crosses 80%, the 3rd is refused.
 const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
 const STARTER = "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)";
-const PLUS_CTA = "Plus is $20/mo and takes you to ~150M/week: https://dl.new/upgrade?plan=plus";
-const PLUS_LINE = "Plus $20/mo, ~150M/week (95.5% caching applied)";
+const PLUS_CTA = "Plus is $20/mo and takes you to ~300M/week: https://dl.new/upgrade?plan=plus";
+const PLUS_LINE = "Plus $20/mo, ~300M/week (95.5% caching applied)";
 const config = readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" });
 
 async function world(vars: Record<string, string> = {}) {
