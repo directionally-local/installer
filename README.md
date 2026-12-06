@@ -143,7 +143,7 @@ The "fits ~N agents" figure is a conservative estimate: memory left after the ho
 | `dl proxy start` / `stop` / `status` | A local proxy on `127.0.0.1:4789` that desktop apps use for the free tier, with a local token as their API key. `dl proxy run` runs it in the terminal; `dl proxy install` / `uninstall` start it at login (macOS LaunchAgent, Linux systemd user service). |
 | `dl zed` | Add dl (Autopilot) to [Zed](https://zed.dev) as an external agent: signs in to the free tier first if Autopilot has no provider, backs up Zed's `settings.json` and adds one `agent_servers` entry, changing nothing else. `dl zed remove` takes it out; `dl zed --print` shows the entry. See [Editors: dl zed and dl acp](#editors-dl-zed-and-dl-acp). |
 | `dl acp [ARGS]` | Autopilot as an ACP (Agent Client Protocol) agent on stdio: the command an editor runs (Zed, T3 Code's "Local ACP command", JetBrains). |
-| `dl t3 [ARGS]` | Your own [T3 Code](https://github.com/pingdotgg/t3code) server (web and phone clients) with its Claude Code and OpenCode agents on dl's free tokens while `dl t3` runs. See [T3 Code with free tokens: dl t3](#t3-code-with-free-tokens-dl-t3). |
+| `dl t3 [ARGS]` | The T3 Code app on macOS: dl adds "dl claude" to it (your plan's models) and opens it. `dl t3 --browser`, or any other ARGS, run your own [T3 Code](https://github.com/pingdotgg/t3code) server (web and phone clients) with its Claude Code and OpenCode agents on dl's free tokens while `dl t3` runs. See [T3 Code with free tokens: dl t3](#t3-code-with-free-tokens-dl-t3). |
 | `dl claude-code hook install` / `remove` | Opt in to a Claude Code hook that, when Claude Code stops on a usage or rate limit, shows `Claude Code hit its limit. Continue in dl: dl --from-claude-code` as a terminal notification and window title. Shows the entry and asks before adding it to `~/.claude/settings.json`, backs the file up first, and merges into it; `remove` takes out only dl's entry. |
 | `dl setup` | Set up or repair where background tasks run. Safe to re-run. `--identity FILE` names the SSH key to use. |
 | `dl new` | The same as bare `dl`: a new session here. Kept as an alias for a release. |
@@ -432,8 +432,11 @@ unchanged (`dl grok -p "fix the test"`), and its exit code is dl's.
 `t3` command) with its Claude Code and OpenCode agents on the free tier, the same way `dl claude`
 and `dl opencode` set them up. Every argument after `t3` goes to it unchanged (except dl's own
 `--dl-enable-opencode`, below), and its exit code is
-dl's: `dl t3` opens the web app in your browser, `dl t3 serve` runs it without a browser (for a
-server or tmux), `dl t3 ./my-project` starts in that folder.
+dl's: `dl t3 --browser` opens the web app in your browser, `dl t3 serve` runs it without a browser
+(for a server or tmux), `dl t3 ./my-project` starts in that folder. On macOS, `dl t3` with no
+arguments is the desktop app instead: dl adds "dl claude" to it (your plan's models, signing in
+the first time) and opens it. Without the app, `dl t3` says so, how to install it and that
+`dl t3 --browser` is the way in; it never switches to the browser silently.
 
 - **T3 Code itself:** dl never installs it. Without `t3` on your PATH it prints the official
   install command (`curl -fsSL https://t3.codes/install.sh | sh`, or `npm install -g t3`) and
@@ -459,13 +462,13 @@ server or tmux), `dl t3 ./my-project` starts in that folder.
   file is changed. T3 Code gets the environment variables `dl claude` and `dl opencode` give those
   agents, for this run only. Environment variables you set on a provider instance in T3 Code's settings win over
   dl's for that instance.
-- **The web app and phone, not the desktop app (yet):** only the server `dl t3` starts has free
-  tokens. The T3 Code desktop app opened from the Dock or Start menu, and the background service
-  (`t3 service`, `t3 up`), run without dl, so dl refuses those commands. `dl proxy` (above) is how
-  desktop apps reach the free tier; `dl t3` doesn't set the desktop app up for it yet. If T3 Code says a server is already running (often the
-  desktop app or the service), quit it first, or start `dl t3 --base-dir DIR` for a separate one.
-  Commands that talk to a running server (`t3 thread`, `t3 pair`, `t3 project`) work as usual: run
-  them as `t3 …`.
+- **The app and the server are separate:** `dl t3` on macOS sets up and opens the desktop app on
+  your plan; the server (`dl t3 --browser`, `dl t3 serve`, any ARGS) is separate and uses
+  free-tier keys while it runs. T3 Code's background service (`t3 service`, `t3 up`) runs without
+  dl, so dl refuses those commands; `dl proxy` (above) is how desktop apps reach the free tier.
+  If T3 Code says a server is already running (often the desktop app or the service), quit it
+  first, or start `dl t3 --base-dir DIR` for a separate one. Commands that talk to a running
+  server (`t3 thread`, `t3 pair`, `t3 project`) work as usual: run them as `t3 …`.
 
 ### Editors: dl zed and dl acp
 

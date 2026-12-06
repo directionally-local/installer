@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL } from "./claude.js";
@@ -114,6 +114,8 @@ export interface T3SetupDeps {
   t3?: (args: string[], io: T3SetupIO) => Promise<number>;
   /** A pid's command line, for the restart command; /proc/PID/cmdline unless replaced. */
   commandLine?: (pid: number) => Promise<string | undefined>;
+  /** Where to look for the app bundle; /Applications and ~/Applications unless replaced. */
+  appFolders?: readonly string[];
 }
 
 /** T3 Code's settings file: $T3CODE_HOME/userdata/settings.json, else ~/.t3/userdata/settings.json. */
@@ -644,33 +646,138 @@ export async function t3RemoveCommand(args: string[], io: T3SetupIO, deps: T3Set
   return 0;
 }
 
-/** Whether the T3 Code desktop app is installed (macOS); `open -Ra` finds it without launching it. */
-async function appInstalled(r: Resolved): Promise<boolean> {
-  return (await r.run("open", ["-Ra", T3_APP])).code === 0;
+/** Where the macOS app bundle lives: the system folder and the person's own. */
+export function appFolders(home: string): string[] {
+  return ["/Applications", join(home, "Applications")];
+}
+
+/** Whether `path` is a directory (a .app bundle); any error means no. */
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The app bundle in `folder` (macOS): "T3 Code.app", else a channel build named with a suffix.
+ * T3 Code ships Stable, Beta and Nightly; its desktop package.json names the default
+ * "T3 Code (Beta)", so on a beta machine the bundle is "T3 Code (Beta).app" and LaunchServices'
+ * exact-name lookup misses it. The person still wants the app, not the browser.
+ */
+async function bundleIn(folder: string): Promise<AppBundle | undefined> {
+  const exact = join(folder, `${T3_APP}.app`);
+  if (await isDirectory(exact)) return { name: T3_APP, path: exact };
+  let entries: string[];
+  try {
+    entries = (await readdir(folder)).filter((entry) => entry.startsWith(T3_APP) && entry.endsWith(".app")).sort();
+  } catch {
+    return undefined;
+  }
+  for (const entry of entries) {
+    const path = join(folder, entry);
+    if (await isDirectory(path)) return { name: entry.slice(0, -".app".length), path };
+  }
+  return undefined;
+}
+
+/** What looking for the app found, and what to tell the person when it found nothing. */
+export interface AppLookup {
+  app?: AppBundle;
+  /** `open -Ra "T3 Code"`'s exit code, when that check ran. */
+  launchServicesCode?: number;
+  /** Everything dl looked at, in order; the first entry is the LaunchServices check. */
+  looked: string[];
+}
+
+/**
+ * Finds the T3 Code desktop app (macOS) without launching it. Does not rely on one LaunchServices
+ * probe: `open -Ra` by name, then any "T3 Code*.app" (channel builds) in the two Applications
+ * folders, then Spotlight by display-name prefix (an app kept elsewhere, e.g. launched from the
+ * DMG), then a copy that is already running. It returns the bundle path, so opening does not need
+ * LaunchServices to know the name. One exact-name probe made `dl t3` fall back to the browser
+ * silently on a machine whose app is "T3 Code (Beta).app" (6 Dec).
+ */
+async function findApp(r: Resolved, folders: readonly string[]): Promise<AppLookup> {
+  const probe = `open -Ra "${T3_APP}"`;
+  const looked = [probe];
+  const byName = await r.run("open", ["-Ra", T3_APP]);
+  if (byName.code === 0) return { app: { name: T3_APP }, launchServicesCode: 0, looked };
+  const launchServicesCode = byName.code;
+
+  for (const folder of folders) {
+    looked.push(folder);
+    const bundle = await bundleIn(folder);
+    if (bundle) return { app: bundle, launchServicesCode, looked };
+  }
+
+  // Spotlight by display-name prefix, so a channel build ("T3 Code (Beta).app") in another folder
+  // is found too; each result is checked to be a real bundle before it is used.
+  looked.push("Spotlight");
+  const found = await r.run("mdfind", ['kMDItemDisplayName == "T3 Code*"']);
+  if (found.code === 0) {
+    for (const line of found.stdout.split("\n")) {
+      const path = line.trim().replace(/\/$/, "");
+      const name = path.split("/").at(-1) ?? "";
+      if (name.startsWith(T3_APP) && name.endsWith(".app") && (await isDirectory(path))) {
+        return { app: { name: name.slice(0, -".app".length), path }, launchServicesCode, looked };
+      }
+    }
+  }
+
+  const running = await runningApp(r);
+  if (running) return { app: running, launchServicesCode, looked };
+  return { launchServicesCode, looked };
 }
 
 export const OPEN_DONE_LINE = "T3 Code is open. New threads start on dl claude.";
+/** `dl t3 --browser`: T3 Code's server in the browser, chosen, not a fallback. */
+export const BROWSER_ARG = "--browser";
+export const BROWSER_LINE = `Using T3 Code's server in your browser instead (${BROWSER_ARG}).`;
 
 /**
  * `dl t3` with no arguments: on a Mac with the T3 Code app, makes sure dl claude is in it (signing
- * in on the first run, which also starts the app again) and opens it. Anywhere else, or without
- * the app, it is today's `dl t3`: T3 Code's server through dl, with ARGS passed on to t3.
+ * in on the first run, which also starts the app again) and opens it. Without the app it says why,
+ * how to install it and `dl t3 --browser`, and stops; it never falls back to the browser silently.
+ * `dl t3 --browser` is the server path by choice. Anywhere but macOS it is today's `dl t3`: T3
+ * Code's server through dl, with ARGS passed on to t3.
  */
 export async function t3OpenCommand(args: string[], io: T3SetupIO, deps: T3SetupDeps = {}): Promise<number> {
   const r = resolve(deps);
+  if (args.includes(BROWSER_ARG)) {
+    io.out(`${BROWSER_LINE}\n`);
+    return await (deps.t3 ?? t3Command)(
+      args.filter((arg) => arg !== BROWSER_ARG),
+      io,
+    );
+  }
   io.out("Checking T3 Code…\n");
-  const installed = r.platform === "darwin" ? await withTimeout(appInstalled(r), r.detectTimeoutMs) : false;
-  if (installed === "timeout") {
-    io.err(`Couldn't find the T3 Code app (it took over ${r.detectTimeoutMs / 1000}s). Open it from Applications and run dl t3 again.\n`);
+  // The desktop app is a macOS app; elsewhere `dl t3` is the server, as it always was.
+  if (r.platform !== "darwin") return await (deps.t3 ?? t3Command)(args, io);
+
+  const found = await withTimeout(findApp(r, deps.appFolders ?? appFolders(r.env.HOME?.trim() || homedir())), r.detectTimeoutMs);
+  if (found === "timeout") {
+    io.err(`Couldn't find the T3 Code app (looking took over ${r.detectTimeoutMs / 1000}s). Run dl t3 ${BROWSER_ARG} to use T3 Code in your browser.\n`);
     return 1;
   }
-  if (!installed) return await (deps.t3 ?? t3Command)(args, io);
+  if (!found.app) {
+    io.err(
+      `T3 Code's desktop app wasn't found (T3 Code, T3 Code (Beta), T3 Code (Nightly)), so dl didn't open it ` +
+        `(${found.looked[0]}: exit ${found.launchServicesCode ?? "?"}).\n` +
+        `Looked in ${found.looked.slice(1).join(", ")} and among running apps.\n` +
+        `Install it from https://github.com/pingdotgg/t3code/releases, then run dl t3 again.\n` +
+        `Or use T3 Code in your browser: dl t3 ${BROWSER_ARG}.\n`,
+    );
+    return 1;
+  }
 
   const code = await t3SetupCommand(args, io, { ...deps, restartIfUnchanged: true });
   if (code !== 0) return code;
-  const opened = await withTimeout(r.run("open", ["-a", T3_APP]), r.detectTimeoutMs);
+  const target = found.app.path ?? found.app.name;
+  const opened = await withTimeout(r.run("open", ["-a", target]), r.detectTimeoutMs);
   if (opened === "timeout" || opened.code !== 0) {
-    io.err("Couldn't open T3 Code. Open it from Applications.\n");
+    io.err(`Couldn't open T3 Code (${target}): open ${opened === "timeout" ? `took over ${r.detectTimeoutMs / 1000}s` : `exited ${opened.code}`}. Open it from Applications.\n`);
     return 1;
   }
   io.out(`${OPEN_DONE_LINE}\n`);
