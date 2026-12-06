@@ -198,4 +198,20 @@ describe("DeepSeek split: requests", () => {
     assert.equal((await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } })).status, 503);
     assert.equal(service.calls.openrelay.length, 0);
   });
+
+  it("skips an upstream with no key, even when the split puts it first, and the next one serves (ENG-351)", async () => {
+    // 100% of people would go to Open Relay first, but it has no key: DeepSeek is served by
+    // Luminal, and Open Relay is neither chosen nor left as a backup.
+    const config = readFreeConfig({ ...BASE_ENV, OPENRELAY_STATUS: "on", OPENRELAY_MODELS: `${MODEL},${KIMI}`, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" });
+    const served = route(config, inside(100));
+    assert.equal(served?.provider, "luminal");
+    assert.ok(!(served?.backups ?? []).includes("openrelay"), "a keyless upstream is never a backup");
+
+    const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: `${MODEL},${KIMI}`, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" });
+    const token = (await service.signIn({ id: 401, login: "p401" })).access_token;
+    const response = await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } });
+    assert.equal(response.status, 200);
+    assert.equal(service.calls.openrelay.length, 0);
+    assert.deepEqual(rows(service).map((row) => row.upstream), ["luminal"]);
+  });
 });

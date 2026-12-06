@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL, type OpenRouterHandler, type Service } from "./harness.js";
-import { luminalRecoveredAlert, luminalSlow, luminalSlowAlert } from "../src/alerts.js";
+import { luminalRecoveredAlert, luminalSlow, luminalSlowAlert, servingName } from "../src/alerts.js";
 
 const MINUTE = 60_000;
 const SLOW = /^dl free tier: Luminal is slowing people down \((\d+)% of requests in 10 min\)$/;
@@ -207,6 +207,32 @@ describe("Luminal slowing people down", () => {
     const back = luminalRecoveredAlert({ window: { requests: 3, rateLimited: 0, errors: 0, timeouts: 0, people: 0 }, quietRequests: 3, openedAt: 0, now: 40 * MINUTE }, { serving: "luminal", openRouterConfigured: true, switchUrl: "x" });
     assert.equal(back.subject, BACK);
     assert.match(back.text, /No Luminal request failed or was rate limited in the last 30 minutes \(3 requests\)\./);
+  });
+
+  it("names every upstream, OpenAI included, and only says no upstream key when nothing has a key (ENG-351)", () => {
+    assert.equal(servingName({ serving: "openai" }), "OpenAI");
+    assert.equal(servingName({ serving: "luminal" }), "Luminal");
+    assert.equal(servingName({ serving: "openrouter" }), "OpenRouter");
+    assert.equal(servingName({ serving: "none", block: "no_key" }), "none (no upstream key)");
+    // No block is the keyless answer chooseUpstream leaves; the wording is the same.
+    assert.equal(servingName({ serving: "none" }), "none (no upstream key)");
+    // Any other block is named as itself, never as a missing key.
+    for (const block of ["paused", "out_of_credit", "weekly_budget", "pro_only", "person_cap"] as const) {
+      assert.doesNotMatch(servingName({ serving: "none", block }), /no upstream key/, block);
+    }
+  });
+
+  it("says OpenAI, not no upstream key, when OpenAI is the upstream serving", () => {
+    const window = { requests: 10, rateLimited: 3, errors: 0, timeouts: 0, people: 1 };
+    const alert = luminalSlowAlert(window, { serving: "openai", openRouterConfigured: true, switchUrl: "x" });
+    assert.match(alert.text, /Serving now: OpenAI\n/);
+    assert.doesNotMatch(alert.text, /no upstream key/);
+    const back = luminalRecoveredAlert(
+      { window: { requests: 10, rateLimited: 0, errors: 0, timeouts: 0, people: 0 }, quietRequests: 10, openedAt: 0, now: 40 * MINUTE },
+      { serving: "openai", openRouterConfigured: true, switchUrl: "x" },
+    );
+    assert.match(back.text, /Serving now: OpenAI\./);
+    assert.doesNotMatch(back.text, /no upstream key/);
   });
 });
 

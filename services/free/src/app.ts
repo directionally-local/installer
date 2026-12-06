@@ -1382,8 +1382,12 @@ function modelAvailable(model: FreeModel, config: FreeConfig, gate: ProviderGate
 
 /** Who serves now and where to switch, for the Luminal slow-down emails. */
 function servingContext(c: Ctx, config: FreeConfig): ServingContext {
+  const serving = chooseUpstream(config.primaryUpstream, c.config);
   return {
-    serving: chooseUpstream(config.primaryUpstream, c.config) ?? "none",
+    serving: serving ?? "none",
+    // "none" means chooseUpstream found no key for OpenAI, Luminal or OpenRouter at all.
+    // upstreamBlock checks the key first, so its answer for the primary upstream is "no_key".
+    ...(serving === undefined ? { block: "no_key" as const } : {}),
     openRouterConfigured: c.config.openRouterApiKey !== undefined,
     switchUrl: `${c.base}/admin?view=tools#upstream`,
   };

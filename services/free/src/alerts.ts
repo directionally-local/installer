@@ -1,5 +1,6 @@
 import type { AlertKind, FreeConfig } from "./config.js";
 import { accountIdOf, isPaidAccountNumber } from "./accounts.js";
+import { providerSpec, type ProviderBlock } from "./providers.js";
 
 /**
  * Alerts to the owner's chat: free spend crossing 50%, 80% and 100% of the weekly cap (once
@@ -359,6 +360,12 @@ export interface LuminalWindow {
 /** Who serves free requests now, and whether the service could switch to OpenRouter. */
 export interface ServingContext {
   serving: "openai" | "luminal" | "openrouter" | "none";
+  /**
+   * Why nothing serves when `serving` is "none": `upstreamBlock`'s answer for the primary
+   * upstream. "none" comes from `chooseUpstream`, which only looks at keys, so it is "no_key";
+   * the field is here so the alert can never call something else "no upstream key" (ENG-351).
+   */
+  block?: ProviderBlock;
   openRouterConfigured: boolean;
   /** The Tools page's routing switch: <base>/admin?view=tools#upstream. */
   switchUrl: string;
@@ -375,8 +382,26 @@ export function luminalSlow(window: LuminalWindow): boolean {
   return (window.requests >= SLOW_MIN_REQUESTS && failures / window.requests >= SLOW_FAILURE_SHARE - 1e-9) || window.people >= SLOW_PEOPLE;
 }
 
-function servingName(serving: ServingContext["serving"]): string {
-  return serving === "luminal" ? "Luminal" : serving === "openrouter" ? "OpenRouter" : "none (no upstream key)";
+/** How each `upstreamBlock` reason reads, so a block other than "no_key" never claims no key. */
+const SERVING_BLOCK_TEXT: Record<ProviderBlock, string> = {
+  no_key: "no upstream key",
+  paused: "primary upstream paused",
+  out_of_credit: "primary upstream out of credit",
+  weekly_budget: "primary upstream weekly budget used",
+  pro_only: "model is Pro-only",
+  person_cap: "weekly cap reached",
+};
+
+/**
+ * Who serves free requests now: every upstream by its registry name ("OpenAI", "Luminal",
+ * "OpenRelay" → "Open Relay"), OpenRouter, or — only when nothing can serve — why not. "none"
+ * used to read as no key for every provider, so an `openai`-serving alert said "none (no upstream
+ * key)"; "OpenAI" is named now, and the no-key wording follows `block` (ENG-351).
+ */
+export function servingName(context: Pick<ServingContext, "serving" | "block">): string {
+  if (context.serving === "openrouter") return "OpenRouter";
+  if (context.serving === "none") return `none (${SERVING_BLOCK_TEXT[context.block ?? "no_key"]})`;
+  return providerSpec(context.serving).name;
 }
 
 function share(part: number, whole: number): string {
@@ -401,7 +426,7 @@ export function luminalSlowAlert(window: LuminalWindow, context: ServingContext)
       `Errors (5xx, unreachable, refused key, failed streams): ${window.errors}`,
       `Timeouts (no first byte in time): ${window.timeouts}`,
       `People affected: ${window.people}`,
-      `Serving now: ${servingName(context.serving)}`,
+      `Serving now: ${servingName(context)}`,
       "",
       action,
       "",
@@ -435,7 +460,7 @@ export function luminalRecoveredAlert(input: { window: LuminalWindow; quietReque
     text: [
       `dl free tier: ${untried ? "the Luminal slow-down alert is cleared" : "Luminal is back to normal"}, ${minutes} minutes after the first slow-down email. ${evidence}`,
       "",
-      `Serving now: ${servingName(context.serving)}.${back}`,
+      `Serving now: ${servingName(context)}.${back}`,
     ].join("\n"),
     footer: "Sent once per slow-down, when it ends. Counts only.",
   };
