@@ -8,7 +8,7 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
-import { FAST_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -72,7 +72,7 @@ export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, no
   return {
     plans: STANDARD_PLANS.map(entry),
     // The Fast line (ENG-274), a separate set of cards behind the site's toggle.
-    fastPlans: FAST_PLANS.map(entry),
+    fastPlans: FAST_PLANS_ON_SALE.map(entry),
     mix: mixView(config.cachedTokenWeight),
     resets: "Mon 00:00 UTC",
     bonus: bonusOffer(config, bonus.fullyClaimed, now),

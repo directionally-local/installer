@@ -542,9 +542,9 @@ export interface StripeConfig {
   /**
    * dl.new's plans (plan-prices.ts), monthly Prices made in Stripe by the owner:
    * STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX, and the Fast line's
-   * STRIPE_PRICE_FAST20, STRIPE_PRICE_FAST60, STRIPE_PRICE_FAST129 (ENG-274).
+   * STRIPE_PRICE_FAST20, STRIPE_PRICE_FAST60, STRIPE_PRICE_FAST129 (ENG-274), STRIPE_PRICE_FAST500 (ENG-346).
    */
-  prices?: { starter?: string; plus?: string; max?: string; fast20?: string; fast60?: string; fast129?: string };
+  prices?: { starter?: string; plus?: string; max?: string; fast20?: string; fast60?: string; fast129?: string; fast500?: string };
   successUrl: string;
   cancelUrl: string;
   portalReturnUrl: string;
@@ -1208,6 +1208,7 @@ function planPrices(env: Record<string, unknown>): NonNullable<StripeConfig["pri
     ["fast20", "STRIPE_PRICE_FAST20"],
     ["fast60", "STRIPE_PRICE_FAST60"],
     ["fast129", "STRIPE_PRICE_FAST129"],
+    ["fast500", "STRIPE_PRICE_FAST500"],
   ] as const) {
     const id = stripeId(env[name], "price_", name);
     if (id) prices[plan] = id;

@@ -182,6 +182,7 @@ describe("runtime settings (units)", () => {
       "planTokens.fast20.deepseek": 40_000_000,
       "planTokens.fast60.deepseek": 120_000_000,
       "planTokens.fast129.deepseek": 260_000_000,
+      "planTokens.fast500.deepseek": 1_000_000_000,
       freeEndsAt: Date.UTC(2026, 11, 8),
       freeForever: [],
       freePlan: "off",
