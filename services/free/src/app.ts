@@ -1381,9 +1381,12 @@ function modelAvailable(model: FreeModel, config: FreeConfig, gate: ProviderGate
 }
 
 /** Who serves now and where to switch, for the Luminal slow-down emails. */
-function servingContext(c: Ctx, config: FreeConfig): ServingContext {
+function servingContext(c: Ctx, config: FreeConfig, model: FreeModel, spend: ProviderSpend | undefined): ServingContext {
+  const serving = chooseUpstream(config.primaryUpstream, c.config) ?? "none";
   return {
-    serving: chooseUpstream(config.primaryUpstream, c.config) ?? "none",
+    serving,
+    // When nothing serves, say why: the model's own provider's block (providers.ts upstreamBlock).
+    ...(serving === "none" && model.provider !== "openrouter" ? { block: upstreamBlock(config, model, model.provider, spend ?? { usedUsd: {}, weekUsd: {} }) } : {}),
     openRouterConfigured: c.config.openRouterApiKey !== undefined,
     switchUrl: `${c.base}/admin?view=tools#upstream`,
   };
@@ -5129,7 +5132,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       now: c.now(),
       record,
       policy: policyOf(gate.config),
-      serving: servingContext(c, gate.config),
+      serving: servingContext(c, gate.config, model, gate.providerSpend),
       credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: creditPrices(model) },
     });
     if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
