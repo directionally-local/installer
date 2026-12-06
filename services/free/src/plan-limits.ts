@@ -191,7 +191,7 @@ export function decide(input: {
  */
 export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: PaidPlan, config: PlanDecisionConfig, upgrade?: { plan: PaidPlan; realTokens: number }): string {
   const used = limitReal - Math.min(usedReal, limitReal) < 1 ? limitReal : Math.min(usedReal, limitReal);
-  const base = `Weekly budget used: ${allowanceTokens(used)} of ${allowanceTokens(limitReal)} ${CACHING_LABEL}. ${planAllowanceText(plan, config)}. Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+  const base = `Weekly budget used: ${allowanceTokens(used)} of ${allowanceTokens(limitReal)} DeepSeek ${CACHING_LABEL}. ${planAllowanceText(plan, config)}. Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
   return upgrade ? `${base} Upgrade to ${planName(upgrade.plan)} for ${allowanceTokens(upgrade.realTokens)} DeepSeek a week: ${UPGRADE_SHOWN}` : base;
 }
 

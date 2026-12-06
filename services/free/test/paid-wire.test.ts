@@ -110,7 +110,7 @@ describe("parts A and B: one plan", () => {
     const body = (await (await service.request("GET", "/web/plans", { headers: DL })).json()) as any;
     assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd]), [["starter", 7], ["plus", 20], ["max", 60]]);
     assert.equal(body.plans[0].models[0].tokensPerWeek, 70_000_000);
-    assert.equal(body.plans[0].models[0].text, "DeepSeek V4.1 Flash: 70M a week (95.5% caching applied)");
+    assert.equal(body.plans[0].models[0].text, "DeepSeek V4.1 Flash: up to 70M a week from the shared budget (95.5% caching applied)");
     assert.match(body.plans[0].description, /^70M DeepSeek, or 100M Hy4, or 20M GLM a week/);
     assert.match(body.plans[0].description, /\(95\.5% caching applied\)\. Weekly budget resets Mon 00:00 UTC\.$/);
     assert.equal(body.plans[2].models.length, 4);
@@ -345,7 +345,7 @@ describe("the Monday email to paying accounts (plan_reset)", () => {
     const text = sent[0]!.text;
     for (const part of [
       "your dl.new Starter weekly budget is back to full.",
-      "- DeepSeek V4.1 Flash, cap ~62M (95.5% caching applied): 2M tokens, 95.5% cached",
+      "- DeepSeek V4.1 Flash, cap ~62M from the shared budget (95.5% caching applied): 2M tokens, 95.5% cached",
       "  counted: 1,910,000 cached x 2% = 38,200, + 90,000 fresh + 14,000 output = 142,200 of 3,974,200",
       "counted tokens: cached input x 2%, fresh input x 100%, output x 100%.",
       "sessions: 2",
@@ -379,7 +379,7 @@ describe("the Monday email to paying accounts (plan_reset)", () => {
     assert.equal(values.tokens, "~300M");
     assert.equal(
       values.models,
-      "- DeepSeek V4.1 Flash, cap ~300M (95.5% caching applied): not used last week\n- Kimi K3.1, cap ~1.5M (95.5% caching applied): not used last week\n- Hy4 Flash, cap ~450M (95.5% caching applied): not used last week\n- GLM 5.3 Flash, cap ~90M (95.5% caching applied): not used last week",
+      "- DeepSeek V4.1 Flash, cap ~300M from the shared budget (95.5% caching applied): not used last week\n- Kimi K3.1, cap ~1.5M (95.5% caching applied): not used last week\n- Hy4 Flash, cap ~450M from the shared budget (95.5% caching applied): not used last week\n- GLM 5.3 Flash, cap ~90M from the shared budget (95.5% caching applied): not used last week",
     );
   });
 });

@@ -38,13 +38,15 @@ export function bonusOffer(config: Config, fullyClaimed: boolean, now: number) {
  * The plan catalogue: each plan's models with their weekly limits, real tokens (what users see,
  * "62M (95.5% caching applied)") and counted (what is enforced). `text` is the line a plan card,
  * a Checkout line item or the welcome email shows per model, as dl.new/pricing writes it: on a
- * standard plan each model's own allowance ("300M a week"); Kimi K3.1 says its own weekly
- * allowance, on top of the budget (ENG-310). `budget.rates` lists the budget models only.
+ * standard plan the budget models (DeepSeek, Hy4, GLM) share one weekly budget, so each says its
+ * cap comes "from the shared budget" ("up to 300M a week from the shared budget"); Kimi K3.1 says
+ * its own weekly allowance, on top of the budget (ENG-310). `budget.rates` lists the budget
+ * models only.
  */
 function modelText(plan: PaidPlan, limit: { model: string; name: string; realTokens: number }): string {
   if (isFastPlan(plan)) return `${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`;
   if (!isBudgetModel(limit.model)) return `${limit.name}: ${allowanceTokens(limit.realTokens)} a week on top (${PLAN_MIX_LABEL})`;
-  return `${limit.name}: ${allowanceTokens(limit.realTokens)} a week (${PLAN_MIX_LABEL})`;
+  return `${limit.name}: up to ${allowanceTokens(limit.realTokens)} a week from the shared budget (${PLAN_MIX_LABEL})`;
 }
 
 export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, now: number) {
@@ -60,7 +62,8 @@ export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, no
         name: limit.name,
         realTokensPerWeek: limit.realTokens,
         countedTokensPerWeek: limit.countedTokens,
-        // The model's own allowance as dl.new/pricing writes it. Kimi K3.1 is its own weekly
+        // The model's line as dl.new/pricing writes it. The budget models share one weekly budget
+        // (ENG-315), so their cap reads "from the shared budget"; Kimi K3.1 is its own weekly
         // allowance on top of the budget (ENG-310). The Fast line (DeepSeek only) keeps its single figure.
         text: modelText(plan, limit),
       })),

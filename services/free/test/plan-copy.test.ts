@@ -1,7 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DEEPSEEK_MODEL } from "../src/models.js";
-import { PLAN_DEFAULTS, countedLimit, planBudgetRealTokens, planLimits } from "../src/plans.js";
+import { PLAN_DEFAULTS, countedLimit, isBudgetModel, planBudgetRealTokens, planLimits } from "../src/plans.js";
+import { GPT6_BONUS_DEFAULTS } from "../src/gpt6-bonus.js";
+import { planCatalog } from "../src/plan-usage.js";
 import { budgetWarning, planAllowanceText, planBudgetLines, planDescription } from "../src/plan-prices.js";
 import { decide } from "../src/plan-limits.js";
 import { tipsPlanLine } from "../src/user-emails.js";
@@ -61,6 +63,51 @@ describe("plan copy: the allowances as dl.new/pricing writes them (ENG-315)", ()
       assert.equal(decision.kind, "refuse", plan);
       const message = decision.kind === "refuse" ? decision.message : "";
       assert.ok(message.includes(SENTENCES[plan]), `${plan}: ${message}`);
+      assert.doesNotMatch(message, OLD_COPY, `${plan}: ${message}`);
+    }
+  });
+});
+
+/**
+ * ENG-315: a plan card, a Checkout line item or the welcome email stacks the per-model lines, so a
+ * budget model must never read as an allowance of its own ("62M a week") on top of the others.
+ * DeepSeek, Hy4 and GLM say they share one budget; Kimi keeps its own "on top" allowance.
+ */
+describe("plan copy: the budget models share one budget, Kimi is on top (ENG-315)", () => {
+  const catalogConfig = { ...PLAN_DEFAULTS, ...GPT6_BONUS_DEFAULTS, cachedTokenWeight: 0.02, paidPlans: true };
+  /** A per-model number followed straight by " a week (": the additive reading, with no "up to ... from the shared budget". */
+  const ADDITIVE = /:\s*[0-9.]+[BMK] a week \(/;
+
+  it("never reads a budget model as its own weekly allowance", () => {
+    const catalog = planCatalog(catalogConfig, { fullyClaimed: false }, NOW);
+    for (const plan of ["starter", "plus", "max"] as const) {
+      const entry = catalog.plans.find((candidate) => candidate.id === plan);
+      assert.ok(entry, plan);
+      const budgetLines = entry.models.filter((model) => isBudgetModel(model.model));
+      assert.ok(budgetLines.length > 0, `${plan}: has budget models`);
+      for (const model of budgetLines) {
+        assert.match(model.text, / from the shared budget /, `${plan}: ${model.text}`);
+        assert.doesNotMatch(model.text, ADDITIVE, `${plan}: ${model.text}`);
+      }
+      const kimi = entry.models.find((model) => !isBudgetModel(model.model));
+      if (kimi) assert.match(kimi.text, / a week on top \(95\.5% caching applied\)$/, `${plan}: ${kimi.text}`);
+    }
+  });
+
+  it("names DeepSeek in the weekly-budget refusal's used clause", () => {
+    for (const plan of ["starter", "plus", "max"] as const) {
+      const decision = decide({
+        plan,
+        requested: DEEPSEEK_MODEL,
+        counted: { [DEEPSEEK_MODEL]: countedLimit(planBudgetRealTokens(plan, catalogConfig), catalogConfig.cachedTokenWeight) },
+        fallback: true,
+        deepseekAvailable: true,
+        config: catalogConfig,
+        now: NOW,
+      });
+      assert.equal(decision.kind, "refuse", plan);
+      const message = decision.kind === "refuse" ? decision.message : "";
+      assert.match(message, /Weekly budget used: [^.]* of [^.]* DeepSeek \(95\.5% caching applied\)/, `${plan}: ${message}`);
       assert.doesNotMatch(message, OLD_COPY, `${plan}: ${message}`);
     }
   });

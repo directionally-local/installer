@@ -150,7 +150,7 @@ describe("paid plans: the numbers", () => {
     assert.deepEqual(top.kind === "refuse" && top.details.rates, { deepseek: 1, hy4: 0.6, glm: 3 }, "no Kimi in the budget's rates (ENG-310)");
     assert.equal(
       top.kind === "refuse" && top.message,
-      "Weekly budget used: 1B of 1B (95.5% caching applied). 1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top. Resets Mon 00:00 UTC (in 4d 12h).",
+      "Weekly budget used: 1B of 1B DeepSeek (95.5% caching applied). 1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top. Resets Mon 00:00 UTC (in 4d 12h).",
     );
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
@@ -189,7 +189,7 @@ describe("paid plans: through the API", () => {
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
     // Starter has no Kimi, so the rates name only its three models (the old message listed all four).
-    assert.equal(error.message, "Weekly budget used: 62M of 62M (95.5% caching applied). 62M DeepSeek, or 100M Hy4, or 20M GLM a week. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for 300M DeepSeek a week: dl.new/upgrade");
+    assert.equal(error.message, "Weekly budget used: 62M of 62M DeepSeek (95.5% caching applied). 62M DeepSeek, or 100M Hy4, or 20M GLM a week. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for 300M DeepSeek a week: dl.new/upgrade");
     assert.equal(error.upgradeUrl, "https://dl.new/upgrade");
     // Monday 00:00 UTC: a new week.
     service.clock.now = Date.UTC(2026, 10, 9);
@@ -394,27 +394,27 @@ describe("paid plans: through the API", () => {
         [
           "starter",
           [
-            "DeepSeek V4.1 Flash: 62M a week (95.5% caching applied)",
-            "Hy4 Flash: 100M a week (95.5% caching applied)",
-            "GLM 5.3 Flash: 20M a week (95.5% caching applied)",
+            "DeepSeek V4.1 Flash: up to 62M a week from the shared budget (95.5% caching applied)",
+            "Hy4 Flash: up to 100M a week from the shared budget (95.5% caching applied)",
+            "GLM 5.3 Flash: up to 20M a week from the shared budget (95.5% caching applied)",
           ],
         ],
         [
           "plus",
           [
-            "DeepSeek V4.1 Flash: 300M a week (95.5% caching applied)",
+            "DeepSeek V4.1 Flash: up to 300M a week from the shared budget (95.5% caching applied)",
             "Kimi K3.1: 1.5M a week on top (95.5% caching applied)",
-            "Hy4 Flash: 450M a week (95.5% caching applied)",
-            "GLM 5.3 Flash: 90M a week (95.5% caching applied)",
+            "Hy4 Flash: up to 450M a week from the shared budget (95.5% caching applied)",
+            "GLM 5.3 Flash: up to 90M a week from the shared budget (95.5% caching applied)",
           ],
         ],
         [
           "max",
           [
-            "DeepSeek V4.1 Flash: 1B a week (95.5% caching applied)",
+            "DeepSeek V4.1 Flash: up to 1B a week from the shared budget (95.5% caching applied)",
             "Kimi K3.1: 4M a week on top (95.5% caching applied)",
-            "Hy4 Flash: 1.5B a week (95.5% caching applied)",
-            "GLM 5.3 Flash: 300M a week (95.5% caching applied)",
+            "Hy4 Flash: up to 1.5B a week from the shared budget (95.5% caching applied)",
+            "GLM 5.3 Flash: up to 300M a week from the shared budget (95.5% caching applied)",
           ],
         ],
       ],
@@ -469,7 +469,7 @@ describe("Kimi K3.1: its own weekly allowance, outside the shared budget (ENG-31
     assert.equal(refused.kind, "refuse");
     assert.equal(refused.kind === "refuse" && refused.code, "plan_limit");
     assert.equal(refused.kind === "refuse" && refused.details.reason, "budget");
-    assert.equal(refused.kind === "refuse" && refused.message, "Weekly budget used: 300M of 300M (95.5% caching applied). 300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Max for 1B DeepSeek a week: dl.new/upgrade");
+    assert.equal(refused.kind === "refuse" && refused.message, "Weekly budget used: 300M of 300M DeepSeek (95.5% caching applied). 300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Max for 1B DeepSeek a week: dl.new/upgrade");
   });
 
   it("serves Kimi through the API with the budget spent, without reserving against the budget", async () => {

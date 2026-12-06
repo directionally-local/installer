@@ -40,7 +40,7 @@ No auth. What the plan cards show.
       "models": [
         {"id": "deepseek/deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash",
          "tokensPerWeek": 62000000, "approx": "~62M", "countedTokensPerWeek": 3974200,
-         "text": "DeepSeek V4.1 Flash: 62M a week (95.5% caching applied)"}
+         "text": "DeepSeek V4.1 Flash: up to 62M a week from the shared budget (95.5% caching applied)"}
       ]
     },
     {"id": "plus", "name": "dl.new Plus", "priceUsd": 20, "interval": "month", "models": [ ... ]},
