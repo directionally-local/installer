@@ -1157,23 +1157,33 @@ export interface Runtime {
  * Directory also runs Monday's queue admission here, on the first request of the week.
  */
 export function runtime(c: Ctx): Promise<Runtime> {
-  c.runtimeState ??= directory(c)
-    .gate(c.now(), policyOf(c.config), c.callerId)
-    .then((gate: Gate) => ({
-      config: applyOverrides(c.config, gate.overrides),
-      paused: c.config.paused || gate.paused,
-      weekUsd: gate.weekUsd,
-      totalUsd: gate.totalUsd,
-      creditUsedUsd: gate.creditUsedUsd,
-      weekCreditUsd: gate.weekCreditUsd,
-      openaiCreditUsedUsd: gate.openaiCreditUsedUsd,
-      openaiWeekCreditUsd: gate.openaiWeekCreditUsd,
-      waiting: gate.waiting,
-      ...(gate.person ? { person: gate.person } : {}),
-      providerSpend: gate.providerSpend,
-      ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
-      ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
-    }));
+  if (!c.runtimeState) {
+    const now = c.now();
+    c.runtimeState = directory(c)
+      .gate(now, policyOf(c.config), c.callerId)
+      .then((gate: Gate) => {
+        const config = applyOverrides(c.config, gate.overrides);
+        // ENG-331: a listed account gets per-model weekly caps instead of the shared budget until
+        // its moment. The same effective config reaches the meter, fallbacks and warnings.
+        const until = c.callerId === undefined ? undefined : config.planStackedUntil[String(c.callerId)];
+        const effective = until !== undefined && now < until ? { ...config, planBudgetOn: false } : config;
+        return {
+          config: effective,
+          paused: c.config.paused || gate.paused,
+          weekUsd: gate.weekUsd,
+          totalUsd: gate.totalUsd,
+          creditUsedUsd: gate.creditUsedUsd,
+          weekCreditUsd: gate.weekCreditUsd,
+          openaiCreditUsedUsd: gate.openaiCreditUsedUsd,
+          openaiWeekCreditUsd: gate.openaiWeekCreditUsd,
+          waiting: gate.waiting,
+          ...(gate.person ? { person: gate.person } : {}),
+          providerSpend: gate.providerSpend,
+          ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
+          ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
+        };
+      });
+  }
   return c.runtimeState;
 }
 

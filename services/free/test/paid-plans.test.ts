@@ -507,6 +507,61 @@ describe("Kimi K3.1: its own weekly allowance, outside the shared budget (ENG-31
   });
 });
 
+describe("ENG-331: planStackedUntil gives a listed account per-model caps", () => {
+  const ACCOUNT = "100";
+  const FUTURE = "2027-01-05T19:33:00Z";
+  const PAST = "2026-01-01T00:00:00Z";
+  const HY4_ENV = { DEEPINFRA_API_KEY: "k", DEEPINFRA_STATUS: "on" };
+
+  /**
+   * Spends 3M counted on DeepSeek and 2M on Hy4: past the 3,974,200 shared budget
+   * (3M + 2M x 0.6 = 4.2M), under DeepSeek's 3,974,200 and Hy4's 6,410,000 per-model caps.
+   */
+  async function spendMixed(service: Service, token: string): Promise<void> {
+    service.setLuminal(() => completion(luminalUsage(3_000_000, 0)));
+    assert.equal((await chat(service, token, MODEL)).status, 200);
+    await service.settle();
+    service.setDeepInfra(() => completion(luminalUsage(2_000_000, 0)));
+    assert.equal((await chat(service, token, HY4)).status, 200);
+    await service.settle();
+  }
+
+  async function setStacked(service: Service, admin: string, until: string): Promise<void> {
+    const response = await service.request("POST", "/admin/config", { token: admin, body: { planStackedUntil: { [ACCOUNT]: until } } });
+    assert.equal(response.status, 200, await response.clone().text());
+  }
+
+  it("serves a listed account past the shared budget, under each per-model cap", async () => {
+    const { service, admin, token } = await world(HY4_ENV);
+    await subscribe(service, "starter");
+    await setStacked(service, admin, FUTURE);
+    await spendMixed(service, token);
+    service.setLuminal(() => completion(luminalUsage(100, 0)));
+    const response = await chat(service, token, MODEL);
+    assert.equal(response.status, 200, await response.clone().text());
+    await service.settle();
+  });
+
+  it("refuses the same usage for an unlisted account, as today", async () => {
+    const { service, token } = await world(HY4_ENV);
+    await subscribe(service, "starter");
+    await spendMixed(service, token);
+    const response = await chat(service, token, MODEL);
+    assert.equal(response.status, 402);
+    assert.equal((await errorOf(response)).reason, "budget");
+  });
+
+  it("refuses the same usage once the listed moment has passed", async () => {
+    const { service, admin, token } = await world(HY4_ENV);
+    await subscribe(service, "starter");
+    await setStacked(service, admin, PAST);
+    await spendMixed(service, token);
+    const response = await chat(service, token, MODEL);
+    assert.equal(response.status, 402);
+    assert.equal((await errorOf(response)).reason, "budget");
+  });
+});
+
 describe("the GPT-6 launch bonus: the projection", () => {
   const now = Date.UTC(2026, 11, 1);
   it("projects holders at $2/week to 31 Jan plus the GPT-6 run rate, against the remaining credit", () => {

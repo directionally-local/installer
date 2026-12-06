@@ -41,6 +41,7 @@ describe("runtime settings (units)", () => {
       maxActiveUsers: 50,
       openAdmission: false,
       planBudgetOn: true,
+      planStackedUntil: {},
       requireGithubActivity: true,
       fullMinAccountAgeDays: 90,
       fullMinPublicRepos: 3,
@@ -224,6 +225,38 @@ describe("runtime settings (units)", () => {
       "providerCredit.luminal": 2000,
       "providerWeeklyCredit.luminal": 250,
     });
+  });
+
+  it("parses planStackedUntil: numeric account ids to a moment, refusing bad keys and dates", () => {
+    assert.deepEqual(parseSettingsUpdate({ planStackedUntil: { "1158749342438678": "2027-01-05T19:33:00Z" } }), {
+      changes: [{ key: "planStackedUntil", value: { "1158749342438678": Date.parse("2027-01-05T19:33:00Z") } }],
+    });
+    // Unix ms is accepted too, and normalized to a number.
+    assert.deepEqual(parseSettingsUpdate({ planStackedUntil: { "100": 1_800_000_000_000 } }), {
+      changes: [{ key: "planStackedUntil", value: { "100": 1_800_000_000_000 } }],
+    });
+    for (const bad of [
+      { planStackedUntil: { acct_1158749342438678: "2027-01-05T19:33:00Z" } },
+      { planStackedUntil: { abc: "2027-01-05T19:33:00Z" } },
+      { planStackedUntil: { "1158749342438678": "not a date" } },
+      { planStackedUntil: { "1158749342438678": "none" } },
+      { planStackedUntil: [] },
+      { planStackedUntil: "2027-01-05T19:33:00Z" },
+    ]) {
+      assert.ok("error" in parseSettingsUpdate(bad), JSON.stringify(bad));
+    }
+  });
+
+  it("shows planStackedUntil in the settings view and applies it over env", () => {
+    const config = readFreeConfig(BASE_ENV);
+    const until = Date.parse("2027-01-05T19:33:00Z");
+    const next = applyOverrides(config, { planStackedUntil: { "1158749342438678": until } });
+    assert.deepEqual(next.planStackedUntil, { "1158749342438678": until });
+    assert.deepEqual(settingsView(next).planStackedUntil, { "1158749342438678": until });
+    // The view is a copy: changing it doesn't change the config.
+    const view = settingsView(next).planStackedUntil as Record<string, number>;
+    view["999"] = 1;
+    assert.deepEqual(next.planStackedUntil, { "1158749342438678": until });
   });
 
   it("ignores stored overrides that no longer validate", () => {

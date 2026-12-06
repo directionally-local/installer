@@ -169,6 +169,11 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   planBudgetOn: boolean;
   /**
+   * ENG-331: accounts (numeric id as a string) that get per-model weekly caps instead of the
+   * shared budget until their moment (Unix ms). Set via /admin/config; empty by default.
+   */
+  planStackedUntil: Record<string, number>;
+  /**
    * New accounts need some real GitHub activity to get in without an invite code: at least one
    * public repository, or at least one contribution in the last year. Accounts without either
    * are treated like accounts that are too new. If GitHub can't answer, the check passes.
@@ -589,6 +594,7 @@ export const DEFAULTS = {
   domainLimitRefuse: false,
   openAdmission: false,
   planBudgetOn: true,
+  planStackedUntil: {} as Record<string, number>,
   requireGithubActivity: true,
   dlOnly: false,
   allowOtherHarnesses: true,
@@ -737,6 +743,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     domainLimitRefuse: flag(env.DOMAIN_LIMIT_REFUSE, DEFAULTS.domainLimitRefuse, "DOMAIN_LIMIT_REFUSE"),
     openAdmission: flag(env.OPEN_ADMISSION, DEFAULTS.openAdmission, "OPEN_ADMISSION"),
     planBudgetOn: flag(env.PLAN_BUDGET_ON, DEFAULTS.planBudgetOn, "PLAN_BUDGET_ON"),
+    planStackedUntil: stackedUntil(env.PLAN_STACKED_UNTIL),
     requireGithubActivity: flag(env.REQUIRE_GITHUB_ACTIVITY, DEFAULTS.requireGithubActivity, "REQUIRE_GITHUB_ACTIVITY"),
     countCachedTokens: flag(env.COUNT_CACHED_TOKENS, DEFAULTS.countCachedTokens, "COUNT_CACHED_TOKENS"),
     cachedTokenWeight: cachedWeight(env),
@@ -1092,6 +1099,29 @@ export function parseInstant(value: unknown): number | undefined | "invalid" {
   if (!/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/.test(raw)) return "invalid";
   const ms = Date.parse(raw);
   return Number.isFinite(ms) && ms > 0 ? ms : "invalid";
+}
+
+/**
+ * ENG-331: accounts that get per-model weekly caps until a moment, from PLAN_STACKED_UNTIL (a JSON
+ * object of numeric account id to an ISO time or Unix ms). Malformed input is ignored.
+ */
+function stackedUntil(value: unknown): Record<string, number> {
+  const raw = text(value);
+  if (raw === undefined) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+  const out: Record<string, number> = {};
+  for (const [key, at] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!/^[1-9][0-9]*$/.test(key) || String(Number(key)) !== key) continue;
+    const ms = parseInstant(at);
+    if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) out[key] = ms;
+  }
+  return out;
 }
 
 function instant(value: unknown, name: string): number | undefined {
