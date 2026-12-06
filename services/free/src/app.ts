@@ -6705,6 +6705,24 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ people: rows, nextCursor, total: ordered.length });
   }
 
+  // GET /admin/people/:id/meters (read-only): one account's own plan meter this week, as its
+  // dashboard reads it: the plan, each model's counted tokens against its limit (and the
+  // trial-counted share), and the per-model rows the meter keeps. `?at=<ISO>` reads an earlier
+  // week (this week and the four before it are kept). Paid accounts created at Checkout have no
+  // GitHub id, so this is the only admin view of their meter.
+  const metersFor = /^people\/(\d+)\/meters$/.exec(rest);
+  if (metersFor) {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/people/:id/meters.");
+    const githubId = Number(metersFor[1]);
+    const atParam = new URL(c.request.url).searchParams.get("at");
+    const at = atParam ? Date.parse(atParam) : c.now();
+    if (!Number.isFinite(at)) return apiError(400, "invalid_request", "at must be an ISO date.");
+    const person = account(c, githubId);
+    const [state, meters] = await Promise.all([person.planState(c.now(), PLAN_METER_MODELS), person.meters(c.now(), at)]);
+    const gate = await runtime(c);
+    return json({ githubId, state, meters, usage: planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, now: at }) });
+  }
+
   // DELETE /admin/people/:githubId/grants/:grantId (ENG-141): removes one token grant, the undo
   // for a mistaken one. Grants only: the DB stores each as `grant:` + id, while the grant route
   // answers with the bare id, so a bare id is prefixed here (never falling back to the raw form).
