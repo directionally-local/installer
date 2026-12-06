@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.73.0](https://github.com/directionally-local/installer/compare/v0.72.1...v0.73.0) (2026-12-06)
+
+
+### Features
+
+* **free:** admin list of paid subscriptions for the dashboard (ENG-314) ([#644](https://github.com/directionally-local/installer/issues/644)) ([0ef2a54](https://github.com/directionally-local/installer/commit/0ef2a54dde03c8bf0b6ea39fbd9af584b47f2b48))
+
+
+### Bug Fixes
+
+* **free:** plan text says allowances, not units and rates (ENG-315) ([#645](https://github.com/directionally-local/installer/issues/645)) ([caf499d](https://github.com/directionally-local/installer/commit/caf499d56a7fd5a291449bb3ef920d0ed7ac1706))
+* **laptop:** find the T3 Code app again (any T3 Code*.app) and never fall back silently (ENG-323) ([abbb699](https://github.com/directionally-local/installer/commit/abbb699a614987e73a416befb739e6e90b8ca2d4))
+
 ## [0.72.1](https://github.com/directionally-local/installer/compare/v0.72.0...v0.72.1) (2026-12-06)
 
 
