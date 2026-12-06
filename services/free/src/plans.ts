@@ -308,6 +308,21 @@ export function approxTokens(tokens: number): string {
   return `~${whole}`;
 }
 
+/**
+ * Tokens as the allowance copy writes them: "62M", "1.5M", "450M", "1B". No tilde, floored to
+ * one decimal, so it never shows more than the plan gives.
+ */
+export function allowanceTokens(tokens: number): string {
+  const whole = Math.max(0, Math.floor(tokens));
+  for (const [size, unit] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) {
+    if (whole >= size) {
+      const tenths = Math.floor((whole * 10) / size);
+      return `${tenths % 10 === 0 ? tenths / 10 : (tenths / 10).toFixed(1)}${unit}`;
+    }
+  }
+  return String(whole);
+}
+
 // ─── Cost math ───────────────────────────────────────────────────────────────
 
 /** Weeks in an average month. */

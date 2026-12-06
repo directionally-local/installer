@@ -36,11 +36,11 @@ No auth. What the plan cards show.
   "plans": [
     {
       "id": "starter", "name": "dl.new Starter", "priceUsd": 7, "interval": "month",
-      "description": "DeepSeek V4.1 Flash ~62M/week (95.5% caching applied). Weekly limits reset Mon 00:00 UTC.",
+      "description": "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied). Weekly budget resets Mon 00:00 UTC.",
       "models": [
         {"id": "deepseek/deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash",
          "tokensPerWeek": 62000000, "approx": "~62M", "countedTokensPerWeek": 3974200,
-         "text": "DeepSeek V4.1 Flash draws at 1x from one weekly budget of ~62M DeepSeek-token units (95.5% caching applied)"}
+         "text": "DeepSeek V4.1 Flash: 62M a week (95.5% caching applied)"}
       ]
     },
     {"id": "plus", "name": "dl.new Plus", "priceUsd": 20, "interval": "month", "models": [ ... ]},
@@ -665,6 +665,8 @@ While on:
 - Requests: DeepSeek V4.1 Flash only (other models fall back with "X isn't on the Free plan."), the
   80% notice and `free_80` email once a week, 402 `free_plan_limit` at the cap (and `free_100` once
   a week), 402 `free_capacity_full` past the global cap. Every message names https://dl.new and
-  "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)".
+  "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" (the Free plan's own line; the
+  paid plans' lines are their allowances, e.g. "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5%
+  caching applied)").
 
 While off, a Free account is refused like any account without a plan (402 `plan_required`).
