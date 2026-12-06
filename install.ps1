@@ -73,5 +73,6 @@ if ($version) {
 } else {
   Write-Step "dl is installed. Next: dl claude."
 }
-Write-Host "  Claude Code on Windows wants Git Bash, WSL 2 is smoother for it; OpenCode and Codex are native."
+Write-Host "  Claude Code, OpenCode and Codex all run natively on Windows. Git for Windows is optional (it only adds the Bash tool);"
+Write-Host "  WSL 2 is only for sandboxed commands or a Linux toolchain."
 Write-Host ""
