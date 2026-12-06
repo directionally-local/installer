@@ -1647,7 +1647,7 @@ with who made it and when.
 | `openaiFirstByteTimeoutSeconds` | `OPENAI_FIRST_BYTE_TIMEOUT_SECONDS` | 30 |
 | `luminalCreditUsd` | `LUMINAL_CREDIT_USD` | 2000 |
 | `luminalWeeklyCreditUsd` | `LUMINAL_WEEKLY_CREDIT_USD` | 250; `none` for no weekly credit budget |
-| `luminalFirstByteTimeoutSeconds` | `LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS` | 30 |
+| `luminalFirstByteTimeoutSeconds` | `LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS` | 12 (Luminal only; tuned to its p99 successful time-to-first-byte + 3 s, 12–15) |
 | `userEmails` | `USER_EMAILS` | true (sends only with the `USER_EMAIL` binding or `RESEND_API_KEY`) |
 | `weeklyResetEmail` | `WEEKLY_RESET_EMAIL` | true: the Monday "tokens reset" emails (`weekly_reset` for free tokens, `plan_reset` for paying accounts once `freeEndsAt` has passed); false stops them alone (`userEmails` off stops them too) |
 | `userEmailsDailyMax` | `USER_EMAILS_DAILY_MAX` | 300: emails to users a UTC day, every kind but codes (`src/email-budget.ts`; conservative, the provider's quota isn't known) |
@@ -2163,14 +2163,16 @@ Chat requests go to one upstream, the runtime setting `primaryUpstream`:
 Without `LUMINAL_API_KEY`, OpenRouter serves whatever the setting says. Set the key with
 `wrangler secret put LUMINAL_API_KEY`; it is never logged or shown by the admin API.
 
-**No automatic fallback.** A request is never switched from one upstream to the other. When
-Luminal fails, the client gets a transient error and retries on its own:
+**Fallback.** When Luminal serves a model that another upstream can also serve (DeepSeek: Open
+Relay, then DeepInfra), a failure before any bytes reach the client — a 429, a 5xx, an
+unreachable host or a first-byte timeout — is retried on that upstream, and the person gets the
+same model. With no other upstream left, the client gets a transient error and retries on its own:
 
-| Luminal | client gets |
+| Luminal | the client gets when no backup is left |
 |---|---|
 | 429 | 429 `upstream_busy`, "The free tier is busy right now; retrying…", Luminal's `Retry-After` (default 5 s) |
 | 5xx, or unreachable | 503 `upstream_unavailable`, `Retry-After` |
-| no response headers within `luminalFirstByteTimeoutSeconds` (30) | 503 `upstream_timeout`, `Retry-After: 5`; the Luminal request is aborted |
+| no response headers within `luminalFirstByteTimeoutSeconds` (12) | 503 `upstream_timeout`, `Retry-After: 5`; the Luminal request is aborted |
 | a stream failing part way | passed through as it is (the stream ends with an error) |
 | 400 | 400 `upstream_error` with dl's own message (never Luminal's; see below) |
 | 401, 402, 403 | 502 `upstream_error` (the service's key or account) |
@@ -2235,7 +2237,7 @@ the owner can do that by hand.
 
 **Telemetry.** Each request records the time to the response headers (TTFB) and to the first
 chunk with content (TTFT: text, reasoning or a tool call), per upstream, in `upstream_timings`
-(time, upstream and the two numbers; no person, kept 15 days), and per-day counts in
+(time, upstream, the two numbers and whether the request succeeded; no person, kept 15 days), and per-day counts in
 `upstream_daily` (requests, upstream errors, prompt, cached and completion tokens, cash and
 credit). `upstream_people` keeps, per upstream, who it served and their first and last day (ids
 and days only, admins left out), for the people per upstream. The dashboard's upstream tables
