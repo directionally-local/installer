@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.72.0](https://github.com/directionally-local/installer/compare/v0.71.0...v0.72.0) (2026-12-06)
+
+
+### Features
+
+* **free:** admin view of one account's own plan meter ([#642](https://github.com/directionally-local/installer/issues/642)) ([4954c67](https://github.com/directionally-local/installer/commit/4954c671eb6943bdac795941e1397b59ad8d4711))
+* **free:** one weekly budget per plan, the models converting at their cost rates (ENG-281) ([#637](https://github.com/directionally-local/installer/issues/637)) ([18a0aeb](https://github.com/directionally-local/installer/commit/18a0aeb52d07cfff5ebbabc50301cbeed1153599))
+* **free:** one-budget allowance copy in emails, plans and trial mail (ENG-281) ([#639](https://github.com/directionally-local/installer/issues/639)) ([fb3b5d7](https://github.com/directionally-local/installer/commit/fb3b5d77563c5fa6e24553506c1ac029f3c38ccb))
+
+
+### Bug Fixes
+
+* **free:** Kimi is its own weekly allowance, outside the shared budget (ENG-310) ([#643](https://github.com/directionally-local/installer/issues/643)) ([d7c8286](https://github.com/directionally-local/installer/commit/d7c8286b3ecb7e321443a1925c289f2b05dcb545))
+* **free:** one rate order in the budget refusal message (ENG-281) ([#640](https://github.com/directionally-local/installer/issues/640)) ([db906f2](https://github.com/directionally-local/installer/commit/db906f2e253204863d2855db58504a38567344c5))
+* **free:** plan cards say the one budget and the rate, not a per-model allowance (ENG-281) ([#641](https://github.com/directionally-local/installer/issues/641)) ([691227c](https://github.com/directionally-local/installer/commit/691227cd9a657001a117626707cf1fec45c49061))
+* **free:** the launch offer never discounts the Ultra Fast plans ([#635](https://github.com/directionally-local/installer/issues/635)) ([74c446d](https://github.com/directionally-local/installer/commit/74c446dfc470ddbd34130699e0ffa68d10825d7f))
+* **laptop:** launch agents on Windows ([#632](https://github.com/directionally-local/installer/issues/632)) ([d786ffa](https://github.com/directionally-local/installer/commit/d786ffa66b2e9721a2cfbbb9ba290fd9c5d1272a))
+
 ## [0.71.0](https://github.com/directionally-local/installer/compare/v0.70.1...v0.71.0) (2026-12-06)
 
 
