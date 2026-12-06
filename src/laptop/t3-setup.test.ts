@@ -569,6 +569,29 @@ describe("dl t3", () => {
     assert.ok(h.calls.includes(`open -a ${bundle}`), h.calls.join(" | "));
   });
 
+  it("regression #611: a T3 Code (Beta).app in /Applications opens the app by path, never the browser", async () => {
+    // Ash's report (6 Dec, #611 asked to pin it): on a Mac whose app is "T3 Code (Beta).app", dl t3
+    // opened the browser. The exact-name `open -Ra "T3 Code"` probe can't see a channel build, and
+    // that probe alone was the whole check; dl looked "not installed" and silently ran the server.
+    const h = await fakeHome();
+    const systemApplications = join(ROOT, "Applications"); // stands in for /Applications
+    const bundle = join(systemApplications, "T3 Code (Beta).app");
+    await mkdir(bundle, { recursive: true });
+    let server = 0;
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "open" && args[0] === "-Ra") return { code: 1, stdout: "" };
+      if (command === "open") return { code: 0, stdout: "" };
+      return { code: 1, stdout: "" };
+    };
+    const { io, out, err } = capture();
+    const code = await t3OpenCommand([], io, h.deps({ platform: "darwin", run, appFolders: [systemApplications], t3: async () => (server++, 9), sleep: async () => undefined }));
+    assert.equal(code, 0, err());
+    assert.equal(server, 0, "the browser server is not a fallback");
+    assert.ok(h.calls.includes(`open -a ${bundle}`), h.calls.join(" | "));
+    assert.ok(out().trimEnd().endsWith(OPEN_DONE_LINE), out());
+  });
+
   it("says why it didn't open the app (with the open -Ra exit code) instead of falling back silently", async () => {
     const h = await fakeHome();
     let server = 0;
