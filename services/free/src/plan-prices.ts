@@ -167,8 +167,12 @@ export function plansView(input: {
       id,
       name: plan.name,
       priceUsd: plan.priceUsd,
-      /** The first month's price while the offer runs (3.5 / 10 / 30 at 50%), else null. */
-      promoPriceUsd: promo.active && promo.percentOff !== null ? promoPrice(plan.priceUsd, promo.percentOff) : null,
+      /**
+       * The first month's price while the offer runs (3.5 / 10 / 30 at 50%), else null. The Fast
+       * plans are never discounted: their route costs ~10% of the price at full use, so 50% off
+       * loses money (Sina, 6 Dec).
+       */
+      promoPriceUsd: promo.active && promo.percentOff !== null && !isFastPlan(id) ? promoPrice(plan.priceUsd, promo.percentOff) : null,
       interval: "month",
       description: planDescription(models.map((model) => ({ name: model.name, realTokens: model.realTokensPerWeek }))),
       models: models.map((model) => ({
@@ -200,8 +204,9 @@ export function plansView(input: {
 
 /**
  * The offer's defaults (runtime settings `promoCouponId`, `promoStartsAt`, `promoEndsAt`,
- * `promoPercentOff`, `promoLabel`): 50% off the first month on every plan for Checkouts started
- * from Fri 27 Nov 2026 00:00 UTC up to (not including) Sun 13 Dec 2026 07:59:59 UTC (Sat 12 Dec
+ * `promoPercentOff`, `promoLabel`): 50% off the first month on the Standard plans (never Ultra
+ * Fast, whose route costs about 10% of the price before any discount) for Checkouts started from
+ * Fri 27 Nov 2026 00:00 UTC up to (not including) Sun 13 Dec 2026 07:59:59 UTC (Sat 12 Dec
  * 11:59:59 PT). The coupon is
  * Stripe's (duration "once", so renewals are full price); the owner creates it in Stripe.
  */
@@ -210,7 +215,7 @@ export const PROMO_DEFAULTS = {
   promoStartsAt: Date.UTC(2026, 10, 27),
   promoEndsAt: Date.UTC(2026, 11, 13, 7, 59, 59),
   promoPercentOff: 50,
-  promoLabel: "first month, ends Sat 12 Dec PT",
+  promoLabel: "first month on Standard plans, ends Sat 12 Dec PT",
 } as const;
 
 export interface PromoSettingsConfig {
@@ -222,7 +227,7 @@ export interface PromoSettingsConfig {
   promoEndsAt: number | undefined;
   /** What the pages and emails say, 1 to 100 (the coupon itself decides what Stripe takes off). */
   promoPercentOff: number;
-  /** "first month, ends Sat 12 Dec PT". */
+  /** "first month on Standard plans, ends Sat 12 Dec PT". */
   promoLabel: string;
 }
 
