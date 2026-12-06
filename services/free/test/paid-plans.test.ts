@@ -72,14 +72,14 @@ describe("paid plans: the numbers", () => {
         [GLM, 20_000_000, 1_282_000],
       ],
       plus: [
-        [MODEL, 150_000_000, 9_615_000],
-        [KIMI, 1_500_000, 96_150],
+        [MODEL, 300_000_000, 19_230_000],
+        [KIMI, 15_000_000, 961_500],
         [HY4, 450_000_000, 28_845_000],
         [GLM, 90_000_000, 5_769_000],
       ],
       max: [
-        [MODEL, 450_000_000, 28_845_000],
-        [KIMI, 4_000_000, 256_400],
+        [MODEL, 1_000_000_000, 64_100_000],
+        [KIMI, 50_000_000, 3_205_000],
         [HY4, 1_500_000_000, 96_150_000],
         [GLM, 300_000_000, 19_230_000],
       ],
@@ -99,15 +99,15 @@ describe("paid plans: the numbers", () => {
     assert.deepEqual(planLimits("plus", config({ PLAN_TOKENS_PLUS_GLM: "0" })).map((limit) => limit.model), [MODEL, KIMI, HY4]);
   });
 
-  it("costs a fully used Max more than $30 a month: DeepSeek alone at the measured cost", () => {
+  it("costs a fully used Max more than $80 a month: DeepSeek alone at the measured cost", () => {
     const measured = (model: string) => (model === MODEL ? 0.019 : usdPerMillionReal(creditPrices(modelById(model)!)));
     const max = planCost("max", config(), measured);
-    // 450M x $0.019 = $8.55 a week, $37.05 a month; Kimi 4M x $0.4117 = $1.65 a week, $7.14 a month.
-    assert.equal(Math.round(max.lines[0]!.usdPerMonth * 100) / 100, 37.05);
-    assert.equal(Math.round(max.lines[1]!.usdPerMonth * 100) / 100, 7.14);
-    assert.ok(max.usdPerMonth > 30);
+    // 1B x $0.019 = $19 a week, $82.33 a month; Kimi 50M x $0.4117 = $20.59 a week, $89.14 a month.
+    assert.equal(Math.round(max.lines[0]!.usdPerMonth * 100) / 100, 82.33);
+    assert.equal(Math.round(max.lines[1]!.usdPerMonth * 100) / 100, 89.19);
+    assert.ok(max.usdPerMonth > 80);
     const atList = planCost("max", config(), (model) => usdPerMillionReal(creditPrices(modelById(model)!)));
-    assert.equal(Math.round(atList.lines[0]!.usdPerMonth * 100) / 100, 23.74);
+    assert.equal(Math.round(atList.lines[0]!.usdPerMonth * 100) / 100, 52.76);
   });
 
   it("writes the copy as specified", () => {
@@ -118,8 +118,8 @@ describe("paid plans: the numbers", () => {
     // NOW is a Wednesday at 12:00 UTC: Monday 00:00 is 4 days and 12 hours away.
     assert.equal(timeLeft(NOW, Date.UTC(2026, 10, 9)), "4d 12h");
     assert.equal(
-      limitMessage("DeepSeek V4.1 Flash", NOW, { plan: "plus", realTokens: 150_000_000 }),
-      "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for ~150M/week: dl.new/upgrade",
+      limitMessage("DeepSeek V4.1 Flash", NOW, { plan: "plus", realTokens: 300_000_000 }),
+      "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for ~300M/week: dl.new/upgrade",
     );
     const warning = warningFor({ model: MODEL, name: "DeepSeek V4.1 Flash", counted: 3_200_000, limit: 3_974_200, realLimit: 62_000_000 });
     assert.equal(warning, "DeepSeek V4.1 Flash: 80% used (~49.9M of ~62M at 95.5% caching). ~12.1M left until Mon 00:00 UTC.");
@@ -130,14 +130,23 @@ describe("paid plans: the numbers", () => {
     const cfg = config();
     const base = { plan: "plus" as const, fallback: true, deepseekAvailable: true, config: cfg, now: NOW };
     assert.equal(decide({ ...base, requested: KIMI, counted: {} }).kind, "serve");
-    const fell = decide({ ...base, requested: KIMI, counted: { [KIMI]: 96_150 } });
+    // A Kimi cap below the budget (a safety-net override) still falls back to DeepSeek.
+    const tight = config({ PLAN_TOKENS_PLUS_KIMI: "1500000" });
+    const tightBase = { ...base, config: tight };
+    const fell = decide({ ...tightBase, requested: KIMI, counted: { [KIMI]: 96_150 } });
     assert.deepEqual(fell.kind === "serve" && [fell.model, fell.fellBack, fell.fallbackNotice], [MODEL, true, "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash."]);
-    const off = decide({ ...base, fallback: false, requested: KIMI, counted: { [KIMI]: 96_150 } });
-    assert.equal(off.kind === "refuse" && off.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Max for ~4M/week: dl.new/upgrade");
-    const both = decide({ ...base, requested: KIMI, counted: { [KIMI]: 96_150, [MODEL]: 9_615_000 } });
+    const off = decide({ ...tightBase, fallback: false, requested: KIMI, counted: { [KIMI]: 96_150 } });
+    assert.equal(off.kind === "refuse" && off.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Max for ~50M/week: dl.new/upgrade");
+    // One budget: DeepSeek at its whole allowance plus any Kimi is over the week (ENG-281).
+    const both = decide({ ...base, requested: KIMI, counted: { [KIMI]: 961_500 } });
     assert.equal(both.kind === "refuse" && both.code, "plan_limit");
-    const top = decide({ ...base, plan: "max", requested: MODEL, counted: { [MODEL]: 28_845_000 } });
-    assert.equal(top.kind === "refuse" && top.message, "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h).");
+    assert.equal(both.kind === "refuse" && both.details.reason, "budget");
+    const top = decide({ ...base, plan: "max", requested: MODEL, counted: { [MODEL]: 64_100_000 } });
+    assert.equal(top.kind === "refuse" && top.details.reason, "budget");
+    assert.equal(
+      top.kind === "refuse" && top.message,
+      "Weekly budget used: ~1B of ~1B DeepSeek-token units. DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x. Resets Mon 00:00 UTC (in 4d 12h).",
+    );
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
       starter.kind === "refuse" && starter.message,
@@ -174,7 +183,7 @@ describe("paid plans: through the API", () => {
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
-    assert.equal(error.message, "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for ~150M/week: dl.new/upgrade");
+    assert.equal(error.message, "Weekly budget used: ~62M of ~62M DeepSeek-token units. DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for ~300M units a week: dl.new/upgrade");
     assert.equal(error.upgradeUrl, "https://dl.new/upgrade");
     // Monday 00:00 UTC: a new week.
     service.clock.now = Date.UTC(2026, 10, 9);
@@ -209,9 +218,9 @@ describe("paid plans: through the API", () => {
   });
 
   it("serves Plus its Kimi past the old Pro ration, then falls back to DeepSeek with the notice in the answer", async () => {
-    const { service, token } = await world();
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
     await subscribe(service, "plus");
-    // 120,000 fresh tokens: more than Plus's 96,150 counted Kimi tokens in one request.
+    // 120,000 fresh tokens: more than the 100,000 counted Kimi tokens this test gives the plan.
     service.setLiquid(() => liquidCompletion(luminalUsage(120_000, 10), 0.3));
     const first = await chat(service, token, KIMI);
     assert.equal(first.status, 200);
@@ -232,7 +241,7 @@ describe("paid plans: through the API", () => {
   });
 
   it("refuses at Kimi's limit when the person turned the fallback off", async () => {
-    const { service, token } = await world();
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
     await subscribe(service, "plus");
     const set = await service.request("POST", "/v1/plan/fallback", { token, ip: ip(), body: { on: false } });
     assert.equal(set.status, 200);
@@ -242,13 +251,13 @@ describe("paid plans: through the API", () => {
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
-    assert.equal(error.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Max for ~4M/week: dl.new/upgrade");
+    assert.equal(error.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Max for ~50M/week: dl.new/upgrade");
     assert.equal(error.fallback, false);
     assert.equal(service.calls.luminal.length, 0);
   });
 
   it("puts the notice first in a stream, as its own chunk, which Claude Code's translation shows as text", async () => {
-    const { service, token } = await world();
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
     await subscribe(service, "plus");
     service.setLiquid(() => liquidCompletion(luminalUsage(120_000, 10), 0.3));
     await chat(service, token, KIMI);
@@ -368,8 +377,8 @@ describe("paid plans: through the API", () => {
         [
           "plus",
           [
-            "DeepSeek V4.1 Flash ~150M/week (95.5% caching applied)",
-            "Kimi K3.1 ~1.5M/week (95.5% caching applied)",
+            "DeepSeek V4.1 Flash ~300M/week (95.5% caching applied)",
+            "Kimi K3.1 ~15M/week (95.5% caching applied)",
             "Hy4 Flash ~450M/week (95.5% caching applied)",
             "GLM 5.3 Flash ~90M/week (95.5% caching applied)",
           ],
@@ -377,8 +386,8 @@ describe("paid plans: through the API", () => {
         [
           "max",
           [
-            "DeepSeek V4.1 Flash ~450M/week (95.5% caching applied)",
-            "Kimi K3.1 ~4M/week (95.5% caching applied)",
+            "DeepSeek V4.1 Flash ~1B/week (95.5% caching applied)",
+            "Kimi K3.1 ~50M/week (95.5% caching applied)",
             "Hy4 Flash ~1.5B/week (95.5% caching applied)",
             "GLM 5.3 Flash ~300M/week (95.5% caching applied)",
           ],

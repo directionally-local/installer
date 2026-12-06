@@ -162,6 +162,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   openAdmission: boolean;
   /**
+   * ENG-281: a paid plan's models share one weekly budget (its DeepSeek allowance) at fixed
+   * rates (DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x), instead of each model's allowance
+   * stacking. On by default; off restores the per-model allowances only (the ENG-287 launch
+   * behaviour) without a release.
+   */
+  planBudgetOn: boolean;
+  /**
    * New accounts need some real GitHub activity to get in without an invite code: at least one
    * public repository, or at least one contribution in the last year. Accounts without either
    * are treated like accounts that are too new. If GitHub can't answer, the check passes.
@@ -581,6 +588,7 @@ export const DEFAULTS = {
   domainSignupsPerDay: 10,
   domainLimitRefuse: false,
   openAdmission: false,
+  planBudgetOn: true,
   requireGithubActivity: true,
   dlOnly: false,
   allowOtherHarnesses: true,
@@ -728,6 +736,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     domainSignupsPerDay: threshold("domainSignupsPerDay", "DOMAIN_SIGNUPS_PER_DAY"),
     domainLimitRefuse: flag(env.DOMAIN_LIMIT_REFUSE, DEFAULTS.domainLimitRefuse, "DOMAIN_LIMIT_REFUSE"),
     openAdmission: flag(env.OPEN_ADMISSION, DEFAULTS.openAdmission, "OPEN_ADMISSION"),
+    planBudgetOn: flag(env.PLAN_BUDGET_ON, DEFAULTS.planBudgetOn, "PLAN_BUDGET_ON"),
     requireGithubActivity: flag(env.REQUIRE_GITHUB_ACTIVITY, DEFAULTS.requireGithubActivity, "REQUIRE_GITHUB_ACTIVITY"),
     countCachedTokens: flag(env.COUNT_CACHED_TOKENS, DEFAULTS.countCachedTokens, "COUNT_CACHED_TOKENS"),
     cachedTokenWeight: cachedWeight(env),

@@ -43,6 +43,8 @@ export const RUNTIME_SETTINGS = {
   maxActiveUsers: { kind: "count", env: "MAX_ACTIVE_USERS" },
   /** Accounts old enough get in without an invite. */
   openAdmission: { kind: "flag", env: "OPEN_ADMISSION" },
+  /** ENG-281: paid plans' models share one weekly budget at fixed rates (off: per-model allowances only). */
+  planBudgetOn: { kind: "flag", env: "PLAN_BUDGET_ON" },
   /** Full access needs an account at least this many days old. */
   fullMinAccountAgeDays: { kind: "count", env: "FULL_MIN_ACCOUNT_AGE_DAYS" },
   /** ... and at least this many public repositories ... */

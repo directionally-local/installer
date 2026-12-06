@@ -8,7 +8,7 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
-import { FAST_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, planLimits, planName, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, planBudget, planLimits, planName, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -43,6 +43,8 @@ export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, no
   const entry = (plan: PaidPlan) => ({
     id: plan,
     name: planName(plan),
+    /** The one weekly budget its models share (ENG-281): real DeepSeek-token units, and what one token of each model spends from it. */
+    budget: planBudget(plan, config),
     models: planLimits(plan, config).map((limit) => ({
       model: limit.model,
       name: limit.name,

@@ -123,12 +123,16 @@ export function isUpgrade(from: PlanId, to: PlanId): boolean {
 }
 
 /**
- * The plan's line for receipts, emails and the account page, from its limits (`planLimits()`), e.g.
- * "DeepSeek V4.1 Flash ~150M/week + Kimi K3.1 ~1.5M/week (95.5% caching applied). Weekly limits reset Mon 00:00 UTC."
+ * The plan's line for receipts, emails and the account page, from its limits (`planLimits()`).
+ * A standard plan has ONE weekly budget (ENG-281), its DeepSeek allowance, which the models
+ * convert into, so it is never written as a sum: "One weekly budget of ~300M DeepSeek-token
+ * units — DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x (95.5% caching applied). Weekly limits reset
+ * Mon 00:00 UTC." A one-model plan (the Fast line) keeps its single figure.
  */
 export function planDescription(limits: readonly Pick<PlanModelLimit, "name" | "realTokens">[]): string {
-  const models = limits.map((limit) => `${limit.name} ${approxTokens(limit.realTokens)}/week`).join(" + ");
-  return `${models} ${CACHING_LABEL}. Weekly limits reset Mon 00:00 UTC.`;
+  if (limits.length === 1) return `${limits[0]!.name} ${approxTokens(limits[0]!.realTokens)}/week ${CACHING_LABEL}. Weekly limits reset Mon 00:00 UTC.`;
+  const budget = limits[0] ? approxTokens(limits[0].realTokens) : "";
+  return `One weekly budget of ${budget} DeepSeek-token units; the models convert at DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x ${CACHING_LABEL}. Weekly limits reset Mon 00:00 UTC.`;
 }
 
 /** The plan a Stripe Price id is, from the configured prices; undefined for any other price. */

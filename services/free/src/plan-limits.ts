@@ -7,7 +7,7 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { approxTokens, countedFactor, PLAN_MODEL_KEYS, displayName, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { approxTokens, countedFactor, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
 import { weekEnd } from "./week.js";
 
 /** Where the upgrade line points (shown without the scheme). */
@@ -104,7 +104,7 @@ export type PlanDecision =
     }
   | { kind: "refuse"; status: 402; code: "plan_limit" | "provider_limit"; message: string; details: Record<string, unknown> };
 
-export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: number };
+export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: number; planBudgetOn?: boolean };
 
 /** A model's meter on a plan, from this week's counted tokens; undefined when the plan doesn't include it. */
 export function meterFor(plan: PaidPlan, modelId: string, counted: number, config: PlanDecisionConfig): ModelMeter | undefined {
@@ -143,6 +143,15 @@ export function decide(input: {
       details: { reason: "not_in_plan", plan, model: requested, alternative: DEEPSEEK_MODEL, resetsAt: null, ...(upgrade ? { upgradeUrl: UPGRADE_URL, upgradePlan: upgrade } : {}) },
     };
   }
+  // The plan's one weekly budget (plans.ts planBudget): every model spends from it at its rate,
+  // so a person can mix models but never draw every model's whole allowance. Checked first, so
+  // the week ends on the budget's message whatever was drawn last. On unless the owner turns it
+  // off (planBudgetOn).
+  if (config.planBudgetOn !== false && !isFastPlan(plan)) {
+    const budget = planBudget(plan, config);
+    const used = planBudgetUsed(plan, input.counted, config);
+    if (used >= budget.countedUnits) return budgetRefusal(plan, meter, used, budget, now, config, input.fallback);
+  }
   if (meter.counted < meter.limit) return { kind: "serve", model: requested, meter, fellBack: false };
   // Used up: DeepSeek in its place when the person allows it and DeepSeek has room.
   if (input.fallback && requested !== DEEPSEEK_MODEL && input.deepseekAvailable) {
@@ -152,6 +161,43 @@ export function decide(input: {
     }
   }
   return limitRefusal(plan, meter, now, config, input.fallback);
+}
+
+/** The refusal for a plan whose shared weekly budget is spent, with the rates that spend it. */
+export function budgetMessage(usedReal: number, limitReal: number, now: number, upgrade?: { plan: PaidPlan; realTokens: number }): string {
+  const base = `Weekly budget used: ${approxTokens(Math.min(usedReal, limitReal))} of ${approxTokens(limitReal)} DeepSeek-token units. DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x. Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+  return upgrade ? `${base} Upgrade to ${planName(upgrade.plan)} for ${approxTokens(upgrade.realTokens)} units a week: ${UPGRADE_SHOWN}` : base;
+}
+
+export function budgetRefusal(
+  plan: PaidPlan,
+  meter: ModelMeter,
+  usedUnits: number,
+  budget: { realUnits: number; countedUnits: number; rates: Readonly<Record<string, number>> },
+  now: number,
+  config: PlanDecisionConfig,
+  fallback = true,
+): Extract<PlanDecision, { kind: "refuse" }> {
+  const upgrade = upgradeFor(plan, meter.model, config);
+  const usedReal = usedUnits / countedFactor(config.cachedTokenWeight);
+  return {
+    kind: "refuse",
+    status: 402,
+    code: "plan_limit",
+    message: budgetMessage(usedReal, budget.realUnits, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined),
+    details: {
+      plan,
+      model: meter.model,
+      reason: "budget",
+      resetsAt: new Date(weekEnd(now)).toISOString(),
+      retryAfterSeconds: Math.max(1, Math.ceil((weekEnd(now) - now) / 1000)),
+      budgetUsedUnits: Math.round(usedUnits),
+      budgetLimitUnits: budget.countedUnits,
+      rates: budget.rates,
+      fallback,
+      ...(upgrade ? { upgradeUrl: UPGRADE_URL, upgradePlan: upgrade.plan } : {}),
+    },
+  };
 }
 
 /** The 100% refusal for a meter, with the upgrade line when a bigger plan has more of the model. */
