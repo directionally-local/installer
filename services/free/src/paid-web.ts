@@ -49,7 +49,7 @@ import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
-import { approxTokens, countedLimit, planLimits, plansAfter, PLAN_MIX_LABEL, type PlanSettingsConfig } from "./plans.js";
+import { approxTokens, countedLimit, isFastPlan, planLimits, plansAfter, PLAN_MIX_LABEL, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription } from "./stripe.js";
@@ -285,8 +285,10 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const attribution = campaign ? campaignMetadata(campaign) : legacyCampaign ? { campaign: legacyCampaign } : undefined;
   const plan = body.plan;
   const { config } = await runtime(c);
-  // The launch offer: inside its window the coupon goes on the Checkout, no code to type.
-  let coupon = activePromoCoupon(config, c.now());
+  // The launch offer: inside its window the coupon goes on the Checkout, no code to type — on the
+  // Standard plans only. The Fast plans are never discounted: their route costs about 10% of the
+  // price at full use, so 50% off loses money (Sina, 6 Dec).
+  let coupon = isFastPlan(plan) ? undefined : activePromoCoupon(config, c.now());
   // A card trial (trials.ts) while its budget has room: $0 now, and the offer's coupon goes on the
   // Checkout too (shown there, kept for the first paid invoice) and is recorded as promo_eligible
   // so trial end re-applies it if it's gone.

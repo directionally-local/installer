@@ -197,7 +197,7 @@ describe("runtime settings (units)", () => {
       promoStartsAt: Date.UTC(2026, 10, 27),
       promoEndsAt: Date.UTC(2026, 11, 13, 7, 59, 59),
       promoPercentOff: 50,
-      promoLabel: "first month, ends Sat 12 Dec PT",
+      promoLabel: "first month on Standard plans, ends Sat 12 Dec PT",
       cardTrial: true,
       cardTrialTokens: 20_000_000,
       cardTrialDays: 30,
