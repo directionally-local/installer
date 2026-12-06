@@ -126,7 +126,7 @@ import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotic
 import { countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { budgetWarning, isPlanId, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { budgetWarning, isPlanId, planAllowanceText, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -1475,7 +1475,7 @@ export async function subscriptionOffers(c: Ctx, config: FreeConfig): Promise<Su
     name: plan.name,
     priceUsd: plan.priceUsd,
     promoPriceUsd: plan.promoPriceUsd,
-    description: plan.description.replace(/\. Weekly limits reset Mon 00:00 UTC\.$/, ""),
+    description: plan.description.replace(/\. Weekly (?:budget resets|limit resets) Mon 00:00 UTC\.$/, ""),
     checkoutUrl: `${webOrigin(c)}/?plan=${plan.id}`,
   }));
 }
@@ -5270,7 +5270,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
     // The Fast line keeps its own meter's numbers (DeepSeek only); plan_80 still needs its plan for the rate.
-    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan } : undefined;
+    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan, allowances: planAllowanceText(paidPlan, gate.config) } : undefined;
     if (values) {
       const period = budgetWarn !== undefined ? `${weekStart(c.now())}:budget` : `${weekStart(c.now())}:${planServe!.view!.model}`;
       const task = userEmail(c, gate.config, "plan_80", identity.githubId, period, { planWarning: values });

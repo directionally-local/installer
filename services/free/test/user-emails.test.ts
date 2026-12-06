@@ -5,7 +5,7 @@ import { ADMIN_ID, completion, createService, MODEL, NOW, startBrowserFlow, usag
 import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
 import { emailCampaign, FOOTER, renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS } from "../src/user-emails.js";
-import { planBudgetLines, planDescription } from "../src/plan-prices.js";
+import { planAllowanceText, planBudgetLines, planDescription } from "../src/plan-prices.js";
 import { PLAN_DEFAULTS, planLimits } from "../src/plans.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
@@ -79,10 +79,10 @@ describe("emails to users: the copy", () => {
         resets: "monday 10 nov",
         unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
         weeklyReset: { tokens: 10_000_000, fullTokens: 50_000_000, login: "alice" },
-        planWarning: { plan: "starter", share: "80", used: "~50M", limit: "~62M", left: "~12M" },
-        planWelcome: { plan: "dl.new Starter", limits: "- DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)", bonus: "", promo: " Your first month was 50% off. It renews at $7/mo." },
+        planWarning: { plan: "starter", share: "80", used: "~50M", limit: "~62M", left: "~12M", allowances: "62M DeepSeek, or 100M Hy4, or 20M GLM a week" },
+        planWelcome: { plan: "dl.new Starter", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", bonus: "", promo: " Your first month was 50% off. It renews at $7/mo." },
         planReset: { tokens: "~62M", plan: "dl.new Starter", models: "- DeepSeek V4.1 Flash", cachedpct: "2%", sessions: "3", failovers: "0" },
-        trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "- DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" },
+        trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" },
         tips: { planline: "your free plan has 10M tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week." },
       });
       assert.match(rendered.body, /\n\ndon't want these\? https:\/\/free\.directionallylocal\.com\/email\/stop\?u=1&t=x\n$/);
@@ -96,33 +96,39 @@ describe("emails to users: the copy", () => {
     assert.doesNotMatch(source, /[—–]/);
   });
 
-  it("says one weekly budget and its rates, never a per-model weekly limit (ENG-281)", () => {
+  it("writes each plan's allowances the way dl.new/pricing does, never a per-model weekly limit (ENG-281, ENG-315)", () => {
     const config = { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 };
+    const target = {
+      starter: "62M DeepSeek, or 100M Hy4, or 20M GLM a week",
+      plus: "300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top",
+      max: "1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top",
+    } as const;
     const warning = (plan: "starter" | "plus" | "max") =>
       renderUserEmail("plan_80", {
         resets: "monday 10 nov",
         unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
-        planWarning: { plan, share: "80", used: "~240M", limit: "~300M", left: "~60M" },
+        planWarning: { plan, share: "80", used: "~240M", limit: "~300M", left: "~60M", allowances: planAllowanceText(plan, config) },
       });
-    const strings = (plan: "starter" | "plus" | "max") => [
+    const surfaces = (plan: "starter" | "plus" | "max") => [
       planDescription(planLimits(plan, config)),
       planBudgetLines(plan, config),
       tipsPlanLine(plan, { ...config, freePlanWeeklyRealTokens: 10_000_000 }),
-      warning(plan).subject,
       warning(plan).body,
     ];
+    const strings = (plan: "starter" | "plus" | "max") => [...surfaces(plan), warning(plan).subject];
     for (const plan of ["starter", "plus", "max"] as const) {
+      // The exact sentence dl.new/pricing writes appears in every surface.
+      for (const text of surfaces(plan)) assert.ok(text.includes(target[plan]), `${plan}: ${text}`);
       const joined = strings(plan).join("\n");
-      assert.match(joined, /week(ly)? budget/i, `${plan}: names the budget`);
+      assert.doesNotMatch(joined, /DeepSeek-token units|\d(\.\d)?x\b/, `${plan} still uses the old units or rates: ${joined}`);
       assert.doesNotMatch(joined, /weekly limit/i, `${plan} still says "<model> weekly limit": ${joined}`);
       // Additive caps read "…/week + …" or a model list summed with "+": none may.
       assert.doesNotMatch(joined, /\/week\s*\+/i, `${plan} still adds per-model caps: ${joined}`);
-      assert.match(strings(plan)[0]!, /DeepSeek 1x/, `${plan}: the budget line carries the rates`);
     }
-    // Plus and Max include Kimi as its own weekly allowance on top of the budget, never at a
-    // budget rate (ENG-310); Starter has no Kimi, so its copy never names one.
+    // Plus and Max include Kimi as its own weekly allowance on top, never at a budget rate
+    // (ENG-310); Starter has no Kimi, so its copy never names one.
     for (const plan of ["plus", "max"] as const) {
-      assert.match(strings(plan).join("\n"), /Kimi K3\.1 ~(1\.5|4)M(\/week| a week),? on top of the budget/i);
+      assert.match(strings(plan).join("\n"), /plus (1\.5|4)M Kimi on top/i);
       assert.doesNotMatch(strings(plan).join("\n"), /Kimi( K3\.1)? \d+(\.\d+)?x/i);
     }
     assert.doesNotMatch(strings("starter").join("\n"), /kimi/i);
@@ -387,7 +393,7 @@ describe("emails to users: link tracking", () => {
   const values = {
     resets: "monday 10 nov",
     unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
-    planWelcome: { plan: "dl.new Starter", limits: "- DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)", bonus: "", promo: "" },
+    planWelcome: { plan: "dl.new Starter", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", bonus: "", promo: "" },
   };
 
   it("tags every dl.new link with utm_source=email and utm_campaign=<kind>, and quotes one inside a curl command", () => {
