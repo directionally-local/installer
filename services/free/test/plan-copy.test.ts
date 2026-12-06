@@ -107,7 +107,7 @@ describe("plan copy: the budget models share one budget, Kimi is on top (ENG-315
       });
       assert.equal(decision.kind, "refuse", plan);
       const message = decision.kind === "refuse" ? decision.message : "";
-      assert.match(message, /Weekly budget used: [^.]* of [^.]* DeepSeek \(95\.5% caching applied\)/, `${plan}: ${message}`);
+      assert.ok(message.includes(`Weekly budget used: 100%. ${SENTENCES[plan]}.`), `${plan}: ${message}`);
       assert.doesNotMatch(message, OLD_COPY, `${plan}: ${message}`);
     }
   });

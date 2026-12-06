@@ -8,7 +8,7 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
-import { FAST_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, planBudget, planLimits, planName, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -55,8 +55,8 @@ export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, no
     return {
       id: plan,
       name: planName(plan),
-      /** The one weekly budget DeepSeek, Hy4 and GLM share (ENG-281): real tokens, and what one token of each spends from it (no Kimi, ENG-310). */
-      budget,
+      /** The one weekly budget DeepSeek, Hy4 and GLM share (ENG-281): real tokens, and what one token of each spends from it (no Kimi, ENG-310). Rates are display-rounded (ENG-334). */
+      budget: { ...budget, rates: Object.fromEntries(Object.entries(budget.rates).map(([key, rate]) => [key, rateDisplay(rate)])) },
       models: planLimits(plan, config).map((limit) => ({
         model: limit.model,
         name: limit.name,

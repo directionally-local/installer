@@ -9,7 +9,7 @@
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
 import { allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
 import { weekEnd } from "./week.js";
-import { CACHING_LABEL, planAllowanceText } from "./plan-prices.js";
+import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
 /** Where the upgrade line points (shown without the scheme). */
 export const UPGRADE_URL = "https://dl.new/upgrade";
@@ -189,10 +189,10 @@ export function decide(input: {
  * allowances come from planAllowanceText(plan, config) - the same words as dl.new/pricing and
  * every other surface - so the message names only the models this plan includes.
  */
-export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: PaidPlan, config: PlanDecisionConfig, upgrade?: { plan: PaidPlan; realTokens: number }): string {
-  const used = limitReal - Math.min(usedReal, limitReal) < 1 ? limitReal : Math.min(usedReal, limitReal);
-  const base = `Weekly budget used: ${allowanceTokens(used)} of ${allowanceTokens(limitReal)} DeepSeek ${CACHING_LABEL}. ${planAllowanceText(plan, config)}. Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
-  return upgrade ? `${base} Upgrade to ${planName(upgrade.plan)} for ${allowanceTokens(upgrade.realTokens)} DeepSeek a week: ${UPGRADE_SHOWN}` : base;
+export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: PaidPlan, config: PlanDecisionConfig, upgrade?: { plan: PaidPlan; realTokens: number; model: string }): string {
+  const share = limitReal > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / limitReal) * 100))) : 100;
+  const base = `Weekly budget used: ${share}%. ${planAllowanceText(plan, config)}. Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+  return upgrade ? `${base} Upgrade to ${planName(upgrade.plan)} for ${allowanceTokens(upgrade.realTokens)} ${rateName(upgrade.model)} a week: ${UPGRADE_SHOWN}` : base;
 }
 
 export function budgetRefusal(
@@ -210,7 +210,7 @@ export function budgetRefusal(
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: budgetMessage(usedReal, budget.realUnits, now, plan, config, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined),
+    message: budgetMessage(usedReal, budget.realUnits, now, plan, config, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens, model: meter.model } : undefined),
     details: {
       plan,
       model: meter.model,
@@ -219,7 +219,7 @@ export function budgetRefusal(
       retryAfterSeconds: Math.max(1, Math.ceil((weekEnd(now) - now) / 1000)),
       budgetUsedUnits: Math.round(usedUnits),
       budgetLimitUnits: budget.countedUnits,
-      rates: budget.rates,
+      rates: Object.fromEntries(Object.entries(budget.rates).map(([key, rate]) => [key, rateDisplay(rate)])),
       fallback,
       ...(upgrade ? { upgradeUrl: UPGRADE_URL, upgradePlan: upgrade.plan } : {}),
     },
