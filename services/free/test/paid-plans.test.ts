@@ -394,27 +394,27 @@ describe("paid plans: through the API", () => {
         [
           "starter",
           [
-            "DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)",
-            "Hy4 Flash ~100M/week (95.5% caching applied)",
-            "GLM 5.3 Flash ~20M/week (95.5% caching applied)",
+            "DeepSeek V4.1 Flash draws at 1x from one weekly budget of ~62M DeepSeek-token units (95.5% caching applied)",
+            "Hy4 Flash draws at 0.6x from one weekly budget of ~62M DeepSeek-token units (95.5% caching applied)",
+            "GLM 5.3 Flash draws at 3x from one weekly budget of ~62M DeepSeek-token units (95.5% caching applied)",
           ],
         ],
         [
           "plus",
           [
-            "DeepSeek V4.1 Flash ~300M/week (95.5% caching applied)",
-            "Kimi K3.1 ~15M/week (95.5% caching applied)",
-            "Hy4 Flash ~450M/week (95.5% caching applied)",
-            "GLM 5.3 Flash ~90M/week (95.5% caching applied)",
+            "DeepSeek V4.1 Flash draws at 1x from one weekly budget of ~300M DeepSeek-token units (95.5% caching applied)",
+            "Kimi K3.1 draws at 20x from one weekly budget of ~300M DeepSeek-token units (95.5% caching applied)",
+            "Hy4 Flash draws at 0.6x from one weekly budget of ~300M DeepSeek-token units (95.5% caching applied)",
+            "GLM 5.3 Flash draws at 3x from one weekly budget of ~300M DeepSeek-token units (95.5% caching applied)",
           ],
         ],
         [
           "max",
           [
-            "DeepSeek V4.1 Flash ~1B/week (95.5% caching applied)",
-            "Kimi K3.1 ~50M/week (95.5% caching applied)",
-            "Hy4 Flash ~1.5B/week (95.5% caching applied)",
-            "GLM 5.3 Flash ~300M/week (95.5% caching applied)",
+            "DeepSeek V4.1 Flash draws at 1x from one weekly budget of ~1B DeepSeek-token units (95.5% caching applied)",
+            "Kimi K3.1 draws at 20x from one weekly budget of ~1B DeepSeek-token units (95.5% caching applied)",
+            "Hy4 Flash draws at 0.6x from one weekly budget of ~1B DeepSeek-token units (95.5% caching applied)",
+            "GLM 5.3 Flash draws at 3x from one weekly budget of ~1B DeepSeek-token units (95.5% caching applied)",
           ],
         ],
       ],
