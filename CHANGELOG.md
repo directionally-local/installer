@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.72.1](https://github.com/directionally-local/installer/compare/v0.72.0...v0.72.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **laptop:** Hy4 and GLM in Claude Code's model picker (ENG-294) ([#646](https://github.com/directionally-local/installer/issues/646)) ([aedccd6](https://github.com/directionally-local/installer/commit/aedccd6baa5d9f43c126a549aac8b574a6e6e5a1))
+
 ## [0.72.0](https://github.com/directionally-local/installer/compare/v0.71.0...v0.72.0) (2026-12-06)
 
 
