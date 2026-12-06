@@ -126,7 +126,7 @@ import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotic
 import { countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { isPlanId, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { budgetWarning, isPlanId, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -5252,15 +5252,31 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     await attempt(serving.model, serving.provider, reservation, retries),
     { model: serving.model.id, provider: serving.provider, messages: Array.isArray(body.messages) ? body.messages.length : 0, repair: historyRepair },
   );
-  // A paid plan's notices: its fallback's, and the 80% warning once per model per week (also by email).
+  // A paid plan's notices: its fallback's, and the 80% warning once a week (also by email). A
+  // standard plan warns on its one weekly budget ONLY (ENG-281): its per-model caps are safety
+  // nets that bind below the budget (Plus Hy4 450M, GLM 90M, both under budget/rate), so a
+  // per-model warning would fire early and report a cap as if it were the budget. The Fast line,
+  // DeepSeek only, keeps its own meter's warning.
   const notices = [...(planServe?.notices ?? [])];
-  const warning = planServe ? dueWarning(planServe) : undefined;
-  if (warning && planServe?.view && answered.status === 200 && (await person.claimPlanNotice(`warn:${planServe.view.model}`, c.now()))) {
+  const budgetOn = gate.config.planBudgetOn !== false;
+  const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
+  let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
+  if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
+    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config);
+  }
+  const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
+  const warning = budgetWarn ? budgetWarn.text : dueWarn;
+  const warnKey = budgetWarn !== undefined ? "warn:budget" : dueWarn !== undefined && planServe?.view ? `warn:${planServe.view.model}` : undefined;
+  if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
-    const values = warningEmailValues(planServe.view);
-    const task = userEmail(c, gate.config, "plan_80", identity.githubId, `${weekStart(c.now())}:${planServe.view.model}`, { planWarning: values });
-    if (c.background) c.background(task);
-    else await task;
+    // The Fast line keeps its own meter's numbers (DeepSeek only); plan_80 still needs its plan for the rate.
+    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan } : undefined;
+    if (values) {
+      const period = budgetWarn !== undefined ? `${weekStart(c.now())}:budget` : `${weekStart(c.now())}:${planServe!.view!.model}`;
+      const task = userEmail(c, gate.config, "plan_80", identity.githubId, period, { planWarning: values });
+      if (c.background) c.background(task);
+      else await task;
+    }
   }
   // A trial's 80% notice, once per trial (and, for a card trial, the trial_card_80 email).
   if (trialMeter && answered.status === 200 && trialMeter.counted >= trialMeter.limit * TRIAL_WARN_SHARE && trialMeter.counted < trialMeter.limit && (await person.claimTrialWarning())) {

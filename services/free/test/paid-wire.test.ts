@@ -80,7 +80,7 @@ describe("parts A and B: one plan", () => {
     assert.equal(me.limits[0].state, "ok");
     assert.equal(me.gpt6Bonus, null, "the bonus is off by default");
     assert.match(me.plan.description, /^One weekly budget of ~300M DeepSeek-token units/);
-    assert.match(me.plan.description, /\(95\.5% caching applied\)\. Weekly limits reset Mon 00:00 UTC\.$/);
+    assert.match(me.plan.description, /\(95\.5% caching applied\)\. Weekly budget resets Mon 00:00 UTC\.$/);
     const week = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(week.plan, "plus");
     assert.deepEqual(week.models.map((model: any) => [model.model, model.limit?.tokensPerWeek]), [
@@ -112,7 +112,7 @@ describe("parts A and B: one plan", () => {
     assert.equal(body.plans[0].models[0].tokensPerWeek, 70_000_000);
     assert.equal(body.plans[0].models[0].text, "DeepSeek V4.1 Flash ~70M/week (95.5% caching applied)");
     assert.match(body.plans[0].description, /^One weekly budget of ~70M DeepSeek-token units/);
-    assert.match(body.plans[0].description, /\(95\.5% caching applied\)\. Weekly limits reset Mon 00:00 UTC\.$/);
+    assert.match(body.plans[0].description, /\(95\.5% caching applied\)\. Weekly budget resets Mon 00:00 UTC\.$/);
     assert.equal(body.plans[2].models.length, 4);
     assert.equal(body.caching.realToCounted, 0.0641);
     assert.equal(body.gpt6Bonus.enabled, false);
@@ -344,8 +344,8 @@ describe("the Monday email to paying accounts (plan_reset)", () => {
     assert.equal(sent[0]!.subject, "Your ~62M tokens reset.");
     const text = sent[0]!.text;
     for (const part of [
-      "your dl.new Starter limits are back to full.",
-      "- DeepSeek V4.1 Flash, weekly limit ~62M (95.5% caching applied): 2M tokens, 95.5% cached",
+      "your dl.new Starter weekly budget is back to full.",
+      "- DeepSeek V4.1 Flash, cap ~62M (95.5% caching applied): 2M tokens, 95.5% cached",
       "  counted: 1,910,000 cached x 2% = 38,200, + 90,000 fresh + 14,000 output = 142,200 of 3,974,200",
       "counted tokens: cached input x 2%, fresh input x 100%, output x 100%.",
       "sessions: 2",
@@ -379,7 +379,7 @@ describe("the Monday email to paying accounts (plan_reset)", () => {
     assert.equal(values.tokens, "~300M");
     assert.equal(
       values.models,
-      "- DeepSeek V4.1 Flash, weekly limit ~300M (95.5% caching applied): not used last week\n- Kimi K3.1, weekly limit ~15M (95.5% caching applied): not used last week\n- Hy4 Flash, weekly limit ~450M (95.5% caching applied): not used last week\n- GLM 5.3 Flash, weekly limit ~90M (95.5% caching applied): not used last week",
+      "- DeepSeek V4.1 Flash, cap ~300M (95.5% caching applied): not used last week\n- Kimi K3.1, cap ~15M (95.5% caching applied): not used last week\n- Hy4 Flash, cap ~450M (95.5% caching applied): not used last week\n- GLM 5.3 Flash, cap ~90M (95.5% caching applied): not used last week",
     );
   });
 });

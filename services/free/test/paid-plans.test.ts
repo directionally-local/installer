@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MODEL, NOW, openaiResponse, responsesUsage, sse, usage, type OpenRouterHandler, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
-import { approxTokens, countedFactor, countedLimit, planCost, planLimits, PLAN_DEFAULTS, usdPerMillionReal } from "../src/plans.js";
+import { approxTokens, countedFactor, countedLimit, planCost, planLimitFor, planLimits, PLAN_DEFAULTS, usdPerMillionReal } from "../src/plans.js";
 import { creditPrices, modelById } from "../src/models.js";
 import { decide, fallbackNotice, limitMessage, timeLeft, warningFor, withNotices } from "../src/plan-limits.js";
 import { bonusBlock, canGrantOneMore, measuredRunRate, projectedSpend, weeksLeft, BONUS_ENDS_AT } from "../src/gpt6-bonus.js";
@@ -121,6 +121,11 @@ describe("paid plans: the numbers", () => {
       limitMessage("DeepSeek V4.1 Flash", NOW, { plan: "plus", realTokens: 300_000_000 }),
       "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for ~300M/week: dl.new/upgrade",
     );
+    // On a standard plan's one budget a model cap is a safety net, not a weekly limit of its own.
+    assert.equal(
+      limitMessage("Hy4 Flash", NOW, undefined, true),
+      "Hy4 Flash safety cap reached for this week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h). Your other models draw on the same weekly budget.",
+    );
     const warning = warningFor({ model: MODEL, name: "DeepSeek V4.1 Flash", counted: 3_200_000, limit: 3_974_200, realLimit: 62_000_000 });
     assert.equal(warning, "DeepSeek V4.1 Flash: 80% used (~49.9M of ~62M at 95.5% caching). ~12.1M left until Mon 00:00 UTC.");
     assert.equal(warningFor({ model: MODEL, name: "x", counted: 3_000_000, limit: 3_974_200, realLimit: 62_000_000 }), undefined);
@@ -136,7 +141,7 @@ describe("paid plans: the numbers", () => {
     const fell = decide({ ...tightBase, requested: KIMI, counted: { [KIMI]: 96_150 } });
     assert.deepEqual(fell.kind === "serve" && [fell.model, fell.fellBack, fell.fallbackNotice], [MODEL, true, "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash."]);
     const off = decide({ ...tightBase, fallback: false, requested: KIMI, counted: { [KIMI]: 96_150 } });
-    assert.equal(off.kind === "refuse" && off.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Max for ~50M/week: dl.new/upgrade");
+    assert.equal(off.kind === "refuse" && off.message, "Kimi K3.1 safety cap reached for this week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h). Your other models draw on the same weekly budget. Upgrade to Max for ~50M/week: dl.new/upgrade");
     // One budget: DeepSeek at its whole allowance plus any Kimi is over the week (ENG-281).
     const both = decide({ ...base, requested: KIMI, counted: { [KIMI]: 961_500 } });
     assert.equal(both.kind === "refuse" && both.code, "plan_limit");
@@ -251,7 +256,7 @@ describe("paid plans: through the API", () => {
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
-    assert.equal(error.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Max for ~50M/week: dl.new/upgrade");
+    assert.equal(error.message, "Kimi K3.1 safety cap reached for this week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h). Your other models draw on the same weekly budget. Upgrade to Max for ~50M/week: dl.new/upgrade");
     assert.equal(error.fallback, false);
     assert.equal(service.calls.luminal.length, 0);
   });
@@ -273,7 +278,7 @@ describe("paid plans: through the API", () => {
     assert.match(translated, /"text_delta","text":"\[dl\.new\] Kimi K3\.1 used up/);
   });
 
-  it("warns once per model per week at 80%, in the answer and by email", async () => {
+  it("warns once a week at 80% of the one budget, in the answer and by email", async () => {
     const { service, token } = await world({ RESEND_API_KEY: "re_test" });
     await service.directory().setEmail(100, "alice@example.com", false, NOW);
     await subscribe(service, "starter");
@@ -282,16 +287,35 @@ describe("paid plans: through the API", () => {
     assert.equal(first.headers.get("x-dl-notice"), null, "0% when it was reserved");
     service.setLuminal(() => completion(luminalUsage(100, 10)));
     const second = await chat(service, token, MODEL);
-    assert.equal(await contentOf(second), "[dl.new] DeepSeek V4.1 Flash: 83% used (~51.5M of ~62M at 95.5% caching). ~10.5M left until Mon 00:00 UTC.\n\nhi");
+    assert.equal(await contentOf(second), "[dl.new] Weekly budget: 83% used (~51.5M of ~62M at 95.5% caching). ~10.5M left until Mon 00:00 UTC. Any mix: DeepSeek 1x, Hy4 0.6x, GLM 3x.\n\nhi");
     await service.settle();
     const third = await chat(service, token, MODEL);
     assert.equal(await contentOf(third), "hi", "once a week");
     const rows = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as any).db.prepare("SELECT kind, period, status FROM user_emails").all();
     assert.deepEqual(rows.map((r: any) => r.kind).sort(), ["plan_80", "welcome"], JSON.stringify(rows));
-    const sent = service.calls.resend.filter((call) => String(call.body.subject).includes("of this week used"));
+    const sent = service.calls.resend.filter((call) => String(call.body.subject).includes("of this week's budget used"));
     assert.equal(sent.length, 1);
-    assert.equal(sent[0]!.body.subject, "DeepSeek V4.1 Flash: 83% of this week used");
-    assert.match(String(sent[0]!.body.text), /DeepSeek V4\.1 Flash: 83% used \(~51\.5M of ~62M at 95\.5% caching\)\. ~10\.5M left until mon 00:00 utc\./);
+    assert.equal(sent[0]!.body.subject, "83% of this week's budget used");
+    assert.match(String(sent[0]!.body.text), /you've used 83% of this week's budget \(~51\.5M of ~62M at 95\.5% caching\)\. ~10\.5M left until mon 00:00 utc\./);
+    assert.match(String(sent[0]!.body.text), /spent at these rates: DeepSeek 1x, Hy4 0\.6x, GLM 3x\./);
+  });
+
+  it("does not warn on a model's safety cap under the one budget: Hy4-only at 80% of its cap", async () => {
+    const { service, token } = await world({ RESEND_API_KEY: "re_test", DEEPINFRA_API_KEY: "di_test", DEEPINFRA_STATUS: "on" });
+    await service.directory().setEmail(100, "alice@example.com", false, NOW);
+    await subscribe(service, "plus");
+    const hy4Cap = planLimitFor("plus", HY4, config())!;
+    // 80% of the Hy4 cap. At Hy4's 0.6 rate that is 72% of the 300M budget, so the budget is not due.
+    service.setDeepInfra(() => completion(luminalUsage(Math.floor(hy4Cap.countedTokens * 0.8), 10)));
+    const first = await chat(service, token, HY4);
+    assert.equal(first.status, 200);
+    service.setDeepInfra(() => completion(luminalUsage(100, 10)));
+    const second = await chat(service, token, HY4);
+    assert.equal(second.status, 200);
+    assert.equal(second.headers.get("x-dl-notice"), null, "a cap below the budget is not a budget warning");
+    await service.settle();
+    const rows = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as any).db.prepare("SELECT kind FROM user_emails").all();
+    assert.equal(rows.some((r: any) => r.kind === "plan_80"), false, JSON.stringify(rows));
   });
 
   it("keeps dl Pro's old rules while paidPlans is off", async () => {
@@ -483,7 +507,7 @@ describe("the GPT-6 launch bonus: through the API", () => {
     assert.equal(refused.status, 402, JSON.stringify(error));
     assert.equal(error.code, "plan_limit");
     assert.equal(error.model, MODEL);
-    assert.match(error.message, /^DeepSeek V4\.1 Flash weekly limit reached/);
+    assert.match(error.message, /^DeepSeek V4\.1 Flash safety cap reached/);
   });
 
   it("refuses Sol to tool keys and to non-paying accounts, and Astra to everyone", async () => {

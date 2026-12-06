@@ -39,7 +39,7 @@ describe("accounts: ids and keys", () => {
   it("converts real tokens to counted at the cached weight (0.0641 at 0.02)", () => {
     assert.equal(Math.round(realToCounted(0.02) * 10_000) / 10_000, 0.0641);
     assert.equal(countedTokens(62_000_000, 0.02), 3_974_200);
-    assert.equal(planDescription(planLimits("plus", { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 })), "One weekly budget of ~300M DeepSeek-token units; the models convert at DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x (95.5% caching applied). Weekly limits reset Mon 00:00 UTC.");
+    assert.equal(planDescription(planLimits("plus", { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 })), "One weekly budget of ~300M DeepSeek-token units, any mix: DeepSeek 1x, Kimi 20x, Hy4 0.6x, GLM 3x (95.5% caching applied). Weekly budget resets Mon 00:00 UTC.");
   });
 });
 

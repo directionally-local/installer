@@ -48,8 +48,8 @@ import { accountIdOf, emailHint, isPaidAccountNumber, keyHint, parseAccountId, t
 import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
-import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
-import { approxTokens, countedLimit, isFastPlan, planLimits, plansAfter, PLAN_MIX_LABEL, type PlanSettingsConfig } from "./plans.js";
+import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { countedLimit, isFastPlan, planLimits, plansAfter, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription } from "./stripe.js";
@@ -678,9 +678,8 @@ export function welcomeValues(plan: PlanId, config: PlanSettingsConfig & { cache
     /** " Your first month was 50% off. It renews at $7/mo." when the first payment had the launch offer, else "". */
     promo: welcomePromoLine(plan, promoPercentOff),
     plan: PLANS[plan].name,
-    limits: planLimits(plan, config)
-      .map((limit) => `- ${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`)
-      .join("\n"),
+    // ENG-281: one weekly budget and the models' rates, never a sum of per-model allowances.
+    limits: planBudgetLines(plan, config),
     bonus: bonus ? `\nplus ${BONUS_LINE}, launch bonus through 31 Jan 2027.\n` : "",
   };
 }
