@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { downloadCount, MARKETING_SITE, RELEASES, respond, route, sendCount, TELEMETRY_URL, type BundleStore } from "./handler.js";
 
 const script = await readFile(new URL("../install.sh", import.meta.url), "utf8");
-const get = (url: string, headers: Record<string, string> = { Accept: "*/*" }) => respond(new Request(url, { headers }), script);
+const powershell = await readFile(new URL("../install.ps1", import.meta.url), "utf8");
+const get = (url: string, headers: Record<string, string> = { Accept: "*/*" }) => respond(new Request(url, { headers }), script, powershell);
 
 describe("directionallylocal.run", () => {
   it("serves install.sh to curl at the bare domain and /install.sh", async () => {
@@ -21,7 +22,7 @@ describe("directionallylocal.run", () => {
     const response = get("https://directionallylocal.run/", { Accept: "text/html,application/xhtml+xml" });
     assert.equal(response.status, 302);
     assert.equal(response.headers.get("location"), MARKETING_SITE);
-    for (const r of [response, get("https://directionallylocal.run/"), get("https://directionallylocal.run/x"), get("https://directionallylocal.run/install.sh", { Accept: "text/html" })]) {
+    for (const r of [response, get("https://directionallylocal.run/"), get("https://directionallylocal.run/x"), get("https://directionallylocal.run/install.sh", { Accept: "text/html" }), get("https://directionallylocal.run/install.ps1", { Accept: "text/html" })]) {
       assert.equal(r.headers.get("set-cookie"), null);
     }
   });
@@ -34,12 +35,32 @@ describe("directionallylocal.run", () => {
     assert.equal(await response.text(), script);
   });
 
+  it("serves install.ps1 for PowerShell's `irm … | iex`, as plain text", async () => {
+    const response = get("https://directionallylocal.run/install.ps1");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "text/plain; charset=utf-8", "irm runs the body, so it must not be served as HTML");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(response.headers.get("cache-control"), "public, max-age=300");
+    assert.equal(response.headers.get("set-cookie"), null);
+    const body = await response.text();
+    assert.equal(body, powershell);
+    assert.match(body, /npm install -g directionallylocal/);
+    // A browser at /install.ps1 gets the same text, to read before running it.
+    const browser = get("https://directionallylocal.run/install.ps1", { Accept: "text/html,application/xhtml+xml" });
+    assert.equal(browser.status, 200);
+    assert.equal(await browser.text(), powershell);
+    // HEAD has the headers and no body.
+    const head = respond(new Request("https://directionallylocal.run/install.ps1", { method: "HEAD" }), script, powershell);
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+  });
+
   it("upgrades plain HTTP and serves nothing else", () => {
     const insecure = get("http://directionallylocal.run/");
     assert.equal(insecure.status, 308);
     assert.equal(insecure.headers.get("location"), "https://directionallylocal.run/");
     assert.equal(get("https://directionallylocal.run/admin").status, 404);
-    assert.equal(respond(new Request("https://directionallylocal.run/", { method: "POST" }), script).status, 405);
+    assert.equal(respond(new Request("https://directionallylocal.run/", { method: "POST" }), script, powershell).status, 405);
   });
 });
 
@@ -48,6 +69,8 @@ describe("directionallylocal.run download counts", () => {
     assert.deepEqual(downloadCount(new Request("https://directionallylocal.run/", { headers: { "User-Agent": "curl/8.5.0" } }), new Response("x")), { route: "run", client: "curl" });
     assert.deepEqual(downloadCount(new Request("https://directionallylocal.run/install.sh", { headers: { "User-Agent": "Wget/1.21.4" } }), new Response("x")), { route: "run", client: "wget" });
     assert.deepEqual(downloadCount(new Request("https://directionallylocal.run/", { headers: { "User-Agent": "Mozilla/5.0 secret" } }), new Response("x")), { route: "run", client: "other" });
+    // PowerShell's `irm` sends a Mozilla-shaped user agent: counted as other.
+    assert.deepEqual(downloadCount(new Request("https://directionallylocal.run/install.ps1", { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; en-US) WindowsPowerShell/5.1.22621" } }), respond(new Request("https://directionallylocal.run/install.ps1"), script, powershell)), { route: "run", client: "other" });
   });
 
   it("doesn't count redirects, 404s, HEAD, or dl.new's own fetch (?via=)", () => {
@@ -55,12 +78,13 @@ describe("directionallylocal.run download counts", () => {
     for (const request of [
       new Request("https://directionallylocal.run/", { headers: { ...curl, Accept: "text/html" } }),
       new Request("https://directionallylocal.run/install.sh", { headers: { "User-Agent": "Mozilla/5.0", Accept: "text/html" } }),
+      new Request("https://directionallylocal.run/install.ps1", { headers: { "User-Agent": "Mozilla/5.0", Accept: "text/html" } }),
       new Request("http://directionallylocal.run/", { headers: curl }),
       new Request("https://directionallylocal.run/x", { headers: curl }),
       new Request("https://directionallylocal.run/", { method: "HEAD", headers: curl }),
       new Request("https://directionallylocal.run/?via=home", { headers: curl }),
     ]) {
-      assert.equal(downloadCount(request, respond(request, script)), undefined, request.url);
+      assert.equal(downloadCount(request, respond(request, script, powershell)), undefined, request.url);
     }
   });
 
@@ -106,7 +130,7 @@ describe("directionallylocal.run download counts", () => {
 });
 
 describe("directionallylocal.run/dl/: dl's prebuilt bundles", () => {
-  const fetchBundle = (path: string, store?: BundleStore, method = "GET") => route(new Request(`https://directionallylocal.run${path}`, { method, headers: { Accept: "*/*" } }), script, store);
+  const fetchBundle = (path: string, store?: BundleStore, method = "GET") => route(new Request(`https://directionallylocal.run${path}`, { method, headers: { Accept: "*/*" } }), script, powershell, store);
 
   it("redirects to the GitHub release's assets while no bucket is bound", async () => {
     const list = await fetchBundle("/dl/latest/dl-bundles.txt");
