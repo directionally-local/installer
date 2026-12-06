@@ -110,7 +110,7 @@ describe("parts A and B: one plan", () => {
     const body = (await (await service.request("GET", "/web/plans", { headers: DL })).json()) as any;
     assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd]), [["starter", 7], ["plus", 20], ["max", 60]]);
     assert.equal(body.plans[0].models[0].tokensPerWeek, 70_000_000);
-    assert.equal(body.plans[0].models[0].text, "DeepSeek V4.1 Flash ~70M/week (95.5% caching applied)");
+    assert.equal(body.plans[0].models[0].text, "DeepSeek V4.1 Flash draws at 1x from one weekly budget of ~70M DeepSeek-token units (95.5% caching applied)");
     assert.match(body.plans[0].description, /^One weekly budget of ~70M DeepSeek-token units/);
     assert.match(body.plans[0].description, /\(95\.5% caching applied\)\. Weekly budget resets Mon 00:00 UTC\.$/);
     assert.equal(body.plans[2].models.length, 4);
