@@ -48,8 +48,8 @@ import { accountIdOf, emailHint, isPaidAccountNumber, keyHint, parseAccountId, t
 import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
-import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
-import { countedLimit, isFastPlan, planLimits, planName, plansAfter, type PlanSettingsConfig } from "./plans.js";
+import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { countedLimit, isFastPlan, isPlanOnSale, planLimits, planName, plansAfter, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription } from "./stripe.js";
@@ -225,7 +225,7 @@ async function webPlans(c: Ctx): Promise<Response> {
       catalog,
       // Standard Checkout must work on its own; a missing Fast price only disables the Fast cards.
       available: billingOn(c) && STANDARD_PLAN_IDS.every((plan) => planPrice(c, plan) !== undefined),
-      fastAvailable: billingOn(c) && FAST_PLAN_IDS.every((plan) => planPrice(c, plan) !== undefined),
+      fastAvailable: billingOn(c) && FAST_PLAN_IDS_ON_SALE.every((plan) => planPrice(c, plan) !== undefined),
       promo: promoView(config, c.now()),
     }),
     trials: trialsOffer(config, budgets),
@@ -276,6 +276,9 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   if (retry !== undefined) return rateLimited(retry);
   const body = (await readJson(c)) ?? {};
   if (!isPlanId(body.plan)) return apiError(400, "invalid_plan", 'Send {plan: "starter" | "plus" | "max"}.');
+  // fast20 is retired for new buyers (ENG-346): its existing subscribers keep their plan, but a
+  // new Checkout for it is refused. The rest of the Fast line is sold.
+  if (!isPlanOnSale(body.plan)) return apiError(400, "plan_retired", `${PLANS[body.plan].name} is no longer sold. Pick Ultra Fast $60, $129 or $500 at dl.new.`);
   const price = planPrice(c, body.plan);
   if (!billingOn(c) || !price) return billingUnavailable();
   const site = webOrigin(c);
@@ -1220,7 +1223,7 @@ async function accountView(c: Ctx, accountNumber: number) {
     // grant, for the usage card's claim button (the claim URL itself is never in an answer).
     notice: noticeRow ? { text: noticeRow.text, expiresAt: new Date(noticeRow.expires_at).toISOString(), grantTokens: noticeRow.grant_tokens } : null,
     // Upgrades stay on the account's own line (standard or Fast); no plan at all shows every plan.
-    upgrade: (tier === null ? PLAN_IDS : plansAfter(tier)).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd })),
+    upgrade: (tier === null ? PLAN_IDS.filter((id) => isPlanOnSale(id)) : plansAfter(tier)).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd })),
   };
 }
 
