@@ -1,4 +1,3 @@
-import { platform } from "node:os";
 import { claudeSettingsRefusal } from "./claude-settings.js";
 import { launchHarness, onPath, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
@@ -88,8 +87,8 @@ export interface ClaudeDeps extends Omit<LaunchDeps, "find"> {
 const BINARIES = { posix: ["claude"], win32: ["claude.exe", "claude.cmd", "claude"] };
 
 /** `claude` on PATH, or undefined. */
-export async function claudeOnPath(env: Env = process.env): Promise<string | undefined> {
-  return onPath(platform() === "win32" ? BINARIES.win32 : BINARIES.posix, env);
+export async function claudeOnPath(env: Env = process.env, platform: NodeJS.Platform = process.platform): Promise<string | undefined> {
+  return onPath(platform === "win32" ? BINARIES.win32 : BINARIES.posix, env, platform);
 }
 
 /**
