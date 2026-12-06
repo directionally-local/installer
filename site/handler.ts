@@ -1,10 +1,11 @@
 /**
  * directionallylocal.run: the install script at the bare domain, for
- * `curl -fsSL https://directionallylocal.run | sh`, and dl's prebuilt bundles under /dl/
- * for it to download. A browser at the bare domain goes to the marketing site; at /install.sh
- * it gets the script as plain text, to read before piping it to sh. The zone's subdomains are
- * users' instant addresses (and the domain is on the Public Suffix List), so this serves
- * nothing else and never sets a cookie.
+ * `curl -fsSL https://directionallylocal.run | sh`, the PowerShell script at /install.ps1 for
+ * `irm https://dl.new/install.ps1 | iex` on Windows, and dl's prebuilt bundles under /dl/ for
+ * it to download. A browser at the bare domain goes to the marketing site; at /install.sh or
+ * /install.ps1 it gets that script as plain text, to read before running it. The zone's
+ * subdomains are users' instant addresses (and the domain is on the Public Suffix List), so
+ * this serves nothing else and never sets a cookie.
  *
  * Each script served is counted, anonymously, at the free tier service (`downloadCount`,
  * `sendCount`): only that it was served, from here, to curl, wget or something else, and the
@@ -70,11 +71,11 @@ export async function serveBundle(request: Request, store?: BundleStore): Promis
 }
 
 /** A bundle file, or else what `respond` serves. (The Worker also counts the script; see index.ts.) */
-export async function route(request: Request, script: string, store?: BundleStore): Promise<Response> {
-  return (await serveBundle(request, store)) ?? respond(request, script);
+export async function route(request: Request, script: string, powershell: string, store?: BundleStore): Promise<Response> {
+  return (await serveBundle(request, store)) ?? respond(request, script, powershell);
 }
 
-export function respond(request: Request, script: string): Response {
+export function respond(request: Request, script: string, powershell: string): Response {
   const url = new URL(request.url);
   if (url.protocol === "http:") {
     url.protocol = "https:";
@@ -83,15 +84,17 @@ export function respond(request: Request, script: string): Response {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed\n", { status: 405, headers: { Allow: "GET, HEAD", ...textHeaders() } });
   }
-  if (url.pathname !== "/" && url.pathname !== "/install.sh") {
+  if (url.pathname !== "/" && url.pathname !== "/install.sh" && url.pathname !== "/install.ps1") {
     return new Response("Not found\n", { status: 404, headers: textHeaders() });
   }
-  // curl sends `Accept: */*`; a browser asks for HTML first. At the bare domain a browser gets
-  // the marketing site; /install.sh is the same text curl gets, readable before it's run.
+  // curl and PowerShell's `irm` send `Accept: */*`; a browser asks for HTML first. At the bare
+  // domain a browser gets the marketing site; /install.sh and /install.ps1 are the same text
+  // those one-liners run, readable before they're run.
   if (url.pathname === "/" && wantsHtml(request)) {
     return new Response(null, { status: 302, headers: { Location: MARKETING_SITE, ...SECURITY_HEADERS } });
   }
-  return new Response(request.method === "HEAD" ? null : script, {
+  const body = url.pathname === "/install.ps1" ? powershell : script;
+  return new Response(request.method === "HEAD" ? null : body, {
     status: 200,
     headers: { ...textHeaders(), "Cache-Control": "public, max-age=300" },
   });
@@ -122,8 +125,8 @@ export interface DownloadCount {
 
 /**
  * The count for a response, or undefined when it isn't a script served: a redirect, a 404, a
- * HEAD, or a browser reading /install.sh (not an install). dl.new's scripts fetch this one with
- * `?via=<page>` after counting it there, so those aren't counted twice.
+ * HEAD, or a browser reading /install.sh or /install.ps1 (not an install). dl.new's scripts
+ * fetch this one with `?via=<page>` after counting it there, so those aren't counted twice.
  */
 export function downloadCount(request: Request, response: Response): DownloadCount | undefined {
   if (request.method !== "GET" || response.status !== 200 || wantsHtml(request)) return undefined;
