@@ -183,8 +183,8 @@ describe("an admin's one-time token grant: a paid plan past a model's meter", ()
 
 describe("an admin's one-time token grant: never Kimi", () => {
   it("serves a Kimi ask from DeepSeek for a Plus user with both meters used up: a grant never pays Kimi's price", async () => {
-    // Kimi's meter is 1,000 real tokens (64 counted): one request is far past it. The plan's
-    // one budget (ENG-281) stays at Plus's 300M, so it is never what this test trips.
+    // Kimi's meter is 1,000 real tokens (64 counted): one request is far past it. Kimi is outside
+    // the plan's one budget (ENG-310), so spending the budget never stops Kimi on its own.
     const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, PLAN_TOKENS_PLUS_KIMI: "1000" });
     const adminToken = await admin(service);
     const token = (await service.signIn({ id: 8620, login: "kimigrab" })).access_token;
@@ -203,6 +203,14 @@ describe("an admin's one-time token grant: never Kimi", () => {
       await service.settle();
     }
     assert.ok(spent, "the plan's week is used up");
+    // Kimi is outside the budget (ENG-310): its own meter still serves one request with the
+    // budget spent, which takes it past its 64 counted tokens.
+    const ownKimi = await chat(service, token, KIMI);
+    assert.equal(ownKimi.status, 200, await ownKimi.clone().text());
+    assert.equal(service.calls.liquid.length, 1, "Kimi served from its own allowance");
+    await service.settle();
+    const kimiUsedUp = await chat(service, token, KIMI);
+    assert.equal(kimiUsedUp.status, 402, "Kimi's own meter is used up and the fallback is off");
 
     // The grant: the Kimi ask then comes off it as DeepSeek, never as Kimi.
     assert.equal((await grant(service, adminToken, 8620, { id: "eng95-kimi", realTokens: 20_000 })).body.grant.tokens, 1_282);
@@ -211,7 +219,7 @@ describe("an admin's one-time token grant: never Kimi", () => {
 
     const answer = await chat(service, token, KIMI);
     assert.equal(answer.status, 200, await answer.clone().text());
-    assert.equal(service.calls.liquid.length, 0, "Kimi never served at all: the week is spent");
+    assert.equal(service.calls.liquid.length, 1, "Kimi not served again: its own meter is used up");
     assert.equal(answer.headers.get("x-dl-fallback"), MODEL, "DeepSeek answered, not the Kimi asked for");
     assert.equal(answer.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
     await service.settle();

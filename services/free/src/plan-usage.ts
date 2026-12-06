@@ -9,7 +9,7 @@ import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
 import { FAST_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, isFastPlan, planBudget, planLimits, planName, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
-import { rateOf, rateText } from "./plan-prices.js";
+import { ownAllowanceText, rateOf, rateText } from "./plan-prices.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -39,8 +39,17 @@ export function bonusOffer(config: Config, fullyClaimed: boolean, now: number) {
  * The plan catalogue: each plan's models with their weekly limits, real tokens (what users see,
  * "~62M (95.5% caching applied)") and counted (what is enforced). `text` is the line a plan card,
  * a Checkout line item or the welcome email shows per model: on a standard plan it says the one
- * weekly budget the models share and that model's rate, never a per-model allowance (ENG-281).
+ * weekly budget DeepSeek, Hy4 and GLM share and that model's rate, never a per-model allowance
+ * (ENG-281); Kimi K3.1 says its own weekly allowance, on top of the budget (ENG-310). `budget.rates`
+ * lists the budget models only.
  */
+function modelText(plan: PaidPlan, limit: { model: string; name: string; realTokens: number }, budgetText: string): string {
+  if (isFastPlan(plan)) return `${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`;
+  const rate = rateOf(limit.model);
+  if (rate === undefined) return `${ownAllowanceText(limit.name, limit.realTokens)} (${PLAN_MIX_LABEL})`;
+  return `${limit.name} draws at ${rateText(rate)} from one weekly budget of ${budgetText} DeepSeek-token units (${PLAN_MIX_LABEL})`;
+}
+
 export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, now: number) {
   const entry = (plan: PaidPlan) => {
     const budget = planBudget(plan, config);
@@ -48,17 +57,16 @@ export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, no
     return {
       id: plan,
       name: planName(plan),
-      /** The one weekly budget its models share (ENG-281): real DeepSeek-token units, and what one token of each model spends from it. */
+      /** The one weekly budget DeepSeek, Hy4 and GLM share (ENG-281): real DeepSeek-token units, and what one token of each spends from it (no Kimi, ENG-310). */
       budget,
       models: planLimits(plan, config).map((limit) => ({
         model: limit.model,
         name: limit.name,
         realTokensPerWeek: limit.realTokens,
         countedTokensPerWeek: limit.countedTokens,
-        // One budget + the model's rate, not one allowance per model. The Fast line (DeepSeek only) keeps its single figure.
-        text: isFastPlan(plan)
-          ? `${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`
-          : `${limit.name} draws at ${rateText(rateOf(limit.model))} from one weekly budget of ${budgetText} DeepSeek-token units (${PLAN_MIX_LABEL})`,
+        // One budget + the model's rate, not one allowance per model. Kimi K3.1 is its own weekly
+        // allowance on top of the budget (ENG-310). The Fast line (DeepSeek only) keeps its single figure.
+        text: modelText(plan, limit, budgetText),
       })),
     };
   };

@@ -78,13 +78,13 @@ describe("ENG-287: a weekly cap per model on every plan", () => {
     }
   }
 
-  it("sets the standard plans' one budget and the converted Kimi ceiling (ENG-281)", () => {
+  it("sets the standard plans' one budget and Kimi's own weekly allowance (ENG-281, ENG-310)", () => {
     assert.deepEqual(
       ["starter", "plus", "max", "fast20", "fast60", "fast129"].map((plan) => planLimits(plan as "plus", config()).filter((limit) => [MODEL, KIMI].includes(limit.model)).map((limit) => [limit.model, limit.realTokens])),
       [
         [[MODEL, 62_000_000]],
-        [[MODEL, 300_000_000], [KIMI, 15_000_000]],
-        [[MODEL, 1_000_000_000], [KIMI, 50_000_000]],
+        [[MODEL, 300_000_000], [KIMI, 1_500_000]],
+        [[MODEL, 1_000_000_000], [KIMI, 4_000_000]],
         [[MODEL, 40_000_000]],
         [[MODEL, 120_000_000]],
         [[MODEL, 260_000_000]],
@@ -92,9 +92,9 @@ describe("ENG-287: a weekly cap per model on every plan", () => {
     );
     assert.equal(PLAN_DEFAULTS["planTokens.starter.deepseek"], 62_000_000);
     assert.equal(PLAN_DEFAULTS["planTokens.plus.deepseek"], 300_000_000);
-    assert.equal(PLAN_DEFAULTS["planTokens.plus.kimi"], 15_000_000);
+    assert.equal(PLAN_DEFAULTS["planTokens.plus.kimi"], 1_500_000);
     assert.equal(PLAN_DEFAULTS["planTokens.max.deepseek"], 1_000_000_000);
-    assert.equal(PLAN_DEFAULTS["planTokens.max.kimi"], 50_000_000);
+    assert.equal(PLAN_DEFAULTS["planTokens.max.kimi"], 4_000_000);
   });
 
   it("Free: each launch model has its own cap (16M / 3M) beside DeepSeek's 10M", () => {

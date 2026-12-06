@@ -7,7 +7,7 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { approxTokens, countedFactor, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { approxTokens, countedFactor, isBudgetModel, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
 import { weekEnd } from "./week.js";
 import { planRatesText } from "./plan-prices.js";
 
@@ -152,21 +152,33 @@ export function decide(input: {
       details: { reason: "not_in_plan", plan, model: requested, alternative: DEEPSEEK_MODEL, resetsAt: null, ...(upgrade ? { upgradeUrl: UPGRADE_URL, upgradePlan: upgrade } : {}) },
     };
   }
-  // The plan's one weekly budget (plans.ts planBudget): every model spends from it at its rate,
-  // so a person can mix models but never draw every model's whole allowance. Checked first, so
-  // the week ends on the budget's message whatever was drawn last. On unless the owner turns it
-  // off (planBudgetOn).
-  if (config.planBudgetOn !== false && !isFastPlan(plan)) {
+  // The plan's one weekly budget (plans.ts planBudget): DeepSeek, Hy4 and GLM spend from it at
+  // their rates, so a person can mix them but never draw every model's whole allowance. Checked
+  // first, so the week ends on the budget's message whatever was drawn last. On unless the owner
+  // turns it off (planBudgetOn). Kimi K3.1 is outside it (ENG-310): its own weekly allowance,
+  // gated only by its own meter, and never refused by the budget.
+  const budgetOn = config.planBudgetOn !== false && !isFastPlan(plan);
+  const budgetSpent = () => {
+    if (!budgetOn) return undefined;
     const budget = planBudget(plan, config);
     const used = planBudgetUsed(plan, input.counted, config);
-    if (used >= budget.countedUnits) return budgetRefusal(plan, meter, used, budget, now, config, input.fallback);
+    return used >= budget.countedUnits ? { budget, used } : undefined;
+  };
+  if (isBudgetModel(requested)) {
+    const spent = budgetSpent();
+    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback);
   }
   if (meter.counted < meter.limit) return { kind: "serve", model: requested, meter, fellBack: false };
-  // Used up: DeepSeek in its place when the person allows it and DeepSeek has room.
+  // Used up: DeepSeek in its place when the person allows it and DeepSeek has room. DeepSeek
+  // spends the budget, so a fallback from Kimi still needs the budget to have room.
   if (input.fallback && requested !== DEEPSEEK_MODEL && input.deepseekAvailable) {
     const deepseek = meterFor(plan, DEEPSEEK_MODEL, input.counted[DEEPSEEK_MODEL] ?? 0, config);
-    if (deepseek && deepseek.counted < deepseek.limit) {
-      return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
+    if (deepseek) {
+      const spent = budgetSpent();
+      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback);
+      if (deepseek.counted < deepseek.limit) {
+        return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
+      }
     }
   }
   return limitRefusal(plan, meter, now, config, input.fallback);
@@ -217,9 +229,10 @@ export function budgetRefusal(
 export function limitRefusal(plan: PaidPlan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true): Extract<PlanDecision, { kind: "refuse" }> {
   const upgrade = upgradeFor(plan, meter.model, config);
   const resetsAt = new Date(weekEnd(now)).toISOString();
-  // On a standard plan with the budget on, a model cap is a safety net inside the budget, not an
-  // allowance of its own (the Fast line's single model is the plan's whole allowance).
-  const safetyCap = config.planBudgetOn !== false && !isFastPlan(plan);
+  // On a standard plan with the budget on, a budget model's cap is a safety net inside the budget,
+  // not an allowance of its own (the Fast line's single model is the plan's whole allowance).
+  // Kimi's cap IS its own weekly allowance (ENG-310), so it reads as a weekly limit.
+  const safetyCap = config.planBudgetOn !== false && !isFastPlan(plan) && isBudgetModel(meter.model);
   return {
     kind: "refuse",
     status: 402,

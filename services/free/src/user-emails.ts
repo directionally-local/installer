@@ -194,8 +194,8 @@ sina`,
 
   // 3a. A paid plan at 80% of its one weekly budget (ENG-281; once a week, plan-prices.ts budgetWarning).
   // {share} the percent used, {used} {limit} {left} real (DeepSeek-token) units at the plan mix,
-  // like "~50M", and {rates} the plan's models and what one token of each spends, "DeepSeek 1x,
-  // Hy4 0.6x, GLM 3x, Kimi 20x".
+  // like "~50M", and {rates} the plan's budget models and what one token of each spends, "DeepSeek
+  // 1x, Hy4 0.6x, GLM 3x" (Kimi K3.1 is its own allowance, outside the budget, ENG-310).
   plan_80: {
     subject: "{share}% of this week's budget used",
     body: `hey,
@@ -517,9 +517,9 @@ export interface TipsEmailValues {
 
 /**
  * tips_d0's plan line, the one that changes with the account's plan. A standard plan has one
- * weekly budget (ENG-281, plans.ts planBudget): its DeepSeek allowance, which every model spends
- * at its own rate, so the line names the budget and the rates, never a sum of per-model
- * allowances. Built from the live settings so it never drifts from the plans, and a paid account
+ * weekly budget (ENG-281, plans.ts planBudget): its DeepSeek allowance, which DeepSeek, Hy4 and
+ * GLM spend at their own rates, so the line names the budget and the rates, never a sum of
+ * per-model allowances; Kimi K3.1 follows as its own weekly allowance (ENG-310). Built from the live settings so it never drifts from the plans, and a paid account
  * never reads the Free line.
  */
 export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cachedTokenWeight: number; freePlanWeeklyRealTokens: number }): string {
@@ -528,8 +528,13 @@ export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cach
   if (limits.length === 0) return `your ${plan} plan is active, and your weekly tokens reset every week.`;
   if (limits.length === 1) return `your ${plan} plan has ${approxTokens(limits[0]!.realTokens)} tokens of ${limits[0]!.name.toLowerCase()} a week (95.5% caching applied), and it resets every week.`;
   const budget = approxTokens(planBudgetRealTokens(plan, config));
-  const rates = limits.map((limit) => `${limit.name.toLowerCase()} ${rateText(rateOf(limit.model))}`).join(", ");
-  return `your ${plan} plan has one weekly budget of ${budget} deepseek-token units, any mix: ${rates} (95.5% caching applied), and it resets every week.`;
+  const rates = limits.flatMap((limit) => {
+    const rate = rateOf(limit.model);
+    return rate === undefined ? [] : [`${limit.name.toLowerCase()} ${rateText(rate)}`];
+  }).join(", ");
+  // Kimi K3.1 is its own weekly allowance, outside the budget (ENG-310).
+  const own = limits.filter((limit) => rateOf(limit.model) === undefined).map((limit) => `, plus ${limit.name.toLowerCase()} ${approxTokens(limit.realTokens)} a week on top of the budget`).join("");
+  return `your ${plan} plan has one weekly budget of ${budget} deepseek-token units, any mix: ${rates} (95.5% caching applied)${own}, and it resets every week.`;
 }
 
 /** weekly_reset's own values: the person's weekly tokens, Full's, and their invite code. */

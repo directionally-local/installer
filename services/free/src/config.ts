@@ -162,9 +162,9 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   openAdmission: boolean;
   /**
-   * ENG-281: a paid plan's models share one weekly budget (its DeepSeek allowance) at fixed
-   * rates (DeepSeek 1x, Hy4 0.6x, GLM 3x, Kimi 20x), instead of each model's allowance
-   * stacking. On by default; off restores the per-model allowances only (the ENG-287 launch
+   * ENG-281: a paid plan's DeepSeek, Hy4 and GLM share one weekly budget (its DeepSeek
+   * allowance) at fixed rates (DeepSeek 1x, Hy4 0.6x, GLM 3x), instead of each model's allowance
+   * stacking. Kimi K3.1 is outside it, its own weekly allowance (ENG-310). On by default; off restores the per-model allowances only (the ENG-287 launch
    * behaviour) without a release.
    */
   planBudgetOn: boolean;
