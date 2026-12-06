@@ -49,7 +49,7 @@ import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
-import { countedLimit, isFastPlan, planLimits, plansAfter, type PlanSettingsConfig } from "./plans.js";
+import { countedLimit, isFastPlan, planLimits, planName, plansAfter, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription } from "./stripe.js";
@@ -62,7 +62,7 @@ import { DEEPSEEK_MODEL } from "./models.js";
 import { capacityFull, freePlanOffer, freePlanOn, freePlanView } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
-import { CHECKOUT_SESSION_ID, checkoutPromo, createPlanCheckout, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
+import { CHECKOUT_SESSION_ID, checkoutPromo, createPlanCheckout, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import type { FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign } from "./web-signup.js";
@@ -1747,6 +1747,196 @@ async function paidReconcile(c: Ctx): Promise<Response> {
   return json(reconcilePayments(await directory(c).paidCheckouts("all"), sessions));
 }
 
+/** One row of GET /admin/paid/subscriptions: money in dollars, no customer details. */
+interface SubscriptionAdminRow {
+  accountId: string | null;
+  plan: string | null;
+  status: string;
+  listPriceUsd: number;
+  amountThisPeriodUsd: number;
+  nextAmountUsd: number;
+  discountPercent: number;
+  currentPeriodEnd: string | null;
+  createdAt: string | null;
+}
+
+/** The start of the current calendar month, UTC, in Unix ms. */
+function startOfMonthUtc(now: number): number {
+  const date = new Date(now);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+}
+
+function roundUsd(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/** A coupon's percent off, fetched once per id (a subscription's discount may be only an id). */
+async function couponPercentOff(c: Ctx, key: string, couponId: string, cache: Map<string, number>): Promise<number> {
+  const cached = cache.get(couponId);
+  if (cached !== undefined) return cached;
+  const coupon = await stripeRequest(c.fetch, key, "GET", `/v1/coupons/${encodeURIComponent(couponId)}`);
+  const percent = typeof coupon.percent_off === "number" ? coupon.percent_off : 0;
+  cache.set(couponId, percent);
+  return percent;
+}
+
+/** A discount's percent off: the coupon embedded, or fetched by id. */
+async function discountPercentOff(c: Ctx, key: string, discount: unknown, cache: Map<string, number>): Promise<number | undefined> {
+  if (typeof discount === "string") return couponPercentOff(c, key, discount, cache);
+  if (!discount || typeof discount !== "object") return undefined;
+  const record = discount as Record<string, any>;
+  if (typeof record.percent_off === "number") return record.percent_off;
+  const coupon = record.coupon ?? record.source?.coupon ?? record.discount?.coupon;
+  if (coupon && typeof coupon === "object") {
+    if (typeof coupon.percent_off === "number") return coupon.percent_off;
+    const id = idOf(coupon);
+    return id ? couponPercentOff(c, key, id, cache) : undefined;
+  }
+  const id = idOf(coupon);
+  return id ? couponPercentOff(c, key, id, cache) : undefined;
+}
+
+/** The subscription's active discount percent, from `discount` and the newer `discounts` array. */
+async function subscriptionDiscountPercent(c: Ctx, key: string, subscription: Record<string, any>, cache: Map<string, number>): Promise<number | undefined> {
+  const candidates: unknown[] = [];
+  if (subscription.discount) candidates.push(subscription.discount);
+  if (Array.isArray(subscription.discounts)) candidates.push(...subscription.discounts);
+  for (const candidate of candidates) {
+    const percent = await discountPercentOff(c, key, candidate, cache);
+    if (percent !== undefined && percent > 0) return percent;
+  }
+  return undefined;
+}
+
+/** The latest invoice, expanded or fetched by id. */
+async function latestInvoice(c: Ctx, key: string, subscription: Record<string, any>): Promise<Record<string, any> | undefined> {
+  const latest = subscription.latest_invoice;
+  if (!latest) return undefined;
+  if (typeof latest === "object") return latest as Record<string, any>;
+  if (typeof latest === "string") return stripeRequest(c.fetch, key, "GET", `/v1/invoices/${encodeURIComponent(latest)}`);
+  return undefined;
+}
+
+/** One admin row for a subscription, or undefined when it has no items or isn't active/trialing/past_due. */
+async function subscriptionAdminRow(c: Ctx, key: string, prices: Partial<Record<PlanId, string>>, subscription: Record<string, any>, couponCache: Map<string, number>): Promise<SubscriptionAdminRow | undefined> {
+  const status = subscription.status;
+  if (status !== "active" && status !== "trialing" && status !== "past_due") return undefined;
+  const items = Array.isArray(subscription.items?.data) ? (subscription.items.data as Record<string, any>[]) : [];
+  const item = items[0];
+  if (!item) return undefined;
+  const price = (item.price ?? {}) as Record<string, any>;
+  const unitAmount = typeof price.unit_amount === "number" ? price.unit_amount : 0;
+  const quantity = typeof item.quantity === "number" ? item.quantity : 1;
+  let listPriceUsd = (unitAmount * quantity) / 100;
+  if (price.recurring?.interval === "year") listPriceUsd /= 12;
+  listPriceUsd = roundUsd(listPriceUsd);
+
+  const planId = planOfPrice(prices, idOf(price));
+  const plan = planId
+    ? planName(planId)
+    : typeof subscription.metadata?.plan === "string"
+      ? subscription.metadata.plan
+      : typeof price.nickname === "string"
+        ? price.nickname
+        : typeof price.lookup_key === "string"
+          ? price.lookup_key
+          : null;
+
+  const invoice = await latestInvoice(c, key, subscription);
+  const amountThisPeriodUsd = invoice && invoice.status === "paid" && typeof invoice.amount_paid === "number" ? roundUsd(invoice.amount_paid / 100) : 0;
+
+  const activeDiscount = await subscriptionDiscountPercent(c, key, subscription, couponCache);
+  const invoiceDiscount = invoice ? invoiceDiscountPercent(invoice) : 0;
+  const discountPercent = activeDiscount ?? invoiceDiscount;
+  // A duration:"once" coupon is consumed by the first invoice: only a discount still on the
+  // subscription lowers the next invoice.
+  const nextAmountUsd = activeDiscount !== undefined && activeDiscount > 0 ? roundUsd(listPriceUsd * (1 - activeDiscount / 100)) : listPriceUsd;
+
+  const end = periodEnd(subscription);
+  return {
+    accountId: typeof subscription.metadata?.account_id === "string" ? subscription.metadata.account_id : null,
+    plan,
+    status,
+    listPriceUsd,
+    amountThisPeriodUsd,
+    nextAmountUsd,
+    discountPercent,
+    currentPeriodEnd: end === null ? null : new Date(end).toISOString(),
+    createdAt: typeof subscription.created === "number" ? new Date(subscription.created * 1000).toISOString() : null,
+  };
+}
+
+/** Paid invoices this month minus refunds since the same instant, in dollars. */
+async function collectedThisMonth(c: Ctx, key: string, sinceMs: number): Promise<number> {
+  const since = Math.floor(sinceMs / 1000);
+  let paidCents = 0;
+  let startingAfter: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const query: Record<string, unknown> = { status: "paid", limit: 100, "created[gte]": since };
+    if (startingAfter) query.starting_after = startingAfter;
+    const listing = await stripeRequest(c.fetch, key, "GET", "/v1/invoices", query);
+    const data = Array.isArray(listing.data) ? (listing.data as Record<string, any>[]) : [];
+    for (const invoice of data) {
+      if (invoice.status === "paid" && typeof invoice.amount_paid === "number") paidCents += invoice.amount_paid;
+    }
+    const last = data[data.length - 1];
+    if (listing.has_more !== true || typeof last?.id !== "string" || last.id === startingAfter) break;
+    startingAfter = last.id;
+  }
+  let refundCents = 0;
+  startingAfter = undefined;
+  for (let page = 0; page < 20; page++) {
+    const query: Record<string, unknown> = { limit: 100, "created[gte]": since };
+    if (startingAfter) query.starting_after = startingAfter;
+    const listing = await stripeRequest(c.fetch, key, "GET", "/v1/refunds", query);
+    const data = Array.isArray(listing.data) ? (listing.data as Record<string, any>[]) : [];
+    for (const refund of data) {
+      if (typeof refund.amount === "number") refundCents += refund.amount;
+    }
+    const last = data[data.length - 1];
+    if (listing.has_more !== true || typeof last?.id !== "string" || last.id === startingAfter) break;
+    startingAfter = last.id;
+  }
+  return (paidCents - refundCents) / 100;
+}
+
+/** GET /admin/paid/subscriptions: every active, trialing or past-due subscription in Stripe (read-only). */
+async function paidSubscriptions(c: Ctx): Promise<Response> {
+  if (!billingOn(c)) return billingUnavailable();
+  const key = c.config.stripe.secretKey!;
+  const prices = c.config.stripe.prices ?? {};
+  const couponCache = new Map<string, number>();
+  try {
+    const rows: SubscriptionAdminRow[] = [];
+    let startingAfter: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const query: Record<string, unknown> = { status: "all", limit: 100 };
+      if (startingAfter) query.starting_after = startingAfter;
+      const listing = await stripeRequest(c.fetch, key, "GET", "/v1/subscriptions", query);
+      const data = Array.isArray(listing.data) ? (listing.data as Record<string, any>[]) : [];
+      for (const subscription of data) {
+        const row = await subscriptionAdminRow(c, key, prices, subscription, couponCache);
+        if (row) rows.push(row);
+      }
+      const last = data[data.length - 1];
+      if (listing.has_more !== true || typeof last?.id !== "string" || last.id === startingAfter) break;
+      startingAfter = last.id;
+    }
+    const collected = await collectedThisMonth(c, key, startOfMonthUtc(c.now()));
+    return json({
+      subscriptions: rows,
+      totals: {
+        mrrListUsd: roundUsd(rows.reduce((sum, row) => sum + row.listPriceUsd, 0)),
+        collectedThisMonthUsd: roundUsd(collected),
+        nextMonthUsd: roundUsd(rows.reduce((sum, row) => sum + row.nextAmountUsd, 0)),
+      },
+    });
+  } catch (error) {
+    if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe didn't answer: ${error.message}`);
+    throw error;
+  }
+}
+
 /** /admin/paid/*: unclaimed payments, refunds and refund requests. The caller is an admin already. */
 export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "GET" && rest === "checkouts") {
@@ -1755,6 +1945,7 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
     return json({ checkouts: (await directory(c).paidCheckouts(status)).map((row) => checkoutAdminView(row, c.now())) });
   }
   if (method === "GET" && rest === "reconcile") return paidReconcile(c);
+  if (method === "GET" && rest === "subscriptions") return paidSubscriptions(c);
   if (method === "GET" && rest === "refund-requests") {
     return json({
       requests: (await directory(c).refundRequests()).map((row) => ({
