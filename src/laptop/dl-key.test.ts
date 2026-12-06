@@ -160,9 +160,33 @@ describe("dl's own sign-in", () => {
     assert.equal(await dlKeyPlan(key, { fetch: async () => { throw new Error("offline"); } }), undefined);
   });
 
+  it("reads /v1/usage when /v1/me says pro, and keeps pro when that fails", async () => {
+    const key = { key: KEY.key, baseUrl: "https://api.dl.new" };
+    const sent: string[] = [];
+    const fetch = async (url: string, init: RequestInit) => {
+      sent.push(`${(init.headers as Record<string, string>).authorization} ${url}`);
+      if (url.endsWith("/v1/me")) return json(200, { plan: "pro" });
+      if (url.endsWith("/v1/usage")) return json(200, { plan: "plus" });
+      return json(404, {});
+    };
+    assert.equal(await dlKeyPlan(key, { fetch }), "plus");
+    assert.deepEqual(sent, [`Bearer ${KEY.key} https://api.dl.new/v1/me`, `Bearer ${KEY.key} https://api.dl.new/v1/usage`]);
+
+    const failing = async (url: string) => (url.endsWith("/v1/me") ? json(200, { plan: "pro" }) : json(503, {}));
+    assert.equal(await dlKeyPlan(key, { fetch: failing }), "pro");
+
+    const freeSent: string[] = [];
+    const free = async (url: string) => (freeSent.push(url), json(200, { plan: "free" }));
+    assert.equal(await dlKeyPlan(key, { fetch: free }), "free");
+    assert.deepEqual(freeSent, ["https://api.dl.new/v1/me"], "no /v1/usage for a plan other than pro");
+  });
+
   it("shows keys and plans briefly", () => {
     assert.equal(maskKey(KEY.key), "dl_sk_…cdef");
     assert.equal(planName("starter"), "Starter");
+    assert.equal(planName("fast20"), "Fast $20");
+    assert.equal(planName("fast60"), "Fast $60");
+    assert.equal(planName("fast129"), "Fast $129");
     assert.equal(planName(null), "Free");
     assert.deepEqual(keyUrls(KEY), { openai: "https://api.dl.new/v1", anthropic: "https://api.dl.new/anthropic" });
   });

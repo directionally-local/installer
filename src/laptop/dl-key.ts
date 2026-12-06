@@ -50,6 +50,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const REPORT_TIMEOUT_MS = 4_000;
 /** /v1/me's plan, read on every agent launch: short, with the saved plan as the fallback. */
 const PLAN_TIMEOUT_MS = 2_000;
+/** The paid plans GET /v1/usage names (GET /v1/me calls them all "pro"). */
+const USAGE_PLANS = new Set(["starter", "plus", "max", "fast20", "fast60", "fast129"]);
 
 /** Where the dl key lives: ${XDG_CONFIG_HOME:-~/.config}/directionallylocal/dl-key.json. */
 export function dlKeyPath(env: Env = process.env): string {
@@ -93,21 +95,34 @@ export async function readDlKey(env: Env = process.env, path: string = dlKeyPath
 
 /**
  * The plan GET /v1/me reports for this key ("free", "plus", "starter", "max", …), so a picker
- * follows an upgrade or downgrade rather than the plan saved at sign-in. Undefined when the
- * service can't be read in time or says nothing useful: the caller falls back to the saved plan.
- * Never throws.
+ * follows an upgrade or downgrade rather than the plan saved at sign-in. /v1/me reports "pro" for
+ * every paid account (the service's free/pro split), so when it says "pro" dl also reads
+ * GET /v1/usage, whose plan names the paid tier ("plus", "starter", "max", "fast20", …). Undefined
+ * when the service can't be read in time or says nothing useful: the caller falls back to the
+ * saved plan. Never throws.
  */
 export async function dlKeyPlan(key: Pick<DlKey, "key" | "baseUrl">, deps: { fetch?: Fetch; timeoutMs?: number } = {}): Promise<string | undefined> {
   try {
-    const response = await (deps.fetch ?? ((url: string, init: RequestInit) => fetch(url, init)))(`${key.baseUrl.replace(/\/+$/, "")}/v1/me`, {
-      headers: { accept: "application/json", authorization: `Bearer ${key.key}` },
-      redirect: "error",
-      signal: AbortSignal.timeout(deps.timeoutMs ?? PLAN_TIMEOUT_MS),
-    });
+    const base = key.baseUrl.replace(/\/+$/, "");
+    const timeoutMs = deps.timeoutMs ?? PLAN_TIMEOUT_MS;
+    const call = deps.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
+    const headers = { accept: "application/json", authorization: `Bearer ${key.key}` };
+    const response = await call(`${base}/v1/me`, { headers, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
     if (!response.ok) return undefined;
     const body = (await response.json().catch(() => undefined)) as { plan?: unknown } | undefined;
     const plan = typeof body?.plan === "string" ? body.plan.trim().toLowerCase() : "";
-    return plan || undefined;
+    if (!plan) return undefined;
+    if (plan !== "pro") return plan;
+    // /v1/me's "pro" is the service's free/pro split; /v1/usage names the paid plan.
+    try {
+      const usage = await call(`${base}/v1/usage`, { headers, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+      if (!usage.ok) return plan;
+      const usageBody = (await usage.json().catch(() => undefined)) as { plan?: unknown } | undefined;
+      const paid = typeof usageBody?.plan === "string" ? usageBody.plan.trim().toLowerCase() : "";
+      return USAGE_PLANS.has(paid) ? paid : plan;
+    } catch {
+      return plan;
+    }
   } catch {
     return undefined;
   }
@@ -134,9 +149,14 @@ export function maskKey(key: string): string {
   return key.length > 14 ? `${key.slice(0, 6)}…${key.slice(-4)}` : "dl_sk_…";
 }
 
-/** "Starter" for "starter"; "Free" when there's no paid plan. */
+/** The service's names for its fast plans. */
+const FAST_PLAN_NAMES: Record<string, string> = { fast20: "Fast $20", fast60: "Fast $60", fast129: "Fast $129" };
+
+/** "Starter" for "starter"; "Fast $20" for "fast20"; "Free" when there's no paid plan. */
 export function planName(plan: string | null | undefined): string {
   if (!plan) return "Free";
+  const fast = FAST_PLAN_NAMES[plan.toLowerCase()];
+  if (fast) return fast;
   return plan.slice(0, 1).toUpperCase() + plan.slice(1);
 }
 
