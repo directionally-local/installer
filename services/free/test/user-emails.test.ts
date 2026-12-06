@@ -4,7 +4,9 @@ import { readFile } from "node:fs/promises";
 import { ADMIN_ID, completion, createService, MODEL, NOW, startBrowserFlow, usage, type Service } from "./harness.js";
 import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
-import { emailCampaign, FOOTER, renderUserEmail, resetsText, trackEmailLinks, USER_EMAILS } from "../src/user-emails.js";
+import { emailCampaign, FOOTER, renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS } from "../src/user-emails.js";
+import { planBudgetLines, planDescription } from "../src/plan-prices.js";
+import { PLAN_DEFAULTS, planLimits } from "../src/plans.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
@@ -77,7 +79,7 @@ describe("emails to users: the copy", () => {
         resets: "monday 10 nov",
         unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
         weeklyReset: { tokens: 10_000_000, fullTokens: 50_000_000, login: "alice" },
-        planWarning: { model: "DeepSeek V4.1 Flash", share: "80", used: "~50M", limit: "~62M", left: "~12M" },
+        planWarning: { plan: "starter", share: "80", used: "~50M", limit: "~62M", left: "~12M" },
         planWelcome: { plan: "dl.new Starter", limits: "- DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)", bonus: "", promo: " Your first month was 50% off. It renews at $7/mo." },
         planReset: { tokens: "~62M", plan: "dl.new Starter", models: "- DeepSeek V4.1 Flash", cachedpct: "2%", sessions: "3", failovers: "0" },
         trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "- DeepSeek V4.1 Flash ~62M/week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" },
@@ -92,6 +94,36 @@ describe("emails to users: the copy", () => {
   it("keeps the source file free of em and en dashes", async () => {
     const source = await readFile(new URL("../src/user-emails.ts", import.meta.url), "utf8");
     assert.doesNotMatch(source, /[—–]/);
+  });
+
+  it("says one weekly budget and its rates, never a per-model weekly limit (ENG-281)", () => {
+    const config = { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 };
+    const warning = (plan: "starter" | "plus" | "max") =>
+      renderUserEmail("plan_80", {
+        resets: "monday 10 nov",
+        unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
+        planWarning: { plan, share: "80", used: "~240M", limit: "~300M", left: "~60M" },
+      });
+    const strings = (plan: "starter" | "plus" | "max") => [
+      planDescription(planLimits(plan, config)),
+      planBudgetLines(plan, config),
+      tipsPlanLine(plan, { ...config, freePlanWeeklyRealTokens: 10_000_000 }),
+      warning(plan).subject,
+      warning(plan).body,
+    ];
+    for (const plan of ["starter", "plus", "max"] as const) {
+      const joined = strings(plan).join("\n");
+      assert.match(joined, /week(ly)? budget/i, `${plan}: names the budget`);
+      assert.doesNotMatch(joined, /weekly limit/i, `${plan} still says "<model> weekly limit": ${joined}`);
+      // Additive caps read "…/week + …" or a model list summed with "+": none may.
+      assert.doesNotMatch(joined, /\/week\s*\+/i, `${plan} still adds per-model caps: ${joined}`);
+      assert.match(strings(plan)[0]!, /DeepSeek 1x/, `${plan}: the budget line carries the rates`);
+    }
+    // Plus and Max include Kimi at its rate; Starter has no Kimi, so its copy never names one.
+    for (const plan of ["plus", "max"] as const) assert.match(strings(plan).join("\n"), /Kimi 20x/i);
+    assert.doesNotMatch(strings("starter").join("\n"), /kimi/i);
+    // Every email that shows an allowance shows the same one-budget story.
+    for (const kind of ["welcome_trial_card", "trial_card_80", "trial_converted"]) assert.match(USER_EMAILS[kind as keyof typeof USER_EMAILS].body, /weekly budget/i, kind);
   });
 });
 

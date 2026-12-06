@@ -273,7 +273,7 @@ describe("paid plans: through the API", () => {
     assert.match(translated, /"text_delta","text":"\[dl\.new\] Kimi K3\.1 used up/);
   });
 
-  it("warns once per model per week at 80%, in the answer and by email", async () => {
+  it("warns once a week at 80% of the one budget, in the answer and by email", async () => {
     const { service, token } = await world({ RESEND_API_KEY: "re_test" });
     await service.directory().setEmail(100, "alice@example.com", false, NOW);
     await subscribe(service, "starter");
@@ -282,16 +282,17 @@ describe("paid plans: through the API", () => {
     assert.equal(first.headers.get("x-dl-notice"), null, "0% when it was reserved");
     service.setLuminal(() => completion(luminalUsage(100, 10)));
     const second = await chat(service, token, MODEL);
-    assert.equal(await contentOf(second), "[dl.new] DeepSeek V4.1 Flash: 83% used (~51.5M of ~62M at 95.5% caching). ~10.5M left until Mon 00:00 UTC.\n\nhi");
+    assert.equal(await contentOf(second), "[dl.new] Weekly budget: 83% used (~51.5M of ~62M at 95.5% caching). ~10.5M left until Mon 00:00 UTC. Any mix: DeepSeek 1x, Hy4 0.6x, GLM 3x.\n\nhi");
     await service.settle();
     const third = await chat(service, token, MODEL);
     assert.equal(await contentOf(third), "hi", "once a week");
     const rows = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as any).db.prepare("SELECT kind, period, status FROM user_emails").all();
     assert.deepEqual(rows.map((r: any) => r.kind).sort(), ["plan_80", "welcome"], JSON.stringify(rows));
-    const sent = service.calls.resend.filter((call) => String(call.body.subject).includes("of this week used"));
+    const sent = service.calls.resend.filter((call) => String(call.body.subject).includes("of this week's budget used"));
     assert.equal(sent.length, 1);
-    assert.equal(sent[0]!.body.subject, "DeepSeek V4.1 Flash: 83% of this week used");
-    assert.match(String(sent[0]!.body.text), /DeepSeek V4\.1 Flash: 83% used \(~51\.5M of ~62M at 95\.5% caching\)\. ~10\.5M left until mon 00:00 utc\./);
+    assert.equal(sent[0]!.body.subject, "83% of this week's budget used");
+    assert.match(String(sent[0]!.body.text), /you've used 83% of this week's budget \(~51\.5M of ~62M at 95\.5% caching\)\. ~10\.5M left until mon 00:00 utc\./);
+    assert.match(String(sent[0]!.body.text), /spent at these rates: DeepSeek 1x, Hy4 0\.6x, GLM 3x\./);
   });
 
   it("keeps dl Pro's old rules while paidPlans is off", async () => {

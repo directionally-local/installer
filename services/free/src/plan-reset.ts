@@ -18,7 +18,8 @@ export function percentText(share: number): string {
 
 /** One plan model's lines for last week. */
 function modelLines(limit: { name: string; realTokens: number; countedTokens: number }, row: MeterSnapshot["models"][number] | undefined, weight: number): string {
-  const head = `- ${limit.name}, weekly limit ${approxTokens(limit.realTokens)} (${PLAN_MIX_LABEL})`;
+  // ENG-281: a model's number here is its own safety cap, not an allowance of its own.
+  const head = `- ${limit.name}, cap ${approxTokens(limit.realTokens)} (${PLAN_MIX_LABEL})`;
   if (!row || row.requests === 0) return `${head}: not used last week`;
   const cached = row.cached;
   const fresh = Math.max(0, row.prompt - row.cached);
