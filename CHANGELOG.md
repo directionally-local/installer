@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.74.0](https://github.com/directionally-local/installer/compare/v0.73.0...v0.74.0) (2026-12-06)
+
+
+### Features
+
+* **free:** Ultra Fast $500, and retire Fast $20 for new buyers (ENG-346) ([#657](https://github.com/directionally-local/installer/issues/657)) ([39e3f04](https://github.com/directionally-local/installer/commit/39e3f048acd3e1c26d76af49aa00a079d9b77e20))
+* **services/free:** per-account planStackedUntil keeps per-model caps (ENG-331) ([#652](https://github.com/directionally-local/installer/issues/652)) ([baf4df8](https://github.com/directionally-local/installer/commit/baf4df816e7af75452ea65f3325d3288aeb21aef))
+* **services/free:** post every Stripe payment to #growth (ENG-290) ([#655](https://github.com/directionally-local/installer/issues/655)) ([e189884](https://github.com/directionally-local/installer/commit/e189884a8c25f7ca3ccc873e5c905cb8c3cd0759))
+
+
+### Bug Fixes
+
+* **free:** budget rates 2/3 and 10/3, Starter budget fits its published allowances (ENG-334) ([#654](https://github.com/directionally-local/installer/issues/654)) ([2dc4a13](https://github.com/directionally-local/installer/commit/2dc4a1334db91b213e3f92273af92f4896059a9f))
+
 ## [0.73.0](https://github.com/directionally-local/installer/compare/v0.72.1...v0.73.0) (2026-12-06)
 
 
