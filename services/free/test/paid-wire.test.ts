@@ -72,7 +72,7 @@ describe("parts A and B: one plan", () => {
     const me = (await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as any;
     assert.deepEqual(me.limits.map((bar: any) => [bar.model, bar.tokensPerWeek, bar.countedTokensPerWeek]), [
       [MODEL, 300_000_000, 19_230_000],
-      [KIMI, 15_000_000, 961_500],
+      [KIMI, 1_500_000, 96_150],
       [HY4, 450_000_000, 28_845_000],
       [GLM, 90_000_000, 5_769_000],
     ]);
@@ -80,12 +80,12 @@ describe("parts A and B: one plan", () => {
     assert.equal(me.limits[0].state, "ok");
     assert.equal(me.gpt6Bonus, null, "the bonus is off by default");
     assert.match(me.plan.description, /^One weekly budget of ~300M DeepSeek-token units/);
-    assert.match(me.plan.description, /\(95\.5% caching applied\)\. Weekly budget resets Mon 00:00 UTC\.$/);
+    assert.match(me.plan.description, /\(95\.5% caching applied\)\. Kimi K3\.1 ~1\.5M\/week, on top of the budget\. Weekly budget resets Mon 00:00 UTC\.$/);
     const week = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(week.plan, "plus");
     assert.deepEqual(week.models.map((model: any) => [model.model, model.limit?.tokensPerWeek]), [
       [MODEL, 300_000_000],
-      [KIMI, 15_000_000],
+      [KIMI, 1_500_000],
       [HY4, 450_000_000],
       [GLM, 90_000_000],
     ]);
@@ -379,7 +379,7 @@ describe("the Monday email to paying accounts (plan_reset)", () => {
     assert.equal(values.tokens, "~300M");
     assert.equal(
       values.models,
-      "- DeepSeek V4.1 Flash, cap ~300M (95.5% caching applied): not used last week\n- Kimi K3.1, cap ~15M (95.5% caching applied): not used last week\n- Hy4 Flash, cap ~450M (95.5% caching applied): not used last week\n- GLM 5.3 Flash, cap ~90M (95.5% caching applied): not used last week",
+      "- DeepSeek V4.1 Flash, cap ~300M (95.5% caching applied): not used last week\n- Kimi K3.1, cap ~1.5M (95.5% caching applied): not used last week\n- Hy4 Flash, cap ~450M (95.5% caching applied): not used last week\n- GLM 5.3 Flash, cap ~90M (95.5% caching applied): not used last week",
     );
   });
 });

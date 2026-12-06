@@ -4,15 +4,16 @@
  * (STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX; never created by the service).
  *
  * A standard plan has ONE weekly budget, its DeepSeek allowance (ENG-281, `plans.ts`
- * `planBudget()`): every model spends it at its own rate, and each model's own cap stays only as
- * a safety net. The copy here and in the emails never sums the models (additive caps read as
- * four allowances); it says the budget and the rates. The Fast plans are DeepSeek only and keep
+ * `planBudget()`): DeepSeek, Hy4 and GLM spend it at their own rates, and each one's own cap
+ * stays only as a safety net. Kimi K3.1 (Plus and Max) is outside it (ENG-310): its own weekly
+ * allowance, written as "Kimi K3.1 ~1.5M/week, on top of the budget". The copy here and in the
+ * emails never sums the budget models; it says the budget and the rates. The Fast plans are DeepSeek only and keep
  * their single figure. Numbers are REAL tokens at the assumed caching mix, always shown with
  * CACHING_LABEL; what is enforced is counted tokens.
  */
 
 import { DEEPSEEK_MODEL } from "./models.js";
-import { FAST_PLANS, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, countedLimit, isFastPlan, planBudgetRealTokens, planBudgetUsed, planLimits, planModelRates, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { FAST_PLANS, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudgetRealTokens, planBudgetUsed, planLimits, planModelRates, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
 
 export const PLAN_IDS = PAID_PLANS;
 export const STANDARD_PLAN_IDS = STANDARD_PLANS;
@@ -159,13 +160,27 @@ function keyOf(model: string): PlanModelKey | undefined {
   return (Object.keys(PLAN_MODEL_KEYS) as PlanModelKey[]).find((key) => PLAN_MODEL_KEYS[key] === model);
 }
 
-/** What one token of a model spends from the week's budget: DeepSeek 1, Hy4 0.6, GLM 3, Kimi 20. */
-export function rateOf(model: string): number {
+/**
+ * What one token of a model spends from the week's budget: DeepSeek 1, Hy4 0.6, GLM 3. Undefined
+ * for Kimi K3.1, which is its own weekly allowance outside the budget (ENG-310), and for any
+ * model that isn't a plan model.
+ */
+export function rateOf(model: string): number | undefined {
   const key = keyOf(model);
-  return key === undefined ? 1 : PLAN_MODEL_RATES[key];
+  return key !== undefined && isBudgetModelKey(key) ? PLAN_MODEL_RATES[key] : undefined;
 }
 
-/** A rate as the copy writes it: "1x", "0.6x", "3x", "20x". */
+/** Whether a model spends the shared budget (has a rate): DeepSeek, Hy4, GLM. */
+export function inBudget(model: string): boolean {
+  return rateOf(model) !== undefined;
+}
+
+/** A model outside the budget as the copy writes it: "Kimi K3.1 ~1.5M/week, on top of the budget". */
+export function ownAllowanceText(name: string, realTokens: number): string {
+  return `${name} ${approxTokens(realTokens)}/week, on top of the budget`;
+}
+
+/** A rate as the copy writes it: "1x", "0.6x", "3x". */
 export function rateText(rate: number): string {
   return `${rate}x`;
 }
@@ -178,8 +193,8 @@ export function rateName(model: string): string {
 }
 
 /**
- * The models' rates in PLAN_MODEL_KEYS order (DeepSeek, Kimi, Hy4, GLM): the one order every
- * surface uses, so no two pages list them differently.
+ * The budget models' rates in PLAN_MODEL_KEYS order (DeepSeek, Hy4, GLM): the one order every
+ * surface uses, so no two pages list them differently. Models outside the budget (Kimi) are left out.
  */
 function ratesInOrder(models: readonly string[]): string {
   const order: readonly string[] = Object.values(PLAN_MODEL_KEYS);
@@ -187,37 +202,41 @@ function ratesInOrder(models: readonly string[]): string {
     const index = order.indexOf(model);
     return index === -1 ? order.length : index;
   };
-  return [...models]
+  return models
+    .filter(inBudget)
     .sort((a, b) => rank(a) - rank(b))
-    .map((model) => `${rateName(model)} ${rateText(rateOf(model))}`)
+    .map((model) => `${rateName(model)} ${rateText(rateOf(model)!)}`)
     .join(", ");
 }
 
-/** "DeepSeek 1x, Kimi 20x, Hy4 0.6x, GLM 3x": the models a plan includes, in ratesInOrder order. */
+/** "DeepSeek 1x, Hy4 0.6x, GLM 3x": the budget models a plan includes, in ratesInOrder order (never Kimi, ENG-310). */
 export function planRatesText(plan: PlanId): string {
   return ratesInOrder(planModelRates(plan).map((entry) => entry.model));
 }
 
 /**
  * The plan's line for receipts, emails and the account page, from its limits (`planLimits()`).
- * A standard plan has ONE weekly budget (ENG-281), its DeepSeek allowance, which every model
- * spends at its own rate, so it is never written as a sum: "One weekly budget of ~300M
- * DeepSeek-token units, any mix: DeepSeek 1x, Kimi 20x, Hy4 0.6x, GLM 3x (95.5% caching
- * applied). Weekly budget resets Mon 00:00 UTC." Only the models the plan includes are named. A
- * one-model plan (the Fast line) keeps its single figure.
+ * A standard plan has ONE weekly budget (ENG-281), its DeepSeek allowance, which DeepSeek, Hy4 and
+ * GLM spend at their own rates, so it is never written as a sum: "One weekly budget of ~300M
+ * DeepSeek-token units, any mix: DeepSeek 1x, Hy4 0.6x, GLM 3x (95.5% caching applied). Kimi
+ * K3.1 ~1.5M/week, on top of the budget. Weekly budget resets Mon 00:00 UTC." Kimi K3.1 is its
+ * own weekly allowance (ENG-310). Only the models the plan includes are named. A one-model plan
+ * (the Fast line) keeps its single figure.
  */
 export function planDescription(limits: readonly Pick<PlanModelLimit, "model" | "name" | "realTokens">[]): string {
   if (limits.length === 0) return `Weekly budget resets Mon 00:00 UTC.`;
   if (limits.length === 1) return `${limits[0]!.name} ${approxTokens(limits[0]!.realTokens)}/week ${CACHING_LABEL}. Weekly limit resets Mon 00:00 UTC.`;
   const budget = limits.find((limit) => limit.model === DEEPSEEK_MODEL) ?? limits[0]!;
-  // The same order planRatesText uses, filtered to the models this plan actually shows.
+  // The same order planRatesText uses, filtered to the budget models this plan actually shows.
   const rates = ratesInOrder(limits.map((limit) => limit.model));
-  return `One weekly budget of ${approxTokens(budget.realTokens)} DeepSeek-token units, any mix: ${rates} ${CACHING_LABEL}. Weekly budget resets Mon 00:00 UTC.`;
+  const own = limits.filter((limit) => !inBudget(limit.model)).map((limit) => ` ${ownAllowanceText(limit.name, limit.realTokens)}.`).join("");
+  return `One weekly budget of ${approxTokens(budget.realTokens)} DeepSeek-token units, any mix: ${rates} ${CACHING_LABEL}.${own} Weekly budget resets Mon 00:00 UTC.`;
 }
 
 /**
- * A plan's budget as the welcome and trial emails list it: the one figure every model spends
- * from, then one line per model with its rate. Plain text, so the bullets are "- ".
+ * A plan's budget as the welcome and trial emails list it: the one figure DeepSeek, Hy4 and GLM
+ * spend from, then one line per budget model with its rate, then Kimi K3.1's own weekly
+ * allowance on its own line (ENG-310). Plain text, so the bullets are "- ".
  */
 export function planBudgetLines(plan: PlanId, config: PlanSettingsConfig & { cachedTokenWeight: number }): string {
   if (isFastPlan(plan)) {
@@ -225,7 +244,11 @@ export function planBudgetLines(plan: PlanId, config: PlanSettingsConfig & { cac
     return only ? `- ${only.name} ${approxTokens(only.realTokens)}/week ${CACHING_LABEL}` : "";
   }
   const budget = approxTokens(planBudgetRealTokens(plan, config));
-  const lines = planLimits(plan, config).map((limit) => `- ${limit.name}: ${rateText(rateOf(limit.model))}`);
+  const limits = planLimits(plan, config);
+  const lines = limits.map((limit) => {
+    const rate = rateOf(limit.model);
+    return rate === undefined ? `- ${ownAllowanceText(limit.name, limit.realTokens)}` : `- ${limit.name}: ${rateText(rate)}`;
+  });
   return `one weekly budget of ${budget} DeepSeek-token units, any mix ${CACHING_LABEL}:\n${lines.join("\n")}`;
 }
 
@@ -280,8 +303,8 @@ export function plansView(input: {
       description: planDescription(models.map((model) => ({ model: model.model, name: model.name, realTokens: model.realTokensPerWeek }))),
       /** The one weekly budget the models share (ENG-281): real and counted units, and each model's rate. */
       budget: found?.budget ? { realUnits: found.budget.realUnits, countedUnits: found.budget.countedUnits } : null,
-      /** What one token of each model spends from the budget: [{model: "<id>", rate: 20}, …]. */
-      rates: models.map((model) => ({ model: model.model, rate: rateOf(model.model) })),
+      /** What one token of each budget model spends from the budget: [{model: "<id>", rate: 3}, …]. Never Kimi (ENG-310). */
+      rates: models.filter((model) => inBudget(model.model)).map((model) => ({ model: model.model, rate: rateOf(model.model)! })),
       models: models.map((model) => ({
         id: model.model,
         name: model.name,

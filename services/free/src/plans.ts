@@ -94,8 +94,10 @@ export type PlanSettingsConfig = {
 
 /**
  * The owner's numbers (25 Nov 2026), real tokens a week at the plan mix. A standard plan's
- * DeepSeek allowance is its ONE weekly budget (ENG-281, planBudget): every model draws from it
- * at its rate, and each model's own cap stays as a safety net; the Fast plans are DeepSeek only.
+ * DeepSeek allowance is its ONE weekly budget (ENG-281, planBudget): DeepSeek, Hy4 and GLM draw
+ * from it at their rates (BUDGET_MODELS), and each model's own cap stays as a safety net. Kimi
+ * K3.1 is outside the budget (ENG-310): its planTokens figure is its own weekly allowance, on its
+ * own meter. The Fast plans are DeepSeek only.
  *
  * Hy4 Flash and GLM 5.3 Flash (ENG-287, served by DeepInfra): Hy4 $0.0075, GLM 5.3 Flash
  * $0.0379 per 1M real tokens against DeepSeek's $0.0122, which is where the rates come from.
@@ -106,14 +108,14 @@ export const PLAN_DEFAULTS: PlanSettingsConfig = {
   "planTokens.starter.hy4": 100_000_000,
   "planTokens.starter.glm": 20_000_000,
   "planTokens.plus.deepseek": 300_000_000,
-  // ENG-281: 300M/20 on the live Plus budget (15M).
-  "planTokens.plus.kimi": 15_000_000,
+  // ENG-310 (decision 6 Dec 2026): Kimi is its own weekly allowance, outside the shared budget.
+  "planTokens.plus.kimi": 1_500_000,
   // ENG-287: 450M / 90M.
   "planTokens.plus.hy4": 450_000_000,
   "planTokens.plus.glm": 90_000_000,
   "planTokens.max.deepseek": 1_000_000_000,
-  // ENG-281: 1B/20 on the live Max budget (50M).
-  "planTokens.max.kimi": 50_000_000,
+  // ENG-310 (decision 6 Dec 2026): Kimi is its own weekly allowance, outside the shared budget.
+  "planTokens.max.kimi": 4_000_000,
   // ENG-287: 1.5B / 300M.
   "planTokens.max.hy4": 1_500_000_000,
   "planTokens.max.glm": 300_000_000,
@@ -182,50 +184,66 @@ export function planLimitFor(plan: PaidPlan, modelId: string, config: PlanSettin
 }
 
 /**
- * What one real token of each model costs in the week's shared budget, DeepSeek 1 (ENG-281).
+ * The models that spend the plan's one weekly budget (ENG-281), in the order copy lists them.
+ * Kimi K3.1 is not one of them (ENG-310, 6 Dec 2026): it has its own weekly allowance on its
+ * own meter, and its use never counts against the budget. The one source for every budget
+ * surface: planBudget's rates, planBudgetUsed, planBudgetMeter, planModelRates.
+ */
+export const BUDGET_MODELS = ["deepseek", "hy4", "glm"] as const;
+export type BudgetModelKey = (typeof BUDGET_MODELS)[number];
+
+/**
+ * What one real token of each budget model costs in the week's shared budget, DeepSeek 1 (ENG-281).
  * The ratios are the plans' own costs per token, rounded in the customer's favour, so any mix
  * of models spends the same money and the plan's margin holds whatever is picked.
  */
-export const PLAN_MODEL_RATES: Readonly<Record<PlanModelKey, number>> = {
+export const PLAN_MODEL_RATES: Readonly<Record<BudgetModelKey, number>> = {
   deepseek: 1,
   hy4: 0.6,
   glm: 3,
-  kimi: 20,
 };
 
-/** A plan's weekly budget: its DeepSeek allowance, the one number every model spends from. */
+/** Whether a plan model key spends the shared budget (false for Kimi, ENG-310). */
+export function isBudgetModelKey(key: string): key is BudgetModelKey {
+  return (BUDGET_MODELS as readonly string[]).includes(key);
+}
+
+/** Whether a model id spends the shared budget (DeepSeek, Hy4, GLM); Kimi and anything else don't. */
+export function isBudgetModel(modelId: string): boolean {
+  return BUDGET_MODELS.some((key) => PLAN_MODEL_KEYS[key] === modelId);
+}
+
+/** A plan's weekly budget: its DeepSeek allowance, the one number DeepSeek, Hy4 and GLM spend from. */
 export function planBudgetRealTokens(plan: PaidPlan, config: PlanSettingsConfig): number {
   return config[`planTokens.${plan}.deepseek` as keyof PlanSettingsConfig];
 }
 
-/** A plan's weekly budget in budget units (counted, what is enforced) and the rates that spend it. */
-export function planBudget(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): { realUnits: number; countedUnits: number; rates: Readonly<Record<PlanModelKey, number>> } {
+/** A plan's weekly budget in budget units (counted, what is enforced) and the rates that spend it (budget models only). */
+export function planBudget(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } {
   const realUnits = planBudgetRealTokens(plan, config);
   return { realUnits, countedUnits: countedLimit(realUnits, config.cachedTokenWeight), rates: PLAN_MODEL_RATES };
 }
 
-/** This week's use of a plan's models, in budget units, from this week's counted tokens per model. */
+/** This week's use of the budget, in budget units, from this week's counted tokens per model. Kimi never counts (ENG-310). */
 export function planBudgetUsed(plan: PaidPlan, counted: Readonly<Record<string, number>>, config: PlanSettingsConfig & { cachedTokenWeight: number }): number {
-  return (Object.keys(PLAN_MODEL_KEYS) as PlanModelKey[]).reduce(
-    (total, key) => total + (counted[PLAN_MODEL_KEYS[key]] ?? 0) * PLAN_MODEL_RATES[key],
-    0,
-  );
+  return BUDGET_MODELS.reduce((total, key) => total + (counted[PLAN_MODEL_KEYS[key]] ?? 0) * PLAN_MODEL_RATES[key], 0);
 }
 
 /**
  * The budget a reservation enforces (account-object.ts ReserveMeter): its size in counted units,
- * and the rate each model on the plan spends. The per-model meters stay as the safety net.
+ * and the rate each budget model on the plan spends (never Kimi, ENG-310). The per-model meters
+ * stay as the safety net.
  */
 export function planBudgetMeter(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): { units: number; rates: Readonly<Record<string, number>> } {
   return {
     units: planBudget(plan, config).countedUnits,
-    rates: Object.fromEntries(PLAN_MODELS[plan].map((key) => [PLAN_MODEL_KEYS[key], PLAN_MODEL_RATES[key]])),
+    rates: Object.fromEntries(PLAN_MODELS[plan].filter(isBudgetModelKey).map((key) => [PLAN_MODEL_KEYS[key], PLAN_MODEL_RATES[key]])),
   };
 }
 
-/** A plan's models and their rates, for model cards and the calculator ("DeepSeek 1x, Hy4 0.6x"). */
+/** A plan's budget models and their rates, for model cards and the calculator ("DeepSeek 1x, Hy4 0.6x"). Kimi is left out (ENG-310). */
 export function planModelRates(plan: PaidPlan): Array<{ model: string; rate: number }> {
-  return PLAN_MODELS[plan].map((key) => ({ model: PLAN_MODEL_KEYS[key], rate: PLAN_MODEL_RATES[key] }));
+  return PLAN_MODELS[plan].filter(isBudgetModelKey).map((key) => ({ model: PLAN_MODEL_KEYS[key], rate: PLAN_MODEL_RATES[key] }));
 }
 
 /** The model a plan serves when a client names none of its models (Claude Code's own names): DeepSeek on every plan. */

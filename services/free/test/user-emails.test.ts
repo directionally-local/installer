@@ -119,8 +119,12 @@ describe("emails to users: the copy", () => {
       assert.doesNotMatch(joined, /\/week\s*\+/i, `${plan} still adds per-model caps: ${joined}`);
       assert.match(strings(plan)[0]!, /DeepSeek 1x/, `${plan}: the budget line carries the rates`);
     }
-    // Plus and Max include Kimi at its rate; Starter has no Kimi, so its copy never names one.
-    for (const plan of ["plus", "max"] as const) assert.match(strings(plan).join("\n"), /Kimi 20x/i);
+    // Plus and Max include Kimi as its own weekly allowance on top of the budget, never at a
+    // budget rate (ENG-310); Starter has no Kimi, so its copy never names one.
+    for (const plan of ["plus", "max"] as const) {
+      assert.match(strings(plan).join("\n"), /Kimi K3\.1 ~(1\.5|4)M(\/week| a week),? on top of the budget/i);
+      assert.doesNotMatch(strings(plan).join("\n"), /Kimi( K3\.1)? \d+(\.\d+)?x/i);
+    }
     assert.doesNotMatch(strings("starter").join("\n"), /kimi/i);
     // Every email that shows an allowance shows the same one-budget story.
     for (const kind of ["welcome_trial_card", "trial_card_80", "trial_converted"]) assert.match(USER_EMAILS[kind as keyof typeof USER_EMAILS].body, /weekly budget/i, kind);

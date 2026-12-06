@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MODEL, NOW, openaiResponse, responsesUsage, sse, usage, type OpenRouterHandler, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
-import { approxTokens, countedFactor, countedLimit, planCost, planLimitFor, planLimits, PLAN_DEFAULTS, usdPerMillionReal } from "../src/plans.js";
+import { approxTokens, countedFactor, countedLimit, planBudget, planBudgetMeter, planBudgetUsed, planCost, planLimitFor, planLimits, PLAN_DEFAULTS, usdPerMillionReal } from "../src/plans.js";
 import { creditPrices, modelById } from "../src/models.js";
 import { decide, fallbackNotice, limitMessage, timeLeft, warningFor, withNotices } from "../src/plan-limits.js";
 import { bonusBlock, canGrantOneMore, measuredRunRate, projectedSpend, weeksLeft, BONUS_ENDS_AT } from "../src/gpt6-bonus.js";
@@ -73,13 +73,13 @@ describe("paid plans: the numbers", () => {
       ],
       plus: [
         [MODEL, 300_000_000, 19_230_000],
-        [KIMI, 15_000_000, 961_500],
+        [KIMI, 1_500_000, 96_150],
         [HY4, 450_000_000, 28_845_000],
         [GLM, 90_000_000, 5_769_000],
       ],
       max: [
         [MODEL, 1_000_000_000, 64_100_000],
-        [KIMI, 50_000_000, 3_205_000],
+        [KIMI, 4_000_000, 256_400],
         [HY4, 1_500_000_000, 96_150_000],
         [GLM, 300_000_000, 19_230_000],
       ],
@@ -102,9 +102,9 @@ describe("paid plans: the numbers", () => {
   it("costs a fully used Max more than $80 a month: DeepSeek alone at the measured cost", () => {
     const measured = (model: string) => (model === MODEL ? 0.019 : usdPerMillionReal(creditPrices(modelById(model)!)));
     const max = planCost("max", config(), measured);
-    // 1B x $0.019 = $19 a week, $82.33 a month; Kimi 50M x $0.4117 = $20.59 a week, $89.14 a month.
+    // 1B x $0.019 = $19 a week, $82.33 a month; Kimi's own 4M (ENG-310) x $0.4117 = $1.65 a week, $7.14 a month.
     assert.equal(Math.round(max.lines[0]!.usdPerMonth * 100) / 100, 82.33);
-    assert.equal(Math.round(max.lines[1]!.usdPerMonth * 100) / 100, 89.19);
+    assert.equal(Math.round(max.lines[1]!.usdPerMonth * 100) / 100, 7.14);
     assert.ok(max.usdPerMonth > 80);
     const atList = planCost("max", config(), (model) => usdPerMillionReal(creditPrices(modelById(model)!)));
     assert.equal(Math.round(atList.lines[0]!.usdPerMonth * 100) / 100, 52.76);
@@ -135,22 +135,22 @@ describe("paid plans: the numbers", () => {
     const cfg = config();
     const base = { plan: "plus" as const, fallback: true, deepseekAvailable: true, config: cfg, now: NOW };
     assert.equal(decide({ ...base, requested: KIMI, counted: {} }).kind, "serve");
-    // A Kimi cap below the budget (a safety-net override) still falls back to DeepSeek.
-    const tight = config({ PLAN_TOKENS_PLUS_KIMI: "1500000" });
-    const tightBase = { ...base, config: tight };
-    const fell = decide({ ...tightBase, requested: KIMI, counted: { [KIMI]: 96_150 } });
+    // Kimi at its own weekly allowance (1.5M real, 96,150 counted on Plus) falls back to DeepSeek.
+    const fell = decide({ ...base, requested: KIMI, counted: { [KIMI]: 96_150 } });
     assert.deepEqual(fell.kind === "serve" && [fell.model, fell.fellBack, fell.fallbackNotice], [MODEL, true, "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash."]);
-    const off = decide({ ...tightBase, fallback: false, requested: KIMI, counted: { [KIMI]: 96_150 } });
-    assert.equal(off.kind === "refuse" && off.message, "Kimi K3.1 safety cap reached for this week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h). Your other models draw on the same weekly budget. Upgrade to Max for ~50M/week: dl.new/upgrade");
-    // One budget: DeepSeek at its whole allowance plus any Kimi is over the week (ENG-281).
-    const both = decide({ ...base, requested: KIMI, counted: { [KIMI]: 961_500 } });
+    // Kimi's allowance is its own (ENG-310): a weekly limit, not a safety cap inside the budget.
+    const off = decide({ ...base, fallback: false, requested: KIMI, counted: { [KIMI]: 96_150 } });
+    assert.equal(off.kind === "refuse" && off.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Max for ~4M/week: dl.new/upgrade");
+    // One budget: DeepSeek at its whole allowance is over the week for the budget models (ENG-281).
+    const both = decide({ ...base, requested: HY4, counted: { [MODEL]: 19_230_000 } });
     assert.equal(both.kind === "refuse" && both.code, "plan_limit");
     assert.equal(both.kind === "refuse" && both.details.reason, "budget");
     const top = decide({ ...base, plan: "max", requested: MODEL, counted: { [MODEL]: 64_100_000 } });
     assert.equal(top.kind === "refuse" && top.details.reason, "budget");
+    assert.deepEqual(top.kind === "refuse" && top.details.rates, { deepseek: 1, hy4: 0.6, glm: 3 }, "no Kimi in the budget's rates (ENG-310)");
     assert.equal(
       top.kind === "refuse" && top.message,
-      "Weekly budget used: ~1B of ~1B DeepSeek-token units. DeepSeek 1x, Kimi 20x, Hy4 0.6x, GLM 3x. Resets Mon 00:00 UTC (in 4d 12h).",
+      "Weekly budget used: ~1B of ~1B DeepSeek-token units. DeepSeek 1x, Hy4 0.6x, GLM 3x. Resets Mon 00:00 UTC (in 4d 12h).",
     );
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
@@ -257,7 +257,7 @@ describe("paid plans: through the API", () => {
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
-    assert.equal(error.message, "Kimi K3.1 safety cap reached for this week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h). Your other models draw on the same weekly budget. Upgrade to Max for ~50M/week: dl.new/upgrade");
+    assert.equal(error.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Max for ~4M/week: dl.new/upgrade");
     assert.equal(error.fallback, false);
     assert.equal(service.calls.luminal.length, 0);
   });
@@ -403,7 +403,7 @@ describe("paid plans: through the API", () => {
           "plus",
           [
             "DeepSeek V4.1 Flash draws at 1x from one weekly budget of ~300M DeepSeek-token units (95.5% caching applied)",
-            "Kimi K3.1 draws at 20x from one weekly budget of ~300M DeepSeek-token units (95.5% caching applied)",
+            "Kimi K3.1 ~1.5M/week, on top of the budget (95.5% caching applied)",
             "Hy4 Flash draws at 0.6x from one weekly budget of ~300M DeepSeek-token units (95.5% caching applied)",
             "GLM 5.3 Flash draws at 3x from one weekly budget of ~300M DeepSeek-token units (95.5% caching applied)",
           ],
@@ -412,7 +412,7 @@ describe("paid plans: through the API", () => {
           "max",
           [
             "DeepSeek V4.1 Flash draws at 1x from one weekly budget of ~1B DeepSeek-token units (95.5% caching applied)",
-            "Kimi K3.1 draws at 20x from one weekly budget of ~1B DeepSeek-token units (95.5% caching applied)",
+            "Kimi K3.1 ~4M/week, on top of the budget (95.5% caching applied)",
             "Hy4 Flash draws at 0.6x from one weekly budget of ~1B DeepSeek-token units (95.5% caching applied)",
             "GLM 5.3 Flash draws at 3x from one weekly budget of ~1B DeepSeek-token units (95.5% caching applied)",
           ],
@@ -421,6 +421,89 @@ describe("paid plans: through the API", () => {
     );
     assert.equal(body.mix.countedFactor, 0.0641);
     assert.equal(body.bonus.enabled, false);
+    // ENG-310: the budget's rates are DeepSeek, Hy4 and GLM only; Kimi is its own 1.5M / 4M a week.
+    for (const plan of body.plans as Array<Record<string, any>>) {
+      assert.deepEqual(plan.budget.rates, { deepseek: 1, hy4: 0.6, glm: 3 }, plan.id);
+      assert.ok(!Object.keys(plan.budget.rates).includes("kimi"), plan.id);
+    }
+    const kimiOf = (id: string) => body.plans.find((plan: Record<string, any>) => plan.id === id).models.find((model: Record<string, unknown>) => model.model === KIMI);
+    assert.equal(kimiOf("plus").realTokensPerWeek, 1_500_000);
+    assert.equal(kimiOf("max").realTokensPerWeek, 4_000_000);
+    assert.equal(kimiOf("starter"), undefined, "Starter has no Kimi");
+  });
+});
+
+describe("Kimi K3.1: its own weekly allowance, outside the shared budget (ENG-310)", () => {
+  const base = { plan: "plus" as const, fallback: true, deepseekAvailable: true, config: config(), now: NOW };
+  // Plus: the budget is 300M real, 19,230,000 counted; Kimi's own allowance is 1.5M real, 96,150 counted.
+  const BUDGET_SPENT = { [MODEL]: 19_230_000 };
+
+  it("serves Kimi up to its 1.5M on Plus with the budget fully spent on DeepSeek", () => {
+    const fresh = decide({ ...base, requested: KIMI, counted: BUDGET_SPENT });
+    assert.deepEqual(fresh.kind === "serve" && [fresh.model, fresh.fellBack], [KIMI, false]);
+    const nearly = decide({ ...base, requested: KIMI, counted: { ...BUDGET_SPENT, [KIMI]: 96_149 } });
+    assert.deepEqual(nearly.kind === "serve" && [nearly.model, nearly.fellBack], [KIMI, false]);
+    // The budget models are still refused with the budget's message.
+    const deepseek = decide({ ...base, requested: MODEL, counted: { ...BUDGET_SPENT, [KIMI]: 50_000 } });
+    assert.equal(deepseek.kind === "refuse" && deepseek.details.reason, "budget");
+  });
+
+  it("never counts Kimi against the budget", () => {
+    const cfg = config();
+    assert.equal(planBudgetUsed("plus", { [KIMI]: 96_150 }, cfg), 0);
+    assert.equal(planBudgetUsed("max", { [MODEL]: 1_000, [KIMI]: 256_400, [HY4]: 1_000, [GLM]: 1_000 }, cfg), 1_000 + 600 + 3_000);
+    assert.deepEqual(planBudget("plus", cfg).rates, { deepseek: 1, hy4: 0.6, glm: 3 });
+    assert.deepEqual(planBudgetMeter("plus", cfg).rates, { [MODEL]: 1, [HY4]: 0.6, [GLM]: 3 });
+    // The budget one token short of spent, with Kimi used up: DeepSeek still serves.
+    const room = decide({ ...base, requested: MODEL, counted: { [MODEL]: 19_229_999, [KIMI]: 96_150 } });
+    assert.deepEqual(room.kind === "serve" && room.model, MODEL);
+  });
+
+  it("falls back from Kimi at its limit to DeepSeek only while the budget has room, else the budget refusal", () => {
+    const fell = decide({ ...base, requested: KIMI, counted: { [MODEL]: 1_000, [KIMI]: 96_150 } });
+    assert.deepEqual(fell.kind === "serve" && [fell.model, fell.fellBack], [MODEL, true]);
+    // The budget spent by Hy4 and GLM (not DeepSeek's own meter): the fallback is refused all the same.
+    const spentByOthers = decide({ ...base, requested: KIMI, counted: { [KIMI]: 96_150, [HY4]: 28_845_000, [GLM]: 1_000_000 } });
+    assert.equal(spentByOthers.kind === "refuse" && spentByOthers.details.reason, "budget");
+    const refused = decide({ ...base, requested: KIMI, counted: { ...BUDGET_SPENT, [KIMI]: 96_150 } });
+    assert.equal(refused.kind, "refuse");
+    assert.equal(refused.kind === "refuse" && refused.code, "plan_limit");
+    assert.equal(refused.kind === "refuse" && refused.details.reason, "budget");
+    assert.equal(refused.kind === "refuse" && refused.message, "Weekly budget used: ~300M of ~300M DeepSeek-token units. DeepSeek 1x, Hy4 0.6x, GLM 3x. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Max for ~1B units a week: dl.new/upgrade");
+  });
+
+  it("serves Kimi through the API with the budget spent, without reserving against the budget", async () => {
+    const { service, token } = await world();
+    await subscribe(service, "plus");
+    // Spend the budget on DeepSeek: 4M uncached tokens count ~4M, past 19.23M counted in five.
+    service.setLuminal(() => completion(luminalUsage(4_000_000, 10)));
+    let spent = false;
+    for (let i = 0; i < 8 && !spent; i++) {
+      const response = await chat(service, token, MODEL);
+      if (response.status !== 200) {
+        assert.equal((await errorOf(response)).reason, "budget");
+        spent = true;
+      }
+      await service.settle();
+    }
+    assert.ok(spent, "the budget is spent");
+    const deepseekCalls = service.calls.luminal.length;
+    // Kimi still serves from its own allowance (60,000 fresh tokens: 60,010 counted of 96,150).
+    service.setLiquid(() => liquidCompletion(luminalUsage(60_000, 10), 0.3));
+    const kimi = await chat(service, token, KIMI);
+    assert.equal(kimi.status, 200, await kimi.clone().text());
+    assert.equal(kimi.headers.get("x-dl-fallback"), null);
+    assert.equal(service.calls.liquid.length, 1);
+    await service.settle();
+    // Past Kimi's allowance the DeepSeek fallback would spend the budget, which is gone: the budget refusal.
+    const past = await chat(service, token, KIMI);
+    assert.equal(past.status, 200, "the second Kimi request still fits: its meter had room when it was reserved");
+    await service.settle();
+    const third = await chat(service, token, KIMI);
+    assert.equal(third.status, 402);
+    assert.equal((await errorOf(third)).reason, "budget");
+    assert.equal(service.calls.liquid.length, 2);
+    assert.equal(service.calls.luminal.length, deepseekCalls, "no DeepSeek fallback past a spent budget");
   });
 });
 
