@@ -23,6 +23,8 @@ const KEY = `dl_sk_${"k".repeat(40)}`;
 const KEY2 = `dl_sk_${"q".repeat(40)}`;
 const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
 const KIMI = "moonshotai/kimi-k3.1-pro";
+const HY4 = "tencent/hy4-flash";
+const GLM = "z-ai/glm-5.3-flash";
 const ROOT = mkdtempSync(join(tmpdir(), "dl-t3-setup-test-"));
 let homes = 0;
 after(() => rm(ROOT, { recursive: true, force: true }));
@@ -44,9 +46,10 @@ function expectedInstance(key: string, kimi: boolean) {
       { name: "ANTHROPIC_AUTH_TOKEN", value: key, sensitive: true },
       { name: "ANTHROPIC_API_KEY", value: "", sensitive: false },
       { name: "ANTHROPIC_MODEL", value: DEEPSEEK, sensitive: false },
-      { name: "ANTHROPIC_DEFAULT_OPUS_MODEL", value: DEEPSEEK, sensitive: false },
+      { name: "ANTHROPIC_DEFAULT_OPUS_MODEL", value: kimi ? KIMI : DEEPSEEK, sensitive: false },
       { name: "ANTHROPIC_DEFAULT_SONNET_MODEL", value: DEEPSEEK, sensitive: false },
       { name: "ANTHROPIC_DEFAULT_HAIKU_MODEL", value: DEEPSEEK, sensitive: false },
+      { name: "ANTHROPIC_DEFAULT_FABLE_MODEL", value: DEEPSEEK, sensitive: false },
       { name: "ANTHROPIC_SMALL_FAST_MODEL", value: DEEPSEEK, sensitive: false },
       { name: "CLAUDE_CODE_MAX_CONTEXT_TOKENS", value: "1048576", sensitive: false },
     ],
@@ -70,7 +73,7 @@ interface Home {
 }
 
 /** A fake HOME, linux, T3 Code not running, a saved key, DeepSeek only, every program run recorded. */
-async function fakeHome(settings?: unknown, options: { kimi?: boolean; key?: string } = {}): Promise<Home> {
+async function fakeHome(settings?: unknown, options: { kimi?: boolean; key?: string; models?: readonly { id: string }[] } = {}): Promise<Home> {
   const home = join(ROOT, `home-${++homes}`);
   const path = join(home, ".t3", "userdata", "settings.json");
   await mkdir(join(home, ".t3", "userdata"), { recursive: true });
@@ -84,7 +87,7 @@ async function fakeHome(settings?: unknown, options: { kimi?: boolean; key?: str
     deps: (overrides = {}) => ({
       env: { HOME: home },
       readDlKey: async () => ({ key: options.key ?? KEY, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
-      models: async () => (options.kimi ? [{ id: DEEPSEEK }, { id: KIMI }] : [{ id: DEEPSEEK }]),
+      models: async () => options.models ?? (options.kimi ? [{ id: DEEPSEEK }, { id: KIMI }] : [{ id: DEEPSEEK }]),
       terminal: false,
       pidAlive: () => false,
       platform: "linux",
@@ -134,6 +137,25 @@ describe("dl t3 setup", () => {
     assert.deepEqual(saved.providerInstances["dl-claude"], expectedInstance(KEY, true));
     assert.deepEqual(saved.providerModelPreferences["dl-claude"], expectedPrefs(true));
     assert.deepEqual(saved.defaultModelSelection, OUR_DEFAULT);
+  });
+
+  it("lists all four models in plan order and maps Opus, Haiku and Fable to their models", async () => {
+    const models = [{ id: GLM }, { id: HY4 }, { id: KIMI }, { id: DEEPSEEK }];
+    const h = await fakeHome(undefined, { models });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    const saved = await json(h.path);
+    assert.deepEqual(saved.providerInstances["dl-claude"].config.customModels, [
+      { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash", capabilities: {} },
+      { slug: KIMI, name: "Kimi K3.1", capabilities: {} },
+      { slug: HY4, name: "Hy4 Flash", capabilities: {} },
+      { slug: GLM, name: "GLM 5.3 Flash", capabilities: {} },
+    ]);
+    const env = Object.fromEntries(saved.providerInstances["dl-claude"].environment.map((entry: { name: string; value: string }) => [entry.name, entry.value]));
+    assert.equal(env.ANTHROPIC_MODEL, DEEPSEEK);
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, KIMI);
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, HY4);
+    assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL, GLM);
+    assert.deepEqual(saved.providerModelPreferences["dl-claude"].modelOrder, [DEEPSEEK, KIMI, HY4, GLM]);
   });
 
   it("keeps every other key, backs up once, and dl t3 remove restores the file exactly", async () => {

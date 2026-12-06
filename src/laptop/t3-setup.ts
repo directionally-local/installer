@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL } from "./claude.js";
 import { browserSignIn, dlKeyPath, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
 import { freeTierModels } from "./opencode.js";
-import { hasKimi, KIMI_MODEL, planModelName } from "./plan-models.js";
+import { claudePlanRoles, planModelName, planOrder } from "./plan-models.js";
 import { t3Command } from "./t3.js";
 
 /**
@@ -15,9 +15,10 @@ import { t3Command } from "./t3.js";
  * T3 Code reads its provider instances from ~/.t3/userdata/settings.json ($T3CODE_HOME/userdata
  * when set). dl writes one instance, "dl-claude": T3 Code's own Claude agent driver
  * (`claudeAgent`) pointed at dl's Anthropic-style endpoint with the person's dl key as
- * ANTHROPIC_AUTH_TOKEN, listing dl's models (DeepSeek V4.1 Flash; Kimi K3.1 when the plan's
- * GET /v1/models lists it) and hiding T3 Code's bundled Claude models under it. New threads
- * start on it: defaultModelSelection is set to dl claude · DeepSeek. What that replaced
+ * ANTHROPIC_AUTH_TOKEN, listing dl's models (DeepSeek V4.1 Flash first, then Kimi K3.1, Hy4
+ * Flash and GLM 5.3 Flash when the plan's GET /v1/models lists them) and hiding T3 Code's bundled
+ * Claude models under it. New threads start on it: defaultModelSelection is set to dl claude ·
+ * DeepSeek. What that replaced
  * (defaultModelSelection, providerModelPreferences) is kept in t3-setup.json next to dl's key,
  * mode 600, so `dl t3 remove` puts it back exactly.
  *
@@ -62,8 +63,8 @@ const DETECT_TIMEOUT_MS = 20_000;
 export const T3_SETUP_USAGE = `  Usage: dl t3 setup | dl t3 remove
 
   dl t3 setup adds "dl claude" to T3 Code (~/.t3/userdata/settings.json): T3 Code's Claude agent on
-  your dl plan, with DeepSeek V4.1 Flash (and Kimi K3.1 on Plus and Max), and makes it the model new
-  threads start on. Signs in first if needed; nothing is pasted. If the T3 Code app is open it is
+  your dl plan, with DeepSeek V4.1 Flash (and Kimi K3.1, Hy4 Flash and GLM 5.3 Flash when your plan
+  lists them), and makes it the model new threads start on. Signs in first if needed; nothing is pasted. If the T3 Code app is open it is
   restarted (macOS); a running t3 server is left alone and the command to restart it is shown.
   Rerunning it changes nothing. The first change keeps a backup (settings.json.bak).
 
@@ -127,27 +128,26 @@ export function t3SetupStatePath(env: Env): string {
 }
 
 /** The provider instance dl writes: T3 Code's Claude agent on dl's Anthropic endpoint. */
-export function dlClaudeInstance(input: { key: string; origin: string; kimi: boolean }): Record<string, unknown> {
+export function dlClaudeInstance(input: { key: string; origin: string; models: readonly { id: string }[] }): Record<string, unknown> {
   const env = (name: string, value: string, sensitive = false) => ({ name, value, sensitive });
+  const roles = claudePlanRoles(input.models);
   return {
     driver: "claudeAgent",
     displayName: DL_CLAUDE_DISPLAY_NAME,
     accentColor: DL_CLAUDE_ACCENT,
     enabled: true,
     config: {
-      customModels: [
-        { slug: CLAUDE_MODEL, name: planModelName({ id: CLAUDE_MODEL }), capabilities: {} },
-        ...(input.kimi ? [{ slug: KIMI_MODEL, name: planModelName({ id: KIMI_MODEL }), capabilities: {} }] : []),
-      ],
+      customModels: planOrder(input.models).map((model) => ({ slug: model.id, name: planModelName(model), capabilities: {} })),
     },
     environment: [
       env("ANTHROPIC_BASE_URL", `${input.origin}/anthropic`),
       env("ANTHROPIC_AUTH_TOKEN", input.key, true),
       env("ANTHROPIC_API_KEY", ""),
       env("ANTHROPIC_MODEL", CLAUDE_MODEL),
-      env("ANTHROPIC_DEFAULT_OPUS_MODEL", CLAUDE_MODEL),
+      env("ANTHROPIC_DEFAULT_OPUS_MODEL", roles.opus),
       env("ANTHROPIC_DEFAULT_SONNET_MODEL", CLAUDE_MODEL),
-      env("ANTHROPIC_DEFAULT_HAIKU_MODEL", CLAUDE_MODEL),
+      env("ANTHROPIC_DEFAULT_HAIKU_MODEL", roles.haiku),
+      env("ANTHROPIC_DEFAULT_FABLE_MODEL", roles.fable),
       env("ANTHROPIC_SMALL_FAST_MODEL", CLAUDE_MODEL),
       env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(CLAUDE_CONTEXT_WINDOW)),
     ],
@@ -155,8 +155,8 @@ export function dlClaudeInstance(input: { key: string; origin: string; kimi: boo
 }
 
 /** dl claude's providerModelPreferences entry: T3 Code's Claude models hidden, dl's in order. */
-export function dlClaudePreferences(kimi: boolean): Record<string, unknown> {
-  return { hiddenModels: [...T3_BUNDLED_CLAUDE_SLUGS], modelOrder: kimi ? [CLAUDE_MODEL, KIMI_MODEL] : [CLAUDE_MODEL] };
+export function dlClaudePreferences(models: readonly { id: string }[]): Record<string, unknown> {
+  return { hiddenModels: [...T3_BUNDLED_CLAUDE_SLUGS], modelOrder: planOrder(models).map((model) => model.id) };
 }
 
 export const DL_CLAUDE_DEFAULT_SELECTION = { instanceId: DL_CLAUDE_INSTANCE, model: CLAUDE_MODEL };
@@ -560,8 +560,8 @@ export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3Setu
     });
     if (!key) return 1;
   }
-  const kimi = hasKimi(await (deps.models ?? defaultModels)(key));
-  const input = { instance: dlClaudeInstance({ key: key.key, origin: key.baseUrl, kimi }), preferences: dlClaudePreferences(kimi), path: r.path };
+  const models = await (deps.models ?? defaultModels)(key);
+  const input = { instance: dlClaudeInstance({ key: key.key, origin: key.baseUrl, models }), preferences: dlClaudePreferences(models), path: r.path };
 
   if (!applySetup(first.settings, input).changed) {
     // `dl t3` means "T3 Code on dl, now": the app holds its settings in memory, so one that was
