@@ -64,16 +64,51 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
     models: plan === null ? [] : planLimits(plan, config).map((entry) => {
       const row = meters.models.find((meter) => meter.model === entry.model);
       const used = Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
-      return { model: entry.model, name: entry.name, countedUsed: used, countedLimit: entry.countedTokens, realLimit: entry.realTokens, share: entry.countedTokens > 0 ? Math.min(1, used / entry.countedTokens) : null };
+      return {
+        model: entry.model,
+        name: entry.name,
+        countedUsed: used,
+        countedLimit: entry.countedTokens,
+        realLimit: entry.realTokens,
+        share: entry.countedTokens > 0 ? Math.min(1, used / entry.countedTokens) : null,
+        // What the customer's own page would draw for this model: counted over the meter, as real
+        // tokens at the plan mix. On a plan with a shared budget this is not the week's spend: the
+        // budget can be spent while this row still reads part full (and sits above 100% once a
+        // grant served past the meter, ENG-428).
+        page: {
+          usedAtPlanMix: entry.countedTokens > 0 ? Math.round((used / entry.countedTokens) * entry.realTokens) : 0,
+          state: used >= entry.countedTokens ? "used_up" : used >= entry.countedTokens * 0.8 ? "warning" : "ok",
+          countedThisWeek: row?.counted ?? 0,
+          prompt: row?.prompt ?? 0,
+          cached: row?.cached ?? 0,
+          output: row?.output ?? 0,
+          requests: row?.requests ?? 0,
+        },
+      };
     }),
     grants: (await accountObject.tokenGrants(now)).map((grant) => ({ id: grant.id, model: grant.model, tokens: grant.tokens, used: grant.used, left: grant.left, expiresAt: new Date(grant.expiresAt).toISOString() })),
     // The plan route's own answer for DeepSeek, then what the request path does with it: a
     // refusal a grant can still carry (it comes off the grant, never the plan's week), and the
     // reservation's walls for a served request.
-    deepseek: routed === null
-      ? null
-      : routed.kind === "refuse"
-        ? { kind: "refuse", status: routed.status, code: routed.code, message: routed.message, details: routed.details, grantLeft: await accountObject.grantTokensLeft(now) }
-        : { kind: "serve", model: routed.model, fellBack: routed.fellBack, reservation },
+    deepseek: await (async (): Promise<Record<string, unknown> | null> => {
+      if (routed === null) return null;
+      const grantLeft = await accountObject.grantTokensLeft(now);
+      // The grant rule the request path applies after a refusal: a grant with tokens left carries
+      // DeepSeek (it comes off the grant, never the plan's week).
+      if (routed.kind === "serve") return { kind: "serve", model: routed.model, fellBack: routed.fellBack, reservation };
+      // A refusal a grant still carries (the request path's rule): it comes off the grant, so the
+      // request is served once, off the grant, and refused after it only when it runs out.
+      const carried = grantLeft > 0;
+      return {
+        kind: "refuse",
+        status: routed.status,
+        code: routed.code,
+        message: routed.message,
+        details: routed.details,
+        grantLeft,
+        carries: carried,
+        summary: carried ? `the plan's budget is spent; the request is carried by the grant (${Math.round(grantLeft / countedFactor(config.cachedTokenWeight))} real tokens left)` : "refused: weekly budget spent, no grant left",
+      };
+    })(),
   });
 }

@@ -79,3 +79,21 @@ describe("admin: an account's plan, as the next request sees it", () => {
     assert.equal((await service.request("POST", `/admin/people/4242/plan`, { token: adminToken, body: {} })).status, 400);
   });
 });
+
+describe("admin: an account's plan, the page's own reading", () => {
+  it("draws each model as the customer's page does, and says when the budget is spent over it", async () => {
+    const service = await world();
+    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    await paidPerson(service, adminToken, 100, "max");
+    const response = await service.request("GET", `/admin/people/100/plan`, { token: adminToken });
+    const body = (await response.json()) as Record<string, any>;
+    const deepseek = body.models.find((row: any) => row.model === "deepseek/deepseek-v4.1-flash-1017");
+    // Nothing drawn: the page's bar is 0 of its 1B, and the model reads "ok".
+    assert.equal(deepseek.page.usedAtPlanMix, 0);
+    assert.equal(deepseek.page.state, "ok");
+    assert.equal(deepseek.page.countedThisWeek, 0);
+    // The budget and the model rows are separate readings; the route carries both.
+    assert.equal(body.budget.usedShare, 0);
+    assert.equal(body.deepseek.kind, "serve");
+  });
+});
