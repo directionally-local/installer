@@ -65,11 +65,13 @@ interface DirectoryGate {
  * Directory's overrides, and `spend` when the cron has it): one row per model, over every upstream
  * we serve it on.
  */
-export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = []): StatusTarget[] {
+export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = [], all = false): StatusTarget[] {
   const out: StatusTarget[] = [];
   const add = (id: string, name: string, model: FreeModel | undefined, fast: boolean): void => {
     if (!model) return;
+    // `all`: every row whatever its routing, for naming history. Only names are read from it.
     const providers = servingProviders(config, model, spend, cooledDown);
+    if (!all && providers.length === 0) return;
     if (providers.length === 0) return;
     out.push({ id, name, modelId: model.id, fast, providers });
   };
@@ -121,7 +123,19 @@ export function providerServing(config: FreeConfig, provider: string, model: Fre
  * The gated Fireworks pilot is left out: only Fast plans and its allowlist reach it.
  */
 export function servingProviders(config: FreeConfig, model: FreeModel, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = []): string[] {
-  const ready = (provider: string) => !cooledDown.includes(provider) && providerServing(config, provider, model, spend);
+  // A model whose own provider is gone (Kimi's Liquid, dropped 6 Dec) is still served on a registry
+  // provider that lists it (openrelay/, deepinfra/ upstream ids, as /admin/config shows): that is a
+  // route people get, so the row probes it. Pro-only providers serve dl Pro only and never reach here.
+  const name = model.id.slice(model.id.lastIndexOf("/") + 1);
+  const listedOn = (provider: string) => isRegistryProvider(provider) && providerKey(config, provider) !== undefined
+    && providerSettings(config, provider).models.some((entry) => entry === model.id || entry.endsWith("/" + name))
+    && providerSettings(config, provider).plans !== "pro" && providerSettings(config, provider).status === "on"
+    && upstreamBlock(config, model, provider, spend) === undefined;
+  const ready = (provider: string) => !cooledDown.includes(provider) && (providerServing(config, provider, model, spend) || listedOn(provider));
+  // Ultra Fast's row carries a Fast model whose provider is Fireworks, not on the model's first-choice
+  // list (that list is the standard split): the pilot itself, a key and on.
+  const pilot = PROVIDERS.find((entry) => entry.fastTier === true);
+  if (pilot && model.provider === pilot.id) return providerKey(config, pilot.id) !== undefined && providerSettings(config, pilot.id).status === "on" ? [pilot.id] : [];
   if (isRegistryProvider(model.provider)) return ready(model.provider) ? [model.provider] : [];
   const usual = usualServing(config, model, spend);
   // The firstChoice upstreams with a share (`firstChoicePercent > 0`) that can serve, less the
@@ -135,7 +149,7 @@ export function servingProviders(config: FreeConfig, model: FreeModel, spend: Pr
   // What everyone gets first: a firstChoice upstream at 100%, else the usual provider. Then every
   // other serving upstream (the mix the split sends people to), and the backups app.ts retries on.
   const first = [...serving.filter((entry) => entry.share >= 100).map((entry) => entry.provider), ...(usual !== undefined && ready(usual) ? [usual] : []), ...serving.map((entry) => entry.provider)];
-  const backups = (model.backups ?? []).map((upstream) => upstream.provider as string).filter((provider) => ready(provider));
+  const backups = (model.backups ?? []).map((upstream) => upstream.provider as string).filter((provider) => provider !== "fireworks" && ready(provider));
   return [...new Set([...first, ...backups])];
 }
 
@@ -324,10 +338,14 @@ export function uptimeJson(report: UptimeReport, config: FreeConfig): UptimeView
     const total = totals.get(target.id);
     return { id: target.id, name: target.name, probes: total?.probes ?? 0, ok: total?.ok ?? 0, fast: target.fast, modelId: target.modelId, provider: target.providers[0] ?? "" };
   });
+  // A probe written while a route was up keeps its row for 90 days: name it from the model list, not
+  // from today's routing, so the page names a model that is down right now instead of showing its id.
   const known = new Set(targets.map((target) => target.id));
+  const every = statusTargets(config, EMPTY_SPEND, [], true);
   for (const total of report.targets) {
     if (known.has(total.id)) continue;
-    targets.push({ id: total.id, name: total.id, probes: total.probes, ok: total.ok, fast: false, modelId: "", provider: "" });
+    const row = every.find((target) => target.id === total.id);
+    targets.push({ id: total.id, name: row?.name ?? total.id, probes: total.probes, ok: total.ok, fast: row?.fast ?? false, modelId: row?.modelId ?? "", provider: "" });
   }
   return { now: report.now, fromDay: report.fromDay, toDay: report.toDay, targets, days: report.days };
 }
