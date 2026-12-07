@@ -115,7 +115,7 @@ import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream,
 import type { RegistryProviderId, RegistryRoute } from "./providers.js";
 import { accessOf, approxTokens, configuredUpstreams, contextTooLong, firstChoiceFor, firstChoiceUpstreams, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
-import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, uptimeJson } from "./status-probe.js";
+import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
 import { isResponse, toChatCompletion, toChatStream, toResponsesRequest } from "./openai-responses.js";
 import { anthropicError, errorStatus, estimateInputTokens, toAnthropicMessage, toAnthropicStream, toChatRequest } from "./anthropic.js";
@@ -6506,6 +6506,26 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const days = raw === null ? 90 : Number(raw);
     if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
     return json(uptimeJson(await statusUptime(c.env.STATUS, days, now), c.config), 200, { "cache-control": "no-store" });
+  }
+  if (method === "POST" && rest === "status/void") {
+    // Voids a window of status history (Ash's spec): the minute, hour and day rollups drop every
+    // bucket the window touches (whole-bucket by design, status-object.ts #void), and the config
+    // log records who, why and what went. {from, to} are epoch ms, at most 7 days apart; {dryRun}
+    // counts only and logs nothing.
+    const body = await readJson(c);
+    if (!body) return apiError(400, "invalid_request", "Send {from, to, reason} with epoch ms from < to.");
+    const { from, to } = body;
+    if (!Number.isInteger(from) || !Number.isInteger(to)) return apiError(400, "invalid_request", "from and to must be epoch milliseconds (integers).");
+    if ((from as number) >= (to as number)) return apiError(400, "invalid_request", "from must be before to.");
+    if ((to as number) - (from as number) > 7 * DAY_MS) return apiError(400, "invalid_request", "from–to must be at most 7 days.");
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (reason === "") return apiError(400, "invalid_request", "reason must be a non-empty string.");
+    if (reason.length > 500) return apiError(400, "invalid_request", "reason must be at most 500 characters.");
+    if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return apiError(400, "invalid_request", "dryRun must be true or false.");
+    const dryRun = body.dryRun === true;
+    const deleted = await statusVoid(c.env.STATUS, from as number, to as number, dryRun);
+    if (!dryRun) await directory(c).logStatusVoid({ from: from as number, to: to as number, reason, result: deleted }, actor);
+    return json({ from, to, reason, dryRun, deleted, log: dryRun ? null : { key: "status_void" } }, 200);
   }
   if (method === "GET" && rest === "funnel/copies") return adminFunnelCopies(c);
   if (method === "GET" && rest === "no-github") {
