@@ -105,6 +105,10 @@ class SseText {
   #buffer = "";
   /** The stream said it is finished: a finish reason, usage, or `[DONE]`. */
   finished = false;
+  /** The last finish_reason seen, if any. */
+  finishReason: string | undefined;
+  /** Whether any visible assistant content was emitted (non-empty content or tool_calls; reasoning does not count). */
+  hasVisibleContent = false;
 
   constructor(private readonly onText: (text: string) => void) {}
 
@@ -123,7 +127,7 @@ class SseText {
         continue;
       }
       if (!data) continue;
-      let parsed: { choices?: Array<{ finish_reason?: unknown }>; usage?: unknown } | undefined;
+      let parsed: { choices?: Array<{ delta?: Record<string, unknown>; finish_reason?: unknown }>; usage?: unknown } | undefined;
       try {
         parsed = JSON.parse(data) as typeof parsed;
       } catch {
@@ -131,7 +135,21 @@ class SseText {
       }
       const text = outputText(parsed);
       if (text) this.onText(text);
-      if (parsed?.usage || parsed?.choices?.some((choice) => typeof choice?.finish_reason === "string")) this.finished = true;
+      const choices = parsed?.choices;
+      if (Array.isArray(choices)) {
+        for (const choice of choices) {
+          const delta = choice?.delta;
+          if (delta) {
+            if (typeof delta.content === "string" && delta.content.length > 0) this.hasVisibleContent = true;
+            if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) this.hasVisibleContent = true;
+          }
+          if (typeof choice?.finish_reason === "string") {
+            this.finishReason = choice.finish_reason;
+            this.finished = true;
+          }
+        }
+      }
+      if (parsed?.usage) this.finished = true;
     }
   }
 }
@@ -141,17 +159,23 @@ export const DEGENERATE_ERROR_MESSAGE = "The model started repeating junk instea
 const cutEvent = (): Uint8Array =>
   new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: DEGENERATE_ERROR_MESSAGE, type: "upstream_error", code: "degenerate_stream" } })}\n\ndata: [DONE]\n\n`);
 
-export type GuardResult = { degenerate: DegenerateInfo } | { stream: ReadableStream<Uint8Array> };
+export type GuardResult = { degenerate: DegenerateInfo } | { empty: true } | { stream: ReadableStream<Uint8Array> };
 
 /**
  * Reads the head of `body` (HEAD_CHARS of output, or the stream's end or finish, whichever is
  * first). A degenerate head is cancelled and returned as `{ degenerate }`, with nothing sent on;
  * otherwise `{ stream }` replays the head and passes the rest through, and if it degenerates
  * later it calls `onDegenerate`, cancels the upstream and ends with an error event and `[DONE]`.
+ *
+ * When `emptyOnTruncated` is true (Autoloops only), the head loop keeps buffering until it sees
+ * visible assistant content, a finish_reason, `[DONE]`/end, or the byte cap — regardless of
+ * HEAD_CHARS and without the one-shot HEAD_WAIT_MS deadline — so a stream that ends with
+ * `finish_reason: "length"` and no visible content can be returned as `{ empty: true }`.
  */
-export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number }): Promise<GuardResult> {
+export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyOnTruncated?: boolean }): Promise<GuardResult> {
   const headChars = options.headChars ?? HEAD_CHARS;
   const headWaitMs = options.headWaitMs ?? HEAD_WAIT_MS;
+  const emptyOnTruncated = options.emptyOnTruncated ?? false;
   const reader = body.getReader();
   const watch = new DegenerateWatch();
   let caught: DegenerateInfo | undefined;
@@ -168,16 +192,18 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   });
   const guard = { sse, onCaught: () => caught, onDegenerate: options.onDegenerate };
   try {
-    while (!caught && !sse.finished && watch.chars < headChars && headBytes < HEAD_MAX_BYTES) {
+    while (!caught && !sse.finished && (emptyOnTruncated ? !sse.hasVisibleContent : watch.chars < headChars) && headBytes < HEAD_MAX_BYTES) {
       const pending = reader.read();
       let result: ReadableStreamReadResult<Uint8Array> | "wait";
       try {
-        result = await Promise.race([pending, deadline]);
+        result = await Promise.race(emptyOnTruncated ? [pending] : [pending, deadline]);
       } catch (error) {
         // A failed read in the head: replay what came and let the failure surface as before.
         return { stream: replay(head, reader, undefined, { failure: error }) };
       }
       // Too slow to judge before answering: the read still under way is the stream's next chunk.
+      // This only applies when not in emptyOnTruncated mode (Autoloops), where we wait as long as
+      // it takes for visible content or finish_reason.
       if (result === "wait") return { stream: replay(head, reader, guard, { pending }) };
       if (result.done) {
         sse.push(undefined);
@@ -194,6 +220,10 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   if (caught) {
     await reader.cancel("degenerate").catch(() => undefined);
     return { degenerate: caught };
+  }
+  if (emptyOnTruncated && sse.finishReason === "length" && !sse.hasVisibleContent) {
+    await reader.cancel("empty").catch(() => undefined);
+    return { empty: true };
   }
   if (ended) return { stream: replay(head, reader, undefined) };
   return { stream: replay(head, reader, guard) };

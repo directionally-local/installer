@@ -296,6 +296,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   fireworksApiKey: string | undefined;
   /** Seconds to wait for Fireworks' response headers before a transient 503 (FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS). */
   fireworksFirstByteTimeoutSeconds: number;
+  /**
+   * Autoloops' API key (AUTOLOOPS_API_KEY, a secret). Never logged. Its other settings are the
+   * registry ones (`providerCredit.autoloops` and the like, providers.ts).
+   */
+  autoloopsApiKey: string | undefined;
+  /** Seconds to wait for Autoloops' response headers before a transient 503 (AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS). */
+  autoloopsFirstByteTimeoutSeconds: number;
   /** The speed probes (SPEED_PROBES, default on; also a runtime setting): one tiny request per model every 10 minutes (probes.ts). */
   speedProbes: boolean;
   /** The kill switch from `env`; the admin endpoint has its own, and either one pauses. */
@@ -810,6 +817,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     deepinfraFirstByteTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS, 30, "DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS"),
     fireworksApiKey: text(env.FIREWORKS_API_KEY),
     fireworksFirstByteTimeoutSeconds: timeoutSeconds(env.FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS"),
+    autoloopsApiKey: text(env.AUTOLOOPS_API_KEY),
+    autoloopsFirstByteTimeoutSeconds: timeoutSeconds(env.AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS"),
     speedProbes: flag(env.SPEED_PROBES, true, "SPEED_PROBES"),
     ...registrySettings(env),
     ...planSettings(env),
@@ -1008,6 +1017,15 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerPlans.fireworks": plans("FIREWORKS_PLANS", d["providerPlans.fireworks"]),
     "providerModels.fireworks": list("FIREWORKS_MODELS", d["providerModels.fireworks"], isRegistryModelList, "a comma-separated list of Fireworks model ids"),
     "providerAllowlist.fireworks": idList("FIREWORKS_ALLOWLIST", d["providerAllowlist.fireworks"]),
+    "providerStatus.autoloops": status("AUTOLOOPS_STATUS", d["providerStatus.autoloops"]),
+    "providerCredit.autoloops": amount(env.AUTOLOOPS_CREDIT_USD, d["providerCredit.autoloops"], "AUTOLOOPS_CREDIT_USD"),
+    "providerWeeklyCredit.autoloops": usd(env.AUTOLOOPS_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.autoloops"]!, "AUTOLOOPS_WEEKLY_CREDIT_USD"),
+    "providerPersonWeeklyUsd.autoloops": usd(env.AUTOLOOPS_PERSON_WEEKLY_USD, d["providerPersonWeeklyUsd.autoloops"]!, "AUTOLOOPS_PERSON_WEEKLY_USD"),
+    "providerOptIn.autoloops": flag(env.AUTOLOOPS_OPT_IN, d["providerOptIn.autoloops"], "AUTOLOOPS_OPT_IN"),
+    "providerPlans.autoloops": plans("AUTOLOOPS_PLANS", d["providerPlans.autoloops"]),
+    "providerModels.autoloops": list("AUTOLOOPS_MODELS", d["providerModels.autoloops"], isRegistryModelList, "a comma-separated list of Autoloops model ids"),
+    "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": usd(env.AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017"]!, "AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
+    "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": share("AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.autoloops.deepseek-v4.1-flash-1017"]),
   };
 }
 

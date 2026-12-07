@@ -23,7 +23,7 @@
 import type { Prices } from "./config.js";
 
 /** Who serves a model (see providers.ts). OpenRouter stays for the old setting; the free tier doesn't use it. */
-export type Provider = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "openrouter";
+export type Provider = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "openrouter" | "autoloops";
 
 /**
  * A model's line, as /v1/providers shows it: what the model is, whoever serves it. Not a
@@ -216,6 +216,9 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // https://api.deepinfra.com/v1/openai/models on 2026-12-03. Its list prices, USD per
       // million tokens: a 51% promo may apply, but the list price is the safe upper bound.
       { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017", creditPrices: { input: 0.2, cached: 0.0059, output: 0.6 } },
+      // Last in firstChoice, and its firstChoicePercent stays 0, so it is never picked as the
+      // primary — it becomes a fallback after the usual provider (Luminal).
+      { provider: "autoloops", upstreamModel: "deepseek-v4.1-flash", creditPrices: { input: 0.141, cached: 0.00282, output: 0.564 } },
     ],
   },
   // Liquid Inference (an exchange: each request goes to the cheapest seller that passes the

@@ -80,6 +80,7 @@ describe("provider registry: OpenAI and Luminal unchanged", () => {
         ["openrelay", "registry", "OPENRELAY_API_KEY"],
         ["deepinfra", "registry", "DEEPINFRA_API_KEY"],
         ["fireworks", "registry", "FIREWORKS_API_KEY"],
+        ["autoloops", "registry", "AUTOLOOPS_API_KEY"],
       ],
     );
   });
@@ -776,7 +777,7 @@ describe("admin providers", () => {
     );
     assert.deepEqual(
       view.providers.map((provider) => provider.id),
-      ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks"],
+      ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks", "autoloops"],
     );
   });
 });
