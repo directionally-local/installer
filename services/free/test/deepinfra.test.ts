@@ -124,6 +124,19 @@ describe("DeepInfra: routing", () => {
     assert.ok(Math.abs(row!.credit_usd - (100 * 0.2 + 10 * 0.6) / 1e6) < 1e-12);
   });
 
+  it("is second for DeepSeek with no share set: Open Relay -> DeepInfra -> Luminal", async () => {
+    const { service, token } = await member({ ...OPENRELAY_ON, DEEPINFRA_API_KEY: KEY, DEEPINFRA_STATUS: "on" });
+    service.setOpenRelay(() => rateLimited());
+    assert.equal((await chat(service, token, MODEL)).status, 200);
+    assert.equal(service.calls.deepinfra.length, 1);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_busy"], ["deepinfra", "ok"]]);
+    // Open Relay's 429 carried a 1s Retry-After: past it, Open Relay is tried again, then DeepInfra, then Luminal.
+    service.clock.now += 2_000;
+    service.setDeepInfra(() => rateLimited());
+    assert.equal((await chat(service, token, MODEL)).status, 200);
+    assert.deepEqual(rows(service).slice(-3).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_busy"], ["deepinfra", "upstream_busy"], ["luminal", "ok"]]);
+  });
+
   it("third: both Open Relay and DeepInfra fail before any bytes, Luminal serves", async () => {
     const { service, token } = await member({ ...OPENRELAY_ON, ...FIRST });
     service.setOpenRelay(() => rateLimited());
