@@ -315,6 +315,8 @@ export interface UptimeTargetView {
   fast: boolean;
   modelId: string;
   provider: string;
+  /** `provider:error` of the target's latest failed minute (admin only, never on the public page). */
+  lastError?: string;
 }
 
 /** What GET /admin/status/uptime answers: the report's days and hours, and every target's totals. */
@@ -362,10 +364,12 @@ export function publicUptimeJson(report: UptimeReport, config: FreeConfig): Publ
  */
 export function uptimeJson(report: UptimeReport, config: FreeConfig): UptimeView {
   const totals = new Map(report.targets.map((target) => [target.id, target]));
+  const lastErrors = new Map((report.lastErrors ?? []).map((row) => [row.id, row.error]));
   // The config's targets name the rows (a probe-only target falls back to its id below).
   const targets: UptimeTargetView[] = statusTargets(config).map((target) => {
     const total = totals.get(target.id);
-    return { id: target.id, name: target.name, probes: total?.probes ?? 0, ok: total?.ok ?? 0, fast: target.fast, modelId: target.modelId, provider: target.providers[0] ?? "" };
+    const lastError = lastErrors.get(target.id);
+    return { id: target.id, name: target.name, probes: total?.probes ?? 0, ok: total?.ok ?? 0, fast: target.fast, modelId: target.modelId, provider: target.providers[0] ?? "", ...(typeof lastError === "string" ? { lastError } : {}) };
   });
   // A probe written while a route was up keeps its row for 90 days: name it from the model list, not
   // from today's routing, so the page names a model that is down right now instead of showing its id.

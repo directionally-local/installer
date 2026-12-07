@@ -278,7 +278,7 @@ describe("GET /admin/status/uptime", () => {
     const day = body.days.find((entry) => entry.day === dayOf(NOW))!;
     assert.deepEqual(day.hours.deepseek!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
     assert.deepEqual(day.hours.kimi!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
-    assert.deepEqual(body.targets.find((entry) => entry.id === "deepseek"), { id: "deepseek", name: "DeepSeek V4.1 Flash", probes: 2, ok: 1, fast: false, modelId: "deepseek/deepseek-v4.1-flash-1017", provider: "luminal" });
+    assert.deepEqual(body.targets.find((entry) => entry.id === "deepseek"), { id: "deepseek", name: "DeepSeek V4.1 Flash", probes: 2, ok: 1, fast: false, modelId: "deepseek/deepseek-v4.1-flash-1017", provider: "luminal", lastError: "luminal:http_500" });
   });
 
   it("lists Ultra Fast when a Fast plan provider is configured", async () => {

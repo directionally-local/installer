@@ -77,6 +77,8 @@ export interface UptimeReport {
   toDay: number;
   days: UptimeDay[];
   targets: UptimeTarget[];
+  /** Each target's latest failed minute's error, admin only (never the public page). */
+  lastErrors?: Array<{ id: string; error: string }>;
 }
 
 interface HourRow {
@@ -222,6 +224,8 @@ export class StatusObject extends DurableObject {
       toDay,
       days: [...byDay.entries()].sort((a, b) => a[0] - b[0]).map(([day, hours]) => ({ day, hours })),
       targets: targets.map((row) => ({ id: row.target_id, probes: row.probes, ok: row.ok })),
+      // The latest slot that wrote any failed minute: what each failed target said, for the admin view.
+      lastErrors: this.ctx.storage.sql.exec<{ id: string; error: string }>("SELECT target_id AS id, error FROM status_minute WHERE ok = 0 AND error IS NOT NULL AND at_minute = (SELECT MAX(at_minute) FROM status_minute WHERE ok = 0) GROUP BY target_id ORDER BY target_id").toArray(),
     };
     return Response.json(report);
   }
