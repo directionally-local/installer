@@ -295,7 +295,7 @@ describe("the daily email budget", () => {
 });
 
 describe("the free tier's lifecycle emails and dl.new accounts", () => {
-  it("skips dl.new accounts for the free tier's kinds, but sends them the plan's", async () => {
+  it("skips dl.new accounts for the free tier's kinds and the Monday email, but sends them the plan's and broadcasts", async () => {
     const { service, stripe } = await world();
     const { account } = await paidAccount(service, stripe);
     assert.ok(account >= PAID_ACCOUNT_BASE);
@@ -303,11 +303,15 @@ describe("the free tier's lifecycle emails and dl.new accounts", () => {
       service.directory().claimUserEmail({ githubId: account, kind, period, now: service.clock.now + 2 * DAY, adminIds: [], includeAdmins: false });
     for (const kind of ["welcome", "welcome_trial", "didnt_start", "week_80", "trial_80", "gone_quiet", "weekly_reset"]) assert.equal(await claim(kind, "w"), undefined, kind);
     assert.ok(await claim("plan_80", "w:deepseek"));
-    // Nor are they candidates of the free tier's Monday email or of broadcasts.
+    // They are still not candidates of the free tier's Monday email.
     const page = await service.directory().weeklyResetCandidates({ now: service.clock.now, after: 0, limit: 100, policy: undefined, adminIds: [], includeAdmins: false });
     assert.equal(page.people.some((person: { githubId: number }) => person.githubId === account), false);
+    // Owner broadcasts now include them, and a claim goes through.
     const audience = await service.directory().broadcastAudience({ id: "b1", audience: "all", from: null, to: null, now: service.clock.now + 3 * DAY, adminIds: [], includeAdmins: false });
-    assert.equal(audience.some((person: { githubId: number }) => person.githubId === account), false);
+    assert.equal(audience.some((person: { githubId: number }) => person.githubId === account), true);
+    const claimed = await service.directory().claimBroadcast({ githubId: account, id: "b1", now: service.clock.now + 3 * DAY, adminIds: [], includeAdmins: false });
+    assert.ok(claimed);
+    assert.equal(claimed.githubId, account);
   });
 });
 
