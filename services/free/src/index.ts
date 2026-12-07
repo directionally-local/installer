@@ -8,3 +8,4 @@ export { AccountObject } from "./account-object.js";
 export { AuthObject } from "./auth-object.js";
 export { DirectoryObject } from "./directory-object.js";
 export { RateLimiterObject } from "./rate-limit-object.js";
+export { StatusObject } from "./status-object.js";
