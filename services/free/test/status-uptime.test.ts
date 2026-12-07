@@ -491,6 +491,19 @@ describe("GET /v1/health/uptime: the site's read key", () => {
     assert.equal((await read(service, "/v1/health/uptime?days=90")).status, 401);
   });
 
+  it("headlines today's uptime only, keeping 90 days of history (probes began 7 Dec)", async () => {
+    // A 90-day headline read ~68% across the unprobed history and looked like an outage (Sina, 8 Dec).
+    const service = await readService();
+    await scheduled(service, NOW - 3 * DAY);
+    await scheduled(service, NOW);
+    const body = (await (await read(service, "/v1/health/uptime?days=90", { headers: { authorization: `Bearer ${KEY}` } })).json()) as { targets: Array<{ id: string; probes: number }>; days: unknown[] };
+    const deepseek = body.targets.find((entry) => entry.id === "deepseek")!;
+    // Each target is probed once per slot: today two slots at most, never three days worth.
+    assert.ok(deepseek.probes >= 1, "today's probes are counted");
+    assert.ok(deepseek.probes <= statusTargets(readFreeConfig(service.env)).length * 2, "and only today's");
+    assert.ok(body.days.length >= 1, "the history is still served");
+  });
+
   it("reads the first of a repeated days parameter, and ignores the rest", async () => {
     const service = await readService();
     const response = await read(service, "/v1/health/uptime?days=90&days=5", { headers: { authorization: `Bearer ${KEY}` } });
@@ -499,3 +512,4 @@ describe("GET /v1/health/uptime: the site's read key", () => {
     assert.equal(body.toDay - body.fromDay, 89, "days=90 (the first value), not 5");
   });
 });
+
