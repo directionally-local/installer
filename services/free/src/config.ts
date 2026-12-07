@@ -674,7 +674,11 @@ export const DEFAULTS = {
   openaiFirstByteTimeoutSeconds: 30,
   openaiCreditUsd: 5000,
   openaiWeeklyCreditUsd: 2000,
-  luminalFirstByteTimeoutSeconds: 30,
+  // ENG-351: Luminal's slow tail (a 30 s first-byte wait hung users). 12 s is the floor of the
+  // rule "Luminal p99 time-to-first-byte on successful requests + 3 s, kept between 12 and 15":
+  // the live value is raised to p99+3 (12–15) via LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS once the
+  // p99 in the upstreams health CSV says so. Other providers keep their own timeouts.
+  luminalFirstByteTimeoutSeconds: 12,
   /** https://luminal.com/pricing, 2026-11-04. */
   luminalPrices: { input: 0.1425, cached: 0.0029, output: 0.57 } as Prices,
   /**

@@ -971,7 +971,7 @@ export function dashboardCsv(table: Exclude<CsvTable, HealthCsvTable | "early-ac
     }
     case "upstreams":
       body = csv(
-        ["window", "upstream", "requests", "errors", "ttft_median_ms", "ttft_p90_ms", "ttfb_median_ms", "cache_hit_share", "credit_usd", "cash_usd", "users", "prompt_tokens", "cached_tokens", "completion_tokens"],
+        ["window", "upstream", "requests", "errors", "ttft_median_ms", "ttft_p90_ms", "ttfb_median_ms", "cache_hit_share", "credit_usd", "cash_usd", "users", "prompt_tokens", "cached_tokens", "completion_tokens", "ttfb_p99_ms"],
         [
           ...data.upstreams.map((row) => [
             row.window,
@@ -988,6 +988,7 @@ export function dashboardCsv(table: Exclude<CsvTable, HealthCsvTable | "early-ac
             row.promptTokens,
             row.cachedTokens,
             row.completionTokens,
+            row.p99TtfbMs,
           ]),
           ...data.upstreamTotals.map((row) => [
             row.window,
@@ -1004,9 +1005,10 @@ export function dashboardCsv(table: Exclude<CsvTable, HealthCsvTable | "early-ac
             row.promptTokens,
             row.cachedTokens,
             row.completionTokens,
+            null,
           ]),
-          ["all_time", "luminal_credit", null, null, null, null, null, null, spend.creditUsedUsd, null, null, null, null, null],
-          ["all_time", "openai_credit", null, null, null, null, null, null, spend.openaiCreditUsedUsd, null, null, null, null, null],
+          ["all_time", "luminal_credit", null, null, null, null, null, null, spend.creditUsedUsd, null, null, null, null, null, null],
+          ["all_time", "openai_credit", null, null, null, null, null, null, spend.openaiCreditUsedUsd, null, null, null, null, null, null],
         ],
       );
       break;
@@ -1117,7 +1119,10 @@ export function healthCsv(table: HealthCsvTable, h: HealthData): Response {
       );
       break;
     case "health-upstreams":
-      body = csv(["upstream", "requests", "errors", "ttft_median_ms", "ttft_p90_ms", "ttfb_median_ms"], h.models.upstreams.map((row) => [row.upstream, row.requests, row.errors, row.medianTtftMs, row.p90TtftMs, row.medianTtfbMs]));
+      body = csv(
+        ["upstream", "requests", "errors", "ttft_median_ms", "ttft_p90_ms", "ttfb_median_ms", "ttfb_p99_ms"],
+        h.models.upstreams.map((row) => [row.upstream, row.requests, row.errors, row.medianTtftMs, row.p90TtftMs, row.medianTtfbMs, row.p99TtfbMs]),
+      );
       break;
     case "health-installs":
       body = csv(

@@ -84,7 +84,7 @@ describe("runtime settings (units)", () => {
       openaiFirstByteTimeoutSeconds: 30,
       luminalCreditUsd: 2000,
       luminalWeeklyCreditUsd: 250,
-      luminalFirstByteTimeoutSeconds: 30,
+      luminalFirstByteTimeoutSeconds: 12,
       "providerStatus.liquid": "paused",
       "providerCredit.liquid": 100,
       "providerWeeklyCredit.liquid": 25,
