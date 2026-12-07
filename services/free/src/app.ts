@@ -2949,7 +2949,9 @@ async function healthUptime(c: Ctx): Promise<Response> {
   if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
   const headers = { "cache-control": "no-store" };
   if (c.request.method === "HEAD") return new Response(null, { status: 200, headers });
-  return json(publicUptimeJson(await statusUptime(c.env.STATUS, days, c.now()), c.config), 200, headers);
+  // The live routing (Directory overrides), as the probe cron reads it: the env alone has every
+  // registry provider paused, so the rows the probe writes would be missing from the page.
+  return json(publicUptimeJson(await statusUptime(c.env.STATUS, days, c.now()), (await runtime(c)).config), 200, headers);
 }
 
 const STATUS_TTL_MS = 30_000;
@@ -6505,7 +6507,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const raw = c.url.searchParams.get("days");
     const days = raw === null ? 90 : Number(raw);
     if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
-    return json(uptimeJson(await statusUptime(c.env.STATUS, days, now), c.config), 200, { "cache-control": "no-store" });
+    return json(uptimeJson(await statusUptime(c.env.STATUS, days, now), (await runtime(c)).config), 200, { "cache-control": "no-store" });
   }
   if (method === "GET" && rest === "funnel/copies") return adminFunnelCopies(c);
   if (method === "GET" && rest === "no-github") {
