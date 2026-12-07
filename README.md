@@ -34,6 +34,8 @@ Update: `dl update`. It updates `dl` when npm has a newer one, with the same ins
 irm https://dl.new/install.ps1 | iex
 ```
 
+If Node.js 22 or newer is missing, the script offers to install it with winget, and if Windows blocks PowerShell scripts it sets the RemoteSigned policy for the current user (no admin).
+
 Then `dl claude` (or `dl opencode`, `dl codex`, `dl pi`, `dl grok`, `dl t3`). It needs Node 22+. Claude Code, OpenCode and Codex all run natively on Windows; Git for Windows is optional (it only adds the Bash tool); WSL 2 is only needed for sandboxed commands or a Linux toolchain.
 
 Hosting background tasks on this computer stays macOS and Linux; on Windows use WSL 2 with systemd and Docker, where dl takes the Linux path.

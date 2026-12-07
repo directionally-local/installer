@@ -78,8 +78,10 @@ export async function route(request: Request, script: string, powershell: string
 export function respond(request: Request, script: string, powershell: string): Response {
   const url = new URL(request.url);
   if (url.protocol === "http:") {
+    // Windows PowerShell 5.1's `irm` follows 301/302 but not 308, so /install.ps1 gets a 301.
+    const status = (request.method === "GET" || request.method === "HEAD") && url.pathname === "/install.ps1" ? 301 : 308;
     url.protocol = "https:";
-    return new Response(null, { status: 308, headers: { Location: url.toString(), ...SECURITY_HEADERS } });
+    return new Response(null, { status, headers: { Location: url.toString(), ...SECURITY_HEADERS } });
   }
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed\n", { status: 405, headers: { Allow: "GET, HEAD", ...textHeaders() } });
