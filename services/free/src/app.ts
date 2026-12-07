@@ -7019,7 +7019,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         if (parsed === "invalid") return apiError(400, "invalid_request", TOKEN_GRANT_USAGE);
         const person = await directory(c).getPerson(githubId);
         if (!person) return apiError(404, "not_found", "No such person.");
-        const tokens = countedLimit(parsed.realTokens, config.cachedTokenWeight);
+        // A grant is REAL tokens, as its name and its label to the customer say: kept as real
+        // tokens, like an old top-up, so what it gives is what it says (ENG-436). Turning real
+        // tokens into counted ones here was the bug: a 1B grant came to 64.1M.
+        const tokens = parsed.realTokens;
         const grant = await account(c, githubId).grantTopup({ id: `grant:${parsed.id}`, tokens, createdAt: now, expiresAt: now + parsed.days * DAY_MS, model: DEEPSEEK_MODEL });
         if (grant.created) {
           await directory(c).logTokenGrant(githubId, { id: parsed.id, realTokens: parsed.realTokens, tokens, days: parsed.days, expiresAt: new Date(grant.expiresAt).toISOString() }, actor);

@@ -96,12 +96,12 @@ describe("an admin's one-time token grant: a Free account past its week", () => 
     assert.equal(refused.status, 402);
     assert.equal(((await refused.json()) as any).error.code, "free_plan_limit");
 
-    // 10,000 real tokens at the plan mix: 10,000 x 0.0641 = 641 counted.
+    // A grant is real tokens (ENG-436): 10,000 granted, 10,000 kept, 286 counted spent per request.
     const granted = await grant(service, adminToken, account, { id: "eng95-burner", realTokens: 10_000, days: 30 });
     assert.equal(granted.status, 200);
-    assert.equal(granted.body.grant.tokens, 641);
+    assert.equal(granted.body.grant.tokens, 10_000);
     assert.equal(granted.body.grant.realTokens, 10_000);
-    assert.equal(granted.body.grant.left, 641);
+    assert.equal(granted.body.grant.left, 10_000);
     assert.equal(granted.body.grant.created, true);
     assert.ok(Date.parse(granted.body.grant.expiresAt) > service.clock.now + 29 * 86_400_000);
 
@@ -110,7 +110,7 @@ describe("an admin's one-time token grant: a Free account past its week", () => 
     assert.equal(served.status, 200, await served.clone().text());
     await service.settle();
     const view = await personView(service, adminToken, account);
-    assert.equal(view.allowance.topups.tokensLeft, 641 - 286);
+    assert.equal(view.allowance.topups.tokensLeft, 10_000 - 286);
     assert.ok(view.allowance.topups.tokensExpiresAt !== null);
     // Scoped to the DeepSeek model: a grant can never be spent on Kimi.
     assert.equal(view.tokenGrants[0].model, MODEL);
@@ -119,19 +119,17 @@ describe("an admin's one-time token grant: a Free account past its week", () => 
     const again = await grant(service, adminToken, account, { id: "eng95-burner", realTokens: 10_000, days: 30 });
     assert.equal(again.status, 200);
     assert.equal(again.body.grant.created, false);
-    assert.equal(again.body.grant.tokens, 641);
-    assert.equal(again.body.grant.left, 641 - 286);
+    assert.equal(again.body.grant.tokens, 10_000);
+    assert.equal(again.body.grant.left, 10_000 - 286);
     assert.equal(again.body.grant.expiresAt, granted.body.grant.expiresAt);
 
-    // Two more requests: the second runs the grant out, the third is the Free plan's refusal again.
+    // The grant is real tokens now (ENG-436), so 10,000 keeps serving long past the two requests
+    // it used to: the Free plan's cap is never the answer while the grant has room.
+    const leftBefore = (await personView(service, adminToken, account)).allowance.topups.tokensLeft;
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
-    const out = await chat(service, key);
-    assert.equal(out.status, 402);
-    assert.equal(((await out.json()) as any).error.code, "free_plan_limit");
-    // What is left is less than one request's minimum, so it is refused rather than overspent.
-    const left = (await personView(service, adminToken, account)).allowance.topups.tokensLeft;
-    assert.ok(left > 0 && left < 286, `grant left ${left}`);
+    const leftAfter = (await personView(service, adminToken, account)).allowance.topups.tokensLeft;
+    assert.ok(leftAfter < leftBefore, `the grant paid, ${leftAfter} left of ${leftBefore}`);
   });
 
   it("refuses a grant with no person, or one past the limits", async () => {
@@ -169,7 +167,7 @@ describe("an admin's one-time token grant: a paid plan past a model's meter", ()
     const before = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
     const countedBefore = before.models.find((model: Record<string, unknown>) => model.model === MODEL).countedUsed;
 
-    assert.equal((await grant(service, adminToken, 8600, { id: "eng95-paying", realTokens: 20_000 })).body.grant.tokens, 1_282);
+    assert.equal((await grant(service, adminToken, 8600, { id: "eng95-paying", realTokens: 20_000 })).body.grant.tokens, 20_000);
     // A request of 286 counted: the grant pays it, the plan's week stays where the cap put it.
     service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
     const served = await paidChat();
@@ -177,7 +175,7 @@ describe("an admin's one-time token grant: a paid plan past a model's meter", ()
     await service.settle();
     const after = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
     assert.equal(after.models.find((model: Record<string, unknown>) => model.model === MODEL).countedUsed, countedBefore, "the plan's week is untouched");
-    assert.equal((await personView(service, adminToken, 8600)).allowance.topups.tokensLeft, 1_282 - 286);
+    assert.equal((await personView(service, adminToken, 8600)).allowance.topups.tokensLeft, 20_000 - 286);
   });
 });
 
@@ -213,7 +211,7 @@ describe("an admin's one-time token grant: never Kimi", () => {
     assert.equal(kimiUsedUp.status, 402, "Kimi's own meter is used up and the fallback is off");
 
     // The grant: the Kimi ask then comes off it as DeepSeek, never as Kimi.
-    assert.equal((await grant(service, adminToken, 8620, { id: "eng95-kimi", realTokens: 20_000 })).body.grant.tokens, 1_282);
+    assert.equal((await grant(service, adminToken, 8620, { id: "eng95-kimi", realTokens: 20_000 })).body.grant.tokens, 20_000);
     const before = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
     const kimiBefore = before.models.find((model: Record<string, unknown>) => model.model === KIMI).countedUsed;
 
@@ -229,7 +227,7 @@ describe("an admin's one-time token grant: never Kimi", () => {
     // The request past a spent week is reserved against the whole grant room it may use (the
     // same one-request overshoot the plan's caps allow), so it can take the rest of the grant.
     const topupsLeft = (await personView(service, adminToken, 8620)).allowance.topups.tokensLeft;
-    assert.ok(topupsLeft < 1_282, `the grant paid, ${topupsLeft} left`);
+    assert.ok(topupsLeft < 20_000, `the grant paid, ${topupsLeft} left`);
   });
 });
 
@@ -276,7 +274,7 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
     assert.equal((await grant(service, adminToken, account, { id: "eng141-oops", realTokens: 10_000, days: 30 })).status, 200);
     const before = await personView(service, adminToken, account);
     assert.equal(before.tokenGrants.length, 1);
-    assert.equal(before.allowance.topups.tokensLeft, 641);
+    assert.equal(before.allowance.topups.tokensLeft, 10_000);
     assert.equal((await service.request("POST", `/admin/people/${account}/grant`, { token: adminToken, body: { id: "eng141-keep", realTokens: 10_000, days: 30 } })).status, 200);
 
     // The grant id is the one the grant route answers with; it carries a colon, so the route takes the rest of the path.
@@ -284,14 +282,14 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
     assert.equal(revoked.status, 200, await revoked.clone().text());
     const body = (await revoked.json()) as Record<string, any>;
     assert.equal(body.revoked.id, "grant:eng141-oops");
-    assert.equal(body.revoked.tokens, 641);
-    assert.equal(body.revoked.left, 641);
+    assert.equal(body.revoked.tokens, 10_000);
+    assert.equal(body.revoked.left, 10_000);
     assert.equal(body.revoked.model, MODEL);
 
     const after = await personView(service, adminToken, account);
     assert.equal(after.tokenGrants.length, 1, "only the other grant is left");
     assert.equal(after.tokenGrants[0].id, "grant:eng141-keep");
-    assert.equal(after.allowance.topups.tokensLeft, 641);
+    assert.equal(after.allowance.topups.tokensLeft, 10_000);
 
     // Sessions and keys are untouched: the web token still works and the key still counts.
     assert.equal((await service.request("GET", "/admin/people", { token: adminToken })).status, 200);
