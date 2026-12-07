@@ -1,3 +1,9 @@
+import { spawn as nodeSpawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { writeFile, rm } from "node:fs/promises";
+import { platform, tmpdir } from "node:os";
+import { join } from "node:path";
+import { agentSpawn } from "./executable.js";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { DEFAULT_MODEL, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { planModelName, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
@@ -25,8 +31,14 @@ import { planModelName, planModelsLine, planOrder, planProviderName } from "./pl
  *  - `x-dl-harness: codex` lets the service word an expired key's refusal for Codex.
  *  - Hosted web search is off: the service has none, so Codex doesn't offer the model a tool
  *    that can't run.
- *  - The model's context window, from the service's /v1/models: Codex doesn't know dl's models,
- *    so without it Codex would guess (it still warns that it has no metadata for the model).
+ *  - The model list in /model: Codex only knows its own models, so dl writes a catalog for this
+ *    run (`model_catalog_json`, a private temporary file) from the plan's models (GET /v1/models),
+ *    reusing the instruction template from the person's own bundled Codex catalog (`codex debug
+ *    models --bundled`) so model behavior is unchanged. Each entry carries its own context window.
+ *    If the bundled catalog can't be read, dl skips the catalog (Codex's own list) and says how to
+ *    pick a model with `-m`. Before handing the catalog over, dl also checks that the person's
+ *    Codex reads it (`codex debug models -c model_catalog_json=…`): a catalog it can't parse would
+ *    stop Codex starting, so dl drops it and falls back to `-m` when it doesn't.
  */
 
 export const HARNESS = "codex" as const;
@@ -82,13 +94,16 @@ function mainModel(models: readonly FreeTierModel[]): FreeTierModel {
 }
 
 /** Codex's arguments: dl's `-c` overrides first, then the person's own, as they are. */
-export function codexArgs(args: readonly string[], origin: string, models: readonly FreeTierModel[], plan: string | null | undefined = null): string[] {
+export function codexArgs(args: readonly string[], origin: string, models: readonly FreeTierModel[], plan: string | null | undefined = null, catalogPath?: string): string[] {
   const picked = choices(args);
   const main = mainModel(models);
+  const withCatalog = catalogPath !== undefined && !picked.provider;
   const overrides = [
     ...providerOverrides(origin, plan),
     ...(picked.provider ? [] : [`model_provider=${toml(PROVIDER_ID)}`]),
-    ...(picked.provider || picked.model ? [] : [`model=${toml(main.id)}`, `model_context_window=${main.contextWindow}`]),
+    ...(picked.provider || picked.model ? [] : [`model=${toml(main.id)}`]),
+    ...(withCatalog ? [`model_catalog_json=${toml(catalogPath)}`] : []),
+    ...(picked.provider || picked.model || withCatalog ? [] : [`model_context_window=${main.contextWindow}`]),
     `web_search=${toml("disabled")}`,
   ];
   return [...overrides.flatMap((override) => ["-c", override]), ...args];
@@ -99,9 +114,113 @@ export function codexEnv(parent: Env, key: string): Env {
   return { ...parent, [KEY_ENV]: key };
 }
 
+/** Extra pieces `dl codex` needs, replaceable in tests. */
+export interface CodexDeps extends LaunchDeps {
+  /** `codex debug models --bundled`'s output; runs the binary unless replaced. */
+  bundled?: (binary: string, env: Env) => Promise<string>;
+  /** Writes dl's catalog for this run; a 0600 file in the temp directory unless replaced. */
+  writeCatalog?: (json: string) => Promise<{ path: string; cleanup: () => Promise<void> }>;
+  /** Whether the person's Codex reads the catalog at `path`; runs `codex debug models -c` unless replaced. */
+  accepts?: (binary: string, env: Env, path: string) => Promise<boolean>;
+}
+
+/** How long dl waits for Codex to print its bundled catalog. */
+export const BUNDLED_CATALOG_TIMEOUT_MS = 10_000;
+/** How much of that output is kept (14 entries with ~26 KB templates each). */
+const BUNDLED_CATALOG_MAX_BYTES = 8 * 1024 * 1024;
+
+/** Runs the person's Codex with `args`, capturing stdout; "" when it fails or takes too long. */
+function codexOutput(binary: string, args: string[], env: Env, hostPlatform: NodeJS.Platform): Promise<string> {
+  return new Promise((resolve) => {
+    const plan = agentSpawn(binary, args, hostPlatform, env);
+    const child = nodeSpawn(plan.command, plan.args, {
+      stdio: ["ignore", "pipe", "ignore"],
+      env: env as NodeJS.ProcessEnv,
+      ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
+    let stdout = "";
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (stdout.length < BUNDLED_CATALOG_MAX_BYTES) stdout += chunk;
+    });
+    const timer = setTimeout(() => child.kill(), BUNDLED_CATALOG_TIMEOUT_MS);
+    timer.unref?.();
+    const done = (value: string) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    child.on("error", () => done(""));
+    child.on("close", (code) => done(code === 0 ? stdout : ""));
+  });
+}
+
+/** `codex debug models --bundled`'s JSON, or "" when it fails or takes too long. */
+export function bundledCatalog(binary: string, env: Env, hostPlatform: NodeJS.Platform = platform()): Promise<string> {
+  return codexOutput(binary, ["debug", "models", "--bundled"], env, hostPlatform);
+}
+
+/**
+ * Whether the person's own Codex parses the catalog at `path` at startup. A catalog it can't read
+ * is fatal there, so a version whose schema has moved on gets today's behavior instead.
+ */
+export function acceptsCatalog(binary: string, env: Env, path: string, hostPlatform: NodeJS.Platform = platform()): Promise<boolean> {
+  return codexOutput(binary, ["debug", "models", "-c", `model_catalog_json=${toml(path)}`], env, hostPlatform).then((stdout) => stdout !== "");
+}
+
+/** The instruction template in Codex's bundled catalog, which every generated entry must carry. */
+export function bundledInstructions(catalogJson: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(catalogJson);
+  } catch {
+    return undefined;
+  }
+  const models = (parsed as { models?: unknown } | undefined)?.models;
+  if (!Array.isArray(models)) return undefined;
+  for (const model of models as Array<{ model_messages?: { instructions_template?: unknown }; base_instructions?: unknown }>) {
+    const template = model?.model_messages?.instructions_template ?? model?.base_instructions;
+    if (typeof template === "string" && template.trim() !== "") return template;
+  }
+  return undefined;
+}
+
+/**
+ * dl's Codex model catalog for this run: the plan's models in the order users know them, each with
+ * Codex's own instructions so the model behaves as it does today.
+ */
+export function codexCatalog(models: readonly FreeTierModel[], instructions: string): string {
+  const entries = planOrder(models).map((model, index) => ({
+    slug: model.id,
+    display_name: planModelName(model),
+    description: `${planModelName(model)} on dl`,
+    priority: index + 1,
+    visibility: "list",
+    supported_in_api: true,
+    shell_type: "unified_exec",
+    support_verbosity: false,
+    truncation_policy: { mode: "tokens", limit: 10_000 },
+    experimental_supported_tools: [],
+    supported_reasoning_levels: [],
+    input_modalities: model.vision ? ["text", "image"] : ["text"],
+    context_window: model.contextWindow,
+    model_messages: { instructions_template: instructions },
+  }));
+  return JSON.stringify({ models: entries }, null, 2) + "\n";
+}
+
+/** dl's catalog in a private temporary file, removed after the run. */
+export async function writeCatalogFile(json: string): Promise<{ path: string; cleanup: () => Promise<void> }> {
+  const path = join(tmpdir(), `dl-codex-models-${randomUUID()}.json`);
+  await writeFile(path, json, { mode: 0o600 });
+  return { path, cleanup: () => rm(path, { force: true }) };
+}
+
 /** The line after dl codex sets up Codex: the plan's models, and how to switch. */
-export function codexModelsLine(models: readonly FreeTierModel[]): string {
-  return planModelsLine(planOrder(models).map(planModelName), "switch with /model");
+export function codexModelsLine(models: readonly FreeTierModel[], catalog: boolean): string {
+  const ordered = planOrder(models);
+  const main = mainModel(models);
+  const example = ordered.find((model) => model.id !== main.id)?.id ?? ordered[0]?.id ?? main.id;
+  return planModelsLine(ordered.map(planModelName), catalog ? "switch with /model" : `switch with -m, e.g. dl codex -m ${example}`);
 }
 
 /**
@@ -122,7 +241,7 @@ export function codexConfigToml(origin: string, model: string, plan: string | nu
   ];
 }
 
-export function codexLaunch(deps: LaunchDeps = {}): HarnessLaunch {
+export function codexLaunch(deps: CodexDeps = {}): HarnessLaunch {
   const call = deps.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
   return {
     harness: HARNESS,
@@ -131,13 +250,33 @@ export function codexLaunch(deps: LaunchDeps = {}): HarnessLaunch {
     sessionPrefix: "dl-codex",
     missing: CODEX_INSTALL,
     binaries: { posix: ["codex"], win32: ["codex.cmd", "codex.exe", "codex"] },
-    prepare: async ({ env, args, origin, key, plan: planPromise }) => {
+    prepare: async ({ env, args, origin, key, binary, plan: planPromise }) => {
       const [models, plan] = await Promise.all([freeTierModels(call, origin, key), planPromise()]);
-      return { env: codexEnv(env, key), args: codexArgs(args, origin, models, plan), removed: [], models: codexModelsLine(models) };
+      const picked = choices(args);
+      let catalog: { path: string; cleanup: () => Promise<void> } | undefined;
+      if (!picked.provider) {
+        try {
+          const bundled = await (deps.bundled ?? ((command: string, environment: Env) => bundledCatalog(command, environment, deps.platform ?? platform())))(binary, env);
+          const instructions = bundledInstructions(bundled);
+          if (instructions) {
+            const written = await (deps.writeCatalog ?? writeCatalogFile)(codexCatalog(models, instructions));
+            const accepts = deps.accepts ?? ((command: string, environment: Env, path: string) => acceptsCatalog(command, environment, path, deps.platform ?? platform()));
+            const accepted = await Promise.resolve()
+              .then(() => accepts(binary, env, written.path))
+              .then((ok) => ok === true)
+              .catch(() => false);
+            if (accepted) catalog = written;
+            else await written.cleanup();
+          }
+        } catch {
+          catalog = undefined;
+        }
+      }
+      return { env: codexEnv(env, key), args: codexArgs(args, origin, models, plan, catalog?.path), removed: [], models: codexModelsLine(models, catalog !== undefined), cleanup: catalog?.cleanup };
     },
   };
 }
 
-export async function codexCommand(args: string[], io: LaunchIO, deps: LaunchDeps = {}): Promise<number> {
+export async function codexCommand(args: string[], io: LaunchIO, deps: CodexDeps = {}): Promise<number> {
   return launchHarness(codexLaunch(deps), args, io, deps);
 }

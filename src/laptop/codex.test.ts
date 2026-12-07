@@ -3,8 +3,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { FREE_TIER_MODELS } from "./opencode.js";
-import { CODEX_INSTALL, choices, codexArgs, codexCommand, codexConfigToml, KEY_ENV, providerOverrides } from "./codex.js";
-import type { LaunchDeps } from "./harness-launch.js";
+import { bundledInstructions, CODEX_INSTALL, choices, codexArgs, codexCatalog, codexCommand, codexConfigToml, KEY_ENV, providerOverrides } from "./codex.js";
+import type { CodexDeps } from "./codex.js";
 import { main } from "../cli.js";
 
 const ORIGIN = "https://free.test";
@@ -12,6 +12,7 @@ const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
 const DL_KEY = `dl_sk_${"k".repeat(40)}`;
 const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
 const KIMI = { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1 Pro", contextWindow: 262_144, maxOutputTokens: 32_768, vision: false };
+const BUNDLED = '{"models":[{"slug":"gpt-6-sol","base_instructions":"You are Codex.","model_messages":{"instructions_template":"You are Codex, a coding agent."}}]}';
 
 function capture() {
   let out = "";
@@ -51,7 +52,7 @@ function fakeSpawn(exit: { code?: number | null; signal?: NodeJS.Signals | null 
   return { started, spawn };
 }
 
-function deps(overrides: Partial<LaunchDeps> = {}): LaunchDeps {
+function deps(overrides: Partial<CodexDeps> = {}): CodexDeps {
   return {
     env: { PATH: "/usr/bin", HOME: "/home/alice" },
     find: async () => "/usr/local/bin/codex",
@@ -63,6 +64,9 @@ function deps(overrides: Partial<LaunchDeps> = {}): LaunchDeps {
     terminal: false,
     clearInterval: () => undefined,
     onSignal: () => () => undefined,
+    bundled: async () => BUNDLED,
+    writeCatalog: async () => ({ path: "/tmp/dl-codex-models-test.json", cleanup: async () => undefined }),
+    accepts: async () => true,
     ...overrides,
   };
 }
@@ -106,7 +110,7 @@ describe("dl codex", () => {
       "model_providers.dl.http_headers": '{ "x-dl-harness" = "codex" }',
       model_provider: '"dl"',
       model: `"${DEEPSEEK}"`,
-      model_context_window: "1048576",
+      model_catalog_json: '"/tmp/dl-codex-models-test.json"',
       web_search: '"disabled"',
     });
     const env = run.options.env as Record<string, string>;
@@ -195,6 +199,120 @@ describe("dl codex", () => {
     const out = capture();
     assert.equal(await codexCommand([], out.io, deps({ fetch: service.fetch, spawn: fakeSpawn().spawn })), 1);
     assert.match(out.err(), /Free tokens in Codex are switched off/);
+  });
+
+  it("writes the plan's models into Codex's own model catalog, with Codex's instructions", async () => {
+    const written: string[] = [];
+    const accepted: string[] = [];
+    const catalogPath = "/tmp/dl-codex-models-test.json";
+    let cleaned = 0;
+    const out = capture();
+    const code = await codexCommand(
+      [],
+      out.io,
+      deps({
+        fetch: fakeService().fetch,
+        spawn: fakeSpawn().spawn,
+        writeCatalog: async (json) => {
+          written.push(json);
+          return { path: catalogPath, cleanup: async () => void cleaned++ };
+        },
+        accepts: async (_binary, _env, path) => {
+          accepted.push(path);
+          return true;
+        },
+      }),
+    );
+    assert.equal(code, 0, out.err());
+    assert.equal(written.length, 1);
+    assert.equal(written[0], codexCatalog([...FREE_TIER_MODELS, KIMI], "You are Codex, a coding agent."));
+    const catalog = JSON.parse(written[0]!);
+    assert.deepEqual(catalog.models.map((model: any) => model.slug), [DEEPSEEK, KIMI.id]);
+    assert.deepEqual(catalog.models.map((model: any) => model.display_name), ["DeepSeek V4.1 Flash", "Kimi K3.1"]);
+    assert.equal(catalog.models[1].context_window, KIMI.contextWindow);
+    assert.deepEqual(catalog.models[1].input_modalities, ["text"]);
+    assert.equal(catalog.models[1].visibility, "list");
+    assert.equal(catalog.models[1].supported_in_api, true);
+    assert.equal(catalog.models[1].model_messages.instructions_template, "You are Codex, a coding agent.");
+    assert.deepEqual(accepted, [catalogPath]);
+    assert.equal(cleaned, 1);
+  });
+
+  it("drops the catalog when the person's Codex won't read it", async () => {
+    let cleaned = 0;
+    const spawned = fakeSpawn();
+    const out = capture();
+    const code = await codexCommand(
+      [],
+      out.io,
+      deps({
+        fetch: fakeService().fetch,
+        spawn: spawned.spawn,
+        terminal: true,
+        env: { PATH: "/usr/bin", NO_COLOR: "1" },
+        accepts: async () => false,
+        writeCatalog: async () => ({ path: "/tmp/dl-codex-models-test.json", cleanup: async () => void cleaned++ }),
+      }),
+    );
+    assert.equal(code, 0, out.err());
+    const set = overrides(spawned.started[0]!.args);
+    assert.equal(set.model_catalog_json, undefined);
+    assert.equal(set.model_context_window, "1048576");
+    assert.equal(cleaned, 1);
+    assert.match(out.err(), /switch with -m, e\.g\. dl codex -m moonshotai\/kimi-k3\.1-pro/);
+  });
+
+  it("leaves Codex's own list when the bundled catalog can't be read, and prints how to pick a model", async () => {
+    const written: string[] = [];
+    const spawned = fakeSpawn();
+    const out = capture();
+    const code = await codexCommand(
+      [],
+      out.io,
+      deps({
+        fetch: fakeService().fetch,
+        spawn: spawned.spawn,
+        terminal: true,
+        env: { PATH: "/usr/bin", NO_COLOR: "1" },
+        bundled: async () => "",
+        writeCatalog: async (json) => {
+          written.push(json);
+          return { path: "/tmp/dl-codex-models-test.json", cleanup: async () => undefined };
+        },
+      }),
+    );
+    assert.equal(code, 0, out.err());
+    assert.equal(written.length, 0);
+    const set = overrides(spawned.started[0]!.args);
+    assert.equal(set.model_catalog_json, undefined);
+    assert.equal(set.model_context_window, "1048576");
+    assert.match(out.err(), /switch with -m, e\.g\. dl codex -m moonshotai\/kimi-k3\.1-pro/);
+  });
+
+  it("doesn't replace the person's own list when they pick their own provider", async () => {
+    let calls = 0;
+    const out = capture();
+    const code = await codexCommand(
+      ["-p", "work"],
+      out.io,
+      deps({
+        fetch: fakeService().fetch,
+        spawn: fakeSpawn().spawn,
+        bundled: async () => {
+          calls++;
+          return BUNDLED;
+        },
+      }),
+    );
+    assert.equal(code, 0, out.err());
+    assert.equal(calls, 0);
+  });
+
+  it("reads the instruction template from either catalog field", () => {
+    assert.equal(bundledInstructions(BUNDLED), "You are Codex, a coding agent.");
+    assert.equal(bundledInstructions('{"models":[{"slug":"x","base_instructions":"Legacy."}]}'), "Legacy.");
+    assert.equal(bundledInstructions("not json"), undefined);
+    assert.equal(bundledInstructions('{"models":[]}'), undefined);
   });
 
   it("names the plan's models and how to switch, at a terminal", async () => {
