@@ -1,5 +1,6 @@
 import type { AlertKind, FreeConfig } from "./config.js";
 import { accountIdOf, isPaidAccountNumber } from "./accounts.js";
+import type { ProviderBlock } from "./providers.js";
 
 /**
  * Alerts to the owner's chat: free spend crossing 50%, 80% and 100% of the weekly cap (once
@@ -362,6 +363,8 @@ export interface ServingContext {
   openRouterConfigured: boolean;
   /** The Tools page's routing switch: <base>/admin?view=tools#upstream. */
   switchUrl: string;
+  /** Why nothing serves, when `serving` is "none" (providers.ts upstreamBlock). */
+  block?: ProviderBlock;
 }
 
 export function failuresOf(window: LuminalWindow): number {
@@ -375,8 +378,32 @@ export function luminalSlow(window: LuminalWindow): boolean {
   return (window.requests >= SLOW_MIN_REQUESTS && failures / window.requests >= SLOW_FAILURE_SHARE - 1e-9) || window.people >= SLOW_PEOPLE;
 }
 
-function servingName(serving: ServingContext["serving"]): string {
-  return serving === "luminal" ? "Luminal" : serving === "openrouter" ? "OpenRouter" : "none (no upstream key)";
+/** How each block reads in "none (…)". */
+const BLOCK_REASON: Record<ProviderBlock, string> = {
+  no_key: "no upstream key",
+  paused: "upstream paused",
+  out_of_credit: "upstream out of credit",
+  weekly_budget: "upstream weekly budget used",
+  pro_only: "upstream is Pro only",
+  person_cap: "person cap reached",
+};
+
+function servingName(serving: ServingContext["serving"], block?: ProviderBlock): string {
+  switch (serving) {
+    case "openai":
+      return "OpenAI";
+    case "luminal":
+      return "Luminal";
+    case "openrouter":
+      return "OpenRouter";
+    case "none":
+      return `none (${block === undefined ? "no upstream serving" : BLOCK_REASON[block]})`;
+    default: {
+      // A new member of the union must be named here, not fall through to "none".
+      const exhaustive: never = serving;
+      return exhaustive;
+    }
+  }
 }
 
 function share(part: number, whole: number): string {
@@ -401,7 +428,7 @@ export function luminalSlowAlert(window: LuminalWindow, context: ServingContext)
       `Errors (5xx, unreachable, refused key, failed streams): ${window.errors}`,
       `Timeouts (no first byte in time): ${window.timeouts}`,
       `People affected: ${window.people}`,
-      `Serving now: ${servingName(context.serving)}`,
+      `Serving now: ${servingName(context.serving, context.block)}`,
       "",
       action,
       "",
@@ -435,7 +462,7 @@ export function luminalRecoveredAlert(input: { window: LuminalWindow; quietReque
     text: [
       `dl free tier: ${untried ? "the Luminal slow-down alert is cleared" : "Luminal is back to normal"}, ${minutes} minutes after the first slow-down email. ${evidence}`,
       "",
-      `Serving now: ${servingName(context.serving)}.${back}`,
+      `Serving now: ${servingName(context.serving, context.block)}.${back}`,
     ].join("\n"),
     footer: "Sent once per slow-down, when it ends. Counts only.",
   };

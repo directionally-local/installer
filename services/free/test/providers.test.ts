@@ -112,6 +112,16 @@ describe("provider registry: OpenAI and Luminal unchanged", () => {
     );
   });
 
+  it("skips a provider with no key instead of trying it: Open Relay serves GLM 5.3 Flash and DeepInfra gets no call", async () => {
+    const { service, token } = await member({ OPENRELAY_API_KEY: "or-e2e-key", OPENRELAY_STATUS: "on" });
+    const response = await chat(service, token, GLM_FLASH);
+    assert.equal(response.status, 200);
+    assert.equal(service.calls.deepinfra.length, 0, "the keyless provider is skipped, not attempted");
+    assert.equal(service.calls.openrelay.length, 1);
+    const [row] = db(service).prepare("SELECT model, upstream FROM requests ORDER BY id").all() as Array<{ model: string; upstream: string }>;
+    assert.deepEqual([row!.model, row!.upstream], [GLM_FLASH, "openrelay"]);
+  });
+
   it("without a Liquid key, the launch models are still offered on DeepInfra and Kimi stays a Pro perk", async () => {
     const { service, token } = await member({ DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" });
     assert.deepEqual(await listed(service, token), ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", MODEL, GLM_FLASH, HY4]);

@@ -2,7 +2,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL, type OpenRouterHandler, type Service } from "./harness.js";
-import { luminalRecoveredAlert, luminalSlow, luminalSlowAlert } from "../src/alerts.js";
+import { luminalRecoveredAlert, luminalSlow, luminalSlowAlert, type ServingContext } from "../src/alerts.js";
+import type { ProviderBlock } from "../src/providers.js";
 
 const MINUTE = 60_000;
 const SLOW = /^dl free tier: Luminal is slowing people down \((\d+)% of requests in 10 min\)$/;
@@ -207,6 +208,52 @@ describe("Luminal slowing people down", () => {
     const back = luminalRecoveredAlert({ window: { requests: 3, rateLimited: 0, errors: 0, timeouts: 0, people: 0 }, quietRequests: 3, openedAt: 0, now: 40 * MINUTE }, { serving: "luminal", openRouterConfigured: true, switchUrl: "x" });
     assert.equal(back.subject, BACK);
     assert.match(back.text, /No Luminal request failed or was rate limited in the last 30 minutes \(3 requests\)\./);
+  });
+});
+
+describe("who serves, in the slow-down emails", () => {
+  const window = { requests: 10, rateLimited: 3, errors: 0, timeouts: 0, people: 1 };
+  const context = (serving: ServingContext["serving"], block?: ProviderBlock): ServingContext => ({
+    serving,
+    openRouterConfigured: true,
+    switchUrl: "https://free.test/admin?view=tools#upstream",
+    ...(block === undefined ? {} : { block }),
+  });
+
+  it("names every upstream that can serve", () => {
+    assert.match(luminalSlowAlert(window, context("openai")).text, /Serving now: OpenAI\n/);
+    assert.match(luminalSlowAlert(window, context("luminal")).text, /Serving now: Luminal\n/);
+    assert.match(luminalSlowAlert(window, context("openrouter")).text, /Serving now: OpenRouter\n/);
+  });
+
+  it("says why nothing serves, and only says 'no upstream key' when that is the block", () => {
+    assert.match(luminalSlowAlert(window, context("none", "no_key")).text, /Serving now: none \(no upstream key\)\n/);
+    const outOfCredit = luminalSlowAlert(window, context("none", "out_of_credit")).text;
+    assert.doesNotMatch(outOfCredit, /no upstream key/);
+    assert.match(outOfCredit, /Serving now: none \(upstream out of credit\)\n/);
+    const paused = luminalSlowAlert(window, context("none", "paused")).text;
+    assert.doesNotMatch(paused, /no upstream key/);
+    assert.match(paused, /Serving now: none \(upstream paused\)\n/);
+  });
+
+  it("names the serving upstream in the recovery email too", () => {
+    const back = luminalRecoveredAlert({ window, quietRequests: 10, openedAt: 0, now: 40 * MINUTE }, context("openai"));
+    assert.match(back.text, /Serving now: OpenAI\./);
+  });
+
+  it("names OpenAI through the real context builder when PRIMARY_UPSTREAM=openai and OPENAI_API_KEY is set", async () => {
+    const service = await createService(
+      { LUMINAL_API_KEY: "lum-e2e-key", OPENAI_API_KEY: "oa-e2e-key", PRIMARY_UPSTREAM: "openai", ALERT_EMAIL_TO: "owner@example.com" },
+      { email: true },
+    );
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const people: string[] = [];
+    for (let id = 200; id < 203; id++) people.push((await service.signIn({ id, login: `person${id}` }, { invite: await createInvite(service, admin) })).access_token);
+    service.setLuminal(busy);
+    for (const token of people) await chat(service, token);
+    const sent = slowEmails(service);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!.body, /Serving now: OpenAI\n/);
   });
 });
 
