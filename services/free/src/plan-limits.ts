@@ -272,15 +272,13 @@ export function warningFor(meter: ModelMeter): string | undefined {
   return warningNotice(meter.name, usedReal, meter.realLimit);
 }
 
-/** The values the plan_80 email fills in (user-emails.ts). */
-export function warningEmailValues(meter: ModelMeter): { model: string; share: string; used: string; limit: string; left: string } {
-  const usedReal = (meter.counted / Math.max(1, meter.limit)) * meter.realLimit;
+/**
+ * The values the plan_80 email fills in (user-emails.ts): the share of the meter used, the
+ * percentage only, never a token count.
+ */
+export function warningEmailValues(meter: ModelMeter): { share: string } {
   return {
-    model: meter.name,
     share: String(Math.min(99, Math.max(80, Math.floor((meter.counted / Math.max(1, meter.limit)) * 100)))),
-    used: approxTokens(usedReal),
-    limit: approxTokens(meter.realLimit),
-    left: approxTokens(Math.max(0, meter.realLimit - usedReal)),
   };
 }
 

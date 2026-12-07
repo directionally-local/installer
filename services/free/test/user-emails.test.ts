@@ -79,7 +79,7 @@ describe("emails to users: the copy", () => {
         resets: "monday 10 nov",
         unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
         weeklyReset: { tokens: 10_000_000, fullTokens: 50_000_000, login: "alice" },
-        planWarning: { plan: "starter", share: "80", used: "~50M", limit: "~62M", left: "~12M", allowances: "62M DeepSeek, or 100M Hy4, or 20M GLM a week" },
+        planWarning: { plan: "starter", share: "80", allowances: "62M DeepSeek, or 100M Hy4, or 20M GLM a week" },
         planWelcome: { plan: "dl.new Starter", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", bonus: "", promo: " Your first month was 50% off. It renews at $7/mo." },
         planReset: { tokens: "~62M", plan: "dl.new Starter", models: "- DeepSeek V4.1 Flash", cachedpct: "2%", sessions: "3", failovers: "0" },
         trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" },
@@ -107,7 +107,7 @@ describe("emails to users: the copy", () => {
       renderUserEmail("plan_80", {
         resets: "monday 10 nov",
         unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
-        planWarning: { plan, share: "80", used: "~240M", limit: "~300M", left: "~60M", allowances: planAllowanceText(plan, config) },
+        planWarning: { plan, share: "80", allowances: planAllowanceText(plan, config) },
       });
     const surfaces = (plan: "starter" | "plus" | "max") => [
       planDescription(planLimits(plan, config)),

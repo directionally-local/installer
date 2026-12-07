@@ -335,7 +335,7 @@ export async function deliverUserEmail(input: {
   retry?: boolean;
   /** weekly_reset's values (its {tokens}, {grows} and {login}). */
   weeklyReset?: WeeklyResetValues;
-  /** plan_80's values (the model and its numbers). */
+  /** plan_80's values (the plan, the percentage used and its allowances). */
   planWarning?: PlanWarningValues;
   /** welcome_paid's values (the plan, its limits, the bonus line). */
   planWelcome?: PlanWelcomeValues;

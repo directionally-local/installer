@@ -5290,7 +5290,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const warnKey = budgetWarn !== undefined ? "warn:budget" : dueWarn !== undefined && planServe?.view ? `warn:${planServe.view.model}` : undefined;
   if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
-    // The Fast line keeps its own meter's numbers (DeepSeek only); plan_80 still needs its plan for the rate.
+    // The Fast line keeps its own meter's share (DeepSeek only); plan_80 still needs the plan for its allowances.
     const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan, allowances: planAllowanceText(paidPlan, gate.config) } : undefined;
     if (values) {
       const period = budgetWarn !== undefined ? `${weekStart(c.now())}:budget` : `${weekStart(c.now())}:${planServe!.view!.model}`;

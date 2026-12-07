@@ -71,28 +71,25 @@ export function refundWindowText(hours: number): string {
  * The 80% warning for a plan's one weekly budget (ENG-281): the week's spending, every model at
  * its rate, against the budget. Undefined below `warnShare`, once the budget is used up, or on the
  * Fast line (whose single DeepSeek meter keeps its own warning). `text` is the in-tool notice;
- * `values` is plan_80's copy (user-emails.ts). Both name the plan's allowances as dl.new/pricing
- * writes them (planAllowanceText), never one model's cap.
+ * `values` is plan_80's copy (user-emails.ts). Both show only the percentage used, like the budget
+ * refusal, and name the plan's allowances as dl.new/pricing writes them (planAllowanceText), never
+ * one model's cap and never a token count.
  */
 export function budgetWarning(
   plan: PlanId,
   counted: Readonly<Record<string, number>>,
   config: PlanSettingsConfig & { cachedTokenWeight: number },
   warnShare = 0.8,
-): { text: string; values: { plan: PlanId; share: string; used: string; limit: string; left: string; allowances: string } } | undefined {
+): { text: string; values: { plan: PlanId; share: string; allowances: string } } | undefined {
   if (isFastPlan(plan)) return undefined;
   const budget = planBudgetRealTokens(plan, config);
   const limit = countedLimit(budget, config.cachedTokenWeight);
   const used = planBudgetUsed(plan, counted, config);
   if (limit <= 0 || used < limit * warnShare || used >= limit) return undefined;
-  const usedReal = (used / limit) * budget;
   const share = String(Math.min(99, Math.max(Math.floor(warnShare * 100), Math.floor((used / limit) * 100))));
-  const usedText = approxTokens(usedReal);
-  const limitText = approxTokens(budget);
-  const leftText = approxTokens(Math.max(0, budget - usedReal));
   return {
-    text: `Weekly budget: ${share}% used (${usedText} of ${limitText} at 95.5% caching). ${leftText} left until Mon 00:00 UTC. ${planAllowanceText(plan, config)}.`,
-    values: { plan, share, used: usedText, limit: limitText, left: leftText, allowances: planAllowanceText(plan, config) },
+    text: `Weekly budget: ${share}% used. ${planAllowanceText(plan, config)}. Resets Mon 00:00 UTC.`,
+    values: { plan, share, allowances: planAllowanceText(plan, config) },
   };
 }
 
