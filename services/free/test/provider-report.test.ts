@@ -13,8 +13,8 @@ const { providerWeekStartUtc, weekKeyOf } = await import("../src/directory-objec
 const HOUR = 3_600_000;
 const WEEK_MS = 7 * 24 * HOUR;
 const MON = (iso: string) => Date.parse(iso);
-const W9 = MON("2026-11-09T08:00:00.000Z");
-const W16 = MON("2026-11-16T08:00:00.000Z");
+const W9 = MON("2026-11-09T00:00:00.000Z");
+const W16 = MON("2026-11-16T00:00:00.000Z");
 
 function seed(service: Service, rows: Array<{ githubId: number; at: number; upstream: string; prompt?: number; cached?: number; completion?: number; harness?: string | null; outcome?: string | null; failover?: number; ttft?: number | null; latency?: number | null; status?: string }>): void {
   for (const row of rows) {
@@ -41,11 +41,17 @@ function provider(body: { providers: ProviderBlock[] }, upstream: string): Provi
 }
 
 describe("provider week helpers", () => {
-  it("anchors weeks at Monday 08:00 UTC", () => {
+  it("anchors weeks at Monday 00:00 UTC, the same week boundary as weekStart()", () => {
     assert.equal(providerWeekStartUtc(weekKeyOf(W9)), "2026-11-09");
     assert.equal(providerWeekStartUtc(weekKeyOf(W9 + WEEK_MS - 60_000)), "2026-11-09");
     assert.equal(providerWeekStartUtc(weekKeyOf(W16)), "2026-11-16");
     assert.equal(providerWeekStartUtc(weekKeyOf(W16 - 60_000)), "2026-11-09");
+    // Sunday 23:59, then Monday 00:01: one request either side of the boundary, one week each.
+    assert.equal(providerWeekStartUtc(weekKeyOf(W9 - 60_000)), "2026-11-02");
+    assert.equal(providerWeekStartUtc(weekKeyOf(W9 + 60_000)), "2026-11-09");
+    // Monday 08:00 is the free-tier meter reset, not a report week boundary: same week as Monday 00:00.
+    assert.equal(providerWeekStartUtc(weekKeyOf(MON("2026-11-09T08:00:00.000Z"))), "2026-11-09");
+    assert.equal(weekKeyOf(MON("2026-11-09T00:00:00.000Z")), weekKeyOf(MON("2026-11-09T08:00:00.000Z")));
   });
 });
 

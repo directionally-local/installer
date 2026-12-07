@@ -515,11 +515,14 @@ export interface EarlyAccessLead {
   email: string;
 }
 
-/** Monday 1970-01-05 08:00 UTC, the week anchor: hours since the epoch, 4 whole days, and 8 more. */
-const PROVIDER_WEEK_ANCHOR_MS = 104 * 3_600_000;
+/**
+ * Monday 1970-01-05 00:00 UTC, the week anchor, matching weekStart() in week.ts: 4 whole days since
+ * the epoch. (The free-tier meter resets Monday 08:00 UTC; this report does not use that reset.)
+ */
+const PROVIDER_WEEK_ANCHOR_MS = 4 * 86_400_000;
 const PROVIDER_WEEK_MS = 7 * 86_400_000;
 
-/** Week key for the provider report: the number of weeks since Monday 1970-01-05 08:00 UTC (integer). */
+/** Week key for the provider report: the number of weeks since Monday 1970-01-05 00:00 UTC (integer). */
 export function weekKeyOf(at: number): number {
   return Math.floor((at - PROVIDER_WEEK_ANCHOR_MS) / PROVIDER_WEEK_MS);
 }
@@ -3432,7 +3435,7 @@ export class DirectoryObject extends DurableObject {
 
     const weekRows = sql
       .exec<{ week_key: number }>(
-        `SELECT DISTINCT CAST((at - 374400000) / 604800000 AS INTEGER) AS week_key
+        `SELECT DISTINCT CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key
          FROM requests
          WHERE at >= ? AND at < ? AND is_admin = 0
            AND github_id NOT IN (SELECT account FROM internal_accounts)
@@ -3458,7 +3461,7 @@ export class DirectoryObject extends DurableObject {
         error_upstream: number;
         error_timeout: number;
       }>(
-        `SELECT upstream, CAST((at - 374400000) / 604800000 AS INTEGER) AS week_key,
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key,
           COUNT(*) AS requests,
           SUM(prompt_tokens) AS prompt_tokens,
           SUM(cached_tokens) AS cached_tokens,
@@ -3480,7 +3483,7 @@ export class DirectoryObject extends DurableObject {
 
     const ttftRows = sql
       .exec<{ upstream: string; week_key: number; ttft_ms: number }>(
-        `SELECT upstream, CAST((at - 374400000) / 604800000 AS INTEGER) AS week_key, ttft_ms
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key, ttft_ms
          FROM requests
          WHERE at >= ? AND at < ? AND is_admin = 0
            AND github_id NOT IN (SELECT account FROM internal_accounts)
@@ -3505,7 +3508,7 @@ export class DirectoryObject extends DurableObject {
 
     const speedRows = sql
       .exec<{ upstream: string; week_key: number; speed: number }>(
-        `SELECT upstream, CAST((at - 374400000) / 604800000 AS INTEGER) AS week_key,
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key,
           completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0) AS speed
          FROM requests
          WHERE at >= ? AND at < ? AND is_admin = 0
@@ -3564,7 +3567,7 @@ export class DirectoryObject extends DurableObject {
         harness: string;
         requests: number;
       }>(
-        `SELECT upstream, CAST((at - 374400000) / 604800000 AS INTEGER) AS week_key,
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key,
           CASE WHEN harness LIKE 'tool:%' THEN 'tool:' || SUBSTR(harness, 6) ELSE COALESCE(harness, '') END AS harness,
           COUNT(*) AS requests
          FROM requests
