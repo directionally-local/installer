@@ -120,15 +120,21 @@ if ($failures -eq $before) { Write-Host "PASS LocalMachine restricted is overrid
 # instead of closing with nothing (stdin is redirected here, so the pause must stay off). winget is
 # hidden the same way Test 5 hides node, by PATH: PATH holds only Test 2's no-node folder and
 # System32, so no folder on PATH has anything named winget, and LOCALAPPDATA and TEMP are fresh per
-# test. The CI Windows runner may still find winget in its own WindowsApps; the log check below then
-# fails loudly rather than passing by accident.
+# test. Some hosts (the CI Windows runner, Windows 11) still have winget.exe in System32 or the
+# WindowsApps folder that their PATH points at, and `Get-Command` cannot be made to miss that: no
+# file placed on PATH shadows it, and leaving the folder off PATH is not ours to control there. So a
+# small probe child, given the same trimmed PATH, first reports whether it can see winget; when it
+# can, the winget-specific checks print SKIP and only the generic ones run.
 $before = $failures
 $t4 = Join-Path $scratch "test4"
 $lad = Join-Path $t4 "lad"
 $tmp = Join-Path $t4 "tmp"
 New-Item -ItemType Directory -Path $lad -Force | Out-Null
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-$command = "`$env:Path = '$noNodeBin;$env:SystemRoot\System32'; `$env:LOCALAPPDATA = '$lad'; `$env:TEMP = '$tmp'; Get-Content -Raw '$install' | Invoke-Expression"
+$t4Path = "$noNodeBin;$env:SystemRoot\System32"
+$probe = "`$env:Path = '" + $t4Path.Replace("'", "''") + "'; if (Get-Command winget -ErrorAction SilentlyContinue) { 'visible' } else { 'hidden' }"
+$wingetVisible = [bool] ((& $powershellExe -NoProfile -Command $probe 2>&1 | Out-String).Trim() -match "^visible$")
+$command = "`$env:Path = '$t4Path'; `$env:LOCALAPPDATA = '$lad'; `$env:TEMP = '$tmp'; Get-Content -Raw '$install' | Invoke-Expression"
 $output = 'n' | & $powershellExe -NoProfile -Command $command 2>&1 | Out-String
 $exit = $LASTEXITCODE
 $log = ""
@@ -136,24 +142,33 @@ if (Test-Path (Join-Path $lad "dl\install.log")) { $log = Get-Content -Raw (Join
 
 Check ($exit -eq 1) "child exited $exit, expected 1"
 Check ($output -match [regex]::Escape("https://nodejs.org/en/download")) "output points at nodejs.org/en/download"
-Check (-not ($output -match [regex]::Escape("winget install --id"))) "output does not offer a winget that is not there"
 Check ($output -match "Details saved to") "output says where the log is"
 Check (-not ($output -match "Press Enter to close")) "redirected stdin never pauses"
-Check ($log -match "winget not found") "log records that winget was not found"
-Check (-not ($log -match "winget exited")) "log does not record a winget run"
-if ($failures -eq $before) { Write-Host "PASS no node, no winget says nodejs.org" }
+Check ($log -match "ERROR: dl needs Node\.js 22") "log records the error"
+if ($wingetVisible) {
+  Write-Host "SKIP no node, no winget says nodejs.org: winget is visible in this environment's PATH"
+} else {
+  Check (-not ($output -match [regex]::Escape("winget install --id"))) "output does not offer a winget that is not there"
+  Check ($log -match "winget not found") "log records that winget was not found"
+  Check (-not ($log -match "winget exited")) "log does not record a winget run"
+  if ($failures -eq $before) { Write-Host "PASS no node, no winget says nodejs.org" }
+}
 
 # Test 5: every step and error is logged. The child gets an isolated LOCALAPPDATA and TEMP, the
 # same way Test 4 does, so the log never shares a path with the real installer; the check reads the
-# log from that same isolated folder.
+# log from that same isolated folder. The log lives at the TEMP fallback, which does not depend on
+# winget, so that check always runs. The "winget not found" line only exists when the child cannot
+# see winget, so it is probed and skipped the same way Test 4 does.
 $before = $failures
 $t5 = Join-Path $scratch "test5"
 $lad = Join-Path $t5 "lad"
 $tmp = Join-Path $t5 "tmp"
 New-Item -ItemType Directory -Path $lad -Force | Out-Null
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-$env:Path = "$noNodeBin;$env:SystemRoot\System32"
-$command = "`$env:LOCALAPPDATA = '$lad'; `$env:TEMP = '$tmp'; Get-Content -Raw '$install' | Invoke-Expression"
+$t5Path = "$noNodeBin;$env:SystemRoot\System32"
+$probe = "`$env:Path = '" + $t5Path.Replace("'", "''") + "'; if (Get-Command winget -ErrorAction SilentlyContinue) { 'visible' } else { 'hidden' }"
+$wingetVisible = [bool] ((& $powershellExe -NoProfile -Command $probe 2>&1 | Out-String).Trim() -match "^visible$")
+$command = "`$env:Path = '$t5Path'; `$env:LOCALAPPDATA = '$lad'; `$env:TEMP = '$tmp'; Get-Content -Raw '$install' | Invoke-Expression"
 $output = 'n' | & $powershellExe -NoProfile -Command $command 2>&1 | Out-String
 $exit = $LASTEXITCODE
 $log = ""
@@ -161,9 +176,13 @@ if (Test-Path (Join-Path $lad "dl\install.log")) { $log = Get-Content -Raw (Join
 
 Check ($exit -eq 1) "child exited $exit, expected 1"
 Check ($log -match "PowerShell") "log records the PowerShell version"
-Check ($log -match "winget not found") "log records why winget was not used"
 Check ($log -match "ERROR: dl needs Node\.js 22") "log records the error"
-if ($failures -eq $before) { Write-Host "PASS logs steps and errors" }
+if ($wingetVisible) {
+  Write-Host "SKIP logs steps and errors: winget is visible in this environment's PATH"
+} else {
+  Check ($log -match "winget not found") "log records why winget was not used"
+  if ($failures -eq $before) { Write-Host "PASS logs steps and errors" }
+}
 
 Remove-Item -Recurse -Force $scratch -ErrorAction SilentlyContinue
 if ($failures -gt 0) { exit 1 }
