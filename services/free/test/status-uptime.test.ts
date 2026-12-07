@@ -480,24 +480,21 @@ describe("GET /v1/health/uptime: the site's read key", () => {
     assert.equal(body.toDay - body.fromDay, 89, "90 days including today");
   });
 
-  it("is the route the site calls: GET /v1/health/uptime on the Workers origin", async () => {
-    const { readFile } = await import("node:fs/promises");
-    const siteWorker = "/home/rhea/repos/dlnew-website/worker.js";
-    let site = "";
-    try {
-      site = await readFile(siteWorker, "utf8");
-    } catch {
-      console.warn(`skip: ${siteWorker} is absent; the site's statusData URL isn't checked`);
-      return;
-    }
-    const url = /freeOrigin\(env\)\}(\/v1\/health\/uptime\?days=90)/.exec(site);
-    if (!url) {
-      console.warn("skip: the site's worker.js doesn't call /v1/health/uptime yet (site side pending)");
-      return;
-    }
+  // The site (dlnew-website worker.js statusData) calls
+  // https://free.directionallylocal.com/v1/health/uptime?days=90 with Authorization: Bearer
+  // $STATUS_READ_KEY. The path is pinned here, not read from the site's repo: this suite must not
+  // depend on another checkout (CI has none, and that file may hold uncommitted work).
+  it("serves the site's literal path and query: /v1/health/uptime?days=90", async () => {
     const service = await readService();
-    // The path the site builds, verbatim, against this service's router.
-    assert.equal((await read(service, url[1]!, { headers: { authorization: `Bearer ${KEY}` } })).status, 200);
-    assert.equal((await read(service, url[1]!)).status, 401);
+    assert.equal((await read(service, "/v1/health/uptime?days=90", { headers: { authorization: `Bearer ${KEY}` } })).status, 200);
+    assert.equal((await read(service, "/v1/health/uptime?days=90")).status, 401);
+  });
+
+  it("reads the first of a repeated days parameter, and ignores the rest", async () => {
+    const service = await readService();
+    const response = await read(service, "/v1/health/uptime?days=90&days=5", { headers: { authorization: `Bearer ${KEY}` } });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { fromDay: number; toDay: number };
+    assert.equal(body.toDay - body.fromDay, 89, "days=90 (the first value), not 5");
   });
 });
