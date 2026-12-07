@@ -398,7 +398,7 @@ describe("paid plans: through the API", () => {
     assert.equal(sent[0]!.body.subject, "80% of this week's budget used");
     assert.match(String(sent[0]!.body.text), /you've used 80% of this week's budget\. it resets mon 00:00 utc\./);
     // ENG-428: the email explains the one shared budget too, so 80% doesn't read as one model's bar.
-    assert.match(String(sent[0]!.body.text), /your deepseek, hy4 and glm models share that one budget .* kimi is separate\./);
+    assert.match(String(sent[0]!.body.text), /your deepseek, hy4 and glm models share that one budget, each model.s own bar a ceiling inside it/);
     assert.match(String(sent[0]!.body.text), /your plan: 62M DeepSeek, or 100M Hy4, or 20M GLM a week\./);
     // The 80% warning shows only the percentage used: never the budget's token count, in the
     // answer, the subject or the body (a Starter account must not read "~53.4M of ~66.7M").
