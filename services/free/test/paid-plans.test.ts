@@ -4,7 +4,7 @@ import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MO
 import { readFreeConfig } from "../src/config.js";
 import { approxTokens, countedFactor, countedLimit, planBudget, planBudgetMeter, planBudgetRealTokens, planBudgetUsed, planCost, planLimitFor, planLimits, PLAN_DEFAULTS, usdPerMillionReal } from "../src/plans.js";
 import { creditPrices, modelById } from "../src/models.js";
-import { decide, fallbackNotice, limitMessage, stillAvailableLine, switchCommand, timeLeft, warningFor, withNotices } from "../src/plan-limits.js";
+import { decide, fallbackNotice, limitMessage, stillAvailableLine, switchHint, timeLeft, warningFor, withNotices } from "../src/plan-limits.js";
 import { bonusBlock, canGrantOneMore, measuredRunRate, projectedSpend, weeksLeft, BONUS_ENDS_AT } from "../src/gpt6-bonus.js";
 import { SAFEGUARD_MODEL } from "../src/presend-guard.js";
 import { toAnthropicStream } from "../src/anthropic.js";
@@ -127,7 +127,7 @@ describe("paid plans: the numbers", () => {
       "Hy4 Flash safety cap reached for this week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h).",
     );
     // The way back in, as a refusal writes it (ENG-369).
-    assert.equal(switchCommand(KIMI), "dl claude --model moonshotai/kimi-k3.1-pro");
+    assert.equal(switchHint(KIMI), "switch your model to moonshotai/kimi-k3.1-pro");
     const warning = warningFor({ model: MODEL, name: "DeepSeek V4.1 Flash", counted: 3_200_000, limit: 3_974_200, realLimit: 62_000_000 });
     assert.equal(warning, "DeepSeek V4.1 Flash: 80% used (~49.9M of ~62M at 95.5% caching). ~12.1M left until Mon 00:00 UTC.");
     assert.equal(warningFor({ model: MODEL, name: "x", counted: 3_000_000, limit: 3_974_200, realLimit: 62_000_000 }), undefined);
@@ -145,7 +145,7 @@ describe("paid plans: the numbers", () => {
     const off = decide({ ...base, fallback: false, requested: KIMI, counted: { [KIMI]: 96_150 } });
     assert.equal(
       off.kind === "refuse" && off.message,
-      "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). DeepSeek V4.1 Flash still has ~300M left: dl claude --model deepseek/deepseek-v4.1-flash-1017. Upgrade to Max for ~4M/week: dl.new/upgrade",
+      "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). DeepSeek V4.1 Flash still has ~300M left: switch your model to deepseek/deepseek-v4.1-flash-1017. Upgrade to Max for ~4M/week: dl.new/upgrade",
     );
     // One budget: DeepSeek at its whole allowance is over the week for the budget models (ENG-281).
     const both = decide({ ...base, requested: HY4, counted: { [MODEL]: 19_230_000 } });
@@ -157,7 +157,7 @@ describe("paid plans: the numbers", () => {
     // The budget names what is still served: Kimi is outside it (ENG-310), so it still has room.
     assert.equal(
       top.kind === "refuse" && top.message,
-      "Weekly budget used: 100%. 1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top. Resets Mon 00:00 UTC (in 4d 12h). Kimi K3.1 still has ~4M left: dl claude --model moonshotai/kimi-k3.1-pro.",
+      "Weekly budget used: 100%. 1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top. Resets Mon 00:00 UTC (in 4d 12h). Kimi K3.1 still has ~4M left: switch your model to moonshotai/kimi-k3.1-pro.",
     );
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
@@ -180,12 +180,21 @@ describe("paid plans: the numbers", () => {
     const deepseek = decide({ ...max, requested: MODEL, counted: { [MODEL]: 64_100_000 } });
     assert.equal(deepseek.kind, "refuse");
     assert.match(deepseek.kind === "refuse" ? deepseek.message : "", /^Weekly budget used: 100%/);
-    assert.match(deepseek.kind === "refuse" ? deepseek.message : "", /Kimi K3\.1 still has ~4M left: dl claude --model moonshotai\/kimi-k3\.1-pro/);
+    assert.match(deepseek.kind === "refuse" ? deepseek.message : "", /Kimi K3\.1 still has ~4M left: switch your model to moonshotai\/kimi-k3\.1-pro/);
     // Kimi at its own limit, DeepSeek with room: the refusal names Kimi and points at DeepSeek.
     const kimi = decide({ ...max, requested: KIMI, counted: { [KIMI]: 256_400 } });
     assert.equal(kimi.kind, "refuse");
     assert.match(kimi.kind === "refuse" ? kimi.message : "", /^Kimi K3\.1 weekly limit reached/);
-    assert.match(kimi.kind === "refuse" ? kimi.message : "", /DeepSeek V4\.1 Flash still has ~1B left: dl claude --model deepseek\/deepseek-v4\.1-flash-1017/);
+    assert.match(kimi.kind === "refuse" ? kimi.message : "", /DeepSeek V4\.1 Flash still has ~1B left: switch your model to deepseek\/deepseek-v4\.1-flash-1017/);
+    // The shared budget has the final say (review): GLM has spent 90% of Max's budget and Kimi is at
+    // its cap, so DeepSeek has only what the budget leaves at its rate (~100M), not its whole cap.
+    const budget = planBudget("max", cfg);
+    const glmSpent = Math.round(budget.countedUnits * 0.9 / (10 / 3));
+    assert.equal(planBudgetUsed("max", { [GLM]: glmSpent }, cfg), Math.round(budget.countedUnits * 0.9));
+    const tight = decide({ ...max, requested: KIMI, counted: { [KIMI]: 256_400, [GLM]: glmSpent } });
+    assert.equal(tight.kind, "refuse");
+    assert.match(tight.kind === "refuse" ? tight.message : "", /DeepSeek V4\.1 Flash still has ~100M left: switch your model to deepseek\/deepseek-v4\.1-flash-1017/);
+    assert.doesNotMatch(tight.kind === "refuse" ? tight.message : "", /~1B/);
     // Both at their limit: nothing is claimed to be left.
     const both = decide({ ...max, requested: KIMI, counted: { [MODEL]: 64_100_000, [KIMI]: 256_400 } });
     assert.equal(both.kind, "refuse");
@@ -327,7 +336,7 @@ describe("paid plans: through the API", () => {
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
-    assert.equal(error.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). DeepSeek V4.1 Flash still has ~300M left: dl claude --model deepseek/deepseek-v4.1-flash-1017. Upgrade to Max for ~4M/week: dl.new/upgrade");
+    assert.equal(error.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). DeepSeek V4.1 Flash still has ~300M left: switch your model to deepseek/deepseek-v4.1-flash-1017. Upgrade to Max for ~4M/week: dl.new/upgrade");
     assert.equal(error.fallback, false);
     assert.equal(service.calls.luminal.length, 0);
   });
@@ -557,7 +566,7 @@ describe("Kimi K3.1: its own weekly allowance, outside the shared budget (ENG-31
         const error = await errorOf(response);
         assert.equal(error.reason, "budget");
         // ENG-369: the refusal points at Kimi, outside the budget and still untouched.
-        assert.match(error.message, /Kimi K3\.1 still has ~1\.5M left: dl claude --model moonshotai\/kimi-k3\.1-pro/);
+        assert.match(error.message, /Kimi K3\.1 still has ~1\.5M left: switch your model to moonshotai\/kimi-k3\.1-pro/);
         spent = true;
       }
       await service.settle();

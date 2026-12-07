@@ -7,7 +7,7 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, countedFactor, isBudgetModel, isBudgetModelKey, isFastPlan, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
 import { weekEnd } from "./week.js";
 import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
@@ -55,9 +55,9 @@ export function fallbackNotice(fromName: string, toName: string): string {
   return `${fromName} used up until ${RESET_LABEL}, now using ${toName}.`;
 }
 
-/** How a refusal points at a model that still has room: "dl claude --model <id>". */
-export function switchCommand(modelId: string): string {
-  return `dl claude --model ${modelId}`;
+/** How a refusal points at a model that still has room, for any agent: "switch your model to <id>". */
+export function switchHint(modelId: string): string {
+  return `switch your model to ${modelId}`;
 }
 
 /** "DeepSeek V4.1 Flash: 80% used (~50M of ~62M at 95.5% caching). ~12M left until Mon 00:00 UTC." */
@@ -121,25 +121,40 @@ export type PlanDecision =
 
 export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: number; planBudgetOn?: boolean };
 
+/** The shared budget's rate for a model id (DeepSeek 1, Hy4 2/3, GLM 10/3); undefined off the budget. */
+function budgetRate(modelId: string): number | undefined {
+  const key = (Object.keys(PLAN_MODEL_KEYS) as Array<keyof typeof PLAN_MODEL_KEYS>).find((k) => PLAN_MODEL_KEYS[k] === modelId);
+  return key !== undefined && isBudgetModelKey(key) ? PLAN_MODEL_RATES[key] : undefined;
+}
+
 /**
  * What the rest of the plan still has this week when `except` hit its cap, as one sentence the
- * refusal carries: "Kimi K3.1 still has ~1.2M left: dl claude --model
+ * refusal carries: "Kimi K3.1 still has ~1.2M left: switch your model to
  * moonshotai/kimi-k3.1-pro". The first model in the plan's own order with room wins, so Kimi
- * comes before the budget models it isn't part of (ENG-310). A spent shared budget takes every
- * budget model with it, whatever its own meter says. Undefined when nothing else has room: the
- * refusal then stands on its own, never claiming there is a way left when there isn't.
+ * comes before the budget models it isn't part of (ENG-310). A budget model only has what its own
+ * cap leaves AND what the shared budget leaves at its rate, whichever is smaller (ENG-369), so a
+ * budget nearly spent never promises the model's whole cap. Undefined when nothing else has room:
+ * the refusal then stands on its own, never claiming there is a way left when there isn't.
  */
 export function stillAvailableLine(plan: PaidPlan, counted: Readonly<Record<string, number>>, config: PlanDecisionConfig, except: string): string | undefined {
   const budgetOn = config.planBudgetOn !== false && !isFastPlan(plan);
   const budget = planBudget(plan, config);
-  const budgetSpent = budgetOn && planBudgetUsed(plan, counted, config) >= budget.countedUnits;
+  const budgetLeft = budgetOn ? budget.countedUnits - planBudgetUsed(plan, counted, config) : 0;
+  const factor = countedFactor(config.cachedTokenWeight);
   for (const limit of planLimits(plan, config)) {
     if (limit.model === except || limit.countedTokens <= 0) continue;
-    if (budgetSpent && isBudgetModel(limit.model)) continue;
     const used = counted[limit.model] ?? 0;
     if (used >= limit.countedTokens) continue;
-    const left = Math.round((1 - used / limit.countedTokens) * limit.realTokens);
-    return `${limit.name} still has ${approxTokens(left)} left: ${switchCommand(limit.model)}`;
+    let leftCounted = limit.countedTokens - used;
+    const rate = budgetRate(limit.model);
+    if (budgetOn && rate !== undefined) {
+      // The shared budget has the final say on a budget model (ENG-369).
+      if (budgetLeft <= 0) continue;
+      leftCounted = Math.min(leftCounted, budgetLeft / rate);
+    }
+    const left = factor > 0 ? Math.round(leftCounted / factor) : 0;
+    if (left <= 0) continue;
+    return `${limit.name} still has ${approxTokens(left)} left: ${switchHint(limit.model)}`;
   }
   return undefined;
 }
