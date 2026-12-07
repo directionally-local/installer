@@ -42,19 +42,24 @@
     "ALERT_EMAIL_FROM": "alerts@dl.new"
   },
   "send_email": [{ "name": "ALERT_EMAIL" }, { "name": "USER_EMAIL" }],
-  "triggers": { "crons": ["0 1 * * *", "*/10 * * * *"] },
+  "triggers": { "crons": ["0 1 * * *", "*/10 * * * *", "*/5 * * * *"] },
   "durable_objects": {
     "bindings": [
       { "name": "AUTH", "class_name": "AuthObject" },
       { "name": "DIRECTORY", "class_name": "DirectoryObject" },
       { "name": "ACCOUNT", "class_name": "AccountObject" },
-      { "name": "RATE_LIMITER", "class_name": "RateLimiterObject" }
+      { "name": "RATE_LIMITER", "class_name": "RateLimiterObject" },
+      { "name": "STATUS", "class_name": "StatusObject" }
     ]
   },
   "migrations": [
     {
       "tag": "v1",
       "new_sqlite_classes": ["AuthObject", "DirectoryObject", "AccountObject", "RateLimiterObject"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["StatusObject"]
     }
   ],
   "routes": [

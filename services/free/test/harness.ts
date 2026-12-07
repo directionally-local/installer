@@ -205,6 +205,8 @@ export interface Service {
     resend: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
     /** Messages sent through the fake USER_EMAIL binding (Cloudflare Email Service, with `userEmail: true`). */
     userEmail: Array<Record<string, unknown>>;
+    /** Calls to the status probe's public chat completions (api.dl.new or free.play.test): body and headers. */
+    statusProbes: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
   };
   /** Answers sends through the fake USER_EMAIL binding (default: `{messageId}`); throw to refuse one. */
   setUserEmail(handler: (message: Record<string, unknown>) => { messageId: string } | Promise<{ messageId: string }>): void;
@@ -233,6 +235,8 @@ export interface Service {
   setOpenAI(handler: OpenRouterHandler): void;
   /** Answers calls to OpenAI's Moderation API (default: nothing flagged). */
   setModerations(handler: OpenRouterHandler): void;
+  /** Answers the status probe's calls to the public chat completions (default: a completion saying "ok"). */
+  setStatusProbe(handler: OpenRouterHandler): void;
   /** `origin`: the request's own scheme and host (default https://free.test), e.g. https://api.dl.new. */
   request(method: string, path: string, options?: { body?: unknown; token?: string; headers?: Record<string, string>; form?: Record<string, string>; ip?: string; origin?: string }): Promise<Response>;
   signIn(user: GitHubUserFixture, options?: { invite?: string; deviceId?: string }): Promise<Tokens>;
@@ -417,12 +421,13 @@ export function sse(chunks: string[], options: { split?: boolean } = {}): Respon
 }
 
 export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean } = {}): Promise<Service> {
-  const [{ createHandler }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }] = await Promise.all([
+  const [{ createHandler }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }] = await Promise.all([
     import("../src/app.js"),
     import("../src/auth-object.js"),
     import("../src/directory-object.js"),
     import("../src/account-object.js"),
     import("../src/rate-limit-object.js"),
+    import("../src/status-object.js"),
   ]);
   const envRef: { env: Record<string, unknown> } = { env: {} };
   const namespaces = {
@@ -430,6 +435,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     DIRECTORY: new FakeNamespace(DirectoryObject as never, envRef),
     ACCOUNT: new FakeNamespace(AccountObject as never, envRef),
     RATE_LIMITER: new FakeNamespace(RateLimiterObject as never, envRef),
+    STATUS: new FakeNamespace(StatusObject as never, envRef),
   };
   envRef.env = {
     OPENROUTER_API_KEY: "sk-or-test",
@@ -449,7 +455,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     ...namespaces,
   };
   const clock = { now: NOW };
-  const calls: Service["calls"] = { openRouter: [], luminal: [], liquid: [], openrelay: [], deepinfra: [], fireworks: [], autoloops: [], openai: [], moderations: [], githubTokens: [], githubGraphql: [], githubProfiles: [], webhooks: [], emails: [], stripe: [], resend: [], userEmail: [] };
+  const calls: Service["calls"] = { openRouter: [], luminal: [], liquid: [], openrelay: [], deepinfra: [], fireworks: [], autoloops: [], openai: [], moderations: [], githubTokens: [], githubGraphql: [], githubProfiles: [], webhooks: [], emails: [], stripe: [], resend: [], userEmail: [], statusProbes: [] };
   let resend = (_body: Record<string, unknown>): Response | Promise<Response> => Response.json({ id: `email-${calls.resend.length}` });
   let stripe = (path: string, _form?: URLSearchParams, _method?: string): Response | Promise<Response> =>
     path === "/v1/checkout/sessions"
@@ -483,6 +489,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
   let fireworks: OpenRouterHandler = () => completion(luminalUsage(100, 10));
   let autoloops: OpenRouterHandler = () => completion(luminalUsage(100, 10));
   let moderations: OpenRouterHandler = () => Response.json({ id: "modr-1", model: "omni-moderation-latest", results: [{ flagged: false, categories: {}, category_scores: {} }] });
+  let statusProbe: OpenRouterHandler = () => Response.json({ choices: [{ index: 0, message: { role: "assistant", content: "ok" } }] });
   let openai: OpenRouterHandler = (body) => (body.stream ? responsesSse(responsesTextEvents("hi", responsesUsage(100, 10))) : openaiResponse(responsesUsage(100, 10)));
 
   const fetcher = async (input: string, init: RequestInit = {}): Promise<Response> => {
@@ -547,6 +554,11 @@ export async function createService(vars: Record<string, string> = {}, options: 
           },
         },
       });
+    }
+    if (new URL(url).pathname === "/v1/chat/completions" && /^https:\/\/(api\.dl\.new|free\.play\.test)$/.test(new URL(url).origin)) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      calls.statusProbes.push({ body, headers: Object.fromEntries(new Headers(init.headers).entries()) });
+      return statusProbe(body, init);
     }
     if (url === "https://openrouter.ai/api/v1/chat/completions") {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
@@ -689,6 +701,9 @@ export async function createService(vars: Record<string, string> = {}, options: 
     },
     setModerations: (next) => {
       moderations = next;
+    },
+    setStatusProbe: (next) => {
+      statusProbe = next;
     },
     setGoogle: (next) => {
       google = next;
