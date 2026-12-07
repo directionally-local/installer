@@ -11,6 +11,13 @@ import { allowanceTokens, approxTokens, countedFactor, isBudgetModel, isBudgetMo
 import { weekEnd } from "./week.js";
 import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
+/**
+ * How a standard plan's one weekly budget is explained wherever a share of it is shown (the budget
+ * refusal, the 80% warning): DeepSeek, Hy4 and GLM draw from it together at their rates, so each
+ * model's own bar can stay under 100% while the budget is spent. Kimi K3.1 is outside it (ENG-310).
+ */
+export const SHARED_BUDGET_HINT = `DeepSeek, Hy4 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate.`;
+
 /** Where the upgrade line points (shown without the scheme). */
 export const UPGRADE_URL = "https://dl.new/upgrade";
 const UPGRADE_SHOWN = "dl.new/upgrade";
@@ -235,7 +242,9 @@ export function decide(input: {
  */
 export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: PaidPlan, config: PlanDecisionConfig, upgrade?: { plan: PaidPlan; realTokens: number; model: string }, available?: string): string {
   const share = limitReal > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / limitReal) * 100))) : 100;
-  const base = `Weekly budget used: ${share}%. ${planAllowanceText(plan, config)}. Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+  // The explanation comes before the terms so the numbers read first (ENG-428): the share, the
+  // allowances, then why one model's bar can sit under 100% while this refuses.
+  const base = `Weekly budget used: ${share}%. ${planAllowanceText(plan, config)}. ${SHARED_BUDGET_HINT} Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
   const next = available ? ` ${available}.` : "";
   return `${base}${next}${upgrade ? ` Upgrade to ${planName(upgrade.plan)} for ${allowanceTokens(upgrade.realTokens)} ${rateName(upgrade.model)} a week: ${UPGRADE_SHOWN}` : ""}`;
 }
