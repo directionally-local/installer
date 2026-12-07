@@ -55,10 +55,18 @@ describe("directionallylocal.run", () => {
     assert.equal(await head.text(), "");
   });
 
-  it("upgrades plain HTTP and serves nothing else", () => {
+  it("upgrades plain HTTP and serves nothing else", async () => {
     const insecure = get("http://directionallylocal.run/");
     assert.equal(insecure.status, 308);
     assert.equal(insecure.headers.get("location"), "https://directionallylocal.run/");
+    // Windows PowerShell 5.1 follows 301/302 but not 308, so /install.ps1 gets a 301.
+    for (const method of ["GET", "HEAD"]) {
+      const response = respond(new Request("http://directionallylocal.run/install.ps1", { method }), script, powershell);
+      assert.equal(response.status, 301, method);
+      assert.equal(response.headers.get("location"), "https://directionallylocal.run/install.ps1");
+      assert.equal(await response.text(), "");
+    }
+    assert.equal(respond(new Request("http://directionallylocal.run/install.ps1", { method: "POST" }), script, powershell).status, 308);
     assert.equal(get("https://directionallylocal.run/admin").status, 404);
     assert.equal(respond(new Request("https://directionallylocal.run/", { method: "POST" }), script, powershell).status, 405);
   });

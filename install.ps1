@@ -9,7 +9,8 @@
 # (dl claude, dl opencode, dl codex…) on your plan. Running agents on this computer
 # (Hotcell sandboxes) is macOS and Linux only; WSL 2 is the way to that on Windows.
 #
-# Installs nothing else until you ask for background tasks (dl run, dl setup).
+# Installs nothing else without asking: Node.js via winget if it is missing, and background
+# tasks when you run dl run or dl setup.
 
 $ErrorActionPreference = "Stop"
 
@@ -26,12 +27,87 @@ function Stop-Install([string] $Message) {
 
 # Node.js 22 or newer, and npm, which ships with it. dl needs the new Node.
 $needNode = "dl needs Node.js 22 or newer. Install it from https://nodejs.org (or run: winget install OpenJS.NodeJS.LTS), then run this again."
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Stop-Install $needNode }
-$nodeVersion = ""
-try { $nodeVersion = (& node -v 2>$null | Out-String).Trim() } catch { Stop-Install $needNode }
-if ($nodeVersion -notmatch '^v?([0-9]+)\.[0-9]+\.[0-9]+') { Stop-Install $needNode }
-if ([int]$Matches[1] -lt 22) { Stop-Install $needNode }
-if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Stop-Install $needNode }
+$wingetNode = "winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements"
+$needWinget = "dl needs Node.js 22 or newer. Run: $wingetNode, then run this again."
+
+function Test-Node {
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return $false }
+  $nodeVersion = ""
+  try { $nodeVersion = (& node -v 2>$null | Out-String).Trim() } catch { return $false }
+  if ($nodeVersion -notmatch '^v?([0-9]+)\.[0-9]+\.[0-9]+') { return $false }
+  if ([int]$Matches[1] -lt 22) { return $false }
+  if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { return $false }
+  return $true
+}
+
+# A fresh Windows has no Node.js, and winget is the least surprising way to get it. Ask first:
+# nothing is installed without a yes. `irm ... | iex` keeps a console that can answer Read-Host;
+# the prompt is skipped only when stdin is redirected (CI, `'n' | powershell -Command ...`),
+# where Read-Host cannot be answered.
+function Install-Node {
+  # stdin is redirected (CI, `'n' | powershell -Command ...`), so Read-Host cannot be answered:
+  # point at the winget command to run by hand.
+  if ([Console]::IsInputRedirected) {
+    Stop-Install $needWinget
+  }
+  # Without winget, that command is useless: point at nodejs.org instead.
+  if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+    Stop-Install $needNode
+  }
+  $answer = Read-Host "  Node.js 22 or newer is missing. Install it with winget now? [y/N]"
+  if ("$answer".Trim() -notmatch '^(y|yes)$') { Stop-Install $needWinget }
+  Write-Step "installing Node.js LTS with winget (this can take a minute)"
+  & winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements
+  if ($LASTEXITCODE -ne 0) {
+    Stop-Install "winget could not install Node.js (it exited with code $LASTEXITCODE). $needNode"
+  }
+  # winget updates the registry, not this window. Rebuild PATH from it, then look again.
+  $sep = [IO.Path]::PathSeparator
+  $parts = @([Environment]::GetEnvironmentVariable("Path", "Machine"), [Environment]::GetEnvironmentVariable("Path", "User")) | Where-Object { $_ }
+  if ($parts) { $env:Path = $parts -join $sep }
+  if ((-not (Get-Command node -ErrorAction SilentlyContinue)) -and $env:ProgramFiles) {
+    $nodeDir = Join-Path $env:ProgramFiles "nodejs"
+    if (Test-Path (Join-Path $nodeDir "node.exe")) { $env:Path = "$nodeDir$sep$env:Path" }
+  }
+  if (-not (Test-Node)) {
+    Stop-Install "Node.js is installed but this window cannot see it yet. Open a new PowerShell window and run: irm https://dl.new/install.ps1 | iex"
+  }
+}
+
+if (-not (Test-Node)) { Install-Node }
+
+# npm's Windows shim for dl is dl.ps1, and a Restricted policy blocks running it. Windows'
+# default is Restricted, so a fresh machine needs this user's policy to allow local scripts.
+function Enable-ScriptExecution {
+  $effective = Get-ExecutionPolicy
+  if ($effective -notin @("Restricted", "AllSigned", "Undefined")) { return }
+  # Only a Group Policy is out of reach: MachinePolicy and UserPolicy are looked up before
+  # CurrentUser, so this user's setting cannot override them. LocalMachine is looked up after
+  # CurrentUser, so a machine-wide Restricted policy is not a blocker.
+  foreach ($entry in (Get-ExecutionPolicy -List)) {
+    if ($entry.Scope -eq "MachinePolicy" -or $entry.Scope -eq "UserPolicy") {
+      if ($entry.ExecutionPolicy -notin @("Undefined", "Bypass", "Unrestricted", "RemoteSigned")) {
+        Write-Step "a Group Policy sets PowerShell's execution policy to $($entry.ExecutionPolicy) ($($entry.Scope)), so this window cannot change it. Ask IT to allow RemoteSigned."
+        return
+      }
+    }
+  }
+  try {
+    Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force
+    # Re-read rather than assume: a Group Policy can still hold the effective policy down, so
+    # only claim success when the re-read now allows scripts.
+    $after = Get-ExecutionPolicy
+    if ($after -in @("Restricted", "AllSigned", "Undefined")) {
+      Write-Step "scripts are still blocked by policy, so PowerShell cannot run dl.ps1 yet. dl works from Command Prompt (dl.cmd) meanwhile."
+    } else {
+      Write-Step "Windows was blocking its own scripts, so this set the PowerShell policy for this user to RemoteSigned. No admin needed."
+    }
+  } catch {
+    Write-Step "could not set the PowerShell policy for this user ($($_.Exception.Message)). Continuing."
+  }
+}
+
+Enable-ScriptExecution
 
 # --ignore-scripts, like the sh installer: dl needs no dependency install script, and its only
 # dependency (yaml) has none.
@@ -44,7 +120,16 @@ if ($LASTEXITCODE -ne 0) {
 # A fresh Node.js install puts npm's global bin folder on PATH for new windows, not this one.
 # On Windows the shims sit in the prefix itself (dl.cmd); on PowerShell on Linux or macOS, in
 # its bin folder. Either way, this window can use dl now, and the next one gets it from PATH.
-$dl = Get-Command dl -ErrorAction SilentlyContinue
+# PowerShell prefers dl.ps1 when resolving dl, and a policy can block that file, so prefer the
+# dl.cmd shim npm writes next to it.
+$dl = Get-Command dl.cmd -ErrorAction SilentlyContinue
+if (-not $dl) {
+  $dl = Get-Command dl -ErrorAction SilentlyContinue
+  if ($dl -and $dl.Source -like "*.ps1") {
+    $cmd = [IO.Path]::ChangeExtension($dl.Source, ".cmd")
+    if (Test-Path $cmd) { $dl = $cmd }
+  }
+}
 if (-not $dl) {
   try {
     $prefix = (& npm config get prefix | Out-String).Trim()

@@ -1,12 +1,14 @@
 name: Windows install (live one-liner)
 # Smoke of the documented Windows path: `irm https://dl.new/install.ps1 | iex`, then
 # `dl --version`. It installs the published package that dl.new serves, not the branch
-# under test (ENG-246). The paths filter is limited to this workflow file itself, so it
-# does not run on unrelated PRs.
+# under test (ENG-246), and runs only when the Windows install or its tests change.
 on:
   pull_request:
     paths:
       - ".github/workflows/windows-install.yml"
+      - "install.ps1"
+      - "site/install-script-ps1.ts"
+      - "test/windows/**"
   workflow_dispatch:
 jobs:
   install:
@@ -20,10 +22,28 @@ jobs:
           check-latest: true
           cache: npm
       - name: irm https://dl.new/install.ps1 | iex
-        shell: pwsh
+        shell: powershell
         run: irm https://dl.new/install.ps1 | iex
       - name: dl --version
-        shell: pwsh
+        shell: powershell
         run: |
           dl --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+  script:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Parse install.ps1
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD "install.ps1"), [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+      - name: Run install.ps1 tests
+        shell: powershell
+        run: ./test/windows/install-script.ps1
