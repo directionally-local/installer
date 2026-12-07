@@ -9,7 +9,7 @@
 
 import { DAY_MS, dayStart, weekStart } from "./week.js";
 import { realisticPromptTokens, type Usage } from "./quota.js";
-import { PLAN_CACHED_SHARE, type PlanTier, isPaidPlan } from "./plans.js";
+import { BUDGET_MODELS, BUDGET_UNITS, PLAN_CACHED_SHARE, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, type PlanTier, isPaidPlan } from "./plans.js";
 
 /** What the meters need of `ctx.storage.sql`. */
 export interface MeterSql {
@@ -53,6 +53,14 @@ export const METER_SCHEMA = [
      requests   INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (week_start, tool)
    ) WITHOUT ROWID`,
+  // The shared weekly budget actually drawn, per week and per requested budget model (ENG-428):
+  // counted tokens x the model's rate x BUDGET_UNITS, so the rates' fractions stay whole.
+  `CREATE TABLE IF NOT EXISTS budget_usage (
+     week_start INTEGER NOT NULL,
+     model      TEXT NOT NULL,
+     units      INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (week_start, model)
+   ) WITHOUT ROWID`,
   // The GPT-6 launch bonus's dollars per week (gpt6-bonus.ts), apart from every plan meter.
   `CREATE TABLE IF NOT EXISTS bonus_usage (
      week_start INTEGER PRIMARY KEY,
@@ -80,6 +88,11 @@ export interface MeterRecord {
   bonus: boolean;
   /** Held to a free trial (trials.ts): shown in the week's usage, never counted against the plan's weekly limit. */
   trial?: boolean;
+  /**
+   * The budget model the person asked for and its rate (ENG-428): the budget is drawn at the
+   * requested model's rate, not the fallback's. Undefined when the request isn't a budget model.
+   */
+  budget: { model: string; rate: number } | undefined;
   now: number;
 }
 
@@ -129,6 +142,14 @@ export function recordMeter(sql: MeterSql, record: MeterRecord): void {
     counted,
     prompt + output,
   );
+  if (record.budget) {
+    sql.exec(
+      "INSERT INTO budget_usage (week_start, model, units) VALUES (?, ?, ?) ON CONFLICT (week_start, model) DO UPDATE SET units = units + excluded.units",
+      week,
+      record.budget.model,
+      Math.round(counted * record.budget.rate * BUDGET_UNITS),
+    );
+  }
   if (record.bonus && record.costUsd > 0) {
     sql.exec("INSERT INTO bonus_usage (week_start, usd) VALUES (?, ?) ON CONFLICT (week_start) DO UPDATE SET usd = usd + excluded.usd", week, record.costUsd);
   }
@@ -141,6 +162,7 @@ export function pruneMeters(sql: MeterSql, now: number): void {
   sql.exec("DELETE FROM model_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM model_usage_daily WHERE day < ?", cutoff);
   sql.exec("DELETE FROM tool_usage WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM budget_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM bonus_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM plan_notices WHERE week_start < ?", weekStart(now));
 }
@@ -162,6 +184,37 @@ export function creditMeter(sql: MeterSql, model: string, counted: number, now: 
 export function countedThisWeek(sql: MeterSql, model: string, now: number): number {
   const row = sql.exec<{ counted: number; trial_counted: number }>("SELECT counted, trial_counted FROM model_usage WHERE week_start = ? AND model = ?", weekStart(now), model).toArray()[0];
   return row ? Math.max(0, row.counted - row.trial_counted) : 0;
+}
+
+/**
+ * This week's budget units actually drawn (ENG-428), or undefined when the week has no
+ * budget_usage row at all (a week from before the table shipped: the caller computes it).
+ */
+export function budgetUsageUnits(sql: MeterSql, now: number): number | undefined {
+  const rows = sql.exec<{ units: number }>("SELECT units FROM budget_usage WHERE week_start = ?", weekStart(now)).toArray();
+  return rows.length === 0 ? undefined : rows.reduce((total, row) => total + row.units, 0);
+}
+
+/**
+ * Fills budget_usage for weeks recorded before it shipped (ENG-428): each week with model_usage
+ * rows but no budget_usage rows gets one row per budget model present, at that model's rate, so
+ * an old week reads exactly as planBudgetUsed computed it before (the served model's meter).
+ */
+export function backfillBudgetUsage(sql: MeterSql): void {
+  const weeks = sql.exec<{ week_start: number }>("SELECT DISTINCT week_start FROM model_usage WHERE week_start NOT IN (SELECT week_start FROM budget_usage)").toArray();
+  for (const { week_start } of weeks) {
+    for (const key of BUDGET_MODELS) {
+      const row = sql.exec<{ counted: number; trial_counted: number }>("SELECT counted, trial_counted FROM model_usage WHERE week_start = ? AND model = ?", week_start, PLAN_MODEL_KEYS[key]).toArray()[0];
+      if (!row) continue;
+      const units = Math.round((row.counted - row.trial_counted) * PLAN_MODEL_RATES[key] * BUDGET_UNITS);
+      sql.exec(
+        "INSERT INTO budget_usage (week_start, model, units) VALUES (?, ?, ?) ON CONFLICT (week_start, model) DO UPDATE SET units = units + excluded.units",
+        week_start,
+        PLAN_MODEL_KEYS[key],
+        units,
+      );
+    }
+  }
 }
 
 /** The bonus dollars spent this week. */

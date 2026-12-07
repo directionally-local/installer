@@ -127,7 +127,7 @@ import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fal
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
+import { budgetAsker, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -4676,6 +4676,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // fallback to DeepSeek at a model's limit (with its notice), or the plan's refusal. The
   // provider's per-person caps (Pro's ration) don't apply: the plan's meter replaces them.
   let planServe: PlanServe | undefined;
+  // ENG-428: the model the person asked for, kept before this gate moves `requested` to DeepSeek.
+  const askedForBudget = requested.id;
   const deepseekAvailable = () => modelAvailable(modelById(DEEPSEEK_MODEL)!, gate.config, gate);
   if (trialMeter) {
     // The trial serves DeepSeek V4.1 Flash only: any other model falls back to it with a notice
@@ -5174,6 +5176,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       ...(usage && !chargeNothing ? { usage } : {}),
       ...(noUsage ? { noUsage } : {}),
       meter,
+      // ENG-428: the budget draws at the rate of the model the person asked for, not the fallback's.
+      budgetModel: budgetAsker(askedForBudget, model.id),
       limits,
       now: c.now(),
       record,
@@ -5332,7 +5336,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
   if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
-    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config);
+    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config, planState.budgetDrawnUnits ?? undefined);
   }
   const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
   const warning = budgetWarn ? budgetWarn.text : dueWarn;

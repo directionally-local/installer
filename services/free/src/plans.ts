@@ -233,6 +233,12 @@ export const PLAN_MODEL_RATES: Readonly<Record<BudgetModelKey, number>> = {
   glm: 10 / 3,
 };
 
+/**
+ * Budget units per counted token (ENG-428): the week's drawn budget is kept as whole units, so
+ * the rates' exact fractions (Hy4 2/3, GLM 10/3) stay integers in the table.
+ */
+export const BUDGET_UNITS = 1000;
+
 /** A rate as the copy shows it: 0.667, 3.33, 1 (three significant figures). */
 export function rateDisplay(rate: number): number {
   return Number(rate.toPrecision(3));
@@ -254,6 +260,27 @@ export function isBudgetModel(modelId: string): boolean {
 }
 
 /**
+ * The shared budget's rate for a model id (DeepSeek 1, Hy4 2/3, GLM 10/3), with the id it is
+ * keyed by; undefined for Kimi and anything else (ENG-310).
+ */
+export function budgetRate(modelId: string | undefined): { model: string; rate: number } | undefined {
+  const key = BUDGET_MODELS.find((candidate) => PLAN_MODEL_KEYS[candidate] === modelId);
+  return key === undefined ? undefined : { model: PLAN_MODEL_KEYS[key], rate: PLAN_MODEL_RATES[key] };
+}
+
+/**
+ * The model whose budget rate a request draws at (ENG-428): the model the person
+ * asked for when it is a budget model (a GLM request served by DeepSeek's fallback still draws
+ * GLM's 10/3), else DeepSeek when the DeepSeek fallback served a non-budget request (a Kimi
+ * request whose own meter was used up draws 1), else undefined (Kimi served by Kimi, the GPT-6
+ * bonus: no budget draw).
+ */
+export function budgetAsker(askedModelId: string, servedModelId: string): string | undefined {
+  if (isBudgetModel(askedModelId)) return askedModelId;
+  return servedModelId === DEEPSEEK_MODEL ? DEEPSEEK_MODEL : undefined;
+}
+
+/**
  * A plan's weekly budget in real tokens: its own planBudget setting (ENG-334), the one number
  * DeepSeek, Hy4 and GLM spend from. A Fast plan has no budget setting: its DeepSeek allowance is
  * its whole weekly cap.
@@ -269,8 +296,14 @@ export function planBudget(plan: PaidPlan, config: PlanSettingsConfig & { cached
   return { realUnits, countedUnits: countedLimit(realUnits, config.cachedTokenWeight), rates: PLAN_MODEL_RATES };
 }
 
-/** This week's use of the budget, in budget units, from this week's counted tokens per model. Kimi never counts (ENG-310). */
-export function planBudgetUsed(plan: PaidPlan, counted: Readonly<Record<string, number>>, config: PlanSettingsConfig & { cachedTokenWeight: number }): number {
+/**
+ * This week's use of the budget, in budget units: the week's drawn units when it has any (ENG-428,
+ * each request at the rate of the model the person asked for), else this week's counted tokens
+ * per model at their rates (a week from before budget_usage shipped, or one with no draw yet).
+ * Kimi never counts (ENG-310).
+ */
+export function planBudgetUsed(plan: PaidPlan, counted: Readonly<Record<string, number>>, config: PlanSettingsConfig & { cachedTokenWeight: number }, drawn?: number): number {
+  if (drawn !== undefined) return drawn / BUDGET_UNITS;
   return BUDGET_MODELS.reduce((total, key) => total + (counted[PLAN_MODEL_KEYS[key]] ?? 0) * PLAN_MODEL_RATES[key], 0);
 }
 

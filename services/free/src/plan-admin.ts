@@ -31,7 +31,7 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
   const plan = state.tier === "none" ? null : state.tier;
   const budgetOn = plan !== null && config.planBudgetOn !== false && !isFastPlan(plan) && !stacked;
   const budget = plan === null || isFastPlan(plan) ? null : planBudget(plan, config);
-  const budgetUsed = plan === null ? 0 : planBudgetUsed(plan, counted, config);
+  const budgetUsed = plan === null ? 0 : planBudgetUsed(plan, counted, config, state.budgetDrawnUnits ?? undefined);
   const deepseek = modelById(DEEPSEEK_MODEL)!;
   const routed = plan === null || stacked
     ? null
