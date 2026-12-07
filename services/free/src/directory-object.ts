@@ -2461,7 +2461,7 @@ export class DirectoryObject extends DurableObject {
         `SELECT p.github_id, p.login, p.email, p.admitted_via,
                 EXISTS (SELECT 1 FROM user_emails t WHERE t.github_id = p.github_id AND t.day = ? AND t.status IN ('pending', 'sent')) AS today
          FROM people p
-         WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0 AND p.github_id < ?
+         WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
            AND (? = 'all' OR p.level = ?)
            AND (? IS NULL OR p.admitted_at >= ?) AND (? IS NULL OR p.admitted_at < ?)
            AND NOT EXISTS (
@@ -2471,7 +2471,6 @@ export class DirectoryObject extends DurableObject {
              SELECT 1 FROM user_emails s WHERE s.github_id = p.github_id AND s.kind = 'broadcast' AND s.period = ? AND s.status = 'sent'))
          ORDER BY p.github_id`,
         day,
-        PAID_ACCOUNT_BASE,
         input.audience,
         input.audience,
         input.from,
@@ -2503,8 +2502,6 @@ export class DirectoryObject extends DurableObject {
         .toArray()[0];
       if (!person || person.status !== "active" || !person.email || person.email_stop === 1) return undefined;
       if (!input.includeAdmins && (person.admitted_via === "admin" || input.adminIds.includes(input.githubId))) return undefined;
-      // Broadcasts are the free tier's (check-ins, win-back): never to accounts made on dl.new.
-      if (input.githubId >= PAID_ACCOUNT_BASE) return undefined;
       const existing = sql
         .exec<{ status: string; attempts: number; claimed_at: number }>("SELECT status, attempts, claimed_at FROM user_emails WHERE github_id = ? AND kind = 'broadcast' AND period = ?", input.githubId, input.id)
         .toArray()[0];

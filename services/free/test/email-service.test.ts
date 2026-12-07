@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, createService, NOW, startBrowserFlow, type Service } from "./harness.js";
+import { PAID_ACCOUNT_BASE } from "../src/accounts.js";
 import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
 import { broadcastCopyProblem, hasCapitals } from "../src/broadcast.js";
@@ -234,6 +235,45 @@ describe("POST /admin/emails/broadcast", () => {
     const response = await s.request("POST", "/admin/emails/broadcast", { token: admin, body });
     return { status: response.status, body: (await response.json()) as Record<string, any> };
   }
+
+  it("includes an account created on dl.new (email/Google sign-in) in the audience", async () => {
+    const { s, admin } = await setup();
+    const paid = PAID_ACCOUNT_BASE + 7;
+    await admit(s, paid, "paula", Date.parse("2026-10-26T10:00:00Z"));
+    const dry = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: true, githubIds: [paid] });
+    assert.equal(dry.status, 200);
+    assert.equal(dry.body.count, 1);
+    assert.deepEqual(dry.body.sample.map((person: { githubId: number }) => person.githubId), [paid]);
+    assert.equal(dry.body.sample[0].address, "paula@example.com");
+  });
+
+  it("still leaves out dl.new accounts that pressed stop or are blocked", async () => {
+    const { s, admin } = await setup();
+    const stopped = PAID_ACCOUNT_BASE + 8;
+    const blocked = PAID_ACCOUNT_BASE + 9;
+    await admit(s, stopped, "quinn", Date.parse("2026-10-26T10:00:00Z"));
+    await s.directory().setEmailStop(stopped);
+    await admit(s, blocked, "rae", Date.parse("2026-10-26T10:00:00Z"));
+    await s.directory().setPersonStatus(blocked, "blocked");
+    const dry = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: true, githubIds: [stopped, blocked] });
+    assert.equal(dry.body.count, 0);
+    assert.deepEqual(dry.body.sample, []);
+  });
+
+  it("does not send a second broadcast to a dl.new account twice", async () => {
+    const { s, admin } = await setup();
+    const paid = PAID_ACCOUNT_BASE + 10;
+    await admit(s, paid, "sasha", Date.parse("2026-10-26T10:00:00Z"));
+    const before = s.calls.userEmail.length;
+    const first = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: false, githubIds: [paid] });
+    assert.deepEqual([first.body.sent, first.body.failed], [1, 0]);
+    assert.deepEqual(s.calls.userEmail.slice(before).map((message) => message.to), ["sasha@example.com"]);
+    s.clock.now += DAY;
+    const fresh = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const second = await broadcast(s, fresh, { ...COPY, audience: "all", dryRun: false, githubIds: [paid] });
+    assert.equal(second.body.sent, 0);
+    assert.equal(s.calls.userEmail.length, before + 1);
+  });
 
   it("dry run: counts and samples the audience, sends nothing", async () => {
     const { s, admin } = await setup();
