@@ -1,8 +1,8 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import type { Fetch } from "../../shared/src/github.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
-import { DEEPSEEK_MODEL, modelById, onUpstream, servedBy, type FreeModel } from "./models.js";
-import { providerKey, providerSettings, PROVIDERS, type ProviderId } from "./providers.js";
+import { DEEPSEEK_MODEL, modelById, onUpstream, upstreamsOf, type FreeModel } from "./models.js";
+import { exchangeRules, isRegistryProvider, providerKey, providerSettings, PROVIDERS, type ProviderId } from "./providers.js";
 import type { StatusObject, UptimeReport } from "./status-object.js";
 
 /**
@@ -48,24 +48,52 @@ export interface StatusEnv {
 export function statusTargets(config: FreeConfig): StatusTarget[] {
   const out: StatusTarget[] = [];
   const deepseek = modelById(DEEPSEEK_MODEL);
-  const add = (target: StatusTarget, model: FreeModel | undefined, provider: ProviderId): void => {
-    if (!model || !servedBy(model, provider)) return;
-    if (providerKey(config, provider) === undefined) return;
-    if (providerSettings(config, provider).status !== "on") return;
-    out.push(target);
+  // `provider` is where the probe's request lands: the model's own route when it has a key and is
+  // on (a registry model's, firstChoice serving everyone first), else its first upstream
+  // (firstChoice, then backups: before and after the own provider) that does. So Hy4 Flash, whose
+  // own provider is DeepInfra, is probed on DeepInfra even when only that key is set.
+  const add = (id: string, name: string, model: FreeModel | undefined, fast: boolean): void => {
+    if (!model) return;
+    const provider = probeProvider(config, model);
+    if (provider === undefined) return;
+    out.push({ id, name, modelId: model.id, fast, provider });
   };
   if (deepseek) {
-    // DeepSeek's own provider is Luminal, a legacy provider (not a ProviderId).
-    const own = deepseek.provider as ProviderId;
-    add({ id: "deepseek", name: "DeepSeek V4.1 Flash", modelId: DEEPSEEK_MODEL, fast: false, provider: own }, deepseek, own);
+    add("deepseek", "DeepSeek V4.1 Flash", deepseek, false);
     const fast = PROVIDERS.find((provider) => provider.fastTier === true);
-    if (fast) add({ id: "fast-deepseek", name: "Ultra Fast", modelId: DEEPSEEK_MODEL, fast: true, provider: fast.id }, onUpstream(deepseek, fast.id), fast.id);
+    if (fast) add("fast-deepseek", "Ultra Fast", onUpstream(deepseek, fast.id), true);
   }
-  add({ id: "kimi", name: "Kimi K3.1", modelId: "moonshotai/kimi-k3.1-pro", fast: false, provider: "liquid" }, modelById("moonshotai/kimi-k3.1-pro"), "liquid");
-  // Hy4 Flash is on OpenRouter, which has no ProviderSpec any more: a key is all it needs.
-  if (config.openRouterApiKey !== undefined && modelById("tencent/hy4-flash")) out.push({ id: "hy4", name: "Hy4 Flash", modelId: "tencent/hy4-flash", fast: false, provider: "openrouter" });
-  add({ id: "glm", name: "GLM 5.3 Flash", modelId: "z-ai/glm-5.3-flash", fast: false, provider: "liquid" }, modelById("z-ai/glm-5.3-flash"), "liquid");
+  add("kimi", "Kimi K3.1", modelById("moonshotai/kimi-k3.1-pro"), false);
+  add("glm", "GLM 5.3 Flash", modelById("z-ai/glm-5.3-flash"), false);
+  add("hy4", "Hy4 Flash", modelById("tencent/hy4-flash"), false);
   return out;
+}
+
+/** Whether `provider` has a key and is on: what a probe on it needs (its credit budgets aside). */
+export function providerServing(config: FreeConfig, provider: string): boolean {
+  if (isRegistryProvider(provider)) return providerKey(config, provider) !== undefined && providerSettings(config, provider).status === "on";
+  // A legacy id: OpenAI's and Luminal's keys, or OpenRouter's (which has no ProviderSpec any more).
+  if (provider === "openai") return config.openaiApiKey !== undefined;
+  if (provider === "luminal") return config.luminalApiKey !== undefined;
+  if (provider === "openrouter") return config.openRouterApiKey !== undefined;
+  return providerKey(config, provider as ProviderId) !== undefined;
+}
+
+/**
+ * Where a probe of `model` lands (the model's `provider`): the route a standard person gets, from
+ * the model's `provider` and keys alone (no spend). A registry model is probed on its own provider
+ * only (it can't reach a firstChoice, those serve non-registry models). Otherwise the usual route —
+ * DeepSeek's own provider, Luminal, or OpenRouter when Luminal has no key — then its firstChoice,
+ * with the gated Fireworks pilot (Fast plans only) left out, then its backups.
+ */
+export function probeProvider(config: FreeConfig, model: FreeModel): string | undefined {
+  if (isRegistryProvider(model.provider)) return providerServing(config, model.provider) && exchangeRules(config, model)?.allow.length !== 0 ? model.provider : undefined;
+  const usual = model.provider === "luminal" && !providerServing(config, "luminal") ? "openrouter" : model.provider;
+  if (providerServing(config, usual)) return usual;
+  const first = (model.firstChoice ?? []).find((upstream) => (upstream.provider as string) !== "fireworks" && providerServing(config, upstream.provider));
+  if (first) return first.provider;
+  const backup = (model.backups ?? []).find((upstream) => providerServing(config, upstream.provider));
+  return backup?.provider;
 }
 
 /** A failed probe's short code: a timeout, or anything else that stopped it reaching the model. */
@@ -102,6 +130,7 @@ export async function probeTarget(fetcher: Fetch, config: FreeConfig, target: St
         method: "POST",
         headers: { authorization: `Bearer ${config.statusProbeKey}`, "content-type": "application/json" },
         body: JSON.stringify({ model: target.modelId, messages: [{ role: "user", content: STATUS_PROBE_PROMPT }], max_tokens: 8, stream: false }),
+    // (The service then routes GLM→DeepSeek when Liquid is paused: the probe is what a person gets.)
         signal: controller.signal,
       });
       text = await response.text();

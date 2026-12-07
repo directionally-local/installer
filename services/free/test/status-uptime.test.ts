@@ -6,6 +6,7 @@ import type { StatusTarget } from "../src/status-probe.js";
 
 // After the harness: these load cloudflare:workers, which the harness resolves.
 const { STATUS_CRON, classifyContent, probeFailure, probeTarget, probeUnavailable, statusTargets, uptimeJson } = await import("../src/status-probe.js");
+
 const { STATUS_DAY_KEEP, STATUS_MINUTE_KEEP_MINUTES, dayOf, hourOf } = await import("../src/status-object.js");
 
 const MINUTE = 60_000;
@@ -106,6 +107,7 @@ describe("status targets", () => {
   it("lists DeepSeek and Ultra Fast when Luminal and Fireworks have keys", () => {
     const targets = statusTargets(config({ LUMINAL_API_KEY: "lum-test", FIREWORKS_API_KEY: "fw-test" }));
     assert.deepEqual(targets.map((entry) => entry.id), ["deepseek", "fast-deepseek"]);
+    // Fireworks is allowlistedOnly (Fast plans only): never a standard person's DeepSeek route.
     assert.equal(targets[0]!.provider, "luminal");
     assert.equal(targets[1]!.provider, "fireworks");
     assert.equal(targets[1]!.fast, true);
@@ -114,51 +116,71 @@ describe("status targets", () => {
   it("skips a target whose provider has no key", () => {
     assert.deepEqual(statusTargets(config()), []);
   });
+
+  it("probes Hy4 Flash on DeepInfra's wire id when DeepInfra serves it", async () => {
+    // statusService keys Luminal, so DeepSeek is a target too. DeepInfra starts paused
+    // (REGISTRY_DEFAULTS), so a key alone isn't enough: it is switched on.
+    const service = await statusService({ DEEPINFRA_API_KEY: "di-test", DEEPINFRA_STATUS: "on" });
+    await scheduled(service, NOW);
+    const hy4 = statusTargets(readFreeConfig(service.env)).find((entry) => entry.id === "hy4")!;
+    assert.equal(hy4.provider, "deepinfra", "its own provider, not OpenRouter");
+    const hy4Call = service.calls.statusProbes[service.calls.statusProbes.length - 1]!;
+    // The service takes its own model id and routes it to its upstream (DeepInfra's is
+    // "tencent/Hy4-flash"): the probe names the id a person sends, and the service picks the wire id.
+    assert.equal(hy4Call.body.model, "tencent/hy4-flash", "the probe names the model's own id");
+    assert.equal(hy4Call.headers.authorization, "Bearer dlp_test");
+    // It is probed every minute, and recorded under its own id.
+    await scheduled(service, NOW + MINUTE);
+    assert.equal(service.calls.statusProbes.filter((call) => call.body.model === "tencent/hy4-flash").length, 2);
+    assert.ok(rows<{ target_id: string }>(service, "SELECT target_id FROM status_minute WHERE at_minute = ?", Math.floor((NOW + MINUTE) / MINUTE)).some((row) => row.target_id === "hy4"));
+  });
+
+  it("leaves Hy4 Flash out when DeepInfra is paused: a key alone is never a label for a route nobody gets", () => {
+    // DEEPINFRA_API_KEY set, DeepInfra at its default (paused): no hy4, rather than a failed probe.
+    assert.equal(statusTargets(config({ DEEPINFRA_API_KEY: "di-test" })).some((entry) => entry.id === "hy4"), false);
+  });
+
+  it("names only what it probes: a model with no upstream is left out, never labeled as a paused one", () => {
+    // The harness keys OpenRouter (DeepSeek's legacy route), nothing else; every registry provider
+    // starts paused, so the suite's other targets are DeepSeek alone.
+    const bare = statusTargets(config({ OPENROUTER_API_KEY: "or-test" }));
+    assert.deepEqual(bare.map((entry) => [entry.id, entry.provider]), [["deepseek", "openrouter"]]);
+    // With Liquid on and keyed, Kimi K3.1 is probed there (the exchange's sellers; a probe is an
+    // admin, so the person's Liquid ration doesn't hold it).
+    const cfg = config({ OPENROUTER_API_KEY: "or-test", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
+    assert.deepEqual(Object.fromEntries(statusTargets(cfg).map((entry) => [entry.id, entry.provider])), { deepseek: "openrouter", kimi: "liquid" });
+    // A model that Liquid isn't the provider of is never probed on it: with Liquid off and keyed,
+    // only the model whose own provider is a registry one (none here) would be.
+    const liquidOff = statusTargets(config({ OPENROUTER_API_KEY: "or-test", LIQUID_INFERENCE_API_KEY: "liq-test" }));
+    assert.deepEqual(liquidOff.map((entry) => entry.id), ["deepseek"]);
+    // Fireworks is Fast plans only: it never becomes a standard DeepSeek probe, only Ultra Fast.
+    const fast = statusTargets(config({ LUMINAL_API_KEY: "lum-test", FIREWORKS_API_KEY: "fw-test" }));
+    assert.deepEqual(fast.map((entry) => [entry.id, entry.provider]), [["deepseek", "luminal"], ["fast-deepseek", "fireworks"]]);
+  });
 });
 
 describe("status cron", () => {
   it("writes a minute, an hour and a day, and counts a minute once", async () => {
     const service = await statusService();
     await scheduled(service, NOW);
-    // The harness's own OPENROUTER_API_KEY makes Hy4 Flash a target too: one probe per target.
+    // statusService keys Luminal, so DeepSeek (its own route) is the one target.
     const targets = statusTargets(readFreeConfig(service.env));
-    assert.deepEqual(targets.map((entry) => entry.id), ["deepseek", "hy4"]);
+    assert.deepEqual(targets.map((entry) => [entry.id, entry.provider]), [["deepseek", "luminal"]]);
     assert.equal(service.calls.statusProbes.length, targets.length);
-    assert.equal(service.calls.statusProbes[0]!.body.model, "deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(service.calls.statusProbes[0]!.body.model, "deepseek/deepseek-v4.1-flash-1017", "the wire id on OpenRouter, its model id unchanged");
     assert.equal(service.calls.statusProbes[0]!.headers.authorization, "Bearer dlp_test");
     const atMinute = Math.floor(NOW / MINUTE);
-    assert.deepEqual(rows(service, "SELECT at_minute, target_id, ok FROM status_minute ORDER BY target_id"), [
-      { at_minute: atMinute, target_id: "deepseek", ok: 1 },
-      { at_minute: atMinute, target_id: "hy4", ok: 1 },
-    ]);
-    assert.deepEqual(rows(service, "SELECT day, hour, target_id, probes, ok FROM status_hour ORDER BY target_id"), [
-      { day: dayOf(NOW), hour: hourOf(NOW), target_id: "deepseek", probes: 1, ok: 1 },
-      { day: dayOf(NOW), hour: hourOf(NOW), target_id: "hy4", probes: 1, ok: 1 },
-    ]);
-    assert.deepEqual(rows(service, "SELECT day, target_id, probes, ok FROM status_day ORDER BY target_id"), [
-      { day: dayOf(NOW), target_id: "deepseek", probes: 1, ok: 1 },
-      { day: dayOf(NOW), target_id: "hy4", probes: 1, ok: 1 },
-    ]);
+    assert.deepEqual(rows(service, "SELECT at_minute, target_id, ok FROM status_minute ORDER BY target_id"), [{ at_minute: atMinute, target_id: "deepseek", ok: 1 }]);
+    assert.deepEqual(rows(service, "SELECT day, hour, target_id, probes, ok FROM status_hour ORDER BY target_id"), [{ day: dayOf(NOW), hour: hourOf(NOW), target_id: "deepseek", probes: 1, ok: 1 }]);
+    assert.deepEqual(rows(service, "SELECT day, target_id, probes, ok FROM status_day ORDER BY target_id"), [{ day: dayOf(NOW), target_id: "deepseek", probes: 1, ok: 1 }]);
     // A second run in the same minute counts nothing twice.
     await scheduled(service, NOW + 1000);
-    assert.deepEqual(rows(service, "SELECT probes, ok FROM status_hour ORDER BY target_id"), [
-      { probes: 1, ok: 1 },
-      { probes: 1, ok: 1 },
-    ]);
-    assert.deepEqual(rows(service, "SELECT probes, ok FROM status_day ORDER BY target_id"), [
-      { probes: 1, ok: 1 },
-      { probes: 1, ok: 1 },
-    ]);
+    assert.deepEqual(rows(service, "SELECT probes, ok FROM status_hour ORDER BY target_id"), [{ probes: 1, ok: 1 }]);
+    assert.deepEqual(rows(service, "SELECT probes, ok FROM status_day ORDER BY target_id"), [{ probes: 1, ok: 1 }]);
     // The next minute counts.
     await scheduled(service, NOW + MINUTE);
-    assert.deepEqual(rows(service, "SELECT probes, ok FROM status_hour ORDER BY target_id"), [
-      { probes: 2, ok: 2 },
-      { probes: 2, ok: 2 },
-    ]);
-    assert.deepEqual(rows(service, "SELECT probes, ok FROM status_day ORDER BY target_id"), [
-      { probes: 2, ok: 2 },
-      { probes: 2, ok: 2 },
-    ]);
+    assert.deepEqual(rows(service, "SELECT probes, ok FROM status_hour ORDER BY target_id"), [{ probes: 2, ok: 2 }]);
+    assert.deepEqual(rows(service, "SELECT probes, ok FROM status_day ORDER BY target_id"), [{ probes: 2, ok: 2 }]);
   });
 
   it("does nothing without a key", async () => {
@@ -216,10 +238,20 @@ describe("status cron", () => {
     const mins = rows<{ ok: number; error: string }>(service, "SELECT ok, error FROM status_minute");
     assert.equal(mins.length, statusTargets(readFreeConfig(service.env)).length);
     assert.ok(mins.every((row) => row.ok === 0 && row.error === "http_503"));
-    // A mixed minute (one 402, one 503) is an outage: something but the key is wrong.
-    service.setStatusProbe((body) => new Response("no", { status: body.model === "tencent/hy4-flash" ? 402 : 503 }));
+    // Every target refused with the key's own status is skipped, not an outage (one target here).
+    service.setStatusProbe(() => new Response("no", { status: 402 }));
     await scheduled(service, NOW + MINUTE);
-    assert.equal(rows(service, "SELECT error FROM status_minute WHERE at_minute = ?", Math.floor((NOW + MINUTE) / MINUTE)).length, 2);
+    assert.deepEqual(rows(service, "SELECT error FROM status_minute WHERE at_minute = ?", Math.floor((NOW + MINUTE) / MINUTE)), []);
+    // A second target (Kimi on Liquid) refused with the key's own status in the same minute as a
+    // 503 is an outage: not every target is refused for the key, so it is written.
+    const mixed = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, OPENROUTER_API_KEY: "or-test", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
+    assert.equal(statusTargets(readFreeConfig(mixed.env)).length, 2);
+    mixed.setStatusProbe((body) => new Response("no", { status: body.model === "moonshotai/kimi-k3.1-pro" ? 402 : 503 }));
+    await scheduled(mixed, NOW);
+    assert.deepEqual(rows(mixed, "SELECT target_id, error FROM status_minute ORDER BY target_id"), [
+      { target_id: "deepseek", error: "http_503" },
+      { target_id: "kimi", error: "http_402" },
+    ]);
   });
 });
 
@@ -230,7 +262,7 @@ describe("GET /admin/status/uptime", () => {
   });
 
   it("shows each target's hourly probes and ok count", async () => {
-    const service = await statusService();
+    const service = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, OPENROUTER_API_KEY: "or-test", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
     await scheduled(service, NOW);
     service.setStatusProbe(() => new Response("nope", { status: 500 }));
     await scheduled(service, NOW + MINUTE);
@@ -239,12 +271,13 @@ describe("GET /admin/status/uptime", () => {
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
     const body = (await response.json()) as { days: Array<{ day: number; hours: Record<string, Array<{ hour: number; probes: number; ok: number }>> }>; targets: Array<{ id: string; probes: number; ok: number }> };
-    // Both targets are probed each minute; the second minute's 500 fails both. Per target, not summed.
+    // Two targets (Kimi on Liquid), probed each minute; the second minute's 500 fails both. Per
+    // target, not summed: each carries its own probes and ok.
+    assert.deepEqual(Object.keys(body.days[0]!.hours).sort(), ["deepseek", "kimi"]);
     const day = body.days.find((entry) => entry.day === dayOf(NOW))!;
-    assert.deepEqual(Object.keys(day.hours).sort(), ["deepseek", "hy4"]);
     assert.deepEqual(day.hours.deepseek!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
-    assert.deepEqual(day.hours.hy4!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
-    assert.deepEqual(body.targets.find((entry) => entry.id === "deepseek"), { id: "deepseek", name: "DeepSeek V4.1 Flash", probes: 2, ok: 1, fast: false, modelId: "deepseek/deepseek-v4.1-flash-1017", provider: "luminal" });
+    assert.deepEqual(day.hours.kimi!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
+    assert.deepEqual(body.targets.find((entry) => entry.id === "deepseek"), { id: "deepseek", name: "DeepSeek V4.1 Flash", probes: 2, ok: 1, fast: false, modelId: "deepseek/deepseek-v4.1-flash-1017", provider: "openrouter" });
   });
 
   it("lists Ultra Fast when a Fast plan provider is configured", async () => {
