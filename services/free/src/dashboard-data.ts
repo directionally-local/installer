@@ -15,6 +15,7 @@ import { DAY_MS, weekStart } from "./week.js";
  * The upstream section reads `upstream_daily` and `upstream_timings` instead: per upstream,
  * counts, tokens, dollars and milliseconds, with no person attached (admins included there),
  * and `upstream_people` for the people each upstream served (ids and days only, admins left out).
+ * `upstream_timings.ok` is the outcome flag the p99 reads, so failed responses stay out.
  *
  * Admins are left out of every number: anyone in ADMIN_GITHUB_IDS (passed in) and anyone
  * admitted as an admin. Their requests aren't rolled up in the first place.
@@ -56,7 +57,7 @@ export const DASHBOARD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   upstream_daily: ["day", "upstream", "requests", "errors", "prompt_tokens", "cached_tokens", "completion_tokens", "cash_usd", "credit_usd"],
   // Who an upstream served, first and last day: ids and days only, for the people per upstream.
   upstream_people: ["upstream", "github_id", "first_day", "last_day"],
-  upstream_timings: ["at", "upstream", "ttfb_ms", "ttft_ms"],
+  upstream_timings: ["at", "upstream", "ttfb_ms", "ttft_ms", "ok"],
   // A registry provider's credit per week (provider-store.ts): dollars only, read by every request's gate.
   provider_credit_weeks: ["week_start", "provider", "credit_usd", "user_usd", "free_usd", "internal_usd"],
   // One model's share of an upstream's weekly credit ("<provider>:<model id>", provider-store.ts): dollars only, read by every request's gate.
