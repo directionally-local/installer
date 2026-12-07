@@ -342,8 +342,8 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerAllowlist.fireworks": [],
   // Autoloops: registered but off; enabling is a live-config decision.
   "providerStatus.autoloops": "paused",
-  "providerCredit.autoloops": 1001,
-  "providerWeeklyCredit.autoloops": 25,
+  "providerCredit.autoloops": 0,
+  "providerWeeklyCredit.autoloops": 0,
   "providerPersonWeeklyUsd.autoloops": 0.5,
   "providerOptIn.autoloops": false,
   "providerPlans.autoloops": "all",

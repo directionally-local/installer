@@ -11,13 +11,13 @@ import { providerSettings } from "../src/providers.js";
  * after Luminal. It is declared last in the model's `firstChoice` with its
  * `firstChoicePercent` at 0, so it is never picked first; it becomes the backup after the usual
  * provider (Luminal). Off until the owner turns it on AND lists the model, so it receives zero
- * traffic by default. Its credit defaults to the $1,001 granted.
+ * traffic by default. Its credit is set in live config.
  */
 
 const KEY = "al_test_secret";
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
 /** Autoloops on and listing DeepSeek, but not first (its firstChoicePercent stays 0): Luminal serves, Autoloops is the backup. */
-const ENABLED = { AUTOLOOPS_API_KEY: KEY, AUTOLOOPS_STATUS: "on", AUTOLOOPS_MODELS: MODEL };
+const ENABLED = { AUTOLOOPS_API_KEY: KEY, AUTOLOOPS_STATUS: "on", AUTOLOOPS_MODELS: MODEL, AUTOLOOPS_CREDIT_USD: "1", AUTOLOOPS_WEEKLY_CREDIT_USD: "1" };
 /** Autoloops first for everyone on DeepSeek, so Luminal is its backup. */
 const FIRST = { ...ENABLED, AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" };
 
@@ -46,12 +46,12 @@ function rows(service: Service): Array<Record<string, any>> {
 const rateLimited = () => new Response(JSON.stringify({ error: { message: "slow down", type: "rate_limit" } }), { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } });
 
 describe("Autoloops: settings", () => {
-  it("is paused with $1,001 of credit by default, every plan, not opt-in, and no models on", () => {
+  it("is paused with no credit by default, every plan, not opt-in, and no models on", () => {
     const defaults = readFreeConfig({ ...BASE_ENV, AUTOLOOPS_API_KEY: KEY });
     const settings = providerSettings(defaults, "autoloops");
     assert.equal(settings.status, "paused");
-    assert.equal(settings.creditUsd, 1001);
-    assert.equal(settings.weeklyCreditUsd, 25);
+    assert.equal(settings.creditUsd, 0);
+    assert.equal(settings.weeklyCreditUsd, 0);
     assert.equal(settings.optIn, false);
     assert.equal(settings.plans, "all");
     // Its DeepSeek entry is a firstChoice upstream, so the default filter leaves it out.
