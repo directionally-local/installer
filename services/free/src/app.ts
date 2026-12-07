@@ -15,6 +15,7 @@ import { normalizeUserCode } from "./codes.js";
 import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, parseApiKey, parseAutopilotKey } from "./accounts.js";
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
+import { sendGrowthPaymentNotice } from "./growth-payments.js";
 import { applyPlanEvent, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
@@ -126,7 +127,7 @@ import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotic
 import { countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { budgetWarning, isPlanId, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { budgetWarning, isPlanId, planAllowanceText, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -361,6 +362,8 @@ export interface Env {
   ALERT_WEBHOOK_KIND?: string;
   /** A secret: a Slack Incoming Webhook for new feedback, agent requests and provider inquiries. Never logged. */
   SLACK_FEEDBACK_WEBHOOK_URL?: string;
+  /** A secret: a Slack Incoming Webhook for #growth, posted on every real payment. Never logged. Unused when unset. */
+  GROWTH_WEBHOOK_URL?: string;
   ALERT_TELEGRAM_CHAT_ID?: string;
   ALERT_EMAIL_TO?: string;
   ALERT_EMAIL_FROM?: string;
@@ -1157,23 +1160,33 @@ export interface Runtime {
  * Directory also runs Monday's queue admission here, on the first request of the week.
  */
 export function runtime(c: Ctx): Promise<Runtime> {
-  c.runtimeState ??= directory(c)
-    .gate(c.now(), policyOf(c.config), c.callerId)
-    .then((gate: Gate) => ({
-      config: applyOverrides(c.config, gate.overrides),
-      paused: c.config.paused || gate.paused,
-      weekUsd: gate.weekUsd,
-      totalUsd: gate.totalUsd,
-      creditUsedUsd: gate.creditUsedUsd,
-      weekCreditUsd: gate.weekCreditUsd,
-      openaiCreditUsedUsd: gate.openaiCreditUsedUsd,
-      openaiWeekCreditUsd: gate.openaiWeekCreditUsd,
-      waiting: gate.waiting,
-      ...(gate.person ? { person: gate.person } : {}),
-      providerSpend: gate.providerSpend,
-      ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
-      ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
-    }));
+  if (!c.runtimeState) {
+    const now = c.now();
+    c.runtimeState = directory(c)
+      .gate(now, policyOf(c.config), c.callerId)
+      .then((gate: Gate) => {
+        const config = applyOverrides(c.config, gate.overrides);
+        // ENG-331: a listed account gets per-model weekly caps instead of the shared budget until
+        // its moment. The same effective config reaches the meter, fallbacks and warnings.
+        const until = c.callerId === undefined ? undefined : config.planStackedUntil[String(c.callerId)];
+        const effective = until !== undefined && now < until ? { ...config, planBudgetOn: false } : config;
+        return {
+          config: effective,
+          paused: c.config.paused || gate.paused,
+          weekUsd: gate.weekUsd,
+          totalUsd: gate.totalUsd,
+          creditUsedUsd: gate.creditUsedUsd,
+          weekCreditUsd: gate.weekCreditUsd,
+          openaiCreditUsedUsd: gate.openaiCreditUsedUsd,
+          openaiWeekCreditUsd: gate.openaiWeekCreditUsd,
+          waiting: gate.waiting,
+          ...(gate.person ? { person: gate.person } : {}),
+          providerSpend: gate.providerSpend,
+          ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
+          ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
+        };
+      });
+  }
   return c.runtimeState;
 }
 
@@ -1368,9 +1381,12 @@ function modelAvailable(model: FreeModel, config: FreeConfig, gate: ProviderGate
 }
 
 /** Who serves now and where to switch, for the Luminal slow-down emails. */
-function servingContext(c: Ctx, config: FreeConfig): ServingContext {
+function servingContext(c: Ctx, config: FreeConfig, model: FreeModel, spend: ProviderSpend | undefined): ServingContext {
+  const serving = chooseUpstream(config.primaryUpstream, c.config) ?? "none";
   return {
-    serving: chooseUpstream(config.primaryUpstream, c.config) ?? "none",
+    serving,
+    // When nothing serves, say why: the model's own provider's block (providers.ts upstreamBlock).
+    ...(serving === "none" && model.provider !== "openrouter" ? { block: upstreamBlock(config, model, model.provider, spend ?? { usedUsd: {}, weekUsd: {} }) } : {}),
     openRouterConfigured: c.config.openRouterApiKey !== undefined,
     switchUrl: `${c.base}/admin?view=tools#upstream`,
   };
@@ -1475,7 +1491,7 @@ export async function subscriptionOffers(c: Ctx, config: FreeConfig): Promise<Su
     name: plan.name,
     priceUsd: plan.priceUsd,
     promoPriceUsd: plan.promoPriceUsd,
-    description: plan.description.replace(/\. Weekly limits reset Mon 00:00 UTC\.$/, ""),
+    description: plan.description.replace(/\. Weekly (?:budget resets|limit resets) Mon 00:00 UTC\.$/, ""),
     checkoutUrl: `${webOrigin(c)}/?plan=${plan.id}`,
   }));
 }
@@ -3521,6 +3537,11 @@ async function billingWebhook(c: Ctx): Promise<Response> {
   // The owner's email about dl.new plan money (trial, payment, plan change, cancellation): once per
   // event id, and never fails the webhook (owner-payment-alerts.ts).
   await sendOwnerPaymentAlert(c, event);
+  // #growth: every payment (new sub, renewal, top-up), once per event id, never fails the
+  // webhook (growth-payments.ts). Skips an orphaned renewal that was just refunded. A top-up
+  // posts even when the handler ignored it: the money reached Stripe, and #growth should see a
+  // payment we may not have granted.
+  await sendGrowthPaymentNotice(c, event, outcome);
   await directory(c).markBillingEvent(event.id, event.type, c.now());
   return json({ received: true, outcome });
 }
@@ -5111,7 +5132,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       now: c.now(),
       record,
       policy: policyOf(gate.config),
-      serving: servingContext(c, gate.config),
+      serving: servingContext(c, gate.config, model, gate.providerSpend),
       credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: creditPrices(model) },
     });
     if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
@@ -5254,8 +5275,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   );
   // A paid plan's notices: its fallback's, and the 80% warning once a week (also by email). A
   // standard plan warns on its one weekly budget ONLY (ENG-281): its per-model caps are safety
-  // nets that bind below the budget (Plus Hy4 450M, GLM 90M, both under budget/rate), so a
-  // per-model warning would fire early and report a cap as if it were the budget. The Fast line,
+  // nets inside the budget (Plus Hy4 450M and GLM 90M each spend it exactly at their cap,
+  // ENG-334), so a per-model warning would report a cap as if it were the budget. The Fast line,
   // DeepSeek only, keeps its own meter's warning.
   const notices = [...(planServe?.notices ?? [])];
   const budgetOn = gate.config.planBudgetOn !== false;
@@ -5270,7 +5291,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
     // The Fast line keeps its own meter's numbers (DeepSeek only); plan_80 still needs its plan for the rate.
-    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan } : undefined;
+    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan, allowances: planAllowanceText(paidPlan, gate.config) } : undefined;
     if (values) {
       const period = budgetWarn !== undefined ? `${weekStart(c.now())}:budget` : `${weekStart(c.now())}:${planServe!.view!.model}`;
       const task = userEmail(c, gate.config, "plan_80", identity.githubId, period, { planWarning: values });

@@ -99,7 +99,7 @@ describe("plan webhooks", () => {
     assert.equal(claimEmails.length, 1);
     assert.equal(claimEmails[0]!.to, "late@example.com");
     assert.match(String(claimEmails[0]!.text), new RegExp(`https://dl\\.new/account\\?session_id=${session.id}`));
-    assert.match(String(claimEmails[0]!.text), /One weekly budget of ~300M DeepSeek-token units/);
+    assert.match(String(claimEmails[0]!.text), /300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1\.5M Kimi on top/);
     assert.match(String(claimEmails[0]!.text), /\(95\.5% caching applied\)/);
     // No refund promise in any customer email; refunds are the owner's call.
     assert.doesNotMatch(String(claimEmails[0]!.text), /refund/i);

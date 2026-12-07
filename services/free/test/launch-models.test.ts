@@ -80,7 +80,7 @@ describe("ENG-287: a weekly cap per model on every plan", () => {
 
   it("sets the standard plans' one budget and Kimi's own weekly allowance (ENG-281, ENG-310)", () => {
     assert.deepEqual(
-      ["starter", "plus", "max", "fast20", "fast60", "fast129"].map((plan) => planLimits(plan as "plus", config()).filter((limit) => [MODEL, KIMI].includes(limit.model)).map((limit) => [limit.model, limit.realTokens])),
+      ["starter", "plus", "max", "fast20", "fast60", "fast129", "fast500"].map((plan) => planLimits(plan as "plus", config()).filter((limit) => [MODEL, KIMI].includes(limit.model)).map((limit) => [limit.model, limit.realTokens])),
       [
         [[MODEL, 62_000_000]],
         [[MODEL, 300_000_000], [KIMI, 1_500_000]],
@@ -88,6 +88,7 @@ describe("ENG-287: a weekly cap per model on every plan", () => {
         [[MODEL, 40_000_000]],
         [[MODEL, 120_000_000]],
         [[MODEL, 260_000_000]],
+        [[MODEL, 1_000_000_000]],
       ],
     );
     assert.equal(PLAN_DEFAULTS["planTokens.starter.deepseek"], 62_000_000);
@@ -136,17 +137,48 @@ describe("ENG-287: a weekly cap per model on every plan", () => {
 });
 
 describe("ENG-287: a spent cap falls back to DeepSeek, never overage", () => {
+  // ENG-334: at the published Plus caps, Hy4 (450M at 2/3) and GLM (90M at 10/3) each spend the
+  // whole 300M budget, so a request at the cap is a budget refusal, not a fallback.
   for (const model of [HY4, GLM]) {
-    it(`${model}: at its cap DeepSeek serves with the notice; with the fallback off it is a 402`, () => {
+    it(`${model}: at the published Plus cap the budget is spent, so it is a 402 budget refusal`, () => {
       const cfg = config();
       const limit = planLimitFor("plus", model, cfg)!;
-      const base = { plan: "plus" as const, requested: model, deepseekAvailable: true, config: cfg, now: NOW };
-      const fell = decide({ ...base, fallback: true, counted: { [model]: limit.countedTokens } });
+      const base = { plan: "plus" as const, requested: model, counted: { [model]: limit.countedTokens }, deepseekAvailable: true, config: cfg, now: NOW };
+      const fell = decide({ ...base, fallback: true });
+      assert.equal(fell.kind, "refuse");
+      assert.equal(fell.kind === "refuse" && fell.status, 402);
+      assert.equal(fell.kind === "refuse" && fell.code, "plan_limit");
+      assert.equal(fell.kind === "refuse" && fell.details.reason, "budget");
+      const message = fell.kind === "refuse" ? fell.message : "";
+      assert.ok(message.includes("Weekly budget used: 100%. 300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top."));
+      assert.ok(message.includes("Upgrade to Max for "));
+      // The fallback being off changes nothing: the budget is spent either way.
+      const off = decide({ ...base, fallback: false });
+      assert.equal(off.kind, "refuse");
+      assert.equal(off.kind === "refuse" && off.status, 402);
+      assert.equal(off.kind === "refuse" && off.code, "plan_limit");
+      assert.equal(off.kind === "refuse" && off.details.reason, "budget");
+      assert.equal(off.kind === "refuse" && off.details.fallback, false);
+    });
+  }
+
+  // ENG-287: with a cap below the budget, a spent cap still falls back to DeepSeek while the
+  // budget has room; with the fallback off it is the safety-cap 402.
+  const lower: Record<string, Record<string, string>> = {
+    [HY4]: { PLAN_TOKENS_PLUS_HY4: "100000000" },
+    [GLM]: { PLAN_TOKENS_PLUS_GLM: "30000000" },
+  };
+  for (const model of [HY4, GLM]) {
+    it(`${model}: below the budget, a spent cap falls back to DeepSeek; with the fallback off it is a 402`, () => {
+      const cfg = config(lower[model]);
+      const limit = planLimitFor("plus", model, cfg)!;
+      const base = { plan: "plus" as const, requested: model, counted: { [model]: limit.countedTokens }, deepseekAvailable: true, config: cfg, now: NOW };
+      const fell = decide({ ...base, fallback: true });
       assert.equal(fell.kind, "serve");
       assert.equal(fell.kind === "serve" && fell.model, MODEL);
       assert.equal(fell.kind === "serve" && fell.fellBack, true);
       assert.ok(fell.kind === "serve" && fell.fallbackNotice?.includes("now using DeepSeek V4.1 Flash"));
-      const off = decide({ ...base, fallback: false, counted: { [model]: limit.countedTokens } });
+      const off = decide({ ...base, fallback: false });
       assert.equal(off.kind === "refuse" && off.status, 402);
       assert.equal(off.kind === "refuse" && off.code, "plan_limit");
       // A standard plan's model cap is a safety net inside the one budget, not a weekly limit of its own.

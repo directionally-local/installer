@@ -22,8 +22,8 @@
  * When each one goes out is in user-email-send.ts.
  */
 
-import { approxTokens, planBudgetRealTokens, planLimits, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
-import { planRatesText, rateOf, rateText } from "./plan-prices.js";
+import { allowanceTokens, approxTokens, planLimits, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { CACHING_LABEL, planAllowanceText } from "./plan-prices.js";
 
 export type UserEmailKind =
   | "welcome"
@@ -193,16 +193,16 @@ sina`,
   },
 
   // 3a. A paid plan at 80% of its one weekly budget (ENG-281; once a week, plan-prices.ts budgetWarning).
-  // {share} the percent used, {used} {limit} {left} real (DeepSeek-token) units at the plan mix,
-  // like "~50M", and {rates} the plan's budget models and what one token of each spends, "DeepSeek
-  // 1x, Hy4 0.6x, GLM 3x" (Kimi K3.1 is its own allowance, outside the budget, ENG-310).
+  // {share} the percent used, {used} {limit} {left} real units at the plan mix, like "~50M", and
+  // {allowances} the plan's allowances as dl.new/pricing writes them, "300M DeepSeek, or 450M Hy4,
+  // or 90M GLM a week, plus 1.5M Kimi on top" (plan-prices.ts planAllowanceText).
   plan_80: {
     subject: "{share}% of this week's budget used",
     body: `hey,
 
 you've used {share}% of this week's budget ({used} of {limit} at 95.5% caching). {left} left until mon 00:00 utc.
 
-spent at these rates: {rates}. when the budget runs out, requests pause until monday. there are no overage charges.
+your plan: {allowances}. when the budget runs out, requests pause until monday. there are no overage charges.
 
 need more room every week? https://dl.new/upgrade
 your usage: https://dl.new/usage
@@ -496,14 +496,7 @@ export function trackEmailLinks(text: string, kind: UserEmailKind): string {
  * "50M", 500000 "500K". Rounded down to one decimal, so it never shows more than the person has.
  */
 export function shortTokens(tokens: number): string {
-  const whole = Math.max(0, Math.floor(tokens));
-  for (const [size, unit] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) {
-    if (whole >= size) {
-      const tenths = Math.floor((whole * 10) / size);
-      return `${tenths % 10 === 0 ? tenths / 10 : (tenths / 10).toFixed(1)}${unit}`;
-    }
-  }
-  return String(whole);
+  return allowanceTokens(tokens);
 }
 
 /** tips_d0's plan: the Free plan, or one of the paid plans. */
@@ -516,25 +509,17 @@ export interface TipsEmailValues {
 }
 
 /**
- * tips_d0's plan line, the one that changes with the account's plan. A standard plan has one
- * weekly budget (ENG-281, plans.ts planBudget): its DeepSeek allowance, which DeepSeek, Hy4 and
- * GLM spend at their own rates, so the line names the budget and the rates, never a sum of
- * per-model allowances; Kimi K3.1 follows as its own weekly allowance (ENG-310). Built from the live settings so it never drifts from the plans, and a paid account
- * never reads the Free line.
+ * tips_d0's plan line, the one that changes with the account's plan. A standard plan's line is
+ * its allowances as dl.new/pricing writes them (plan-prices.ts planAllowanceText), with the
+ * caching label; Kimi K3.1 follows as its own weekly allowance (ENG-310). Built from the live
+ * settings so it never drifts from the plans, and a paid account never reads the Free line.
  */
 export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cachedTokenWeight: number; freePlanWeeklyRealTokens: number }): string {
   if (plan === "free") return `your free plan has ${shortTokens(config.freePlanWeeklyRealTokens)} tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week.`;
   const limits = planLimits(plan, config);
   if (limits.length === 0) return `your ${plan} plan is active, and your weekly tokens reset every week.`;
   if (limits.length === 1) return `your ${plan} plan has ${approxTokens(limits[0]!.realTokens)} tokens of ${limits[0]!.name.toLowerCase()} a week (95.5% caching applied), and it resets every week.`;
-  const budget = approxTokens(planBudgetRealTokens(plan, config));
-  const rates = limits.flatMap((limit) => {
-    const rate = rateOf(limit.model);
-    return rate === undefined ? [] : [`${limit.name.toLowerCase()} ${rateText(rate)}`];
-  }).join(", ");
-  // Kimi K3.1 is its own weekly allowance, outside the budget (ENG-310).
-  const own = limits.filter((limit) => rateOf(limit.model) === undefined).map((limit) => `, plus ${limit.name.toLowerCase()} ${approxTokens(limit.realTokens)} a week on top of the budget`).join("");
-  return `your ${plan} plan has one weekly budget of ${budget} deepseek-token units, any mix: ${rates} (95.5% caching applied)${own}, and it resets every week.`;
+  return `your ${plan} plan has ${planAllowanceText(plan, config)} ${CACHING_LABEL}, and it resets every week.`;
 }
 
 /** weekly_reset's own values: the person's weekly tokens, Full's, and their invite code. */
@@ -545,9 +530,9 @@ export interface WeeklyResetValues {
 }
 
 /**
- * plan_80's values (plan-limits.ts budgetEmailValues): the plan (so its rates can be written),
- * the share of the one weekly budget used, and the used, limit and left real (DeepSeek-token)
- * units at the plan mix.
+ * plan_80's values (plan-prices.ts budgetWarning): the plan, the share of the one weekly budget
+ * used, the used, limit and left real units at the plan mix, and the plan's allowances as
+ * dl.new/pricing writes them.
  */
 export interface PlanWarningValues {
   plan: PaidPlan;
@@ -555,6 +540,7 @@ export interface PlanWarningValues {
   used: string;
   limit: string;
   left: string;
+  allowances: string;
 }
 
 /** welcome_paid's values (paid-web.ts welcomeValues). */
@@ -613,7 +599,7 @@ export function renderUserEmail(
           login: reset.login,
         }
       : {}),
-    ...(values.planWarning ? { ...values.planWarning, rates: planRatesText(values.planWarning.plan) } : {}),
+    ...(values.planWarning ?? {}),
     ...(values.planWelcome ?? {}),
     ...(values.planReset ?? {}),
     ...(values.trial ?? {}),

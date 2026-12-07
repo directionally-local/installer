@@ -130,7 +130,7 @@ describe("the launch offer: plan cards", () => {
   it("never discounts the Fast plans: their route costs about 10% of the price at full use", async () => {
     const { service } = await world();
     const body = await plans(service);
-    assert.deepEqual(body.fastPlans.map((plan: any) => [plan.id, plan.promoPriceUsd]), [["fast20", null], ["fast60", null], ["fast129", null]]);
+    assert.deepEqual(body.fastPlans.map((plan: any) => [plan.id, plan.promoPriceUsd]), [["fast60", null], ["fast129", null], ["fast500", null]]);
   });
 
   it("stops showing it when the owner turns it off", async () => {
@@ -154,7 +154,7 @@ describe("the launch offer: Checkout", () => {
 
   it("never puts the coupon on an Ultra Fast Checkout (Sina, 6 Dec)", async () => {
     const { service, stripe } = await world();
-    for (const plan of ["fast20", "fast60", "fast129"]) {
+    for (const plan of ["fast60", "fast129", "fast500"]) {
       const form = await checkoutForm(service, stripe, plan);
       assert.equal(form.get("discounts[0][coupon]"), null, plan);
       assert.equal(form.get("metadata[promo]"), null, plan);

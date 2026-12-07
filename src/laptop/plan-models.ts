@@ -2,25 +2,47 @@ import { DL_DEFAULT_MODEL, planName } from "./dl-key.js";
 
 /**
  * The models on the person's dl plan, as each agent dl sets up shows them. Every plan has
- * DeepSeek V4.1 Flash; Plus and Max add Kimi K3.1 (services/free/src/plans.ts). What a key may
- * use is what the service's GET /v1/models lists for it (opencode.ts freeTierModels reads it):
- * Kimi is offered in an agent only when it's listed there.
+ * DeepSeek V4.1 Flash; paid plans may add Kimi K3.1, Hy4 Flash and GLM 5.3 Flash
+ * (services/free/src/plans.ts). What a key may use is what the service's GET /v1/models lists
+ * for it (opencode.ts freeTierModels reads it): each is offered in an agent only when it's
+ * listed there.
  */
 
 /** Kimi K3.1 Pro's id on the service (Plus and Max). */
 export const KIMI_MODEL = "moonshotai/kimi-k3.1-pro";
+/** Hy4 Flash's id on the service (paid plans whose GET /v1/models lists it). */
+export const HY4_MODEL = "tencent/hy4-flash";
+/** GLM 5.3 Flash's id on the service (paid plans whose GET /v1/models lists it). */
+export const GLM_MODEL = "z-ai/glm-5.3-flash";
 export const DEEPSEEK_MODEL = DL_DEFAULT_MODEL;
 
-/** The names users see, as on dl.new: "DeepSeek V4.1 Flash", "Kimi K3.1"; else the service's name. */
+/** The names users see, as on dl.new: "DeepSeek V4.1 Flash", "Kimi K3.1", "Hy4 Flash", "GLM 5.3 Flash"; else the service's name. */
 export function planModelName(model: { id: string; name?: string }): string {
   if (model.id === DEEPSEEK_MODEL) return "DeepSeek V4.1 Flash";
   if (model.id === KIMI_MODEL) return "Kimi K3.1";
+  if (model.id === HY4_MODEL) return "Hy4 Flash";
+  if (model.id === GLM_MODEL) return "GLM 5.3 Flash";
   return model.name || model.id;
+}
+
+/** Whether the key's models include the model with this id. */
+export function hasModel(models: readonly { id: string }[], id: string): boolean {
+  return models.some((model) => model.id === id);
 }
 
 /** Whether the key's models include Kimi K3.1 (Plus and Max). */
 export function hasKimi(models: readonly { id: string }[]): boolean {
-  return models.some((model) => model.id === KIMI_MODEL);
+  return hasModel(models, KIMI_MODEL);
+}
+
+/** Whether the key's models include Hy4 Flash. */
+export function hasHy4(models: readonly { id: string }[]): boolean {
+  return hasModel(models, HY4_MODEL);
+}
+
+/** Whether the key's models include GLM 5.3 Flash. */
+export function hasGlm(models: readonly { id: string }[]): boolean {
+  return hasModel(models, GLM_MODEL);
 }
 
 /**
@@ -55,8 +77,25 @@ export function planModelsLine(names: readonly string[], switchHow?: string): st
   return `Models on your plan: ${names.join(", ")}${switchHow ? ` — ${switchHow}` : ""}`;
 }
 
-/** The plan's models in the order users know them: DeepSeek first, Kimi next, then the rest. */
+/** The plan's models in the order users know them: DeepSeek, Kimi, Hy4, GLM, then the rest. */
 export function planOrder<T extends { id: string }>(models: readonly T[]): T[] {
-  const rank = (id: string) => (id === DEEPSEEK_MODEL ? 0 : id === KIMI_MODEL ? 1 : 2);
+  const rank = (id: string) => (id === DEEPSEEK_MODEL ? 0 : id === KIMI_MODEL ? 1 : id === HY4_MODEL ? 2 : id === GLM_MODEL ? 3 : 4);
   return [...models].sort((a, b) => rank(a.id) - rank(b.id));
+}
+
+/** Claude Code's four model rows. */
+export type ClaudeRole = "opus" | "sonnet" | "haiku" | "fable";
+
+/**
+ * Which of the key's models each Claude Code row is: Opus is Kimi K3.1 when the key lists it,
+ * Haiku is Hy4 Flash when listed, Fable is GLM 5.3 Flash when listed, and Sonnet is always
+ * DeepSeek. A row whose model isn't listed falls back to DeepSeek.
+ */
+export function claudePlanRoles(models: readonly { id: string }[]): Record<ClaudeRole, string> {
+  return {
+    opus: hasKimi(models) ? KIMI_MODEL : DEEPSEEK_MODEL,
+    sonnet: DEEPSEEK_MODEL,
+    haiku: hasHy4(models) ? HY4_MODEL : DEEPSEEK_MODEL,
+    fable: hasGlm(models) ? GLM_MODEL : DEEPSEEK_MODEL,
+  };
 }

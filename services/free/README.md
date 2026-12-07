@@ -914,17 +914,19 @@ The HTTP contract the site calls is [docs/web-api-paid.md](docs/web-api-paid.md)
   `checkout.session.completed` keeps the paid session unclaimed and emails "Finish setting up
   dl.new" (`dl.new/account?session_id=…`, 7 days). The account step claims it: the customer and
   subscription are linked, the plan starts, Stripe's customer gets the verified email.
-- **Fast plans (ENG-274).** `fast20` / `fast60` / `fast129` ($20 / $60 / $129 a month) are
-  DeepSeek-only plans on the Fireworks Ultra-fast route: 40M / 120M / 260M real tokens a week at
-  the plan mix (`planTokens.fast20|fast60|fast129.deepseek`), enforced as the same hard weekly
-  cap, no overage, no Kimi. They check out through the same `POST /web/checkout/plan` with the
-  Stripe Prices `STRIPE_PRICE_FAST20` / `STRIPE_PRICE_FAST60` / `STRIPE_PRICE_FAST129`
-  (`stripe.prices.fast20|fast60|fast129`). The plan is the only switch: `chat` passes it to
-  `servingModel`, which picks the gated Fireworks upstream for DeepSeek; standard plans, Free and
-  trials never reach it, and there is no speed flag, model id or endpoint a client can use. If
-  Fireworks is paused or out of credit, DeepSeek is served by the normal upstreams. `/web/plans`
-  returns the three cards in `fastPlans` (the site's Standard/Fast toggle) and `fastAvailable`
-  says whether their prices are all set.
+- **Fast plans (ENG-274, ENG-346).** `fast60` / `fast129` / `fast500` ($60 / $129 / $500 a month) are
+  on sale, DeepSeek-only plans on the Fireworks Ultra-fast route: 120M / 260M / 1B real tokens a
+  week at the plan mix (`planTokens.fast60|fast129|fast500.deepseek`), enforced as the same hard
+  weekly cap, no overage, no Kimi. `fast20` (40M a week) is no longer sold to new buyers: it is out
+  of the catalogue and refused at `POST /web/checkout/plan` (400 `plan_retired`), but its existing
+  subscribers keep being served, metered, renewed and billed. They check out through the same
+  `POST /web/checkout/plan` with the Stripe Prices `STRIPE_PRICE_FAST20` / `STRIPE_PRICE_FAST60` /
+  `STRIPE_PRICE_FAST129` / `STRIPE_PRICE_FAST500` (`stripe.prices.fast20|fast60|fast129|fast500`).
+  The plan is the only switch: `chat` passes it to `servingModel`, which picks the gated Fireworks
+  upstream for DeepSeek; standard plans, Free and trials never reach it, and there is no speed flag,
+  model id or endpoint a client can use. If Fireworks is paused or out of credit, DeepSeek is
+  served by the normal upstreams. `/web/plans` returns the on-sale cards in `fastPlans` (the site's
+  Standard/Fast toggle) and `fastAvailable` says whether their prices are all set.
 - **Plan state** lives in the Account object's `billing` row (`tier`, `payment_failed`, the first
   invoice for the refund). A plan stays on while past due (Stripe's retries decide);
   `unpaid`, `canceled` and `customer.subscription.deleted` end it. Upgrades are prorated and
@@ -1440,6 +1442,12 @@ text people typed has &, < and > escaped, and long text is cut at about 2,500 ch
 "(truncated)" note. Only the daily count is stored; feedback's message and reply address are
 still not stored anywhere, and the webhook URL is never logged.
 
+**Payments to Slack.** `GROWTH_WEBHOOK_URL` (a secret: a Slack Incoming Webhook for #growth)
+posts on every real Stripe payment on dl.new: a new plan subscription, a renewal, a plan change
+and a top-up. Each post gives the plan, the amount and whether it is new or a renewal, once per
+Stripe event id (a webhook retry never double-posts). It never contains a customer's email or
+name, and the webhook URL is never logged. A failed post never fails the billing webhook.
+
 ## Token allocator
 
 `src/allocator.ts`, stored by `src/allocator-store.ts`. With `allocator` on, every account that
@@ -1639,7 +1647,7 @@ with who made it and when.
 | `openaiFirstByteTimeoutSeconds` | `OPENAI_FIRST_BYTE_TIMEOUT_SECONDS` | 30 |
 | `luminalCreditUsd` | `LUMINAL_CREDIT_USD` | 2000 |
 | `luminalWeeklyCreditUsd` | `LUMINAL_WEEKLY_CREDIT_USD` | 250; `none` for no weekly credit budget |
-| `luminalFirstByteTimeoutSeconds` | `LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS` | 30 |
+| `luminalFirstByteTimeoutSeconds` | `LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS` | 12 (Luminal only; tuned to its p99 successful time-to-first-byte + 3 s, 12–15) |
 | `userEmails` | `USER_EMAILS` | true (sends only with the `USER_EMAIL` binding or `RESEND_API_KEY`) |
 | `weeklyResetEmail` | `WEEKLY_RESET_EMAIL` | true: the Monday "tokens reset" emails (`weekly_reset` for free tokens, `plan_reset` for paying accounts once `freeEndsAt` has passed); false stops them alone (`userEmails` off stops them too) |
 | `userEmailsDailyMax` | `USER_EMAILS_DAILY_MAX` | 300: emails to users a UTC day, every kind but codes (`src/email-budget.ts`; conservative, the provider's quota isn't known) |
@@ -2155,14 +2163,16 @@ Chat requests go to one upstream, the runtime setting `primaryUpstream`:
 Without `LUMINAL_API_KEY`, OpenRouter serves whatever the setting says. Set the key with
 `wrangler secret put LUMINAL_API_KEY`; it is never logged or shown by the admin API.
 
-**No automatic fallback.** A request is never switched from one upstream to the other. When
-Luminal fails, the client gets a transient error and retries on its own:
+**Fallback.** When Luminal serves a model that another upstream can also serve (DeepSeek: Open
+Relay, then DeepInfra), a failure before any bytes reach the client — a 429, a 5xx, an
+unreachable host or a first-byte timeout — is retried on that upstream, and the person gets the
+same model. With no other upstream left, the client gets a transient error and retries on its own:
 
-| Luminal | client gets |
+| Luminal | the client gets when no backup is left |
 |---|---|
 | 429 | 429 `upstream_busy`, "The free tier is busy right now; retrying…", Luminal's `Retry-After` (default 5 s) |
 | 5xx, or unreachable | 503 `upstream_unavailable`, `Retry-After` |
-| no response headers within `luminalFirstByteTimeoutSeconds` (30) | 503 `upstream_timeout`, `Retry-After: 5`; the Luminal request is aborted |
+| no response headers within `luminalFirstByteTimeoutSeconds` (12) | 503 `upstream_timeout`, `Retry-After: 5`; the Luminal request is aborted |
 | a stream failing part way | passed through as it is (the stream ends with an error) |
 | 400 | 400 `upstream_error` with dl's own message (never Luminal's; see below) |
 | 401, 402, 403 | 502 `upstream_error` (the service's key or account) |
@@ -2227,7 +2237,7 @@ the owner can do that by hand.
 
 **Telemetry.** Each request records the time to the response headers (TTFB) and to the first
 chunk with content (TTFT: text, reasoning or a tool call), per upstream, in `upstream_timings`
-(time, upstream and the two numbers; no person, kept 15 days), and per-day counts in
+(time, upstream, the two numbers and whether the request succeeded; no person, kept 15 days), and per-day counts in
 `upstream_daily` (requests, upstream errors, prompt, cached and completion tokens, cash and
 credit). `upstream_people` keeps, per upstream, who it served and their first and last day (ids
 and days only, admins left out), for the people per upstream. The dashboard's upstream tables
