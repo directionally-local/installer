@@ -199,14 +199,14 @@ export function classifyContent(status: number, text: string | undefined): { ok:
  * A daily alert the owners act on (Sina, 7 Dec: "we need something in place"), at most once a day:
  * the probe key dead is the one seen so far (two days of a refused probe showed as "no data").
  */
-async function dailyProbeAlarm(env: Record<string, unknown>, config: FreeConfig, reason: "key_refused", atMs: number): Promise<void> {
+async function dailyProbeAlarm(env: Record<string, unknown>, config: FreeConfig, reason: "key_refused", atMs: number, outcomes: ReadonlyArray<{ error: string | null }>): Promise<void> {
   const directory = (env.DIRECTORY as DurableObjectNamespace<DirectoryGate>).getByName("directory");
   const at = atMs;
   const day = Math.floor(at / (24 * 60 * 60 * 1000));
   if (!(await directory.claimProbeAlarm(`${reason}:${day}`))) return;
   const alert = {
-    subject: "dl.new status page: the probe key is refused, the page cannot report",
-    text: `dl.new status page: every model's probe was refused at ${new Date(at).toISOString()} (the probe key is revoked or has no plan). The page shows no data until a working key is set as STATUS_PROBE_KEY on the free service.`,
+    subject: "dl.new status page: every probe failed, the page cannot report",
+    text: `dl.new status page: every model's probe failed at ${new Date(at).toISOString()} with ${[...new Set(outcomes.map((outcome) => outcome.error ?? "unknown"))].join(", ")}. A 401 or 403 means the probe key was refused (revoked, or no plan): set a working one as STATUS_PROBE_KEY on the free service. The admin view names each row's error.`,
     footer: "Sent at most once a day while this lasts.",
   };
   const { deliverAlerts } = await import("./alerts.js");
@@ -279,7 +279,7 @@ export async function runStatusProbes(env: Record<string, unknown>, fetcher: Fet
     // Every upstream refused it: the probe's key is dead (revoked, or its plan gone), not a provider
     // outage. Say so loudly, once a day, and fall through to write the refused minutes, so the page
     // shows "no data" instead of a fake 100% (ENG-386: two days of silence looked like health).
-    await dailyProbeAlarm(env, config, "key_refused", now());
+    await dailyProbeAlarm(env, config, "key_refused", now(), outcomes);
     console.error("status probe: every upstream refused the probe's key (revoked or no plan): the status page cannot report until a working key is set");
   }
   const results = targets.map((target) => {
