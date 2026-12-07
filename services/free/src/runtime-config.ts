@@ -256,7 +256,7 @@ export const RUNTIME_SETTINGS = {
   "providerAllowlist.fireworks": { kind: "githubIds", env: "FIREWORKS_ALLOWLIST" },
   /** Autoloops "on" or "paused" (the default: registered but off, so it receives no traffic). */
   "providerStatus.autoloops": { kind: "providerStatus", env: "AUTOLOOPS_STATUS" },
-  /** Prepaid Autoloops credit, USD ($1,001 granted). At 80% one alert; at 100% the model's next upstream serves. */
+  /** Prepaid Autoloops credit, USD (set in live config). At 80% one alert; at 100% the model's next upstream serves. */
   "providerCredit.autoloops": { kind: "amount", env: "AUTOLOOPS_CREDIT_USD" },
   /** The most Autoloops credit everyone but admins may use a week, USD; past it the next upstream serves until Monday. "none" for no weekly budget. */
   "providerWeeklyCredit.autoloops": { kind: "usd", env: "AUTOLOOPS_WEEKLY_CREDIT_USD" },
