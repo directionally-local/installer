@@ -4645,6 +4645,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return apiError(400, "invalid_request", "The body must be one JSON object.", {}, await headers());
     }
   }
+  // The client's `stream` is forwarded to providers as it came in, but only the boolean true is
+  // read as streaming: a string or number would make a provider stream while we read JSON.
+  if (body.stream !== undefined && typeof body.stream !== "boolean") {
+    return apiError(400, "invalid_request", "`stream` must be true or false.", {}, await headers());
+  }
   // A registry provider's model before it has a key or while it's off is as unknown as any other.
   if (!isAllowedModel(body.model) || !offeredModels(gate.config).some((model) => model.id === body.model)) {
     // Only the models this person can use here: DeepSeek, GPT-6 too with a GPT-6 budget and trust.
@@ -5108,6 +5113,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
 
   const stream = body.stream === true;
+  // Every provider payload built by spreading `body` forwards a real boolean.
+  body.stream = stream;
   const user = await safetyIdentifier(identity.githubId);
   const cooldownMs = gate.config.openRouterHostCooldownMinutes * 60_000;
   const failingHosts = cooldownMs > 0 && serving.provider === "openrouter" ? await hosts(c).failingHosts(c.now() - cooldownMs) : [];
@@ -6188,6 +6195,16 @@ async function compatibleChat(
   const received = await response.text();
   const text = target.toolNames ? restoreToolNamesInCompletion(received, target.toolNames) : received;
   const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    // A 2xx we cannot read is a provider error, not a free request: bill what came back.
+    const allowance = await settle(undefined, "upstream_unreadable", {
+      ttfbMs,
+      upstreamError: true,
+      outcome: "error",
+      outputTokens: streamedOutputTokens(text.length, 0),
+    });
+    return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: target.upstream }, quotaHeaders(allowance));
+  }
   const junk = degenerate(outputText(parsed));
   if (junk) return degenerateHead({ reason: junk, outputChars: outputChars(parsed) }, "response");
   // Autoloops' hidden reasoning can consume the whole max_tokens, returning finish_reason
@@ -6310,6 +6327,16 @@ async function openaiChat(
   const translated = isResponse(upstream) && !upstream.error;
   const text = translated ? JSON.stringify(toChatCompletion(upstream)) : upstreamText;
   const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    // A 2xx we cannot read is a provider error, not a free request: bill what came back.
+    const allowance = await settle(undefined, "upstream_unreadable", {
+      ttfbMs,
+      upstreamError: true,
+      outcome: "error",
+      outputTokens: streamedOutputTokens(text.length, 0),
+    });
+    return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: "openai" }, quotaHeaders(allowance));
+  }
   const usage = parseUsage(parsed?.usage);
   const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}) });
   return new Response(text, {
