@@ -1,8 +1,9 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import type { Fetch } from "../../shared/src/github.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
+import { applyOverrides, type Overrides } from "./runtime-config.js";
 import { DEEPSEEK_MODEL, modelById, onUpstream, upstreamsOf, type FreeModel } from "./models.js";
-import { exchangeRules, isRegistryProvider, providerKey, providerSettings, PROVIDERS, type ProviderId } from "./providers.js";
+import { exchangeRules, isRegistryProvider, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderSpend } from "./providers.js";
 import type { StatusObject, UptimeReport } from "./status-object.js";
 
 /**
@@ -39,27 +40,38 @@ export interface StatusTarget {
   provider: string;
 }
 
-/** The env the status probes need: the StatusObject's binding. */
+/** The env the status probes need: the StatusObject's and the Directory's bindings. */
 export interface StatusEnv {
   STATUS: DurableObjectNamespace<StatusObject>;
+  DIRECTORY: DurableObjectNamespace;
 }
 
-/** The models the status page names, in the order it shows them, from the live config. */
-export function statusTargets(config: FreeConfig): StatusTarget[] {
+/** Nothing spent: what statusTargets reads when it is called without the live spend (tests, view). */
+const EMPTY_SPEND: ProviderSpend = { usedUsd: {}, weekUsd: {} };
+
+/** The Directory's gate as the status cron reads it (app.ts runProbes reads the same). */
+interface DirectoryGate {
+  gate(now: number): Promise<{ overrides: Overrides; providerSpend: ProviderSpend; paused: boolean; cooledDown?: readonly string[] }>;
+}
+
+/**
+ * The models the status page names, in the order it shows them, from the live config (after the
+ * Directory's overrides, and `spend` when the cron has it): one row per model, probed on the route
+ * a person gets.
+ */
+export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = []): StatusTarget[] {
   const out: StatusTarget[] = [];
-  const deepseek = modelById(DEEPSEEK_MODEL);
-  // `provider` is where the probe's request lands: the model's own route when it has a key and is
-  // on (a registry model's, firstChoice serving everyone first), else its first upstream
-  // (firstChoice, then backups: before and after the own provider) that does. So Hy4 Flash, whose
-  // own provider is DeepInfra, is probed on DeepInfra even when only that key is set.
   const add = (id: string, name: string, model: FreeModel | undefined, fast: boolean): void => {
     if (!model) return;
-    const provider = probeProvider(config, model);
+    const provider = probeProvider(config, model, spend, cooledDown);
     if (provider === undefined) return;
     out.push({ id, name, modelId: model.id, fast, provider });
   };
+  const deepseek = modelById(DEEPSEEK_MODEL);
   if (deepseek) {
     add("deepseek", "DeepSeek V4.1 Flash", deepseek, false);
+    // The Fast plans' upstream serves DeepSeek's own route for a Fast plan (ENG-274); the code
+    // alone names it, and whether it can serve is checked the live way (its credit, its list).
     const fast = PROVIDERS.find((provider) => provider.fastTier === true);
     if (fast) add("fast-deepseek", "Ultra Fast", onUpstream(deepseek, fast.id), true);
   }
@@ -69,31 +81,57 @@ export function statusTargets(config: FreeConfig): StatusTarget[] {
   return out;
 }
 
-/** Whether `provider` has a key and is on: what a probe on it needs (its credit budgets aside). */
-export function providerServing(config: FreeConfig, provider: string): boolean {
-  if (isRegistryProvider(provider)) return providerKey(config, provider) !== undefined && providerSettings(config, provider).status === "on";
-  // A legacy id: OpenAI's and Luminal's keys, or OpenRouter's (which has no ProviderSpec any more).
-  if (provider === "openai") return config.openaiApiKey !== undefined;
-  if (provider === "luminal") return config.luminalApiKey !== undefined;
+/**
+ * Whether `provider` can serve `model` right now, by the same rules probeTargets uses (probes.ts):
+ * a registry provider needs a key, "on", its credit and weekly budget (upstreamBlock), the model
+ * on its list (`providerModels.<id>`, else a 400 model_not_allowed) and, for an exchange, a seller
+ * allowed. The legacy ids take a key (Luminal's credit is read by upstreamBlock for it).
+ */
+export function providerServing(config: FreeConfig, provider: string, model: FreeModel, spend: ProviderSpend = EMPTY_SPEND): boolean {
+  if (isRegistryProvider(provider)) {
+    if (!providerModels(provider).some((served) => served.id === model.id)) return false;
+    if (!providerSettings(config, provider).models.includes(model.id)) return false;
+    if (exchangeRules(config, model)?.allow.length === 0) return false;
+    return upstreamBlock(config, model, provider, spend) === undefined;
+  }
+  // The legacy ids have no ProviderSpec, so upstreamBlock doesn't take them: key and credit, as
+  // providerReady (app.ts) reads them.
+  if (provider === "openai") return config.openaiApiKey !== undefined && (spend.usedUsd.openai ?? 0) < config.openaiCreditUsd;
+  if (provider === "luminal") return config.luminalApiKey !== undefined && (spend.usedUsd.luminal ?? 0) < config.luminalCreditUsd;
   if (provider === "openrouter") return config.openRouterApiKey !== undefined;
-  return providerKey(config, provider as ProviderId) !== undefined;
+  return false;
 }
 
 /**
- * Where a probe of `model` lands (the model's `provider`): the route a standard person gets, from
- * the model's `provider` and keys alone (no spend). A registry model is probed on its own provider
- * only (it can't reach a firstChoice, those serve non-registry models). Otherwise the usual route —
- * DeepSeek's own provider, Luminal, or OpenRouter when Luminal has no key — then its firstChoice,
- * with the gated Fireworks pilot (Fast plans only) left out, then its backups.
+ * Where a probe of `model` lands (the model's `provider`): the route a standard person gets. A
+ * registry model is probed on its own provider only (it can't reach a firstChoice, those serve
+ * non-registry models). Otherwise the usual route — DeepSeek's own provider, Luminal, or OpenRouter
+ * when Luminal can't serve — then its firstChoice, with the gated Fireworks pilot (Fast plans only)
+ * left out, then its backups; the same upstreamsOf order, less the pilot.
  */
-export function probeProvider(config: FreeConfig, model: FreeModel): string | undefined {
-  if (isRegistryProvider(model.provider)) return providerServing(config, model.provider) && exchangeRules(config, model)?.allow.length !== 0 ? model.provider : undefined;
-  const usual = model.provider === "luminal" && !providerServing(config, "luminal") ? "openrouter" : model.provider;
-  if (providerServing(config, usual)) return usual;
-  const first = (model.firstChoice ?? []).find((upstream) => (upstream.provider as string) !== "fireworks" && providerServing(config, upstream.provider));
+export function probeProvider(config: FreeConfig, model: FreeModel, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = []): string | undefined {
+  const ready = (provider: string) => !cooledDown.includes(provider) && providerServing(config, provider, model, spend);
+  if (isRegistryProvider(model.provider)) return ready(model.provider) ? model.provider : undefined;
+  // The route a person gets (app.ts routeServing): the usual provider first when it serves this
+  // model, then the firstChoice that serves everyone. The gated Fireworks pilot is never it (a
+  // standard person's request never reaches it), and Open Relay only counts for a first-choice
+  // model (otherwise its `providerModels` list, not the person's, is what app.ts reads).
+  const usual = usualServing(config, model, spend);
+  if (usual !== undefined && ready(usual)) return usual;
+  const first = (model.firstChoice ?? []).find((upstream) => (upstream.provider as string) !== "fireworks" && ready(upstream.provider));
   if (first) return first.provider;
-  const backup = (model.backups ?? []).find((upstream) => providerServing(config, upstream.provider));
+  const backup = (model.backups ?? []).find((upstream) => ready(upstream.provider));
   return backup?.provider;
+}
+
+/** app.ts usualServing, without the person- or spend-gated "primaryUpstream" override. */
+function usualServing(config: FreeConfig, model: FreeModel, spend: ProviderSpend): string | undefined {
+  if (providerServing(config, model.provider, model, spend)) return model.provider;
+  const backup = model.fallback ? modelById(model.fallback) : undefined;
+  if (backup && providerServing(config, backup.provider, backup, spend)) return backup.provider;
+  // DeepSeek's old route: OpenRouter, when Luminal has no key at all (no credit either).
+  if (model.provider === "luminal" && config.luminalApiKey === undefined && config.openRouterApiKey !== undefined) return "openrouter";
+  return undefined;
 }
 
 /** A failed probe's short code: a timeout, or anything else that stopped it reaching the model. */
@@ -157,13 +195,19 @@ export function probeUnavailable(results: ReadonlyArray<{ ok: boolean; error: st
 
 /** Runs every target's probe in parallel and records the results. Never throws. */
 export async function runStatusProbes(env: Record<string, unknown>, fetcher: Fetch, now: () => number): Promise<void> {
-  const config = readFreeConfig(env);
-  if (config.statusProbeKey === "") {
+  const envConfig = readFreeConfig(env);
+  if (envConfig.statusProbeKey === "") {
     console.warn("status probe: no STATUS_PROBE_KEY");
     return;
   }
+  // The live routing, as runProbes (app.ts) reads it: the Directory's overrides and provider spend,
+  // not the env defaults (where every registry provider starts paused).
+  const directory = (env.DIRECTORY as DurableObjectNamespace<DirectoryGate>).getByName("directory");
+  const gate = await directory.gate(now());
+  const config = applyOverrides(envConfig, gate.overrides);
+  if (config.paused || gate.paused) return;
   const atMinute = Math.floor(now() / 60_000);
-  const targets = statusTargets(config);
+  const targets = statusTargets(config, gate.providerSpend, gate.cooledDown ?? []);
   if (targets.length === 0) return;
   const settled = await Promise.allSettled(targets.map((target) => probeTarget(fetcher, config, target, now)));
   // probeTarget never rejects, but a thrown one (a bug) still counts, and as unreachable.

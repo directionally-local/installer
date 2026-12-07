@@ -323,3 +323,69 @@ describe("uptimeJson", () => {
     assert.equal(DAY, 86_400_000);
   });
 });
+
+describe("status cron reads the live routing (runtime-config.ts), not the env defaults", () => {
+  /** A service with an admin token and the probes' key/origin; the registry providers are all at their defaults. */
+  async function adminService(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
+    const service = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", ...vars });
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    return { service, admin };
+  }
+
+  /** The targets the cron would probe, read the way it reads them: env config + the Directory's overrides and spend. */
+  async function liveTargets(service: Service) {
+    const { readFreeConfig } = await import("../src/config.js");
+    const { applyOverrides } = await import("../src/runtime-config.js");
+    const directory = (service.env as unknown as { DIRECTORY: { getByName(name: string): { gate(at: number): Promise<{ overrides: never; providerSpend: never; cooledDown?: string[] }> } } }).DIRECTORY.getByName("directory");
+    const gate = await directory.gate(service.clock.now);
+    return statusTargets(applyOverrides(readFreeConfig(service.env), gate.overrides), gate.providerSpend, gate.cooledDown ?? []);
+  }
+
+  it("probes DeepSeek, Kimi, Hy4 Flash and GLM 5.3 Flash once the Directory switches their providers on", async () => {
+    const { service, admin } = await adminService({ LIQUID_INFERENCE_API_KEY: "liq-test", OPENRELAY_API_KEY: "or-test", DEEPINFRA_API_KEY: "di-test" });
+    // The env defaults alone would leave every one of them paused: the override is what turns them on.
+    assert.deepEqual((await liveTargets(service)).map((entry) => entry.id), ["deepseek"]);
+    const set = await service.request("POST", "/admin/config", {
+      token: admin,
+      body: { "providerStatus.deepinfra": "on", "providerStatus.openrelay": "on", "providerStatus.liquid": "on", "providerModels.liquid": ["moonshotai/kimi-k3.1-pro"] },
+    });
+    assert.equal(set.status, 200, await set.clone().text());
+    const targets = await liveTargets(service);
+    // DeepSeek keeps its usual provider (Luminal) as the route everyone gets; Open Relay is a
+    // per-person split (firstChoicePercent), not "the" route, so no row for it.
+    assert.deepEqual(Object.fromEntries(targets.map((entry) => [entry.id, entry.provider])), {
+      deepseek: "luminal",
+      kimi: "liquid",
+      glm: "deepinfra",
+      hy4: "deepinfra",
+    });
+    // And the cron writes a row per live target, not just DeepSeek.
+    await scheduled(service, NOW);
+    const ids = rows<{ target_id: string }>(service, "SELECT target_id FROM status_minute ORDER BY target_id").map((row) => row.target_id);
+    assert.deepEqual(ids, ["deepseek", "glm", "hy4", "kimi"]);
+  });
+
+  it("writes nothing when every provider is paused and no legacy route is keyed", async () => {
+    // No Luminal or OpenRouter key: with every registry provider at its default (paused), nothing serves.
+    const { service } = await adminService({ LUMINAL_API_KEY: "" });
+    assert.deepEqual(await liveTargets(service), []);
+    await scheduled(service, NOW);
+    assert.equal(service.calls.statusProbes.length, 0);
+    assert.equal(service.namespaces.STATUS!.instances.size, 0, "no StatusObject was written");
+  });
+
+  it("never probes a model a provider's list leaves out (no model_not_allowed written as an outage)", async () => {
+    const { service, admin } = await adminService({ OPENRELAY_API_KEY: "or-test" });
+    // Open Relay on, but its list offers DeepSeek only: Kimi is not a route Open Relay gets.
+    const set = await service.request("POST", "/admin/config", {
+      token: admin,
+      body: { "providerStatus.openrelay": "on", "providerModels.openrelay": ["deepseek/deepseek-v4.1-flash-1017"] },
+    });
+    assert.equal(set.status, 200, await set.clone().text());
+    const kimiOnly = Object.fromEntries((await liveTargets(service)).map((entry) => [entry.id, entry.provider]));
+    assert.equal(kimiOnly.kimi, undefined, "Open Relay on but listing DeepSeek only: Kimi isn't probed there (no 400)");
+    assert.equal(kimiOnly.deepseek, "luminal");
+    await scheduled(service, NOW);
+    assert.deepEqual(rows<{ target_id: string }>(service, "SELECT target_id FROM status_minute ORDER BY target_id").map((row) => row.target_id), ["deepseek"]);
+  });
+});
