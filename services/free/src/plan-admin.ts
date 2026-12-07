@@ -1,0 +1,79 @@
+/**
+ * Admin: one account's plan meters, and what the next DeepSeek request would get
+ * (`GET /admin/people/:githubId/plan`). Read-only.
+ *
+ * Why it exists: the numbers a customer's own plan page draws live in the Account Durable Object
+ * alone, and no admin route could read them, so a report like ENG-428 (a customer refused, while
+ * the usage view disagreed with the refusal) could not be looked at from our side. This route
+ * shows the per-model meters and the shared budget as the plan page reads them, what the plan
+ * route answers for DeepSeek, whether a grant would carry a refused request, and the reservation's
+ * two walls (the model's counted tokens, the shared budget), so the refusal and the counters can
+ * be compared in one read.
+ */
+import { account, directory, modelAvailable, type Ctx, type Runtime } from "./app.js";
+import type { FreeConfig } from "./config.js";
+import { apiError, json } from "./errors.js";
+import { DEEPSEEK_MODEL, modelById } from "./models.js";
+import { countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planLimits, type PaidPlan } from "./plans.js";
+import { PLAN_METER_MODELS, planRoute, tokenMeter } from "./plan-route.js";
+
+export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConfig, gate: Runtime, now: number): Promise<Response> {
+  const person = await directory(c).getPerson(githubId);
+  if (!person) return apiError(404, "not_found", "No such person.");
+  const accountObject = account(c, githubId);
+  // The same effective config the person's own requests are metered with (ENG-331: a listed
+  // account is on per-model caps instead of the shared budget until its moment).
+  const until = config.planStackedUntil[String(githubId)];
+  const stacked = until !== undefined && now < until;
+  const state = await accountObject.planState(now, PLAN_METER_MODELS);
+  const meters = await accountObject.meters(now);
+  const counted = state.counted;
+  const plan = state.tier === "none" ? null : state.tier;
+  const budgetOn = plan !== null && config.planBudgetOn !== false && !isFastPlan(plan) && !stacked;
+  const budget = plan === null || isFastPlan(plan) ? null : planBudget(plan, config);
+  const budgetUsed = plan === null ? 0 : planBudgetUsed(plan, counted, config);
+  const deepseek = modelById(DEEPSEEK_MODEL)!;
+  const routed = plan === null || stacked
+    ? null
+    : await planRoute({ plan, state, requested: deepseek, agent: undefined, config, deepseekAvailable: modelAvailable(deepseek, config, gate), gate, grantBonus: (projection) => directory(c).gpt6BonusGrant(githubId, projection), now });
+  const limit = plan === null ? undefined : planLimits(plan, config).find((entry) => entry.model === DEEPSEEK_MODEL);
+  const reservation = limit === undefined
+    ? null
+    : {
+        model: limit.model,
+        countedUsed: counted[DEEPSEEK_MODEL] ?? 0,
+        countedLimit: limit.countedTokens,
+        usedShare: limit.countedTokens > 0 ? Math.min(1, (counted[DEEPSEEK_MODEL] ?? 0) / limit.countedTokens) : null,
+        // The meter the request path hands the reservation, budget included (or not).
+        meter: tokenMeter({ model: limit.model, name: limit.name, counted: counted[DEEPSEEK_MODEL] ?? 0, limit: limit.countedTokens, realLimit: limit.realTokens }, config.cachedTokenWeight, budgetOn ? planBudgetMeter(plan!, config) : undefined),
+      };
+  return json({
+    githubId,
+    login: person.login,
+    plan,
+    stackedUntil: stacked ? new Date(until).toISOString() : null,
+    budgetOn,
+    budget: budget && {
+      countedUsed: budgetUsed,
+      countedLimit: budget.countedUnits,
+      usedShare: budget.countedUnits > 0 ? budgetUsed / budget.countedUnits : null,
+      realLimit: budget.realUnits,
+      usedReal: budgetUsed / countedFactor(config.cachedTokenWeight),
+      rates: budget.rates,
+    },
+    models: plan === null ? [] : planLimits(plan, config).map((entry) => {
+      const row = meters.models.find((meter) => meter.model === entry.model);
+      const used = Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
+      return { model: entry.model, name: entry.name, countedUsed: used, countedLimit: entry.countedTokens, realLimit: entry.realTokens, share: entry.countedTokens > 0 ? Math.min(1, used / entry.countedTokens) : null };
+    }),
+    grants: (await accountObject.tokenGrants(now)).map((grant) => ({ id: grant.id, model: grant.model, tokens: grant.tokens, used: grant.used, left: grant.left, expiresAt: new Date(grant.expiresAt).toISOString() })),
+    // The plan route's own answer for DeepSeek, then what the request path does with it: a
+    // refusal a grant can still carry (it comes off the grant, never the plan's week), and the
+    // reservation's walls for a served request.
+    deepseek: routed === null
+      ? null
+      : routed.kind === "refuse"
+        ? { kind: "refuse", status: routed.status, code: routed.code, message: routed.message, details: routed.details, grantLeft: await accountObject.grantTokensLeft(now) }
+        : { kind: "serve", model: routed.model, fellBack: routed.fellBack, reservation },
+  });
+}

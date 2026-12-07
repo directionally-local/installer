@@ -122,6 +122,7 @@ import { anthropicError, errorStatus, estimateInputTokens, toAnthropicMessage, t
 import { failedStream, responseAsStream, responseId, responsesError, streamFailure, toChatRequest as responsesToChat, toResponse, toResponsesStream } from "./responses.js";
 import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
+import { adminPersonPlan } from "./plan-admin.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
@@ -1397,7 +1398,7 @@ function usualServing(
 }
 
 /** Whether a model can serve right now: its provider, or its fallback, or OpenRouter for DeepSeek. */
-function modelAvailable(model: FreeModel, config: FreeConfig, gate: ProviderGate): boolean {
+export function modelAvailable(model: FreeModel, config: FreeConfig, gate: ProviderGate | Runtime): boolean {
   return servingModel(model, gate, config) !== undefined;
 }
 
@@ -6939,6 +6940,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         toolKeys: await account(c, githubId).keyCount("tool"),
       });
     }
+    // What the person's plan meters say now, and what a DeepSeek request would get (ENG-428).
+    if (action === "plan" && method === "GET") return adminPersonPlan(c, githubId, config, await runtime(c), now);
     if (action === "revoke-tokens" && method === "POST") {
       // Ends every sign-in session and deletes every server key; the person can sign in again.
       if (!(await directory(c).getPerson(githubId))) return apiError(404, "not_found", "No such person.");
