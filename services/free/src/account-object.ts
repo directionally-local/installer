@@ -542,6 +542,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // Kimi shares the DeepSeek family but costs about 27x more, so a grant must never pay it.
       // Null on the old top-ups, which were bought for any model.
       if (!topupColumns.includes("model")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN model TEXT");
+      // A grant row (ENG-436) is sold in real tokens, stored as their counted room; the flag says so.
+      if (!topupColumns.includes("real")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN real INTEGER NOT NULL DEFAULT 0");
       // Two weekly dollar budgets: DeepSeek's spend is kept apart; cost_used stays the total.
       // Spend from before this column counts as GPT-6's for the rest of that week.
       const accountColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('account')").toArray().map((column) => column.name);
@@ -1356,19 +1358,25 @@ export class AccountObject extends DurableObject<AccountEnv> {
   }
 
   /**
-   * Adds token top-up tokens once per id (the old Checkout product, an admin's token grant).
-   * `model` scopes it to one model (an admin's grant is the DeepSeek model's); left out, it
-   * serves any model, like the old top-ups. `created` says whether this call added it; the row as
-   * it stands comes back either way, so the same id called twice grants nothing new and answers
-   * with what was granted the first time.
+   * Adds a token top-up once per id (the old Checkout product, an admin's token grant), and answers
+   * what is left. `real` (a grant, ENG-436): `tokens` are REAL tokens, stored as their counted room
+   * (real × countedPerReal) so a request charges what it costs: 1B real is ~1B real, not 64.1M.
    */
-  async grantTopup(input: { id: string; tokens: number; createdAt: number; expiresAt: number; model?: string }): Promise<{ created: boolean; tokens: number; used: number; expiresAt: number }> {
+  async grantTopup(input: {
+    id: string;
+    tokens: number;
+    createdAt: number;
+    expiresAt: number;
+    model?: string;
+    real?: { countedPerReal: number };
+  }): Promise<{ created: boolean; tokens: number; used: number; expiresAt: number }> {
+    const stored = input.real ? Math.round(input.tokens * input.real.countedPerReal) : input.tokens;
     const created =
       this.ctx.storage.sql
-        .exec("INSERT INTO topups (id, tokens, used, created_at, expires_at, model) VALUES (?, ?, 0, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id", input.id, input.tokens, input.createdAt, input.expiresAt, input.model ?? null)
+        .exec("INSERT INTO topups (id, tokens, used, created_at, expires_at, model, real) VALUES (?, ?, 0, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id", input.id, stored, input.createdAt, input.expiresAt, input.model ?? null, input.real ? 1 : 0)
         .toArray().length > 0;
     const row = this.ctx.storage.sql.exec<{ tokens: number; used: number; expires_at: number }>("SELECT tokens, used, expires_at FROM topups WHERE id = ?", input.id).toArray()[0];
-    return { created, tokens: row?.tokens ?? input.tokens, used: row?.used ?? 0, expiresAt: row?.expires_at ?? input.expiresAt };
+    return { created, tokens: row?.tokens ?? stored, used: row?.used ?? 0, expiresAt: row?.expires_at ?? input.expiresAt };
   }
 
   /**

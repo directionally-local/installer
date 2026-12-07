@@ -127,7 +127,7 @@ import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fal
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
+import { countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -6461,10 +6461,11 @@ async function claim(c: Ctx, token: string, method: string): Promise<Response> {
     if (facts.status !== "active") return reply(apiError(403, "suspended", "This account can't claim tokens now."));
     if (claimedAt === null && expired) return reply(apiError(410, "claim_expired", "This claim link has expired."));
     if (claimedAt === null) {
-      const tokens = countedLimit(notice.grant_tokens, config.cachedTokenWeight);
-      const grant = await account(c, githubId).grantTopup({ id: `claim:${token}`, tokens, createdAt: now, expiresAt: grantExpiresAt, model: DEEPSEEK_MODEL });
+      // A notice grants REAL tokens (ENG-436): its row is their counted room, charged at each request's share.
+      const countedPerReal = countedFactor(config.cachedTokenWeight);
+      const grant = await account(c, githubId).grantTopup({ id: `claim:${token}`, tokens: notice.grant_tokens, createdAt: now, expiresAt: grantExpiresAt, model: DEEPSEEK_MODEL, real: { countedPerReal } });
       if (grant.created) {
-        await directory(c).logTokenGrant(githubId, { id: `claim:${token.slice(0, 8)}`, realTokens: notice.grant_tokens, tokens, expiresAt: new Date(grant.expiresAt).toISOString(), via: "claim" }, { githubId, login: facts.login, now });
+        await directory(c).logTokenGrant(githubId, { id: `claim:${token.slice(0, 8)}`, realTokens: notice.grant_tokens, tokens: grant.tokens, expiresAt: new Date(grant.expiresAt).toISOString(), via: "claim" }, { githubId, login: facts.login, now });
       }
       claimedAt = now;
     }
@@ -7019,10 +7020,13 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         if (parsed === "invalid") return apiError(400, "invalid_request", TOKEN_GRANT_USAGE);
         const person = await directory(c).getPerson(githubId);
         if (!person) return apiError(404, "not_found", "No such person.");
-        const tokens = countedLimit(parsed.realTokens, config.cachedTokenWeight);
-        const grant = await account(c, githubId).grantTopup({ id: `grant:${parsed.id}`, tokens, createdAt: now, expiresAt: now + parsed.days * DAY_MS, model: DEEPSEEK_MODEL });
+        // A grant is REAL tokens (ENG-436): its row is their counted room at the plan mix, so a request
+        // charges what it costs and 1B real serves ~1B real. Converting here and later charging the
+        // counted figure as 1-for-1 was the bug that made a 1B grant worth ~64M.
+        const countedPerReal = countedFactor(config.cachedTokenWeight);
+        const grant = await account(c, githubId).grantTopup({ id: `grant:${parsed.id}`, tokens: parsed.realTokens, createdAt: now, expiresAt: now + parsed.days * DAY_MS, model: DEEPSEEK_MODEL, real: { countedPerReal } });
         if (grant.created) {
-          await directory(c).logTokenGrant(githubId, { id: parsed.id, realTokens: parsed.realTokens, tokens, days: parsed.days, expiresAt: new Date(grant.expiresAt).toISOString() }, actor);
+          await directory(c).logTokenGrant(githubId, { id: parsed.id, realTokens: parsed.realTokens, tokens: grant.tokens, days: parsed.days, expiresAt: new Date(grant.expiresAt).toISOString() }, actor);
         }
         return json({
           githubId,
@@ -7034,6 +7038,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
             tokens: grant.tokens,
             used: grant.used,
             left: Math.max(0, grant.tokens - grant.used),
+            realLeft: Math.max(0, Math.round((grant.tokens - grant.used) / countedFactor(config.cachedTokenWeight))),
             expiresAt: new Date(grant.expiresAt).toISOString(),
             created: grant.created,
           },
