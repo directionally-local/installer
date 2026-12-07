@@ -1,6 +1,7 @@
 /**
- * dl.new's paid plans (Starter, Plus, Max): which models each one includes and its fixed weekly
- * limit per model. No multipliers and no shared pool: every model has its own meter.
+ * dl.new's paid plans (Starter, Plus, Max and the Fast line: Fast $20/$60/$129, ENG-274): which
+ * models each one includes and its fixed weekly limit per model. No multipliers and no shared
+ * pool: every model has its own meter.
  *
  * Limits are set and shown in REAL tokens with caching applied ("~62M a week (95.5% caching
  * applied)"), and enforced in COUNTED tokens: cached input at `cachedTokenWeight` (0.02 live),
@@ -10,8 +11,9 @@
  *   counted = real x (0.955 x cachedTokenWeight + 0.038 + 0.007)
  *           = real x 0.0641 at cachedTokenWeight 0.02.
  *
- * The real-token numbers are runtime settings (`planTokens.<plan>.<model>`), so they change
- * without a deploy; the counted limits follow from them and the live `cachedTokenWeight`.
+ * The real-token numbers are runtime settings (`planTokens.<plan>.<model>`, and the shared
+ * budget's own `planBudget.<plan>`, ENG-334), so they change without a deploy; the counted
+ * limits follow from them and the live `cachedTokenWeight`.
  *
  * GPT-6 is in no plan. Paying accounts may get GPT-6.1 Sol as a launch bonus (gpt6-bonus.ts).
  */
@@ -19,8 +21,24 @@
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
 import type { Prices } from "./config.js";
 
-export const PAID_PLANS = ["starter", "plus", "max"] as const;
+/** The standard plans. */
+export const STANDARD_PLANS = ["starter", "plus", "max"] as const;
+/**
+ * The Fast plans (ENG-274): DeepSeek only, served by the Fireworks Ultra-fast route, with a hard
+ * weekly real-token cap and no overage. Same endpoint and model id as every other plan; the plan
+ * is what selects the upstream (app.ts routeServing), never a client flag.
+ */
+export const FAST_PLANS = ["fast20", "fast60", "fast129", "fast500"] as const;
+/**
+ * The Fast plans still sold to new buyers (ENG-346). fast20 stays in FAST_PLANS so its existing
+ * subscribers keep being served, metered, renewed and billed, but it is out of the catalogue and
+ * refused at Checkout.
+ */
+export const FAST_PLANS_ON_SALE = ["fast60", "fast129", "fast500"] as const;
+export const PAID_PLANS = [...STANDARD_PLANS, ...FAST_PLANS] as const;
 export type PaidPlan = (typeof PAID_PLANS)[number];
+export type StandardPlan = (typeof STANDARD_PLANS)[number];
+export type FastPlan = (typeof FAST_PLANS)[number];
 /** An account's plan: one of the paid plans, or "none" (not paying). */
 export type PlanTier = PaidPlan | "none";
 
@@ -28,8 +46,22 @@ export function isPaidPlan(value: unknown): value is PaidPlan {
   return typeof value === "string" && (PAID_PLANS as readonly string[]).includes(value);
 }
 
+export function isFastPlan(value: unknown): value is FastPlan {
+  return typeof value === "string" && (FAST_PLANS as readonly string[]).includes(value);
+}
+
+/** Whether a plan is still sold to new buyers: every standard plan, and the Fast plans on sale (ENG-346). */
+export function isPlanOnSale(plan: PaidPlan): boolean {
+  return !isFastPlan(plan) || (FAST_PLANS_ON_SALE as readonly string[]).includes(plan);
+}
+
 /** The models a plan can include, by their short setting name. */
-export const PLAN_MODEL_KEYS = { deepseek: DEEPSEEK_MODEL, kimi: "moonshotai/kimi-k3.1-pro" } as const;
+export const PLAN_MODEL_KEYS = {
+  deepseek: DEEPSEEK_MODEL,
+  kimi: "moonshotai/kimi-k3.1-pro",
+  hy4: "tencent/hy4-flash",
+  glm: "z-ai/glm-5.3-flash",
+} as const;
 export type PlanModelKey = keyof typeof PLAN_MODEL_KEYS;
 
 /** The caching mix the plan numbers are quoted at: share of real tokens that are cached input, fresh input and output. */
@@ -56,38 +88,101 @@ export function countedLimit(realTokens: number, cachedTokenWeight: number): num
 /** The plan settings as the config keeps them: `planTokens.<plan>.<model>`, real tokens a week. */
 export type PlanSettingsConfig = {
   "planTokens.starter.deepseek": number;
+  "planTokens.starter.hy4": number;
+  "planTokens.starter.glm": number;
   "planTokens.plus.deepseek": number;
   "planTokens.plus.kimi": number;
+  "planTokens.plus.hy4": number;
+  "planTokens.plus.glm": number;
   "planTokens.max.deepseek": number;
   "planTokens.max.kimi": number;
+  "planTokens.max.hy4": number;
+  "planTokens.max.glm": number;
+  /** A standard plan's shared weekly budget, real tokens: DeepSeek, Hy4 and GLM together (ENG-334). */
+  "planBudget.starter": number;
+  "planBudget.plus": number;
+  "planBudget.max": number;
+  /** The Fast plans' weekly DeepSeek cap, real tokens: what is enforced (counted) follows the mix. */
+  "planTokens.fast20.deepseek": number;
+  "planTokens.fast60.deepseek": number;
+  "planTokens.fast129.deepseek": number;
+  "planTokens.fast500.deepseek": number;
 };
 
 /**
- * The owner's numbers (25 Nov 2026), real tokens a week at the plan mix. A model a plan doesn't
- * list isn't in it: Starter is DeepSeek only. Max is DeepSeek and Kimi only for launch (no GLM).
+ * The owner's numbers (25 Nov 2026), real tokens a week at the plan mix. A standard plan's ONE
+ * weekly budget is its own planBudget setting (ENG-334, planBudget): DeepSeek, Hy4 and GLM draw
+ * from it at their rates (BUDGET_MODELS), and each model's own cap stays as a safety net. Kimi
+ * K3.1 is outside the budget (ENG-310): its planTokens figure is its own weekly allowance, on its
+ * own meter. The Fast plans are DeepSeek only.
+ *
+ * Hy4 Flash and GLM 5.3 Flash (ENG-287, served by DeepInfra): Hy4 $0.0075, GLM 5.3 Flash
+ * $0.0379 per 1M real tokens against DeepSeek's $0.0122, which is where the rates come from.
  */
 export const PLAN_DEFAULTS: PlanSettingsConfig = {
   "planTokens.starter.deepseek": 62_000_000,
-  "planTokens.plus.deepseek": 150_000_000,
+  // ENG-287: 100M / 20M at the same blended cost as the 62M DeepSeek cap.
+  "planTokens.starter.hy4": 100_000_000,
+  "planTokens.starter.glm": 20_000_000,
+  "planTokens.plus.deepseek": 300_000_000,
+  // ENG-310 (decision 6 Dec 2026): Kimi is its own weekly allowance, outside the shared budget.
   "planTokens.plus.kimi": 1_500_000,
-  "planTokens.max.deepseek": 450_000_000,
+  // ENG-287: 450M / 90M.
+  "planTokens.plus.hy4": 450_000_000,
+  "planTokens.plus.glm": 90_000_000,
+  "planTokens.max.deepseek": 1_000_000_000,
+  // ENG-310 (decision 6 Dec 2026): Kimi is its own weekly allowance, outside the shared budget.
   "planTokens.max.kimi": 4_000_000,
+  // ENG-287: 1.5B / 300M.
+  "planTokens.max.hy4": 1_500_000_000,
+  "planTokens.max.glm": 300_000_000,
+  // ENG-334: a standard plan's shared weekly budget in real units, no longer read from its
+  // DeepSeek allowance. Starter is 200M/3 rounded up: 100M Hy4 at 2/3 and 20M GLM at 10/3 both fit.
+  "planBudget.starter": 66_666_667,
+  "planBudget.plus": 300_000_000,
+  "planBudget.max": 1_000_000_000,
+  // Fast plans (ENG-274): real tokens a week on DeepSeek at the plan mix. The caps cost
+  // $17.68 / $53.05 / $114.95 a month at Fireworks list prices (~11–12% margin at $20/$60/$129).
+  "planTokens.fast20.deepseek": 40_000_000,
+  "planTokens.fast60.deepseek": 120_000_000,
+  "planTokens.fast129.deepseek": 260_000_000,
+  // Ultra Fast $500 (ENG-346): 1B real tokens a week, ~$442 a month at Fireworks Ultra-fast list prices.
+  "planTokens.fast500.deepseek": 1_000_000_000,
 };
 
 /** Every plan setting name, with its env var. */
 export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>> = {
   "planTokens.starter.deepseek": "PLAN_TOKENS_STARTER_DEEPSEEK",
+  "planTokens.starter.hy4": "PLAN_TOKENS_STARTER_HY4",
+  "planTokens.starter.glm": "PLAN_TOKENS_STARTER_GLM",
   "planTokens.plus.deepseek": "PLAN_TOKENS_PLUS_DEEPSEEK",
   "planTokens.plus.kimi": "PLAN_TOKENS_PLUS_KIMI",
+  "planTokens.plus.hy4": "PLAN_TOKENS_PLUS_HY4",
+  "planTokens.plus.glm": "PLAN_TOKENS_PLUS_GLM",
   "planTokens.max.deepseek": "PLAN_TOKENS_MAX_DEEPSEEK",
   "planTokens.max.kimi": "PLAN_TOKENS_MAX_KIMI",
+  "planTokens.max.hy4": "PLAN_TOKENS_MAX_HY4",
+  "planTokens.max.glm": "PLAN_TOKENS_MAX_GLM",
+  "planBudget.starter": "PLAN_BUDGET_STARTER",
+  "planBudget.plus": "PLAN_BUDGET_PLUS",
+  "planBudget.max": "PLAN_BUDGET_MAX",
+  "planTokens.fast20.deepseek": "PLAN_TOKENS_FAST20_DEEPSEEK",
+  "planTokens.fast60.deepseek": "PLAN_TOKENS_FAST60_DEEPSEEK",
+  "planTokens.fast129.deepseek": "PLAN_TOKENS_FAST129_DEEPSEEK",
+  "planTokens.fast500.deepseek": "PLAN_TOKENS_FAST500_DEEPSEEK",
 };
 
 /** The models of each plan, in the order they're shown (the default model first). */
 const PLAN_MODELS: Readonly<Record<PaidPlan, readonly PlanModelKey[]>> = {
-  starter: ["deepseek"],
-  plus: ["deepseek", "kimi"],
-  max: ["deepseek", "kimi"],
+  // ENG-287: every standard plan now carries the two launch models, each on its own cap.
+  starter: ["deepseek", "hy4", "glm"],
+  plus: ["deepseek", "kimi", "hy4", "glm"],
+  max: ["deepseek", "kimi", "hy4", "glm"],
+  // Fast plans are DeepSeek only: Kimi is a standard-plan perk.
+  fast20: ["deepseek"],
+  fast60: ["deepseek"],
+  fast129: ["deepseek"],
+  fast500: ["deepseek"],
 };
 
 /** One model's weekly limit on a plan. */
@@ -117,19 +212,114 @@ export function planLimitFor(plan: PaidPlan, modelId: string, config: PlanSettin
   return planLimits(plan, config).find((limit) => limit.model === modelId);
 }
 
+/**
+ * The models that spend the plan's one weekly budget (ENG-281), in the order copy lists them.
+ * Kimi K3.1 is not one of them (ENG-310, 6 Dec 2026): it has its own weekly allowance on its
+ * own meter, and its use never counts against the budget. The one source for every budget
+ * surface: planBudget's rates, planBudgetUsed, planBudgetMeter, planModelRates.
+ */
+export const BUDGET_MODELS = ["deepseek", "hy4", "glm"] as const;
+export type BudgetModelKey = (typeof BUDGET_MODELS)[number];
+
+/**
+ * What one real token of each budget model costs in the week's shared budget, DeepSeek 1 (ENG-281).
+ * The ratios are the plans' own costs per token, rounded in the customer's favour, so any mix
+ * of models spends the same money and the plan's margin holds whatever is picked. Exact
+ * fractions, shown as 0.667x and 3.33x (rateDisplay).
+ */
+export const PLAN_MODEL_RATES: Readonly<Record<BudgetModelKey, number>> = {
+  deepseek: 1,
+  hy4: 2 / 3,
+  glm: 10 / 3,
+};
+
+/** A rate as the copy shows it: 0.667, 3.33, 1 (three significant figures). */
+export function rateDisplay(rate: number): number {
+  return Number(rate.toPrecision(3));
+}
+
+/** A rate as the copy writes it: "0.667x", "3.33x", "1x". */
+export function rateText(rate: number): string {
+  return `${rateDisplay(rate)}x`;
+}
+
+/** Whether a plan model key spends the shared budget (false for Kimi, ENG-310). */
+export function isBudgetModelKey(key: string): key is BudgetModelKey {
+  return (BUDGET_MODELS as readonly string[]).includes(key);
+}
+
+/** Whether a model id spends the shared budget (DeepSeek, Hy4, GLM); Kimi and anything else don't. */
+export function isBudgetModel(modelId: string): boolean {
+  return BUDGET_MODELS.some((key) => PLAN_MODEL_KEYS[key] === modelId);
+}
+
+/**
+ * A plan's weekly budget in real tokens: its own planBudget setting (ENG-334), the one number
+ * DeepSeek, Hy4 and GLM spend from. A Fast plan has no budget setting: its DeepSeek allowance is
+ * its whole weekly cap.
+ */
+export function planBudgetRealTokens(plan: PaidPlan, config: PlanSettingsConfig): number {
+  if (isFastPlan(plan)) return config[`planTokens.${plan}.deepseek` as keyof PlanSettingsConfig];
+  return config[`planBudget.${plan}` as keyof PlanSettingsConfig];
+}
+
+/** A plan's weekly budget in budget units (counted, what is enforced) and the rates that spend it (budget models only). */
+export function planBudget(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } {
+  const realUnits = planBudgetRealTokens(plan, config);
+  return { realUnits, countedUnits: countedLimit(realUnits, config.cachedTokenWeight), rates: PLAN_MODEL_RATES };
+}
+
+/** This week's use of the budget, in budget units, from this week's counted tokens per model. Kimi never counts (ENG-310). */
+export function planBudgetUsed(plan: PaidPlan, counted: Readonly<Record<string, number>>, config: PlanSettingsConfig & { cachedTokenWeight: number }): number {
+  return BUDGET_MODELS.reduce((total, key) => total + (counted[PLAN_MODEL_KEYS[key]] ?? 0) * PLAN_MODEL_RATES[key], 0);
+}
+
+/**
+ * The budget a reservation enforces (account-object.ts ReserveMeter): its size in counted units,
+ * and the rate each budget model on the plan spends (never Kimi, ENG-310). The per-model meters
+ * stay as the safety net.
+ */
+export function planBudgetMeter(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): { units: number; rates: Readonly<Record<string, number>> } {
+  return {
+    units: planBudget(plan, config).countedUnits,
+    rates: Object.fromEntries(PLAN_MODELS[plan].filter(isBudgetModelKey).map((key) => [PLAN_MODEL_KEYS[key], PLAN_MODEL_RATES[key]])),
+  };
+}
+
+/** A plan's budget models and their rates, for model cards and the calculator ("DeepSeek 1x, Hy4 0.667x, GLM 3.33x"). Kimi is left out (ENG-310). */
+export function planModelRates(plan: PaidPlan): Array<{ model: string; rate: number }> {
+  return PLAN_MODELS[plan].filter(isBudgetModelKey).map((key) => ({ model: PLAN_MODEL_KEYS[key], rate: PLAN_MODEL_RATES[key] }));
+}
+
 /** The model a plan serves when a client names none of its models (Claude Code's own names): DeepSeek on every plan. */
 export function planDefaultModel(_plan: PaidPlan): string {
   return DEEPSEEK_MODEL;
 }
 
-/** The cheapest plan that includes `modelId` with more than `plan` gives, for the upgrade line; undefined at the top. */
+/**
+ * The next plan that includes `modelId` with more than `plan` gives, for the upgrade line;
+ * undefined at the top of its line. Standard and Fast plans are separate product lines: a
+ * standard account is never told to upgrade to a Fast plan, and a Fast account only ever sees
+ * the bigger Fast plans.
+ */
 export function upgradeFor(plan: PaidPlan, modelId: string, config: PlanSettingsConfig & { cachedTokenWeight: number }): { plan: PaidPlan; limit: PlanModelLimit } | undefined {
   const mine = planLimitFor(plan, modelId, config)?.realTokens ?? 0;
-  for (const next of PAID_PLANS.slice(PAID_PLANS.indexOf(plan) + 1)) {
+  for (const next of upgradesAfter(plan)) {
     const limit = planLimitFor(next, modelId, config);
     if (limit && limit.realTokens > mine) return { plan: next, limit };
   }
   return undefined;
+}
+
+/** The plans above `plan` on its own line (standard or Fast), in ascending order. */
+function upgradesAfter(plan: PaidPlan): readonly PaidPlan[] {
+  const line: readonly PaidPlan[] = isFastPlan(plan) ? FAST_PLANS : STANDARD_PLANS;
+  return line.slice(line.indexOf(plan) + 1);
+}
+
+/** The plans above `plan` on its own line, for the account page's upgrade list. */
+export function plansAfter(plan: PaidPlan): readonly PaidPlan[] {
+  return upgradesAfter(plan);
 }
 
 /** The name users see: "Kimi K3.1" and "DeepSeek V4.1 Flash", without the catalogue's suffixes. */
@@ -139,9 +329,15 @@ export function displayName(model: Pick<FreeModel, "id" | "name">): string {
   return model.name;
 }
 
-/** "Starter", "Plus", "Max". */
+/** The Fast plans' monthly prices, for their short name ("Fast $60"). */
+const FAST_PLAN_PRICES: Readonly<Record<FastPlan, number>> = { fast20: 20, fast60: 60, fast129: 129, fast500: 500 };
+
+/** "Starter", "Plus", "Max", "Fast $20", "Fast $60", "Fast $129", "Fast $500". */
 export function planName(plan: PaidPlan): string {
-  return plan === "starter" ? "Starter" : plan === "plus" ? "Plus" : "Max";
+  if (plan === "starter") return "Starter";
+  if (plan === "plus") return "Plus";
+  if (plan === "max") return "Max";
+  return `Fast $${FAST_PLAN_PRICES[plan]}`;
 }
 
 /**
@@ -158,6 +354,21 @@ export function approxTokens(tokens: number): string {
     }
   }
   return `~${whole}`;
+}
+
+/**
+ * Tokens as the allowance copy writes them: "62M", "1.5M", "450M", "1B". No tilde, floored to
+ * one decimal, so it never shows more than the plan gives.
+ */
+export function allowanceTokens(tokens: number): string {
+  const whole = Math.max(0, Math.floor(tokens));
+  for (const [size, unit] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) {
+    if (whole >= size) {
+      const tenths = Math.floor((whole * 10) / size);
+      return `${tenths % 10 === 0 ? tenths / 10 : (tenths / 10).toFixed(1)}${unit}`;
+    }
+  }
+  return String(whole);
 }
 
 // ─── Cost math ───────────────────────────────────────────────────────────────

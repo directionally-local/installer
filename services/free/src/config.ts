@@ -42,6 +42,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * Moderation, caps, suspensions and blocks still apply.
    */
   freeForever: readonly number[];
+  /**
+   * Invite-only pilot sign-up (PILOT_SIGNUP, default off; also a runtime setting): a listed email
+   * signs in with Google or an email code and gets a Free account, with no plan picker or card.
+   */
+  pilotSignup: boolean;
+  /** The addresses the pilot sign-up lets in (PILOT_EMAILS, comma-separated; an entry starting with "@" matches that domain). */
+  pilotEmails: string[];
   /** Optional: without it the service never calls OpenRouter (Luminal serves, or nothing does). */
   openRouterApiKey: string | undefined;
   githubClientId: string;
@@ -154,6 +161,19 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * invite code (still within `maxActiveUsers`). Off by default: invite-only for everyone.
    */
   openAdmission: boolean;
+  /**
+   * ENG-281: a paid plan's DeepSeek, Hy4 and GLM share one weekly budget at fixed rates
+   * (DeepSeek 1x, Hy4 0.667x, GLM 3.33x), instead of each model's allowance stacking. The
+   * budget's size is the planBudget setting, not the DeepSeek allowance (ENG-334). Kimi K3.1 is
+   * outside it, its own weekly allowance (ENG-310). On by default; off restores the per-model
+   * allowances only (the ENG-287 launch behaviour) without a release.
+   */
+  planBudgetOn: boolean;
+  /**
+   * ENG-331: accounts (numeric id as a string) that get per-model weekly caps instead of the
+   * shared budget until their moment (Unix ms). Set via /admin/config; empty by default.
+   */
+  planStackedUntil: Record<string, number>;
   /**
    * New accounts need some real GitHub activity to get in without an invite code: at least one
    * public repository, or at least one contribution in the last year. Accounts without either
@@ -519,8 +539,12 @@ export interface StripeConfig {
   secretKey: string | undefined;
   webhookSecret: string | undefined;
   priceTopup: string | undefined;
-  /** dl.new's plans (plan-prices.ts): STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX, monthly Prices made in Stripe by the owner. */
-  prices?: { starter?: string; plus?: string; max?: string };
+  /**
+   * dl.new's plans (plan-prices.ts), monthly Prices made in Stripe by the owner:
+   * STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX, and the Fast line's
+   * STRIPE_PRICE_FAST20, STRIPE_PRICE_FAST60, STRIPE_PRICE_FAST129 (ENG-274), STRIPE_PRICE_FAST500 (ENG-346).
+   */
+  prices?: { starter?: string; plus?: string; max?: string; fast20?: string; fast60?: string; fast129?: string; fast500?: string };
   successUrl: string;
   cancelUrl: string;
   portalReturnUrl: string;
@@ -565,9 +589,13 @@ export const DEFAULTS = {
   basicDeepseekWeeklyUsdCap: 8,
   networkSignupsPerDay: 3,
   blockedEmails: [],
+  pilotSignup: false,
+  pilotEmails: [] as string[],
   domainSignupsPerDay: 10,
   domainLimitRefuse: false,
   openAdmission: false,
+  planBudgetOn: true,
+  planStackedUntil: {} as Record<string, number>,
   requireGithubActivity: true,
   dlOnly: false,
   allowOtherHarnesses: true,
@@ -646,7 +674,11 @@ export const DEFAULTS = {
   openaiFirstByteTimeoutSeconds: 30,
   openaiCreditUsd: 5000,
   openaiWeeklyCreditUsd: 2000,
-  luminalFirstByteTimeoutSeconds: 30,
+  // ENG-351: Luminal's slow tail (a 30 s first-byte wait hung users). 12 s is the floor of the
+  // rule "Luminal p99 time-to-first-byte on successful requests + 3 s, kept between 12 and 15":
+  // the live value is raised to p99+3 (12–15) via LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS once the
+  // p99 in the upstreams health CSV says so. Other providers keep their own timeouts.
+  luminalFirstByteTimeoutSeconds: 12,
   /** https://luminal.com/pricing, 2026-11-04. */
   luminalPrices: { input: 0.1425, cached: 0.0029, output: 0.57 } as Prices,
   /**
@@ -715,6 +747,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     domainSignupsPerDay: threshold("domainSignupsPerDay", "DOMAIN_SIGNUPS_PER_DAY"),
     domainLimitRefuse: flag(env.DOMAIN_LIMIT_REFUSE, DEFAULTS.domainLimitRefuse, "DOMAIN_LIMIT_REFUSE"),
     openAdmission: flag(env.OPEN_ADMISSION, DEFAULTS.openAdmission, "OPEN_ADMISSION"),
+    planBudgetOn: flag(env.PLAN_BUDGET_ON, DEFAULTS.planBudgetOn, "PLAN_BUDGET_ON"),
+    planStackedUntil: stackedUntil(env.PLAN_STACKED_UNTIL),
     requireGithubActivity: flag(env.REQUIRE_GITHUB_ACTIVITY, DEFAULTS.requireGithubActivity, "REQUIRE_GITHUB_ACTIVITY"),
     countCachedTokens: flag(env.COUNT_CACHED_TOKENS, DEFAULTS.countCachedTokens, "COUNT_CACHED_TOKENS"),
     cachedTokenWeight: cachedWeight(env),
@@ -806,10 +840,14 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     // dl.new's Free plan (free-plan.ts): off until the owner turns it on.
     freePlan: freePlanMode(env.FREE_PLAN),
     freePlanWeeklyRealTokens: whole(env.FREE_PLAN_WEEKLY_REAL_TOKENS, FREE_PLAN_DEFAULTS.freePlanWeeklyRealTokens, "FREE_PLAN_WEEKLY_REAL_TOKENS"),
+    "freePlanTokens.hy4": whole(env.FREE_PLAN_TOKENS_HY4, FREE_PLAN_DEFAULTS["freePlanTokens.hy4"], "FREE_PLAN_TOKENS_HY4"),
+    "freePlanTokens.glm": whole(env.FREE_PLAN_TOKENS_GLM, FREE_PLAN_DEFAULTS["freePlanTokens.glm"], "FREE_PLAN_TOKENS_GLM"),
     freePlanWeeklyUsdCap: amount(env.FREE_PLAN_WEEKLY_USD_CAP, FREE_PLAN_DEFAULTS.freePlanWeeklyUsdCap, "FREE_PLAN_WEEKLY_USD_CAP"),
     freePlanMinAccountAgeDays: whole(env.FREE_PLAN_MIN_ACCOUNT_AGE_DAYS, FREE_PLAN_DEFAULTS.freePlanMinAccountAgeDays, "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS"),
     freePlanAllowlist: freePlanAllowlist(env.FREE_PLAN_ALLOWLIST),
     freePlanDeviceSignIn: flag(env.FREE_PLAN_DEVICE_SIGN_IN, FREE_PLAN_DEFAULTS.freePlanDeviceSignIn, "FREE_PLAN_DEVICE_SIGN_IN"),
+    pilotSignup: flag(env.PILOT_SIGNUP, DEFAULTS.pilotSignup, "PILOT_SIGNUP"),
+    pilotEmails: pilotEmails(env.PILOT_EMAILS),
     autoTopupOn: flag(env.AUTO_TOPUP, FREE_PLAN_DEFAULTS.autoTopupOn, "AUTO_TOPUP"),
     autoTopupRealTokens: whole(env.AUTO_TOPUP_REAL_TOKENS, FREE_PLAN_DEFAULTS.autoTopupRealTokens, "AUTO_TOPUP_REAL_TOKENS"),
     referralRewardRealTokens: whole(env.REFERRAL_REWARD_REAL_TOKENS, FREE_PLAN_DEFAULTS.referralRewardRealTokens, "REFERRAL_REWARD_REAL_TOKENS"),
@@ -1068,6 +1106,29 @@ export function parseInstant(value: unknown): number | undefined | "invalid" {
   return Number.isFinite(ms) && ms > 0 ? ms : "invalid";
 }
 
+/**
+ * ENG-331: accounts that get per-model weekly caps until a moment, from PLAN_STACKED_UNTIL (a JSON
+ * object of numeric account id to an ISO time or Unix ms). Malformed input is ignored.
+ */
+function stackedUntil(value: unknown): Record<string, number> {
+  const raw = text(value);
+  if (raw === undefined) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+  const out: Record<string, number> = {};
+  for (const [key, at] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!/^[1-9][0-9]*$/.test(key) || String(Number(key)) !== key) continue;
+    const ms = parseInstant(at);
+    if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) out[key] = ms;
+  }
+  return out;
+}
+
 function instant(value: unknown, name: string): number | undefined {
   const parsed = parseInstant(text(value));
   if (parsed === "invalid") throw new ConfigError(`${name} must be an ISO time like 2026-11-20T00:00:00Z, Unix ms, or "none" (got "${String(value)}").`);
@@ -1144,7 +1205,15 @@ function valueLine(value: unknown): string {
 /** The plans' Stripe Price ids; a missing one leaves that plan unavailable. */
 function planPrices(env: Record<string, unknown>): NonNullable<StripeConfig["prices"]> {
   const prices: NonNullable<StripeConfig["prices"]> = {};
-  for (const [plan, name] of [["starter", "STRIPE_PRICE_STARTER"], ["plus", "STRIPE_PRICE_PLUS"], ["max", "STRIPE_PRICE_MAX"]] as const) {
+  for (const [plan, name] of [
+    ["starter", "STRIPE_PRICE_STARTER"],
+    ["plus", "STRIPE_PRICE_PLUS"],
+    ["max", "STRIPE_PRICE_MAX"],
+    ["fast20", "STRIPE_PRICE_FAST20"],
+    ["fast60", "STRIPE_PRICE_FAST60"],
+    ["fast129", "STRIPE_PRICE_FAST129"],
+    ["fast500", "STRIPE_PRICE_FAST500"],
+  ] as const) {
     const id = stripeId(env[name], "price_", name);
     if (id) prices[plan] = id;
   }
@@ -1311,6 +1380,11 @@ function freePlanMode(value: unknown): FreePlanMode {
   if (raw === undefined) return FREE_PLAN_DEFAULTS.freePlan;
   if ((FREE_PLAN_MODES as readonly string[]).includes(raw)) return raw as FreePlanMode;
   throw new ConfigError(`FREE_PLAN must be "on" or "off" (got "${raw}").`);
+}
+
+/** Comma-separated addresses the pilot sign-up lets in (PILOT_EMAILS); an entry starting with "@" matches that domain. */
+function pilotEmails(value: unknown): string[] {
+  return (text(value) ?? "").split(",").map((entry) => entry.trim().toLowerCase()).filter(Boolean);
 }
 
 function allocatorMode(value: unknown): AllocatorMode {

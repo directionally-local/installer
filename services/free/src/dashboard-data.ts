@@ -239,6 +239,12 @@ export interface UpstreamStats {
   medianTtftMs: number | null;
   p90TtftMs: number | null;
   medianTtfbMs: number | null;
+  /**
+   * The 99th percentile time to the first byte (headers) among requests whose outcome was "ok".
+   * The slowest 1% of successful requests, which is what a first-byte timeout has to clear
+   * before it fails a request that would have worked (ENG-351).
+   */
+  p99TtfbMs: number | null;
   /** Cached prompt tokens over prompt tokens; null without prompt tokens. */
   cacheHitShare: number | null;
   /** Real money (OpenRouter) and prepaid credit (Luminal). */
@@ -251,7 +257,7 @@ export const UPSTREAM_NAMES = ["openai", "luminal", "liquid", "openrelay", "deep
 export type UpstreamWindowName = "today" | "week" | "all_time" | `${number}d`;
 
 /** All upstreams together over one window: sums, and people counted once however many upstreams served them. */
-export type UpstreamTotal = Omit<UpstreamStats, "upstream" | "medianTtftMs" | "p90TtftMs" | "medianTtfbMs">;
+export type UpstreamTotal = Omit<UpstreamStats, "upstream" | "medianTtftMs" | "p90TtftMs" | "medianTtfbMs" | "p99TtfbMs">;
 
 export interface FunnelRow {
   /** Monday of the sign-up week; null for the all-time row. */
@@ -890,6 +896,7 @@ export function upstreamStats(sql: Sql, now: number, windows?: readonly Upstream
         medianTtftMs: timings ? percentile(sql, "ttft_ms", upstream, since, 0.5) : null,
         p90TtftMs: timings ? percentile(sql, "ttft_ms", upstream, since, 0.9) : null,
         medianTtfbMs: timings ? percentile(sql, "ttfb_ms", upstream, since, 0.5) : null,
+        p99TtfbMs: timings ? percentile(sql, "ttfb_ms", upstream, since, 0.99, true) : null,
         ...rest,
       });
     }
@@ -907,14 +914,19 @@ export function upstreamTotalStats(sql: Sql, windows: readonly UpstreamWindow[],
   });
 }
 
-/** The nearest-rank percentile of one timing column since `since`; null without values. */
-function percentile(sql: Sql, column: "ttft_ms" | "ttfb_ms", upstream: string, since: number, share: number): number | null {
-  const n = sql.exec<{ n: number }>(`SELECT COUNT(${column}) AS n FROM upstream_timings WHERE upstream = ? AND at >= ?`, upstream, since).toArray()[0]?.n ?? 0;
+/**
+ * The nearest-rank percentile of one timing column since `since`; null without values. With
+ * `successOnly`, only requests whose outcome was "ok" count (`upstream_timings.ok`). Rows written
+ * before that column existed default to 0, so the first day after it ships undercounts.
+ */
+function percentile(sql: Sql, column: "ttft_ms" | "ttfb_ms", upstream: string, since: number, share: number, successOnly = false): number | null {
+  const ok = successOnly ? " AND ok = 1" : "";
+  const n = sql.exec<{ n: number }>(`SELECT COUNT(${column}) AS n FROM upstream_timings WHERE upstream = ? AND at >= ?${ok}`, upstream, since).toArray()[0]?.n ?? 0;
   if (n === 0) return null;
   const rank = Math.max(1, Math.ceil(share * n));
   return (
     sql
-      .exec<{ v: number }>(`SELECT ${column} AS v FROM upstream_timings WHERE upstream = ? AND at >= ? AND ${column} IS NOT NULL ORDER BY ${column} LIMIT 1 OFFSET ?`, upstream, since, rank - 1)
+      .exec<{ v: number }>(`SELECT ${column} AS v FROM upstream_timings WHERE upstream = ? AND at >= ?${ok} AND ${column} IS NOT NULL ORDER BY ${column} LIMIT 1 OFFSET ?`, upstream, since, rank - 1)
       .toArray()[0]?.v ?? null
   );
 }

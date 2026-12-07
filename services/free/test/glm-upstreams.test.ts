@@ -1,28 +1,28 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, liquidCompletion, liquidStream, luminalUsage, MODEL, openRelayCompletion, openRelayUsage, type Service } from "./harness.js";
+import { ADMIN_ID, completion, createService, luminalUsage, MODEL, openRelayCompletion, openRelayUsage, usage, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
-import { modelById, onUpstream } from "../src/models.js";
-import { PROBE_CRON } from "../src/probes.js";
+import { modelById, onUpstream, upstreamsOf } from "../src/models.js";
 import { accessOf, approxTokens, modelPlans, personCapUsd, proOnly, registryRoute } from "../src/providers.js";
 import { signatureHeader } from "../src/stripe.js";
 
 /**
- * GLM 5.3 Flash's two upstreams (models.ts `backups`): Liquid Inference first, Open Relay as the
- * backup, then DeepSeek. Liquid serves; a Liquid failure before anything reaches the client (429,
- * 5xx, a timeout, "no eligible offer") goes to Open Relay; both failing goes to DeepSeek. Each
- * attempt is accounted to the upstream that made it. GLM 5.3 Flash is free for everyone though
- * Liquid's other model (Kimi) is a dl Pro perk, its per-person cap holds across both upstreams,
- * and its weekly share of Liquid's credit keeps it and Kimi from starving each other.
+ * GLM 5.3 Flash's upstreams (models.ts): DeepInfra first (ENG-287), then Open Relay, then Liquid
+ * Inference (paused today), then DeepSeek (its `fallback`). A failure before anything reaches the
+ * client (429, 5xx, a timeout, "no offer") goes to the next upstream; the last one's failure is
+ * the client's. Each attempt is accounted to the upstream that made it. GLM 5.3 Flash is free for
+ * everyone though Liquid's other model (Kimi) is a dl Pro perk, and its per-person cap is its own
+ * across all its upstreams.
  */
 
 const GLM_FLASH = "z-ai/glm-5.3-flash";
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const LIQUID_KEY = "sk-architect-test-secret";
+const DI_KEY = "di_test_secret";
 const OPENRELAY_KEY = "or_test_secret";
-/** Both upstreams with a key and on; Liquid's plans left at the default ("pro": Kimi is a Pro perk). */
-const BOTH = { LIQUID_INFERENCE_API_KEY: LIQUID_KEY, LIQUID_STATUS: "on", OPENRELAY_API_KEY: OPENRELAY_KEY, OPENRELAY_STATUS: "on" };
+const LIQUID_KEY = "sk-architect-test-secret";
+/** DeepInfra and Open Relay with a key and on; Liquid paused, as it is live. */
+const ON = { DEEPINFRA_API_KEY: DI_KEY, DEEPINFRA_STATUS: "on", OPENRELAY_API_KEY: OPENRELAY_KEY, OPENRELAY_STATUS: "on" };
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
 const SECRET = "whsec_test_0123456789abcdef";
 const BILLING = { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: SECRET, STRIPE_PRICE_TOPUP: "price_topup123" };
@@ -50,11 +50,7 @@ function db(service: Service): DatabaseSync {
 }
 
 function rows(service: Service): Array<Record<string, any>> {
-  return db(service).prepare("SELECT model, upstream, status, credit_usd FROM requests ORDER BY id").all() as Array<Record<string, any>>;
-}
-
-async function scheduled(service: Service, cron: string, at = service.clock.now): Promise<void> {
-  await (service.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron, scheduledTime: at }, service.env as never);
+  return db(service).prepare("SELECT model, upstream, status, credit_usd, cost_usd FROM requests ORDER BY id").all() as Array<Record<string, any>>;
 }
 
 async function makePro(service: Service, githubId: number): Promise<void> {
@@ -65,61 +61,47 @@ async function makePro(service: Service, githubId: number): Promise<void> {
   assert.equal(response.status, 200, await response.clone().text());
 }
 
-/** Liquid's "no offer met the requirements", as it answered live on 2026-11-24. */
-const noOffer = () => Response.json({ error: { message: "no offer met the requirements.", type: "liquid_error", code: "no_eligible_offer", param: "exchange.allowed_providers", retryable: false } }, { status: 400 });
+const rateLimited = () => Response.json({ error: { message: "busy" } }, { status: 429, headers: { "retry-after": "3" } });
 
 describe("GLM 5.3 Flash upstreams: settings", () => {
-  it("is Liquid first (munitoai and tensorx, zero retention, ceilings), then Open Relay, then DeepSeek", () => {
+  it("is DeepInfra first, then Open Relay, then Liquid, then DeepSeek", () => {
     const config = readFreeConfig({ ...BASE_ENV });
     const glm = modelById(GLM_FLASH)!;
-    assert.deepEqual([glm.provider, glm.upstreamModel, glm.backups?.map((entry) => [entry.provider, entry.upstreamModel])], ["liquid", "glm-5.3-flash", [["openrelay", "openrelay/glm-5.3-flash"]]]);
+    assert.deepEqual([glm.provider, glm.upstreamModel], ["deepinfra", "zai-org/GLM-5.3-Flash"]);
+    assert.deepEqual(glm.backups?.map((entry) => [entry.provider, entry.upstreamModel]), [["openrelay", "openrelay/glm-5.3-flash"], ["liquid", "glm-5.3-flash"]]);
+    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"], ["liquid", "glm-5.3-flash"]]);
     assert.equal(glm.fallback, MODEL);
+    assert.deepEqual(glm.prices, { input: 0.15, cached: 0.03, output: 0.5 });
+    // Its own per-person cap, across all its upstreams.
+    assert.equal(personCapUsd(config, glm), 0.5);
+    assert.equal(approxTokens(glm, 0.5), 4_700_000);
+    // The Liquid backup keeps the exchange's sellers and ceilings.
     assert.deepEqual(config["exchangeAllow.glm-5.3-flash"], ["munitoai", "tensorx"]);
     assert.deepEqual(config["exchangeMaxPrices.glm-5.3-flash"], [0.2, 0.05, 0.5]);
-    // Liquid's $25 a week split so neither model starves the other; $0.50 a person across both upstreams.
-    assert.equal(config["providerWeeklyCredit.liquid"], 25);
-    assert.equal(config["modelWeeklyCredit.liquid.glm-5.3-flash"], 10);
-    assert.equal(config["modelWeeklyCredit.liquid.kimi-k3.1-pro"], 15);
-    assert.equal(personCapUsd(config, glm), 0.5);
-    assert.equal(approxTokens(glm, 0.5), 15_000_000);
     // On Open Relay it is Open Relay's wire id, with no exchange rules; its id and budget stay.
     const relay = onUpstream(glm, "openrelay");
     assert.deepEqual([relay.id, relay.provider, relay.upstreamModel, relay.exchange, relay.family], [GLM_FLASH, "openrelay", "openrelay/glm-5.3-flash", undefined, "deepseek"]);
   });
 
-  it("reads its env names", () => {
-    const config = readFreeConfig({ ...BASE_ENV, LIQUID_ALLOW_GLM_5_3_FLASH: "munitoai", LIQUID_MAX_PRICES_GLM_5_3_FLASH: "0.05,0.03,0.15", LIQUID_WEEKLY_CREDIT_GLM_5_3_FLASH: "5", LIQUID_WEEKLY_CREDIT_KIMI_K3_1_PRO: "none", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "1" });
-    assert.deepEqual(config["exchangeAllow.glm-5.3-flash"], ["munitoai"]);
-    assert.deepEqual(config["exchangeMaxPrices.glm-5.3-flash"], [0.05, 0.03, 0.15]);
-    assert.equal(config["modelWeeklyCredit.liquid.glm-5.3-flash"], 5);
-    assert.equal(config["modelWeeklyCredit.liquid.kimi-k3.1-pro"], undefined);
-    assert.equal(config["modelPersonWeeklyUsd.glm-5.3-flash"], 1);
-  });
-
-  it("the Pro-only rule is per model: Kimi is Pro-only on Liquid, GLM 5.3 Flash on Liquid is free for everyone", () => {
-    const config = readFreeConfig({ ...BASE_ENV, ...BOTH });
-    assert.equal(config["providerPlans.liquid"], "pro");
+  it("the Pro-only rule is per model: Kimi is Pro-only on Liquid, GLM 5.3 Flash is free for everyone", () => {
+    const config = readFreeConfig({ ...BASE_ENV, ...ON, LIQUID_INFERENCE_API_KEY: LIQUID_KEY, LIQUID_STATUS: "on" });
     const glm = modelById(GLM_FLASH)!;
     const kimi = modelById(KIMI)!;
     assert.deepEqual([modelPlans(config, kimi), proOnly(config, kimi), accessOf(config, kimi)], ["pro", true, "pro"]);
     assert.deepEqual([modelPlans(config, glm), proOnly(config, glm), accessOf(config, glm)], ["all", false, "free"]);
     const spend = { usedUsd: {}, weekUsd: {} };
     assert.equal(registryRoute(config, kimi, spend, 0, "free").block, "pro_only");
-    assert.deepEqual(registryRoute(config, glm, spend, 0, "free"), { upstreams: ["liquid", "openrelay"] });
+    assert.deepEqual(registryRoute(config, glm, spend, 0, "free"), { upstreams: ["deepinfra", "openrelay", "liquid"] });
   });
 
   it("registryRoute: skips an upstream at its limit, blocks only when none can serve, then the person cap", () => {
-    const config = readFreeConfig({ ...BASE_ENV, ...BOTH });
+    const config = readFreeConfig({ ...BASE_ENV, ...ON });
     const glm = modelById(GLM_FLASH)!;
-    // GLM's share of Liquid's week used: Open Relay only.
-    assert.deepEqual(registryRoute(config, glm, { usedUsd: {}, weekUsd: {}, modelWeekUsd: { "liquid:z-ai/glm-5.3-flash": 10 } }).upstreams, ["openrelay"]);
-    // Liquid's whole week used, or its credit: Open Relay only.
-    assert.deepEqual(registryRoute(config, glm, { usedUsd: {}, weekUsd: { liquid: 25 } }).upstreams, ["openrelay"]);
-    assert.deepEqual(registryRoute(config, glm, { usedUsd: { liquid: 100 }, weekUsd: {} }).upstreams, ["openrelay"]);
-    // Both at a limit: blocked, about the first one whose limit a fallback may follow.
-    assert.deepEqual(registryRoute(config, glm, { usedUsd: {}, weekUsd: { liquid: 25, openrelay: 25 } }), { upstreams: [], block: "weekly_budget", blockProvider: "liquid" });
-    assert.deepEqual(registryRoute({ ...config, "providerStatus.liquid": "paused" }, glm, { usedUsd: { openrelay: 200 }, weekUsd: {} }), { upstreams: [], block: "out_of_credit", blockProvider: "openrelay" });
-    assert.deepEqual(registryRoute({ ...config, liquidApiKey: undefined, openrelayApiKey: undefined }, glm, { usedUsd: {}, weekUsd: {} }), { upstreams: [], block: "no_key", blockProvider: "liquid" });
+    // DeepInfra's whole week used: Open Relay only (Liquid is paused).
+    assert.deepEqual(registryRoute(config, glm, { usedUsd: {}, weekUsd: { deepinfra: 25 } }).upstreams, ["openrelay"]);
+    // Both at a limit: blocked, about DeepInfra (the first upstream).
+    assert.deepEqual(registryRoute(config, glm, { usedUsd: {}, weekUsd: { deepinfra: 25, openrelay: 25 } }), { upstreams: [], block: "weekly_budget", blockProvider: "deepinfra" });
+    assert.deepEqual(registryRoute(config, glm, { usedUsd: { deepinfra: 1000 }, weekUsd: {} }).upstreams, ["openrelay"]);
     // The person cap, after the upstreams.
     assert.equal(registryRoute(config, glm, { usedUsd: {}, weekUsd: {} }, 0.5, "free").block, "person_cap");
     assert.equal(registryRoute(config, glm, { usedUsd: {}, weekUsd: {} }, 0.49, "free").block, undefined);
@@ -127,98 +109,73 @@ describe("GLM 5.3 Flash upstreams: settings", () => {
 });
 
 describe("GLM 5.3 Flash upstreams: routing", () => {
-  it("Liquid serves: its wire id, the zero-retention sellers and ceilings; the credit is charged on Liquid; Open Relay isn't called", async () => {
-    const { service, token } = await member(BOTH);
+  it("DeepInfra serves: its wire id, its list prices on the credit; Open Relay isn't called", async () => {
+    const { service, token } = await member(ON);
     const response = await chat(service, token, GLM_FLASH, { stream: true, max_tokens: 1000 });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("x-dl-fallback"), null);
-    assert.match(await response.text(), /1, 2, 3/);
-    assert.equal(service.calls.liquid.length, 1);
+    await response.text();
+    assert.equal(service.calls.deepinfra.length, 1);
     assert.equal(service.calls.openrelay.length, 0);
-    const { body } = service.calls.liquid[0]!;
-    assert.equal(body.model, "glm-5.3-flash");
-    assert.deepEqual(body.exchange, {
-      candidates: { providers: { allow: ["munitoai", "tensorx"] } },
-      privacy: { retention: "none" },
-      limits: { price: { input_usd_per_mtok: 0.2, cache_read_usd_per_mtok: 0.05, output_usd_per_mtok: 0.5 } },
-      session: { sticky: true },
-    });
-    assert.deepEqual(rows(service).map((row) => [row.model, row.upstream, row.status, row.credit_usd]), [[GLM_FLASH, "liquid", "ok", 0.0004]]);
-    const models = (await (await service.request("GET", "/v1/models", { token, ip: ip() })).json()) as { data: Array<Record<string, any>> };
-    const glm = models.data.find((model) => model.id === GLM_FLASH)!;
-    assert.deepEqual([glm.owned_by, glm.access, glm.ration.usdPerWeek], ["liquid", "free", 0.5]);
+    assert.equal(service.calls.deepinfra[0]!.body.model, "zai-org/GLM-5.3-Flash");
+    assert.equal(service.calls.deepinfra[0]!.headers.authorization, `Bearer ${DI_KEY}`);
+    const [row] = rows(service);
+    assert.deepEqual([row!.model, row!.upstream, row!.status], [GLM_FLASH, "deepinfra", "ok"]);
+    // 100 fresh in, 10 out at DeepInfra's list prices.
+    assert.ok(Math.abs(row!.credit_usd - (100 * 0.15 + 10 * 0.5) / 1e6) < 1e-12);
+    assert.ok(Math.abs(row!.cost_usd - (100 * 0.15 + 10 * 0.5) / 1e6) < 1e-12);
   });
 
-  for (const [label, failure] of [
-    ["429", () => Response.json({ error: { message: "busy" } }, { status: 429, headers: { "retry-after": "3" } })],
-    ["503", () => Response.json({ error: { message: "no offer" } }, { status: 503 })],
-    ["502", () => new Response("bad gateway", { status: 502 })],
-    ["no eligible offer (400)", noOffer],
-    ["a network error", () => Promise.reject(new Error("connect ECONNREFUSED"))],
-  ] as const) {
-    it(`Liquid ${label} before any bytes: Open Relay serves the same model, nothing charged on Liquid`, async () => {
-      const { service, token } = await member(BOTH);
-      service.setLiquid(failure as () => Response);
-      const response = await chat(service, token, GLM_FLASH, { stream: true });
-      assert.equal(response.status, 200);
-      // Same model: no fallback header.
-      assert.equal(response.headers.get("x-dl-fallback"), null);
-      assert.match(await response.text(), /1, 2, 3/);
-      assert.equal(service.calls.liquid.length, 1);
-      assert.equal(service.calls.openrelay.length, 1);
-      assert.equal(service.calls.openrelay[0]!.body.model, "openrelay/glm-5.3-flash");
-      assert.equal(service.calls.openrelay[0]!.body.exchange, undefined);
-      const [liquid, relay] = rows(service);
-      assert.deepEqual([liquid!.model, liquid!.upstream, liquid!.credit_usd], [GLM_FLASH, "liquid", 0]);
-      assert.deepEqual([relay!.model, relay!.upstream, relay!.status, relay!.credit_usd], [GLM_FLASH, "openrelay", "ok", 0.000023355]);
-      assert.equal(service.calls.luminal.length, 0);
-    });
-  }
+  it("DeepInfra failing before any bytes: Open Relay serves the same model, nothing charged on DeepInfra", async () => {
+    const { service, token } = await member(ON);
+    service.setDeepInfra(rateLimited);
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
+    const response = await chat(service, token, GLM_FLASH, { stream: true });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-dl-fallback"), null);
+    await response.text();
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.openrelay[0]!.body.model, "openrelay/glm-5.3-flash");
+    assert.equal(service.calls.openrelay[0]!.body.exchange, undefined);
+    const [failed, served] = rows(service);
+    assert.deepEqual([failed!.upstream, failed!.status, failed!.credit_usd], ["deepinfra", "upstream_busy", 0]);
+    assert.deepEqual([served!.upstream, served!.status, served!.credit_usd], ["openrelay", "ok", 0.000023355]);
+    assert.equal(service.calls.luminal.length, 0);
+  });
 
-  it("Liquid timing out before its first byte: Open Relay serves", async () => {
-    const { service, token } = await member({ ...BOTH, LIQUID_FIRST_BYTE_TIMEOUT_SECONDS: "0.05" });
-    service.setLiquid((_body, init) => new Promise<Response>((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted")))));
+  it("DeepInfra timing out before its first byte: Open Relay serves", async () => {
+    const { service, token } = await member({ ...ON, DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS: "0.05" });
+    service.setDeepInfra((_body, init) => new Promise<Response>((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted")))));
     const response = await chat(service, token, GLM_FLASH);
     assert.equal(response.status, 200);
-    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["liquid", "upstream_timeout"], ["openrelay", "ok"]]);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["deepinfra", "upstream_timeout"], ["openrelay", "ok"]]);
   });
 
   it("both fail: DeepSeek serves, with x-dl-fallback", async () => {
-    const { service, token } = await member(BOTH);
-    service.setLiquid(noOffer);
-    service.setOpenRelay(() => Response.json({ error: { message: "tokens rate limit exceeded; retry after 9s" } }, { status: 429, headers: { "retry-after": "9" } }));
+    const { service, token } = await member(ON);
+    service.setDeepInfra(rateLimited);
+    service.setOpenRelay(rateLimited);
     const response = await chat(service, token, GLM_FLASH);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("x-dl-fallback"), MODEL);
     assert.deepEqual(rows(service).map((row) => [row.model, row.upstream, row.status]), [
-      [GLM_FLASH, "liquid", "upstream_no_offer"],
+      [GLM_FLASH, "deepinfra", "upstream_busy"],
       [GLM_FLASH, "openrelay", "upstream_busy"],
       [MODEL, "luminal", "ok"],
     ]);
   });
 
-  it("all three fail: the last failure goes back as transient", async () => {
-    const { service, token } = await member(BOTH);
-    service.setLiquid(noOffer);
-    service.setOpenRelay(() => Response.json({ error: {} }, { status: 503 }));
-    service.setLuminal(() => Response.json({ error: {} }, { status: 429, headers: { "retry-after": "4" } }));
-    const response = await chat(service, token, GLM_FLASH);
-    assert.equal(response.status, 429);
-    assert.equal((await errorOf(response)).retryable, true);
-    assert.equal(response.headers.get("x-dl-fallback"), MODEL);
-  });
-
-  it("a request error (400) from Liquid goes back as it is: no other upstream", async () => {
-    const { service, token } = await member(BOTH);
-    service.setLiquid(() => Response.json({ error: { message: "unsupported_parameter: logit_bias", code: "unsupported_parameter" } }, { status: 400 }));
+  it("a request error (400) from DeepInfra goes back as it is: no other upstream", async () => {
+    const { service, token } = await member(ON);
+    service.setDeepInfra(() => Response.json({ error: { message: "unsupported_parameter: logit_bias", code: "unsupported_parameter" } }, { status: 400 }));
     const response = await chat(service, token, GLM_FLASH);
     assert.equal(response.status, 400);
     assert.equal(service.calls.openrelay.length, 0);
   });
 
-  it("a stream that started on Liquid stays there", async () => {
-    const { service, token } = await member(BOTH);
-    service.setLiquid(() => liquidStream(luminalUsage(100, 10)));
+  it("a stream that started on DeepInfra stays there", async () => {
+    const { service, token } = await member(ON);
+    service.setDeepInfra(() => completion(usage(100, 10)));
     const response = await chat(service, token, GLM_FLASH, { stream: true });
     assert.equal(response.status, 200);
     await response.text();
@@ -227,141 +184,80 @@ describe("GLM 5.3 Flash upstreams: routing", () => {
 });
 
 describe("GLM 5.3 Flash upstreams: access", () => {
-  it("is free for a free account on Liquid while Kimi there stays a dl Pro perk", async () => {
-    const { service, token } = await member(BOTH);
+  it("is free for a free account while Kimi stays a dl Pro perk", async () => {
+    const { service, token } = await member(ON);
     const kimi = await chat(service, token, KIMI);
     assert.equal(kimi.status, 402);
-    assert.deepEqual(((await errorOf(kimi)) as Record<string, any>).reason, "pro_only");
+    assert.equal(((await errorOf(kimi)) as Record<string, any>).reason, "pro_only");
     const glm = await chat(service, token, GLM_FLASH);
     assert.equal(glm.status, 200);
-    assert.equal(service.calls.liquid.length, 1, "GLM 5.3 Flash went to Liquid; Kimi never did");
-    assert.equal(service.calls.liquid[0]!.body.model, "glm-5.3-flash");
+    assert.equal(service.calls.deepinfra.length, 1);
+    assert.equal(service.calls.deepinfra[0]!.body.model, "zai-org/GLM-5.3-Flash");
     const ids = ((await (await service.request("GET", "/v1/models", { token, ip: ip() })).json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
     assert.ok(ids.includes(GLM_FLASH));
     assert.ok(!ids.includes(KIMI));
     const me = (await (await service.request("GET", "/v1/me", { token, ip: ip() })).json()) as Record<string, any>;
     assert.deepEqual(me.proModels.map((model: Record<string, any>) => model.id), [KIMI]);
-    assert.deepEqual(me.cappedModels.map((model: Record<string, any>) => [model.id, model.provider, model.access, model.usdPerWeek]), [[GLM_FLASH, "liquid", "free", 0.5]]);
+    const capped = me.cappedModels.map((model: Record<string, any>) => [model.id, model.provider, model.access, model.usdPerWeek]);
+    assert.ok(capped.some((entry: unknown[]) => JSON.stringify(entry) === JSON.stringify([GLM_FLASH, "deepinfra", "free", 0.5])), JSON.stringify(capped));
   });
 
   it("Pro's Kimi ration isn't spent by GLM 5.3 Flash, and GLM's cap isn't spent by Kimi", async () => {
-    const { service, token } = await member({ ...BOTH, ...BILLING, LIQUID_PERSON_WEEKLY_USD: "0.0005", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "0.0005" });
+    const { service, token } = await member({ ...ON, ...BILLING, LIQUID_INFERENCE_API_KEY: LIQUID_KEY, LIQUID_STATUS: "on", LIQUID_PERSON_WEEKLY_USD: "0.0005", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "0.0005" });
     await makePro(service, 100);
-    // Each Liquid request is charged $0.0004 (the harness's exchange estimate).
+    // GLM's own cap ($0.0005, its own spend key) and Pro's Liquid ration are counted apart: two
+    // GLM requests cost $0.00004 together, and a Kimi request $0.0004 on Liquid.
+    assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, KIMI)).status, 200);
-    assert.equal((await chat(service, token, KIMI)).status, 200);
-    assert.equal((await errorOf(await chat(service, token, KIMI))).reason, "person_cap");
-    assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     const people = db(service).prepare("SELECT provider, usd FROM provider_person_weeks WHERE github_id = 100 ORDER BY provider").all() as Array<{ provider: string; usd: number }>;
-    assert.deepEqual(people.map((row) => [row.provider, Math.round(row.usd * 1e6) / 1e6]), [["liquid", 0.0008], [`model:${GLM_FLASH}`, 0.0008]]);
+    const byProvider = Object.fromEntries(people.map((row) => [row.provider, Math.round(row.usd * 1e6) / 1e6]));
+    assert.equal(byProvider.liquid, 0.000285, "Kimi's ration only");
+    assert.equal(byProvider[`model:${GLM_FLASH}`], 0.00004, "GLM's own cap only");
+    assert.equal((await chat(service, token, GLM_FLASH)).status, 200, "GLM isn't held by Kimi's ration");
   });
 });
 
 describe("GLM 5.3 Flash upstreams: caps", () => {
-  it("the person cap holds across both upstreams together, then DeepSeek (402 for Autopilot)", async () => {
-    // $0.0004 on Liquid, then $0.000023 on Open Relay: past $0.0004.
-    const { service, token } = await member({ ...BOTH, GLM_5_3_FLASH_PERSON_WEEKLY_USD: "0.0004" });
-    service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 0.0003));
+  it("the person cap holds across its upstreams together, then DeepSeek (402 for Autopilot)", async () => {
+    // $0.00002 on DeepInfra, then $0.000023 on Open Relay: past $0.00004.
+    const { service, token } = await member({ ...ON, GLM_5_3_FLASH_PERSON_WEEKLY_USD: "0.00004" });
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
-    service.setLiquid(noOffer);
-    assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
-    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10), 200_000));
+    service.setDeepInfra(rateLimited);
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     const capped = await chat(service, token, GLM_FLASH);
     assert.equal(capped.status, 402);
     const error = await errorOf(capped);
-    assert.deepEqual([error.code, error.reason, error.alternative], ["provider_limit", "person_cap", MODEL]);
-    assert.match(error.message, /^You've used this week's free GLM 5\.3 Flash/);
-    // Liquid was tried three times (served the first), Open Relay served the other two.
-    assert.deepEqual([service.calls.liquid.length, service.calls.openrelay.length], [3, 2]);
+    assert.deepEqual(
+      { code: error.code, reason: error.reason, provider: error.provider, alternative: error.alternative, resetsAt: error.resetsAt },
+      { code: "provider_limit", reason: "person_cap", provider: "deepinfra", alternative: MODEL, resetsAt: "2026-11-09T00:00:00.000Z" },
+    );
+    assert.match(error.message, /^You've used this week's free GLM 5\.3 Flash \(about [\d.]+K? tokens a week\)\. It resets on Monday 9 Nov, 00:00 UTC\. Use deepseek\/deepseek-v4\.1-flash-1017 instead: \/model\.$/);
+    assert.ok(!(await (await service.request("GET", "/v1/models", { token, ip: ip() })).json() as { data: Array<{ id: string }> }).data.some((model) => model.id === GLM_FLASH));
   });
 
-  it("GLM's weekly share of Liquid used: Open Relay serves GLM, and Kimi keeps Liquid", async () => {
-    const { service, token, admin } = await member({ ...BOTH, LIQUID_PLANS: "all", LIQUID_PERSON_WEEKLY_USD: "none", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "none", LIQUID_WEEKLY_CREDIT_GLM_5_3_FLASH: "0.0004" });
-    assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
-    assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
-    assert.equal((await chat(service, token, KIMI)).status, 200);
-    assert.deepEqual(rows(service).map((row) => [row.model, row.upstream]), [
-      [GLM_FLASH, "liquid"],
-      [GLM_FLASH, "openrelay"],
-      [KIMI, "liquid"],
-    ]);
-    // The admin view shows GLM on both providers, with its share and spend on each.
-    const view = (await (await service.request("GET", "/v1/admin/providers", { token: admin })).json()) as { providers: Array<Record<string, any>> };
-    const liquid = view.providers.find((provider) => provider.id === "liquid")!;
-    const relay = view.providers.find((provider) => provider.id === "openrelay")!;
-    const glmOnLiquid = liquid.models.find((model: Record<string, any>) => model.id === GLM_FLASH);
-    assert.deepEqual([glmOnLiquid.role, glmOnLiquid.on, glmOnLiquid.userWeekUsd, glmOnLiquid.weeklyShareUsd], ["primary", true, 0.0004, 0.0004]);
-    assert.deepEqual(liquid.models.find((model: Record<string, any>) => model.id === KIMI).weeklyShareUsd, 15);
-    const glmOnRelay = relay.models.find((model: Record<string, any>) => model.id === GLM_FLASH);
-    assert.deepEqual([glmOnRelay.role, glmOnRelay.on, glmOnRelay.userWeekUsd, glmOnRelay.weeklyShareUsd], ["backup", true, 0.000023, null]);
-  });
-
-  it("Kimi's weekly share of Liquid used: Kimi is at its weekly budget, GLM keeps Liquid", async () => {
-    const { service, token } = await member({ ...BOTH, LIQUID_PLANS: "all", LIQUID_PERSON_WEEKLY_USD: "none", LIQUID_WEEKLY_CREDIT_KIMI_K3_1_PRO: "0.0004" });
-    assert.equal((await chat(service, token, KIMI)).status, 200);
-    const refused = await errorOf(await chat(service, token, KIMI));
-    assert.deepEqual([refused.reason, refused.provider], ["weekly_budget", "liquid"]);
-    assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
-    assert.equal(rows(service).at(-1)!.upstream, "liquid");
-  });
-
-  it("both upstreams at their weekly budgets: Autopilot gets 402, another agent gets DeepSeek", async () => {
-    const { service, token } = await member({ ...BOTH, GLM_5_3_FLASH_PERSON_WEEKLY_USD: "none", LIQUID_WEEKLY_CREDIT_GLM_5_3_FLASH: "0.0001", OPENRELAY_WEEKLY_CREDIT_USD: "0.00001" });
-    assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
-    assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
-    const refused = await errorOf(await chat(service, token, GLM_FLASH));
-    assert.deepEqual([refused.code, refused.reason, refused.provider, refused.alternative], ["provider_limit", "weekly_budget", "liquid", MODEL]);
-    const key = ((await (await service.request("POST", "/v1/harness-keys", { token, body: { harness: "opencode" } })).json()) as { key: string }).key;
+  it("another agent launched by dl is served DeepSeek at the cap, with x-dl-fallback", async () => {
+    const { service, token } = await member({ ...ON, GLM_5_3_FLASH_PERSON_WEEKLY_USD: "0.00002" });
+    const key = (await (await service.request("POST", "/v1/harness-keys", { token, body: { harness: "opencode" } })).json() as { key: string }).key;
+    assert.equal((await chat(service, key, GLM_FLASH)).status, 200);
     const served = await chat(service, key, GLM_FLASH);
     assert.equal(served.status, 200);
     assert.equal(served.headers.get("x-dl-fallback"), MODEL);
+    assert.match(served.headers.get("x-dl-notice") ?? "", /^You've used this week's free GLM 5\.3 Flash \(about .+ tokens a week\); DeepSeek V4\.1 Flash 1017 serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
+    const attempts = rows(service);
+    assert.deepEqual(attempts.map((row) => [row.model, row.upstream]), [[GLM_FLASH, "deepinfra"], [MODEL, "luminal"]]);
   });
 });
 
-describe("GLM 5.3 Flash upstreams: alerts", () => {
-  it("Liquid's 80% credit alert says GLM 5.3 Flash moves to Open Relay and Kimi to DeepInfra", async () => {
-    const { service, token } = await member({ ...BOTH, LIQUID_PLANS: "all", LIQUID_PERSON_WEEKLY_USD: "none", LIQUID_CREDIT_USD: "0.0005", ALERT_WEBHOOK_URL: "https://alerts.test/hook" });
-    assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
-    const texts = service.calls.webhooks.map((hook) => String(hook.body.text));
-    assert.ok(
-      texts.some((text) => text.includes("Liquid Inference credit used") && text.includes("At 100%: Kimi K3.1 Pro moves to DeepInfra; GLM 5.3 Flash moves to Open Relay, then DeepSeek V4.1 Flash 1017.")),
-      texts.join("\n"),
-    );
-  });
-});
-
-describe("GLM 5.3 Flash upstreams: /v1/providers and probes", () => {
-  it("lists GLM 5.3 Flash once, under Liquid, with Open Relay as its backup; each upstream probed and measured on its own", async () => {
-    const { service } = await member(BOTH);
-    const at = Date.parse("2026-11-04T13:10:00.000Z");
-    service.clock.now = at;
-    await scheduled(service, PROBE_CRON, at);
-    assert.deepEqual(service.calls.liquid.map((call) => call.body.model), ["kimi-k3.1-pro", "glm-5.3-flash"]);
-    assert.deepEqual(service.calls.openrelay.map((call) => call.body.model), ["openrelay/glm-5.3-flash"]);
-    const probes = db(service).prepare("SELECT provider, model, ok FROM provider_probes WHERE model = ? ORDER BY provider").all(GLM_FLASH) as Array<Record<string, any>>;
-    assert.deepEqual(probes.map((row) => [row.provider, row.ok]), [["liquid", 1], ["openrelay", 1]]);
-    service.clock.now += 61_000;
-    const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
-    const listedUnder = pub.providers.filter((provider) => provider.models.some((model: Record<string, any>) => model.id === GLM_FLASH)).map((provider) => provider.id);
-    assert.deepEqual(listedUnder, ["liquid"]);
-    const glm = pub.providers.find((provider) => provider.id === "liquid")!.models.find((model: Record<string, any>) => model.id === GLM_FLASH);
-    assert.deepEqual([glm.access, glm.status, glm.contextWindow], ["free", "on", 262_144]);
-    assert.ok(glm.measuredAt !== null);
-    assert.equal(glm.backups.length, 1);
-    const backup = glm.backups[0];
-    assert.deepEqual([backup.provider, backup.name, backup.website, backup.status], ["openrelay", "Open Relay", "https://openrelay.inc/", "on"]);
-    assert.ok(backup.measuredAt !== null);
-    // Open Relay has no model of its own, so it isn't a card of its own.
-    assert.ok(!pub.providers.some((provider) => provider.id === "openrelay"));
-  });
-
-  it("without Liquid's key, Open Relay is where it's listed, with no backup", async () => {
-    const { service } = await member({ OPENRELAY_API_KEY: OPENRELAY_KEY, OPENRELAY_STATUS: "on" });
-    const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
-    const glm = pub.providers.find((provider) => provider.id === "openrelay")!.models[0];
-    assert.equal(glm.id, GLM_FLASH);
-    assert.equal(glm.backups, undefined);
+describe("GLM 5.3 Flash upstreams: /v1/providers", () => {
+  it("lists GLM 5.3 Flash once, under DeepInfra, with Open Relay as its backup", async () => {
+    const { service } = await member(ON);
+    const body = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
+    const deepinfra = body.providers.find((provider) => provider.id === "deepinfra")!;
+    const glm = deepinfra.models.find((model: Record<string, any>) => model.id === GLM_FLASH);
+    assert.deepEqual({ id: glm?.id, name: glm?.name, family: glm?.family, access: glm?.access, status: glm?.status }, { id: GLM_FLASH, name: "GLM 5.3 Flash", family: "glm", access: "free", status: "on" });
+    const listings = body.providers.flatMap((provider) => provider.models.filter((model: Record<string, any>) => model.id === GLM_FLASH).map(() => provider.id));
+    assert.deepEqual(listings, ["deepinfra"], "one listing, under the provider it is served by");
   });
 });

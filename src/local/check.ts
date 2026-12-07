@@ -129,8 +129,7 @@ export function localCapacity(docker: Pick<DockerFacts, "memoryMb" | "cpus">): n
 export function localUnsupported(platform: NodeJS.Platform): string | undefined {
   if (supportedPlatform(platform)) return undefined;
   if (platform === "win32") {
-    return "Running on this computer isn't supported on Windows yet; connect a server instead (dl setup, then \"On my own server\"). "
-      + "Inside WSL 2, dl runs as on Linux (it needs systemd and Docker there).";
+    return "Running agents on this computer works on macOS and Linux. On Windows, dl still sets up Claude Code, OpenCode, Codex, Pi, T3 and Grok — run dl claude (or dl opencode, dl codex). To host agents on Windows, use WSL 2 with systemd and Docker.";
   }
   return `Running agents on this computer works on macOS and Linux, not ${platform}. Connect a server instead: dl setup, then "On my own server".`;
 }

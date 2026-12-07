@@ -272,6 +272,13 @@ export interface ReserveMeter {
   limit: number;
   /** Cached-token weight, for the in-flight estimate. */
   cachedTokenWeight: number;
+  /**
+   * The plan's one weekly budget (plans.ts, ENG-281): counted units, and each budget model's rate
+   * in them. DeepSeek, Hy4 and GLM spend from it, so the per-model meters above can't be drawn
+   * one after another in the same week; a model without a rate (Kimi K3.1, ENG-310) ignores it.
+   * Left out for a trial, the bonus, or the Fast line.
+   */
+  budget?: { units: number; rates: Readonly<Record<string, number>> };
 }
 
 /** An account's plan state (plans.ts): its tier, since when it pays, and the fallback setting. */
@@ -718,7 +725,17 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const used = meter.kind === "bonus" ? bonusUsdThisWeek(sql, input.now) : meter.kind === "trial" ? (readAccountTrial(sql, input.now)?.counted ?? Number.MAX_SAFE_INTEGER) : countedThisWeek(sql, meter.model, input.now);
     const inFlight = meter.kind === "bonus" ? flight.usd : flight.counted;
     const own = meter.kind === "bonus" ? cost : expectedCounted(input.promptEstimate, share ?? PLAN_CACHED_SHARE, meter.cachedTokenWeight);
-    const fits = used < meter.limit && (flight.count === 0 || used + inFlight + own <= meter.limit);
+    // The plan's one weekly budget (ENG-281): everything this person drew this week, at each
+    // model's rate, against one cap. Nothing in flight on the model: it goes through while any
+    // of the budget is left (the one-request overshoot the per-model caps also allow); else only
+    // when its own draw still fits. Only the models with a rate spend it: Kimi K3.1 is outside
+    // the budget (ENG-310), so a Kimi reservation is held to its own meter alone and never
+    // reserves against, or is refused by, the budget.
+    const budget = meter.budget !== undefined && Object.hasOwn(meter.budget.rates, meter.model) ? meter.budget : undefined;
+    const drawn = budget === undefined ? 0 : Object.entries(budget.rates).reduce((sum, [budgetModel, rate]) => sum + countedThisWeek(sql, budgetModel, input.now) * rate, 0);
+    const ownDrawn = own * (budget?.rates[meter.model] ?? 1);
+    const budgetFits = budget === undefined || (flight.count === 0 ? drawn < budget.units : drawn + ownDrawn <= budget.units);
+    const fits = used < meter.limit && (flight.count === 0 || used + inFlight + own <= meter.limit) && budgetFits;
     const expiresAt = input.now + RESERVATION_TTL_MS;
     if (!fits) {
       // The plan's meter is full (the Free plan's week, a paid plan's model). An admin's token

@@ -40,6 +40,11 @@ describe("runtime settings (units)", () => {
       globalTotalUsdCap: 7000,
       maxActiveUsers: 50,
       openAdmission: false,
+      planBudgetOn: true,
+      "planBudget.starter": 66_666_667,
+      "planBudget.plus": 300_000_000,
+      "planBudget.max": 1_000_000_000,
+      planStackedUntil: {},
       requireGithubActivity: true,
       fullMinAccountAgeDays: 90,
       fullMinPublicRepos: 3,
@@ -79,7 +84,7 @@ describe("runtime settings (units)", () => {
       openaiFirstByteTimeoutSeconds: 30,
       luminalCreditUsd: 2000,
       luminalWeeklyCreditUsd: 250,
-      luminalFirstByteTimeoutSeconds: 30,
+      luminalFirstByteTimeoutSeconds: 12,
       "providerStatus.liquid": "paused",
       "providerCredit.liquid": 100,
       "providerWeeklyCredit.liquid": 25,
@@ -112,7 +117,7 @@ describe("runtime settings (units)", () => {
       "providerPersonWeeklyUsd.deepinfra": 0.5,
       "providerOptIn.deepinfra": false,
       "providerPlans.deepinfra": "all",
-      "providerModels.deepinfra": ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro"],
+      "providerModels.deepinfra": ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "tencent/hy4-flash"],
       "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": null,
       "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": null,
       "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 0,
@@ -164,17 +169,31 @@ describe("runtime settings (units)", () => {
       refundWindowHours: 24,
       checkoutTermsConsent: true,
       "planTokens.starter.deepseek": 62_000_000,
-      "planTokens.plus.deepseek": 150_000_000,
+      "planTokens.starter.hy4": 100_000_000,
+      "planTokens.starter.glm": 20_000_000,
+      "planTokens.plus.deepseek": 300_000_000,
       "planTokens.plus.kimi": 1_500_000,
-      "planTokens.max.deepseek": 450_000_000,
+      "planTokens.plus.hy4": 450_000_000,
+      "planTokens.plus.glm": 90_000_000,
+      "planTokens.max.deepseek": 1_000_000_000,
       "planTokens.max.kimi": 4_000_000,
+      "planTokens.max.hy4": 1_500_000_000,
+      "planTokens.max.glm": 300_000_000,
+      "planTokens.fast20.deepseek": 40_000_000,
+      "planTokens.fast60.deepseek": 120_000_000,
+      "planTokens.fast129.deepseek": 260_000_000,
+      "planTokens.fast500.deepseek": 1_000_000_000,
       freeEndsAt: Date.UTC(2026, 11, 8),
       freeForever: [],
       freePlan: "off",
       freePlanMinAccountAgeDays: 90,
       freePlanAllowlist: [],
       freePlanDeviceSignIn: false,
+      pilotSignup: false,
+      pilotEmails: [],
       freePlanWeeklyRealTokens: 10_000_000,
+      "freePlanTokens.hy4": 16_000_000,
+      "freePlanTokens.glm": 3_000_000,
       freePlanWeeklyUsdCap: 150,
       autoTopupOn: false,
       autoTopupRealTokens: 50_000_000,
@@ -184,7 +203,7 @@ describe("runtime settings (units)", () => {
       promoStartsAt: Date.UTC(2026, 10, 27),
       promoEndsAt: Date.UTC(2026, 11, 13, 7, 59, 59),
       promoPercentOff: 50,
-      promoLabel: "first month, ends Sat 12 Dec PT",
+      promoLabel: "first month on Standard plans, ends Sat 12 Dec PT",
       cardTrial: true,
       cardTrialTokens: 20_000_000,
       cardTrialDays: 30,
@@ -210,6 +229,38 @@ describe("runtime settings (units)", () => {
       "providerCredit.luminal": 2000,
       "providerWeeklyCredit.luminal": 250,
     });
+  });
+
+  it("parses planStackedUntil: numeric account ids to a moment, refusing bad keys and dates", () => {
+    assert.deepEqual(parseSettingsUpdate({ planStackedUntil: { "1158749342438678": "2027-01-05T19:33:00Z" } }), {
+      changes: [{ key: "planStackedUntil", value: { "1158749342438678": Date.parse("2027-01-05T19:33:00Z") } }],
+    });
+    // Unix ms is accepted too, and normalized to a number.
+    assert.deepEqual(parseSettingsUpdate({ planStackedUntil: { "100": 1_800_000_000_000 } }), {
+      changes: [{ key: "planStackedUntil", value: { "100": 1_800_000_000_000 } }],
+    });
+    for (const bad of [
+      { planStackedUntil: { acct_1158749342438678: "2027-01-05T19:33:00Z" } },
+      { planStackedUntil: { abc: "2027-01-05T19:33:00Z" } },
+      { planStackedUntil: { "1158749342438678": "not a date" } },
+      { planStackedUntil: { "1158749342438678": "none" } },
+      { planStackedUntil: [] },
+      { planStackedUntil: "2027-01-05T19:33:00Z" },
+    ]) {
+      assert.ok("error" in parseSettingsUpdate(bad), JSON.stringify(bad));
+    }
+  });
+
+  it("shows planStackedUntil in the settings view and applies it over env", () => {
+    const config = readFreeConfig(BASE_ENV);
+    const until = Date.parse("2027-01-05T19:33:00Z");
+    const next = applyOverrides(config, { planStackedUntil: { "1158749342438678": until } });
+    assert.deepEqual(next.planStackedUntil, { "1158749342438678": until });
+    assert.deepEqual(settingsView(next).planStackedUntil, { "1158749342438678": until });
+    // The view is a copy: changing it doesn't change the config.
+    const view = settingsView(next).planStackedUntil as Record<string, number>;
+    view["999"] = 1;
+    assert.deepEqual(next.planStackedUntil, { "1158749342438678": until });
   });
 
   it("ignores stored overrides that no longer validate", () => {

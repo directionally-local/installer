@@ -232,8 +232,10 @@ describe("GPT-6 through OpenAI's Responses API", () => {
     service.setOpenAI(() => openaiResponse(responsesUsage(1_000_000, 1_000_000, 500_000, 400_000)));
     assert.equal((await chat(service, token, { model: "gpt-6-luna" })).status, 200);
     const csv = await (await service.request("GET", "/admin/dashboard/upstreams.csv", { token: adminToken })).text();
-    const today = csv.split("\n").find((line) => line.startsWith("today,openai,"))!.split(",");
-    assert.equal(Number(today[8]), 0.555, "credit_usd for openai today");
+    const lines = csv.trim().split("\n").map((line) => line.split(","));
+    const creditUsd = lines[0]!.indexOf("credit_usd");
+    const today = lines.find((line) => line[0] === "today" && line[1] === "openai")!;
+    assert.equal(Number(today[creditUsd]), 0.555, "credit_usd for openai today");
   });
 
   it("maps an incomplete response (output cap) to finish_reason length, streamed or not", async () => {

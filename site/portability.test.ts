@@ -2,12 +2,13 @@ import { readFile } from "node:fs/promises";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { INSTALL_SCRIPT } from "./install-script.js";
+import { INSTALL_SCRIPT_PS1 } from "./install-script-ps1.js";
 
 const site = new URL("./", import.meta.url);
 const read = (name: string) => readFile(new URL(name, site), "utf8");
 
 const CODE_FILES = ["index.ts", "handler.ts"];
-const SOURCE_FILES = [...CODE_FILES, "install-script.ts"];
+const SOURCE_FILES = [...CODE_FILES, "install-script.ts", "install-script-ps1.ts"];
 
 // Top-level keys celld accepts in wrangler.json/jsonc. Anything else, including
 // routes and workers_dev, stops a Serverless Objects deployment.
@@ -103,5 +104,10 @@ describe("site/ portability", () => {
   it("serves the checked-in install script, not a stale copy", async () => {
     const script = await readFile(new URL("../install.sh", import.meta.url), "utf8");
     assert.equal(INSTALL_SCRIPT, script);
+  });
+
+  it("serves the checked-in PowerShell script, not a stale copy", async () => {
+    const powershell = await readFile(new URL("../install.ps1", import.meta.url), "utf8");
+    assert.equal(INSTALL_SCRIPT_PS1, powershell);
   });
 });

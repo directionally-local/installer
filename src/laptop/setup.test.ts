@@ -466,7 +466,7 @@ describe("dl setup on a laptop", () => {
     assert.equal(called, false);
     assert.ok(!run.prompter.asked.some((question) => question.includes("Where")), "no choice with one real option");
     const info = run.ui.events.find((event) => event.startsWith("line info On this computer"));
-    assert.match(info ?? "", /isn't supported on Windows yet; connect a server instead[\s\S]*WSL 2/);
+    assert.match(info ?? "", /works on macOS and Linux[\s\S]*dl claude[\s\S]*WSL 2/);
     assert.ok(run.ui.events.includes("answered Where | On my own server"));
   });
 

@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, createService, luminalUsage, MODEL, type Service } from "./harness.js";
+import { DL, emailSignIn } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { modelById } from "../src/models.js";
 import { firstChoiceFor, firstChoiceUpstreams, providerAllowlist, providerSettings } from "../src/providers.js";
@@ -131,6 +132,25 @@ describe("Fireworks pilot: routing", () => {
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.fireworks.length, 1);
     assert.deepEqual(rows(service).map((row) => row.upstream), ["luminal", "fireworks"]);
+  });
+
+  it("serves a pilot (account-numbered) account added to the allowlist", async () => {
+    const service = await createService(
+      { OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", FIREWORKS_API_KEY: KEY, FREE_PLAN: "on", PILOT_SIGNUP: "1", PILOT_EMAILS: "pilot@example.com" },
+      { userEmail: true },
+    );
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const signed = await emailSignIn(service, "pilot@example.com");
+    const account = Number.parseInt(signed.account.accountId.slice(5), 36);
+    assert.ok(account >= 2 ** 50, "the pilot account is a dl.new account number");
+    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerAllowlist.fireworks": [account] } });
+    assert.equal(set.status, 200, await set.clone().text());
+    const made = await service.request("POST", "/web/api-keys", { token: signed.token, body: { name: "pilot" }, headers: DL });
+    assert.equal(made.status, 201, await made.clone().text());
+    const key = ((await made.json()) as { key: string }).key;
+    assert.equal((await chat(service, key, MODEL)).status, 200);
+    assert.equal(service.calls.fireworks.length, 1);
+    assert.deepEqual(rows(service).map((row) => row.upstream), ["fireworks"]);
   });
 });
 

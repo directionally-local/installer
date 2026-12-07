@@ -1,6 +1,7 @@
-import { chmod, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { chmodQuietly } from "../system.js";
 import type { DlKey } from "./dl-key.js";
 
 /**
@@ -104,7 +105,7 @@ export async function startAutopilotKey(dlKey: DlKey, deps: AutopilotKeyDeps = {
   let dir: string;
   try {
     dir = await (deps.makeDir ?? (() => mkdtemp(join(tmpdir(), "dl-autopilot-"))))();
-    await chmod(dir, 0o700);
+    await chmodQuietly(dir, 0o700);
   } catch {
     await revoke(call, dlKey, minted.id);
     return undefined;

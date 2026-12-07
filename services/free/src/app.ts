@@ -15,6 +15,7 @@ import { normalizeUserCode } from "./codes.js";
 import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, parseApiKey, parseAutopilotKey } from "./accounts.js";
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
+import { sendGrowthPaymentNotice } from "./growth-payments.js";
 import { applyPlanEvent, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
@@ -123,10 +124,10 @@ import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fal
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { countedLimit, displayName as planDisplayName, isPaidPlan, planLimitFor, planName as planTitle } from "./plans.js";
+import { countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { isPlanId, PLAN_IDS, PLANS, plansView, promoPrice, promoView } from "./plan-prices.js";
+import { budgetWarning, isPlanId, planAllowanceText, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -361,6 +362,8 @@ export interface Env {
   ALERT_WEBHOOK_KIND?: string;
   /** A secret: a Slack Incoming Webhook for new feedback, agent requests and provider inquiries. Never logged. */
   SLACK_FEEDBACK_WEBHOOK_URL?: string;
+  /** A secret: a Slack Incoming Webhook for #growth, posted on every real payment. Never logged. Unused when unset. */
+  GROWTH_WEBHOOK_URL?: string;
   ALERT_TELEGRAM_CHAT_ID?: string;
   ALERT_EMAIL_TO?: string;
   ALERT_EMAIL_FROM?: string;
@@ -1157,23 +1160,33 @@ export interface Runtime {
  * Directory also runs Monday's queue admission here, on the first request of the week.
  */
 export function runtime(c: Ctx): Promise<Runtime> {
-  c.runtimeState ??= directory(c)
-    .gate(c.now(), policyOf(c.config), c.callerId)
-    .then((gate: Gate) => ({
-      config: applyOverrides(c.config, gate.overrides),
-      paused: c.config.paused || gate.paused,
-      weekUsd: gate.weekUsd,
-      totalUsd: gate.totalUsd,
-      creditUsedUsd: gate.creditUsedUsd,
-      weekCreditUsd: gate.weekCreditUsd,
-      openaiCreditUsedUsd: gate.openaiCreditUsedUsd,
-      openaiWeekCreditUsd: gate.openaiWeekCreditUsd,
-      waiting: gate.waiting,
-      ...(gate.person ? { person: gate.person } : {}),
-      providerSpend: gate.providerSpend,
-      ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
-      ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
-    }));
+  if (!c.runtimeState) {
+    const now = c.now();
+    c.runtimeState = directory(c)
+      .gate(now, policyOf(c.config), c.callerId)
+      .then((gate: Gate) => {
+        const config = applyOverrides(c.config, gate.overrides);
+        // ENG-331: a listed account gets per-model weekly caps instead of the shared budget until
+        // its moment. The same effective config reaches the meter, fallbacks and warnings.
+        const until = c.callerId === undefined ? undefined : config.planStackedUntil[String(c.callerId)];
+        const effective = until !== undefined && now < until ? { ...config, planBudgetOn: false } : config;
+        return {
+          config: effective,
+          paused: c.config.paused || gate.paused,
+          weekUsd: gate.weekUsd,
+          totalUsd: gate.totalUsd,
+          creditUsedUsd: gate.creditUsedUsd,
+          weekCreditUsd: gate.weekCreditUsd,
+          openaiCreditUsedUsd: gate.openaiCreditUsedUsd,
+          openaiWeekCreditUsd: gate.openaiWeekCreditUsd,
+          waiting: gate.waiting,
+          ...(gate.person ? { person: gate.person } : {}),
+          providerSpend: gate.providerSpend,
+          ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
+          ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
+        };
+      });
+  }
   return c.runtimeState;
 }
 
@@ -1279,14 +1292,17 @@ function providerCredit(provider: Upstream, config: FreeConfig): number {
  * `firstChoice` upstreams is served by the first that can (DeepSeek: Open Relay, when on) for the
  * people in its `firstChoicePercent` split (`personId`, the caller's stable id), with its usual
  * provider as the backup; everyone else gets the usual provider first and those upstreams as backups.
+ * `fast` (ENG-274): the account is on a Fast plan, so the gated Ultra-fast upstream serves it
+ * first; a standard plan never sets it, and the upstream is never reachable client-side.
  */
 function servingModel(
   requested: FreeModel,
   gate: ProviderGate,
   config: FreeConfig,
   personId?: number,
+  fast = false,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId), gate.cooledDown ?? []);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast), gate.cooledDown ?? []);
 }
 
 /**
@@ -1309,12 +1325,14 @@ export function routeServing(
   gate: ProviderGate,
   config: FreeConfig,
   personId?: number,
+  fast = false,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   if (!isRegistryProvider(requested.provider) && requested.firstChoice) {
     // The first-choice upstreams that can serve now (on, listed, inside their credit and weekly
-    // budgets), split into the ones this person is sent to first and the rest.
-    const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId);
-    const chosen = ready.filter((provider) => firstChoiceFor(config, requested, provider, personId));
+    // budgets), split into the ones this person is sent to first and the rest. A Fast plan
+    // (`fast`) reaches the gated Ultra-fast upstream; a standard plan never does.
+    const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId, fast);
+    const chosen = ready.filter((provider) => firstChoiceFor(config, requested, provider, personId, fast));
     const rest = ready.filter((provider) => !chosen.includes(provider));
     const usual = usualServing(requested, gate, config);
     // The usual provider is a backup only when it serves the same model (not the model's fallback).
@@ -1363,9 +1381,12 @@ function modelAvailable(model: FreeModel, config: FreeConfig, gate: ProviderGate
 }
 
 /** Who serves now and where to switch, for the Luminal slow-down emails. */
-function servingContext(c: Ctx, config: FreeConfig): ServingContext {
+function servingContext(c: Ctx, config: FreeConfig, model: FreeModel, spend: ProviderSpend | undefined): ServingContext {
+  const serving = chooseUpstream(config.primaryUpstream, c.config) ?? "none";
   return {
-    serving: chooseUpstream(config.primaryUpstream, c.config) ?? "none",
+    serving,
+    // When nothing serves, say why: the model's own provider's block (providers.ts upstreamBlock).
+    ...(serving === "none" && model.provider !== "openrouter" ? { block: upstreamBlock(config, model, model.provider, spend ?? { usedUsd: {}, weekUsd: {} }) } : {}),
     openRouterConfigured: c.config.openRouterApiKey !== undefined,
     switchUrl: `${c.base}/admin?view=tools#upstream`,
   };
@@ -1450,7 +1471,8 @@ export function usdLabel(amount: number): string {
  * see their plan in `plan` and manage it from the billing portal.
  */
 export interface SubscriptionOffer {
-  id: "starter" | "plus" | "max";
+  /** A plan's id (plan-prices.ts); the Fast plans (ENG-274) included. */
+  id: PlanId;
   name: string;
   priceUsd: number;
   promoPriceUsd: number | null;
@@ -1458,17 +1480,18 @@ export interface SubscriptionOffer {
   checkoutUrl: string;
 }
 
-/** dl.new's Starter, Plus and Max plans: the same prices, promo and limits the web Checkout shows. */
+/** dl.new's standard plans (Starter, Plus, Max): the same prices, promo and limits the web Checkout shows. */
 export async function subscriptionOffers(c: Ctx, config: FreeConfig): Promise<SubscriptionOffer[]> {
   const prices = c.config.stripe.prices ?? {};
-  if (!config.paidPlans || !c.config.stripe.secretKey || PLAN_IDS.some((id) => !prices[id])) return [];
+  // The standard plans' Checkout must work; a Fast price not set yet only hides the Fast offers.
+  if (!config.paidPlans || !c.config.stripe.secretKey || STANDARD_PLAN_IDS.some((id) => !prices[id])) return [];
   const catalog = await planCatalogFor(c);
   return plansView({ catalog, available: true, promo: promoView(config, c.now()) }).plans.map((plan) => ({
     id: plan.id,
     name: plan.name,
     priceUsd: plan.priceUsd,
     promoPriceUsd: plan.promoPriceUsd,
-    description: plan.description.replace(/\. Weekly limits reset Mon 00:00 UTC\.$/, ""),
+    description: plan.description.replace(/\. Weekly (?:budget resets|limit resets) Mon 00:00 UTC\.$/, ""),
     checkoutUrl: `${webOrigin(c)}/?plan=${plan.id}`,
   }));
 }
@@ -3514,6 +3537,11 @@ async function billingWebhook(c: Ctx): Promise<Response> {
   // The owner's email about dl.new plan money (trial, payment, plan change, cancellation): once per
   // event id, and never fails the webhook (owner-payment-alerts.ts).
   await sendOwnerPaymentAlert(c, event);
+  // #growth: every payment (new sub, renewal, top-up), once per event id, never fails the
+  // webhook (growth-payments.ts). Skips an orphaned renewal that was just refunded. A top-up
+  // posts even when the handler ignored it: the money reached Stripe, and #growth should see a
+  // payment we may not have granted.
+  await sendGrowthPaymentNotice(c, event, outcome);
   await directory(c).markBillingEvent(event.id, event.type, c.now());
   return json({ received: true, outcome });
 }
@@ -3668,14 +3696,18 @@ async function modelsByBudget(c: Ctx, config: FreeConfig, githubId: number, pers
 
 /**
  * Under paid plans, only what the account's plan serves: a paying account its plan's models
- * (Starter DeepSeek; Plus and Max DeepSeek and Kimi), a free trial DeepSeek. A client reading the
- * list (dl claude maps Opus to Kimi only when it's here) then never offers a model the plan
- * refuses. Admins and accounts without a plan see the list as it was.
+ * (Starter DeepSeek, Hy4 Flash and GLM 5.3 Flash; Plus and Max those and Kimi), a free trial or a
+ * Free plan account DeepSeek only. A client reading the list (dl claude maps Opus to Kimi only when
+ * it's here) then never offers a model the plan refuses or serves in another model's place.
+ * Admins and accounts without a plan see the list as it was.
  */
 async function planModels(c: Ctx, config: FreeConfig, githubId: number, isAdmin: boolean, listed: readonly FreeModel[]): Promise<readonly FreeModel[]> {
   if (!config.paidPlans || isAdmin) return listed;
   const state = await account(c, githubId).planState(c.now(), []);
   if (state.trial?.active) return listed.filter((model) => model.id === DEEPSEEK_MODEL);
+  // The Free plan serves DeepSeek V4.1 Flash only (a request for another model is served by
+  // DeepSeek with a notice, ENG-287): list only what it serves, as Kimi always is for them.
+  if (state.tier === "none" && state.freePlan === true && config.freePlan === "on") return listed.filter((model) => model.id === DEEPSEEK_MODEL);
   if (state.tier === "none" || !isPaidPlan(state.tier)) return listed;
   const tier = state.tier;
   return listed.filter((model) => planLimitFor(tier, model.id, config) !== undefined);
@@ -4460,6 +4492,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     paidPlan = gate.config.paidPlans && planState.tier !== "none" ? planState.tier : undefined;
     trialMeter = undefined;
   }
+  // A Fast plan (ENG-274): DeepSeek is served by the gated Ultra-fast upstream for this account
+  // only. Standard plans, Free and trials never set it; nothing client-side can ask for it.
+  const fastPlan = paidPlan !== undefined && isFastPlan(paidPlan);
   // dl.new's Free plan (free-plan.ts): no plan, on Free, and the switch on. With the switch off a
   // Free account is refused below like any account without a plan.
   let onFree = !unmetered && !trialMeter && planState !== undefined && planState.tier === "none" && planState.freePlan && freePlanOn(gate.config);
@@ -4655,7 +4690,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         served = {
           kind: "serve",
           model: DEEPSEEK_MODEL,
-          meter: tokenMeter(view, gate.config.cachedTokenWeight),
+          meter: tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config)),
           view,
           notices: requested.id === DEEPSEEK_MODEL ? [] : [planFallbackNotice(planDisplayName(requested), planDisplayName(modelById(DEEPSEEK_MODEL)!))],
           fellBack: requested.id !== DEEPSEEK_MODEL,
@@ -4792,7 +4827,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (gate.paused) return pausedError(await headers());
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, fastPlan);
   if (!serving) {
     if (providerExhausted(requested.provider, gate.config, gate)) {
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
@@ -4853,7 +4888,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!planServe || !paidPlan || !planState) return undefined;
     if (modelId === planServe.model) return planServe.meter;
     const view = meterFor(paidPlan, modelId, planState.counted[modelId] ?? 0, gate.config);
-    return view ? tokenMeter(view, gate.config.cachedTokenWeight) : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
+    return view ? tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config)) : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
   };
   const reserveFor = (pool: Pool, serves: { model: FreeModel; provider: Upstream }) => {
     const meter = meterOf(serves.model.id);
@@ -4911,7 +4946,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return apiError(next.status, next.code, next.message, next.details, quotaHeaders(reservation.allowance));
     }
     const nextModel = modelById(next.model)!;
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, fastPlan);
     if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     planServe = next;
     requested = nextModel;
@@ -5097,7 +5132,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       now: c.now(),
       record,
       policy: policyOf(gate.config),
-      serving: servingContext(c, gate.config),
+      serving: servingContext(c, gate.config, model, gate.providerSpend),
       credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: creditPrices(model) },
     });
     if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
@@ -5238,15 +5273,31 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     await attempt(serving.model, serving.provider, reservation, retries),
     { model: serving.model.id, provider: serving.provider, messages: Array.isArray(body.messages) ? body.messages.length : 0, repair: historyRepair },
   );
-  // A paid plan's notices: its fallback's, and the 80% warning once per model per week (also by email).
+  // A paid plan's notices: its fallback's, and the 80% warning once a week (also by email). A
+  // standard plan warns on its one weekly budget ONLY (ENG-281): its per-model caps are safety
+  // nets inside the budget (Plus Hy4 450M and GLM 90M each spend it exactly at their cap,
+  // ENG-334), so a per-model warning would report a cap as if it were the budget. The Fast line,
+  // DeepSeek only, keeps its own meter's warning.
   const notices = [...(planServe?.notices ?? [])];
-  const warning = planServe ? dueWarning(planServe) : undefined;
-  if (warning && planServe?.view && answered.status === 200 && (await person.claimPlanNotice(`warn:${planServe.view.model}`, c.now()))) {
+  const budgetOn = gate.config.planBudgetOn !== false;
+  const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
+  let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
+  if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
+    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config);
+  }
+  const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
+  const warning = budgetWarn ? budgetWarn.text : dueWarn;
+  const warnKey = budgetWarn !== undefined ? "warn:budget" : dueWarn !== undefined && planServe?.view ? `warn:${planServe.view.model}` : undefined;
+  if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
-    const values = warningEmailValues(planServe.view);
-    const task = userEmail(c, gate.config, "plan_80", identity.githubId, `${weekStart(c.now())}:${planServe.view.model}`, { planWarning: values });
-    if (c.background) c.background(task);
-    else await task;
+    // The Fast line keeps its own meter's numbers (DeepSeek only); plan_80 still needs its plan for the rate.
+    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan, allowances: planAllowanceText(paidPlan, gate.config) } : undefined;
+    if (values) {
+      const period = budgetWarn !== undefined ? `${weekStart(c.now())}:budget` : `${weekStart(c.now())}:${planServe!.view!.model}`;
+      const task = userEmail(c, gate.config, "plan_80", identity.githubId, period, { planWarning: values });
+      if (c.background) c.background(task);
+      else await task;
+    }
   }
   // A trial's 80% notice, once per trial (and, for a card trial, the trial_card_80 email).
   if (trialMeter && answered.status === 200 && trialMeter.counted >= trialMeter.limit * TRIAL_WARN_SHARE && trialMeter.counted < trialMeter.limit && (await person.claimTrialWarning())) {
@@ -6673,6 +6724,24 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     });
     // Without `limit`, everyone (as before) and `nextCursor: null`; with it, pass `nextCursor` back as `cursor`.
     return json({ people: rows, nextCursor, total: ordered.length });
+  }
+
+  // GET /admin/people/:id/meters (read-only): one account's own plan meter this week, as its
+  // dashboard reads it: the plan, each model's counted tokens against its limit (and the
+  // trial-counted share), and the per-model rows the meter keeps. `?at=<ISO>` reads an earlier
+  // week (this week and the four before it are kept). Paid accounts created at Checkout have no
+  // GitHub id, so this is the only admin view of their meter.
+  const metersFor = /^people\/(\d+)\/meters$/.exec(rest);
+  if (metersFor) {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/people/:id/meters.");
+    const githubId = Number(metersFor[1]);
+    const atParam = new URL(c.request.url).searchParams.get("at");
+    const at = atParam ? Date.parse(atParam) : c.now();
+    if (!Number.isFinite(at)) return apiError(400, "invalid_request", "at must be an ISO date.");
+    const person = account(c, githubId);
+    const [state, meters] = await Promise.all([person.planState(c.now(), PLAN_METER_MODELS), person.meters(c.now(), at)]);
+    const gate = await runtime(c);
+    return json({ githubId, state, meters, usage: planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, now: at }) });
   }
 
   // DELETE /admin/people/:githubId/grants/:grantId (ENG-141): removes one token grant, the undo

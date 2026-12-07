@@ -22,8 +22,8 @@ const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-l
 // real-token week (95.5% caching applied) is 321 counted: the 2nd request crosses 80%, the 3rd is refused.
 const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
 const STARTER = "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)";
-const PLUS_CTA = "Plus is $20/mo and takes you to ~150M/week: https://dl.new/upgrade?plan=plus";
-const PLUS_LINE = "Plus $20/mo, ~150M/week (95.5% caching applied)";
+const PLUS_CTA = "Plus is $20/mo and takes you to ~300M/week: https://dl.new/upgrade?plan=plus";
+const PLUS_LINE = "Plus $20/mo, ~300M/week (95.5% caching applied)";
 const config = readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" });
 
 async function world(vars: Record<string, string> = {}) {
@@ -77,7 +77,20 @@ function emailsTo(service: Service, to: string): Array<{ subject: string; text: 
 
 describe("the Free plan: settings, math and copy", () => {
   it("is off by default, with a 10M real-token week, a $150 global cap and a 90-day GitHub age minimum", () => {
-    assert.deepEqual(FREE_PLAN_DEFAULTS, { freePlan: "off", freePlanWeeklyRealTokens: 10_000_000, freePlanWeeklyUsdCap: 150, freePlanMinAccountAgeDays: 90, freePlanAllowlist: [], freePlanDeviceSignIn: false, autoTopupOn: false, autoTopupRealTokens: 50_000_000, referralRewardRealTokens: 0, referralRewardMax: 10 });
+    assert.deepEqual(FREE_PLAN_DEFAULTS, {
+      freePlan: "off",
+      freePlanWeeklyRealTokens: 10_000_000,
+      "freePlanTokens.hy4": 16_000_000,
+      "freePlanTokens.glm": 3_000_000,
+      freePlanWeeklyUsdCap: 150,
+      freePlanMinAccountAgeDays: 90,
+      freePlanAllowlist: [],
+      freePlanDeviceSignIn: false,
+      autoTopupOn: false,
+      autoTopupRealTokens: 50_000_000,
+      referralRewardRealTokens: 0,
+      referralRewardMax: 10,
+    });
     assert.equal(config.freePlan, "off");
     assert.equal(readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", FREE_PLAN: "on" }).freePlan, "on");
     assert.throws(() => readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", FREE_PLAN: "yes" }));
@@ -238,6 +251,18 @@ describe("the Free plan: switched on", () => {
     assert.deepEqual(usage.freePlan.upgrade, { url: "https://dl.new", line: STARTER });
     // Only DeepSeek served: Kimi's and GPT-6's meters stay at 0.
     assert.deepEqual(usage.models.map((m: any) => m.model), ["deepseek/deepseek-v4.1-flash-1017"]);
+  });
+
+  it("lists DeepSeek only on /v1/models while Free serves DeepSeek only (ENG-287)", async () => {
+    // The launch models are on (DeepInfra), so they are offered to everyone else; a Free account
+    // still lists just what it is served, as Kimi always is for them.
+    const service = await world({ DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" });
+    await setConfig(service, { freePlan: "on" });
+    const { key } = await freeAccount(service, { id: 8031, login: "listfree", email: "listfree@example.com" });
+    const response = await service.request("GET", "/v1/models", { token: key });
+    assert.equal(response.status, 200, await response.clone().text());
+    const listed = ((await response.json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
+    assert.deepEqual(listed, [MODEL]);
   });
 
   it("signs up from the terminal: dl's cli-login, a GitHub sign-in that makes a Free account, approve, and dl gets its key", async () => {

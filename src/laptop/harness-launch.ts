@@ -1,10 +1,8 @@
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { access } from "node:fs/promises";
 import { platform } from "node:os";
-import { delimiter, join } from "node:path";
 import { spawnAgent, type TerminalProbe } from "./agent-stdio.js";
+import { agentSpawn, onPath } from "./executable.js";
 import { findAutopilot, type AutopilotCommand } from "./autopilot.js";
 import { freeTierAccessToken, type FreeTierToken } from "./free-tier-token.js";
 import { browserSignIn, dlKeyPlan, readDlKey, type DlKey } from "./dl-key.js";
@@ -95,6 +93,8 @@ export interface HarnessLaunch {
 
 export interface LaunchDeps {
   env?: Env;
+  /** The platform to resolve and spawn for; process.platform unless replaced (tests). */
+  platform?: NodeJS.Platform;
   /** A fresh free tier access token; Autopilot's sign-in, refreshed, unless replaced. */
   token?: () => Promise<FreeTierToken>;
   /** dl's own sign-in (dl-key.ts); read from dl's config unless replaced. */
@@ -182,16 +182,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
 /** How long dl waits for session.end and the key's revocation after the agent exits. */
 const CLEANUP_DEADLINE_MS = 3_000;
 
-/** The first of `names` on PATH, or undefined. */
-export async function onPath(names: string[], env: Env = process.env): Promise<string | undefined> {
-  for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
-    for (const name of names) {
-      const candidate = join(dir, name);
-      if (await access(candidate, constants.X_OK).then(() => true, () => false)) return candidate;
-    }
-  }
-  return undefined;
-}
+export { onPath } from "./executable.js";
 
 /** Autopilot's own free tier sign-in, in this terminal. */
 export async function autopilotSignIn(io: LaunchIO, command: string, find: () => Promise<AutopilotCommand | undefined> = findAutopilot): Promise<boolean> {
@@ -214,6 +205,7 @@ function json(response: Response): Promise<Record<string, any> | undefined> {
 
 export async function launchHarness(spec: HarnessLaunch, args: string[], io: LaunchIO, deps: LaunchDeps = {}): Promise<number> {
   const env = deps.env ?? process.env;
+  const hostPlatform = deps.platform ?? platform();
   const call: Fetch = deps.fetch ?? ((url, init) => fetch(url, init));
   const now = deps.now ?? Date.now;
   const { command, product } = spec;
@@ -224,9 +216,9 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
     return 1;
   }
 
-  const binary = await (deps.find ?? ((env: Env) => onPath(platform() === "win32" ? spec.binaries.win32 : spec.binaries.posix, env)))(env);
+  const binary = await (deps.find ?? ((env: Env) => onPath(hostPlatform === "win32" ? spec.binaries.win32 : spec.binaries.posix, env, hostPlatform)))(env);
   if (!binary) {
-    io.err(`  ${product} isn't installed (no ${spec.binaries.posix[0]} on PATH). Install it, then run ${command} again:\n\n    ${spec.missing}\n`);
+    io.err(`  ${product} isn't installed (no ${hostPlatform === "win32" ? spec.binaries.win32[0] : spec.binaries.posix[0]} on PATH). Install it, then run ${command} again:\n\n    ${spec.missing}\n`);
     return 1;
   }
 
@@ -339,7 +331,8 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   const diagnostics = spec.stdoutDiagnostics;
   const divert = diagnostics?.when(prepared.args, deps.stdoutIsTerminal ?? process.stdout.isTTY === true) === true;
   // DL_HARNESS tells dl doctor this process's provider variables were set by dl for this run, not left behind by hand.
-  const child = spawnAgent(binary, prepared.args, { stdio: divert ? ["inherit", "pipe", "inherit"] : "inherit", env: { ...prepared.env, DL_HARNESS: spec.harness } as NodeJS.ProcessEnv }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
+  const spawnPlan = agentSpawn(binary, prepared.args, hostPlatform, prepared.env as Env);
+  const child = spawnAgent(spawnPlan.command, spawnPlan.args, { stdio: divert ? ["inherit", "pipe", "inherit"] : "inherit", env: { ...prepared.env, DL_HARNESS: spec.harness } as NodeJS.ProcessEnv, ...(spawnPlan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
   let drained: Promise<void> = Promise.resolve();
   if (divert && diagnostics && child.stdout) {
     const lines = diverter(diagnostics.prefix, io.out, io.err);
@@ -352,14 +345,16 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
     }).then(() => lines.end());
   }
   // Ctrl-C reaches the agent from the terminal itself; dl just mustn't die of it. Other signals
-  // sent to dl alone are passed on, so the agent exits and dl still cleans up.
+  // sent to dl alone are passed on, so the agent exits and dl still cleans up. On win32 only
+  // SIGINT exists; console Ctrl-C reaches both dl and the agent, so the agent still stops, and
+  // dl must not attach handlers for signals Node can never raise there.
   const onSignal = deps.onSignal ?? ((signal: NodeJS.Signals, handler: () => void) => {
     process.on(signal, handler);
     return () => process.off(signal, handler);
   });
   const unsubscribe = [
     onSignal("SIGINT", () => undefined),
-    ...(["SIGTERM", "SIGHUP"] as const).map((signal) => onSignal(signal, () => child.kill(signal))),
+    ...(hostPlatform === "win32" ? [] : (["SIGTERM", "SIGHUP"] as const).map((signal) => onSignal(signal, () => child.kill(signal)))),
   ];
 
   const outcome = await new Promise<{ code: number; reason: string }>((resolve) => {

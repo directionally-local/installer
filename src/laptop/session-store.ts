@@ -1,6 +1,7 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { chmodQuietly } from "../system.js";
 
 /**
  * The conversations `dl` has started from a folder: a history per place + repository + local
@@ -117,7 +118,7 @@ async function writeSessions(sessions: SessionEntry[], path: string): Promise<vo
   const temp = `${path}.${process.pid}.tmp`;
   const body: SessionsFile = { version: 1, sessions };
   await writeFile(temp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 });
-  await chmod(temp, 0o600);
+  await chmodQuietly(temp, 0o600);
   await rename(temp, path);
 }
 

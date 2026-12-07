@@ -43,6 +43,19 @@ export const RUNTIME_SETTINGS = {
   maxActiveUsers: { kind: "count", env: "MAX_ACTIVE_USERS" },
   /** Accounts old enough get in without an invite. */
   openAdmission: { kind: "flag", env: "OPEN_ADMISSION" },
+  /** ENG-281: paid plans' models share one weekly budget at fixed rates (off: per-model allowances only). */
+  planBudgetOn: { kind: "flag", env: "PLAN_BUDGET_ON" },
+  /** Starter's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 66.7M). */
+  "planBudget.starter": { kind: "tokens", env: "PLAN_BUDGET_STARTER" },
+  /** Plus's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 300M). */
+  "planBudget.plus": { kind: "tokens", env: "PLAN_BUDGET_PLUS" },
+  /** Max's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 1B). */
+  "planBudget.max": { kind: "tokens", env: "PLAN_BUDGET_MAX" },
+  /**
+   * ENG-331: accounts (numeric id as a string) that get per-model weekly caps instead of the
+   * shared budget until their moment (Unix ms). Set here, not from env.
+   */
+  planStackedUntil: { kind: "accountInstants" },
   /** Full access needs an account at least this many days old. */
   fullMinAccountAgeDays: { kind: "count", env: "FULL_MIN_ACCOUNT_AGE_DAYS" },
   /** ... and at least this many public repositories ... */
@@ -239,7 +252,7 @@ export const RUNTIME_SETTINGS = {
   "providerPlans.fireworks": { kind: "providerPlans", env: "FIREWORKS_PLANS" },
   /** The Fireworks models that are on, by id; [] for none. Default: DeepSeek V4.1 Flash Ultra-fast. */
   "providerModels.fireworks": { kind: "models", env: "FIREWORKS_MODELS" },
-  /** The GitHub ids the Fireworks Ultra-fast pilot serves, and only they; [] (the default) serves nobody. */
+  /** The account numbers (personId) the Fireworks Ultra-fast pilot serves, and only they; [] (the default) serves nobody. */
   "providerAllowlist.fireworks": { kind: "githubIds", env: "FIREWORKS_ALLOWLIST" },
   /** The speed probes (probes.ts): one tiny request per model every 10 minutes; false stops them. */
   speedProbes: { kind: "flag", env: "SPEED_PROBES" },
@@ -330,14 +343,34 @@ export const RUNTIME_SETTINGS = {
   checkoutTermsConsent: { kind: "flag", env: "CHECKOUT_TERMS_CONSENT" },
   /** Starter's DeepSeek V4.1 Flash a week (default 62M). */
   "planTokens.starter.deepseek": { kind: "tokens", env: "PLAN_TOKENS_STARTER_DEEPSEEK" },
+  /** Starter's Hy4 Flash a week (default 100M, ENG-287). */
+  "planTokens.starter.hy4": { kind: "tokens", env: "PLAN_TOKENS_STARTER_HY4" },
+  /** Starter's GLM 5.3 Flash a week (default 20M, ENG-287). */
+  "planTokens.starter.glm": { kind: "tokens", env: "PLAN_TOKENS_STARTER_GLM" },
   /** Plus's DeepSeek V4.1 Flash a week (default 150M). */
   "planTokens.plus.deepseek": { kind: "tokens", env: "PLAN_TOKENS_PLUS_DEEPSEEK" },
   /** Plus's Kimi K3.1 a week (default 1.5M). */
   "planTokens.plus.kimi": { kind: "tokens", env: "PLAN_TOKENS_PLUS_KIMI" },
+  /** Plus's Hy4 Flash a week (default 450M, ENG-287). */
+  "planTokens.plus.hy4": { kind: "tokens", env: "PLAN_TOKENS_PLUS_HY4" },
+  /** Plus's GLM 5.3 Flash a week (default 90M, ENG-287). */
+  "planTokens.plus.glm": { kind: "tokens", env: "PLAN_TOKENS_PLUS_GLM" },
   /** Max's DeepSeek V4.1 Flash a week (default 450M). */
   "planTokens.max.deepseek": { kind: "tokens", env: "PLAN_TOKENS_MAX_DEEPSEEK" },
   /** Max's Kimi K3.1 a week (default 4M). */
   "planTokens.max.kimi": { kind: "tokens", env: "PLAN_TOKENS_MAX_KIMI" },
+  /** Max's Hy4 Flash a week (default 1.5B, ENG-287). */
+  "planTokens.max.hy4": { kind: "tokens", env: "PLAN_TOKENS_MAX_HY4" },
+  /** Max's GLM 5.3 Flash a week (default 300M, ENG-287). */
+  "planTokens.max.glm": { kind: "tokens", env: "PLAN_TOKENS_MAX_GLM" },
+  /** Fast $20's DeepSeek V4.1 Flash a week on the Ultra-fast route (default 40M, ENG-274). */
+  "planTokens.fast20.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST20_DEEPSEEK" },
+  /** Fast $60's DeepSeek V4.1 Flash a week (default 120M). */
+  "planTokens.fast60.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST60_DEEPSEEK" },
+  /** Fast $129's DeepSeek V4.1 Flash a week (default 260M). */
+  "planTokens.fast129.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST129_DEEPSEEK" },
+  /** Fast $500's DeepSeek V4.1 Flash a week (default 1B, ENG-346). */
+  "planTokens.fast500.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST500_DEEPSEEK" },
   /** When free tokens end for non-paying accounts (default 2026-12-08T00:00:00Z); "none": never. */
   freeEndsAt: { kind: "instant", env: "FREE_ENDS_AT" },
   /** GitHub ids that keep their free allowance past freeEndsAt (default none); moderation, caps and blocks still apply. */
@@ -376,6 +409,10 @@ export const RUNTIME_SETTINGS = {
   freePlan: { kind: "freePlanMode", env: "FREE_PLAN" },
   /** Real tokens a week (95.5% caching applied) of DeepSeek V4.1 Flash on Free (default 10M; enforced as counted). */
   freePlanWeeklyRealTokens: { kind: "tokens", env: "FREE_PLAN_WEEKLY_REAL_TOKENS" },
+  /** Free's Hy4 Flash a week (default 16M; enforced as counted; ENG-287). */
+  "freePlanTokens.hy4": { kind: "tokens", env: "FREE_PLAN_TOKENS_HY4" },
+  /** Free's GLM 5.3 Flash a week (default 3M; ENG-287). */
+  "freePlanTokens.glm": { kind: "tokens", env: "FREE_PLAN_TOKENS_GLM" },
   /** What every Free account together may cost a week, USD (default 150); past it new Free requests are refused. */
   freePlanWeeklyUsdCap: { kind: "amount", env: "FREE_PLAN_WEEKLY_USD_CAP" },
   /** A GitHub account at least this many days old gets the Free plan (default 90). */
@@ -384,6 +421,10 @@ export const RUNTIME_SETTINGS = {
   freePlanAllowlist: { kind: "people", env: "FREE_PLAN_ALLOWLIST" },
   /** The Free plan from the terminal: a new GitHub sign-in at /device makes a Free account instead of sending people to the plan step (ENG-152; default off). */
   freePlanDeviceSignIn: { kind: "flag", env: "FREE_PLAN_DEVICE_SIGN_IN" },
+  /** Invite-only pilot sign-up (default off; needs FREE_PLAN on, since pilot accounts are Free-plan accounts and chat refuses free_ended when the Free switch is off): a listed email signs in with Google or an email code and gets a Free account, with no plan picker or card. */
+  pilotSignup: { kind: "flag", env: "PILOT_SIGNUP" },
+  /** The addresses the pilot sign-up lets in (comma-separated; an entry starting with "@" matches that domain); [] for none. */
+  pilotEmails: { kind: "emails", env: "PILOT_EMAILS" },
   /** An automatic top-up when a Free account hits its week's cap, once per account, ever (default off). */
   autoTopupOn: { kind: "flag", env: "AUTO_TOPUP" },
   /** Real tokens (95.5% caching applied) the automatic top-up gives, once per account (default 50M; enforced as counted). */
@@ -419,8 +460,8 @@ export const RUNTIME_SETTINGS = {
 export type RuntimeKey = keyof typeof RUNTIME_SETTINGS;
 type Kind = (typeof RUNTIME_SETTINGS)[RuntimeKey]["kind"];
 
-/** A stored override: a number, a boolean, null for "no cap" (USD caps only), a list or a word. */
-export type OverrideValue = number | boolean | null | string | string[] | number[];
+/** A stored override: a number, a boolean, null for "no cap" (USD caps only), a list, a word or an object. */
+export type OverrideValue = number | boolean | null | string | string[] | number[] | Record<string, number>;
 
 /**
  * Other names for settings: the generic provider names of OpenAI's and Luminal's credit settings.
@@ -529,6 +570,18 @@ export function validateValue(kind: Kind, value: unknown): OverrideValue | "inva
       const parsed = parseInstant(value);
       return parsed === "invalid" ? "invalid" : (parsed ?? null);
     }
+    case "accountInstants": {
+      // A plain object of numeric account id to a moment (Unix ms), e.g. {"1158749342438678": "2027-01-05T19:33:00Z"}.
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return "invalid";
+      const out: Record<string, number> = {};
+      for (const [key, at] of Object.entries(value as Record<string, unknown>)) {
+        if (!/^[1-9][0-9]*$/.test(key) || String(Number(key)) !== key) return "invalid";
+        const ms = parseInstant(at);
+        if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "invalid";
+        out[key] = ms;
+      }
+      return out;
+    }
   }
 }
 
@@ -568,6 +621,7 @@ const RULES: Record<Kind, string> = {
   trialDays: `a whole number of days, 1 to ${MAX_TRIAL_DAYS}`,
   label: 'a line of text, 1 to 80 characters',
   instant: 'an ISO time with its zone, e.g. "2026-11-20T00:00:00Z", Unix ms, or "none" to turn it off',
+  accountInstants: 'an object of numeric account ids to an ISO time or Unix ms, e.g. {"1158749342438678": "2027-01-05T19:33:00Z"}',
 };
 
 /**
@@ -637,7 +691,10 @@ export function settingsView(config: FreeConfig): Record<RuntimeKey, OverrideVal
   const out = {} as Record<RuntimeKey, OverrideValue>;
   const read = (key: RuntimeKey): OverrideValue => {
     const value = (config as unknown as Record<string, unknown>)[key];
-    return value === undefined ? null : Array.isArray(value) ? ([...value] as OverrideValue) : (value as OverrideValue);
+    if (value === undefined) return null;
+    if (Array.isArray(value)) return [...value] as OverrideValue;
+    if (typeof value === "object" && value !== null) return { ...(value as Record<string, number>) };
+    return value as OverrideValue;
   };
   for (const key of Object.keys(RUNTIME_SETTINGS) as RuntimeKey[]) out[key] = read(key);
   for (const [alias, key] of Object.entries(ALIASES)) (out as Record<string, OverrideValue>)[alias] = read(key);

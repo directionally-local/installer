@@ -1,5 +1,89 @@
 # Changelog
 
+## [0.74.0](https://github.com/directionally-local/installer/compare/v0.73.0...v0.74.0) (2026-12-06)
+
+
+### Features
+
+* **free:** Ultra Fast $500, and retire Fast $20 for new buyers (ENG-346) ([#657](https://github.com/directionally-local/installer/issues/657)) ([39e3f04](https://github.com/directionally-local/installer/commit/39e3f048acd3e1c26d76af49aa00a079d9b77e20))
+* **services/free:** per-account planStackedUntil keeps per-model caps (ENG-331) ([#652](https://github.com/directionally-local/installer/issues/652)) ([baf4df8](https://github.com/directionally-local/installer/commit/baf4df816e7af75452ea65f3325d3288aeb21aef))
+* **services/free:** post every Stripe payment to #growth (ENG-290) ([#655](https://github.com/directionally-local/installer/issues/655)) ([e189884](https://github.com/directionally-local/installer/commit/e189884a8c25f7ca3ccc873e5c905cb8c3cd0759))
+
+
+### Bug Fixes
+
+* **free:** budget rates 2/3 and 10/3, Starter budget fits its published allowances (ENG-334) ([#654](https://github.com/directionally-local/installer/issues/654)) ([2dc4a13](https://github.com/directionally-local/installer/commit/2dc4a1334db91b213e3f92273af92f4896059a9f))
+
+## [0.73.0](https://github.com/directionally-local/installer/compare/v0.72.1...v0.73.0) (2026-12-06)
+
+
+### Features
+
+* **free:** admin list of paid subscriptions for the dashboard (ENG-314) ([#644](https://github.com/directionally-local/installer/issues/644)) ([0ef2a54](https://github.com/directionally-local/installer/commit/0ef2a54dde03c8bf0b6ea39fbd9af584b47f2b48))
+
+
+### Bug Fixes
+
+* **free:** plan text says allowances, not units and rates (ENG-315) ([#645](https://github.com/directionally-local/installer/issues/645)) ([caf499d](https://github.com/directionally-local/installer/commit/caf499d56a7fd5a291449bb3ef920d0ed7ac1706))
+* **laptop:** find the T3 Code app again (any T3 Code*.app) and never fall back silently (ENG-323) ([abbb699](https://github.com/directionally-local/installer/commit/abbb699a614987e73a416befb739e6e90b8ca2d4))
+
+## [0.72.1](https://github.com/directionally-local/installer/compare/v0.72.0...v0.72.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **laptop:** Hy4 and GLM in Claude Code's model picker (ENG-294) ([#646](https://github.com/directionally-local/installer/issues/646)) ([aedccd6](https://github.com/directionally-local/installer/commit/aedccd6baa5d9f43c126a549aac8b574a6e6e5a1))
+
+## [0.72.0](https://github.com/directionally-local/installer/compare/v0.71.0...v0.72.0) (2026-12-06)
+
+
+### Features
+
+* **free:** admin view of one account's own plan meter ([#642](https://github.com/directionally-local/installer/issues/642)) ([4954c67](https://github.com/directionally-local/installer/commit/4954c671eb6943bdac795941e1397b59ad8d4711))
+* **free:** one weekly budget per plan, the models converting at their cost rates (ENG-281) ([#637](https://github.com/directionally-local/installer/issues/637)) ([18a0aeb](https://github.com/directionally-local/installer/commit/18a0aeb52d07cfff5ebbabc50301cbeed1153599))
+* **free:** one-budget allowance copy in emails, plans and trial mail (ENG-281) ([#639](https://github.com/directionally-local/installer/issues/639)) ([fb3b5d7](https://github.com/directionally-local/installer/commit/fb3b5d77563c5fa6e24553506c1ac029f3c38ccb))
+
+
+### Bug Fixes
+
+* **free:** Kimi is its own weekly allowance, outside the shared budget (ENG-310) ([#643](https://github.com/directionally-local/installer/issues/643)) ([d7c8286](https://github.com/directionally-local/installer/commit/d7c8286b3ecb7e321443a1925c289f2b05dcb545))
+* **free:** one rate order in the budget refusal message (ENG-281) ([#640](https://github.com/directionally-local/installer/issues/640)) ([db906f2](https://github.com/directionally-local/installer/commit/db906f2e253204863d2855db58504a38567344c5))
+* **free:** plan cards say the one budget and the rate, not a per-model allowance (ENG-281) ([#641](https://github.com/directionally-local/installer/issues/641)) ([691227c](https://github.com/directionally-local/installer/commit/691227cd9a657001a117626707cf1fec45c49061))
+* **free:** the launch offer never discounts the Ultra Fast plans ([#635](https://github.com/directionally-local/installer/issues/635)) ([74c446d](https://github.com/directionally-local/installer/commit/74c446dfc470ddbd34130699e0ffa68d10825d7f))
+* **laptop:** launch agents on Windows ([#632](https://github.com/directionally-local/installer/issues/632)) ([d786ffa](https://github.com/directionally-local/installer/commit/d786ffa66b2e9721a2cfbbb9ba290fd9c5d1272a))
+
+## [0.71.0](https://github.com/directionally-local/installer/compare/v0.70.1...v0.71.0) (2026-12-06)
+
+
+### Features
+
+* **site:** Windows install.ps1 and /install.ps1 route (ENG-246) ([#630](https://github.com/directionally-local/installer/issues/630)) ([0745524](https://github.com/directionally-local/installer/commit/0745524bfbb1798acb4cfe891d364f5e0fbaa69d))
+
+## [0.70.1](https://github.com/directionally-local/installer/compare/v0.70.0...v0.70.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **local:** Windows routes agents, hosting stays macOS/Linux (ENG-246) ([#629](https://github.com/directionally-local/installer/issues/629)) ([17b713a](https://github.com/directionally-local/installer/commit/17b713ab18c0d28ecc4d2b8170ea0b41d04566ec))
+
+## [0.70.0](https://github.com/directionally-local/installer/compare/v0.69.1...v0.70.0) (2026-12-05)
+
+
+### Features
+
+* **doctor:** flag leftover by-hand setup that hijacks claude, codex or T3 Code (ENG-267) ([#618](https://github.com/directionally-local/installer/issues/618)) ([fdd0538](https://github.com/directionally-local/installer/commit/fdd05389532778ae8c1aec5183778e4ed9b74443))
+* **free:** Fast plans with ultra-fast routing (ENG-274) ([#622](https://github.com/directionally-local/installer/issues/622)) ([b5bc72f](https://github.com/directionally-local/installer/commit/b5bc72f9f334746a150fd3af51b0cd1a16828ca1))
+* **free:** invite-only pilot signup (ENG-266) ([#625](https://github.com/directionally-local/installer/issues/625)) ([c7be614](https://github.com/directionally-local/installer/commit/c7be6148953e9808d6edcbc8148ab802c4162538))
+* **free:** per-person Fireworks Ultra-fast route (ENG-266) ([#613](https://github.com/directionally-local/installer/issues/613)) ([413f1fe](https://github.com/directionally-local/installer/commit/413f1fed64eaa878698805b056df6fddbce6fb29))
+* **free:** serve Hy4 Flash and GLM 5.3 Flash on DeepInfra with per-plan caps (ENG-287) ([#627](https://github.com/directionally-local/installer/issues/627)) ([d2dd386](https://github.com/directionally-local/installer/commit/d2dd386f02f318a40812db37da71e71bb046cf3b))
+
+
+### Bug Fixes
+
+* **free:** explain the model_not_allowed refusal and pin t3 remove cleanup (ENG-268) ([#616](https://github.com/directionally-local/installer/issues/616)) ([239a851](https://github.com/directionally-local/installer/commit/239a85127375ad3c986dd71b1960ea1986fe3d7b))
+* **free:** list DeepSeek only to Free plan accounts (ENG-287) ([#628](https://github.com/directionally-local/installer/issues/628)) ([d3fe07a](https://github.com/directionally-local/installer/commit/d3fe07aa5cc2f3ba5f4d4d169eb7a1c2743d8bbd))
+* **free:** name the plans Ultra Fast (ENG-274) ([#624](https://github.com/directionally-local/installer/issues/624)) ([1fe8915](https://github.com/directionally-local/installer/commit/1fe8915059538717fb3d0f3df1ebfbefa54b435f))
+
 ## [0.69.1](https://github.com/directionally-local/installer/compare/v0.69.0...v0.69.1) (2026-12-04)
 
 
