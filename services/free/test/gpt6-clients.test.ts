@@ -14,7 +14,11 @@ import { FREE_MODELS } from "../src/models.js";
  */
 
 const GPT6 = ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"];
-const BOTH = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test" };
+/** The open models every agent gets: DeepSeek, then the launch models (ENG-287, on DeepInfra). */
+const OPEN = [MODEL, "z-ai/glm-5.3-flash", "tencent/hy4-flash"];
+/** /v1/me and an admin see Kimi too (the pool's whole list). */
+const OPEN_ALL = [MODEL, "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "tencent/hy4-flash"];
+const BOTH = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" };
 const TODAY = new Date(NOW).toISOString().slice(0, 10);
 
 async function world(vars: Record<string, string> = {}) {
@@ -73,28 +77,28 @@ describe("GPT-6 in Autopilot only (gpt6Clients)", () => {
   it("leaves GPT-6 out of a harness key's /v1/models and its unknown-model refusal", async () => {
     const { service, token } = await world();
     const key = await mint(service, token, "opencode");
-    assert.deepEqual(await listed(service, key), [MODEL]);
+    assert.deepEqual(await listed(service, key), OPEN);
     const unknown = await chat(service, key, "gpt-5");
     assert.equal(unknown.status, 400);
     const error = await errorOf(unknown);
     assert.equal(error.code, "model_not_allowed");
-    assert.deepEqual(error.allowed, [MODEL]);
+    assert.deepEqual(error.allowed, OPEN);
   });
 
   it("keeps serving and listing GPT-6 to Autopilot (a sign-in token)", async () => {
     const { service, token } = await world();
-    assert.deepEqual(await listed(service, token), [...GPT6, MODEL]);
+    assert.deepEqual(await listed(service, token), [...GPT6, ...OPEN]);
     const luna = await chat(service, token, "gpt-6-luna");
     assert.equal(luna.status, 200, await luna.clone().text());
     assert.equal(service.calls.openai.length, 1);
     const me = (await (await service.request("GET", "/v1/me", { token })).json()) as { models: string[] };
-    assert.deepEqual(me.models, [...GPT6, MODEL], "/v1/me answers Autopilot and dl only (harness keys can't read it)");
+    assert.deepEqual(me.models, [...GPT6, ...OPEN_ALL], "/v1/me answers Autopilot and dl only (harness keys can't read it)");
   });
 
   it("lets admins use GPT-6 from another agent, for testing", async () => {
     const { service, admin } = await world();
     const key = await mint(service, admin, "opencode");
-    assert.deepEqual(await listed(service, key), [...GPT6, MODEL]);
+    assert.deepEqual(await listed(service, key), [...GPT6, ...OPEN_ALL]);
     assert.equal((await chat(service, key, "gpt-6-luna")).status, 200);
   });
 
@@ -114,7 +118,7 @@ describe("GPT-6 in Autopilot only (gpt6Clients)", () => {
     const fromEnv = await world({ GPT6_CLIENTS: "all" });
     const envKey = await mint(fromEnv.service, fromEnv.token, "opencode");
     assert.equal((await chat(fromEnv.service, envKey, "gpt-6-luna")).status, 200);
-    assert.deepEqual(await listed(fromEnv.service, envKey), [...GPT6, MODEL]);
+    assert.deepEqual(await listed(fromEnv.service, envKey), [...GPT6, ...OPEN]);
 
     const { service, admin, token } = await world();
     const key = await mint(service, token, "pi");
@@ -129,7 +133,7 @@ describe("GPT-6 in Autopilot only (gpt6Clients)", () => {
   });
 
   it("parses the setting and counts the refusal by its reason", () => {
-    const base = { GITHUB_CLIENT_ID: "x", GITHUB_CLIENT_SECRET: "x", TOKEN_SIGNING_KEY: "k".repeat(32), OPENROUTER_API_KEY: "x" };
+    const base = { GITHUB_CLIENT_ID: "x", GITHUB_CLIENT_SECRET: "x", TOKEN_SIGNING_KEY: "k".repeat(32), OPENROUTER_API_KEY: "x", DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" };
     assert.equal(readFreeConfig(base).gpt6Clients, "autopilot");
     assert.equal(readFreeConfig({ ...base, GPT6_CLIENTS: "ALL" }).gpt6Clients, "all");
     assert.throws(() => readFreeConfig({ ...base, GPT6_CLIENTS: "opencode" }), ConfigError);

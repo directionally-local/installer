@@ -144,8 +144,8 @@ export function slackMessage(item: SlackItem): string {
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
-/** Posts one message, giving up (and aborting the fetch) after `timeoutMs`. Never throws. */
-export async function postSlackMessage(webhookUrl: string, item: SlackItem, fetcher: Fetch, timeoutMs = SLACK_FEEDBACK_TIMEOUT_MS): Promise<boolean> {
+/** Posts one plain-text message, giving up (and aborting the fetch) after `timeoutMs`. Never throws. */
+export async function postSlackText(webhookUrl: string, text: string, fetcher: Fetch, timeoutMs = SLACK_FEEDBACK_TIMEOUT_MS, label = "slack feedback"): Promise<boolean> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<boolean>((resolve) => {
@@ -159,22 +159,27 @@ export async function postSlackMessage(webhookUrl: string, item: SlackItem, fetc
       const response = await fetcher(webhookUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: slackMessage(item) }),
+        body: JSON.stringify({ text }),
         signal: controller.signal,
       });
       if (!response.ok) {
-        console.error("slack feedback failed", response.status);
+        console.error(`${label} failed`, response.status);
         return false;
       }
       return true;
     })().catch((error) => {
-      console.error("slack feedback failed", error instanceof Error ? error.name : "error");
+      console.error(`${label} failed`, error instanceof Error ? error.name : "error");
       return false;
     });
     return await Promise.race([post, timeout]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Posts one message, giving up (and aborting the fetch) after `timeoutMs`. Never throws. */
+export async function postSlackMessage(webhookUrl: string, item: SlackItem, fetcher: Fetch, timeoutMs = SLACK_FEEDBACK_TIMEOUT_MS): Promise<boolean> {
+  return postSlackText(webhookUrl, slackMessage(item), fetcher, timeoutMs);
 }
 
 export interface SlackContext {

@@ -68,6 +68,11 @@ export interface ProviderSpec {
    * serves nobody. It is never a general fallback for a model.
    */
   allowlistedOnly?: boolean;
+  /**
+   * The Fast plans' upstream (ENG-274): an account on a Fast plan is served by it for the
+   * model's own route, exactly as an allowlisted pilot id is. Standard plans never are.
+   */
+  fastTier?: boolean;
   /** Never shown in the public provider list (/v1/providers): a per-person pilot customers can't choose. */
   hidden?: boolean;
 }
@@ -116,9 +121,11 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     apiStyle: "openai-chat",
     keyEnv: "FIREWORKS_API_KEY",
     kind: "registry",
-    // A per-person pilot (ENG-266): one named person's Ultra-fast DeepSeek. Never a default or a
+    // The Fast plans' upstream (ENG-274) and a per-person pilot (ENG-266): only an account on a
+    // Fast plan or a GitHub id on `providerAllowlist.fireworks` reaches it. Never a default or a
     // backup for anyone else, and never named in a public list.
     allowlistedOnly: true,
+    fastTier: true,
     hidden: true,
   },
 ];
@@ -441,11 +448,12 @@ export function registryBlock(
 }
 
 /**
- * Why one upstream of a registry model can't serve it now, or undefined: no key, the provider or
- * the model paused there, its credit used up, its weekly budget used, or the model's own weekly
- * share of it (`modelWeeklyCredit.<provider>.<key>`) used. Nothing about the person.
+ * Why one upstream of a model can't serve it now, or undefined: no key, the provider or the model
+ * paused there, its credit used up, its weekly budget used, or the model's own weekly share of it
+ * (`modelWeeklyCredit.<provider>.<key>`) used. Nothing about the person. OpenAI and Luminal are
+ * providers too, so this also says why the default upstream is "none".
  */
-export function upstreamBlock(config: ProviderConfig & ProviderKeys, model: FreeModel, provider: RegistryProviderId, spend: ProviderSpend): ProviderBlock | undefined {
+export function upstreamBlock(config: ProviderConfig & ProviderKeys, model: FreeModel, provider: ProviderId, spend: ProviderSpend): ProviderBlock | undefined {
   const settings = providerSettings(config, provider);
   if (providerKey(config, provider) === undefined) return "no_key";
   if (settings.status !== "on" || !settings.models.includes(model.id)) return "paused";
@@ -494,8 +502,9 @@ export function registryRoute(config: ProviderConfig & ProviderKeys, model: Free
 }
 
 /**
- * The GitHub ids a provider serves, when it is an `allowlistedOnly` pilot: `providerAllowlist.<id>`
- * (empty: nobody). [] for every other provider, which its allowlist (if any) doesn't gate.
+ * The account numbers (personId) a provider serves, when it is an `allowlistedOnly` pilot:
+ * `providerAllowlist.<id>` (empty: nobody). [] for every other provider, which its allowlist (if
+ * any) doesn't gate.
  */
 export function providerAllowlist(config: Partial<RegistrySettingsConfig>, id: ProviderId): readonly number[] {
   if (providerSpec(id).allowlistedOnly !== true) return [];
@@ -504,24 +513,27 @@ export function providerAllowlist(config: Partial<RegistrySettingsConfig>, id: P
 }
 
 /**
- * Whether `provider` may serve this person at all: always true for a provider that isn't an
- * `allowlistedOnly` pilot, else only for a GitHub id on its list (and never for an unknown caller).
+ * Whether `provider` may serve this caller at all: always true for a provider that isn't gated,
+ * else an account number (personId) on its `providerAllowlist`, or — for the Fast plans' upstream
+ * (`fastTier`) — an account on a Fast plan. Never for an unknown caller, and never a standard plan.
  */
-export function providerAllows(config: Partial<RegistrySettingsConfig>, id: ProviderId, personId: number | undefined): boolean {
+export function providerAllows(config: Partial<RegistrySettingsConfig>, id: ProviderId, personId: number | undefined, fast = false): boolean {
   if (providerSpec(id).allowlistedOnly !== true) return true;
+  if (fast && providerSpec(id).fastTier === true) return true;
   return typeof personId === "number" && providerAllowlist(config, id).includes(personId);
 }
 
 /**
  * The `firstChoice` upstreams (models.ts) of a model whose own provider isn't a registry one
  * (DeepSeek on Luminal) that can serve this caller now, in order; [] when none can or it has
- * none. An `allowlistedOnly` pilot (Fireworks) is left out for everyone not on its list, so it
- * is never a default or a backup for them. A registry model's own are in registryRoute.
+ * none. The gated pilot upstream (Fireworks) is left out for everyone who isn't allowlisted or
+ * on a Fast plan, so it is never a default or a backup for them. A registry model's own are in
+ * registryRoute.
  */
-export function firstChoiceUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, personId?: number): RegistryProviderId[] {
+export function firstChoiceUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, personId?: number, fast = false): RegistryProviderId[] {
   return (model.firstChoice ?? [])
     .map((upstream) => upstream.provider)
-    .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && providerAllows(config, provider, personId) && upstreamBlock(config, model, provider, spend) === undefined);
+    .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && providerAllows(config, provider, personId, fast) && upstreamBlock(config, model, provider, spend) === undefined);
 }
 
 /** A `firstChoicePercent` value: a whole percent, 0 to 100. */
@@ -554,11 +566,13 @@ export function splitBucket(personId: string | number, provider: string, modelId
  * Whether `provider`, a `firstChoice` upstream of `model` (DeepSeek: Open Relay), is tried first
  * for this person: their place in the split is under `firstChoicePercent` (100: everyone; 0:
  * nobody). A caller without an id (availability checks) is outside the split unless it is 100.
- * An `allowlistedOnly` pilot (Fireworks) is first for exactly the people on its list, whatever
- * the percent says (and for nobody else, whatever their bucket).
+ * A gated upstream (Fireworks) is first for exactly the people on its allowlist or on a Fast
+ * plan (`fast`), whatever the percent says — and for nobody else, whatever their bucket.
  */
-export function firstChoiceFor(config: Partial<RegistrySettingsConfig>, model: FreeModel, provider: ProviderId, personId: string | number | undefined): boolean {
-  if (providerSpec(provider).allowlistedOnly === true) return typeof personId === "number" && providerAllows(config, provider, personId);
+export function firstChoiceFor(config: Partial<RegistrySettingsConfig>, model: FreeModel, provider: ProviderId, personId: string | number | undefined, fast = false): boolean {
+  if (providerSpec(provider).allowlistedOnly === true) {
+    return (typeof personId === "number" || fast) && providerAllows(config, provider, typeof personId === "number" ? personId : undefined, fast);
+  }
   const percent = firstChoicePercent(config, model, provider);
   if (percent >= 100) return true;
   if (percent <= 0 || personId === undefined) return false;

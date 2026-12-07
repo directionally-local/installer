@@ -19,6 +19,7 @@ import { signatureHeader } from "../src/stripe.js";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const GLM = "z-ai/glm-5.3";
 const GLM_FLASH = "z-ai/glm-5.3-flash";
+const HY4 = "tencent/hy4-flash";
 const LIQUID_KEY = "sk-architect-test-secret";
 const HOOK = "https://alerts.test/hook";
 /** Liquid with a key and on, for every plan (the Pro-only default has its own tests below). */
@@ -111,30 +112,45 @@ describe("provider registry: OpenAI and Luminal unchanged", () => {
     );
   });
 
-  it("without a Liquid key, nothing about Liquid shows: models, status, /v1/me, and a request for Kimi is an unknown model", async () => {
-    const { service, token } = await member();
-    assert.deepEqual(await listed(service, token), ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", MODEL]);
+  it("skips a provider with no key instead of trying it: Open Relay serves GLM 5.3 Flash and DeepInfra gets no call", async () => {
+    const { service, token } = await member({ OPENRELAY_API_KEY: "or-e2e-key", OPENRELAY_STATUS: "on" });
+    const response = await chat(service, token, GLM_FLASH);
+    assert.equal(response.status, 200);
+    assert.equal(service.calls.deepinfra.length, 0, "the keyless provider is skipped, not attempted");
+    assert.equal(service.calls.openrelay.length, 1);
+    const [row] = db(service).prepare("SELECT model, upstream FROM requests ORDER BY id").all() as Array<{ model: string; upstream: string }>;
+    assert.deepEqual([row!.model, row!.upstream], [GLM_FLASH, "openrelay"]);
+  });
+
+  it("without a Liquid key, the launch models are still offered on DeepInfra and Kimi stays a Pro perk", async () => {
+    const { service, token } = await member({ DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" });
+    assert.deepEqual(await listed(service, token), ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", MODEL, GLM_FLASH, HY4]);
     const status = (await (await service.request("GET", "/v1/status", { ip: ip() })).json()) as { models: Array<{ id: string }> };
     assert.deepEqual(
       status.models.map((model) => model.id),
-      ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", MODEL],
+      ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", MODEL, KIMI, GLM_FLASH, HY4],
     );
     const me = (await (await service.request("GET", "/v1/me", { token, ip: ip() })).json()) as { models: string[]; pools: Record<string, { models: string[] }> };
-    assert.deepEqual(me.pools.deepseek!.models, [MODEL]);
-    assert.ok(!me.models.includes(KIMI));
+    assert.deepEqual(me.pools.deepseek!.models, [MODEL, KIMI, GLM_FLASH, HY4]);
+    // /v1/me lists the pool's models whole (Kimi too); /v1/models, the client's list, leaves Pro-only out.
+    assert.ok(me.models.includes(KIMI));
+    // Kimi is known (served by DeepInfra) but Pro-only: a Pro prompt, not an unknown model.
     const refused = await chat(service, token, KIMI);
-    assert.equal(refused.status, 400);
-    assert.equal((await errorOf(refused)).code, "model_not_allowed");
+    assert.equal(refused.status, 402);
+    const error = await errorOf(refused);
+    assert.deepEqual({ code: error.code, reason: error.reason }, { code: "provider_limit", reason: "pro_only" });
   });
 
   it("puts Kimi and GLM in the open-models budget, GLM 5.3 off by default, GLM 5.3 Flash on", () => {
-    for (const id of [KIMI, GLM, GLM_FLASH]) {
+    for (const id of [KIMI, GLM]) {
       const model = modelById(id)!;
       assert.equal(model.provider, "liquid");
       assert.equal(model.family, "deepseek", `${id} spends the open-models budget`);
       assert.equal(model.pool, "deepseek");
     }
     assert.deepEqual(providerSettings(readFreeConfig(BASE_ENV), "liquid").models, [KIMI, GLM_FLASH]);
+    // GLM 5.3 Flash moved to DeepInfra (ENG-287); Liquid stays a backup upstream.
+    assert.deepEqual([modelById(GLM_FLASH)!.provider, modelById(GLM_FLASH)!.upstreamModel], ["deepinfra", "zai-org/GLM-5.3-Flash"]);
     assert.deepEqual(new Set(FREE_MODELS.map((model) => model.family)), new Set(["gpt6", "deepseek"]), "no new budget");
   });
 });
@@ -683,7 +699,7 @@ describe("GET /v1/providers", () => {
           id: GLM_FLASH,
           name: "GLM 5.3 Flash",
           family: "glm",
-          contextWindow: 262_144,
+          contextWindow: 1_048_576,
           access: "free",
           clients: ["autopilot", "opencode", "pi", "codex", "grok"],
           status: "on",

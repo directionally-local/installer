@@ -381,6 +381,27 @@ describe("dl t3 turns on T3 Code's OpenCode", () => {
     assert.equal(restored.providerInstances.claudeAgent.config.homePath, "/x");
   });
 
+  it("names all four Claude rows on Plus when the plan lists all four models", async () => {
+    const dir = join(HOME, "all-four-custom");
+    await mkdir(dir, { recursive: true });
+    const path = join(dir, "settings.json");
+    const models = [
+      ...FREE_TIER_MODELS,
+      { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1 Pro", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
+      { id: "tencent/hy4-flash", name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
+      { id: "z-ai/glm-5.3-flash", name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
+    ];
+    const run = runOf(await enableT3OpenCode(path, { allow: async () => true, models, plan: "plus" }));
+    assert.deepEqual(run.result, "enabled");
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).providerInstances.claudeAgent.config.customModels, [
+      { slug: "claude-opus-5-5", name: "dl / Kimi K3.1 (Plus)" },
+      { slug: "claude-sonnet-5-5", name: "dl / DeepSeek V4.1 Flash (Plus)" },
+      { slug: "claude-fable-5-2", name: "dl / GLM 5.3 Flash (Plus)" },
+      { slug: "claude-haiku-5-5", name: "dl / Hy4 Flash (Plus)" },
+    ]);
+    await run.cleanup!();
+  });
+
   it("names the four Claude rows plainly on Starter, where there is one DeepSeek model too", async () => {
     const dir = join(HOME, "starter-custom");
     await mkdir(dir, { recursive: true });

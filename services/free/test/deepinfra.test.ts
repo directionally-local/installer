@@ -50,7 +50,7 @@ function rows(service: Service): Array<Record<string, any>> {
 const rateLimited = () => new Response(JSON.stringify({ error: { message: "slow down", type: "rate_limit" } }), { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } });
 
 describe("DeepInfra: settings", () => {
-  it("is paused with $1,000 of credit by default, and serves every plan, not opt-in, both models on", () => {
+  it("is paused with $1,000 of credit by default, and serves every plan, not opt-in, its models on", () => {
     const defaults = readFreeConfig({ ...BASE_ENV, DEEPINFRA_API_KEY: KEY });
     const settings = providerSettings(defaults, "deepinfra");
     assert.equal(settings.status, "paused");
@@ -58,7 +58,7 @@ describe("DeepInfra: settings", () => {
     assert.equal(settings.weeklyCreditUsd, 25);
     assert.equal(settings.optIn, false);
     assert.equal(settings.plans, "all");
-    assert.deepEqual(settings.models, [MODEL, KIMI]);
+    assert.deepEqual(settings.models, [MODEL, KIMI, "z-ai/glm-5.3-flash", "tencent/hy4-flash"]);
   });
 
   it("reads its env names", () => {

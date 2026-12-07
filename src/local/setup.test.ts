@@ -83,7 +83,7 @@ describe("on this computer: checks", () => {
   });
 
   it("refuses other platforms, and Linux without a user session or Docker access", () => {
-    assert.match(computerProblems({ ...healthy(), platform: "win32" })[0]!, /isn't supported on Windows yet; connect a server instead[\s\S]*WSL 2/);
+    assert.match(computerProblems({ ...healthy(), platform: "win32" })[0]!, /works on macOS and Linux[\s\S]*dl claude[\s\S]*WSL 2/);
     assert.match(computerProblems({ ...healthy(), platform: "freebsd" })[0]!, /macOS and Linux, not freebsd[\s\S]*Connect a server/);
     const linux = computerProblems({ ...healthy(), platform: "linux", systemdUser: false, docker: undefined, dockerDenied: true });
     assert.match(linux[0]!, /systemd user session/);
@@ -106,12 +106,12 @@ describe("on this computer: checks", () => {
   it("refuses Windows before running anything at all: no checklist, no probes, no sh", async () => {
     const system = new FakeComputer();
     const ui = new RecordingUi();
-    await assert.rejects(() => setUp(system, { platform: "win32" }, ui), /Running on this computer isn't supported on Windows yet; connect a server instead/);
+    await assert.rejects(() => setUp(system, { platform: "win32" }, ui), /Running agents on this computer works on macOS and Linux[\s\S]*dl claude/);
     assert.deepEqual(system.commands, []);
     assert.deepEqual(system.probes, []);
     assert.deepEqual(ui.events, []);
-    await assert.rejects(() => localStatus(options(system, { platform: "win32" })), /isn't supported on Windows yet/);
-    await assert.rejects(() => uninstallFromThisComputer({ ...options(system, { platform: "win32" }), ui }), /isn't supported on Windows yet/);
+    await assert.rejects(() => localStatus(options(system, { platform: "win32" })), /works on macOS and Linux[\s\S]*WSL 2/);
+    await assert.rejects(() => uninstallFromThisComputer({ ...options(system, { platform: "win32" }), ui }), /works on macOS and Linux[\s\S]*WSL 2/);
     assert.deepEqual(system.probes, [], "status and uninstall don't probe either");
   });
 

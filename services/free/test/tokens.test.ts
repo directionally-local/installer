@@ -55,7 +55,7 @@ describe("tokens", () => {
   });
 
   it("rejects tampered, unsigned and foreign tokens", async () => {
-    const service = await createService();
+    const service = await createService({ DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" });
     const { access_token } = await service.signIn({ id: ADMIN_ID, login: "owner" });
     const [header, payload] = access_token.split(".") as [string, string, string];
     const claims = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/"))) as Record<string, unknown>;
@@ -73,7 +73,7 @@ describe("tokens", () => {
 
 describe("account", () => {
   it("returns the allowance and every free model", async () => {
-    const service = await createService();
+    const service = await createService({ DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" });
     const { access_token } = await service.signIn({ id: ADMIN_ID, login: "owner" });
     const response = await service.request("GET", "/v1/me", { token: access_token });
     const body = (await response.json()) as { login: string; githubId: number; allowance: Record<string, unknown>; models: string[] };
@@ -83,7 +83,7 @@ describe("account", () => {
     assert.equal(body.allowance.usedThisWeek, 0);
     assert.equal(body.allowance.remaining, 50_000_000);
     assert.equal(body.allowance.resetsAt, "2026-11-09T00:00:00.000Z");
-    assert.deepEqual(body.models, ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "deepseek/deepseek-v4.1-flash-1017"]);
+    assert.deepEqual(body.models, ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "tencent/hy4-flash"]);
 
     const models = (await (await service.request("GET", "/v1/models", { token: access_token })).json()) as { object: string; data: Array<{ id: string; object: string }> };
     assert.equal(models.object, "list");
@@ -92,6 +92,9 @@ describe("account", () => {
       ["gpt-6.1-sol", "model"],
       ["gpt-6-astra", "model"],
       ["deepseek/deepseek-v4.1-flash-1017", "model"],
+      ["moonshotai/kimi-k3.1-pro", "model"],
+      ["z-ai/glm-5.3-flash", "model"],
+      ["tencent/hy4-flash", "model"],
     ]);
   });
 });

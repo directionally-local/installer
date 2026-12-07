@@ -18,7 +18,7 @@ import { DEFAULT_DETECTION_RULES, parseDetectionRules } from "../src/detection-r
 const MINUTE = 60_000;
 const DAY = 86_400_000;
 const LUNA = "gpt-6-luna";
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" };
 
 const fixture = (name: string): Record<string, unknown> => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8")) as Record<string, unknown>;
 const AUTOPILOT = fixture("autopilot-chat.json");
@@ -354,12 +354,12 @@ describe("GPT-6 trust gate", () => {
     // DeepSeek is unaffected, and GPT-6 isn't listed for them.
     assert.equal((await chat(service, token, { ...AUTOPILOT, model: MODEL }, "s-1")).status, 200);
     const models = (await (await service.request("GET", "/v1/models", { token })).json()) as { data: Array<{ id: string }> };
-    assert.deepEqual(models.data.map((model) => model.id), [MODEL]);
+    assert.deepEqual(models.data.map((model) => model.id), [MODEL, "z-ai/glm-5.3-flash", "tencent/hy4-flash"]);
     // An unknown model's refusal names only what they can use.
     const unknown = await errorOf(await chat(service, token, { ...AUTOPILOT, model: "not-a-model" }, "s-1"));
     assert.equal(unknown.code, "model_not_allowed");
-    assert.equal(unknown.message, `This key serves ${MODEL} only, and it can't serve "not-a-model". Your client is pointed at dl: start it without dl, or pick a model dl serves.`);
-    assert.deepEqual(unknown.allowed, [MODEL]);
+    assert.equal(unknown.message, `This key serves ${MODEL}, z-ai/glm-5.3-flash, tencent/hy4-flash only, and it can't serve "not-a-model". Your client is pointed at dl: start it without dl, or pick a model dl serves.`);
+    assert.deepEqual(unknown.allowed, [MODEL, "z-ai/glm-5.3-flash", "tencent/hy4-flash"]);
   });
 
   it("never trusts a person for paying: a top-up, a Pro payment or an active Pro subscription leaves GPT-6 refused", async () => {

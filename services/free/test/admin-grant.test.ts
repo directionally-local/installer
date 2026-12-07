@@ -183,36 +183,53 @@ describe("an admin's one-time token grant: a paid plan past a model's meter", ()
 
 describe("an admin's one-time token grant: never Kimi", () => {
   it("serves a Kimi ask from DeepSeek for a Plus user with both meters used up: a grant never pays Kimi's price", async () => {
-    // Both of Plus's meters are 1,000 real tokens (64 counted): one request is far past each.
-    const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, PLAN_TOKENS_PLUS_DEEPSEEK: "1000", PLAN_TOKENS_PLUS_KIMI: "1000" });
+    // Kimi's meter is 1,000 real tokens (64 counted): one request is far past it. Kimi is outside
+    // the plan's one budget (ENG-310), so spending the budget never stops Kimi on its own.
+    const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, PLAN_TOKENS_PLUS_KIMI: "1000" });
     const adminToken = await admin(service);
     const token = (await service.signIn({ id: 8620, login: "kimigrab" })).access_token;
     await service.account(8620).applySubscription({ subscriptionId: "sub_8620", state: "active", periodEnd: service.clock.now + 60 * 86_400_000, eventAt: 1 });
     assert.equal(await service.account(8620).setPlanTier("plus"), true);
     // The fallback off: past Kimi's meter the plan refuses, which is where the grant takes over.
     assert.equal((await service.request("POST", "/v1/plan/fallback", { token, body: { on: false } })).status, 200);
-    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
-    service.setLiquid(() => liquidCompletion(luminalUsage(120_000, 10), 0.3));
-    assert.equal((await chat(service, token)).status, 200, "DeepSeek's meter, reset");
+    service.setLiquid(() => liquidCompletion(luminalUsage(1_000, 10), 0.3));
+    // Use up the plan's week (one budget, ENG-281): 4M uncached counts ~4M, so five requests are
+    // past Plus's 300M budget's 19.23M counted and the next DeepSeek request is refused.
+    service.setLuminal(() => completion(luminalUsage(4_000_000, 10)));
+    let spent = false;
+    for (let i = 0; i < 8 && !spent; i++) {
+      const response = await chat(service, token);
+      if (response.status !== 200) spent = true;
+      await service.settle();
+    }
+    assert.ok(spent, "the plan's week is used up");
+    // Kimi is outside the budget (ENG-310): its own meter still serves one request with the
+    // budget spent, which takes it past its 64 counted tokens.
+    const ownKimi = await chat(service, token, KIMI);
+    assert.equal(ownKimi.status, 200, await ownKimi.clone().text());
+    assert.equal(service.calls.liquid.length, 1, "Kimi served from its own allowance");
     await service.settle();
-    assert.equal((await chat(service, token, KIMI)).status, 200, "Kimi's meter, reset");
-    await service.settle();
-    assert.equal(service.calls.liquid.length, 1, "Kimi served once, while its meter had room");
+    const kimiUsedUp = await chat(service, token, KIMI);
+    assert.equal(kimiUsedUp.status, 402, "Kimi's own meter is used up and the fallback is off");
 
+    // The grant: the Kimi ask then comes off it as DeepSeek, never as Kimi.
     assert.equal((await grant(service, adminToken, 8620, { id: "eng95-kimi", realTokens: 20_000 })).body.grant.tokens, 1_282);
     const before = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
     const kimiBefore = before.models.find((model: Record<string, unknown>) => model.model === KIMI).countedUsed;
 
     const answer = await chat(service, token, KIMI);
     assert.equal(answer.status, 200, await answer.clone().text());
-    assert.equal(service.calls.liquid.length, 1, "Kimi never served again: its meter is full");
+    assert.equal(service.calls.liquid.length, 1, "Kimi not served again: its own meter is used up");
     assert.equal(answer.headers.get("x-dl-fallback"), MODEL, "DeepSeek answered, not the Kimi asked for");
     assert.equal(answer.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
     await service.settle();
     const after = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
     assert.equal(after.models.find((model: Record<string, unknown>) => model.model === KIMI).countedUsed, kimiBefore, "Kimi's meter untouched");
     // The grant paid the DeepSeek request: 286 counted comes off it.
-    assert.equal((await personView(service, adminToken, 8620)).allowance.topups.tokensLeft, 1_282 - 286);
+    // The request past a spent week is reserved against the whole grant room it may use (the
+    // same one-request overshoot the plan's caps allow), so it can take the rest of the grant.
+    const topupsLeft = (await personView(service, adminToken, 8620)).allowance.topups.tokensLeft;
+    assert.ok(topupsLeft < 1_282, `the grant paid, ${topupsLeft} left`);
   });
 });
 

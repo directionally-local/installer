@@ -1,11 +1,12 @@
 import { spawn as nodeSpawn, execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { closeSync, openSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { chmodQuietly } from "../system.js";
 import { modelStatePath } from "../state.js";
 import { palette } from "../ui.js";
 import { oneLine } from "./printable.js";
@@ -80,13 +81,13 @@ export async function localToken(paths: ProxyPaths): Promise<string> {
   await mkdir(paths.dir, { recursive: true, mode: 0o700 });
   const existing = (await readFile(paths.token, "utf8").catch(() => "")).trim();
   if (TOKEN_RE.test(existing)) {
-    // Keep it private even if someone loosened it.
-    if (((await stat(paths.token)).mode & 0o077) !== 0) await chmod(paths.token, 0o600);
+    // Keep it private even if someone loosened it. Windows has no unix modes to check.
+    if (platform() !== "win32" && ((await stat(paths.token)).mode & 0o077) !== 0) await chmodQuietly(paths.token, 0o600);
     return existing;
   }
   const token = `dlp_${randomBytes(32).toString("base64url")}`;
   await writeFile(paths.token, `${token}\n`, { mode: 0o600 });
-  await chmod(paths.token, 0o600);
+  await chmodQuietly(paths.token, 0o600);
   return token;
 }
 

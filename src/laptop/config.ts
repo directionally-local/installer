@@ -1,6 +1,7 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { chmodQuietly } from "../system.js";
 
 /** A paired Autopilot server. The token is an Aster client credential, never a provider key. */
 export interface RemoteServer {
@@ -209,7 +210,7 @@ async function writeRemotes(file: Remotes, path: string): Promise<void> {
     ...(file.lastUsed ? { lastUsed: file.lastUsed } : {}),
   };
   await writeFile(temp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 });
-  await chmod(temp, 0o600);
+  await chmodQuietly(temp, 0o600);
   await rename(temp, path);
 }
 

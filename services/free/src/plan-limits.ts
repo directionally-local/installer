@@ -7,8 +7,9 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { approxTokens, countedFactor, PLAN_MODEL_KEYS, displayName, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
 import { weekEnd } from "./week.js";
+import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
 /** Where the upgrade line points (shown without the scheme). */
 export const UPGRADE_URL = "https://dl.new/upgrade";
@@ -61,11 +62,19 @@ export function warningNotice(name: string, usedReal: number, limitReal: number)
 }
 
 /**
- * The 100% error: "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h).
- * Upgrade to Plus for ~150M/week: dl.new/upgrade". No upgrade line on the top plan.
+ * The 100% error. On a standard plan with the one budget on (`safetyCap`), a model's cap is a
+ * ceiling inside that budget, not an allowance of its own: "Hy4 Flash safety cap reached for this
+ * week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h). Your other models draw
+ * on the same weekly budget." The week is not over, so the other models still serve. On the Fast
+ * line the model IS the plan's allowance: "DeepSeek V4.1 Flash weekly limit reached, resumes Mon
+ * 00:00 UTC (in 4d 12h)." Either way, the upgrade line follows when a bigger plan has more. No
+ * upgrade line on the top plan.
  */
-export function limitMessage(name: string, now: number, upgrade: { plan: PaidPlan; realTokens: number } | undefined): string {
-  const base = `${name} weekly limit reached, resumes ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+export function limitMessage(name: string, now: number, upgrade: { plan: PaidPlan; realTokens: number } | undefined, safetyCap = false): string {
+  const reset = `${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))})`;
+  const base = safetyCap
+    ? `${name} safety cap reached for this week (inside your one weekly budget). Resets ${reset}. Your other models draw on the same weekly budget.`
+    : `${name} weekly limit reached, resumes ${reset}.`;
   return upgrade ? `${base} Upgrade to ${planName(upgrade.plan)} for ${approxTokens(upgrade.realTokens)}/week: ${UPGRADE_SHOWN}` : base;
 }
 
@@ -104,7 +113,7 @@ export type PlanDecision =
     }
   | { kind: "refuse"; status: 402; code: "plan_limit" | "provider_limit"; message: string; details: Record<string, unknown> };
 
-export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: number };
+export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: number; planBudgetOn?: boolean };
 
 /** A model's meter on a plan, from this week's counted tokens; undefined when the plan doesn't include it. */
 export function meterFor(plan: PaidPlan, modelId: string, counted: number, config: PlanDecisionConfig): ModelMeter | undefined {
@@ -143,26 +152,93 @@ export function decide(input: {
       details: { reason: "not_in_plan", plan, model: requested, alternative: DEEPSEEK_MODEL, resetsAt: null, ...(upgrade ? { upgradeUrl: UPGRADE_URL, upgradePlan: upgrade } : {}) },
     };
   }
+  // The plan's one weekly budget (plans.ts planBudget): DeepSeek, Hy4 and GLM spend from it at
+  // their rates, so a person can mix them but never draw every model's whole allowance. Checked
+  // first, so the week ends on the budget's message whatever was drawn last. On unless the owner
+  // turns it off (planBudgetOn). Kimi K3.1 is outside it (ENG-310): its own weekly allowance,
+  // gated only by its own meter, and never refused by the budget.
+  const budgetOn = config.planBudgetOn !== false && !isFastPlan(plan);
+  const budgetSpent = () => {
+    if (!budgetOn) return undefined;
+    const budget = planBudget(plan, config);
+    const used = planBudgetUsed(plan, input.counted, config);
+    return used >= budget.countedUnits ? { budget, used } : undefined;
+  };
+  if (isBudgetModel(requested)) {
+    const spent = budgetSpent();
+    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback);
+  }
   if (meter.counted < meter.limit) return { kind: "serve", model: requested, meter, fellBack: false };
-  // Used up: DeepSeek in its place when the person allows it and DeepSeek has room.
+  // Used up: DeepSeek in its place when the person allows it and DeepSeek has room. DeepSeek
+  // spends the budget, so a fallback from Kimi still needs the budget to have room.
   if (input.fallback && requested !== DEEPSEEK_MODEL && input.deepseekAvailable) {
     const deepseek = meterFor(plan, DEEPSEEK_MODEL, input.counted[DEEPSEEK_MODEL] ?? 0, config);
-    if (deepseek && deepseek.counted < deepseek.limit) {
-      return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
+    if (deepseek) {
+      const spent = budgetSpent();
+      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback);
+      if (deepseek.counted < deepseek.limit) {
+        return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
+      }
     }
   }
   return limitRefusal(plan, meter, now, config, input.fallback);
+}
+
+/**
+ * The refusal for a plan whose shared weekly budget is spent, with the plan's allowances. The
+ * allowances come from planAllowanceText(plan, config) - the same words as dl.new/pricing and
+ * every other surface - so the message names only the models this plan includes.
+ */
+export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: PaidPlan, config: PlanDecisionConfig, upgrade?: { plan: PaidPlan; realTokens: number; model: string }): string {
+  const share = limitReal > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / limitReal) * 100))) : 100;
+  const base = `Weekly budget used: ${share}%. ${planAllowanceText(plan, config)}. Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+  return upgrade ? `${base} Upgrade to ${planName(upgrade.plan)} for ${allowanceTokens(upgrade.realTokens)} ${rateName(upgrade.model)} a week: ${UPGRADE_SHOWN}` : base;
+}
+
+export function budgetRefusal(
+  plan: PaidPlan,
+  meter: ModelMeter,
+  usedUnits: number,
+  budget: { realUnits: number; countedUnits: number; rates: Readonly<Record<string, number>> },
+  now: number,
+  config: PlanDecisionConfig,
+  fallback = true,
+): Extract<PlanDecision, { kind: "refuse" }> {
+  const upgrade = upgradeFor(plan, meter.model, config);
+  const usedReal = usedUnits / countedFactor(config.cachedTokenWeight);
+  return {
+    kind: "refuse",
+    status: 402,
+    code: "plan_limit",
+    message: budgetMessage(usedReal, budget.realUnits, now, plan, config, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens, model: meter.model } : undefined),
+    details: {
+      plan,
+      model: meter.model,
+      reason: "budget",
+      resetsAt: new Date(weekEnd(now)).toISOString(),
+      retryAfterSeconds: Math.max(1, Math.ceil((weekEnd(now) - now) / 1000)),
+      budgetUsedUnits: Math.round(usedUnits),
+      budgetLimitUnits: budget.countedUnits,
+      rates: Object.fromEntries(Object.entries(budget.rates).map(([key, rate]) => [key, rateDisplay(rate)])),
+      fallback,
+      ...(upgrade ? { upgradeUrl: UPGRADE_URL, upgradePlan: upgrade.plan } : {}),
+    },
+  };
 }
 
 /** The 100% refusal for a meter, with the upgrade line when a bigger plan has more of the model. */
 export function limitRefusal(plan: PaidPlan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true): Extract<PlanDecision, { kind: "refuse" }> {
   const upgrade = upgradeFor(plan, meter.model, config);
   const resetsAt = new Date(weekEnd(now)).toISOString();
+  // On a standard plan with the budget on, a budget model's cap is a safety net inside the budget,
+  // not an allowance of its own (the Fast line's single model is the plan's whole allowance).
+  // Kimi's cap IS its own weekly allowance (ENG-310), so it reads as a weekly limit.
+  const safetyCap = config.planBudgetOn !== false && !isFastPlan(plan) && isBudgetModel(meter.model);
   return {
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined),
+    message: limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined, safetyCap),
     details: {
       plan,
       model: meter.model,

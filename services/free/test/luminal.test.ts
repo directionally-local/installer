@@ -199,7 +199,7 @@ describe("Luminal errors (no automatic fallback)", () => {
     assert.equal(aborted, true, "the Luminal request is aborted");
     assert.equal(service.calls.openRouter.length, 0);
     assert.equal(rows(service).at(-1)!.status, "upstream_timeout");
-    assert.equal(readFreeConfig({ OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) }).luminalFirstByteTimeoutSeconds, 30);
+    assert.equal(readFreeConfig({ OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) }).luminalFirstByteTimeoutSeconds, 12);
   });
 
   it("passes a stream that fails after content through as it is, without switching", async () => {
@@ -411,7 +411,11 @@ describe("upstream telemetry, dashboard and alerts", () => {
       });
       assert.equal((await chat(service, token)).status, 200);
     }
-    service.setLuminal(() => new Response("busy", { status: 429 }));
+    // A slow failure: if the p99 counted failed requests it would be this 20 s, not 10 s.
+    service.setLuminal(() => {
+      service.clock.now += 20_000;
+      return new Response("busy", { status: 429 });
+    });
     await chat(service, token);
     await service.request("POST", "/admin/config", { token: adminToken, body: { primaryUpstream: "openrouter" } });
     service.setOpenRouter(() => completion(usage(100, 10, 0, 0.01)));
@@ -429,6 +433,8 @@ describe("upstream telemetry, dashboard and alerts", () => {
     assert.equal(luminalToday.errors, "1");
     assert.equal(luminalToday.ttft_median_ms, "5000");
     assert.equal(luminalToday.ttft_p90_ms, "9000");
+    // p99 TTFB counts only successful requests: the slow 429 above is left out (ENG-351).
+    assert.equal(luminalToday.ttfb_p99_ms, "10000");
     assert.equal(luminalToday.cache_hit_share, "0.75");
     assert.equal(luminalToday.cash_usd, "0");
     assert.ok(Number(luminalToday.credit_usd) > 0);

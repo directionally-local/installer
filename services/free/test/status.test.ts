@@ -52,7 +52,7 @@ const LUMINAL = { LUMINAL_API_KEY: "lum-test", PRIMARY_UPSTREAM: "luminal", LUMI
 
 describe("GET /v1/status", () => {
   it("is open with no auth, cacheable for 30 s, CORS for anyone, no numbers", async () => {
-    const service = await createService({ OPEN_ADMISSION: "true", GLOBAL_WEEKLY_USD_CAP: "250" });
+    const service = await createService({ OPEN_ADMISSION: "true", GLOBAL_WEEKLY_USD_CAP: "250", DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" });
     const { response, body, text } = await get(service);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "public, max-age=30");
@@ -64,6 +64,9 @@ describe("GET /v1/status", () => {
       { id: "gpt-6.1-sol", available: false },
       { id: "gpt-6-astra", available: false },
       { id: "deepseek/deepseek-v4.1-flash-1017", available: true },
+      { id: "moonshotai/kimi-k3.1-pro", available: true },
+      { id: "z-ai/glm-5.3-flash", available: true },
+      { id: "tencent/hy4-flash", available: true },
     ]);
     assertNoNumbers(text, body);
     const preflight = await service.request("OPTIONS", "/v1/status");

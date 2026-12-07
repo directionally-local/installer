@@ -52,6 +52,16 @@ export interface System {
   log(line: string): void;
 }
 
+/**
+ * chmod is advisory on FAT/exFAT and ignored on Windows, where chmod can throw EPERM. This is
+ * therefore a no-op on win32. On every other platform it throws exactly like a plain chmod: a
+ * failed chmod must not leave a secret with the wrong mode unnoticed.
+ */
+export async function chmodQuietly(path: string, mode: number, platform: NodeJS.Platform = process.platform): Promise<void> {
+  if (platform === "win32") return;
+  await chmod(path, mode);
+}
+
 export class CommandError extends Error {
   constructor(readonly command: string, readonly result: RunResult) {
     super(`${command} failed (exit ${result.code})${result.stderr.trim() ? `: ${result.stderr.trim().split("\n").slice(-3).join(" ")}` : ""}`);
@@ -137,7 +147,7 @@ export class RealSystem implements System {
     const mode = options.mode ?? 0o644;
     // Create with the final mode so a secret is never briefly world-readable.
     await writeFile(path, content, { mode });
-    await chmod(path, mode);
+    await chmodQuietly(path, mode);
     if (options.owner) await this.chown(path, options.owner);
   }
 
@@ -151,7 +161,7 @@ export class RealSystem implements System {
     for (let dir = resolve(path); !(await this.exists(dir)); dir = dirname(dir)) created.unshift(dir);
     await mkdir(path, { recursive: true, ...(options.mode !== undefined ? { mode: options.mode } : {}) });
     for (const dir of created.length > 0 ? created : [resolve(path)]) {
-      if (options.mode !== undefined) await chmod(dir, options.mode);
+      if (options.mode !== undefined) await chmodQuietly(dir, options.mode);
       if (options.owner) await this.chown(dir, options.owner);
     }
   }
