@@ -17,7 +17,7 @@ import { providerSettings } from "../src/providers.js";
 const KEY = "al_test_secret";
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
 /** Autoloops on and listing DeepSeek, but not first (its firstChoicePercent stays 0): Luminal serves, Autoloops is the backup. */
-const ENABLED = { AUTOLOOPS_API_KEY: KEY, AUTOLOOPS_STATUS: "on", AUTOLOOPS_MODELS: MODEL, AUTOLOOPS_CREDIT_USD: "1", AUTOLOOPS_WEEKLY_CREDIT_USD: "1" };
+const ENABLED = { AUTOLOOPS_API_KEY: KEY, AUTOLOOPS_STATUS: "on", AUTOLOOPS_MODELS: MODEL, AUTOLOOPS_CREDIT_USD: "1000", AUTOLOOPS_WEEKLY_CREDIT_USD: "1000" };
 /** Autoloops first for everyone on DeepSeek, so Luminal is its backup. */
 const FIRST = { ...ENABLED, AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" };
 
