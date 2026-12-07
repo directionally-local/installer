@@ -305,6 +305,30 @@ export async function statusUptime(status: StatusEnv["STATUS"], days: number, no
   return (await response.json()) as UptimeReport;
 }
 
+/** What a void deleted (or, on a dry run, would delete): rows per rollup. */
+export interface StatusVoidResult {
+  minutes: number;
+  hours: number;
+  days: number;
+}
+
+/**
+ * Voids a window of history (POST /admin/status/void): the StatusObject drops every minute, hour
+ * and day bucket the window touches (whole-bucket by design, status-object.ts #void). `dryRun`
+ * counts only.
+ */
+export async function statusVoid(status: StatusEnv["STATUS"], from: number, to: number, dryRun = false): Promise<StatusVoidResult> {
+  const response = await status.getByName("status").fetch(
+    new Request("https://status.internal/void", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ from, to, dryRun }),
+    }),
+  );
+  if (!response.ok) throw new Error(`status void: ${response.status}`);
+  return ((await response.json()) as { deleted: StatusVoidResult }).deleted;
+}
+
 /** One target as the admin endpoint shows it: its name and route, and its totals over the range. */
 export interface UptimeTargetView {
   id: string;

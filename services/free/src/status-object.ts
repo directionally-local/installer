@@ -21,6 +21,8 @@ export const STATUS_DAY_KEEP = 90;
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
+/** Hours in a UTC day: a row's hour index is day * this + hour (the same as floor(ms / HOUR_MS)). */
+const HOURS_PER_DAY = 24;
 
 /** The UTC day a moment falls in (days since the epoch). */
 export function dayOf(ms: number): number {
@@ -133,6 +135,7 @@ export class StatusObject extends DurableObject {
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname.replace(/\/+$/, "");
     if (request.method === "POST" && path === "/probe") return this.#probe(request);
+    if (request.method === "POST" && path === "/void") return this.#void(request);
     if (request.method === "GET" && path === "/uptime") return this.#uptime(new URL(request.url));
     return new Response("not found", { status: 404 });
   }
@@ -195,6 +198,54 @@ export class StatusObject extends DurableObject {
     return inserted;
   }
 
+  /**
+   * Drops a window of history (POST /admin/status/void, Ash's spec: "drops those minutes from the
+   * minute, hour and day rollups and logs it in config_log"). Whole-bucket by design: a voided hour
+   * loses every probe in it, and a voided day every probe in that day, not just the window's
+   * minutes, because the hour and day rows are counts with no minutes left to subtract from. That
+   * also makes the void idempotent: re-running it finds nothing and deletes 0.
+   *
+   * `dryRun` counts what would go (SELECT COUNT(*)) and deletes nothing, same shape.
+   */
+  async #void(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return new Response("bad request", { status: 400 });
+    }
+    const parsed = parseVoid(body);
+    if (!parsed) return new Response("bad request", { status: 400 });
+    const { from, to, dryRun } = parsed;
+    // The slot, hour and day buckets the window touches, inclusive on both ends: every bucket whose
+    // start falls in [start(from), start(to)].
+    const fromSlot = slotOf(from);
+    const toSlot = slotOf(to);
+    const fromHour = Math.floor(from / HOUR_MS);
+    const toHour = Math.floor(to / HOUR_MS);
+    const fromDay = dayOf(from);
+    const toDay = dayOf(to);
+    const sql = this.ctx.storage.sql;
+    const count = (query: string, ...bindings: number[]): number => sql.exec<{ n: number }>(query, ...bindings).one().n;
+    const deleted = this.ctx.storage.transactionSync(() => {
+      if (dryRun) {
+        return {
+          minutes: count("SELECT COUNT(*) AS n FROM status_minute WHERE at_minute BETWEEN ? AND ?", fromSlot, toSlot),
+          hours: count("SELECT COUNT(*) AS n FROM status_hour WHERE (day * ? + hour) BETWEEN ? AND ?", HOURS_PER_DAY, fromHour, toHour),
+          days: count("SELECT COUNT(*) AS n FROM status_day WHERE day BETWEEN ? AND ?", fromDay, toDay),
+        };
+      }
+      sql.exec("DELETE FROM status_minute WHERE at_minute BETWEEN ? AND ?", fromSlot, toSlot);
+      const minutes = sql.exec<{ changed: number }>("SELECT changes() AS changed").one().changed;
+      sql.exec("DELETE FROM status_hour WHERE (day * ? + hour) BETWEEN ? AND ?", HOURS_PER_DAY, fromHour, toHour);
+      const hours = sql.exec<{ changed: number }>("SELECT changes() AS changed").one().changed;
+      sql.exec("DELETE FROM status_day WHERE day BETWEEN ? AND ?", fromDay, toDay);
+      const days = sql.exec<{ changed: number }>("SELECT changes() AS changed").one().changed;
+      return { minutes, hours, days };
+    });
+    return Response.json({ deleted });
+  }
+
   /** The days and hours (per target) with rows in the range, and each target's totals. */
   #uptime(url: URL): Response {
     const rawDays = url.searchParams.get("days");
@@ -229,6 +280,16 @@ export class StatusObject extends DurableObject {
     };
     return Response.json(report);
   }
+}
+
+/** A void's window, or undefined when it isn't {from, to} epoch ms with from < to (and optional dryRun). */
+function parseVoid(body: unknown): { from: number; to: number; dryRun: boolean } | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const { from, to, dryRun } = body as { from?: unknown; to?: unknown; dryRun?: unknown };
+  if (!Number.isInteger(from) || !Number.isInteger(to)) return undefined;
+  if ((from as number) >= (to as number)) return undefined;
+  if (dryRun !== undefined && typeof dryRun !== "boolean") return undefined;
+  return { from: from as number, to: to as number, dryRun: dryRun === true };
 }
 
 /** A posted body's results, or undefined when it isn't the shape the run sends. */

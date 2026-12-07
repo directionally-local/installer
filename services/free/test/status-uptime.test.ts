@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, NOW, createService, type Service } from "./harness.js";
+import { ADMIN_ID, NOW, createInvite, createService, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import type { StatusTarget } from "../src/status-probe.js";
 
@@ -313,6 +313,151 @@ describe("GET /admin/status/uptime", () => {
     const token = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     assert.equal((await service.request("GET", "/admin/status/uptime?days=0", { token })).status, 400);
     assert.equal((await service.request("GET", "/admin/status/uptime?days=91", { token })).status, 400);
+  });
+});
+
+describe("POST /admin/status/void", () => {
+  /** 2026-12-07 18:50 UTC: the window's start (the spec's example). */
+  const VOID_FROM = Date.parse("2026-12-07T18:50:00.000Z");
+  /** 2026-12-07 19:36 UTC: the window's end. */
+  const VOID_TO = Date.parse("2026-12-07T19:36:00.000Z");
+  /** 2026-12-07 17:55 UTC: before the window, the same day. */
+  const BEFORE = Date.parse("2026-12-07T17:55:00.000Z");
+
+  /** A service whose probes run, with an admin token and a non-admin one (admin.test.ts's setup). */
+  async function voidService(): Promise<{ service: Service; admin: string; member: string }> {
+    const service = await statusService();
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const member = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) })).access_token;
+    return { service, admin, member };
+  }
+
+  /**
+   * Probes at each moment (one slot each), so the rollups have rows across hours and days, then
+   * signs in: seeding moves the clock to the window's day, and an access token lasts an hour.
+   */
+  async function seeded(moments: number[]): Promise<{ service: Service; admin: string; member: string }> {
+    const service = await statusService();
+    for (const at of moments) await scheduled(service, at);
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const member = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) })).access_token;
+    return { service, admin, member };
+  }
+
+  /** Every row of the three rollups, for a before/after comparison. */
+  function snapshot(service: Service) {
+    return {
+      minutes: rows(service, "SELECT at_minute, target_id, ok FROM status_minute ORDER BY at_minute, target_id"),
+      hours: rows(service, "SELECT day, hour, target_id, probes, ok FROM status_hour ORDER BY day, hour, target_id"),
+      days: rows(service, "SELECT day, target_id, probes, ok FROM status_day ORDER BY day, target_id"),
+    };
+  }
+
+  const voidRequest = (service: Service, token: string | undefined, body: unknown) => service.request("POST", "/admin/status/void", { ...(token ? { token } : {}), body });
+
+  it("needs an admin token", async () => {
+    const { service, member } = await voidService();
+    assert.equal((await voidRequest(service, undefined, { from: VOID_FROM, to: VOID_TO, reason: "test" })).status, 401);
+    assert.equal((await voidRequest(service, member, { from: VOID_FROM, to: VOID_TO, reason: "test" })).status, 403);
+  });
+
+  it("drops the window's minutes, its hours and its day, and leaves the rest", async () => {
+    // The day before, the same day before the window, inside the window (hours 18 and 19), and the
+    // day after: every one its own slot.
+    const dayBefore = VOID_FROM - DAY;
+    const dayAfter = VOID_FROM + DAY;
+    const { service, admin } = await seeded([dayBefore, BEFORE, VOID_FROM, VOID_FROM + 30 * MINUTE, VOID_TO, dayAfter]);
+    const before = snapshot(service);
+    assert.ok(before.minutes.length >= 6, "a minute per probe");
+    assert.ok(before.hours.some((row) => (row as { hour: number }).hour === 18), "hour 18 has a row");
+    assert.ok(before.hours.some((row) => (row as { hour: number }).hour === 19), "hour 19 has a row");
+
+    const response = await voidRequest(service, admin, { from: VOID_FROM, to: VOID_TO, reason: "upstream outage, not ours" });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { from: number; to: number; reason: string; dryRun: boolean; deleted: { minutes: number; hours: number; days: number }; log: { key: string } | null };
+    assert.deepEqual(body, { from: VOID_FROM, to: VOID_TO, reason: "upstream outage, not ours", dryRun: false, deleted: body.deleted, log: { key: "status_void" } });
+    assert.ok(body.deleted.minutes > 0 && body.deleted.hours > 0 && body.deleted.days > 0, JSON.stringify(body.deleted));
+
+    const after = snapshot(service);
+    // The window's slots are gone, inclusive on both ends.
+    const slots = after.minutes.map((row) => (row as { at_minute: number }).at_minute);
+    for (const at of [VOID_FROM, VOID_FROM + 30 * MINUTE, VOID_TO]) assert.ok(!slots.includes(slotOf(at)), new Date(at).toISOString());
+    // Every hour bucket the window touches is gone, for every target (the voided day's hours 18
+    // and 19; the day before and after keep their own hour 18).
+    const voidedDayHours = after.hours.filter((row) => (row as { day: number }).day === dayOf(VOID_FROM)).map((row) => (row as { hour: number }).hour);
+    assert.ok(!voidedDayHours.includes(18) && !voidedDayHours.includes(19), "hours 18 and 19 are gone");
+    // The day row is gone.
+    assert.ok(!after.days.some((row) => (row as { day: number }).day === dayOf(VOID_FROM)), "the day is gone");
+    // Outside the window: untouched in all three tables.
+    assert.ok(slots.includes(slotOf(BEFORE)), "17:55 the same day stays");
+    assert.ok(slots.includes(slotOf(dayBefore)) && slots.includes(slotOf(dayAfter)), "the day before and after stay");
+    assert.ok(after.hours.some((row) => (row as { day: number; hour: number }).day === dayOf(BEFORE) && (row as { hour: number }).hour === hourOf(BEFORE)), "17:55's hour stays");
+    assert.ok(after.days.some((row) => (row as { day: number }).day === dayOf(dayBefore)), "the day before stays");
+    assert.ok(after.days.some((row) => (row as { day: number }).day === dayOf(dayAfter)), "the day after stays");
+    // Re-running it deletes nothing: the void is idempotent.
+    const again = (await (await voidRequest(service, admin, { from: VOID_FROM, to: VOID_TO, reason: "again" })).json()) as { deleted: { minutes: number; hours: number; days: number } };
+    assert.deepEqual(again.deleted, { minutes: 0, hours: 0, days: 0 });
+  });
+
+  it("no longer reports the voided hours on GET /admin/status/uptime", async () => {
+    const { service, admin } = await seeded([BEFORE, VOID_FROM, VOID_FROM + 30 * MINUTE, VOID_TO]);
+    const read = async () => (await (await service.request("GET", "/admin/status/uptime", { token: admin })).json()) as { days: Array<{ day: number; hours: Record<string, Array<{ hour: number; probes: number; ok: number }>> }>; targets: Array<{ id: string; probes: number }> };
+    const before = await read();
+    const day = before.days.find((entry) => entry.day === dayOf(VOID_FROM))!;
+    assert.ok(day.hours.deepseek!.some((entry) => entry.hour === 18) && day.hours.deepseek!.some((entry) => entry.hour === 19));
+    assert.equal((await voidRequest(service, admin, { from: VOID_FROM, to: VOID_TO, reason: "test" })).status, 200);
+    const after = await read();
+    // The report reads status_hour: the voided hours are gone for every target, and the day's only
+    // remaining row is 17:55's hour (the day row itself went, whole-bucket by design).
+    assert.ok(!after.days.some((entry) => Object.values(entry.hours).some((hours) => hours.some((hour) => hour.hour === 18 || hour.hour === 19))), "no target reports hours 18 or 19");
+    const left = after.days.find((entry) => entry.day === dayOf(VOID_FROM))!;
+    assert.deepEqual(left.hours.deepseek, [{ hour: hourOf(BEFORE), probes: 1, ok: 1 }], "only 17:55's hour is left");
+    assert.equal(after.targets.find((entry) => entry.id === "deepseek")!.probes, 1, "the totals count only what is left");
+  });
+
+  it("a dry run deletes nothing and reports the same counts", async () => {
+    const { service, admin } = await seeded([BEFORE, VOID_FROM, VOID_FROM + 30 * MINUTE, VOID_TO]);
+    const before = snapshot(service);
+    const dry = (await (await voidRequest(service, admin, { from: VOID_FROM, to: VOID_TO, reason: "test", dryRun: true })).json()) as { dryRun: boolean; deleted: { minutes: number; hours: number; days: number }; log: unknown };
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.log, null, "a dry run logs nothing");
+    assert.deepEqual(snapshot(service), before, "nothing was deleted");
+    const real = (await (await voidRequest(service, admin, { from: VOID_FROM, to: VOID_TO, reason: "test" })).json()) as { deleted: { minutes: number; hours: number; days: number } };
+    assert.deepEqual(real.deleted, dry.deleted, "the dry run counted what the real run deleted");
+  });
+
+  it("logs the real void in config_log, and a dry run leaves no row", async () => {
+    const { service, admin } = await seeded([VOID_FROM, VOID_FROM + 30 * MINUTE]);
+    const log = async () => (await service.directory().configLog(10)) as Array<{ key: string; newValue: unknown }>;
+    await voidRequest(service, admin, { from: VOID_FROM, to: VOID_TO, reason: "dry", dryRun: true });
+    assert.equal((await log()).filter((row) => row.key === "status_void").length, 0, "a dry run logs nothing");
+    const real = (await (await voidRequest(service, admin, { from: VOID_FROM, to: VOID_TO, reason: "upstream outage" })).json()) as { deleted: { minutes: number; hours: number; days: number } };
+    const entries = (await log()).filter((row) => row.key === "status_void");
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0]!.newValue, { from: VOID_FROM, to: VOID_TO, reason: "upstream outage", result: real.deleted });
+    // And it shows on GET /admin/config's log.
+    const view = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { log: Array<{ key: string; changedByLogin: string }> };
+    assert.equal(view.log.find((row) => row.key === "status_void")!.changedByLogin, "owner");
+  });
+
+  it("refuses a bad window or reason", async () => {
+    const { service, admin } = await voidService();
+    const cases: Array<[string, unknown]> = [
+      ["from >= to", { from: VOID_TO, to: VOID_FROM, reason: "test" }],
+      ["from == to", { from: VOID_FROM, to: VOID_FROM, reason: "test" }],
+      ["over 7 days", { from: VOID_FROM, to: VOID_FROM + 7 * DAY + 1, reason: "test" }],
+      ["empty reason", { from: VOID_FROM, to: VOID_TO, reason: "   " }],
+      ["no reason", { from: VOID_FROM, to: VOID_TO }],
+      ["non-integer from", { from: VOID_FROM + 0.5, to: VOID_TO, reason: "test" }],
+      ["dryRun not a boolean", { from: VOID_FROM, to: VOID_TO, reason: "test", dryRun: "yes" }],
+    ];
+    for (const [label, body] of cases) {
+      const response = await voidRequest(service, admin, body);
+      assert.equal(response.status, 400, label);
+      assert.equal(((await response.json()) as { error: { code: string } }).error.code, "invalid_request", label);
+    }
+    // Exactly 7 days is allowed.
+    assert.equal((await voidRequest(service, admin, { from: VOID_FROM, to: VOID_FROM + 7 * DAY, reason: "test", dryRun: true })).status, 200);
   });
 });
 

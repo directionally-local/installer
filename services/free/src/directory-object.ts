@@ -3172,6 +3172,14 @@ export class DirectoryObject extends DurableObject {
     return this.#overrides();
   }
 
+  /**
+   * Logs an admin's void of a window of status history (POST /admin/status/void) in the config log:
+   * the window, why, and what it deleted. Never a dry run (nothing changed).
+   */
+  async logStatusVoid(entry: { from: number; to: number; reason: string; result: { minutes: number; hours: number; days: number } }, actor: { githubId: number; login: string; now: number }): Promise<void> {
+    this.#log("status_void", undefined, entry, actor);
+  }
+
   /** The most recent changes to runtime settings and the kill switch, newest first. */
   async configLog(limit = 50): Promise<ConfigChange[]> {
     type Row = { id: number; key: string; old_value: string | null; new_value: string | null; changed_by: number; changed_by_login: string; changed_at: number };
