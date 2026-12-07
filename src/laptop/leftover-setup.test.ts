@@ -45,14 +45,12 @@ describe("leftover by-hand dl setup", () => {
     const provider = codex.find((finding) => finding.what.startsWith("model_provider"))!;
     assert.equal(provider.where, "~/.codex/config.toml:2");
     assert.equal(provider.breaks, true);
-    assert.match(provider.fix, /dl codex/);
-    assert.match(provider.fix, /delete/);
+    assert.equal(provider.fix, "delete the model_provider line (line 2)");
 
     const baseUrl = codex.find((finding) => finding.what.startsWith("base_url"))!;
     assert.equal(baseUrl.where, "~/.codex/config.toml:6");
     assert.equal(baseUrl.breaks, true);
-    assert.match(baseUrl.fix, /dl codex/);
-    assert.match(baseUrl.fix, /delete/);
+    assert.equal(baseUrl.fix, "delete the [model_providers.dl] table (lines 4-9)");
   });
 
   it("honours CODEX_HOME and shows a path outside home as it is", async (t) => {
@@ -118,9 +116,10 @@ describe("leftover by-hand dl setup", () => {
       },
     });
     const shell = findings.filter((finding) => finding.source === "shell");
-    assert.ok(shell.some((finding) => finding.what.includes("ANTHROPIC_BASE_URL")));
-    assert.ok(shell.some((finding) => finding.what.includes("ANTHROPIC_AUTH_TOKEN")));
-    assert.ok(shell.some((finding) => finding.what === "DL_API_KEY"));
+    assert.ok(shell.some((finding) => finding.where === "environment: ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN"));
+    assert.ok(shell.some((finding) => finding.what === "set to dl"));
+    assert.ok(shell.some((finding) => finding.where === "environment: DL_API_KEY"));
+    assert.ok(shell.some((finding) => finding.what === "set"));
     assert.ok(!JSON.stringify(findings).includes("SUPERSECRET"));
     assert.ok(!JSON.stringify(findings).includes("dl_xxx"));
   });

@@ -11,6 +11,7 @@ import { doctor, formatChecks } from "./doctor.js";
 import { pinnedAutopilotVersion } from "./versions.js";
 import { PATHS, autopilotUnit, envFile, hotcellUnit, parseEnvFile } from "./layout.js";
 import { saveRemote } from "./laptop/config.js";
+import { CODEX_TAIL } from "./laptop/leftover-setup.js";
 import { ScriptedPrompter } from "./prompt.js";
 import { readState, writeState } from "./state.js";
 import { FakeSystem } from "./test-support/fake-system.js";
@@ -59,6 +60,28 @@ describe("doctor", () => {
     assert.equal(codex.ok, false);
     assert.match(codex.detail, /~\/\.codex\/config\.toml:1/);
     assert.match(codex.detail, /model_provider/);
+    assert.equal(
+      codex.fix,
+      "delete the [model_providers.dl] table (lines 3-5), delete the model_provider line (line 1), then use dl codex — it sets the provider for one run and leaves ~/.codex/config.toml alone. Keep them only if you want plain codex on dl, where just the DeepSeek model works.",
+    );
+    assert.equal(codex.fix!.split(CODEX_TAIL).length - 1, 1, "the shared codex tail appears once");
+    assert.equal(codex.fix!.split("delete the").length - 1, 2, "each instruction is said once");
+  });
+
+  it("renders the shell environment detail once, with a colon", async () => {
+    const checks = await doctor(new FakeSystem(), new Date(), {
+      env: { HOME: "/home/alice", ANTHROPIC_BASE_URL: "https://api.dl.new/anthropic", ANTHROPIC_AUTH_TOKEN: "token-value" },
+    });
+    const shell = checks.find((check) => check.name === "shell environment");
+    assert.ok(shell, "a shell environment check is added");
+    assert.equal(shell.detail, "environment: ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN: set to dl");
+    assert.ok(!formatChecks(checks).includes("token-value"), "never prints a value");
+
+    const keyOnly = await doctor(new FakeSystem(), new Date(), { env: { HOME: "/home/alice", DL_API_KEY: "key-value" } });
+    const key = keyOnly.find((check) => check.name === "shell environment");
+    assert.ok(key, "a shell environment check is added for DL_API_KEY");
+    assert.equal(key.detail, "environment: DL_API_KEY: set");
+    assert.ok(!formatChecks(keyOnly).includes("key-value"), "never prints a value");
   });
 
   it("warns about dl claude in T3 Code and shows how to remove it", async () => {
