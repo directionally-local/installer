@@ -5,8 +5,8 @@ import { DurableObject, type DurableObjectState } from "cloudflare:workers";
  * probe of every target, rolled up as it is written into hours and days, so the page reads 90
  * days of history without scanning a minute's rows.
  *
- *   status_minute   one row per target per UTC minute: whether it answered, and the short code
- *                   when it didn't. Kept 7 days, for the last day's detail
+ *   status_minute   one row per target per 5-minute slot (at_minute holds the slot): whether it
+ *                   answered, and the short code when it didn't. Kept 7 days, for the last day's detail
  *   status_hour     per UTC day, hour and target: probes and how many worked
  *   status_day      per UTC day and target: probes and how many worked. Kept 90 days
  *
@@ -14,12 +14,11 @@ import { DurableObject, type DurableObjectState } from "cloudflare:workers";
  * nothing twice. Counts only: never a prompt or an answer.
  */
 
-/** Raw minutes kept: 7 days. */
+/** Raw slots kept: 7 days (STATUS_MINUTE_KEEP_MINUTES / 5 slots in STATUS_SLOT_MS units). */
 export const STATUS_MINUTE_KEEP_MINUTES = 7 * 1440;
 /** Days kept in the daily rollup: 90. */
 export const STATUS_DAY_KEEP = 90;
 
-const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
@@ -33,9 +32,18 @@ export function hourOf(ms: number): number {
   return Math.floor(ms / HOUR_MS) % 24;
 }
 
-/** One target's result for one minute, as the probe run posts it. */
+/** The status probe's cadence (STATUS_CRON, every 5 minutes): one result slot per run. */
+export const STATUS_SLOT_MS = 5 * 60_000;
+
+/** The slot a moment falls in (probe runs in the same slot count once). */
+export function slotOf(ms: number): number {
+  return Math.floor(ms / STATUS_SLOT_MS);
+}
+
+/** One target's result for one slot, as the probe run posts it. */
 export interface StatusResult {
   targetId: string;
+  /** The UTC slot (`slotOf(at)`, 5 minutes each): the idempotency key with the target. */
   atMinute: number;
   ok: boolean;
   error: string | null;
@@ -141,20 +149,21 @@ export class StatusObject extends DurableObject {
   }
 
   /**
-   * Inserts each result not already recorded for its minute; returns how many were new. One
-   * transaction for the batch: the minute row is the idempotency key, so a retried run in the
-   * same minute counts nothing twice.
+   * Inserts each result not already recorded for its slot; returns how many were new. One
+   * transaction for the batch: the slot row is the idempotency key, so a retried run in the same
+   * 5-minute slot counts nothing twice. The column keeps its `at_minute` name (a slot, 5 minutes).
    */
   #insert(results: StatusResult[]): number {
     let inserted = 0;
     this.ctx.storage.transactionSync(() => {
       for (const result of results) {
         const atMinute = result.atMinute;
-        const day = dayOf(atMinute * MINUTE_MS);
-        const hour = hourOf(atMinute * MINUTE_MS);
+        const at = atMinute * STATUS_SLOT_MS;
+        const day = dayOf(at);
+        const hour = hourOf(at);
         const ok = result.ok ? 1 : 0;
-        // The minute row is the idempotency key: a result already recorded (a retried run in the
-        // same minute) changes nothing, and `changes()` stays 0.
+        // The slot row is the idempotency key: a result already recorded (a retried run in the
+        // same slot) changes nothing, and `changes()` stays 0.
         const sql = this.ctx.storage.sql;
         sql.exec("INSERT INTO status_minute (at_minute, target_id, ok, error) VALUES (?, ?, ?, ?) ON CONFLICT(at_minute, target_id) DO NOTHING", atMinute, result.targetId, ok, result.error);
         const changed = sql.exec<{ changed: number }>("SELECT changes() AS changed").one().changed;
@@ -176,10 +185,10 @@ export class StatusObject extends DurableObject {
         );
         inserted++;
       }
-      // Prune once per batch, from the latest minute it recorded: minutes kept 7 days, days 90.
+      // Prune once per batch, from the latest slot it recorded: slots kept 7 days, days 90.
       const latest = Math.max(...results.map((result) => result.atMinute));
-      this.ctx.storage.sql.exec("DELETE FROM status_minute WHERE at_minute < ?", latest - STATUS_MINUTE_KEEP_MINUTES);
-      this.ctx.storage.sql.exec("DELETE FROM status_day WHERE day < ?", dayOf(latest * MINUTE_MS) - (STATUS_DAY_KEEP - 1));
+      this.ctx.storage.sql.exec("DELETE FROM status_minute WHERE at_minute < ?", latest - Math.ceil(STATUS_MINUTE_KEEP_MINUTES / 5));
+      this.ctx.storage.sql.exec("DELETE FROM status_day WHERE day < ?", dayOf(latest * STATUS_SLOT_MS) - (STATUS_DAY_KEEP - 1));
     });
     return inserted;
   }

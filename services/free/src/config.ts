@@ -309,6 +309,8 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   statusProbeOrigin: string;
   /** The key one of the admins' API tokens for the status probe (STATUS_PROBE_KEY, a secret; default "" = probes run nothing). */
   statusProbeKey: string;
+  /** The site's read key for GET /v1/health/uptime (STATUS_READ_KEY, a secret; default "" = the endpoint is off). */
+  statusReadKey: string;
   /** The kill switch from `env`; the admin endpoint has its own, and either one pauses. */
   paused: boolean;
   /** The public origin for links, when the request's own origin isn't it (behind a proxy). */
@@ -826,6 +828,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     speedProbes: flag(env.SPEED_PROBES, true, "SPEED_PROBES"),
     statusProbeOrigin: text(env.STATUS_PROBE_ORIGIN)?.replace(/\/+$/, "") ?? "",
     statusProbeKey: text(env.STATUS_PROBE_KEY) ?? "",
+    statusReadKey: text(env.STATUS_READ_KEY) ?? "",
     ...registrySettings(env),
     ...planSettings(env),
     // The daily email budget (email-budget.ts): the provider's quota is unknown, so conservative.

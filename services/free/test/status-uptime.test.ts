@@ -5,9 +5,9 @@ import { readFreeConfig } from "../src/config.js";
 import type { StatusTarget } from "../src/status-probe.js";
 
 // After the harness: these load cloudflare:workers, which the harness resolves.
-const { STATUS_CRON, classifyContent, probeFailure, probeTarget, probeUnavailable, statusTargets, uptimeJson } = await import("../src/status-probe.js");
+const { STATUS_CRON, classifyContent, probeFailure, probeTarget, probeUnavailable, publicUptimeJson, statusTargets, uptimeJson } = await import("../src/status-probe.js");
 
-const { STATUS_DAY_KEEP, STATUS_MINUTE_KEEP_MINUTES, dayOf, hourOf } = await import("../src/status-object.js");
+const { STATUS_DAY_KEEP, STATUS_MINUTE_KEEP_MINUTES, dayOf, hourOf, slotOf, STATUS_SLOT_MS } = await import("../src/status-object.js");
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -132,7 +132,7 @@ describe("status targets", () => {
     // It is probed every minute, and recorded under its own id.
     await scheduled(service, NOW + MINUTE);
     assert.equal(service.calls.statusProbes.filter((call) => call.body.model === "tencent/hy4-flash").length, 2);
-    assert.ok(rows<{ target_id: string }>(service, "SELECT target_id FROM status_minute WHERE at_minute = ?", Math.floor((NOW + MINUTE) / MINUTE)).some((row) => row.target_id === "hy4"));
+    assert.ok(rows<{ target_id: string }>(service, "SELECT target_id FROM status_minute WHERE at_minute = ?", slotOf(NOW + MINUTE)).some((row) => row.target_id === "hy4"));
   });
 
   it("leaves Hy4 Flash out when DeepInfra is paused: a key alone is never a label for a route nobody gets", () => {
@@ -169,16 +169,16 @@ describe("status cron", () => {
     assert.equal(service.calls.statusProbes.length, targets.length);
     assert.equal(service.calls.statusProbes[0]!.body.model, "deepseek/deepseek-v4.1-flash-1017", "the wire id on OpenRouter, its model id unchanged");
     assert.equal(service.calls.statusProbes[0]!.headers.authorization, "Bearer dlp_test");
-    const atMinute = Math.floor(NOW / MINUTE);
+    const atMinute = slotOf(NOW);
     assert.deepEqual(rows(service, "SELECT at_minute, target_id, ok FROM status_minute ORDER BY target_id"), [{ at_minute: atMinute, target_id: "deepseek", ok: 1 }]);
     assert.deepEqual(rows(service, "SELECT day, hour, target_id, probes, ok FROM status_hour ORDER BY target_id"), [{ day: dayOf(NOW), hour: hourOf(NOW), target_id: "deepseek", probes: 1, ok: 1 }]);
     assert.deepEqual(rows(service, "SELECT day, target_id, probes, ok FROM status_day ORDER BY target_id"), [{ day: dayOf(NOW), target_id: "deepseek", probes: 1, ok: 1 }]);
-    // A second run in the same minute counts nothing twice.
+    // A second run in the same 5-minute slot counts nothing twice (the cron runs every 5 minutes).
     await scheduled(service, NOW + 1000);
     assert.deepEqual(rows(service, "SELECT probes, ok FROM status_hour ORDER BY target_id"), [{ probes: 1, ok: 1 }]);
     assert.deepEqual(rows(service, "SELECT probes, ok FROM status_day ORDER BY target_id"), [{ probes: 1, ok: 1 }]);
-    // The next minute counts.
-    await scheduled(service, NOW + MINUTE);
+    // The next slot counts.
+    await scheduled(service, NOW + STATUS_SLOT_MS);
     assert.deepEqual(rows(service, "SELECT probes, ok FROM status_hour ORDER BY target_id"), [{ probes: 2, ok: 2 }]);
     assert.deepEqual(rows(service, "SELECT probes, ok FROM status_day ORDER BY target_id"), [{ probes: 2, ok: 2 }]);
   });
@@ -208,10 +208,10 @@ describe("status cron", () => {
     assert.equal(STATUS_DAY_KEEP, 90);
     assert.equal(STATUS_MINUTE_KEEP_MINUTES, 7 * 1440);
     // The minute table keeps today's minute and the 7 days before it.
-    const staleMinute = Math.floor(NOW / MINUTE) - STATUS_MINUTE_KEEP_MINUTES;
+    const staleMinute = slotOf(NOW) - STATUS_MINUTE_KEEP_MINUTES;
     db.prepare("INSERT INTO status_minute (at_minute, target_id, ok, error) VALUES (?, ?, 1, NULL)").all(staleMinute, "deepseek");
     await scheduled(service, NOW + 2 * MINUTE);
-    assert.deepEqual(rows(service, "SELECT at_minute FROM status_minute WHERE at_minute < ?", Math.floor(NOW / MINUTE)), [], "the 7-day-old minute is pruned");
+    assert.deepEqual(rows(service, "SELECT at_minute FROM status_minute WHERE at_minute < ?", slotOf(NOW)), [], "the 7-day-old minute is pruned");
   });
 
   it("skips the minute, writing nothing, when every target is refused for the probe's key or allowance", async () => {
@@ -240,8 +240,8 @@ describe("status cron", () => {
     assert.ok(mins.every((row) => row.ok === 0 && row.error === "luminal:http_503"), "the error names the upstream and its code (status_minute only)");
     // Every target refused with the key's own status is skipped, not an outage (one target here).
     service.setStatusProbe(() => new Response("no", { status: 402 }));
-    await scheduled(service, NOW + MINUTE);
-    assert.deepEqual(rows(service, "SELECT error FROM status_minute WHERE at_minute = ?", Math.floor((NOW + MINUTE) / MINUTE)), []);
+    await scheduled(service, NOW + STATUS_SLOT_MS);
+    assert.deepEqual(rows(service, "SELECT error FROM status_minute WHERE at_minute = ?", slotOf(NOW + STATUS_SLOT_MS)), []);
     // A second target (Kimi on Liquid) refused with the key's own status in the same minute as a
     // 503 is an outage: not every target is refused for the key, so it is written.
     const mixed = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
@@ -265,14 +265,14 @@ describe("GET /admin/status/uptime", () => {
     const service = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
     await scheduled(service, NOW);
     service.setStatusProbe(() => new Response("nope", { status: 500 }));
-    await scheduled(service, NOW + MINUTE);
+    await scheduled(service, NOW + STATUS_SLOT_MS);
     const token = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     const response = await service.request("GET", "/admin/status/uptime", { token });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
     const body = (await response.json()) as { days: Array<{ day: number; hours: Record<string, Array<{ hour: number; probes: number; ok: number }>> }>; targets: Array<{ id: string; probes: number; ok: number }> };
-    // Two targets (Kimi on Liquid), probed each minute; the second minute's 500 fails both. Per
-    // target, not summed: each carries its own probes and ok.
+    // Two targets (Kimi on Liquid), probed each slot; the second slot's 500 fails both. Per target,
+    // not summed: each carries its own probes and ok.
     assert.deepEqual(Object.keys(body.days[0]!.hours).sort(), ["deepseek", "kimi"]);
     const day = body.days.find((entry) => entry.day === dayOf(NOW))!;
     assert.deepEqual(day.hours.deepseek!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
@@ -409,5 +409,95 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     assert.equal(kimiOnly.deepseek, "luminal");
     await scheduled(service, NOW);
     assert.deepEqual(rows<{ target_id: string }>(service, "SELECT target_id FROM status_minute ORDER BY target_id").map((row) => row.target_id), ["deepseek"]);
+  });
+});
+
+describe("the probe cadence is one 5-minute slot", () => {
+  it("writes once per slot: two runs in it, then the next slot writes again", async () => {
+    const service = await statusService();
+    await scheduled(service, NOW);
+    await scheduled(service, NOW + 2 * MINUTE);
+    assert.deepEqual(rows(service, "SELECT probes FROM status_hour"), [{ probes: 1 }]);
+    assert.equal(rows<{ at_minute: number }>(service, "SELECT at_minute FROM status_minute")[0]!.at_minute, slotOf(NOW));
+    await scheduled(service, NOW + STATUS_SLOT_MS);
+    assert.deepEqual(rows(service, "SELECT probes FROM status_hour"), [{ probes: 2 }]);
+    assert.deepEqual(rows<{ at_minute: number }>(service, "SELECT at_minute FROM status_minute ORDER BY at_minute"), [{ at_minute: slotOf(NOW) }, { at_minute: slotOf(NOW + STATUS_SLOT_MS) }]);
+    assert.equal(STATUS_CRON, "*/5 * * * *");
+  });
+});
+
+describe("GET /v1/health/uptime: the site's read key", () => {
+  const KEY = "srk_test_read_key_0123456789";
+  async function readService(): Promise<Service> {
+    return createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test", STATUS_READ_KEY: KEY });
+  }
+  const read = (service: Service, path: string, init: { token?: string; headers?: Record<string, string> } = {}) =>
+    service.request("GET", path, init);
+
+  it("is 503 when the service has no read key", async () => {
+    const service = await createService({ STATUS_PROBE_KEY: "dlp_test", LUMINAL_API_KEY: "lum-test" });
+    const response = await read(service, "/v1/health/uptime", { headers: { authorization: "Bearer anything" } });
+    assert.equal(response.status, 503);
+    assert.equal(((await response.json()) as { error: { code: string } }).error.code, "misconfigured");
+  });
+
+  it("is 401 with a wrong bearer, 200 with the right one (GET and HEAD)", async () => {
+    const service = await readService();
+    assert.equal((await read(service, "/v1/health/uptime", { headers: { authorization: "Bearer wrong" } })).status, 401);
+    assert.equal((await read(service, "/v1/health/uptime")).status, 401);
+    const response = await read(service, "/v1/health/uptime", { headers: { authorization: `Bearer ${KEY}` } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(((await response.json()) as Record<string, unknown>).days !== undefined, true);
+    const head = await service.request("HEAD", "/v1/health/uptime", { headers: { authorization: `Bearer ${KEY}` } });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+  });
+
+  it("never names a provider: no provider, modelId or error keys anywhere in the payload", async () => {
+    const service = await readService();
+    await scheduled(service, NOW);
+    service.setStatusProbe(() => new Response("no", { status: 500 }));
+    await scheduled(service, NOW + STATUS_SLOT_MS);
+    const body = await (await read(service, "/v1/health/uptime", { headers: { authorization: `Bearer ${KEY}` } })).json();
+    const keys = new Set<string>();
+    const walk = (value: unknown) => {
+      if (Array.isArray(value)) value.forEach(walk);
+      else if (value && typeof value === "object") for (const [key, next] of Object.entries(value)) { keys.add(key); walk(next); }
+    };
+    walk(body);
+    for (const forbidden of ["provider", "modelId", "fast", "error"]) assert.equal(keys.has(forbidden), false, forbidden);
+    // The keys are the shape; the target ids are values (as object keys under `hours`).
+    assert.deepEqual([...keys].sort(), ["day", "days", "fromDay", "hour", "hours", "id", "name", "now", "ok", "probes", "targets", "toDay", "deepseek", "kimi"].sort());
+    const text = JSON.stringify(body);
+    for (const vendor of ["luminal", "liquid", "deepinfra", "openrelay", "fireworks"]) assert.equal(text.includes(vendor), false, vendor);
+  });
+
+  it("refuses days outside 1 to 90 and defaults to 90", async () => {
+    const service = await readService();
+    for (const days of ["0", "91", "2.5"]) assert.equal((await read(service, `/v1/health/uptime?days=${days}`, { headers: { authorization: `Bearer ${KEY}` } })).status, 400, days);
+    const body = (await (await read(service, "/v1/health/uptime", { headers: { authorization: `Bearer ${KEY}` } })).json()) as { fromDay: number; toDay: number };
+    assert.equal(body.toDay - body.fromDay, 89, "90 days including today");
+  });
+
+  it("is the route the site calls: GET /v1/health/uptime on the Workers origin", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const siteWorker = "/home/rhea/repos/dlnew-website/worker.js";
+    let site = "";
+    try {
+      site = await readFile(siteWorker, "utf8");
+    } catch {
+      console.warn(`skip: ${siteWorker} is absent; the site's statusData URL isn't checked`);
+      return;
+    }
+    const url = /freeOrigin\(env\)\}(\/v1\/health\/uptime\?days=90)/.exec(site);
+    if (!url) {
+      console.warn("skip: the site's worker.js doesn't call /v1/health/uptime yet (site side pending)");
+      return;
+    }
+    const service = await readService();
+    // The path the site builds, verbatim, against this service's router.
+    assert.equal((await read(service, url[1]!, { headers: { authorization: `Bearer ${KEY}` } })).status, 200);
+    assert.equal((await read(service, url[1]!)).status, 401);
   });
 });

@@ -4,7 +4,7 @@ import { readFreeConfig, type FreeConfig } from "./config.js";
 import { applyOverrides, type Overrides } from "./runtime-config.js";
 import { DEEPSEEK_MODEL, modelById, onUpstream, type FreeModel } from "./models.js";
 import { exchangeRules, firstChoicePercent, isRegistryProvider, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
-import type { StatusObject, UptimeReport } from "./status-object.js";
+import { slotOf, type StatusObject, type UptimeReport } from "./status-object.js";
 
 /**
  * The status page's uptime probes: every minute (STATUS_CRON, a cron trigger), one tiny
@@ -21,8 +21,13 @@ import type { StatusObject, UptimeReport } from "./status-object.js";
  * path), so it is the same route a person's request takes.
  */
 
-/** Every minute. Must be in `triggers.crons` in both wrangler configs. */
-export const STATUS_CRON = "* * * * *";
+/**
+ * Every 5 minutes. Must be in `triggers.crons` in both wrangler configs. 1/min costs ~$25-35/mo in
+ * Cron CPU; 5 minutes is the agreed cadence pending Sina (Ash's line). Each run is one slot
+ * (status-object.ts STATUS_SLOT_MS): an hour counts up to 12 slots, and the page computes % from
+ * probes/ok, so it stays correct.
+ */
+export const STATUS_CRON = "*/5 * * * *";
 /** Where the probe goes when STATUS_PROBE_ORIGIN isn't set: the public API. */
 export const STATUS_PROBE_DEFAULT_ORIGIN = "https://api.dl.new";
 /** How long a probe waits for its answer. */
@@ -220,7 +225,7 @@ export async function runStatusProbes(env: Record<string, unknown>, fetcher: Fet
   const gate = await directory.gate(now());
   const config = applyOverrides(envConfig, gate.overrides);
   if (config.paused || gate.paused) return;
-  const atMinute = Math.floor(now() / 60_000);
+  const atMinute = slotOf(now());
   const targets = statusTargets(config, gate.providerSpend, gate.cooledDown ?? []);
   if (targets.length === 0) return;
   // Every serving upstream of every model, in parallel. A model's row fails if ANY of them fails: a
@@ -278,12 +283,43 @@ export interface UptimeView {
   days: UptimeReport["days"];
 }
 
+/** What GET /v1/health/uptime answers: counts only, per target and per hour. Never a provider, a model id or an error. */
+export interface PublicUptimeView {
+  now: number;
+  fromDay: number;
+  toDay: number;
+  targets: Array<{ id: string; name: string; probes: number; ok: number }>;
+  days: UptimeReport["days"];
+}
+
+/**
+ * The public report (the site's read key): each target's id, name and counts, and the days and
+ * hours per target. No provider, model id or error: the page shows models, not our vendors.
+ */
+export function publicUptimeJson(report: UptimeReport, config: FreeConfig): PublicUptimeView {
+  const totals = new Map(report.targets.map((target) => [target.id, target]));
+  const targets = statusTargets(config).map((target) => {
+    const total = totals.get(target.id);
+    return { id: target.id, name: target.name, probes: total?.probes ?? 0, ok: total?.ok ?? 0 };
+  });
+  const known = new Set(targets.map((target) => target.id));
+  for (const total of report.targets) if (!known.has(total.id)) targets.push({ id: total.id, name: total.id, probes: total.probes, ok: total.ok });
+  return {
+    now: report.now,
+    fromDay: report.fromDay,
+    toDay: report.toDay,
+    targets,
+    days: report.days.map((day) => ({ day: day.day, hours: day.hours })),
+  };
+}
+
 /**
  * The report with each target named: every target the config has now (so a target with no
  * probes yet still shows), and any the report has that the config no longer does.
  */
 export function uptimeJson(report: UptimeReport, config: FreeConfig): UptimeView {
   const totals = new Map(report.targets.map((target) => [target.id, target]));
+  // The config's targets name the rows (a probe-only target falls back to its id below).
   const targets: UptimeTargetView[] = statusTargets(config).map((target) => {
     const total = totals.get(target.id);
     return { id: target.id, name: target.name, probes: total?.probes ?? 0, ok: total?.ok ?? 0, fast: target.fast, modelId: target.modelId, provider: target.providers[0] ?? "" };

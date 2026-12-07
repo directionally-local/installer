@@ -115,7 +115,7 @@ import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream,
 import type { RegistryProviderId, RegistryRoute } from "./providers.js";
 import { accessOf, approxTokens, configuredUpstreams, contextTooLong, firstChoiceFor, firstChoiceUpstreams, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
-import { STATUS_CRON, runStatusProbes, statusUptime, uptimeJson } from "./status-probe.js";
+import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
 import { isResponse, toChatCompletion, toChatStream, toResponsesRequest } from "./openai-responses.js";
 import { anthropicError, errorStatus, estimateInputTokens, toAnthropicMessage, toAnthropicStream, toChatRequest } from "./anthropic.js";
@@ -428,6 +428,8 @@ export interface Env {
   ACCOUNT: DurableObjectNamespace<AccountObject>;
   RATE_LIMITER: DurableObjectNamespace<RateLimiterObject>;
   STATUS: DurableObjectNamespace<StatusObject>;
+  /** The site's read key for GET /v1/health/uptime (a secret; never logged). */
+  STATUS_READ_KEY?: string;
 }
 
 export interface HandlerOptions {
@@ -631,6 +633,7 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "POST" && path === "/v1/token/revoke") return revoke(c);
   if (path === "/v1/keys" || path.startsWith("/v1/keys/")) return keys(c, path.slice("/v1/keys".length).replace(/^\//, ""), method);
   if (path === "/v1/status" && (method === "GET" || method === "OPTIONS")) return status(c);
+  if (path === "/v1/health/uptime" && (method === "GET" || method === "HEAD")) return healthUptime(c);
   if (path === "/v1/providers" && (method === "GET" || method === "OPTIONS")) return providersPublic(c);
   if (method === "GET" && path === "/v1/me") return me(c);
   if (path === "/v1/plans" && (method === "GET" || method === "OPTIONS")) return plansPublic(c);
@@ -2925,6 +2928,28 @@ function budgetsView(allowance: Allowance) {
     gpt6: { usdPerWeek: gpt6.usdPerWeek, spentUsd: gpt6.spentUsd, tokensThisWeek: gpt6.tokensThisWeek },
     deepseek: { usdPerWeek: deepseek.usdPerWeek, spentUsd: deepseek.spentUsd, tokensThisWeek: deepseek.tokensThisWeek },
   };
+}
+
+/**
+ * GET /v1/health/uptime (HEAD too), for the status page: the same uptime counts as the admin
+ * endpoint, read with STATUS_READ_KEY (a secret, the site's own bearer), which is not an admin's
+ * JWT. Per target only its counts (never a provider, a wire id or an error), and no-store: the
+ * site edge-caches it itself. ?days= 1 to 90, default 90.
+ */
+async function healthUptime(c: Ctx): Promise<Response> {
+  const expected = c.config.statusReadKey;
+  if (expected === "") return apiError(503, "misconfigured", "The status read key isn't configured.");
+  const given = /^Bearer (.+)$/.exec(c.request.headers.get("authorization") ?? "")?.[1] ?? "";
+  // Constant time, after the misconfigured check: a wrong length is not a signal.
+  if (!timingSafeEqual(given, expected)) return apiError(401, "unauthorized", "Send Authorization: Bearer <status read key>.");
+  const retry = await limited(c, `health:ip:${c.ipNet}`, LIMITS.statusIp);
+  if (retry !== undefined) return rateLimited(retry);
+  const raw = c.url.searchParams.get("days");
+  const days = raw === null ? 90 : Number(raw);
+  if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
+  const headers = { "cache-control": "no-store" };
+  if (c.request.method === "HEAD") return new Response(null, { status: 200, headers });
+  return json(publicUptimeJson(await statusUptime(c.env.STATUS, days, c.now()), c.config), 200, headers);
 }
 
 const STATUS_TTL_MS = 30_000;
