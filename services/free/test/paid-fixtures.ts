@@ -15,6 +15,7 @@ export const PRICES = {
   fast20: "price_fast20123",
   fast60: "price_fast60123",
   fast129: "price_fast129123",
+  fast500: "price_fast500123",
 } as const;
 export const PAID_VARS = {
   OPEN_ADMISSION: "true",
@@ -27,6 +28,7 @@ export const PAID_VARS = {
   STRIPE_PRICE_FAST20: PRICES.fast20,
   STRIPE_PRICE_FAST60: PRICES.fast60,
   STRIPE_PRICE_FAST129: PRICES.fast129,
+  STRIPE_PRICE_FAST500: PRICES.fast500,
 };
 export const DL = { origin: "https://dl.new" };
 export const PAGE_STATE = "page-state-0123456789abcdef";
@@ -58,17 +60,34 @@ export interface FakeSubscription {
   cancel_at_period_end: boolean;
   latest_invoice: string;
   metadata: Record<string, string>;
+  /** Unix seconds the subscription was created. */
+  created: number;
   /** Unix seconds while trialing, else null. */
   trial_end: number | null;
   /** Coupons on the subscription (the next invoice's discount). */
   discounts: string[];
 }
 
+/** An invoice the fake keeps, for the admin subscriptions read-out's lists. */
+export interface FakeInvoice {
+  id: string;
+  customer: string | null;
+  subscription: string | null;
+  status: string;
+  amount_paid: number;
+  created: number;
+  subtotal: number;
+  total_discount_amounts: Array<{ amount: number }>;
+}
+
 export class FakeStripe {
   sessions = new Map<string, FakeSession>();
   subscriptions = new Map<string, FakeSubscription>();
+  invoices = new Map<string, FakeInvoice>();
   customers = new Map<string, Record<string, string>>();
   refunds: URLSearchParams[] = [];
+  /** Refunds as the list endpoint returns them (the POST forms stay in `refunds`). */
+  refundRecords: Array<{ id: string; amount: number; created: number }> = [];
   /** Set to refuse Checkout's terms consent the way Stripe does without a terms URL in the public details. */
   refuseTermsConsent = false;
   /** Set to make the next subscription update fail as a declined card. */
@@ -115,11 +134,55 @@ export class FakeStripe {
       this.sessions.set(id, { id, mode: form.get("mode")!, status: "open", payment_status: "unpaid", metadata, price: form.get("line_items[0][price]")!, customer: null, subscription: null, email: null, amount_total: 0, created: this.now, form, coupon });
       return Response.json({ id, url: `https://checkout.stripe.com/c/pay/${id}` });
     }
+    if (method === "GET" && path === "/v1/subscriptions") {
+      const status = form.get("status");
+      let subs = [...this.subscriptions.values()];
+      if (status && status !== "all") subs = subs.filter((sub) => sub.status === status);
+      const startingAfter = form.get("starting_after");
+      if (startingAfter) {
+        const index = subs.findIndex((sub) => sub.id === startingAfter);
+        if (index >= 0) subs = subs.slice(index + 1);
+      }
+      const limit = Number(form.get("limit") ?? 100);
+      return Response.json({ object: "list", data: subs.slice(0, limit).map((sub) => this.subscriptionObject(sub)), has_more: subs.length > limit });
+    }
+    if (method === "GET" && path === "/v1/invoices") {
+      const status = form.get("status");
+      const createdGte = Number(form.get("created[gte]") ?? Number.NaN);
+      let invoices = [...this.invoices.values()];
+      if (status && status !== "all") invoices = invoices.filter((invoice) => invoice.status === status);
+      if (Number.isFinite(createdGte)) invoices = invoices.filter((invoice) => invoice.created >= createdGte);
+      const startingAfter = form.get("starting_after");
+      if (startingAfter) {
+        const index = invoices.findIndex((invoice) => invoice.id === startingAfter);
+        if (index >= 0) invoices = invoices.slice(index + 1);
+      }
+      const limit = Number(form.get("limit") ?? 100);
+      return Response.json({ object: "list", data: invoices.slice(0, limit), has_more: invoices.length > limit });
+    }
+    if (method === "GET" && path === "/v1/refunds") {
+      const createdGte = Number(form.get("created[gte]") ?? Number.NaN);
+      let refunds = [...this.refundRecords];
+      if (Number.isFinite(createdGte)) refunds = refunds.filter((refund) => refund.created >= createdGte);
+      const startingAfter = form.get("starting_after");
+      if (startingAfter) {
+        const index = refunds.findIndex((refund) => refund.id === startingAfter);
+        if (index >= 0) refunds = refunds.slice(index + 1);
+      }
+      const limit = Number(form.get("limit") ?? 100);
+      return Response.json({ object: "list", data: refunds.slice(0, limit), has_more: refunds.length > limit });
+    }
     let match = /^\/v1\/checkout\/sessions\/(.+)$/.exec(path);
     if (method === "GET" && match) {
       const session = this.sessions.get(match[1]!);
       if (!session) return Response.json({ error: { message: "No such checkout.session", code: "resource_missing" } }, { status: 404 });
       return Response.json(this.sessionObject(session, form.getAll("expand[0]").includes("subscription")));
+    }
+    match = /^\/v1\/coupons\/(.+)$/.exec(path);
+    if (method === "GET" && match) {
+      const percent = this.coupons.get(match[1]!);
+      if (percent === undefined) return Response.json({ error: { message: `No such coupon: '${match[1]}'`, code: "resource_missing" } }, { status: 404 });
+      return Response.json({ id: match[1], object: "coupon", percent_off: percent, duration: "once" });
     }
     match = /^\/v1\/subscriptions\/(.+)$/.exec(path);
     if (match) {
@@ -141,6 +204,19 @@ export class FakeStripe {
           subscription.trial_end = null;
           subscription.current_period_end = this.now + 30 * 86_400;
           subscription.latest_invoice = `in_trial_end_${subscription.id}`;
+          const subtotal = this.priceAmount(subscription.price);
+          const percent = subscription.discounts.length > 0 ? (this.coupons.get(subscription.discounts[0]!) ?? 0) : 0;
+          const amount = Math.round(subtotal * (1 - percent / 100));
+          this.invoices.set(subscription.latest_invoice, {
+            id: subscription.latest_invoice,
+            customer: subscription.customer,
+            subscription: subscription.id,
+            status: "paid",
+            amount_paid: amount,
+            created: this.now,
+            subtotal,
+            total_discount_amounts: percent > 0 ? [{ amount: subtotal - amount }] : [],
+          });
           return Response.json(this.subscriptionObject(subscription));
         }
         if (form.get("discounts[0][coupon]") !== null) {
@@ -170,7 +246,10 @@ export class FakeStripe {
       return Response.json({ id: match[1], ...customer });
     }
     match = /^\/v1\/invoices\/(.+)$/.exec(path);
-    if (method === "GET" && match) return Response.json({ id: match[1], payment_intent: `pi_for_${match[1]}` });
+    if (method === "GET" && match) {
+      const invoice = this.invoices.get(match[1]!);
+      return Response.json(invoice ? { ...invoice, payment_intent: `pi_for_${match[1]}` } : { id: match[1], payment_intent: `pi_for_${match[1]}` });
+    }
     if (method === "POST" && path === "/v1/refunds") {
       // Stripe refuses to refund a payment that was refunded in full already.
       const payment = form.get("payment_intent") ?? form.get("charge");
@@ -178,7 +257,9 @@ export class FakeStripe {
         return Response.json({ error: { type: "invalid_request_error", code: "charge_already_refunded", message: "Charge has already been refunded." } }, { status: 400 });
       }
       this.refunds.push(form);
-      return Response.json({ id: `re_${this.refunds.length}`, amount: 700 });
+      const record = { id: `re_${this.refunds.length}`, amount: 700, created: this.now };
+      this.refundRecords.push(record);
+      return Response.json({ id: record.id, amount: record.amount });
     }
     if (method === "POST" && path === "/v1/billing_portal/sessions") return Response.json({ id: "bps_1", url: "https://billing.stripe.com/p/session/test_1" });
     throw new Error(`fake Stripe: unexpected ${method} ${path}`);
@@ -194,6 +275,7 @@ export class FakeStripe {
     session.subscription = `sub_${n}`;
     session.email = email;
     session.amount_total = Math.round(this.subtotal(session) * (1 - (session.coupon ? this.coupons.get(session.coupon)! : 0) / 100));
+    const invoiceId = `in_first_${n}`;
     this.subscriptions.set(session.subscription, {
       id: session.subscription,
       customer: session.customer,
@@ -202,10 +284,21 @@ export class FakeStripe {
       item: `si_${n}`,
       current_period_end: this.now + 30 * 86_400,
       cancel_at_period_end: false,
-      latest_invoice: `in_first_${n}`,
+      latest_invoice: invoiceId,
       metadata: { ...session.metadata },
+      created: this.now,
       trial_end: null,
       discounts: session.coupon ? [session.coupon] : [],
+    });
+    this.invoices.set(invoiceId, {
+      id: invoiceId,
+      customer: session.customer,
+      subscription: session.subscription,
+      status: "paid",
+      amount_paid: session.amount_total,
+      created: this.now,
+      subtotal: this.subtotal(session),
+      total_discount_amounts: session.coupon ? [{ amount: this.subtotal(session) - session.amount_total }] : [],
     });
     return session;
   }
@@ -222,6 +315,7 @@ export class FakeStripe {
     session.subscription = `sub_${n}`;
     session.email = email;
     session.amount_total = 0;
+    const invoiceId = `in_trial_${n}`;
     this.subscriptions.set(session.subscription, {
       id: session.subscription,
       customer: session.customer,
@@ -230,10 +324,21 @@ export class FakeStripe {
       item: `si_${n}`,
       current_period_end: this.now + days * 86_400,
       cancel_at_period_end: false,
-      latest_invoice: `in_trial_${n}`,
+      latest_invoice: invoiceId,
       metadata: { ...this.subscriptionMetadata(session.form) },
+      created: this.now,
       trial_end: this.now + days * 86_400,
       discounts: [],
+    });
+    this.invoices.set(invoiceId, {
+      id: invoiceId,
+      customer: session.customer,
+      subscription: session.subscription,
+      status: "paid",
+      amount_paid: 0,
+      created: this.now,
+      subtotal: 0,
+      total_discount_amounts: [],
     });
     return session;
   }
@@ -276,6 +381,15 @@ export class FakeStripe {
     };
   }
 
+  /** A Price's amount in cents, from its id. */
+  priceAmount(priceId: string): number {
+    return priceId === PRICES.plus ? 2000 : priceId === PRICES.max ? 6000 : priceId === PRICES.fast20 ? 2000 : priceId === PRICES.fast60 ? 6000 : priceId === PRICES.fast129 ? 12900 : priceId === PRICES.fast500 ? 50000 : 700;
+  }
+
+  priceObject(priceId: string): Record<string, unknown> {
+    return { id: priceId, object: "price", unit_amount: this.priceAmount(priceId), recurring: { interval: "month" }, nickname: null, lookup_key: null };
+  }
+
   subscriptionObject(subscription: FakeSubscription): Record<string, unknown> {
     return {
       id: subscription.id,
@@ -285,9 +399,11 @@ export class FakeStripe {
       cancel_at_period_end: subscription.cancel_at_period_end,
       latest_invoice: subscription.latest_invoice,
       metadata: subscription.metadata,
+      created: subscription.created,
+      current_period_end: subscription.current_period_end,
       trial_end: subscription.trial_end,
       discounts: subscription.discounts,
-      items: { data: [{ id: subscription.item, price: { id: subscription.price }, current_period_end: subscription.current_period_end }] },
+      items: { data: [{ id: subscription.item, quantity: 1, price: this.priceObject(subscription.price), current_period_end: subscription.current_period_end }] },
     };
   }
 }

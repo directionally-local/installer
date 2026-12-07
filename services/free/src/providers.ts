@@ -448,11 +448,12 @@ export function registryBlock(
 }
 
 /**
- * Why one upstream of a registry model can't serve it now, or undefined: no key, the provider or
- * the model paused there, its credit used up, its weekly budget used, or the model's own weekly
- * share of it (`modelWeeklyCredit.<provider>.<key>`) used. Nothing about the person.
+ * Why one upstream of a model can't serve it now, or undefined: no key, the provider or the model
+ * paused there, its credit used up, its weekly budget used, or the model's own weekly share of it
+ * (`modelWeeklyCredit.<provider>.<key>`) used. Nothing about the person. OpenAI and Luminal are
+ * providers too, so this also says why the default upstream is "none".
  */
-export function upstreamBlock(config: ProviderConfig & ProviderKeys, model: FreeModel, provider: RegistryProviderId, spend: ProviderSpend): ProviderBlock | undefined {
+export function upstreamBlock(config: ProviderConfig & ProviderKeys, model: FreeModel, provider: ProviderId, spend: ProviderSpend): ProviderBlock | undefined {
   const settings = providerSettings(config, provider);
   if (providerKey(config, provider) === undefined) return "no_key";
   if (settings.status !== "on" || !settings.models.includes(model.id)) return "paused";

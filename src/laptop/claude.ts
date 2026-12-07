@@ -1,12 +1,12 @@
-import { platform } from "node:os";
 import { claudeSettingsRefusal } from "./claude-settings.js";
 import { launchHarness, onPath, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
-import { hasKimi, KIMI_MODEL, planModelLabel, planModelsLine } from "./plan-models.js";
+import { claudePlanRoles, DEEPSEEK_MODEL, GLM_MODEL, HY4_MODEL, KIMI_MODEL, planModelLabel, planModelsLine, type ClaudeRole } from "./plan-models.js";
 
 /**
- * `dl claude [claude args...]`: the person's own Claude Code on the dl plan: DeepSeek, and Kimi K3.1
- * as Opus on Plus and Max.
+ * `dl claude [claude args...]`: the person's own Claude Code on the dl plan: DeepSeek, and the
+ * plan's other models on their Claude Code rows (Kimi K3.1 as Opus, Hy4 Flash as Haiku, GLM 5.3
+ * Flash as Fable, when the key's GET /v1/models lists them).
  * The flow is shared with `dl opencode` (harness-launch.ts); this file is Claude Code's part.
  *
  * 1. Free tier sign-in: Autopilot's (refreshed when it has expired). Not signed in: Autopilot's
@@ -26,9 +26,10 @@ import { hasKimi, KIMI_MODEL, planModelLabel, planModelsLine } from "./plan-mode
  */
 
 /**
- * The model Claude Code is told to use for every role on Free and Starter, and for every role but
- * Opus on Plus and Max (where Opus is Kimi K3.1: CLAUDE_OPUS_KIMI). The service serves DeepSeek
- * for any Claude model name; an open-model id it names exactly goes through the plan.
+ * The model Claude Code is told to use for its Default row and for any role the key's models don't
+ * map elsewhere (Sonnet always; Opus, Haiku and Fable when their model isn't listed). The service
+ * serves DeepSeek for any Claude model name; an open-model id it names exactly goes through the
+ * plan.
  */
 export const CLAUDE_MODEL = "deepseek/deepseek-v4.1-flash-1017";
 /** On a plan with Kimi (its id in the key's /v1/models), Claude Code's Opus is Kimi K3.1. */
@@ -88,24 +89,25 @@ export interface ClaudeDeps extends Omit<LaunchDeps, "find"> {
 const BINARIES = { posix: ["claude"], win32: ["claude.exe", "claude.cmd", "claude"] };
 
 /** `claude` on PATH, or undefined. */
-export async function claudeOnPath(env: Env = process.env): Promise<string | undefined> {
-  return onPath(platform() === "win32" ? BINARIES.win32 : BINARIES.posix, env);
+export async function claudeOnPath(env: Env = process.env, platform: NodeJS.Platform = process.platform): Promise<string | undefined> {
+  return onPath(platform === "win32" ? BINARIES.win32 : BINARIES.posix, env, platform);
 }
 
 /**
  * Claude Code's environment: the person's, without CONFLICTING_ENV, plus the free tier's. Returns
  * the names it left out too, so dl can say so once.
  *
- * `models` is what the key may use (its /v1/models). With Kimi K3.1 there (Plus, Max), Opus is
- * Kimi and every other role DeepSeek, so Claude Code's own /model picker switches between them,
- * each row named for its model (the _NAME/_DESCRIPTION variables Claude Code reads when
- * ANTHROPIC_BASE_URL is a gateway); `plan` names the plan in those labels. Without Kimi, every
- * role (Fable included) is DeepSeek. Claude Code's duplicate-row check compares each row's
- * `value`, which for a family override is the role alias ("opus", "sonnet", "haiku", "fable"),
- * not the model id: the four rows never collapse, so on Free the Opus row carries the model's
- * name and the other three say they are the same model. `ANTHROPIC_DEFAULT_MODEL` is the
- * picker's Default row: set it explicitly, or Claude Code can show the Opus (Kimi) model there.
- * Subagents stay on DeepSeek.
+ * `models` is what the key may use (its /v1/models). On a paid plan each Claude Code row is the
+ * model claudePlanRoles maps it to: Opus is Kimi K3.1 when listed, Haiku is Hy4 Flash when listed,
+ * Fable is GLM 5.3 Flash when listed, and Sonnet is always DeepSeek; a row whose model isn't
+ * listed is DeepSeek. Claude Code's own /model picker switches between them, each row named for
+ * its model (the _NAME/_DESCRIPTION variables Claude Code reads when ANTHROPIC_BASE_URL is a
+ * gateway); `plan` names the plan in those labels. On Free the models list is ignored: every row
+ * is DeepSeek. Claude Code's duplicate-row check compares each row's `value`, which for a family
+ * override is the role alias ("opus", "sonnet", "haiku", "fable"), not the model id: the four rows
+ * never collapse, so on Free the Opus row carries the model's name and the other three say they
+ * are the same model. `ANTHROPIC_DEFAULT_MODEL` is the picker's Default row: set it explicitly,
+ * or Claude Code can show the Opus model there. Subagents stay on DeepSeek.
  */
 export function claudeEnv(parent: Env, input: { origin: string; key: string; models?: readonly FreeTierModel[]; plan?: string | null }): { env: Env; removed: string[] } {
   const env: Env = { ...parent };
@@ -114,48 +116,64 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     if (env[name] !== undefined && env[name] !== "") removed.push(name);
     delete env[name];
   }
-  const kimi = hasKimi(input.models ?? FREE_TIER_MODELS);
   const plan = input.plan ?? null;
-  const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
-  const kimiLabel = planModelLabel({ id: CLAUDE_OPUS_KIMI }, plan);
-  // On a plan without Kimi every row is the same DeepSeek model, and Claude Code keeps its four
-  // family rows (its duplicate check uses the role alias, not the model id). On Free, name the
-  // Opus row and mark Sonnet, Haiku and Fable as the same model, so /model doesn't read as four
-  // copies of one row. Starter keeps its four plain names and says the same model on every row.
   const free = !plan || plan.toLowerCase() === "free";
+  const models = input.models ?? FREE_TIER_MODELS;
+  // Free ignores the models list: every row is DeepSeek, as it always has been.
+  const roles: Record<ClaudeRole, string> = free
+    ? { opus: CLAUDE_MODEL, sonnet: CLAUDE_MODEL, haiku: CLAUDE_MODEL, fable: CLAUDE_MODEL }
+    : claudePlanRoles(models);
+  const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
+  const allDeepSeek = roles.opus === CLAUDE_MODEL && roles.sonnet === CLAUDE_MODEL && roles.haiku === CLAUDE_MODEL && roles.fable === CLAUDE_MODEL;
   const sameModel = (role: string) => `On your dl plan · ${role}: the same DeepSeek model on every row`;
-  /** A DeepSeek family row's picker name and note: collapsed on Free, role-named on Starter. */
-  const deepseekRow = (role: "Opus" | "Sonnet" | "Haiku" | "Fable", paidNote: string) => {
-    if (kimi) return { name: deepseek, note: paidNote };
-    if (!free) return { name: deepseek, note: sameModel(role) };
-    return role === "Opus"
-      ? { name: deepseek, note: "On your dl plan · Opus: DeepSeek V4.1 Flash, the only model on Free" }
-      : { name: `${SAME_AS_OPUS_PREFIX}${deepseek}`, note: `${SAME_AS_OPUS_PREFIX}DeepSeek V4.1 Flash` };
+  /** A paid plan row's note: its own model's words, or DeepSeek's. */
+  const paidNote = (role: "Opus" | "Sonnet" | "Haiku" | "Fable"): string => {
+    const id = roles[role.toLowerCase() as ClaudeRole];
+    if (id === CLAUDE_MODEL) {
+      if (allDeepSeek) return sameModel(role);
+      return role === "Sonnet"
+        ? "On your dl plan · Sonnet: DeepSeek V4.1 Flash, the default, from your weekly budget"
+        : `On your dl plan · ${role}: DeepSeek V4.1 Flash, from your weekly budget`;
+    }
+    if (role === "Opus") return "On your dl plan · Opus: Kimi K3.1, its own weekly allowance";
+    if (role === "Haiku") return "On your dl plan · Haiku: Hy4 Flash, from your weekly budget";
+    return "On your dl plan · Fable: GLM 5.3 Flash, from your weekly budget";
   };
-  const opusRow = deepseekRow("Opus", "On your dl plan · Opus: Kimi K3.1, the stronger model, with a smaller weekly limit");
-  const sonnetRow = deepseekRow("Sonnet", "On your dl plan · Sonnet: DeepSeek V4.1 Flash, with the larger weekly limit");
-  const haikuRow = deepseekRow("Haiku", "On your dl plan · Haiku: DeepSeek V4.1 Flash, same as Sonnet and Fable");
-  const fableRow = deepseekRow("Fable", "On your dl plan · Fable: DeepSeek V4.1 Flash, same as Sonnet and Haiku");
+  // Claude Code keeps its four family rows (its duplicate check uses the role alias, not the model
+  // id). On Free, name the Opus row and mark Sonnet, Haiku and Fable as the same model, so /model
+  // doesn't read as four copies of one row. A paid plan names each row for its model.
+  const row = (role: "Opus" | "Sonnet" | "Haiku" | "Fable") => {
+    if (free) {
+      return role === "Opus"
+        ? { name: deepseek, note: "On your dl plan · Opus: DeepSeek V4.1 Flash, the only model on Free" }
+        : { name: `${SAME_AS_OPUS_PREFIX}${deepseek}`, note: `${SAME_AS_OPUS_PREFIX}DeepSeek V4.1 Flash` };
+    }
+    return { name: planModelLabel({ id: roles[role.toLowerCase() as ClaudeRole] }, plan), note: paidNote(role) };
+  };
+  const opusRow = row("Opus");
+  const sonnetRow = row("Sonnet");
+  const haikuRow = row("Haiku");
+  const fableRow = row("Fable");
   Object.assign(env, {
     ANTHROPIC_BASE_URL: `${input.origin}/anthropic`,
     // Sent as `Authorization: Bearer`; unlike ANTHROPIC_API_KEY it needs no approval prompt.
     ANTHROPIC_AUTH_TOKEN: input.key,
-    // DeepSeek on every plan; on Plus/Max /model moves to Opus (Kimi) explicitly.
+    // DeepSeek on every plan; /model moves to the other rows explicitly.
     ANTHROPIC_MODEL: CLAUDE_MODEL,
-    // The Default row. Without it Claude Code may show Opus's model (Kimi on Plus/Max) as the default.
+    // The Default row. Without it Claude Code may show Opus's model as the default.
     ANTHROPIC_DEFAULT_MODEL: CLAUDE_MODEL,
-    ANTHROPIC_DEFAULT_OPUS_MODEL: kimi ? CLAUDE_OPUS_KIMI : CLAUDE_MODEL,
-    ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: kimi ? kimiLabel : opusRow.name,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: roles.opus,
+    ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: opusRow.name,
     ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION: opusRow.note,
-    ANTHROPIC_DEFAULT_SONNET_MODEL: CLAUDE_MODEL,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: roles.sonnet,
     ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: sonnetRow.name,
     ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION: sonnetRow.note,
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: CLAUDE_MODEL,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: roles.haiku,
     ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME: haikuRow.name,
     ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION: haikuRow.note,
-    // Fable: DeepSeek like Sonnet and Haiku (only Opus is Kimi on Plus/Max). Claude Code 2.1.332
-    // reads these three names; without them its own Fable row ("Fable 5.2 · $8/$40 per Mtok") stays.
-    ANTHROPIC_DEFAULT_FABLE_MODEL: CLAUDE_MODEL,
+    // Fable: GLM 5.3 Flash when the key lists it, else DeepSeek. Claude Code 2.1.332 reads these
+    // three names; without them its own Fable row ("Fable 5.2 · $8/$40 per Mtok") stays.
+    ANTHROPIC_DEFAULT_FABLE_MODEL: roles.fable,
     ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: fableRow.name,
     ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION: fableRow.note,
     // Older Claude Code versions read this one for background tasks.
@@ -174,8 +192,18 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
 /** The line after dl claude sets up Claude Code: which plan model each /model row is. */
 export function claudeModelsLine(models: readonly FreeTierModel[], plan: string | null = null): string {
   const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
-  if (!hasKimi(models)) return planModelsLine([deepseek]);
-  return planModelsLine([`${deepseek} as Sonnet`, `${planModelLabel({ id: CLAUDE_OPUS_KIMI }, plan)} as Opus`], "switch with /model");
+  // Free ignores the models list, as claudeEnv does: one DeepSeek model on every row.
+  if (!plan || plan.toLowerCase() === "free") return planModelsLine([deepseek]);
+  const mapped = new Set(Object.values(claudePlanRoles(models)));
+  const rows = [
+    { id: DEEPSEEK_MODEL, role: "Sonnet" },
+    { id: KIMI_MODEL, role: "Opus" },
+    { id: HY4_MODEL, role: "Haiku" },
+    { id: GLM_MODEL, role: "Fable" },
+  ];
+  const parts = rows.filter(({ id }) => mapped.has(id)).map(({ id, role }) => `${planModelLabel({ id }, plan)} as ${role}`);
+  if (parts.length <= 1) return planModelsLine([deepseek]);
+  return planModelsLine(parts, "switch with /model");
 }
 
 /**
@@ -190,7 +218,7 @@ export function claudePrintMode(args: string[], stdoutIsTerminal: boolean): bool
   return !stdoutIsTerminal || args.some((arg) => arg === "-p" || arg === "--print" || arg.startsWith("--print="));
 }
 
-/** `dl claude` for the shared launcher (harness-launch.ts). The key's /v1/models says whether Opus is Kimi. */
+/** `dl claude` for the shared launcher (harness-launch.ts). The key's /v1/models says which model each row is. */
 export function claudeLaunch(deps: LaunchDeps = {}): HarnessLaunch {
   const call = deps.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
   return {

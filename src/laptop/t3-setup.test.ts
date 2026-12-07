@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  BROWSER_LINE,
   DONE_LINE,
   OPEN_DONE_LINE,
   RESTART_NOTICE,
+  appFolders,
   bundleOf,
   T3_BUNDLED_CLAUDE_SLUGS,
   t3OpenCommand,
@@ -23,6 +25,8 @@ const KEY = `dl_sk_${"k".repeat(40)}`;
 const KEY2 = `dl_sk_${"q".repeat(40)}`;
 const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
 const KIMI = "moonshotai/kimi-k3.1-pro";
+const HY4 = "tencent/hy4-flash";
+const GLM = "z-ai/glm-5.3-flash";
 const ROOT = mkdtempSync(join(tmpdir(), "dl-t3-setup-test-"));
 let homes = 0;
 after(() => rm(ROOT, { recursive: true, force: true }));
@@ -44,9 +48,10 @@ function expectedInstance(key: string, kimi: boolean) {
       { name: "ANTHROPIC_AUTH_TOKEN", value: key, sensitive: true },
       { name: "ANTHROPIC_API_KEY", value: "", sensitive: false },
       { name: "ANTHROPIC_MODEL", value: DEEPSEEK, sensitive: false },
-      { name: "ANTHROPIC_DEFAULT_OPUS_MODEL", value: DEEPSEEK, sensitive: false },
+      { name: "ANTHROPIC_DEFAULT_OPUS_MODEL", value: kimi ? KIMI : DEEPSEEK, sensitive: false },
       { name: "ANTHROPIC_DEFAULT_SONNET_MODEL", value: DEEPSEEK, sensitive: false },
       { name: "ANTHROPIC_DEFAULT_HAIKU_MODEL", value: DEEPSEEK, sensitive: false },
+      { name: "ANTHROPIC_DEFAULT_FABLE_MODEL", value: DEEPSEEK, sensitive: false },
       { name: "ANTHROPIC_SMALL_FAST_MODEL", value: DEEPSEEK, sensitive: false },
       { name: "CLAUDE_CODE_MAX_CONTEXT_TOKENS", value: "1048576", sensitive: false },
     ],
@@ -70,7 +75,7 @@ interface Home {
 }
 
 /** A fake HOME, linux, T3 Code not running, a saved key, DeepSeek only, every program run recorded. */
-async function fakeHome(settings?: unknown, options: { kimi?: boolean; key?: string } = {}): Promise<Home> {
+async function fakeHome(settings?: unknown, options: { kimi?: boolean; key?: string; models?: readonly { id: string }[] } = {}): Promise<Home> {
   const home = join(ROOT, `home-${++homes}`);
   const path = join(home, ".t3", "userdata", "settings.json");
   await mkdir(join(home, ".t3", "userdata"), { recursive: true });
@@ -84,7 +89,7 @@ async function fakeHome(settings?: unknown, options: { kimi?: boolean; key?: str
     deps: (overrides = {}) => ({
       env: { HOME: home },
       readDlKey: async () => ({ key: options.key ?? KEY, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
-      models: async () => (options.kimi ? [{ id: DEEPSEEK }, { id: KIMI }] : [{ id: DEEPSEEK }]),
+      models: async () => options.models ?? (options.kimi ? [{ id: DEEPSEEK }, { id: KIMI }] : [{ id: DEEPSEEK }]),
       terminal: false,
       pidAlive: () => false,
       platform: "linux",
@@ -134,6 +139,25 @@ describe("dl t3 setup", () => {
     assert.deepEqual(saved.providerInstances["dl-claude"], expectedInstance(KEY, true));
     assert.deepEqual(saved.providerModelPreferences["dl-claude"], expectedPrefs(true));
     assert.deepEqual(saved.defaultModelSelection, OUR_DEFAULT);
+  });
+
+  it("lists all four models in plan order and maps Opus, Haiku and Fable to their models", async () => {
+    const models = [{ id: GLM }, { id: HY4 }, { id: KIMI }, { id: DEEPSEEK }];
+    const h = await fakeHome(undefined, { models });
+    assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
+    const saved = await json(h.path);
+    assert.deepEqual(saved.providerInstances["dl-claude"].config.customModels, [
+      { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash", capabilities: {} },
+      { slug: KIMI, name: "Kimi K3.1", capabilities: {} },
+      { slug: HY4, name: "Hy4 Flash", capabilities: {} },
+      { slug: GLM, name: "GLM 5.3 Flash", capabilities: {} },
+    ]);
+    const env = Object.fromEntries(saved.providerInstances["dl-claude"].environment.map((entry: { name: string; value: string }) => [entry.name, entry.value]));
+    assert.equal(env.ANTHROPIC_MODEL, DEEPSEEK);
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, KIMI);
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, HY4);
+    assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL, GLM);
+    assert.deepEqual(saved.providerModelPreferences["dl-claude"].modelOrder, [DEEPSEEK, KIMI, HY4, GLM]);
   });
 
   it("keeps every other key, backs up once, and dl t3 remove restores the file exactly", async () => {
@@ -376,20 +400,23 @@ describe("dl t3 setup", () => {
     assert.equal(await t3RemoveCommand(["extra"], capture().io, h.deps()), 2);
   });
 
-  it("is reached as dl t3 setup and dl t3 remove, while every other t3 argument still goes to t3", async () => {
+  it("is reached as dl t3 setup, dl t3 and dl t3 --browser, while every other t3 argument still goes to t3", async () => {
     const seen: string[] = [];
     const { io } = capture();
     const options = {
       t3Setup: async (args: string[]) => (seen.push(`setup ${args.join(" ")}`), 0),
       t3Remove: async (args: string[]) => (seen.push(`remove ${args.join(" ")}`), 0),
+      t3Open: async (args: string[]) => (seen.push(`open ${args.join(" ")}`), 0),
       t3: async (args: string[]) => (seen.push(`t3 ${args.join(" ")}`), 0),
       recordAgentUse: async () => undefined,
       reportPick: () => undefined,
     };
     assert.equal(await main(["t3", "setup"], io, options), 0);
     assert.equal(await main(["t3", "remove"], io, options), 0);
+    assert.equal(await main(["t3"], io, options), 0);
+    assert.equal(await main(["t3", "--browser"], io, options), 0);
     assert.equal(await main(["t3", "serve", "--port", "3773"], io, options), 0);
-    assert.deepEqual(seen, ["setup ", "remove ", "t3 serve --port 3773"]);
+    assert.deepEqual(seen, ["setup ", "remove ", "open ", "open --browser", "t3 serve --port 3773"]);
   });
 });
 
@@ -473,6 +500,132 @@ describe("dl t3", () => {
     assert.deepEqual(await json(h.path), { theme: "dark" });
     assert.ok(out().startsWith("Checking T3 Code…\n"));
     assert.deepEqual(h.calls, []);
+  });
+
+  it("looks in /Applications and ~/Applications, not only to LaunchServices", () => {
+    assert.deepEqual(appFolders("/Users/sina"), ["/Applications", "/Users/sina/Applications"]);
+  });
+
+  it("finds an app in ~/Applications that LaunchServices doesn't report, and opens that path", async () => {
+    const h = await fakeHome();
+    const bundle = join(h.home, "Applications", "T3 Code.app");
+    await mkdir(bundle, { recursive: true });
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "open" && args[0] === "-Ra") return { code: 1, stdout: "" };
+      if (command === "open") return { code: 0, stdout: "" };
+      return { code: 1, stdout: "" };
+    };
+    const { io, out, err } = capture();
+    assert.equal(await t3OpenCommand([], io, h.deps({ platform: "darwin", run, sleep: async () => undefined })), 0, err());
+    assert.ok(h.calls.includes(`open -a ${bundle}`), h.calls.join(" | "));
+    assert.ok(out().trimEnd().endsWith(OPEN_DONE_LINE));
+  });
+
+  it("finds an app in an Applications folder when LaunchServices can't", async () => {
+    const h = await fakeHome();
+    const apps = join(h.home, "Somewhere", "Applications");
+    const bundle = join(apps, "T3 Code.app");
+    await mkdir(bundle, { recursive: true });
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "open" && args[0] === "-Ra") return { code: 1, stdout: "" };
+      if (command === "open") return { code: 0, stdout: "" };
+      return { code: 1, stdout: "" };
+    };
+    const { io, err } = capture();
+    assert.equal(await t3OpenCommand([], io, h.deps({ platform: "darwin", run, appFolders: [apps], sleep: async () => undefined })), 0, err());
+    assert.ok(h.calls.includes(`open -a ${bundle}`), h.calls.join(" | "));
+  });
+
+  it("finds an app that is running but that LaunchServices and Spotlight don't know", async () => {
+    const h = await fakeHome();
+    const bundle = "/Volumes/T3 Code 1.2/T3 Code.app";
+    let listings = 0;
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "pgrep" && args[0] === "-lf") return { code: 0, stdout: listings++ === 0 ? `  4242 ${bundle}/Contents/MacOS/T3 Code\n` : "" };
+      if (command === "open" && args[0] !== "-Ra") return { code: 0, stdout: "" };
+      return { code: 1, stdout: "" };
+    };
+    const { io, err } = capture();
+    assert.equal(await t3OpenCommand([], io, h.deps({ platform: "darwin", run, sleep: async () => undefined })), 0, err());
+    assert.ok(h.calls.includes(`open -a ${bundle}`), h.calls.join(" | "));
+  });
+
+  it("finds a channel build (T3 Code (Beta).app) that LaunchServices' exact-name lookup misses", async () => {
+    const h = await fakeHome();
+    const apps = join(h.home, "Applications");
+    const bundle = join(apps, "T3 Code (Beta).app");
+    await mkdir(bundle, { recursive: true });
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "open" && args[0] === "-Ra") return { code: 1, stdout: "" };
+      if (command === "open") return { code: 0, stdout: "" };
+      return { code: 1, stdout: "" };
+    };
+    const { io, err } = capture();
+    assert.equal(await t3OpenCommand([], io, h.deps({ platform: "darwin", run, sleep: async () => undefined })), 0, err());
+    assert.ok(h.calls.includes(`open -a ${bundle}`), h.calls.join(" | "));
+  });
+
+  it("regression #611: a T3 Code (Beta).app in /Applications opens the app by path, never the browser", async () => {
+    // Ash's report (6 Dec, #611 asked to pin it): on a Mac whose app is "T3 Code (Beta).app", dl t3
+    // opened the browser. The exact-name `open -Ra "T3 Code"` probe can't see a channel build, and
+    // that probe alone was the whole check; dl looked "not installed" and silently ran the server.
+    const h = await fakeHome();
+    const systemApplications = join(ROOT, "Applications"); // stands in for /Applications
+    const bundle = join(systemApplications, "T3 Code (Beta).app");
+    await mkdir(bundle, { recursive: true });
+    let server = 0;
+    const run = async (command: string, args: string[]): Promise<RunResult> => {
+      h.calls.push(`${command} ${args.join(" ")}`);
+      if (command === "open" && args[0] === "-Ra") return { code: 1, stdout: "" };
+      if (command === "open") return { code: 0, stdout: "" };
+      return { code: 1, stdout: "" };
+    };
+    const { io, out, err } = capture();
+    const code = await t3OpenCommand([], io, h.deps({ platform: "darwin", run, appFolders: [systemApplications], t3: async () => (server++, 9), sleep: async () => undefined }));
+    assert.equal(code, 0, err());
+    assert.equal(server, 0, "the browser server is not a fallback");
+    assert.ok(h.calls.includes(`open -a ${bundle}`), h.calls.join(" | "));
+    assert.ok(out().trimEnd().endsWith(OPEN_DONE_LINE), out());
+  });
+
+  it("says why it didn't open the app (with the open -Ra exit code) instead of falling back silently", async () => {
+    const h = await fakeHome();
+    let server = 0;
+    const run = async (command: string, args: string[]): Promise<RunResult> => (h.calls.push(`${command} ${args.join(" ")}`), { code: 1, stdout: "" });
+    const { io, out, err } = capture();
+    const code = await t3OpenCommand([], io, h.deps({ platform: "darwin", run, t3: async () => (server++, 7), sleep: async () => undefined }));
+    assert.equal(code, 1);
+    assert.equal(server, 0, "the server path is a choice, not a silent default");
+    assert.match(err(), /T3 Code's desktop app wasn't found \(T3 Code, T3 Code \(Beta\), T3 Code \(Nightly\)\)/);
+    assert.match(err(), /open -Ra "T3 Code": exit 1/);
+    assert.match(err(), /https:\/\/github\.com\/pingdotgg\/t3code\/releases/);
+    assert.match(err(), /dl t3 --browser/);
+    assert.ok(!h.calls.some((call) => call.startsWith("open -a")), h.calls.join(" | "));
+    assert.ok(out().startsWith("Checking T3 Code…\n"));
+  });
+
+  it("--browser runs the server without looking for the app", async () => {
+    const h = await fakeHome();
+    const passed: string[][] = [];
+    const t3 = async (args: string[]): Promise<number> => (passed.push(args), 0);
+    const { io, out } = capture();
+    assert.equal(await t3OpenCommand(["--browser"], io, h.deps({ platform: "darwin", t3 })), 0);
+    assert.deepEqual(passed, [[]]);
+    assert.ok(out().includes(BROWSER_LINE), out());
+    assert.deepEqual(h.calls, [], "nothing looked for the app");
+  });
+
+  it("prints setup's own error and doesn't open the app when setup fails", async () => {
+    const h = await fakeHome("{not json");
+    const run = async (command: string, args: string[]): Promise<RunResult> => (h.calls.push(`${command} ${args.join(" ")}`), { code: 0, stdout: "" });
+    const { io, err } = capture();
+    assert.equal(await t3OpenCommand([], io, h.deps({ platform: "darwin", run, sleep: async () => undefined })), 1);
+    assert.match(err(), /isn't valid JSON/);
+    assert.deepEqual(h.calls, ["open -Ra T3 Code"], "found the app, then stopped before opening it");
   });
 
   it("ends within the cap when nothing answers, instead of sitting silent", async () => {

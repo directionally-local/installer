@@ -275,7 +275,22 @@ describe("metrics", () => {
 
     assert.deepEqual(metrics.top.byTokens.map((row: any) => row.githubId), [12, 10, 11, ADMIN_ID]);
     assert.deepEqual(metrics.top.byCost.map((row: any) => row.githubId), [ADMIN_ID, 12, 11, 10]);
-    const ten = metrics.cacheByPerson.find((row: any) => row.githubId === 10);
+    // ENG-350: every row carries the real-token total (prompt + completion), the request count
+    // and the admin flag, matching the person_daily rows the fixture recorded.
+    const cacheRow = (githubId: number) => metrics.cacheByPerson.find((row: any) => row.githubId === githubId);
+    assert.deepEqual(
+      [10, ADMIN_ID, 11, 12].map((githubId) => {
+        const row = cacheRow(githubId);
+        return { githubId: row.githubId, isAdmin: row.isAdmin, tokens: row.tokens, requests: row.requests };
+      }),
+      [
+        { githubId: 10, isAdmin: false, tokens: 4040, requests: 3 },
+        { githubId: ADMIN_ID, isAdmin: true, tokens: 101, requests: 1 },
+        { githubId: 11, isAdmin: false, tokens: 505, requests: 1 },
+        { githubId: 12, isAdmin: false, tokens: 4100, requests: 1 },
+      ],
+    );
+    const ten = cacheRow(10);
     assert.equal(ten.tokensIn, 4000);
     assert.equal(ten.tokensCached, 2400);
     assert.equal(ten.cachedShare, 0.6);

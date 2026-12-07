@@ -1,9 +1,9 @@
 import { execFile, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { spawnAgent, type TerminalProbe } from "./agent-stdio.js";
-import { constants } from "node:fs";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
+import { agentSpawn, onPath as findOnPath } from "./executable.js";
 import { promisify } from "node:util";
 import { localFetch, modelApiBase, type FetchModel } from "../model-smoke.js";
 import { DEFAULT_DEPLOYMENT, modelStatePath, readDeployments, type ModelDeployment } from "../state.js";
@@ -313,14 +313,8 @@ export function launchSpec(agent: Exclude<AgentId, "autopilot">, model: LocalMod
 // ── Running one ─────────────────────────────────────────────────────────────
 
 /** `name` on PATH, or undefined. */
-export async function onPath(name: string, env: Env = process.env): Promise<string | undefined> {
-  const names = platform() === "win32" ? [`${name}.exe`, `${name}.cmd`, name] : [name];
-  for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
-    for (const candidate of names.map((n) => join(dir, n))) {
-      if (await access(candidate, constants.X_OK).then(() => true, () => false)) return candidate;
-    }
-  }
-  return undefined;
+export async function onPath(name: string, env: Env = process.env, platform: NodeJS.Platform = process.platform): Promise<string | undefined> {
+  return findOnPath([name], env, platform);
 }
 
 /** Whether each agent's CLI is installed (Autopilot always: it comes with dl). */
@@ -344,6 +338,8 @@ export interface LaunchIO {
 
 export interface LaunchDeps {
   env?: Env;
+  /** The platform to resolve and spawn for; process.platform unless replaced (tests). */
+  platform?: NodeJS.Platform;
   find?: (name: string, env: Env) => Promise<string | undefined>;
   fetch?: FetchModel;
   spawn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
@@ -366,8 +362,9 @@ const SIGNALS: Partial<Record<NodeJS.Signals, number>> = { SIGHUP: 1, SIGINT: 2,
  */
 export async function launchLocalAgent(agent: Exclude<AgentId, "autopilot">, model: LocalModel, options: { continue?: boolean; args?: readonly string[] }, io: LaunchIO, deps: LaunchDeps = {}): Promise<number> {
   const env = deps.env ?? process.env;
+  const hostPlatform = deps.platform ?? platform();
   const info = AGENTS[agent];
-  const binary = await (deps.find ?? onPath)(info.binary!, env);
+  const binary = await (deps.find ?? ((name: string, env: Env) => onPath(name, env, hostPlatform)))(info.binary!, env);
   if (!binary) {
     io.err(installMessage(agent));
     return 1;
@@ -388,7 +385,7 @@ export async function launchLocalAgent(agent: Exclude<AgentId, "autopilot">, mod
     io.err(`  The model on this box (${model.model}, ${model.baseUrl}) isn't answering, so ${info.label} can't start. See dl model status.\n`);
     return 1;
   }
-  const opencodeMajor = agent === "opencode" ? majorVersion(await (deps.version ?? realVersion)(binary)) : undefined;
+  const opencodeMajor = agent === "opencode" ? majorVersion(await (deps.version ?? ((b: string) => realVersion(b, hostPlatform)))(binary)) : undefined;
   const spec = launchSpec(agent, model, env, { ...options, ...(opencodeMajor !== undefined ? { opencodeMajor } : {}) });
   if (spec.removed.length) io.err(`  dl: not passing ${spec.removed.join(", ")} to ${info.label} for this session (it runs on this box's model).\n`);
   let dir: string | undefined;
@@ -398,13 +395,15 @@ export async function launchLocalAgent(agent: Exclude<AgentId, "autopilot">, mod
       await writeFile(join(dir, spec.file.name), spec.file.contents, { mode: 0o600 });
     }
     const args = spec.args.map((arg) => dir ? arg.replace("{dir}", dir) : arg);
-    const child = spawnAgent(binary, args, { stdio: "inherit", env: spec.env as NodeJS.ProcessEnv, ...(deps.cwd ? { cwd: deps.cwd } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
-    // Ctrl-C reaches the agent from the terminal itself; dl just mustn't die of it.
+    const plan = agentSpawn(binary, args, hostPlatform, spec.env as Env);
+    const child = spawnAgent(plan.command, plan.args, { stdio: "inherit", env: spec.env as NodeJS.ProcessEnv, ...(deps.cwd ? { cwd: deps.cwd } : {}), ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
+    // Ctrl-C reaches the agent from the terminal itself; dl just mustn't die of it. On win32 only
+    // SIGINT exists, so dl attaches no handlers for signals Node can never raise there.
     const onSignal = deps.onSignal ?? ((signal: NodeJS.Signals, handler: () => void) => {
       process.on(signal, handler);
       return () => process.off(signal, handler);
     });
-    const unsubscribe = [onSignal("SIGINT", () => undefined), ...(["SIGTERM", "SIGHUP"] as const).map((signal) => onSignal(signal, () => child.kill(signal)))];
+    const unsubscribe = [onSignal("SIGINT", () => undefined), ...(hostPlatform === "win32" ? [] : (["SIGTERM", "SIGHUP"] as const).map((signal) => onSignal(signal, () => child.kill(signal))))];
     const code = await new Promise<number>((resolve) => {
       child.on("error", (error) => {
         io.err(`  Couldn't start ${info.label}: ${error.message}\n`);
@@ -419,8 +418,9 @@ export async function launchLocalAgent(agent: Exclude<AgentId, "autopilot">, mod
   }
 }
 
-async function realVersion(binary: string): Promise<string | undefined> {
-  const { stdout } = await execFileAsync(binary, ["--version"], { timeout: 10_000 }).catch(() => ({ stdout: "" }));
+async function realVersion(binary: string, platform: NodeJS.Platform = process.platform): Promise<string | undefined> {
+  const plan = agentSpawn(binary, ["--version"], platform, process.env);
+  const { stdout } = await execFileAsync(plan.command, plan.args, { timeout: 10_000, ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }).catch(() => ({ stdout: "" }));
   return stdout || undefined;
 }
 

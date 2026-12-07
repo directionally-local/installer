@@ -2,11 +2,11 @@ import { constants as fsConstants } from "node:fs";
 import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { claudeEnv, claudeModelsLine, CLAUDE_MODEL, CLAUDE_OPUS_KIMI, SAME_AS_OPUS_PREFIX } from "./claude.js";
+import { claudeEnv, claudeModelsLine, CLAUDE_MODEL, SAME_AS_OPUS_PREFIX } from "./claude.js";
 import { claudeSettingsRefusal } from "./claude-settings.js";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { freeTierModels, opencodeEnv, PROVIDER_ID, DEFAULT_MODEL, FREE_TIER_MODELS, type FreeTierModel } from "./opencode.js";
-import { hasKimi, KIMI_MODEL, planModelLabel } from "./plan-models.js";
+import { claudePlanRoles, planModelLabel, type ClaudeRole } from "./plan-models.js";
 import { TtyPrompter } from "../prompt.js";
 
 /**
@@ -20,8 +20,8 @@ import { TtyPrompter } from "../prompt.js";
  * settings, so dl starts the server with the environment `dl claude` and `dl opencode` give
  * those agents, for this run only:
  *  - Claude Code: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the model variables (claude.ts),
- *    with a claude-code harness key. Every request is served by DeepSeek, whatever Claude model
- *    T3 Code's picker names.
+ *    with a claude-code harness key. Each Claude Code row is the plan model claudePlanRoles maps
+ *    it to (Opus Kimi K3.1, Haiku Hy4 Flash, Fable GLM 5.3 Flash when listed; Sonnet DeepSeek).
  *  - OpenCode: `OPENCODE_CONFIG_CONTENT` with the "dl" provider and its key in `DL_FREE_TIER_KEY`
  *    (opencode.ts), with an opencode harness key. T3 Code starts its own OpenCode server with
  *    this environment (unless the person set a Server URL in its settings).
@@ -94,9 +94,9 @@ export const CLAUDE_INSTANCE = "claudeAgent";
  */
 export const T3_CLAUDE_MODELS = [
   { slug: "claude-opus-5-5", kind: "opus" },
-  { slug: "claude-sonnet-5-5", kind: "deepseek" },
-  { slug: "claude-fable-5-2", kind: "deepseek" },
-  { slug: "claude-haiku-5-5", kind: "deepseek" },
+  { slug: "claude-sonnet-5-5", kind: "sonnet" },
+  { slug: "claude-fable-5-2", kind: "fable" },
+  { slug: "claude-haiku-5-5", kind: "haiku" },
 ] as const;
 
 export function t3SettingsPath(env: Env): string {
@@ -106,16 +106,19 @@ export function t3SettingsPath(env: Env): string {
 /**
  * The `customModels` entries that name dl's models in T3 Code's Claude picker. T3 Code shows all
  * four Claude rows and can't collapse them, so on Free (one DeepSeek model) the Opus row carries
- * the name and the other three say they are the same model, as `dl claude` does on Free. Starter
- * names all four plainly; Plus and Max name Kimi on Opus.
+ * the name and the other three say they are the same model, as `dl claude` does on Free. A paid
+ * plan names each row for the model claudePlanRoles maps it to (Kimi on Opus, Hy4 on Haiku, GLM on
+ * Fable when listed; DeepSeek otherwise).
  */
 export function t3ClaudeCustomModels(models: readonly FreeTierModel[] = FREE_TIER_MODELS, plan: string | null = null): Array<{ slug: string; name: string }> {
-  const kimi = hasKimi(models);
-  const free = !kimi && (!plan || plan.toLowerCase() === "free");
+  const free = !plan || plan.toLowerCase() === "free";
+  const roles: Record<ClaudeRole, string> = free
+    ? { opus: CLAUDE_MODEL, sonnet: CLAUDE_MODEL, haiku: CLAUDE_MODEL, fable: CLAUDE_MODEL }
+    : claudePlanRoles(models);
   const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
   return T3_CLAUDE_MODELS.map(({ slug, kind }, index) => ({
     slug,
-    name: index > 0 && free ? `${SAME_AS_OPUS_PREFIX}${deepseek}` : planModelLabel({ id: kind === "opus" && kimi ? CLAUDE_OPUS_KIMI : CLAUDE_MODEL }, plan),
+    name: index > 0 && free ? `${SAME_AS_OPUS_PREFIX}${deepseek}` : planModelLabel({ id: roles[kind] }, plan),
   }));
 }
 
@@ -370,16 +373,30 @@ export function t3Launch(deps: T3Deps = {}): HarnessLaunch {
   };
 }
 
-/** What Claude Code in T3 Code is served by: Opus is Kimi K3.1 on a plan with Kimi, everything else DeepSeek. */
+/** What Claude Code in T3 Code is served by: each row's plan model, or DeepSeek on every row. */
 function t3ClaudeModels(models: readonly FreeTierModel[], plan: string | null = null): string {
+  const free = !plan || plan.toLowerCase() === "free";
+  const roles: Record<ClaudeRole, string> = free
+    ? { opus: CLAUDE_MODEL, sonnet: CLAUDE_MODEL, haiku: CLAUDE_MODEL, fable: CLAUDE_MODEL }
+    : claudePlanRoles(models);
   const deepseek = planModelLabel({ id: DEFAULT_MODEL }, plan);
-  if (!hasKimi(models)) return `Claude Code is served by ${deepseek} whatever model T3 Code shows.`;
-  return `in Claude Code, Opus is ${planModelLabel({ id: KIMI_MODEL }, plan)} and Sonnet, Haiku or a full Claude model name ${deepseek}.`;
+  const allDeepSeek = roles.opus === CLAUDE_MODEL && roles.sonnet === CLAUDE_MODEL && roles.haiku === CLAUDE_MODEL && roles.fable === CLAUDE_MODEL;
+  if (allDeepSeek) return `Claude Code is served by ${deepseek} whatever model T3 Code shows.`;
+  const parts: string[] = [];
+  if (roles.opus !== CLAUDE_MODEL) parts.push(`Opus is ${planModelLabel({ id: roles.opus }, plan)}`);
+  if (roles.haiku !== CLAUDE_MODEL) parts.push(`Haiku is ${planModelLabel({ id: roles.haiku }, plan)}`);
+  if (roles.fable !== CLAUDE_MODEL) parts.push(`Fable is ${planModelLabel({ id: roles.fable }, plan)}`);
+  return `in Claude Code, ${parts.join(", ")} and Sonnet or a full Claude model name ${deepseek}.`;
 }
 
 /** The line after dl t3 starts: the plan's models in both agents. */
 export function t3ModelsLine(models: readonly FreeTierModel[], plan: string | null = null): string {
-  return `${claudeModelsLine(models, plan).replace(/ — switch with \/model$/, "")}${hasKimi(models) ? " — switch in T3 Code's model picker" : ""}`;
+  const free = !plan || plan.toLowerCase() === "free";
+  const roles: Record<ClaudeRole, string> = free
+    ? { opus: CLAUDE_MODEL, sonnet: CLAUDE_MODEL, haiku: CLAUDE_MODEL, fable: CLAUDE_MODEL }
+    : claudePlanRoles(models);
+  const distinct = new Set(Object.values(roles)).size;
+  return `${claudeModelsLine(models, plan).replace(/ — switch with \/model$/, "")}${distinct > 1 ? " — switch in T3 Code's model picker" : ""}`;
 }
 
 /** `args` without dl t3's own flags, which t3 doesn't know. */

@@ -275,6 +275,30 @@ describe("launchLocalAgent", () => {
     assert.equal(fake.calls.length, 1);
   });
 
+  it("win32: a .cmd shim runs through cmd.exe and only SIGINT is registered", async () => {
+    const calls: Array<{ command: string; args: string[]; options: { windowsVerbatimArguments?: boolean } }> = [];
+    const signals: NodeJS.Signals[] = [];
+    const spawn = (command: string, args: string[], options: { windowsVerbatimArguments?: boolean }) => {
+      calls.push({ command, args, options });
+      const child = new EventEmitter() as EventEmitter & { kill: () => boolean };
+      child.kill = () => true;
+      setImmediate(() => child.emit("exit", 0, null));
+      return child as unknown as ChildProcess;
+    };
+    const code = await launchLocalAgent("claude-code", MODEL, {}, io().io, {
+      env: { HOME: tmp }, cwd: tmp, platform: "win32", find: async () => "C:\\tools\\claude.cmd",
+      fetch: answering, spawn, onSignal: (signal) => { signals.push(signal); return () => {}; },
+    });
+    assert.equal(code, 0);
+    assert.equal(calls.length, 1);
+    const [call] = calls;
+    assert.ok(call!.command.endsWith("cmd.exe"), call!.command);
+    assert.deepEqual(call!.args.slice(0, 3), ["/d", "/s", "/c"]);
+    assert.match(call!.args[3]!, /C:\\tools\\claude\.cmd/);
+    assert.equal(call!.options.windowsVerbatimArguments, true);
+    assert.deepEqual(signals, ["SIGINT"]);
+  });
+
   it("which CLIs are installed", async () => {
     const installed = await installedAgents({}, async (name) => (name === "pi" ? "/opt/bin/pi" : undefined));
     assert.deepEqual(installed, { autopilot: true, "claude-code": false, opencode: false, pi: true });

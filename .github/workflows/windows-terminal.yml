@@ -1,0 +1,42 @@
+name: Windows terminal handoff
+# dl must launch a coding agent on Windows 10/11, where agents ship as .cmd shims (claude.cmd,
+# opencode.cmd) that Node cannot spawn without shell:true. This runs dl's real launch path
+# against a stub agent, checks the child receives dl's env, and runs the suite on Windows (ENG-246).
+on:
+  pull_request:
+    paths:
+      - "src/laptop/agent-stdio.ts"
+      - "src/laptop/harness-launch.ts"
+      - "src/laptop/claude.ts"
+      - "src/laptop/local-agents.ts"
+      - "scripts/windows-terminal/**"
+      - ".github/workflows/windows-terminal.yml"
+  workflow_dispatch:
+jobs:
+  handoff:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          check-latest: true
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Put a stub agent on PATH as claude.cmd
+        shell: pwsh
+        run: |
+          "$env:GITHUB_WORKSPACE\scripts\windows-terminal" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Test-Path (Join-Path $env:GITHUB_WORKSPACE "scripts\windows-terminal\claude.cmd")
+      - name: dl launches the agent and passes its env
+        run: node scripts/windows-terminal/launch.mjs dist claude.cmd
+      - name: dl resolves the agent through PATH (win32 .cmd spawn)
+        id: lookup
+        continue-on-error: true # make blocking once the src/laptop win32 spawn fix lands (Kai/ENG-246)
+        run: node scripts/windows-terminal/launch.mjs dist --lookup
+      - name: npm test on Windows
+        continue-on-error: true # fail-list until POSIX-only gates are added
+        timeout-minutes: 10
+        run: npm test -- --test-force-exit --test-timeout=120000

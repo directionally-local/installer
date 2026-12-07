@@ -8,7 +8,7 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
-import { FAST_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, approxTokens, countedFactor, planLimits, planName, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -36,25 +36,43 @@ export function bonusOffer(config: Config, fullyClaimed: boolean, now: number) {
 
 /**
  * The plan catalogue: each plan's models with their weekly limits, real tokens (what users see,
- * "~62M (95.5% caching applied)") and counted (what is enforced). `text` is the line a plan card,
- * a Checkout line item or the welcome email shows per model.
+ * "62M (95.5% caching applied)") and counted (what is enforced). `text` is the line a plan card,
+ * a Checkout line item or the welcome email shows per model, as dl.new/pricing writes it: on a
+ * standard plan the budget models (DeepSeek, Hy4, GLM) share one weekly budget, so each says its
+ * cap comes "from the shared budget" ("up to 300M a week from the shared budget"); Kimi K3.1 says
+ * its own weekly allowance, on top of the budget (ENG-310). `budget.rates` lists the budget
+ * models only.
  */
+function modelText(plan: PaidPlan, limit: { model: string; name: string; realTokens: number }): string {
+  if (isFastPlan(plan)) return `${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`;
+  if (!isBudgetModel(limit.model)) return `${limit.name}: ${allowanceTokens(limit.realTokens)} a week on top (${PLAN_MIX_LABEL})`;
+  return `${limit.name}: up to ${allowanceTokens(limit.realTokens)} a week from the shared budget (${PLAN_MIX_LABEL})`;
+}
+
 export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, now: number) {
-  const entry = (plan: PaidPlan) => ({
-    id: plan,
-    name: planName(plan),
-    models: planLimits(plan, config).map((limit) => ({
-      model: limit.model,
-      name: limit.name,
-      realTokensPerWeek: limit.realTokens,
-      countedTokensPerWeek: limit.countedTokens,
-      text: `${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`,
-    })),
-  });
+  const entry = (plan: PaidPlan) => {
+    const budget = planBudget(plan, config);
+    return {
+      id: plan,
+      name: planName(plan),
+      /** The one weekly budget DeepSeek, Hy4 and GLM share (ENG-281): real tokens, and what one token of each spends from it (no Kimi, ENG-310). Rates are display-rounded (ENG-334). */
+      budget: { ...budget, rates: Object.fromEntries(Object.entries(budget.rates).map(([key, rate]) => [key, rateDisplay(rate)])) },
+      models: planLimits(plan, config).map((limit) => ({
+        model: limit.model,
+        name: limit.name,
+        realTokensPerWeek: limit.realTokens,
+        countedTokensPerWeek: limit.countedTokens,
+        // The model's line as dl.new/pricing writes it. The budget models share one weekly budget
+        // (ENG-315), so their cap reads "from the shared budget"; Kimi K3.1 is its own weekly
+        // allowance on top of the budget (ENG-310). The Fast line (DeepSeek only) keeps its single figure.
+        text: modelText(plan, limit),
+      })),
+    };
+  };
   return {
     plans: STANDARD_PLANS.map(entry),
     // The Fast line (ENG-274), a separate set of cards behind the site's toggle.
-    fastPlans: FAST_PLANS.map(entry),
+    fastPlans: FAST_PLANS_ON_SALE.map(entry),
     mix: mixView(config.cachedTokenWeight),
     resets: "Mon 00:00 UTC",
     bonus: bonusOffer(config, bonus.fullyClaimed, now),

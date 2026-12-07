@@ -8,8 +8,8 @@
 import type { PlanState, ReserveMeter } from "./account-object.js";
 import { BONUS_MODEL, BONUS_NAME, bonusBlock, bonusRefusalMessage, measuredRunRate, type BonusProjectionInput, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
-import { decide, fallbackNotice, limitRefusal, meterFor, timeLeft, warningFor, type ModelMeter, type PlanDecisionConfig } from "./plan-limits.js";
-import { PLAN_MODEL_KEYS, displayName, type PaidPlan } from "./plans.js";
+import { budgetRefusal, decide, fallbackNotice, limitRefusal, meterFor, timeLeft, warningFor, type ModelMeter, type PlanDecisionConfig } from "./plan-limits.js";
+import { PLAN_MODEL_KEYS, displayName, planBudget, planBudgetMeter, planBudgetUsed, type PaidPlan } from "./plans.js";
 import { weekEnd } from "./week.js";
 
 /** The models a paid plan's meters are read for on every request. */
@@ -55,8 +55,8 @@ export function bonusProjection(config: PlanRouteConfig, gate: { openaiCreditUse
 }
 
 /** The reservation meter for a plan meter. */
-export function tokenMeter(view: ModelMeter, cachedTokenWeight: number): ReserveMeter {
-  return { kind: "tokens", model: view.model, limit: view.limit, cachedTokenWeight };
+export function tokenMeter(view: ModelMeter, cachedTokenWeight: number, budget?: ReserveMeter["budget"]): ReserveMeter {
+  return { kind: "tokens", model: view.model, limit: view.limit, cachedTokenWeight, ...(budget ? { budget } : {}) };
 }
 
 export async function planRoute(input: {
@@ -93,7 +93,7 @@ export async function planRoute(input: {
     if (state.bonusUsd >= config.gpt6BonusWeeklyUsd) {
       const deepseek = meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config);
       if (state.fallback && input.deepseekAvailable && deepseek && deepseek.counted < deepseek.limit) {
-        return { kind: "serve", model: DEEPSEEK_MODEL, meter: tokenMeter(deepseek, weight), view: deepseek, notices: [fallbackNotice(BONUS_NAME, deepseek.name)], fellBack: true, bonus: false };
+        return { kind: "serve", model: DEEPSEEK_MODEL, meter: tokenMeter(deepseek, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config)), view: deepseek, notices: [fallbackNotice(BONUS_NAME, deepseek.name)], fellBack: true, bonus: false };
       }
       return gptRefusal("bonus_used_up", bonusRefusalMessage("used_up", timeLeft(now, weekEnd(now))));
     }
@@ -113,7 +113,7 @@ export async function planRoute(input: {
   return {
     kind: "serve",
     model: decision.model,
-    meter: tokenMeter(decision.meter, weight),
+    meter: tokenMeter(decision.meter, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config)),
     view: decision.meter,
     notices: decision.fallbackNotice ? [decision.fallbackNotice] : [],
     fellBack: decision.fellBack,
@@ -133,10 +133,15 @@ export function afterMeterFull(input: { plan: PaidPlan; state: PlanState; served
   const counted = { ...state.counted, [served.model]: Number.MAX_SAFE_INTEGER };
   if (served.model !== DEEPSEEK_MODEL) {
     const decision = decide({ plan, requested: served.model, counted, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, now });
-    if (decision.kind === "serve") return { kind: "serve", model: decision.model, meter: tokenMeter(decision.meter, config.cachedTokenWeight), view: decision.meter, notices: decision.fallbackNotice ? [decision.fallbackNotice] : [], fellBack: true, bonus: false };
+    if (decision.kind === "serve") return { kind: "serve", model: decision.model, meter: tokenMeter(decision.meter, config.cachedTokenWeight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config)), view: decision.meter, notices: decision.fallbackNotice ? [decision.fallbackNotice] : [], fellBack: true, bonus: false };
     return decision;
   }
   const view = served.view ?? meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config)!;
+  // The shared budget was the thing that ran out (the per-model cap fills with it): say so.
+  const budget = planBudget(plan, config);
+  if (config.planBudgetOn !== false && planBudgetUsed(plan, state.counted, config) >= budget.countedUnits) {
+    return budgetRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, planBudgetUsed(plan, state.counted, config), budget, now, config, state.fallback);
+  }
   return limitRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, now, config, state.fallback);
 }
 

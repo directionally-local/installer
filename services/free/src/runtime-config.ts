@@ -43,6 +43,19 @@ export const RUNTIME_SETTINGS = {
   maxActiveUsers: { kind: "count", env: "MAX_ACTIVE_USERS" },
   /** Accounts old enough get in without an invite. */
   openAdmission: { kind: "flag", env: "OPEN_ADMISSION" },
+  /** ENG-281: paid plans' models share one weekly budget at fixed rates (off: per-model allowances only). */
+  planBudgetOn: { kind: "flag", env: "PLAN_BUDGET_ON" },
+  /** Starter's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 66.7M). */
+  "planBudget.starter": { kind: "tokens", env: "PLAN_BUDGET_STARTER" },
+  /** Plus's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 300M). */
+  "planBudget.plus": { kind: "tokens", env: "PLAN_BUDGET_PLUS" },
+  /** Max's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 1B). */
+  "planBudget.max": { kind: "tokens", env: "PLAN_BUDGET_MAX" },
+  /**
+   * ENG-331: accounts (numeric id as a string) that get per-model weekly caps instead of the
+   * shared budget until their moment (Unix ms). Set here, not from env.
+   */
+  planStackedUntil: { kind: "accountInstants" },
   /** Full access needs an account at least this many days old. */
   fullMinAccountAgeDays: { kind: "count", env: "FULL_MIN_ACCOUNT_AGE_DAYS" },
   /** ... and at least this many public repositories ... */
@@ -356,6 +369,8 @@ export const RUNTIME_SETTINGS = {
   "planTokens.fast60.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST60_DEEPSEEK" },
   /** Fast $129's DeepSeek V4.1 Flash a week (default 260M). */
   "planTokens.fast129.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST129_DEEPSEEK" },
+  /** Fast $500's DeepSeek V4.1 Flash a week (default 1B, ENG-346). */
+  "planTokens.fast500.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST500_DEEPSEEK" },
   /** When free tokens end for non-paying accounts (default 2026-12-08T00:00:00Z); "none": never. */
   freeEndsAt: { kind: "instant", env: "FREE_ENDS_AT" },
   /** GitHub ids that keep their free allowance past freeEndsAt (default none); moderation, caps and blocks still apply. */
@@ -445,8 +460,8 @@ export const RUNTIME_SETTINGS = {
 export type RuntimeKey = keyof typeof RUNTIME_SETTINGS;
 type Kind = (typeof RUNTIME_SETTINGS)[RuntimeKey]["kind"];
 
-/** A stored override: a number, a boolean, null for "no cap" (USD caps only), a list or a word. */
-export type OverrideValue = number | boolean | null | string | string[] | number[];
+/** A stored override: a number, a boolean, null for "no cap" (USD caps only), a list, a word or an object. */
+export type OverrideValue = number | boolean | null | string | string[] | number[] | Record<string, number>;
 
 /**
  * Other names for settings: the generic provider names of OpenAI's and Luminal's credit settings.
@@ -555,6 +570,18 @@ export function validateValue(kind: Kind, value: unknown): OverrideValue | "inva
       const parsed = parseInstant(value);
       return parsed === "invalid" ? "invalid" : (parsed ?? null);
     }
+    case "accountInstants": {
+      // A plain object of numeric account id to a moment (Unix ms), e.g. {"1158749342438678": "2027-01-05T19:33:00Z"}.
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return "invalid";
+      const out: Record<string, number> = {};
+      for (const [key, at] of Object.entries(value as Record<string, unknown>)) {
+        if (!/^[1-9][0-9]*$/.test(key) || String(Number(key)) !== key) return "invalid";
+        const ms = parseInstant(at);
+        if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "invalid";
+        out[key] = ms;
+      }
+      return out;
+    }
   }
 }
 
@@ -594,6 +621,7 @@ const RULES: Record<Kind, string> = {
   trialDays: `a whole number of days, 1 to ${MAX_TRIAL_DAYS}`,
   label: 'a line of text, 1 to 80 characters',
   instant: 'an ISO time with its zone, e.g. "2026-11-20T00:00:00Z", Unix ms, or "none" to turn it off',
+  accountInstants: 'an object of numeric account ids to an ISO time or Unix ms, e.g. {"1158749342438678": "2027-01-05T19:33:00Z"}',
 };
 
 /**
@@ -663,7 +691,10 @@ export function settingsView(config: FreeConfig): Record<RuntimeKey, OverrideVal
   const out = {} as Record<RuntimeKey, OverrideValue>;
   const read = (key: RuntimeKey): OverrideValue => {
     const value = (config as unknown as Record<string, unknown>)[key];
-    return value === undefined ? null : Array.isArray(value) ? ([...value] as OverrideValue) : (value as OverrideValue);
+    if (value === undefined) return null;
+    if (Array.isArray(value)) return [...value] as OverrideValue;
+    if (typeof value === "object" && value !== null) return { ...(value as Record<string, number>) };
+    return value as OverrideValue;
   };
   for (const key of Object.keys(RUNTIME_SETTINGS) as RuntimeKey[]) out[key] = read(key);
   for (const [alias, key] of Object.entries(ALIASES)) (out as Record<string, OverrideValue>)[alias] = read(key);

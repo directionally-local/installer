@@ -3,7 +3,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { RealSystem } from "./system.js";
+import { chmodQuietly, RealSystem } from "./system.js";
+
+describe("chmodQuietly", () => {
+  it("rejects when chmod fails on linux", async () => {
+    const root = await mkdtemp(join(tmpdir(), "dl-system-"));
+    try {
+      await assert.rejects(chmodQuietly(join(root, "does-not-exist"), 0o600, "linux"));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("is a no-op on win32", async () => {
+    const root = await mkdtemp(join(tmpdir(), "dl-system-"));
+    try {
+      await chmodQuietly(join(root, "does-not-exist"), 0o600, "win32");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("RealSystem", () => {
   it("gives every directory mkdir creates the requested mode, and leaves existing ones alone", async () => {
