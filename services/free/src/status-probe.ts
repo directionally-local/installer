@@ -78,7 +78,6 @@ export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_S
     // `all`: every row whatever its routing, for naming history. Only names are read from it.
     const providers = servingProviders(config, model, spend, cooledDown);
     if (!all && providers.length === 0) return;
-    if (providers.length === 0) return;
     out.push({ id, name, modelId: model.id, fast, providers });
   };
   const deepseek = modelById(DEEPSEEK_MODEL);
@@ -348,7 +347,8 @@ export function publicUptimeJson(report: UptimeReport, config: FreeConfig): Publ
     return { id: target.id, name: target.name, probes: total?.probes ?? 0, ok: total?.ok ?? 0 };
   });
   const known = new Set(targets.map((target) => target.id));
-  for (const total of report.targets) if (!known.has(total.id)) targets.push({ id: total.id, name: total.id, probes: total.probes, ok: total.ok });
+  const every = statusTargets(config, EMPTY_SPEND, [], true);
+  for (const total of report.targets) if (!known.has(total.id)) targets.push({ id: total.id, name: every.find((target) => target.id === total.id)?.name ?? total.id, probes: total.probes, ok: total.ok });
   return {
     now: report.now,
     fromDay: report.fromDay,
