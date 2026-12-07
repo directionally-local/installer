@@ -197,7 +197,7 @@ describe("admin health CSVs", () => {
     );
     assert.deepEqual(
       (await csv(service, cookie, "health-upstreams")).map((row) => row.upstream),
-      ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks", "openrouter"],
+      ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks", "openrouter", "autoloops"],
     );
 
     assert.deepEqual(

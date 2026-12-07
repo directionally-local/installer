@@ -76,6 +76,8 @@ export function probeRequest(config: FreeConfig, target: ProbeTarget): { url: st
   if (provider.id === "openrelay") return { url: `${provider.baseUrl}/chat/completions`, body: openRelayPayload({ messages }, { model, maxTokens: PROBE_MAX_TOKENS, stream: true, user: PROBE_USER }) };
   // Fireworks takes OpenAI's older `max_tokens` (not `max_completion_tokens`).
   if (provider.id === "fireworks") return { url: `${provider.baseUrl}/chat/completions`, body: { model: model.upstreamModel, messages, max_tokens: PROBE_MAX_TOKENS, stream: true, stream_options: { include_usage: true }, user: PROBE_USER } };
+  // Autoloops takes `max_tokens` (not `max_completion_tokens`) and has hidden reasoning on by default.
+  if (provider.id === "autoloops") return { url: `${provider.baseUrl}/chat/completions`, body: { model: model.upstreamModel, messages, max_tokens: PROBE_MAX_TOKENS, stream: true, stream_options: { include_usage: true }, thinking: { type: "disabled" }, user: PROBE_USER } };
   return {
     url: `${provider.baseUrl}/chat/completions`,
     body: { model: model.upstreamModel, messages, max_completion_tokens: PROBE_MAX_TOKENS, stream: true, stream_options: { include_usage: true }, user: PROBE_USER },

@@ -86,13 +86,22 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `LIQUID_OPT_IN`, `LIQUID_PERSON_WEEKLY_USD`, `LIQUID_PLANS`, `LIQUID_MODELS`; `OPENRELAY_*`
   for Open Relay; `DEEPINFRA_STATUS`, `DEEPINFRA_CREDIT_USD`, `DEEPINFRA_WEEKLY_CREDIT_USD`,
   `DEEPINFRA_OPT_IN`, `DEEPINFRA_PERSON_WEEKLY_USD`, `DEEPINFRA_PLANS`, `DEEPINFRA_MODELS` for
-  DeepInfra), and the key is the `DEEPINFRA_API_KEY` secret.
+  DeepInfra), and the key is the `DEEPINFRA_API_KEY` secret. Autoloops reads the ten
+  `AUTOLOOPS_*` names below and its key is the `AUTOLOOPS_API_KEY` secret.
 - **DeepInfra** is the second first-choice upstream of DeepSeek and Kimi K3.1 Pro, after Open
   Relay and before the model's own provider (models.ts `firstChoice`; set
   `firstChoicePercent.deepinfra.<model key>` to send people to it first). It is OpenAI-compatible
   (`https://api.deepinfra.com/v1/openai`), ships switched off, and its models are listed on by
   default, so turning `providerStatus.deepinfra` on is enough. Its credit is charged at its list
   prices (0.20 / 0.0059 / 0.60 per Mtok on DeepSeek, a promo may make the real bill lower).
+- **Autoloops** is registered but paused by default, so it receives zero traffic. It is
+  OpenAI-compatible (`https://api.autoloops.ai/v1`), and its DeepSeek entry
+  (`deepseek-v4.1-flash`) is the last `firstChoice` upstream of DeepSeek V4.1 Flash. The secret
+  is `AUTOLOOPS_API_KEY`; the env names are `AUTOLOOPS_STATUS`, `AUTOLOOPS_CREDIT_USD`,
+  `AUTOLOOPS_WEEKLY_CREDIT_USD`, `AUTOLOOPS_PERSON_WEEKLY_USD`, `AUTOLOOPS_OPT_IN`,
+  `AUTOLOOPS_PLANS`, `AUTOLOOPS_MODELS`, `AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH`,
+  `AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH` and
+  `AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is $1,001.
 - **Fireworks** is a per-person pilot (ENG-266), not a public route: DeepSeek V4.1 Flash on its
   Ultra-fast router (`accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast`, >1,000
   tok/s) for just the GitHub ids in `providerAllowlist.fireworks` (env `FIREWORKS_ALLOWLIST`),

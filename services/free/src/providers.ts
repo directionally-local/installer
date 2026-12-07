@@ -32,8 +32,8 @@ import { openRelayRules, shapeOpenRelayRequest, type ShapedRequest } from "./ope
 import type { FreeConfig, Prices } from "./config.js";
 import { DEEPSEEK_MODEL, FREE_MODELS, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
 
-export type ProviderId = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks";
-export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks"];
+export type ProviderId = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "autoloops";
+export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks", "autoloops"];
 
 /** How the service talks to it: OpenAI's Responses API, or chat completions. */
 export type ApiStyle = "openai-chat" | "openai-responses";
@@ -128,10 +128,20 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     fastTier: true,
     hidden: true,
   },
+  {
+    id: "autoloops",
+    name: "Autoloops",
+    website: "https://autoloops.ai/",
+    baseUrl: "https://api.autoloops.ai/v1",
+    apiStyle: "openai-chat",
+    keyEnv: "AUTOLOOPS_API_KEY",
+    kind: "registry",
+    capsEveryone: true,
+  },
 ];
 
 /** The registry-style providers: the ones with `provider<Setting>.<id>` settings. */
-export type RegistryProviderId = "liquid" | "openrelay" | "deepinfra" | "fireworks";
+export type RegistryProviderId = "liquid" | "openrelay" | "deepinfra" | "fireworks" | "autoloops";
 
 export function providerSpec(id: ProviderId): ProviderSpec {
   return PROVIDERS.find((provider) => provider.id === id)!;
@@ -239,6 +249,21 @@ export type RegistrySettingsConfig = {
    * upstreams with no error.
    */
   "providerAllowlist.fireworks": readonly number[];
+  "providerStatus.autoloops": ProviderStatus;
+  "providerCredit.autoloops": number;
+  "providerWeeklyCredit.autoloops": number | undefined;
+  "providerPersonWeeklyUsd.autoloops": number | undefined;
+  "providerOptIn.autoloops": boolean;
+  "providerPlans.autoloops": ProviderPlans;
+  "providerModels.autoloops": readonly string[];
+  /** The most of Autoloops' weekly budget one model may use (everyone but admins), USD; undefined: no share of its own. */
+  "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": number | undefined;
+  /**
+   * The share of people, 0 to 100, served DeepSeek by Autoloops first (after Fireworks, Open
+   * Relay and DeepInfra, before Luminal). Sticky like the others. 0 (the default): nobody goes to
+   * Autoloops first.
+   */
+  "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": number;
 };
 
 /**
@@ -315,6 +340,19 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerPlans.fireworks": "pro",
   "providerModels.fireworks": providerModels("fireworks").map((model) => model.id),
   "providerAllowlist.fireworks": [],
+  // Autoloops: registered but off; enabling is a live-config decision.
+  "providerStatus.autoloops": "paused",
+  "providerCredit.autoloops": 1001,
+  "providerWeeklyCredit.autoloops": 25,
+  "providerPersonWeeklyUsd.autoloops": 0.5,
+  "providerOptIn.autoloops": false,
+  "providerPlans.autoloops": "all",
+  "providerModels.autoloops": providerModels("autoloops")
+    .filter((model) => model.enabledByDefault !== false && !isFirstChoice(model, "autoloops"))
+    .map((model) => model.id),
+  "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": undefined,
+  // Nobody is sent to Autoloops first until a share is set.
+  "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": 0,
 };
 
 function exchangeDefaults(upstreamModel: string): { allow: readonly string[]; maxPrices: Prices } {
@@ -371,11 +409,13 @@ export function providerKey(config: ProviderKeys, id: ProviderId): string | unde
       return config.deepinfraApiKey;
     case "fireworks":
       return config.fireworksApiKey;
+    case "autoloops":
+      return config.autoloopsApiKey;
   }
 }
 
 /** The config fields that hold the providers' keys. */
-export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "liquidApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "fireworksApiKey">;
+export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "liquidApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "fireworksApiKey" | "autoloopsApiKey">;
 
 /** Credit numbers for every provider: used since the start (everyone, probes included), and this week by everyone but admins. */
 export interface ProviderSpend {

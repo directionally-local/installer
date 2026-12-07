@@ -230,6 +230,8 @@ export const OPENRELAY_URL = `${providerSpec("openrelay").baseUrl}/chat/completi
 export const DEEPINFRA_URL = `${providerSpec("deepinfra").baseUrl}/chat/completions`;
 /** Fireworks' chat completions (providers.ts): OpenAI-compatible (ENG-266 per-person pilot). */
 export const FIREWORKS_URL = `${providerSpec("fireworks").baseUrl}/chat/completions`;
+/** Autoloops' chat completions (providers.ts): OpenAI-compatible. */
+export const AUTOLOOPS_URL = `${providerSpec("autoloops").baseUrl}/chat/completions`;
 /** OpenAI's Responses API: its chat completions API refuses function tools while GPT-6 reasons. */
 export const OPENAI_URL = "https://api.openai.com/v1/responses";
 /** OpenRouter-only request fields Luminal's OpenAI-compatible API doesn't take. */
@@ -398,6 +400,9 @@ export interface Env {
   LIQUID_INFERENCE_API_KEY?: string;
   /** A secret: Open Relay's API key (`or_…`). Never logged. Its settings are OPENRELAY_* (config.ts registrySettings). */
   OPENRELAY_API_KEY?: string;
+  /** A secret: Autoloops' API key. Never logged. Its settings are AUTOLOOPS_* (config.ts registrySettings). */
+  AUTOLOOPS_API_KEY?: string;
+  AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS?: string;
   SPEED_PROBES?: string;
   /** A secret: Resend's API key for emails to users, when USER_EMAIL isn't bound. Never logged. */
   RESEND_API_KEY?: string;
@@ -5229,6 +5234,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (provider === "deepinfra") {
       return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
+    if (provider === "autoloops") {
+      return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.autoloopsFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+    }
     if (provider === "fireworks") {
       return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.fireworksFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
@@ -5940,6 +5948,42 @@ async function deepinfraChat(
 }
 
 /**
+ * One request to Autoloops (providers.ts): OpenAI-compatible chat completions. The client's body
+ * goes as it is with the model's wire id and the reserved output cap as `max_tokens` (the
+ * spelling Autoloops takes; `max_completion_tokens` is dropped). Its hidden reasoning is turned
+ * off unless the caller asked for it. Failures go back as Luminal's do, or with `retry` go to the
+ * next upstream; past a limit the fallback is decided before this (see chat). The credit is
+ * charged the usage at the upstream's `creditPrices`.
+ */
+async function autoloopsChat(
+  c: Ctx,
+  input: {
+    model: FreeModel;
+    body: Record<string, unknown>;
+    stream: boolean;
+    maxTokens: number;
+    user: string;
+    started: number;
+    settle: Settle;
+    timeoutSeconds: number;
+    reservedAllowance: Allowance;
+    retry?: () => Promise<Response>;
+  },
+): Promise<Response> {
+  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user };
+  // Autoloops doesn't take OpenRouter's `reasoning` object, and only the `max_tokens` spelling.
+  delete payload.reasoning;
+  delete payload.max_completion_tokens;
+  const reasoning = input.body.reasoning as { effort?: unknown; enabled?: unknown } | null | undefined;
+  const askedForReasoning = input.body.reasoning_effort !== undefined || (typeof reasoning === "object" && reasoning !== null && (reasoning.effort !== undefined || reasoning.enabled === true));
+  if (askedForReasoning) delete payload.thinking;
+  else payload.thinking = { type: "disabled" };
+  if (input.stream) payload.stream_options = { include_usage: true };
+  else delete payload.stream_options;
+  return compatibleChat(c, { upstream: "autoloops", url: AUTOLOOPS_URL, key: c.config.autoloopsApiKey, payload }, input);
+}
+
+/**
  * One request to Fireworks (providers.ts, ENG-266): OpenAI-compatible chat completions. The
  * client's body goes as it is with the model's wire id and the reserved output cap as
  * `max_tokens` (Fireworks' name; `max_completion_tokens` is OpenAI's). Failures go back as
@@ -5978,7 +6022,7 @@ async function fireworksChat(
  */
 async function compatibleChat(
   c: Ctx,
-  target: { upstream: "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
+  target: { upstream: "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "autoloops"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
   input: { stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;
@@ -6064,10 +6108,17 @@ async function compatibleChat(
         cut = info;
         logDegenerate({ upstream: target.upstream, model, stage: "stream", info, retried: false });
       },
+      emptyOnTruncated: target.upstream === "autoloops",
     });
     if ("degenerate" in guarded) return degenerateHead(guarded.degenerate, "head");
+    if ("empty" in guarded) {
+      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", ttfbMs });
+      if (input.retry) return input.retry();
+      return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+    }
+    const head = guarded.stream;
     const metered = meterStream(
-      target.toolNames ? restoreToolNamesInStream(guarded.stream, target.toolNames) : guarded.stream,
+      target.toolNames ? restoreToolNamesInStream(head, target.toolNames) : head,
       async ({ usage, errored, upstreamFailed, firstContentAt, chargeUsd, outputTokens }) => {
         if (cut) {
           await settle(undefined, "degenerate_stream", { chargeNothing: true, upstreamError: true, outcome: "error", ttfbMs, ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}) });
@@ -6094,6 +6145,20 @@ async function compatibleChat(
   const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
   const junk = degenerate(outputText(parsed));
   if (junk) return degenerateHead({ reason: junk, outputChars: outputChars(parsed) }, "response");
+  // Autoloops' hidden reasoning can consume the whole max_tokens, returning finish_reason
+  // "length" with no content: that is a failure, not an empty answer.
+  if (target.upstream === "autoloops") {
+    const choice = (parsed as { choices?: Array<{ finish_reason?: unknown; message?: { tool_calls?: unknown; content?: unknown } }> } | undefined)?.choices?.[0];
+    const toolCalls = choice?.message?.tool_calls;
+    const content = choice?.message?.content;
+    const noToolCalls = toolCalls === undefined || (Array.isArray(toolCalls) && toolCalls.length === 0);
+    const noContent = content === undefined || content === null || (typeof content === "string" && content.trim() === "");
+    if (choice?.finish_reason === "length" && noToolCalls && noContent) {
+      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", ttfbMs });
+      if (input.retry) return input.retry();
+      return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+    }
+  }
   const usage = mergedUsage(parseUsage(parsed?.usage), exchangeUsage(parsed));
   const charge = reportedCharge(parsed, response.headers.get("openrelay-cost-nano-usd"));
   const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}), ...(charge !== undefined ? { creditUsd: charge } : {}) });

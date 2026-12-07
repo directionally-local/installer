@@ -254,6 +254,28 @@ export const RUNTIME_SETTINGS = {
   "providerModels.fireworks": { kind: "models", env: "FIREWORKS_MODELS" },
   /** The account numbers (personId) the Fireworks Ultra-fast pilot serves, and only they; [] (the default) serves nobody. */
   "providerAllowlist.fireworks": { kind: "githubIds", env: "FIREWORKS_ALLOWLIST" },
+  /** Autoloops "on" or "paused" (the default: registered but off, so it receives no traffic). */
+  "providerStatus.autoloops": { kind: "providerStatus", env: "AUTOLOOPS_STATUS" },
+  /** Prepaid Autoloops credit, USD ($1,001 granted). At 80% one alert; at 100% the model's next upstream serves. */
+  "providerCredit.autoloops": { kind: "amount", env: "AUTOLOOPS_CREDIT_USD" },
+  /** The most Autoloops credit everyone but admins may use a week, USD; past it the next upstream serves until Monday. "none" for no weekly budget. */
+  "providerWeeklyCredit.autoloops": { kind: "usd", env: "AUTOLOOPS_WEEKLY_CREDIT_USD" },
+  /** One person's weekly Autoloops spend at most, USD, on every plan. "none" for no cap. */
+  "providerPersonWeeklyUsd.autoloops": { kind: "usd", env: "AUTOLOOPS_PERSON_WEEKLY_USD" },
+  /** Autoloops opt-in (default false: it is a first-choice upstream, not a pick of its own). */
+  "providerOptIn.autoloops": { kind: "flag", env: "AUTOLOOPS_OPT_IN" },
+  /** Who gets Autoloops: "all" (the default) or "pro". */
+  "providerPlans.autoloops": { kind: "providerPlans", env: "AUTOLOOPS_PLANS" },
+  /** The Autoloops models that are on, by id; [] (the default) for none. */
+  "providerModels.autoloops": { kind: "models", env: "AUTOLOOPS_MODELS" },
+  /** The most of Autoloops' weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
+  "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": { kind: "usd", env: "AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
+  /**
+   * The share of people, a whole percent 0 to 100, served DeepSeek by Autoloops first (after
+   * Fireworks, Open Relay and DeepInfra, before Luminal). Sticky like the others. 0 (the default):
+   * nobody goes to Autoloops first.
+   */
+  "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
   /** The speed probes (probes.ts): one tiny request per model every 10 minutes; false stops them. */
   speedProbes: { kind: "flag", env: "SPEED_PROBES" },
   /** Emails to users (user-emails.ts) on or off; they also need the USER_EMAIL binding or RESEND_API_KEY. */
