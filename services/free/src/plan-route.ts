@@ -140,9 +140,9 @@ export function afterMeterFull(input: { plan: PaidPlan; state: PlanState; served
   // The shared budget was the thing that ran out (the per-model cap fills with it): say so.
   const budget = planBudget(plan, config);
   if (config.planBudgetOn !== false && planBudgetUsed(plan, state.counted, config) >= budget.countedUnits) {
-    return budgetRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, planBudgetUsed(plan, state.counted, config), budget, now, config, state.fallback);
+    return budgetRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, planBudgetUsed(plan, state.counted, config), budget, now, config, state.fallback, counted);
   }
-  return limitRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, now, config, state.fallback);
+  return limitRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, now, config, state.fallback, counted);
 }
 
 /** The 80% warning for the meter that serves, when it is due (whether it was shown this week is the caller's to claim). */

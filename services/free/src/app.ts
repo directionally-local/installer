@@ -4920,7 +4920,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!paidPlan || !planState || failed.meter.kind !== "tokens") return undefined;
     const view = meterFor(paidPlan, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config);
     if (!view) return undefined;
-    const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback);
+    const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted);
     await countLimitHit(`plan_limit:${failed.meter.model}`);
     return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quota);
   };
@@ -4956,7 +4956,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     reservation = await reserveFor(pool, nextServing);
     if (!reservation.ok && reservation.code === "plan_limit") {
       const view = meterFor(paidPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config);
-      const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback) : undefined;
+      const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted) : undefined;
       if (refusal) return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quotaHeaders(reservation.allowance));
     }
   }
