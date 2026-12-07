@@ -1,0 +1,232 @@
+import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+
+/**
+ * The status page's uptime counts (status-probe.ts), one object named "status": every minute's
+ * probe of every target, rolled up as it is written into hours and days, so the page reads 90
+ * days of history without scanning a minute's rows.
+ *
+ *   status_minute   one row per target per UTC minute: whether it answered, and the short code
+ *                   when it didn't. Kept 7 days, for the last day's detail
+ *   status_hour     per UTC day, hour and target: probes and how many worked
+ *   status_day      per UTC day and target: probes and how many worked. Kept 90 days
+ *
+ * A minute's row is the idempotency key: a retried run in the same minute finds it and counts
+ * nothing twice. Counts only: never a prompt or an answer.
+ */
+
+/** Raw minutes kept: 7 days. */
+export const STATUS_MINUTE_KEEP_MINUTES = 7 * 1440;
+/** Days kept in the daily rollup: 90. */
+export const STATUS_DAY_KEEP = 90;
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+/** The UTC day a moment falls in (days since the epoch). */
+export function dayOf(ms: number): number {
+  return Math.floor(ms / DAY_MS);
+}
+
+/** The UTC hour of the day a moment falls in (0 to 23). */
+export function hourOf(ms: number): number {
+  return Math.floor(ms / HOUR_MS) % 24;
+}
+
+/** One target's result for one minute, as the probe run posts it. */
+export interface StatusResult {
+  targetId: string;
+  atMinute: number;
+  ok: boolean;
+  error: string | null;
+}
+
+/** One hour of one day, summed across targets. */
+export interface UptimeHour {
+  hour: number;
+  probes: number;
+  ok: number;
+}
+
+/** One day with any rows, its hours summed across targets. */
+export interface UptimeDay {
+  day: number;
+  hours: UptimeHour[];
+}
+
+/** One target's totals over the range. */
+export interface UptimeTarget {
+  id: string;
+  probes: number;
+  ok: number;
+}
+
+/** What GET /uptime answers: the days and hours with rows, and each target's totals. */
+export interface UptimeReport {
+  now: number;
+  fromDay: number;
+  toDay: number;
+  days: UptimeDay[];
+  targets: UptimeTarget[];
+}
+
+interface HourRow {
+  day: number;
+  hour: number;
+  probes: number;
+  ok: number;
+}
+
+interface TargetRow {
+  target_id: string;
+  probes: number;
+  ok: number;
+}
+
+export class StatusObject extends DurableObject {
+  constructor(ctx: DurableObjectState, env: unknown) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(
+        `CREATE TABLE IF NOT EXISTS status_minute (
+           at_minute INTEGER NOT NULL,
+           target_id TEXT NOT NULL,
+           ok        INTEGER NOT NULL,
+           error     TEXT,
+           PRIMARY KEY (at_minute, target_id)
+         ) WITHOUT ROWID`,
+      );
+      this.ctx.storage.sql.exec(
+        `CREATE TABLE IF NOT EXISTS status_hour (
+           day       INTEGER NOT NULL,
+           hour      INTEGER NOT NULL,
+           target_id TEXT NOT NULL,
+           probes    INTEGER NOT NULL,
+           ok        INTEGER NOT NULL,
+           PRIMARY KEY (day, hour, target_id)
+         ) WITHOUT ROWID`,
+      );
+      this.ctx.storage.sql.exec(
+        `CREATE TABLE IF NOT EXISTS status_day (
+           day       INTEGER NOT NULL,
+           target_id TEXT NOT NULL,
+           probes    INTEGER NOT NULL,
+           ok        INTEGER NOT NULL,
+           PRIMARY KEY (day, target_id)
+         ) WITHOUT ROWID`,
+      );
+    });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const path = new URL(request.url).pathname.replace(/\/+$/, "");
+    if (request.method === "POST" && path === "/probe") return this.#probe(request);
+    if (request.method === "GET" && path === "/uptime") return this.#uptime(new URL(request.url));
+    return new Response("not found", { status: 404 });
+  }
+
+  /** Records a run's results: each minute once, rolled up into its hour and day. */
+  async #probe(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return new Response("bad request", { status: 400 });
+    }
+    const results = parseResults(body);
+    if (!results) return new Response("bad request", { status: 400 });
+    return Response.json({ inserted: this.#insert(results) });
+  }
+
+  /**
+   * Inserts each result not already recorded for its minute; returns how many were new. One
+   * transaction for the batch: the minute row is the idempotency key, so a retried run in the
+   * same minute counts nothing twice.
+   */
+  #insert(results: StatusResult[]): number {
+    let inserted = 0;
+    this.ctx.storage.transactionSync(() => {
+      for (const result of results) {
+        const atMinute = result.atMinute;
+        const day = dayOf(atMinute * MINUTE_MS);
+        const hour = hourOf(atMinute * MINUTE_MS);
+        const ok = result.ok ? 1 : 0;
+        // The minute row is the idempotency key: a result already recorded (a retried run in the
+        // same minute) changes nothing, and `changes()` stays 0.
+        const sql = this.ctx.storage.sql;
+        sql.exec("INSERT INTO status_minute (at_minute, target_id, ok, error) VALUES (?, ?, ?, ?) ON CONFLICT(at_minute, target_id) DO NOTHING", atMinute, result.targetId, ok, result.error);
+        const changed = sql.exec<{ changed: number }>("SELECT changes() AS changed").one().changed;
+        if (changed === 0) continue;
+        this.ctx.storage.sql.exec(
+          `INSERT INTO status_hour (day, hour, target_id, probes, ok) VALUES (?, ?, ?, 1, ?)
+           ON CONFLICT(day, hour, target_id) DO UPDATE SET probes = probes + 1, ok = ok + excluded.ok`,
+          day,
+          hour,
+          result.targetId,
+          ok,
+        );
+        this.ctx.storage.sql.exec(
+          `INSERT INTO status_day (day, target_id, probes, ok) VALUES (?, ?, 1, ?)
+           ON CONFLICT(day, target_id) DO UPDATE SET probes = probes + 1, ok = ok + excluded.ok`,
+          day,
+          result.targetId,
+          ok,
+        );
+        inserted++;
+      }
+      // Prune once per batch, from the latest minute it recorded: minutes kept 7 days, days 90.
+      const latest = Math.max(...results.map((result) => result.atMinute));
+      this.ctx.storage.sql.exec("DELETE FROM status_minute WHERE at_minute < ?", latest - STATUS_MINUTE_KEEP_MINUTES);
+      this.ctx.storage.sql.exec("DELETE FROM status_day WHERE day < ?", dayOf(latest * MINUTE_MS) - (STATUS_DAY_KEEP - 1));
+    });
+    return inserted;
+  }
+
+  /** The days and hours with rows in the range, and each target's totals. */
+  #uptime(url: URL): Response {
+    const rawDays = url.searchParams.get("days");
+    const days = rawDays === null ? 90 : Number(rawDays);
+    if (!Number.isInteger(days) || days < 1 || days > STATUS_DAY_KEEP) return new Response("bad request", { status: 400 });
+    const rawNow = url.searchParams.get("now");
+    const now = rawNow === null ? Date.now() : Number(rawNow);
+    if (!Number.isInteger(now)) return new Response("bad request", { status: 400 });
+    const toDay = dayOf(now);
+    const fromDay = toDay - (days - 1);
+    const hours = this.ctx.storage.sql
+      .exec<HourRow>("SELECT day, hour, SUM(probes) AS probes, SUM(ok) AS ok FROM status_hour WHERE day >= ? AND day <= ? GROUP BY day, hour ORDER BY day, hour", fromDay, toDay)
+      .toArray();
+    const targets = this.ctx.storage.sql
+      .exec<TargetRow>("SELECT target_id, SUM(probes) AS probes, SUM(ok) AS ok FROM status_hour WHERE day >= ? AND day <= ? GROUP BY target_id ORDER BY target_id", fromDay, toDay)
+      .toArray();
+    const byDay = new Map<number, UptimeHour[]>();
+    for (const row of hours) {
+      const list = byDay.get(row.day) ?? [];
+      list.push({ hour: row.hour, probes: row.probes, ok: row.ok });
+      byDay.set(row.day, list);
+    }
+    const report: UptimeReport = {
+      now,
+      fromDay,
+      toDay,
+      days: [...byDay.entries()].sort((a, b) => a[0] - b[0]).map(([day, list]) => ({ day, hours: list })),
+      targets: targets.map((row) => ({ id: row.target_id, probes: row.probes, ok: row.ok })),
+    };
+    return Response.json(report);
+  }
+}
+
+/** A posted body's results, or undefined when it isn't the shape the run sends. */
+function parseResults(body: unknown): StatusResult[] | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const results = (body as { results?: unknown }).results;
+  if (!Array.isArray(results)) return undefined;
+  const out: StatusResult[] = [];
+  for (const entry of results) {
+    if (typeof entry !== "object" || entry === null) return undefined;
+    const { targetId, atMinute, ok, error } = entry as { targetId?: unknown; atMinute?: unknown; ok?: unknown; error?: unknown };
+    if (typeof targetId !== "string" || !Number.isInteger(atMinute) || typeof ok !== "boolean") return undefined;
+    if (error !== null && error !== undefined && typeof error !== "string") return undefined;
+    out.push({ targetId, atMinute: atMinute as number, ok, error: typeof error === "string" ? error : null });
+  }
+  return out;
+}

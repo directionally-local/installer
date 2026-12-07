@@ -101,6 +101,7 @@ import {
   type SignalThresholds,
 } from "./admission.js";
 import type { RateLimiterObject } from "./rate-limit-object.js";
+import type { StatusObject } from "./status-object.js";
 import { chooseUpstream, providerConfigured } from "./upstream-choice.js";
 import { GENERIC as GENERIC_REFUSAL, REJECTED_AFTER_REPAIR, upstreamRefusal } from "./upstream-errors.js";
 import { repairToolHistory } from "./tool-history.js";
@@ -114,6 +115,7 @@ import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream,
 import type { RegistryProviderId, RegistryRoute } from "./providers.js";
 import { accessOf, approxTokens, configuredUpstreams, contextTooLong, firstChoiceFor, firstChoiceUpstreams, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
+import { STATUS_CRON, runStatusProbes, statusUptime, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
 import { isResponse, toChatCompletion, toChatStream, toResponsesRequest } from "./openai-responses.js";
 import { anthropicError, errorStatus, estimateInputTokens, toAnthropicMessage, toAnthropicStream, toChatRequest } from "./anthropic.js";
@@ -425,6 +427,7 @@ export interface Env {
   DIRECTORY: DurableObjectNamespace<DirectoryObject>;
   ACCOUNT: DurableObjectNamespace<AccountObject>;
   RATE_LIMITER: DurableObjectNamespace<RateLimiterObject>;
+  STATUS: DurableObjectNamespace<StatusObject>;
 }
 
 export interface HandlerOptions {
@@ -552,6 +555,14 @@ export function createHandler(options: HandlerOptions = {}): {
           await scheduledTips(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
         } catch (error) {
           console.error("user emails (tips_d0): run failed", error instanceof Error ? error.name : "error");
+        }
+        return;
+      }
+      if (controller.cron === STATUS_CRON) {
+        try {
+          await runStatusProbes(env as unknown as Record<string, unknown>, fetcher, now);
+        } catch (error) {
+          console.error("status probe: run failed", error instanceof Error ? error.name : "error");
         }
         return;
       }
@@ -6463,6 +6474,14 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
 
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
+  if (method === "GET" && rest === "status/uptime") {
+    // The status page's uptime (status-probe.ts): each target's probes and how many worked, per
+    // hour and day, over ?days= (1 to 90, default 90). Counts only.
+    const raw = c.url.searchParams.get("days");
+    const days = raw === null ? 90 : Number(raw);
+    if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
+    return json(uptimeJson(await statusUptime(c.env.STATUS, days, now), c.config), 200, { "cache-control": "no-store" });
+  }
   if (method === "GET" && rest === "funnel/copies") return adminFunnelCopies(c);
   if (method === "GET" && rest === "no-github") {
     // "Don't have GitHub?" clicks per day and source over ?days= (1 to 366, default 30), and the answers.

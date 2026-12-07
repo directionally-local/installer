@@ -305,6 +305,10 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   autoloopsFirstByteTimeoutSeconds: number;
   /** The speed probes (SPEED_PROBES, default on; also a runtime setting): one tiny request per model every 10 minutes (probes.ts). */
   speedProbes: boolean;
+  /** Where the status probe POSTs /v1/chat/completions (STATUS_PROBE_ORIGIN; default "" = https://api.dl.new, the public path). */
+  statusProbeOrigin: string;
+  /** The key one of the admins' API tokens for the status probe (STATUS_PROBE_KEY, a secret; default "" = probes run nothing). */
+  statusProbeKey: string;
   /** The kill switch from `env`; the admin endpoint has its own, and either one pauses. */
   paused: boolean;
   /** The public origin for links, when the request's own origin isn't it (behind a proxy). */
@@ -820,6 +824,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     autoloopsApiKey: text(env.AUTOLOOPS_API_KEY),
     autoloopsFirstByteTimeoutSeconds: timeoutSeconds(env.AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS"),
     speedProbes: flag(env.SPEED_PROBES, true, "SPEED_PROBES"),
+    statusProbeOrigin: text(env.STATUS_PROBE_ORIGIN)?.replace(/\/+$/, "") ?? "",
+    statusProbeKey: text(env.STATUS_PROBE_KEY) ?? "",
     ...registrySettings(env),
     ...planSettings(env),
     // The daily email budget (email-budget.ts): the provider's quota is unknown, so conservative.

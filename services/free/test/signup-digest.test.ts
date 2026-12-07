@@ -9,6 +9,7 @@ import { readFreeConfig } from "../src/config.js";
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
 const { PROBE_CRON } = await import("../src/probes.js");
+const { STATUS_CRON } = await import("../src/status-probe.js");
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -298,7 +299,7 @@ describe("daily digest", () => {
     assert.equal(texts(service).length, 1);
     for (const file of ["wrangler.jsonc", "wrangler.cloudflare.jsonc"]) {
       const config = JSON.parse(await readFile(new URL(`../${file}`, import.meta.url), "utf8")) as { triggers?: { crons?: string[] } };
-      assert.deepEqual(config.triggers?.crons, [DIGEST_CRON, PROBE_CRON], file);
+      assert.deepEqual(config.triggers?.crons, [DIGEST_CRON, PROBE_CRON, STATUS_CRON], file);
     }
   });
 });
