@@ -1335,11 +1335,13 @@ export function routeServing(
     const chosen = ready.filter((provider) => firstChoiceFor(config, requested, provider, personId, fast));
     const rest = ready.filter((provider) => !chosen.includes(provider));
     const usual = usualServing(requested, gate, config);
-    // The usual provider is a backup only when it serves the same model (not the model's fallback).
+    // The usual provider is a backup only when it serves the same model (not the model's fallback),
+    // and it goes last: after the other ready first-choice upstreams (ENG-353), so DeepSeek's own
+    // provider (Luminal) is the last backup behind Open Relay and DeepInfra.
     const same = usual && !usual.fallback ? usual : undefined;
     const [first, ...others] = chosen;
     if (first) {
-      const backups: Upstream[] = [...others, ...(same ? [same.provider] : []), ...rest];
+      const backups: Upstream[] = [...others, ...rest, ...(same ? [same.provider] : [])];
       return { model: onUpstream(requested, first), provider: first, fallback: false, backups };
     }
     if (same) return rest.length > 0 ? { ...same, backups: [...(same.backups ?? []), ...rest] } : same;
