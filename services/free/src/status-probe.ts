@@ -1,4 +1,5 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
+import type { EmailBinding } from "./alerts.js";
 import type { Fetch } from "../../shared/src/github.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
 import { applyOverrides, type Overrides } from "./runtime-config.js";
@@ -34,6 +35,8 @@ export const STATUS_PROBE_DEFAULT_ORIGIN = "https://api.dl.new";
 export const STATUS_PROBE_TIMEOUT_MS = 20_000;
 /** The prompt a probe sends: the shortest answer that proves the model works. */
 export const STATUS_PROBE_PROMPT = "Reply with the single word: ok";
+/** The probe's user agent: a plain browser signature, never a script one (the edge refuses those). */
+export const STATUS_PROBE_USER_AGENT = "Mozilla/5.0 (compatible; dl status probe; +https://dl.new/health)";
 
 /** Nothing spent: what statusTargets reads when it is called without the live spend (tests, view). */
 const EMPTY_SPEND: ProviderSpend = { usedUsd: {}, weekUsd: {} };
@@ -53,11 +56,14 @@ export interface StatusTarget {
 export interface StatusEnv {
   STATUS: DurableObjectNamespace<StatusObject>;
   DIRECTORY: DurableObjectNamespace;
+  ALERT_EMAIL?: EmailBinding;
 }
 
 /** The Directory's gate as the status cron reads it (app.ts runProbes reads the same). */
 interface DirectoryGate {
   gate(now: number): Promise<{ overrides: Overrides; providerSpend: ProviderSpend; paused: boolean; cooledDown?: readonly string[] }>;
+  /** True the first time this key is claimed (the probe alarm is sent at most once a day). */
+  claimProbeAlarm(key: string): Promise<boolean>;
 }
 
 /**
@@ -189,6 +195,24 @@ export function classifyContent(status: number, text: string | undefined): { ok:
   return { ok: true, error: null };
 }
 
+/**
+ * A daily alert the owners act on (Sina, 7 Dec: "we need something in place"), at most once a day:
+ * the probe key dead is the one seen so far (two days of a refused probe showed as "no data").
+ */
+async function dailyProbeAlarm(env: Record<string, unknown>, config: FreeConfig, reason: "key_refused", atMs: number): Promise<void> {
+  const directory = (env.DIRECTORY as DurableObjectNamespace<DirectoryGate>).getByName("directory");
+  const at = atMs;
+  const day = Math.floor(at / (24 * 60 * 60 * 1000));
+  if (!(await directory.claimProbeAlarm(`${reason}:${day}`))) return;
+  const alert = {
+    subject: "dl.new status page: the probe key is refused, the page cannot report",
+    text: `dl.new status page: every model's probe was refused at ${new Date(at).toISOString()} (the probe key is revoked or has no plan). The page shows no data until a working key is set as STATUS_PROBE_KEY on the free service.`,
+    footer: "Sent at most once a day while this lasts.",
+  };
+  const { deliverAlerts } = await import("./alerts.js");
+  await deliverAlerts({ alerts: [alert], config, emailBinding: env.ALERT_EMAIL as EmailBinding | undefined, fetch: (env.__FETCH as Fetch | undefined) ?? fetch, adminUrl: "https://free.directionallylocal.com/admin", now: at });
+}
+
 /** One probe of one target. Never throws: a failure is `ok: false` and a short code. */
 export async function probeTarget(fetcher: Fetch, config: FreeConfig, target: StatusTarget, provider: string = target.providers[0] ?? "", now: () => number): Promise<{ ok: boolean; error: string | null }> {
   const origin = config.statusProbeOrigin || STATUS_PROBE_DEFAULT_ORIGIN;
@@ -200,7 +224,9 @@ export async function probeTarget(fetcher: Fetch, config: FreeConfig, target: St
     try {
       response = await fetcher(`${origin}/v1/chat/completions`, {
         method: "POST",
-        headers: { authorization: `Bearer ${config.statusProbeKey}`, "content-type": "application/json" },
+        // A browser-like UA: the edge blocks script-ish user agents outright (an outage looked like
+        // "no data" once because of it, ENG-386), and the probe must pass the same edge a person does.
+        headers: { authorization: `Bearer ${config.statusProbeKey}`, "content-type": "application/json", "user-agent": STATUS_PROBE_USER_AGENT },
         body: JSON.stringify({ model: target.modelId, messages: [{ role: "user", content: STATUS_PROBE_PROMPT }], max_tokens: 8, stream: false }),
         signal: controller.signal,
       });
@@ -250,8 +276,11 @@ export async function runStatusProbes(env: Record<string, unknown>, fetcher: Fet
   // probeTarget never rejects, but a thrown one (a bug) still counts, and as unreachable.
   const outcomes = settled.map((outcome) => (outcome.status === "fulfilled" ? outcome.value : { ok: false, error: "unreachable" }));
   if (probeUnavailable(outcomes)) {
-    console.warn("status probe: the probe's key or allowance is refused, skipping this minute");
-    return;
+    // Every upstream refused it: the probe's key is dead (revoked, or its plan gone), not a provider
+    // outage. Say so loudly, once a day, and fall through to write the refused minutes, so the page
+    // shows "no data" instead of a fake 100% (ENG-386: two days of silence looked like health).
+    await dailyProbeAlarm(env, config, "key_refused", now());
+    console.error("status probe: every upstream refused the probe's key (revoked or no plan): the status page cannot report until a working key is set");
   }
   const results = targets.map((target) => {
     const own = jobs.map((job, index) => (job.target === target ? outcomes[index]! : undefined)).filter((outcome) => outcome !== undefined);

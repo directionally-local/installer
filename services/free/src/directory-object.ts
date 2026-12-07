@@ -620,6 +620,10 @@ const SCHEMA = [
      key   TEXT PRIMARY KEY,
      value TEXT NOT NULL
    )`,
+  `CREATE TABLE IF NOT EXISTS internal_claims (
+     key TEXT PRIMARY KEY,
+     at  INTEGER NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS config_log (
      id               INTEGER PRIMARY KEY AUTOINCREMENT,
      key              TEXT NOT NULL,
@@ -3291,6 +3295,13 @@ export class DirectoryObject extends DurableObject {
     const holders = bonusHolders(sql);
     const granted = githubId !== undefined && sql.exec("SELECT 1 FROM gpt6_bonus_grants WHERE github_id = ?", githubId).toArray().length > 0;
     return { granted, holders, fullyClaimed: !canGrantOneMore({ ...projection, holders }) };
+  }
+
+  /** True the first time this key is claimed (the status probe's alarm is sent at most once a day). */
+  async claimProbeAlarm(key: string): Promise<boolean> {
+    if (typeof key !== "string" || key === "" || key.length > 80) return false;
+    const row = this.ctx.storage.sql.exec("INSERT INTO internal_claims (key, at) VALUES (?, ?) ON CONFLICT(key) DO NOTHING RETURNING key", `probe-alarm:${key}`, Date.now()).toArray();
+    return row.length > 0;
   }
 
   async gate(now: number, envPolicy?: Policy, githubId?: number): Promise<Gate> {
