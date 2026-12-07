@@ -41,9 +41,12 @@ function Test-Node {
 }
 
 # A fresh Windows has no Node.js, and winget is the least surprising way to get it. Ask first:
-# nothing is installed without a yes, and a piped `iex` has nobody to answer.
+# nothing is installed without a yes. `irm ... | iex` keeps a console that can answer Read-Host;
+# the prompt is skipped only when stdin is redirected (CI, `'n' | powershell -Command ...`),
+# where Read-Host cannot be answered.
 function Install-Node {
-  # A piped `iex` has nobody to answer, so point at the winget command to run by hand.
+  # stdin is redirected (CI, `'n' | powershell -Command ...`), so Read-Host cannot be answered:
+  # point at the winget command to run by hand.
   if ([Console]::IsInputRedirected) {
     Stop-Install $needWinget
   }
@@ -78,16 +81,11 @@ if (-not (Test-Node)) { Install-Node }
 function Enable-ScriptExecution {
   $effective = Get-ExecutionPolicy
   if ($effective -notin @("Restricted", "AllSigned", "Undefined")) { return }
-  # A Group Policy owns the setting, and CurrentUser cannot override it. A machine-wide policy
-  # is just as binding: the effective policy is the most restrictive one, so CurrentUser
-  # RemoteSigned cannot beat a LocalMachine Restricted.
+  # Only a Group Policy is out of reach: MachinePolicy and UserPolicy are looked up before
+  # CurrentUser, so this user's setting cannot override them. LocalMachine is looked up after
+  # CurrentUser, so a machine-wide Restricted policy is not a blocker.
   foreach ($entry in (Get-ExecutionPolicy -List)) {
-    if ($entry.Scope -eq "LocalMachine") {
-      if ($entry.ExecutionPolicy -notin @("Undefined", "Bypass", "Unrestricted", "RemoteSigned")) {
-        Write-Step "a machine-wide policy sets PowerShell's execution policy to $($entry.ExecutionPolicy), so this window cannot change it. An administrator has to allow RemoteSigned."
-        return
-      }
-    } elseif ($entry.Scope -eq "MachinePolicy" -or $entry.Scope -eq "UserPolicy") {
+    if ($entry.Scope -eq "MachinePolicy" -or $entry.Scope -eq "UserPolicy") {
       if ($entry.ExecutionPolicy -notin @("Undefined", "Bypass", "Unrestricted", "RemoteSigned")) {
         Write-Step "a Group Policy sets PowerShell's execution policy to $($entry.ExecutionPolicy) ($($entry.Scope)), so this window cannot change it. Ask IT to allow RemoteSigned."
         return
@@ -96,8 +94,8 @@ function Enable-ScriptExecution {
   }
   try {
     Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force
-    # The effective policy is the most restrictive one, so a machine-wide setting can still
-    # block scripts. Only claim success when the re-read now allows them.
+    # Re-read rather than assume: a Group Policy can still hold the effective policy down, so
+    # only claim success when the re-read now allows scripts.
     $after = Get-ExecutionPolicy
     if ($after -in @("Restricted", "AllSigned", "Undefined")) {
       Write-Step "scripts are still blocked by policy, so PowerShell cannot run dl.ps1 yet. dl works from Command Prompt (dl.cmd) meanwhile."

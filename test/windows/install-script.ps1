@@ -85,6 +85,27 @@ Check ($output -match [regex]::Escape("winget install --id OpenJS.NodeJS.LTS")) 
 Check (-not (Test-Path $marker)) "winget was not run"
 if ($failures -eq $before) { Write-Host "PASS no node, no answer" }
 
+# Test 3: CurrentUser is looked up before LocalMachine, so a machine-wide Restricted policy is
+# overridden for this user rather than reported as an unfixable blocker.
+$before = $failures
+$env:Path = "$fakeBin;$prefix;$originalPath"
+Set-ExecutionPolicy -Scope LocalMachine -ExecutionPolicy Restricted -Force
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy Restricted -Force
+
+$command = "Get-Content -Raw '$install' | Invoke-Expression; dl --version"
+$output = & $powershellExe -NoProfile -Command $command 2>&1 | Out-String
+$exit = $LASTEXITCODE
+
+Check ($exit -eq 0) "child exited $exit, expected 0"
+Check ((Get-ExecutionPolicy -Scope CurrentUser) -eq "RemoteSigned") "CurrentUser policy is RemoteSigned"
+Check (-not ($output -match "machine-wide policy")) "output does not claim a machine-wide policy blocks it"
+Check (-not ($output -match "still blocked")) "output does not say scripts are still blocked"
+Check ($output -match "0\.0\.0-eng370") "dl --version printed the fake version"
+
+# Leave the runner as it was: a LocalMachine Restricted policy would outlive this test.
+try { Set-ExecutionPolicy -Scope LocalMachine -ExecutionPolicy Undefined -Force } catch { }
+if ($failures -eq $before) { Write-Host "PASS LocalMachine restricted is overridden" }
+
 Remove-Item -Recurse -Force $scratch -ErrorAction SilentlyContinue
 if ($failures -gt 0) { exit 1 }
 exit 0
