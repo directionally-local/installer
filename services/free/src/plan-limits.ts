@@ -16,7 +16,7 @@ import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
  * refusal, the 80% warning): DeepSeek, Hy4 and GLM draw from it together at their rates, so each
  * model's own bar can stay under 100% while the budget is spent. Kimi K3.1 is outside it (ENG-310).
  */
-export const SHARED_BUDGET_HINT = `DeepSeek, Hy4 and GLM share it (a GLM token costs 3.3 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate.`;
+export const SHARED_BUDGET_HINT = `DeepSeek, Hy4 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate.`;
 
 /** Where the upgrade line points (shown without the scheme). */
 export const UPGRADE_URL = "https://dl.new/upgrade";

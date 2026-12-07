@@ -157,7 +157,7 @@ describe("paid plans: the numbers", () => {
     // The budget names what is still served: Kimi is outside it (ENG-310), so it still has room.
     assert.equal(
       top.kind === "refuse" && top.message,
-      "Weekly budget used: 100%. 1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.3 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Kimi K3.1 still has ~4M left: switch your model to moonshotai/kimi-k3.1-pro.",
+      "Weekly budget used: 100%. 1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Kimi K3.1 still has ~4M left: switch your model to moonshotai/kimi-k3.1-pro.",
     );
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
@@ -183,7 +183,7 @@ describe("paid plans: the numbers", () => {
     assert.ok(message.includes(SHARED_BUDGET_HINT), message);
     // All five facts a developer reading this in a terminal needs.
     assert.match(message, /DeepSeek, Hy4 and GLM share it/, message);
-    assert.match(message, /a GLM token costs 3\.3 times a DeepSeek one, a Hy4 token less/, message);
+    assert.match(message, /a GLM token costs 3\.33 times a DeepSeek one, a Hy4 token less/, message);
     assert.match(message, /one model can use it all while another stays under 100%/, message);
     assert.match(message, /Kimi is separate/, message);
     assert.ok(message.startsWith("Weekly budget used: 100%."), message);
@@ -286,7 +286,7 @@ describe("paid plans: through the API", () => {
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
     // Starter has no Kimi, so the rates name only its three models (the old message listed all four).
-    assert.equal(error.message, "Weekly budget used: 100%. 62M DeepSeek, or 100M Hy4, or 20M GLM a week. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.3 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for 300M DeepSeek a week: dl.new/upgrade");
+    assert.equal(error.message, "Weekly budget used: 100%. 62M DeepSeek, or 100M Hy4, or 20M GLM a week. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for 300M DeepSeek a week: dl.new/upgrade");
     assert.equal(error.upgradeUrl, "https://dl.new/upgrade");
     // Monday 00:00 UTC: a new week.
     service.clock.now = Date.UTC(2026, 10, 9);
@@ -577,7 +577,7 @@ describe("Kimi K3.1: its own weekly allowance, outside the shared budget (ENG-31
     assert.equal(refused.kind, "refuse");
     assert.equal(refused.kind === "refuse" && refused.code, "plan_limit");
     assert.equal(refused.kind === "refuse" && refused.details.reason, "budget");
-    assert.equal(refused.kind === "refuse" && refused.message, "Weekly budget used: 100%. 300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.3 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Max for 1B DeepSeek a week: dl.new/upgrade");
+    assert.equal(refused.kind === "refuse" && refused.message, "Weekly budget used: 100%. 300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Max for 1B DeepSeek a week: dl.new/upgrade");
   });
 
   it("serves Kimi through the API with the budget spent, without reserving against the budget", async () => {
