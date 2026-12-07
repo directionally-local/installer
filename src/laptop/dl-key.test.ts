@@ -187,6 +187,7 @@ describe("dl's own sign-in", () => {
     assert.equal(planName("fast20"), "Fast $20");
     assert.equal(planName("fast60"), "Fast $60");
     assert.equal(planName("fast129"), "Fast $129");
+    assert.equal(planName("fast500"), "Fast $500");
     assert.equal(planName(null), "Free");
     assert.deepEqual(keyUrls(KEY), { openai: "https://api.dl.new/v1", anthropic: "https://api.dl.new/anthropic" });
   });

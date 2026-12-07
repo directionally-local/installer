@@ -15,6 +15,7 @@ export const PRICES = {
   fast20: "price_fast20123",
   fast60: "price_fast60123",
   fast129: "price_fast129123",
+  fast500: "price_fast500123",
 } as const;
 export const PAID_VARS = {
   OPEN_ADMISSION: "true",
@@ -27,6 +28,7 @@ export const PAID_VARS = {
   STRIPE_PRICE_FAST20: PRICES.fast20,
   STRIPE_PRICE_FAST60: PRICES.fast60,
   STRIPE_PRICE_FAST129: PRICES.fast129,
+  STRIPE_PRICE_FAST500: PRICES.fast500,
 };
 export const DL = { origin: "https://dl.new" };
 export const PAGE_STATE = "page-state-0123456789abcdef";
@@ -381,7 +383,7 @@ export class FakeStripe {
 
   /** A Price's amount in cents, from its id. */
   priceAmount(priceId: string): number {
-    return priceId === PRICES.plus ? 2000 : priceId === PRICES.max ? 6000 : priceId === PRICES.fast20 ? 2000 : priceId === PRICES.fast60 ? 6000 : priceId === PRICES.fast129 ? 12900 : 700;
+    return priceId === PRICES.plus ? 2000 : priceId === PRICES.max ? 6000 : priceId === PRICES.fast20 ? 2000 : priceId === PRICES.fast60 ? 6000 : priceId === PRICES.fast129 ? 12900 : priceId === PRICES.fast500 ? 50000 : 700;
   }
 
   priceObject(priceId: string): Record<string, unknown> {

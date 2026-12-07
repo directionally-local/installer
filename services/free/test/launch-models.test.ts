@@ -80,7 +80,7 @@ describe("ENG-287: a weekly cap per model on every plan", () => {
 
   it("sets the standard plans' one budget and Kimi's own weekly allowance (ENG-281, ENG-310)", () => {
     assert.deepEqual(
-      ["starter", "plus", "max", "fast20", "fast60", "fast129"].map((plan) => planLimits(plan as "plus", config()).filter((limit) => [MODEL, KIMI].includes(limit.model)).map((limit) => [limit.model, limit.realTokens])),
+      ["starter", "plus", "max", "fast20", "fast60", "fast129", "fast500"].map((plan) => planLimits(plan as "plus", config()).filter((limit) => [MODEL, KIMI].includes(limit.model)).map((limit) => [limit.model, limit.realTokens])),
       [
         [[MODEL, 62_000_000]],
         [[MODEL, 300_000_000], [KIMI, 1_500_000]],
@@ -88,6 +88,7 @@ describe("ENG-287: a weekly cap per model on every plan", () => {
         [[MODEL, 40_000_000]],
         [[MODEL, 120_000_000]],
         [[MODEL, 260_000_000]],
+        [[MODEL, 1_000_000_000]],
       ],
     );
     assert.equal(PLAN_DEFAULTS["planTokens.starter.deepseek"], 62_000_000);

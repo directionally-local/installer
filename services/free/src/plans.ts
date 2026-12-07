@@ -28,7 +28,13 @@ export const STANDARD_PLANS = ["starter", "plus", "max"] as const;
  * weekly real-token cap and no overage. Same endpoint and model id as every other plan; the plan
  * is what selects the upstream (app.ts routeServing), never a client flag.
  */
-export const FAST_PLANS = ["fast20", "fast60", "fast129"] as const;
+export const FAST_PLANS = ["fast20", "fast60", "fast129", "fast500"] as const;
+/**
+ * The Fast plans still sold to new buyers (ENG-346). fast20 stays in FAST_PLANS so its existing
+ * subscribers keep being served, metered, renewed and billed, but it is out of the catalogue and
+ * refused at Checkout.
+ */
+export const FAST_PLANS_ON_SALE = ["fast60", "fast129", "fast500"] as const;
 export const PAID_PLANS = [...STANDARD_PLANS, ...FAST_PLANS] as const;
 export type PaidPlan = (typeof PAID_PLANS)[number];
 export type StandardPlan = (typeof STANDARD_PLANS)[number];
@@ -42,6 +48,11 @@ export function isPaidPlan(value: unknown): value is PaidPlan {
 
 export function isFastPlan(value: unknown): value is FastPlan {
   return typeof value === "string" && (FAST_PLANS as readonly string[]).includes(value);
+}
+
+/** Whether a plan is still sold to new buyers: every standard plan, and the Fast plans on sale (ENG-346). */
+export function isPlanOnSale(plan: PaidPlan): boolean {
+  return !isFastPlan(plan) || (FAST_PLANS_ON_SALE as readonly string[]).includes(plan);
 }
 
 /** The models a plan can include, by their short setting name. */
@@ -95,6 +106,7 @@ export type PlanSettingsConfig = {
   "planTokens.fast20.deepseek": number;
   "planTokens.fast60.deepseek": number;
   "planTokens.fast129.deepseek": number;
+  "planTokens.fast500.deepseek": number;
 };
 
 /**
@@ -134,6 +146,8 @@ export const PLAN_DEFAULTS: PlanSettingsConfig = {
   "planTokens.fast20.deepseek": 40_000_000,
   "planTokens.fast60.deepseek": 120_000_000,
   "planTokens.fast129.deepseek": 260_000_000,
+  // Ultra Fast $500 (ENG-346): 1B real tokens a week, ~$442 a month at Fireworks Ultra-fast list prices.
+  "planTokens.fast500.deepseek": 1_000_000_000,
 };
 
 /** Every plan setting name, with its env var. */
@@ -155,6 +169,7 @@ export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>
   "planTokens.fast20.deepseek": "PLAN_TOKENS_FAST20_DEEPSEEK",
   "planTokens.fast60.deepseek": "PLAN_TOKENS_FAST60_DEEPSEEK",
   "planTokens.fast129.deepseek": "PLAN_TOKENS_FAST129_DEEPSEEK",
+  "planTokens.fast500.deepseek": "PLAN_TOKENS_FAST500_DEEPSEEK",
 };
 
 /** The models of each plan, in the order they're shown (the default model first). */
@@ -167,6 +182,7 @@ const PLAN_MODELS: Readonly<Record<PaidPlan, readonly PlanModelKey[]>> = {
   fast20: ["deepseek"],
   fast60: ["deepseek"],
   fast129: ["deepseek"],
+  fast500: ["deepseek"],
 };
 
 /** One model's weekly limit on a plan. */
@@ -313,12 +329,15 @@ export function displayName(model: Pick<FreeModel, "id" | "name">): string {
   return model.name;
 }
 
-/** "Starter", "Plus", "Max", "Fast $20", "Fast $60", "Fast $129". */
+/** The Fast plans' monthly prices, for their short name ("Fast $60"). */
+const FAST_PLAN_PRICES: Readonly<Record<FastPlan, number>> = { fast20: 20, fast60: 60, fast129: 129, fast500: 500 };
+
+/** "Starter", "Plus", "Max", "Fast $20", "Fast $60", "Fast $129", "Fast $500". */
 export function planName(plan: PaidPlan): string {
   if (plan === "starter") return "Starter";
   if (plan === "plus") return "Plus";
   if (plan === "max") return "Max";
-  return `Fast $${plan === "fast20" ? 20 : plan === "fast60" ? 60 : 129}`;
+  return `Fast $${FAST_PLAN_PRICES[plan]}`;
 }
 
 /**

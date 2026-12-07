@@ -542,9 +542,9 @@ export interface StripeConfig {
   /**
    * dl.new's plans (plan-prices.ts), monthly Prices made in Stripe by the owner:
    * STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX, and the Fast line's
-   * STRIPE_PRICE_FAST20, STRIPE_PRICE_FAST60, STRIPE_PRICE_FAST129 (ENG-274).
+   * STRIPE_PRICE_FAST20, STRIPE_PRICE_FAST60, STRIPE_PRICE_FAST129 (ENG-274), STRIPE_PRICE_FAST500 (ENG-346).
    */
-  prices?: { starter?: string; plus?: string; max?: string; fast20?: string; fast60?: string; fast129?: string };
+  prices?: { starter?: string; plus?: string; max?: string; fast20?: string; fast60?: string; fast129?: string; fast500?: string };
   successUrl: string;
   cancelUrl: string;
   portalReturnUrl: string;
@@ -674,7 +674,11 @@ export const DEFAULTS = {
   openaiFirstByteTimeoutSeconds: 30,
   openaiCreditUsd: 5000,
   openaiWeeklyCreditUsd: 2000,
-  luminalFirstByteTimeoutSeconds: 30,
+  // ENG-351: Luminal's slow tail (a 30 s first-byte wait hung users). 12 s is the floor of the
+  // rule "Luminal p99 time-to-first-byte on successful requests + 3 s, kept between 12 and 15":
+  // the live value is raised to p99+3 (12–15) via LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS once the
+  // p99 in the upstreams health CSV says so. Other providers keep their own timeouts.
+  luminalFirstByteTimeoutSeconds: 12,
   /** https://luminal.com/pricing, 2026-11-04. */
   luminalPrices: { input: 0.1425, cached: 0.0029, output: 0.57 } as Prices,
   /**
@@ -1208,6 +1212,7 @@ function planPrices(env: Record<string, unknown>): NonNullable<StripeConfig["pri
     ["fast20", "STRIPE_PRICE_FAST20"],
     ["fast60", "STRIPE_PRICE_FAST60"],
     ["fast129", "STRIPE_PRICE_FAST129"],
+    ["fast500", "STRIPE_PRICE_FAST500"],
   ] as const) {
     const id = stripeId(env[name], "price_", name);
     if (id) prices[plan] = id;

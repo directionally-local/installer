@@ -772,13 +772,16 @@ const SCHEMA = [
      PRIMARY KEY (upstream, github_id)
    ) WITHOUT ROWID`,
   // Per request with a response: time to the first byte (headers) and to the first content
-  // chunk, by upstream, for the median and p90. No person, no content; rows older than 15 days go.
+  // chunk, by upstream, for the median and p90, and whether the request succeeded (`ok`, from
+  // its outcome) so a p99 can be taken over successes only (ENG-351). No person, no content;
+  // rows older than 15 days go.
   `CREATE TABLE IF NOT EXISTS upstream_timings (
      id       INTEGER PRIMARY KEY AUTOINCREMENT,
      at       INTEGER NOT NULL,
      upstream TEXT NOT NULL,
      ttfb_ms  INTEGER,
-     ttft_ms  INTEGER
+     ttft_ms  INTEGER,
+     ok       INTEGER NOT NULL DEFAULT 0
    )`,
   `CREATE INDEX IF NOT EXISTS upstream_timings_at ON upstream_timings (at)`,
   // Per Luminal request, for the slow-down alert: when, who (to count people hit, admins
@@ -1119,6 +1122,9 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["requests", "upstream_outcome", "TEXT"],
   // A backup provider or a fallback model served the request (plan fallback, provider failover).
   ["requests", "failover", "INTEGER NOT NULL DEFAULT 0"],
+  // Whether the request succeeded, for the upstream p99 over successes only (ENG-351). Rows from
+  // before this column existed default to 0 and are left out of that p99.
+  ["upstream_timings", "ok", "INTEGER NOT NULL DEFAULT 0"],
   ["spend_weeks", "credit_usd", "REAL NOT NULL DEFAULT 0"],
   ["spend_weeks", "free_credit_usd", "REAL NOT NULL DEFAULT 0"],
   // OpenAI's prepaid credit, kept apart from Luminal's.
@@ -3840,7 +3846,7 @@ export class DirectoryObject extends DurableObject {
         );
       }
       if (record.ttfbMs != null || record.ttftMs != null) {
-        this.ctx.storage.sql.exec("INSERT INTO upstream_timings (at, upstream, ttfb_ms, ttft_ms) VALUES (?, ?, ?, ?)", record.at, upstream, record.ttfbMs ?? null, record.ttftMs ?? null);
+        this.ctx.storage.sql.exec("INSERT INTO upstream_timings (at, upstream, ttfb_ms, ttft_ms, ok) VALUES (?, ?, ?, ?, ?)", record.at, upstream, record.ttfbMs ?? null, record.ttftMs ?? null, outcome === "ok" ? 1 : 0);
         this.ctx.storage.sql.exec("DELETE FROM upstream_timings WHERE at < ?", record.at - TIMINGS_MAX_AGE_MS);
       }
       if (upstream === "luminal") {
@@ -5755,13 +5761,18 @@ export class DirectoryObject extends DurableObject {
       funnel,
       funnelNotBlocked,
       top: { byTokens: byPerson("tokens", top), byCost: byPerson("cost", top) },
-      cacheByPerson: byPerson("tokens", 1000).map(({ githubId, login, tokensIn, tokensCached, cachedShare, costUsd }) => ({
+      // ENG-350: keep the real-token total, the request count and the admin flag. The stats
+      // feed needs them to report the same figures /admin/people shows and to leave admins out.
+      cacheByPerson: byPerson("tokens", 1000).map(({ githubId, login, isAdmin, tokens, tokensIn, tokensCached, cachedShare, costUsd, requests }) => ({
         githubId,
         login,
+        isAdmin,
+        tokens,
         tokensIn,
         tokensCached,
         cachedShare,
         costUsd,
+        requests,
       })),
       // The Directory's own storage: size, big tables' rows, and the raw log's retention.
       storage: this.#storage(input.rawLogKeepDays),

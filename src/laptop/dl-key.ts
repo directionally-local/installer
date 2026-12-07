@@ -51,7 +51,7 @@ const REPORT_TIMEOUT_MS = 4_000;
 /** /v1/me's plan, read on every agent launch: short, with the saved plan as the fallback. */
 const PLAN_TIMEOUT_MS = 2_000;
 /** The paid plans GET /v1/usage names (GET /v1/me calls them all "pro"). */
-const USAGE_PLANS = new Set(["starter", "plus", "max", "fast20", "fast60", "fast129"]);
+const USAGE_PLANS = new Set(["starter", "plus", "max", "fast20", "fast60", "fast129", "fast500"]);
 
 /** Where the dl key lives: ${XDG_CONFIG_HOME:-~/.config}/directionallylocal/dl-key.json. */
 export function dlKeyPath(env: Env = process.env): string {
@@ -150,7 +150,7 @@ export function maskKey(key: string): string {
 }
 
 /** The service's names for its fast plans. */
-const FAST_PLAN_NAMES: Record<string, string> = { fast20: "Fast $20", fast60: "Fast $60", fast129: "Fast $129" };
+const FAST_PLAN_NAMES: Record<string, string> = { fast20: "Fast $20", fast60: "Fast $60", fast129: "Fast $129", fast500: "Fast $500" };
 
 /** "Starter" for "starter"; "Fast $20" for "fast20"; "Free" when there's no paid plan. */
 export function planName(plan: string | null | undefined): string {

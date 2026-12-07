@@ -369,6 +369,8 @@ export const RUNTIME_SETTINGS = {
   "planTokens.fast60.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST60_DEEPSEEK" },
   /** Fast $129's DeepSeek V4.1 Flash a week (default 260M). */
   "planTokens.fast129.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST129_DEEPSEEK" },
+  /** Fast $500's DeepSeek V4.1 Flash a week (default 1B, ENG-346). */
+  "planTokens.fast500.deepseek": { kind: "tokens", env: "PLAN_TOKENS_FAST500_DEEPSEEK" },
   /** When free tokens end for non-paying accounts (default 2026-12-08T00:00:00Z); "none": never. */
   freeEndsAt: { kind: "instant", env: "FREE_ENDS_AT" },
   /** GitHub ids that keep their free allowance past freeEndsAt (default none); moderation, caps and blocks still apply. */

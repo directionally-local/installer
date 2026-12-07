@@ -12,7 +12,7 @@
  * CACHING_LABEL; what is enforced is counted tokens.
  */
 
-import { FAST_PLANS, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type PaidPlan, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type PaidPlan, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
 
 /** The rate helpers live in plans.ts; re-exported so every copy surface imports them from here. */
 export { rateDisplay, rateText } from "./plans.js";
@@ -20,6 +20,8 @@ export { rateDisplay, rateText } from "./plans.js";
 export const PLAN_IDS = PAID_PLANS;
 export const STANDARD_PLAN_IDS = STANDARD_PLANS;
 export const FAST_PLAN_IDS = FAST_PLANS;
+/** The Fast plans still sold (ENG-346): fast20 is retired for new buyers. */
+export const FAST_PLAN_IDS_ON_SALE = FAST_PLANS_ON_SALE;
 export type PlanId = (typeof PLAN_IDS)[number];
 export type StandardPlanId = (typeof STANDARD_PLAN_IDS)[number];
 export type FastPlanId = (typeof FAST_PLAN_IDS)[number];
@@ -38,6 +40,7 @@ export const PLANS: Record<PlanId, PlanSpec> = {
   fast20: { id: "fast20", name: "dl.new Ultra Fast $20", priceUsd: 20 },
   fast60: { id: "fast60", name: "dl.new Ultra Fast $60", priceUsd: 60 },
   fast129: { id: "fast129", name: "dl.new Ultra Fast $129", priceUsd: 129 },
+  fast500: { id: "fast500", name: "dl.new Ultra Fast $500", priceUsd: 500 },
 };
 
 /** The caching mix the shown numbers assume: 95.5% cached input, 3.8% fresh input, 0.7% output (plans.ts PLAN_MIX). */
@@ -285,8 +288,8 @@ export function plansView(input: {
   };
   return {
     plans: STANDARD_PLAN_IDS.map((id) => card(id, catalog.plans.find((entry) => entry.id === id))),
-    /** The Fast line: three cards, shown behind the Standard/Fast toggle (the site's job). */
-    fastPlans: FAST_PLAN_IDS.map((id) => card(id, catalog.fastPlans?.find((entry) => entry.id === id))),
+    /** The Fast line still sold (ENG-346: no fast20), shown behind the Standard/Fast toggle (the site's job). */
+    fastPlans: FAST_PLAN_IDS_ON_SALE.map((id) => card(id, catalog.fastPlans?.find((entry) => entry.id === id))),
     caching: { assumedCachedShare: ASSUMED_MIX.cached, label: CACHING_LABEL, cachedTokenWeight: catalog.mix.cachedTokenWeight, realToCounted: Math.round(catalog.mix.countedFactor * 10_000) / 10_000 },
     resets: catalog.resets,
     /** The GPT-6 launch bonus offer (plan-usage.ts bonusOffer): `fullyClaimed` shows "GPT-6 launch bonus: fully claimed". */

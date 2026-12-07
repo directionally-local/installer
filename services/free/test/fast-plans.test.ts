@@ -2,9 +2,9 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, createService, MODEL, NOW, type Service } from "./harness.js";
-import { PRICES, PAID_VARS, DL } from "./paid-fixtures.js";
+import { PRICES, PAID_VARS, DL, FakeStripe } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
-import { countedLimit, isFastPlan, isPaidPlan, planLimitFor, planLimits, planName } from "../src/plans.js";
+import { countedLimit, isFastPlan, isPaidPlan, isPlanOnSale, planLimitFor, planLimits, planName } from "../src/plans.js";
 import { decide } from "../src/plan-limits.js";
 import { PLANS, planOfPrice } from "../src/plan-prices.js";
 
@@ -31,7 +31,7 @@ async function world(vars: Record<string, string> = {}) {
 }
 
 /** Makes account `githubId` a paying subscriber on `tier`. */
-async function subscribe(service: Service, tier: "starter" | "fast20" | "fast60" | "fast129", githubId = 100): Promise<void> {
+async function subscribe(service: Service, tier: "starter" | "fast20" | "fast60" | "fast129" | "fast500", githubId = 100): Promise<void> {
   await service.account(githubId).applySubscription({ subscriptionId: `sub_${githubId}`, state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1 });
   assert.equal(await service.account(githubId).setPlanTier(tier), true);
 }
@@ -46,9 +46,9 @@ function rows(service: Service): Array<Record<string, any>> {
 }
 
 describe("Fast plans: the numbers", () => {
-  it("is three DeepSeek-only plans at $20/$60/$129 with 40M/120M/260M real tokens a week", () => {
+  it("is four DeepSeek-only plans (Fast $500 at 1B included) with fast20 retired from sale", () => {
     const cfg = config();
-    for (const [tier, real, price] of [["fast20", 40_000_000, 20], ["fast60", 120_000_000, 60], ["fast129", 260_000_000, 129]] as const) {
+    for (const [tier, real, price] of [["fast20", 40_000_000, 20], ["fast60", 120_000_000, 60], ["fast129", 260_000_000, 129], ["fast500", 1_000_000_000, 500]] as const) {
       assert.ok(isFastPlan(tier));
       assert.ok(isPaidPlan(tier));
       assert.deepEqual(planLimits(tier, cfg).map((limit) => [limit.model, limit.realTokens, limit.countedTokens]), [[MODEL, real, countedLimit(real, cfg.cachedTokenWeight)]]);
@@ -58,13 +58,19 @@ describe("Fast plans: the numbers", () => {
       assert.equal(planLimitFor(tier, KIMI, cfg), undefined);
     }
     assert.equal(planName("starter"), "Starter");
+    // ENG-346: fast20 stays a valid plan but is no longer sold; the rest of the Fast line is.
+    assert.equal(isPlanOnSale("fast20"), false);
+    assert.equal(isPlanOnSale("fast60"), true);
+    assert.equal(isPlanOnSale("fast129"), true);
+    assert.equal(isPlanOnSale("fast500"), true);
   });
 
   it("maps the Stripe price ids to the Fast plans", () => {
-    const cfg = config({ STRIPE_PRICE_FAST20: "price_a", STRIPE_PRICE_FAST60: "price_b", STRIPE_PRICE_FAST129: "price_c", STRIPE_PRICE_STARTER: "price_s" });
+    const cfg = config({ STRIPE_PRICE_FAST20: "price_a", STRIPE_PRICE_FAST60: "price_b", STRIPE_PRICE_FAST129: "price_c", STRIPE_PRICE_FAST500: "price_d", STRIPE_PRICE_STARTER: "price_s" });
     assert.equal(planOfPrice(cfg.stripe.prices!, "price_a"), "fast20");
     assert.equal(planOfPrice(cfg.stripe.prices!, "price_b"), "fast60");
     assert.equal(planOfPrice(cfg.stripe.prices!, "price_c"), "fast129");
+    assert.equal(planOfPrice(cfg.stripe.prices!, "price_d"), "fast500");
     assert.equal(planOfPrice(cfg.stripe.prices!, "price_s"), "starter");
   });
 
@@ -82,8 +88,14 @@ describe("Fast plans: the numbers", () => {
       assert.match(refuse.message, /Upgrade to Fast \$60 for ~120M\/week/);
       assert.equal(refuse.details.upgradePlan, "fast60");
     }
-    // The top Fast plan has no upgrade line.
-    const top = decide({ plan: "fast129", requested: MODEL, counted: { [MODEL]: countedLimit(260_000_000, cfg.cachedTokenWeight) }, fallback: true, deepseekAvailable: true, config: cfg, now: NOW });
+    // fast129 now offers fast500 (ENG-346); fast500 is the top of the line.
+    const next = decide({ plan: "fast129", requested: MODEL, counted: { [MODEL]: countedLimit(260_000_000, cfg.cachedTokenWeight) }, fallback: true, deepseekAvailable: true, config: cfg, now: NOW });
+    assert.equal(next.kind, "refuse");
+    if (next.kind === "refuse") {
+      assert.match(next.message, /Upgrade to Fast \$500 for ~1B\/week/);
+      assert.equal(next.details.upgradePlan, "fast500");
+    }
+    const top = decide({ plan: "fast500", requested: MODEL, counted: { [MODEL]: countedLimit(1_000_000_000, cfg.cachedTokenWeight) }, fallback: true, deepseekAvailable: true, config: cfg, now: NOW });
     assert.equal(top.kind, "refuse");
     if (top.kind === "refuse") assert.doesNotMatch(top.message, /Upgrade to/);
   });
@@ -148,16 +160,50 @@ describe("Fast plans: /web/plans", () => {
     const { service } = await world({ ...PAID_VARS });
     const body = (await (await service.request("GET", "/web/plans", { headers: DL })).json()) as Record<string, any>;
     assert.deepEqual(body.plans.map((plan: any) => plan.id), ["starter", "plus", "max"]);
-    assert.deepEqual(body.fastPlans.map((plan: any) => [plan.id, plan.priceUsd]), [["fast20", 20], ["fast60", 60], ["fast129", 129]]);
-    assert.deepEqual(body.fastPlans.map((plan: any) => plan.models[0]!.tokensPerWeek), [40_000_000, 120_000_000, 260_000_000]);
+    assert.deepEqual(body.fastPlans.map((plan: any) => [plan.id, plan.priceUsd]), [["fast60", 60], ["fast129", 129], ["fast500", 500]]);
+    assert.deepEqual(body.fastPlans.map((plan: any) => plan.models[0]!.tokensPerWeek), [120_000_000, 260_000_000, 1_000_000_000]);
     assert.equal(body.available, true);
     assert.equal(body.fastAvailable, true);
   });
 
   it("keeps standard Checkout available when a Fast price isn't set, and hides Fast", async () => {
-    const { service } = await world({ ...PAID_VARS, STRIPE_PRICE_FAST20: "" });
+    const { service } = await world({ ...PAID_VARS, STRIPE_PRICE_FAST500: "" });
     const body = (await (await service.request("GET", "/web/plans", { headers: DL })).json()) as Record<string, any>;
     assert.equal(body.available, true);
     assert.equal(body.fastAvailable, false);
+  });
+
+  it("keeps fast20 out of the public catalogue and lists fast500 at 1B (ENG-346)", async () => {
+    const { service } = await world({ ...PAID_VARS });
+    const response = await service.request("GET", "/v1/plans");
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as Record<string, any>;
+    assert.deepEqual(body.fastPlans.map((plan: any) => [plan.id, plan.models[0].realTokensPerWeek]), [["fast60", 120_000_000], ["fast129", 260_000_000], ["fast500", 1_000_000_000]]);
+  });
+
+  it("refuses a Fast $20 Checkout and sells Fast $500 at its own price", async () => {
+    const { service } = await world({ ...PAID_VARS });
+    const stripe = new FakeStripe(service);
+    const refused = await service.request("POST", "/web/checkout/plan", { body: { plan: "fast20" }, headers: DL });
+    assert.equal(refused.status, 400);
+    const error = ((await refused.json()) as any).error;
+    assert.equal(error.code, "plan_retired");
+    assert.match(error.message, /Ultra Fast \$20 is no longer sold/);
+    assert.equal(stripe.sessions.size, 0, "no Checkout Session for a retired plan");
+    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "fast500" }, headers: DL });
+    assert.equal(response.status, 200, await response.clone().text());
+    const form = stripe.sessions.get(((await response.json()) as any).sessionId)!.form;
+    assert.equal(form.get("line_items[0][price]"), PRICES.fast500);
+    assert.equal(form.get("metadata[plan]"), "fast500");
+    assert.equal(form.get("discounts[0][coupon]"), null);
+  });
+
+  it("keeps an existing Fast $20 subscriber served and metered at 40M a week", async () => {
+    const { service, token } = await world({ ...PAID_VARS, FIREWORKS_API_KEY: "fw_test" });
+    await subscribe(service, "fast20");
+    assert.equal((await chat(service, token, MODEL)).status, 200);
+    const usage = (await (await service.request("GET", "/v1/usage", { token })).json()) as Record<string, any>;
+    assert.equal(usage.plan, "fast20");
+    assert.deepEqual(usage.models.map((model: any) => [model.model, model.realLimit]), [[MODEL, 40_000_000]]);
   });
 });
