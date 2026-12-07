@@ -2949,6 +2949,13 @@ async function healthUptime(c: Ctx): Promise<Response> {
   if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
   const headers = { "cache-control": "no-store" };
   if (c.request.method === "HEAD") return new Response(null, { status: 200, headers });
+  // ?probe=1: a fingerprint of the probe key this deployment holds, read by the maintainers so a key
+  // rotated on disk can be confirmed deployed without ever printing a secret (ENG-386).
+  if (c.url.searchParams.get("probe") === "1") {
+    const probe = c.config.statusProbeKey;
+    const sha = probe === "" ? null : [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(probe)))].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 12);
+    return json({ probeKeySha: sha }, 200, headers);
+  }
   return json(publicUptimeJson(await statusUptime(c.env.STATUS, days, c.now()), c.config), 200, headers);
 }
 
