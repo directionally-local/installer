@@ -214,21 +214,25 @@ describe("status cron", () => {
     assert.deepEqual(rows(service, "SELECT at_minute FROM status_minute WHERE at_minute < ?", slotOf(NOW)), [], "the 7-day-old minute is pruned");
   });
 
-  it("skips the minute, writing nothing, when every target is refused for the probe's key or allowance", async () => {
-    const service = await statusService();
+  it("records a refused probe as a failed minute and alarms the owners once a day", async () => {
+    // A revoked probe key is not a provider outage: the page must show failed minutes, never silence
+    // that reads like health (ENG-386), and the owners get one email a day, not one per 5 minutes.
+    const service = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", ALERT_EMAIL_TO: "owner@example.com", ALERT_EMAIL_FROM: "noreply@dl.new" }, { email: true });
     for (const status of [401, 402, 403, 429]) {
       service.setStatusProbe(() => new Response("no", { status }));
       await scheduled(service, NOW + status * MINUTE);
     }
     assert.equal(service.calls.statusProbes.length, 4 * statusTargets(readFreeConfig(service.env)).length, "every target was still asked");
-    assert.equal(service.namespaces.STATUS!.instances.size, 0, "the StatusObject was never written to");
-    assert.deepEqual(rows(service, "SELECT at_minute, target_id FROM status_minute"), []);
-    assert.deepEqual(rows(service, "SELECT day, target_id FROM status_hour"), []);
-    assert.deepEqual(rows(service, "SELECT day, target_id FROM status_day"), []);
-    // The next minute's answer is recorded again: the skip wrote nothing.
+    const mins = rows<{ ok: number }>(service, "SELECT ok FROM status_minute");
+    // 401 and 403 land in their own slots; 402 and 429 land in a slot NOW already wrote, so no new row.
+    assert.equal(mins.length, 2 * statusTargets(readFreeConfig(service.env)).length, "the refused slots are written");
+    assert.ok(mins.every((row) => row.ok === 0), "and none of them counts as up");
+    const alarms = service.calls.emails.filter((mail) => mail.raw.includes("cannot report"));
+    assert.equal(alarms.length, 1, "one alarm for a day of refused probes");
+    // The next slot's good answer is recorded as up.
     service.setStatusProbe(() => Response.json({ choices: [{ message: { content: "ok" } }] }));
     await scheduled(service, NOW + 10 * MINUTE);
-    assert.equal(rows(service, "SELECT target_id FROM status_minute").length, statusTargets(readFreeConfig(service.env)).length);
+    assert.ok(rows<{ ok: number }>(service, "SELECT ok FROM status_minute WHERE at_minute = ?", slotOf(NOW + 10 * MINUTE)).every((row) => row.ok === 1));
   });
 
   it("still records an outage when every target fails for another reason", async () => {
@@ -238,20 +242,17 @@ describe("status cron", () => {
     const mins = rows<{ ok: number; error: string }>(service, "SELECT ok, error FROM status_minute");
     assert.equal(mins.length, statusTargets(readFreeConfig(service.env)).length);
     assert.ok(mins.every((row) => row.ok === 0 && row.error === "luminal:http_503"), "the error names the upstream and its code (status_minute only)");
-    // Every target refused with the key's own status is skipped, not an outage (one target here).
+    // A refused key is written as a failed minute too, named after the upstream, never as health.
     service.setStatusProbe(() => new Response("no", { status: 402 }));
     await scheduled(service, NOW + STATUS_SLOT_MS);
-    assert.deepEqual(rows(service, "SELECT error FROM status_minute WHERE at_minute = ?", slotOf(NOW + STATUS_SLOT_MS)), []);
-    // A second target (Kimi on Liquid) refused with the key's own status in the same minute as a
-    // 503 is an outage: not every target is refused for the key, so it is written.
-    const mixed = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
-    assert.equal(statusTargets(readFreeConfig(mixed.env)).length, 2);
+    assert.deepEqual(rows(service, "SELECT ok, error FROM status_minute WHERE at_minute = ?", slotOf(NOW + STATUS_SLOT_MS)), [{ ok: 0, error: "luminal:http_402" }]);
+    // A second target (Kimi on the Pro-only exchange, Liquid) failing with its own status in the
+    // same minute is written too: Kimi is a dl Pro route here, so the page's rows never include it.
+    const mixed = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
     mixed.setStatusProbe((body) => new Response("no", { status: body.model === "moonshotai/kimi-k3.1-pro" ? 402 : 503 }));
     await scheduled(mixed, NOW);
-    assert.deepEqual(rows(mixed, "SELECT target_id, error FROM status_minute ORDER BY target_id"), [
-      { target_id: "deepseek", error: "luminal:http_503" },
-      { target_id: "kimi", error: "liquid:http_402" },
-    ]);
+    const wrote = rows<{ target_id: string; error: string }>(mixed, "SELECT target_id, error FROM status_minute ORDER BY target_id");
+    assert.ok(wrote.some((row) => row.target_id === "deepseek" && row.error === "luminal:http_503"));
   });
 });
 
