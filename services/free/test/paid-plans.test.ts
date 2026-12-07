@@ -4,7 +4,7 @@ import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MO
 import { readFreeConfig } from "../src/config.js";
 import { approxTokens, countedFactor, countedLimit, planBudget, planBudgetMeter, planBudgetRealTokens, planBudgetUsed, planCost, planLimitFor, planLimits, PLAN_DEFAULTS, usdPerMillionReal } from "../src/plans.js";
 import { creditPrices, modelById } from "../src/models.js";
-import { decide, fallbackNotice, limitMessage, stillAvailableLine, switchHint, timeLeft, warningFor, withNotices } from "../src/plan-limits.js";
+import { decide, fallbackNotice, limitMessage, SHARED_BUDGET_HINT, stillAvailableLine, switchHint, timeLeft, warningFor, withNotices } from "../src/plan-limits.js";
 import { bonusBlock, canGrantOneMore, measuredRunRate, projectedSpend, weeksLeft, BONUS_ENDS_AT } from "../src/gpt6-bonus.js";
 import { SAFEGUARD_MODEL } from "../src/presend-guard.js";
 import { toAnthropicStream } from "../src/anthropic.js";
@@ -157,7 +157,7 @@ describe("paid plans: the numbers", () => {
     // The budget names what is still served: Kimi is outside it (ENG-310), so it still has room.
     assert.equal(
       top.kind === "refuse" && top.message,
-      "Weekly budget used: 100%. 1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top. Resets Mon 00:00 UTC (in 4d 12h). Kimi K3.1 still has ~4M left: switch your model to moonshotai/kimi-k3.1-pro.",
+      "Weekly budget used: 100%. 1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.3 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Kimi K3.1 still has ~4M left: switch your model to moonshotai/kimi-k3.1-pro.",
     );
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
@@ -171,6 +171,24 @@ describe("paid plans: the numbers", () => {
     assert.deepEqual(hy4.kind === "serve" && [hy4.model, hy4.fellBack, hy4.fallbackNotice], [MODEL, true, "Hy4 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash."]);
     const hy4Off = decide({ ...noBudget, fallback: false, requested: HY4, counted: { [HY4]: 28_845_000 } });
     assert.equal(hy4Off.kind === "refuse" && hy4Off.code, "plan_limit");
+  });
+
+  it("ENG-428: the budget refusal explains the one shared budget and that Kimi is separate", () => {
+    const cfg = config();
+    const plus = { plan: "plus" as const, fallback: false, deepseekAvailable: true, config: cfg, now: NOW };
+    // Hy4 and GLM spent the shared budget while DeepSeek's own bar is far from full: the case Matt saw.
+    const refused = decide({ ...plus, requested: MODEL, counted: { [HY4]: 20_000_000, [GLM]: 2_000_000 } });
+    assert.equal(refused.kind === "refuse" && refused.details.reason, "budget");
+    const message = refused.kind === "refuse" ? refused.message : "";
+    assert.ok(message.includes(SHARED_BUDGET_HINT), message);
+    // All five facts a developer reading this in a terminal needs.
+    assert.match(message, /DeepSeek, Hy4 and GLM share it/, message);
+    assert.match(message, /a GLM token costs 3\.3 times a DeepSeek one, a Hy4 token less/, message);
+    assert.match(message, /one model can use it all while another stays under 100%/, message);
+    assert.match(message, /Kimi is separate/, message);
+    assert.ok(message.startsWith("Weekly budget used: 100%."), message);
+    // Still one sentence's worth of extra text, not a paragraph.
+    assert.ok(message.length < 520, `${message.length}: ${message}`);
   });
 
   it("ENG-369: a cap-hit refusal names the model that hit its cap and what is still served", () => {
@@ -268,7 +286,7 @@ describe("paid plans: through the API", () => {
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
     // Starter has no Kimi, so the rates name only its three models (the old message listed all four).
-    assert.equal(error.message, "Weekly budget used: 100%. 62M DeepSeek, or 100M Hy4, or 20M GLM a week. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for 300M DeepSeek a week: dl.new/upgrade");
+    assert.equal(error.message, "Weekly budget used: 100%. 62M DeepSeek, or 100M Hy4, or 20M GLM a week. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.3 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for 300M DeepSeek a week: dl.new/upgrade");
     assert.equal(error.upgradeUrl, "https://dl.new/upgrade");
     // Monday 00:00 UTC: a new week.
     service.clock.now = Date.UTC(2026, 10, 9);
@@ -379,6 +397,8 @@ describe("paid plans: through the API", () => {
     assert.equal(sent.length, 1);
     assert.equal(sent[0]!.body.subject, "80% of this week's budget used");
     assert.match(String(sent[0]!.body.text), /you've used 80% of this week's budget\. it resets mon 00:00 utc\./);
+    // ENG-428: the email explains the one shared budget too, so 80% doesn't read as one model's bar.
+    assert.match(String(sent[0]!.body.text), /your deepseek, hy4 and glm models share that one budget .* kimi is separate\./);
     assert.match(String(sent[0]!.body.text), /your plan: 62M DeepSeek, or 100M Hy4, or 20M GLM a week\./);
     // The 80% warning shows only the percentage used: never the budget's token count, in the
     // answer, the subject or the body (a Starter account must not read "~53.4M of ~66.7M").
@@ -557,7 +577,7 @@ describe("Kimi K3.1: its own weekly allowance, outside the shared budget (ENG-31
     assert.equal(refused.kind, "refuse");
     assert.equal(refused.kind === "refuse" && refused.code, "plan_limit");
     assert.equal(refused.kind === "refuse" && refused.details.reason, "budget");
-    assert.equal(refused.kind === "refuse" && refused.message, "Weekly budget used: 100%. 300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Max for 1B DeepSeek a week: dl.new/upgrade");
+    assert.equal(refused.kind === "refuse" && refused.message, "Weekly budget used: 100%. 300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.3 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Max for 1B DeepSeek a week: dl.new/upgrade");
   });
 
   it("serves Kimi through the API with the budget spent, without reserving against the budget", async () => {

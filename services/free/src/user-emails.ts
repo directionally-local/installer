@@ -202,7 +202,7 @@ sina`,
 
 you've used {share}% of this week's budget. it resets mon 00:00 utc.
 
-your plan: {allowances}. when the budget runs out, requests pause until monday. there are no overage charges.
+your plan: {allowances}. your deepseek, hy4 and glm models share that one budget (a glm token counts 3.33x, a hy4 token 0.667x), so one model can fill it while another stays under 100%. kimi is separate. when the budget runs out, requests pause until monday. there are no overage charges.
 
 need more room every week? https://dl.new/upgrade
 your usage: https://dl.new/usage
