@@ -13,7 +13,7 @@ import type { DownloadCount, InstallCount } from "./telemetry.js";
 import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type WebFunnelRow, type WebStep } from "./web-signup.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
-import { dailyCohorts, dashboardData, installBreakdown, notAdmin, RETENTION_DAYS, signupFunnel, type DashboardData, type DashboardLimits, type Sql } from "./dashboard-data.js";
+import { dailyCohorts, dashboardData, installBreakdown, median, notAdmin, RETENTION_DAYS, signupFunnel, UPSTREAM_NAMES, type DashboardData, type DashboardLimits, type Sql } from "./dashboard-data.js";
 import type { CleanEvent, GpuCount } from "./events.js";
 import { healthData, type HealthData, type HealthWindow } from "./health-data.js";
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
@@ -513,6 +513,67 @@ export interface EarlyAccessLead {
   gpuModel: string;
   vramGb: number;
   email: string;
+}
+
+/**
+ * Monday 1970-01-05 00:00 UTC, the week anchor, matching weekStart() in week.ts: 4 whole days since
+ * the epoch. (The free-tier meter resets Monday 08:00 UTC; this report does not use that reset.)
+ */
+const PROVIDER_WEEK_ANCHOR_MS = 4 * 86_400_000;
+const PROVIDER_WEEK_MS = 7 * 86_400_000;
+
+/** Week key for the provider report: the number of weeks since Monday 1970-01-05 00:00 UTC (integer). */
+export function weekKeyOf(at: number): number {
+  return Math.floor((at - PROVIDER_WEEK_ANCHOR_MS) / PROVIDER_WEEK_MS);
+}
+
+/** The Monday UTC date string (YYYY-MM-DD) for a provider week key. */
+export function providerWeekStartUtc(weekKey: number): string {
+  return new Date(weekKey * PROVIDER_WEEK_MS + PROVIDER_WEEK_ANCHOR_MS).toISOString().slice(0, 10);
+}
+
+/** Nearest-rank percentile over a sorted list. */
+function nearestRankPercentile(sorted: number[], share: number): number | null {
+  const n = sorted.length;
+  if (n === 0) return null;
+  const rank = Math.max(1, Math.ceil(share * n));
+  return sorted[rank - 1] ?? null;
+}
+
+export interface ProviderReport {
+  weeks: string[];
+  providers: {
+    upstream: string;
+    totals: {
+      requests: number;
+      promptTokens: number;
+      cachedTokens: number;
+      completionTokens: number;
+      failoverRequests: number;
+      users: number;
+      heavy100M: number;
+      heavy300M: number;
+    };
+    weeks: {
+      week: string;
+      requests: number;
+      promptTokens: number;
+      cachedTokens: number;
+      completionTokens: number;
+      failoverRequests: number;
+      ttftP50: number | null;
+      ttftP95: number | null;
+      errorRateLimited: number;
+      errorUpstream: number;
+      errorTimeout: number;
+      medianEstimatedToksPerSec: number | null;
+    }[];
+    harnesses: {
+      week: string;
+      harness: string;
+      requests: number;
+    }[];
+  }[];
 }
 
 /**
@@ -3360,6 +3421,224 @@ export class DirectoryObject extends DurableObject {
         };
       })
       .sort((a, b) => b.requests - a.requests);
+  }
+
+  /**
+   * GET /admin/provider-report.json: per-upstream, per-week aggregates for a provider report.
+   * Admins and internal accounts are excluded. Window is at most 60 days.
+   */
+  async providerReport(input: { since: number; until: number; extraExcludedGithubIds: number[] }): Promise<ProviderReport> {
+    const sql = this.ctx.storage.sql;
+    const excluded = JSON.stringify(input.extraExcludedGithubIds);
+    const since = input.since;
+    const until = input.until;
+
+    const weekRows = sql
+      .exec<{ week_key: number }>(
+        `SELECT DISTINCT CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key
+         FROM requests
+         WHERE at >= ? AND at < ? AND is_admin = 0
+           AND github_id NOT IN (SELECT account FROM internal_accounts)
+           AND github_id NOT IN (SELECT value FROM json_each(?))
+         ORDER BY week_key`,
+        since,
+        until,
+        excluded,
+      )
+      .toArray();
+    const weeks = weekRows.map((r) => providerWeekStartUtc(r.week_key));
+
+    const aggRows = sql
+      .exec<{
+        upstream: string;
+        week_key: number;
+        requests: number;
+        prompt_tokens: number;
+        cached_tokens: number;
+        completion_tokens: number;
+        failover_requests: number;
+        error_rate_limited: number;
+        error_upstream: number;
+        error_timeout: number;
+      }>(
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key,
+          COUNT(*) AS requests,
+          SUM(prompt_tokens) AS prompt_tokens,
+          SUM(cached_tokens) AS cached_tokens,
+          SUM(completion_tokens) AS completion_tokens,
+          SUM(failover) AS failover_requests,
+          SUM(CASE WHEN upstream_outcome = 'rate_limited' THEN 1 ELSE 0 END) AS error_rate_limited,
+          SUM(CASE WHEN upstream_outcome = 'error' THEN 1 ELSE 0 END) AS error_upstream,
+          SUM(CASE WHEN upstream_outcome = 'timeout' THEN 1 ELSE 0 END) AS error_timeout
+         FROM requests
+         WHERE at >= ? AND at < ? AND is_admin = 0
+           AND github_id NOT IN (SELECT account FROM internal_accounts)
+           AND github_id NOT IN (SELECT value FROM json_each(?))
+         GROUP BY upstream, week_key`,
+        since,
+        until,
+        excluded,
+      )
+      .toArray();
+
+    const ttftRows = sql
+      .exec<{ upstream: string; week_key: number; ttft_ms: number }>(
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key, ttft_ms
+         FROM requests
+         WHERE at >= ? AND at < ? AND is_admin = 0
+           AND github_id NOT IN (SELECT account FROM internal_accounts)
+           AND github_id NOT IN (SELECT value FROM json_each(?))
+           AND status = 'ok' AND ttft_ms IS NOT NULL
+         ORDER BY upstream, week_key, ttft_ms`,
+        since,
+        until,
+        excluded,
+      )
+      .toArray();
+    const ttftByKey = new Map<string, number[]>();
+    for (const row of ttftRows) {
+      const key = `${row.upstream}:${row.week_key}`;
+      let arr = ttftByKey.get(key);
+      if (!arr) {
+        arr = [];
+        ttftByKey.set(key, arr);
+      }
+      arr.push(row.ttft_ms);
+    }
+
+    const speedRows = sql
+      .exec<{ upstream: string; week_key: number; speed: number }>(
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key,
+          completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0) AS speed
+         FROM requests
+         WHERE at >= ? AND at < ? AND is_admin = 0
+           AND github_id NOT IN (SELECT account FROM internal_accounts)
+           AND github_id NOT IN (SELECT value FROM json_each(?))
+           AND completion_tokens >= 100 AND status = 'ok'
+           AND latency_ms IS NOT NULL AND ttft_ms IS NOT NULL AND latency_ms > ttft_ms`,
+        since,
+        until,
+        excluded,
+      )
+      .toArray();
+    const speedByKey = new Map<string, number[]>();
+    for (const row of speedRows) {
+      const key = `${row.upstream}:${row.week_key}`;
+      let arr = speedByKey.get(key);
+      if (!arr) {
+        arr = [];
+        speedByKey.set(key, arr);
+      }
+      arr.push(row.speed);
+    }
+
+    const userRows = sql
+      .exec<{ upstream: string; users: number }>(
+        `SELECT upstream, COUNT(DISTINCT github_id) AS users
+         FROM requests
+         WHERE at >= ? AND at < ? AND is_admin = 0
+           AND github_id NOT IN (SELECT account FROM internal_accounts)
+           AND github_id NOT IN (SELECT value FROM json_each(?))
+         GROUP BY upstream`,
+        since,
+        until,
+        excluded,
+      )
+      .toArray();
+
+    const heavyRows = sql
+      .exec<{ upstream: string; github_id: number; total_prompt: number }>(
+        `SELECT upstream, github_id, SUM(prompt_tokens) AS total_prompt
+         FROM requests
+         WHERE at >= ? AND at < ? AND is_admin = 0
+           AND github_id NOT IN (SELECT account FROM internal_accounts)
+           AND github_id NOT IN (SELECT value FROM json_each(?))
+         GROUP BY upstream, github_id`,
+        since,
+        until,
+        excluded,
+      )
+      .toArray();
+
+    const harnessRows = sql
+      .exec<{
+        upstream: string;
+        week_key: number;
+        harness: string;
+        requests: number;
+      }>(
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key,
+          CASE WHEN harness LIKE 'tool:%' THEN 'tool:' || SUBSTR(harness, 6) ELSE COALESCE(harness, '') END AS harness,
+          COUNT(*) AS requests
+         FROM requests
+         WHERE at >= ? AND at < ? AND is_admin = 0
+           AND github_id NOT IN (SELECT account FROM internal_accounts)
+           AND github_id NOT IN (SELECT value FROM json_each(?))
+         GROUP BY upstream, week_key, harness`,
+        since,
+        until,
+        excluded,
+      )
+      .toArray();
+
+    const providers: ProviderReport["providers"] = [];
+    for (const upstream of UPSTREAM_NAMES) {
+      const upstreamAgg = aggRows.filter((r) => r.upstream === upstream);
+      const upstreamUsers = userRows.find((r) => r.upstream === upstream)?.users ?? 0;
+      const heavy100M = heavyRows.filter((r) => r.upstream === upstream && r.total_prompt >= 100_000_000).length;
+      const heavy300M = heavyRows.filter((r) => r.upstream === upstream && r.total_prompt >= 300_000_000).length;
+
+      const weekData: ProviderReport["providers"][0]["weeks"] = [];
+      for (const row of upstreamAgg) {
+        const week = providerWeekStartUtc(row.week_key);
+        const ttftValues = ttftByKey.get(`${upstream}:${row.week_key}`);
+        const ttftP50 = ttftValues && ttftValues.length > 0 ? nearestRankPercentile(ttftValues, 0.5) : null;
+        const ttftP95 = ttftValues && ttftValues.length > 0 ? nearestRankPercentile(ttftValues, 0.95) : null;
+        const speeds = speedByKey.get(`${upstream}:${row.week_key}`);
+        const medianSpeed = speeds && speeds.length > 0 ? median(speeds) : null;
+        weekData.push({
+          week,
+          requests: row.requests,
+          promptTokens: row.prompt_tokens,
+          cachedTokens: row.cached_tokens,
+          completionTokens: row.completion_tokens,
+          failoverRequests: row.failover_requests,
+          ttftP50,
+          ttftP95,
+          errorRateLimited: row.error_rate_limited,
+          errorUpstream: row.error_upstream,
+          errorTimeout: row.error_timeout,
+          medianEstimatedToksPerSec: medianSpeed,
+        });
+      }
+
+      const harnessData: ProviderReport["providers"][0]["harnesses"] = [];
+      for (const hrow of harnessRows.filter((r) => r.upstream === upstream)) {
+        harnessData.push({
+          week: providerWeekStartUtc(hrow.week_key),
+          harness: hrow.harness,
+          requests: hrow.requests,
+        });
+      }
+
+      providers.push({
+        upstream,
+        totals: {
+          requests: upstreamAgg.reduce((s, r) => s + r.requests, 0),
+          promptTokens: upstreamAgg.reduce((s, r) => s + r.prompt_tokens, 0),
+          cachedTokens: upstreamAgg.reduce((s, r) => s + r.cached_tokens, 0),
+          completionTokens: upstreamAgg.reduce((s, r) => s + r.completion_tokens, 0),
+          failoverRequests: upstreamAgg.reduce((s, r) => s + r.failover_requests, 0),
+          users: upstreamUsers,
+          heavy100M,
+          heavy300M,
+        },
+        weeks: weekData,
+        harnesses: harnessData,
+      });
+    }
+
+    return { weeks, providers };
   }
 
   async personProviderWeek(githubId: number, now: number): Promise<Partial<Record<string, number>>> {
