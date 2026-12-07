@@ -41,17 +41,18 @@ export interface StatusResult {
   error: string | null;
 }
 
-/** One hour of one day, summed across targets. */
+/** One hour of one day for one target. */
 export interface UptimeHour {
   hour: number;
   probes: number;
   ok: number;
 }
 
-/** One day with any rows, its hours summed across targets. */
+/** One day with any rows: each target's hours. */
 export interface UptimeDay {
   day: number;
-  hours: UptimeHour[];
+  /** Per target id, its hours that day (only the hours with rows). */
+  hours: Record<string, UptimeHour[]>;
 }
 
 /** One target's totals over the range. */
@@ -72,6 +73,7 @@ export interface UptimeReport {
 
 interface HourRow {
   day: number;
+  target_id: string;
   hour: number;
   probes: number;
   ok: number;
@@ -182,7 +184,7 @@ export class StatusObject extends DurableObject {
     return inserted;
   }
 
-  /** The days and hours with rows in the range, and each target's totals. */
+  /** The days and hours (per target) with rows in the range, and each target's totals. */
   #uptime(url: URL): Response {
     const rawDays = url.searchParams.get("days");
     const days = rawDays === null ? 90 : Number(rawDays);
@@ -193,22 +195,23 @@ export class StatusObject extends DurableObject {
     const toDay = dayOf(now);
     const fromDay = toDay - (days - 1);
     const hours = this.ctx.storage.sql
-      .exec<HourRow>("SELECT day, hour, SUM(probes) AS probes, SUM(ok) AS ok FROM status_hour WHERE day >= ? AND day <= ? GROUP BY day, hour ORDER BY day, hour", fromDay, toDay)
+      .exec<HourRow>("SELECT day, target_id, hour, probes, ok FROM status_hour WHERE day >= ? AND day <= ? ORDER BY day, target_id, hour", fromDay, toDay)
       .toArray();
     const targets = this.ctx.storage.sql
       .exec<TargetRow>("SELECT target_id, SUM(probes) AS probes, SUM(ok) AS ok FROM status_hour WHERE day >= ? AND day <= ? GROUP BY target_id ORDER BY target_id", fromDay, toDay)
       .toArray();
-    const byDay = new Map<number, UptimeHour[]>();
+    const byDay = new Map<number, Record<string, UptimeHour[]>>();
     for (const row of hours) {
-      const list = byDay.get(row.day) ?? [];
+      let day = byDay.get(row.day);
+      if (!day) byDay.set(row.day, (day = {}));
+      const list = (day[row.target_id] ??= []);
       list.push({ hour: row.hour, probes: row.probes, ok: row.ok });
-      byDay.set(row.day, list);
     }
     const report: UptimeReport = {
       now,
       fromDay,
       toDay,
-      days: [...byDay.entries()].sort((a, b) => a[0] - b[0]).map(([day, list]) => ({ day, hours: list })),
+      days: [...byDay.entries()].sort((a, b) => a[0] - b[0]).map(([day, hours]) => ({ day, hours })),
       targets: targets.map((row) => ({ id: row.target_id, probes: row.probes, ok: row.ok })),
     };
     return Response.json(report);

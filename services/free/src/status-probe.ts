@@ -114,6 +114,18 @@ export async function probeTarget(fetcher: Fetch, config: FreeConfig, target: St
   }
 }
 
+/** The status codes that are about the probe's own key or allowance, never the model: 401, 402, 403, 429. */
+const PROBE_AUTH_FAILURES = new Set(["http_401", "http_402", "http_403", "http_429"]);
+
+/**
+ * Whether every target failed for the probe's own key or allowance (a revoked key, the probe
+ * account's weekly 402, a rate limit): the service refuses all callers alike then, so it isn't
+ * an outage and the minute is skipped, not written as failures for every model at once.
+ */
+export function probeUnavailable(results: ReadonlyArray<{ ok: boolean; error: string | null }>): boolean {
+  return results.length > 0 && results.every((result) => !result.ok && result.error !== null && PROBE_AUTH_FAILURES.has(result.error));
+}
+
 /** Runs every target's probe in parallel and records the results. Never throws. */
 export async function runStatusProbes(env: Record<string, unknown>, fetcher: Fetch, now: () => number): Promise<void> {
   const config = readFreeConfig(env);
@@ -125,11 +137,13 @@ export async function runStatusProbes(env: Record<string, unknown>, fetcher: Fet
   const targets = statusTargets(config);
   if (targets.length === 0) return;
   const settled = await Promise.allSettled(targets.map((target) => probeTarget(fetcher, config, target, now)));
-  const results = targets.map((target, index) => {
-    const outcome = settled[index]!;
-    const result = outcome.status === "fulfilled" ? outcome.value : { ok: false, error: "unreachable" };
-    return { targetId: target.id, atMinute, ok: result.ok, error: result.error };
-  });
+  // probeTarget never rejects, but a thrown one (a bug) still counts, and as unreachable.
+  const outcomes = settled.map((outcome) => (outcome.status === "fulfilled" ? outcome.value : { ok: false, error: "unreachable" }));
+  if (probeUnavailable(outcomes)) {
+    console.warn("status probe: the probe's key or allowance is refused, skipping this minute");
+    return;
+  }
+  const results = targets.map((target, index) => ({ targetId: target.id, atMinute, ok: outcomes[index]!.ok, error: outcomes[index]!.error }));
   const status = (env.STATUS as StatusEnv["STATUS"]).getByName("status");
   await status.fetch(
     new Request("https://status.internal/probe", {
