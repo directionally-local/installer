@@ -21,7 +21,7 @@ async function adminCookie(service: Service): Promise<string> {
   const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
   const oauthCookie = start.headers.get("set-cookie")!.split(";")[0]!;
   const response = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, {
-    headers: { cookie: oauthCookie },
+    headers: { cookie: oauthCookie, origin: "null", "sec-fetch-site": "same-origin" },
   });
   const cookie = response.headers
     .getSetCookie()
@@ -229,13 +229,13 @@ describe("admin health CSVs", () => {
 
   it("is for admins only", async () => {
     const service = await createService();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
+    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
+    // ENG-410: a device-flow token is never an admin credential.
     const member = await service.request("GET", "/admin/dashboard/health-errors.csv", { token });
-    assert.equal(member.status, 403);
-    assert.equal(await errorCode(member), "forbidden");
+    assert.equal(member.status, 401);
+    assert.equal(await errorCode(member), "invalid_token");
     assert.equal((await service.request("GET", "/admin/dashboard/health-errors.csv")).status, 401);
-    assert.equal((await service.request("GET", "/admin/dashboard/health-sessions.csv?days=30", { token: adminToken })).status, 200);
+    assert.equal((await service.request("GET", "/admin/dashboard/health-sessions.csv?days=30", { headers: { cookie: await adminCookie(service) } })).status, 200);
   });
 
   it("reads only HEALTH_COLUMNS, named props fields and never repoHash", async () => {

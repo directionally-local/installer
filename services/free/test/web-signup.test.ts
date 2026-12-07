@@ -1,7 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, errorCode, NOW, submitDetails, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, authorize, createService, errorCode, finishGitHub, NOW, submitDetails, type GitHubUserFixture, type Service } from "./harness.js";
 import { CAMPAIGN_KEYS_PER_DAY, campaignTotals, funnelTotals, parseCampaign, webFunnelCsv } from "../src/web-signup.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * dl.new's web sign-up (web-signup.ts): the CLI's own browser sign-in, returned to dl.new with a
@@ -14,7 +15,6 @@ const ORIGIN = "https://dl.new";
 const STATE = "page-state-0123456789abcdef";
 const OPEN = { OPEN_ADMISSION: "true" };
 const BILLING = { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_TOPUP: "price_topup123" };
-const ghCode = (user: GitHubUserFixture) => encodeURIComponent(JSON.stringify(user));
 
 /** /web/signin → GitHub → the callback (and the details step when asked): the last response. */
 async function webSignIn(service: Service, user: GitHubUserFixture, options: { state?: string; ip?: string; ref?: string; query?: string } = {}): Promise<Response> {
@@ -23,9 +23,11 @@ async function webSignIn(service: Service, user: GitHubUserFixture, options: { s
   const location = new URL(start.headers.get("location")!);
   assert.equal(location.origin, "https://github.com");
   const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
-  const callback = await service.request("GET", `/device/callback?code=${ghCode(user)}&state=${location.searchParams.get("state")}`, { headers: { cookie }, ...(options.ip ? { ip: options.ip } : {}) });
-  const page = await callback.clone().text();
-  if (!page.includes('action="/device/details"')) return callback;
+  const done = await finishGitHub(service.request, user, location.searchParams.get("state")!, cookie, options.ip ? { ip: options.ip } : {});
+  const page = done.page;
+  // A second sign-in on the same matching state finishes with the web hand-off (a 303) at once.
+  if (done.status === 303) return new Response(page, { status: 303, headers: { location: `${PAGE}#signin=` + "x" } });
+  if (!page.includes('action="/device/details"')) return new Response(page, { status: done.status });
   const ticket = /name="ticket" value="([^"]+)"/.exec(page)![1]!;
   const prefilled = /name="email"[^>]*value="([^"]*)"/.exec(page)?.[1] || "someone@example.com";
   return service.request("POST", "/device/details", { form: { ticket, email: prefilled }, ...(options.ip ? { ip: options.ip } : {}) });
@@ -117,7 +119,7 @@ describe("web sign-in", () => {
     const service = await createService(OPEN);
     await webToken(service, { id: 505, login: "blockme" });
     const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
-    assert.equal((await service.request("POST", "/admin/people/505/block", { token: admin.access_token })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/505/block", { headers: { cookie: await adminCookie(service) } })).status, 200);
     const response = await webSignIn(service, { id: 505, login: "blockme" });
     assert.equal(response.status, 403);
   });
@@ -235,8 +237,8 @@ describe("the web session", () => {
 
   it("hides Pro while proOffered is off: no Pro in /web/me, and its checkout refused before it is counted", async () => {
     const service = await createService({ ...OPEN, ...BILLING });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { proOffered: false } })).status, 200);
+    const admin = await adminCookie(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { proOffered: false } })).status, 200);
     const token = await webToken(service, { id: 518, login: "browser" });
     const me = (await (await service.request("GET", "/web/me", { token, headers: fromPage() })).json()) as Record<string, any>;
     assert.equal("pro" in me.offers, false);
@@ -332,7 +334,7 @@ describe("the install code", () => {
     assert.equal(await errorCode(taken), "device_taken");
     const code = await installCode(service, a);
     const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
-    await service.request("POST", "/admin/people/525/block", { token: admin.access_token });
+    await service.request("POST", "/admin/people/525/block", { headers: { cookie: await adminCookie(service) } });
     const blocked = await service.request("POST", "/v1/install-code/exchange", { body: { code } });
     assert.equal(blocked.status, 403);
     assert.equal(await errorCode(blocked), "blocked");
@@ -367,9 +369,9 @@ describe("the web sign-up funnel", () => {
     assert.equal(csv.split("\n")[0], "day,visited,signed_in,chose_computer,chose_gpu,plan_free,plan_pro,command_shown,code_exchanged");
     assert.equal(csv.split("\n")[1], "2026-11-04,1,1,1,0,0,1,1,1");
     const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
-    const home = await (await service.request("GET", "/admin", { token: admin.access_token })).text();
+    const home = await (await service.request("GET", "/admin", { headers: { cookie: await adminCookie(service) } })).text();
     assert.match(home, /Web sign-up funnel/);
-    const download = await service.request("GET", "/admin/dashboard/web-signup.csv", { token: admin.access_token });
+    const download = await service.request("GET", "/admin/dashboard/web-signup.csv", { headers: { cookie: await adminCookie(service) } });
     assert.equal(download.status, 200);
     assert.equal((await download.text()).split("\n")[1], "2026-11-04,1,1,1,0,0,1,1,1");
     assert.equal(NOW, service.clock.now);
@@ -378,10 +380,8 @@ describe("the web sign-up funnel", () => {
   it("keeps the CLI device flow's pages unchanged for terminals", async () => {
     const service = await createService(OPEN);
     const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string };
-    const authorize = await service.request("GET", `/device/authorize?user_code=${issued.user_code}`);
-    const location = new URL(authorize.headers.get("location")!);
-    const cookie = authorize.headers.get("set-cookie")!.split(";")[0]!;
-    const page = await (await service.request("GET", `/device/callback?code=${ghCode({ id: 531, login: "cli" })}&state=${location.searchParams.get("state")}`, { headers: { cookie } })).text();
+    const started = await authorize(service.request, issued.user_code);
+    const page = (await finishGitHub(service.request, { id: 531, login: "cli" }, started.state, started.cookie)).page;
     const done = await submitDetails(service.request, page);
     assert.match(done.page, /Return to your terminal/);
   });
@@ -416,14 +416,13 @@ describe("link campaigns", () => {
     assert.equal(funnelTotals(await service.directory().webFunnel()).find((row) => row.step === "visited")!.n, 3);
     // A new account, then the same person signing in again: one sign-up, two sign-ins.
     handoffCode(await webSignIn(service, { id: 540, login: "reader" }, { query: QUERY }));
-    handoffCode(await webSignIn(service, { id: 540, login: "reader" }, { query: QUERY }));
+    handoffCode(await webSignIn(service, { id: 540, login: "reader" }, { state: "page-state-abcdefghijklmnop", query: QUERY }));
     // Without tags nothing is counted per campaign.
-    handoffCode(await webSignIn(service, { id: 541, login: "direct" }));
+    handoffCode(await webSignIn(service, { id: 541, login: "direct" }, { state: "page-state-ponmlkjihgfedcba" }));
     const totals = campaignTotals(await service.directory().campaignRows());
     assert.deepEqual(totals, [{ ...POST, visited: 2, install_click: 1, signup_started: 1, signed_in: 2, signed_up: 1, checkout_started: 0, trial_started: 0, paid: 0 }]);
 
-    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
-    const metrics = (await (await service.request("GET", "/v1/admin/metrics", { token: admin.access_token })).json()) as {
+    const metrics = (await (await service.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as {
       campaigns: { days: Array<Record<string, unknown>>; totals: unknown[] };
     };
     assert.deepEqual(metrics.campaigns.totals, totals);

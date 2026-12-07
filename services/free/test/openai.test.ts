@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ADMIN_ID, completion, createService, errorCode, luminalUsage, MODEL, NOW, openaiResponse, responsesUsage, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, errorCode, luminalUsage, MODEL, NOW, openaiResponse, responsesUsage, usage, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * OpenAI as the default provider: GPT-6 Luna first, DeepSeek on Luminal as the automatic
@@ -58,7 +61,7 @@ describe("OpenAI as the default provider", () => {
     const { service, token, adminToken } = await member(OPENAI);
     service.setOpenAI(() => openaiResponse(responsesUsage(1_000_000, 1_000_000, 0)));
     assert.equal((await chat(service, token)).status, 200);
-    const spend = (await (await service.request("GET", "/admin/spend", { token: adminToken })).json()) as {
+    const spend = (await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as {
       openaiCredit: { usedUsd: number; balanceUsd: number; leftUsd: number };
       luminalCredit: { usedUsd: number };
     };
@@ -158,7 +161,7 @@ describe("weekly pools", () => {
 
   it("refuses Luna once its own pool is used, while Sol still works, pointing at DeepSeek", async () => {
     const { service, token, adminToken } = await member(OPENAI);
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { usedThisWeek: 50_000_000 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { usedThisWeek: 50_000_000 } });
     // The grant sets the Luna pool; Sol keeps its own.
     assert.equal((await chat(service, token, { model: SOL })).status, 200);
     const refused = await chat(service, token, { model: LUNA });

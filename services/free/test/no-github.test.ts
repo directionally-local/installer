@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, NOW, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, NOW, type Service } from "./harness.js";
 import { NO_GITHUB_EMAILS_PER_DAY, parseNoGithubLead } from "../src/no-github.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
@@ -29,13 +32,14 @@ const answer = (s: Service, form: Record<string, string>, ip?: string) => s.requ
 
 async function open(vars: Record<string, string> = {}): Promise<{ s: Service; admin: string }> {
   const s = await createService({ ...VARS, ...vars }, { email: true });
-  const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  await s.signIn({ id: ADMIN_ID, login: "owner" });
+  const admin = await adminCookie(s);
   s.calls.emails.length = 0;
   return { s, admin };
 }
 
 async function report(s: Service, admin: string, query = ""): Promise<Record<string, any>> {
-  const response = await s.request("GET", `/v1/admin/no-github${query}`, { token: admin });
+  const response = await s.request("GET", `/v1/admin/no-github${query}`, { headers: { cookie: await adminCookie(s) } });
   assert.equal(response.status, 200);
   return (await response.json()) as Record<string, any>;
 }
@@ -45,7 +49,7 @@ describe("the Don't have GitHub? link", () => {
     const s = await createService(VARS);
     const code = (await (await s.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string };
     const page = await (await s.request("GET", `/device?user_code=${encodeURIComponent(code.user_code)}`)).text();
-    assert.match(page, /Continue with GitHub<\/a>\s*<a class="link" href="\/no-github\?from=device">Don't have GitHub\?<\/a>/);
+    assert.match(page, /<form method="post" action="\/device\/authorize">[\s\S]*Continue with GitHub<\/button>\s*<\/form>\s*<a class="link" href="\/no-github\?from=device">Don't have GitHub\?<\/a>/);
   });
 });
 
@@ -172,7 +176,7 @@ describe("POST /no-github", () => {
 describe("noGithubAlerts", () => {
   it('"daily" sends no email per click or answer, and puts one line in the daily digest', async () => {
     const { s, admin } = await open();
-    assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { noGithubAlerts: "daily" } })).status, 200);
+    assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: await adminCookie(s) }, body: { noGithubAlerts: "daily" } })).status, 200);
     await click(s, "dlnew");
     await click(s, "device");
     await answer(s, { from: "dlnew", email: "someone@example.com" });
@@ -202,7 +206,7 @@ describe("noGithubAlerts", () => {
 
   it("refuses a value that isn't each, daily or off", async () => {
     const { s, admin } = await open();
-    assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { noGithubAlerts: "hourly" } })).status, 400);
+    assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: await adminCookie(s) }, body: { noGithubAlerts: "hourly" } })).status, 400);
   });
 });
 
@@ -210,28 +214,28 @@ describe("the admin side", () => {
   it("GET /v1/admin/no-github is admins only and checks ?days", async () => {
     const { s, admin } = await open();
     const person = (await s.signIn({ id: 500, login: "someone" })).access_token;
-    assert.equal((await s.request("GET", "/v1/admin/no-github", { token: person })).status, 403);
-    assert.equal((await s.request("GET", "/v1/admin/no-github?days=0", { token: admin })).status, 400);
-    assert.equal((await s.request("GET", "/v1/admin/no-github?days=367", { token: admin })).status, 400);
+    assert.equal((await s.request("GET", "/v1/admin/no-github", { token: person })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    assert.equal((await s.request("GET", "/v1/admin/no-github?days=0", { headers: { cookie: await adminCookie(s) } })).status, 400);
+    assert.equal((await s.request("GET", "/v1/admin/no-github?days=367", { headers: { cookie: await adminCookie(s) } })).status, 400);
   });
 
   it("puts daily counts in /v1/admin/metrics, a card on the Tools tab, and two CSVs", async () => {
     const { s, admin } = await open();
     await click(s, "dlnew");
     await answer(s, { from: "dlnew", email: "someone@example.com", uses: "=cmd|' /C calc'!A0" });
-    const metrics = (await (await s.request("GET", "/v1/admin/metrics", { token: admin })).json()) as Record<string, any>;
+    const metrics = (await (await s.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(s) } })).json()) as Record<string, any>;
     assert.deepEqual(metrics.noGithub, [{ date: "2026-11-04", clicks: { device: 0, web: 0, dlnew: 1, other: 0 }, total: 1, leads: 1 }]);
 
-    const tools = await (await s.request("GET", "/admin?view=tools", { token: admin })).text();
+    const tools = await (await s.request("GET", "/admin?view=tools", { headers: { cookie: await adminCookie(s) } })).text();
     assert.match(tools, /<h2>Don't have GitHub\?<\/h2>/);
     assert.match(tools, /someone@example\.com/);
     assert.match(tools, /href="\/admin\/dashboard\/no-github\.csv"/);
 
-    const answers = await s.request("GET", "/admin/dashboard/no-github.csv", { token: admin });
+    const answers = await s.request("GET", "/admin/dashboard/no-github.csv", { headers: { cookie: await adminCookie(s) } });
     assert.equal(answers.status, 200);
     const text = await answers.text();
     assert.match(text, /^date,source,email,uses\r\n2026-11-04,dlnew,someone@example\.com,'=cmd/);
-    const clicks = await (await s.request("GET", "/admin/dashboard/no-github-clicks.csv", { token: admin })).text();
+    const clicks = await (await s.request("GET", "/admin/dashboard/no-github-clicks.csv", { headers: { cookie: await adminCookie(s) } })).text();
     assert.equal(clicks, "date,device,web,dlnew,other,total,answers\r\n2026-11-04,0,0,1,0,1,1\r\n");
   });
 });

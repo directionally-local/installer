@@ -1,8 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, luminalUsage, MODEL, sse, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, luminalUsage, MODEL, sse, type Service } from "./harness.js";
 import { DL, githubRoundTrip, PAGE_STATE } from "./paid-fixtures.js";
 import { clubFor, parseContact, parseNotice } from "../src/personal-notice.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * A personal in-tool notice with a claim page (ENG-97): POST /admin/notice for one person. The
@@ -29,7 +32,7 @@ async function world() {
       ? sse([JSON.stringify({ id: "c1", choices: [{ index: 0, delta: { role: "assistant", content: "hi" }, finish_reason: "stop" }] }), JSON.stringify({ id: "c1", choices: [], usage: luminalUsage(1000, 10, 0) })])
       : completion(luminalUsage(1000, 10, 0)),
   );
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const alice = (await service.signIn({ id: ALICE, login: "alice" })).access_token;
   return { service, admin, alice };
 }
@@ -57,7 +60,7 @@ const asAdmin = async (service: Service) => (await service.signIn({ id: ADMIN_ID
 
 async function makeNotice(service: Service, _admin: string, overrides: Record<string, unknown> = {}) {
   const text = typeof overrides.text === "string" ? overrides.text : NOTICE_TEXT;
-  const response = await service.request("POST", "/admin/notice", { token: await asAdmin(service), body: { githubId: ALICE, text, expiresAt: service.clock.now + 7 * DAY, ...overrides } });
+  const response = await service.request("POST", "/admin/notice", { headers: { cookie: await adminCookie(service) }, body: { githubId: ALICE, text, expiresAt: service.clock.now + 7 * DAY, ...overrides } });
   assert.equal(response.status, 200, await response.clone().text());
   const body = (await response.json()) as { token: string; claimUrl: string; line: string };
   // The admin's line is the text only: the claim URL is a bearer link, never in an answer.
@@ -68,7 +71,7 @@ async function makeNotice(service: Service, _admin: string, overrides: Record<st
 
 const view = (service: Service, token: string, origin = "https://dl.new") => service.request("GET", `/v1/claim/${token}`, { headers: { origin } });
 const claim = (service: Service, token: string, body: Record<string, unknown> = {}) => service.request("POST", `/v1/claim/${token}`, { body, headers: { origin: "https://dl.new" } });
-const list = async (service: Service, _admin: string) => ((await (await service.request("GET", "/admin/notices", { token: await asAdmin(service) })).json()) as { notices: Array<Record<string, any>> }).notices;
+const list = async (service: Service, _admin: string) => ((await (await service.request("GET", "/admin/notices", { headers: { cookie: await adminCookie(service) } })).json()) as { notices: Array<Record<string, any>> }).notices;
 
 /** A dl.new web session for an existing account (the same GitHub sign-in the pages use). */
 async function webSession(service: Service, user: { id: number; login: string; email?: string }) {
@@ -80,7 +83,7 @@ async function webSession(service: Service, user: { id: number; login: string; e
 }
 
 const personView = async (service: Service, token: string, githubId: number) =>
-  (await (await service.request("GET", `/admin/people/${githubId}`, { token })).json()) as Record<string, any>;
+  (await (await service.request("GET", `/admin/people/${githubId}`, { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
 
 describe("personal notice: parsing", () => {
   it("takes one line, a future expiry and an optional grant", () => {
@@ -173,14 +176,14 @@ describe("personal notice in the tool", () => {
     assert.equal(replaced.headers.get("x-dl-notice"), "Second.");
     // Deleted: stops, and its link is a 404.
     const deleted = await makeNotice(service, admin);
-    assert.equal((await service.request("DELETE", `/admin/notice/${ALICE}`, { token: await asAdmin(service) })).status, 200);
+    assert.equal((await service.request("DELETE", `/admin/notice/${ALICE}`, { headers: { cookie: await adminCookie(service) } })).status, 200);
     alice = await later(service, DAY);
     const afterDelete = await chat(service, alice);
     assert.equal(await answerText(afterDelete), "hi");
     assert.equal(afterDelete.headers.get("x-dl-notice"), null);
     assert.equal((await view(service, deleted.token)).status, 404);
     assert.equal((await claim(service, deleted.token)).status, 404);
-    assert.equal((await service.request("DELETE", `/admin/notice/${ALICE}`, { token: await asAdmin(service) })).status, 404);
+    assert.equal((await service.request("DELETE", `/admin/notice/${ALICE}`, { headers: { cookie: await adminCookie(service) } })).status, 404);
   });
 
   it("rides in x-dl-notice on /anthropic (Claude Code), JSON and stream", async () => {
@@ -248,7 +251,7 @@ describe("the claim page's API", () => {
     assert.equal(((await first.json()) as { claimed: boolean }).claimed, true);
     const again = await claim(service, token);
     assert.equal(((await again.json()) as { claimed: boolean }).claimed, true);
-    const person = (await (await service.request("GET", `/admin/people/${ALICE}`, { token: admin })).json()) as Record<string, any>;
+    const person = (await (await service.request("GET", `/admin/people/${ALICE}`, { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     const grants = (person.tokenGrants as Array<{ id: string; tokens: number }>).filter((grant) => grant.id === `claim:${token}`);
     assert.equal(grants.length, 1);
     assert.ok(grants[0]!.tokens > 0);
@@ -267,9 +270,9 @@ describe("the claim page's API", () => {
     assert.equal(((await expired.json()) as { expired: boolean }).expired, true);
     assert.equal((await claim(service, token)).status, 410);
     const fresh = await makeNotice(service, admin);
-    assert.equal((await service.request("POST", `/admin/people/${ALICE}/block`, { token: admin })).status, 200);
+    assert.equal((await service.request("POST", `/admin/people/${ALICE}/block`, { headers: { cookie: await adminCookie(service) } })).status, 200);
     assert.equal((await claim(service, fresh.token)).status, 403);
-    const person = (await (await service.request("GET", `/admin/people/${ALICE}`, { token: admin })).json()) as Record<string, any>;
+    const person = (await (await service.request("GET", `/admin/people/${ALICE}`, { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.equal((person.tokenGrants as Array<{ id: string }>).filter((grant) => grant.id.startsWith("claim:")).length, 0);
   });
 
@@ -284,9 +287,9 @@ describe("the claim page's API", () => {
 
   it("needs an admin for the admin routes, and checks the body", async () => {
     const { service, admin, alice } = await world();
-    assert.equal((await service.request("POST", "/admin/notice", { token: alice, body: { githubId: ALICE, text: "x", expiresAt: service.clock.now + DAY } })).status, 403);
-    assert.equal((await service.request("POST", "/admin/notice", { token: admin, body: { githubId: ALICE, text: "x" } })).status, 400);
-    assert.equal((await service.request("POST", "/admin/notice", { token: admin, body: { githubId: 999, text: "x", expiresAt: service.clock.now + DAY } })).status, 404);
+    assert.equal((await service.request("POST", "/admin/notice", { token: alice, body: { githubId: ALICE, text: "x", expiresAt: service.clock.now + DAY } })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    assert.equal((await service.request("POST", "/admin/notice", { headers: { cookie: await adminCookie(service) }, body: { githubId: ALICE, text: "x" } })).status, 400);
+    assert.equal((await service.request("POST", "/admin/notice", { headers: { cookie: await adminCookie(service) }, body: { githubId: 999, text: "x", expiresAt: service.clock.now + DAY } })).status, 404);
   });
 });
 

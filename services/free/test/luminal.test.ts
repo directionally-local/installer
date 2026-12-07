@@ -1,13 +1,16 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createInvite, createService, luminalUsage, MODEL, usage, type Service } from "./harness.js";
 import { costAtPrices, type Usage } from "../src/quota.js";
 import { creditAlert, crossed } from "../src/alerts.js";
 import { readFreeConfig } from "../src/config.js";
 import { harnessKeyExpiredMessage } from "../src/messages.js";
 import { creditForecast, shouldQueue } from "../src/queue.js";
 import { hasContent } from "../src/sse.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 const KEY = "lum-test-key";
 const LUMINAL_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
@@ -27,7 +30,7 @@ let ips = 0;
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; adminToken: string }> {
   const service = await createService({ LUMINAL_API_KEY: KEY, ALERT_WEBHOOK_URL: HOOK, ...vars });
   const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
+  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
   return { service, token, adminToken };
 }
 
@@ -102,21 +105,21 @@ describe("upstream selection", () => {
     assert.equal(rows(service)[0]!.upstream, "openrouter");
 
     const { service: withKey, adminToken } = await member();
-    const config = await (await withKey.request("GET", "/admin/config", { token: adminToken })).text();
+    const config = await (await withKey.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).text();
     assert.doesNotMatch(config, new RegExp(KEY));
   });
 
   it("switches to OpenRouter by the admin setting or PRIMARY_UPSTREAM, and back", async () => {
     const { service, token, adminToken } = await member();
-    const set = await service.request("POST", "/admin/config", { token: adminToken, body: { primaryUpstream: "openrouter" } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { primaryUpstream: "openrouter" } });
     assert.equal(set.status, 200);
     assert.equal((await chat(service, token)).status, 200);
     assert.equal(service.calls.openRouter.length, 1);
     assert.equal(service.calls.luminal.length, 0);
-    await service.request("POST", "/admin/config", { token: adminToken, body: { primaryUpstream: null } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { primaryUpstream: null } });
     assert.equal((await chat(service, token)).status, 200);
     assert.equal(service.calls.luminal.length, 1);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { primaryUpstream: "groq" } })).status, 400);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { primaryUpstream: "groq" } })).status, 400);
 
     const env = await member({ PRIMARY_UPSTREAM: "openrouter" });
     assert.equal((await chat(env.service, env.token)).status, 200);
@@ -250,7 +253,7 @@ describe("Luminal credit", () => {
     const me = (await (await service.request("GET", "/v1/me", { token })).json()) as { allowance: { spentUsdThisWeek: number }; budgets: { deepseek: { spentUsd: number } } };
     assert.ok(Math.abs(me.budgets.deepseek.spentUsd - BIG_EQUIVALENT) < 1e-6, "DeepSeek's own budget");
     assert.equal(me.allowance.spentUsdThisWeek, 0, "not GPT-6's");
-    const spend = (await (await service.request("GET", "/admin/spend", { token: adminToken })).json()) as Record<string, any>;
+    const spend = (await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.equal(spend.spentUsd, 0, "no cash");
     assert.ok(Math.abs(spend.luminalCredit.usedUsd - BIG_CREDIT) < 1e-6);
     assert.equal(spend.luminalCredit.balanceUsd, 2000);
@@ -311,11 +314,11 @@ describe("Luminal credit", () => {
     assert.equal(texts.filter((text) => text.includes("Luminal credit used up") || text.includes("upstream_credit_exhausted")).length, 1, "one pause alert");
     assert.equal(texts.filter((text) => text.includes("100%")).length, 1);
 
-    await service.request("POST", "/admin/config", { token: adminToken, body: { luminalCreditUsd: 1 } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { luminalCreditUsd: 1 } });
     assert.equal((await chat(service, token)).status, 200);
 
     // The admin can also move to OpenRouter while the credit is out.
-    await service.request("POST", "/admin/config", { token: adminToken, body: { luminalCreditUsd: 0.1, primaryUpstream: "openrouter" } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { luminalCreditUsd: 0.1, primaryUpstream: "openrouter" } });
     assert.equal((await chat(service, token)).status, 200);
     assert.equal(service.calls.openRouter.length, 1);
   });
@@ -344,18 +347,18 @@ describe("global caps and the queue with Luminal", () => {
     const refused = await chat(service, token);
     assert.equal(refused.status, 503);
     assert.equal((await errorOf(refused)).code, "global_weekly_budget_reached");
-    let spend = (await (await service.request("GET", "/admin/spend", { token: adminToken })).json()) as Record<string, any>;
+    let spend = (await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.ok(Math.abs(spend.capWeekUsd - 2 * BIG_CREDIT) < 1e-6, String(spend.capWeekUsd));
     assert.equal(spend.spentUsd, 0, "spentUsd stays OpenRouter cash");
 
     // OpenRouter cash adds to the same caps: the all-time one is passed with it.
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { primaryUpstream: "openrouter", globalWeeklyUsdCap: "none" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { primaryUpstream: "openrouter", globalWeeklyUsdCap: "none" } })).status, 200);
     service.setOpenRouter(() => completion(usage(10, 10, 0, 0.25)));
     assert.equal((await chat(service, token)).status, 200);
     const stopped = await chat(service, token);
     assert.equal(stopped.status, 503);
     assert.equal((await errorOf(stopped)).code, "global_total_budget_reached");
-    spend = (await (await service.request("GET", "/admin/spend", { token: adminToken })).json()) as Record<string, any>;
+    spend = (await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.equal(spend.spentUsd, 0.25);
     assert.ok(Math.abs(spend.capTotalUsd - (2 * BIG_CREDIT + 0.25)) < 1e-6, String(spend.capTotalUsd));
   });
@@ -417,7 +420,7 @@ describe("upstream telemetry, dashboard and alerts", () => {
       return new Response("busy", { status: 429 });
     });
     await chat(service, token);
-    await service.request("POST", "/admin/config", { token: adminToken, body: { primaryUpstream: "openrouter" } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { primaryUpstream: "openrouter" } });
     service.setOpenRouter(() => completion(usage(100, 10, 0, 0.01)));
     await chat(service, token);
 
@@ -425,7 +428,7 @@ describe("upstream telemetry, dashboard and alerts", () => {
     assert.equal(timing.ttfb_ms, 1000);
     assert.equal(timing.ttft_ms, 1000);
 
-    const csv = await (await service.request("GET", "/admin/dashboard/upstreams.csv", { token: adminToken })).text();
+    const csv = await (await service.request("GET", "/admin/dashboard/upstreams.csv", { headers: { cookie: await adminCookie(service) } })).text();
     const lines = csv.trim().split("\r\n").map((line) => line.split(","));
     const header = lines[0]!;
     const luminalToday = Object.fromEntries(header.map((name, index) => [name, lines.find((line) => line[0] === "today" && line[1] === "luminal")![index]]));

@@ -1,12 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, luminalUsage, MODEL, openRelayCompletion, openRelayStream, openRelayUsage, sse, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, luminalUsage, MODEL, openRelayCompletion, openRelayStream, openRelayUsage, sse, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { modelById, upstreamsOf } from "../src/models.js";
 import { PROBE_CRON, PROBE_MAX_TOKENS, PROBE_PROMPT } from "../src/probes.js";
 import { approxTokens, openRelayCharge, providerSettings, registryBlock } from "../src/providers.js";
 import { signatureHeader } from "../src/stripe.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Open Relay (providers.ts), GLM 5.3 Flash's backup upstream (after Liquid Inference; see
@@ -114,7 +117,7 @@ describe("Open Relay: routing", () => {
     const paused = await errorOf(await chat(service, token, GLM_FLASH));
     assert.deepEqual({ code: paused.code, reason: paused.reason, alternative: paused.alternative }, { code: "provider_limit", reason: "paused", alternative: MODEL });
     assert.equal(service.calls.openrelay.length, 0);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.openrelay": "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.openrelay": "on" } })).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal(service.calls.openrelay.length, 1);
   });
@@ -142,7 +145,7 @@ describe("Open Relay: routing", () => {
     assert.equal(row.credit_usd, 0.000023355);
     // The person's open-models allowance: GLM 5.3 Flash's list price.
     assert.ok(Math.abs(row.cost_usd - (100 * 0.15 + 10 * 0.5) / 1e6) < 1e-12);
-    const view = (await (await service.request("GET", "/v1/admin/providers", { token: (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token })).json()) as { providers: Array<Record<string, any>> };
+    const view = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: await adminCookie(service) } })).json()) as { providers: Array<Record<string, any>> };
     assert.equal(view.providers.find((provider) => provider.id === "openrelay")!.usedUsd, 0.000023);
   });
 
@@ -239,7 +242,7 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal((await chat(service, admin, GLM_FLASH)).status, 200);
     // The refusal is counted with the provider limits.
-    const metrics = (await (await service.request("GET", "/admin/metrics", { token: admin })).json()) as { refusals: Array<{ reason: string; client: string; count: number }> };
+    const metrics = (await (await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { refusals: Array<{ reason: string; client: string; count: number }> };
     assert.ok(metrics.refusals.some((row) => row.reason === "provider_limit:person_cap" && row.client === "autopilot" && row.count === 1), JSON.stringify(metrics.refusals));
   });
 
@@ -291,7 +294,7 @@ describe("Open Relay: past a limit, DeepSeek", () => {
   it("a pause is not a fallback: another agent gets the 402 too", async () => {
     const { service, token, admin } = await member(ON);
     const key = await opencodeKey(service, token);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.openrelay": "paused" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.openrelay": "paused" } })).status, 200);
     const refused = await chat(service, key, GLM_FLASH);
     assert.equal(refused.status, 402);
     assert.equal((await errorOf(refused)).reason, "paused");
@@ -343,8 +346,7 @@ describe("Open Relay: speed probes", () => {
     assert.deepEqual({ ...row }, { provider: "openrelay", ok: 1, cost_usd: 0.0000117 });
     assert.equal((db(service).prepare("SELECT COUNT(*) AS n FROM requests").get() as { n: number }).n, 0);
     // Signed in again: the clock moved past the first token.
-    const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const view = (await (await service.request("GET", "/v1/admin/providers", { token: owner })).json()) as { providers: Array<Record<string, any>> };
+    const view = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: await adminCookie(service) } })).json()) as { providers: Array<Record<string, any>> };
     const openrelay = view.providers.find((provider) => provider.id === "openrelay")!;
     assert.deepEqual({ balance: openrelay.balanceUsd, used: openrelay.usedUsd, status: openrelay.status, weekly: openrelay.weeklyBudgetUsd }, { balance: 200, used: 0.000012, status: "on", weekly: 25 });
   });

@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
 import { forHarness, gptLimitMessage } from "../src/messages.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * OpenCode through `dl opencode`: a harness key for "opencode" on the chat completions endpoint
@@ -14,7 +17,7 @@ const BOTH = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", DE
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", ...BOTH, ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const tokens = await service.signIn({ id: 100, login: "alice" });
   return { service, admin, token: tokens.access_token };
 }
@@ -107,7 +110,7 @@ describe("OpenCode harness keys", () => {
   it("are refused while the kill switch is off, at minting and on requests, with nothing sent upstream", async () => {
     const { service, admin, token } = await world();
     const { key } = await mint(service, token);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { allowOtherHarnesses: false } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { allowOtherHarnesses: false } })).status, 200);
     const refused = await chat(service, key);
     assert.equal(refused.status, 403);
     const error = await apiError(refused);
@@ -170,7 +173,7 @@ describe("OpenCode's share and refusals", () => {
     const { key } = await mint(service, token);
     service.setLuminal(() => completion(luminalUsage(100, 10)));
     await chat(service, key, { model: MODEL });
-    const people = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<{ githubId: number; otherHarnessThisWeek: { requests: number } }> };
+    const people = (await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<{ githubId: number; otherHarnessThisWeek: { requests: number } }> };
     assert.equal(people.people.find((person) => person.githubId === 100)!.otherHarnessThisWeek.requests, 1);
   });
 });

@@ -1,8 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, errorCode, MODEL, startBrowserFlow, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, errorCode, MODEL, startBrowserFlow, type GitHubUserFixture, type Service } from "./harness.js";
 import { basicLine, belowBarLine, limitLine, starterLine } from "../src/admission.js";
 import { adminCookie, tools } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * The levels below the public bar: basic (an older account outside a creation batch: every model
@@ -31,7 +33,7 @@ const body = (model = MODEL) => ({ model, messages: [{ role: "user", content: "h
 
 async function open(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
   const service = await createService({ ...BAR, ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
@@ -92,7 +94,7 @@ describe("the basic level", () => {
     await service.signIn(belowBar(101, day, { followers: 11, outsideCommits: 1, social: 30 }));
     for (let id = 400; id < 415; id++) await service.signIn(belowBar(id, OLD));
     await service.signIn(belowBar(102, OLD));
-    const people = ((await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> }).people;
+    const people = ((await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> }).people;
     const level = (id: number) => people.find((row) => row.githubId === id)?.level;
     assert.equal(level(100), "starter");
     assert.equal(level(101), "starter", "old enough for basic, but in a creation batch, followers or not");
@@ -114,9 +116,9 @@ describe("the basic level", () => {
   it("is served as Starter when the setting goes to 0 after sign-up, and as basic again when it comes back", async () => {
     const { service, admin } = await open();
     const { access_token: token } = await service.signIn(belowBar(100, OLD));
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { basicWeeklyTokens: 0 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { basicWeeklyTokens: 0 } })).status, 200);
     assert.equal(await errorCode(await chat(service, token)), "below_bar");
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { basicWeeklyTokens: null } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { basicWeeklyTokens: null } })).status, 200);
     assert.equal((await chat(service, token)).status, 200);
   });
 
@@ -124,9 +126,9 @@ describe("the basic level", () => {
     const { service, admin } = await open({ BASIC_WEEKLY_TOKENS: "100" });
     const { access_token: token } = await service.signIn(belowBar(100, OLD));
     // GPT-6's tokens are too few for a request, and DeepSeek's dollars are spent.
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { deepseekSpentUsdThisWeek: 8 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { deepseekSpentUsdThisWeek: 8 } });
     // With Pro not offered, the plain line; with it offered, dl Pro's prompt (below).
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { proOffered: false } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { proOffered: false } })).status, 200);
     const response = await chat(service, token, "gpt-6-luna");
     assert.equal(response.status, 402);
     const error = ((await response.json()) as { error: Record<string, any> }).error;
@@ -139,7 +141,7 @@ describe("the basic level", () => {
     assert.doesNotMatch(error.message, HIDDEN);
     assert.doesNotMatch(error.message, LEVEL_NAMES);
     assert.equal(error.proPrompt, undefined);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { proOffered: null } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { proOffered: null } })).status, 200);
     const offered = ((await (await chat(service, token, "gpt-6-luna")).json()) as { error: Record<string, any> }).error;
     assert.equal(offered.code, "basic_limit");
     assert.equal(offered.request, "/v1/access-request");
@@ -164,11 +166,11 @@ describe("the basic level", () => {
     const { service, admin } = await open({ BASIC_WEEKLY_TOKENS: "0" });
     await service.signIn(belowBar(100, OLD));
     await service.signIn({ id: 101, login: "dev", createdAt: OLD, publicRepos: 0, contributions: 250, activeWeeks: 30 });
-    assert.equal((await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "starter" } })).status, 200);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { basicWeeklyTokens: 10_000_000 } })).status, 200);
-    const outcome = (await (await service.request("POST", "/v1/admin/recheck-below-bar", { token: admin })).json()) as Record<string, number>;
+    assert.equal((await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "starter" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { basicWeeklyTokens: 10_000_000 } })).status, 200);
+    const outcome = (await (await service.request("POST", "/v1/admin/recheck-below-bar", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, number>;
     assert.deepEqual(outcome, { checked: 0, raised: 0, flagged: 0, starter: 0 });
-    const people = ((await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> }).people;
+    const people = ((await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> }).people;
     assert.equal(people.find((row) => row.githubId === 100)?.level, "starter");
     assert.equal(people.find((row) => row.githubId === 100)?.levelReason, "admin");
     assert.equal(people.find((row) => row.githubId === 101)?.level, "full");
@@ -179,12 +181,12 @@ describe("the basic level", () => {
     await service.signIn(belowBar(100, OLD));
     await service.signIn(belowBar(102, YOUNG));
     await service.signIn({ id: 101, login: "dev", createdAt: OLD, publicRepos: 0, contributions: 3 });
-    for (const id of [100, 102]) assert.equal((await service.request("POST", `/admin/people/${id}/level`, { token: admin, body: { level: "starter" } })).status, 200);
-    assert.equal((await service.request("POST", "/admin/people/101/level", { token: admin, body: { level: "full" } })).status, 200);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { basicWeeklyTokens: 10_000_000 } })).status, 200);
-    const outcome = (await (await service.request("POST", "/v1/admin/recheck-below-bar", { token: admin, body: { includeAdminStarters: true } })).json()) as Record<string, number>;
+    for (const id of [100, 102]) assert.equal((await service.request("POST", `/admin/people/${id}/level`, { headers: { cookie: await adminCookie(service) }, body: { level: "starter" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/101/level", { headers: { cookie: await adminCookie(service) }, body: { level: "full" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { basicWeeklyTokens: 10_000_000 } })).status, 200);
+    const outcome = (await (await service.request("POST", "/v1/admin/recheck-below-bar", { headers: { cookie: await adminCookie(service) }, body: { includeAdminStarters: true } })).json()) as Record<string, number>;
     assert.equal(outcome.raised, 1);
-    const people = ((await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> }).people;
+    const people = ((await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> }).people;
     const row = (id: number) => people.find((person) => person.githubId === id)!;
     assert.equal(row(100).level, "basic");
     assert.equal(row(100).levelReason, null, "back to the automatic rules");
@@ -209,7 +211,7 @@ describe("the Starter allowance", () => {
     // The token cap: the next week's allowance is too small for a request.
     const small = await open({ STARTER_WEEKLY_TOKENS: "100", BASIC_WEEKLY_TOKENS: "0" });
     const { access_token: other } = await small.service.signIn(belowBar(101, YOUNG));
-    await small.service.request("POST", "/admin/people/101/grant", { token: small.admin, body: { deepseekSpentUsdThisWeek: 8 } });
+    await small.service.request("POST", "/admin/people/101/grant", { headers: { cookie: await adminCookie(small.service) }, body: { deepseekSpentUsdThisWeek: 8 } });
     const refused = await chat(small.service, other, "gpt-6-luna");
     assert.equal(refused.status, 402);
     const error = ((await refused.json()) as { error: Record<string, any> }).error;
@@ -235,7 +237,7 @@ describe("the Starter allowance", () => {
     // DeepSeek's tokens too few for a request, its dollars untouched: the refusal says it was the token limit.
     const small = await open({ STARTER_WEEKLY_TOKENS: "100", BASIC_WEEKLY_TOKENS: "0" });
     const { access_token: other } = await small.service.signIn(belowBar(101, YOUNG));
-    await small.service.request("POST", "/admin/config", { token: small.admin, body: { proOffered: false } });
+    await small.service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(small.service) }, body: { proOffered: false } });
     const refused = await chat(small.service, other, "deepseek/deepseek-v4.1-flash-1017");
     assert.equal(refused.status, 402);
     const error = ((await refused.json()) as { error: Record<string, any> }).error;
@@ -290,15 +292,15 @@ describe("re-check below-bar accounts", () => {
     await batch(service, day); // 300..314: old enough for basic, mostly not flagged when they signed up
     await service.signIn(belowBar(102, day)); // flagged
     await service.signIn(belowBar(103, OLD)); // blocked: left alone
-    assert.equal((await service.request("POST", "/admin/people/103/block", { token: admin })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/103/block", { headers: { cookie: await adminCookie(service) } })).status, 200);
 
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { basicWeeklyTokens: 10_000_000 } })).status, 200);
-    const response = await service.request("POST", "/v1/admin/recheck-below-bar", { token: admin });
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { basicWeeklyTokens: 10_000_000 } })).status, 200);
+    const response = await service.request("POST", "/v1/admin/recheck-below-bar", { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200);
     const outcome = (await response.json()) as Record<string, number>;
     // 100, 101, 102 and the fifteen batch accounts; 103 is blocked. Everyone in the batch window is flagged now.
     assert.deepEqual(outcome, { checked: 18, raised: 1, flagged: 16, starter: 1 });
-    const people = ((await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> }).people;
+    const people = ((await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> }).people;
     const level = (id: number) => people.find((row) => row.githubId === id)?.level;
     assert.equal(level(100), "basic");
     assert.equal(level(101), "starter");
@@ -306,7 +308,7 @@ describe("re-check below-bar accounts", () => {
     assert.equal(level(103), "starter");
     assert.equal(people.find((row) => row.githubId === 103)?.status, "blocked");
     // Running it again changes nothing.
-    const again = (await (await service.request("POST", "/v1/admin/recheck-below-bar", { token: admin })).json()) as Record<string, number>;
+    const again = (await (await service.request("POST", "/v1/admin/recheck-below-bar", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, number>;
     assert.equal(again.raised, 0);
   });
 
@@ -316,9 +318,9 @@ describe("re-check below-bar accounts", () => {
     const created = new Date(service.clock.now - 350 * DAY).toISOString();
     await service.signIn(belowBar(100, created));
     service.clock.now += 20 * DAY;
-    const fresh = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("POST", "/admin/config", { token: fresh, body: { basicWeeklyTokens: 10_000_000 } })).status, 200);
-    const outcome = (await (await service.request("POST", "/v1/admin/recheck-below-bar", { token: fresh })).json()) as Record<string, number>;
+    const fresh = await adminCookie(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: fresh }, body: { basicWeeklyTokens: 10_000_000 } })).status, 200);
+    const outcome = (await (await service.request("POST", "/v1/admin/recheck-below-bar", { headers: { cookie: fresh } })).json()) as Record<string, number>;
     assert.equal(outcome.raised, 1);
     assert.ok(admin);
   });
@@ -329,8 +331,8 @@ describe("re-check below-bar accounts", () => {
     const cookie = await adminCookie(service);
     const page = await (await service.request("GET", "/admin?view=tools", { headers: { cookie } })).text();
     assert.match(page, /<button class="btn primary" type="submit">Re-check below-bar accounts<\/button>/);
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    await service.request("POST", "/admin/config", { token: admin, body: { basicWeeklyTokens: 10_000_000 } });
+    const admin = await adminCookie(service);
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { basicWeeklyTokens: 10_000_000 } });
     const { html } = await tools(service, cookie, { tool: "recheck" });
     assert.match(html, /<dt>Checked<\/dt><dd>1<\/dd><\/div><div><dt>Raised to Basic<\/dt><dd>1<\/dd>/);
   });

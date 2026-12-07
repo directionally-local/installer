@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, webhook, type SessionResponse } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * POST /admin/people/:githubId/reset (app.ts deletePerson with `reset`): Stripe first (cancel,
@@ -79,7 +80,8 @@ const GH = { id: 5005, login: "octo", email: "octo@example.com" };
 async function world() {
   const service = await createService({ ...PAID_VARS }, { userEmail: true });
   const stripe = new ResetStripe(service);
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  await service.signIn({ id: ADMIN_ID, login: "owner" });
+  const admin = await adminCookie(service);
   return { service, stripe, admin };
 }
 
@@ -111,7 +113,7 @@ async function paidGithubPerson(service: Service, stripe: ResetStripe) {
   return { session, account, token: body.token, key };
 }
 
-const reset = (service: Service, token: string, githubId: number, body: unknown) => service.request("POST", `/admin/people/${githubId}/reset`, { token, body });
+const reset = (service: Service, cookie: string, githubId: number, body: unknown) => service.request("POST", `/admin/people/${githubId}/reset`, { headers: { cookie }, body });
 const db = (service: Service): Db => (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: Db } }).state.db;
 const count = (database: Db, query: string, ...args: unknown[]) => Number(database.prepare(query).get(...args)!.n);
 
@@ -144,7 +146,7 @@ describe("POST /admin/people/:githubId/reset", () => {
     assert.equal((await service.request("POST", "/web/billing/refund-request", { token, body: { reason: "demo" } })).status, 200);
 
     // The plain delete still refuses a paying person.
-    assert.equal(await errorCode(await service.request("POST", `/admin/people/${GH.id}/delete`, { token: admin, body: { confirmLogin: GH.login } })), "active_subscription");
+    assert.equal(await errorCode(await service.request("POST", `/admin/people/${GH.id}/delete`, { headers: { cookie: await adminCookie(service) }, body: { confirmLogin: GH.login } })), "active_subscription");
 
     const response = await reset(service, admin, GH.id, { confirmLogin: "@Octo" });
     assert.equal(response.status, 200, await response.clone().text());

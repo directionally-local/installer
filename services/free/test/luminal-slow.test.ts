@@ -22,10 +22,12 @@ const luminalEmails = (service: Service) => emails(service).filter((email) => em
 
 async function setup(vars: Record<string, string> = {}) {
   const service = await createService({ LUMINAL_API_KEY: "lum-test-key", PRIMARY_UPSTREAM: "luminal", ALERT_EMAIL_TO: "owner@example.com", LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS: "0.05", ...vars }, { email: true });
+  // `admin` is the owner's own sign-in token (the admin is counted in the alert's traffic); the
+  // dashboard session is for /admin.
   const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
   const people: string[] = [];
   // Three: sign-ups from one address are limited to three.
-  for (let id = 100; id < 103; id++) people.push((await service.signIn({ id, login: `person${id}` }, { invite: await createInvite(service, admin) })).access_token);
+  for (let id = 100; id < 103; id++) people.push((await service.signIn({ id, login: `person${id}` }, { invite: await createInvite(service) })).access_token);
   return { service, admin, people };
 }
 
@@ -58,8 +60,8 @@ async function adminCookie(service: Service): Promise<string> {
   const start = await service.request("GET", "/admin/signin");
   const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
   const oauth = start.headers.get("set-cookie")!.split(";")[0]!;
-  const done = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, { headers: { cookie: oauth } });
-  return done.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_admin="))!.split(";")[0]!;
+  const done = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, { headers: { cookie: oauth, origin: "null", "sec-fetch-site": "same-origin" } });
+  return done.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_admin="))!;
 }
 
 const csrfOf = (html: string) => /name="csrf" value="([0-9a-f]{64})"/.exec(html)![1]!;
@@ -147,7 +149,7 @@ describe("Luminal slowing people down", () => {
     for (let index = 0; index < 3; index++) await chat(service, people[index]!);
     assert.equal(slowEmails(service).length, 1, "three people hit");
     // The owner switches to OpenRouter: Luminal gets nothing from here on.
-    const config = await service.request("POST", "/admin/config", { token: admin, body: { primaryUpstream: "openrouter" } });
+    const config = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { primaryUpstream: "openrouter" } });
     assert.equal(config.status, 200);
     service.clock.now += 20 * MINUTE;
     await chat(service, people[0]!);
@@ -246,9 +248,9 @@ describe("who serves, in the slow-down emails", () => {
       { LUMINAL_API_KEY: "lum-e2e-key", OPENAI_API_KEY: "oa-e2e-key", PRIMARY_UPSTREAM: "openai", ALERT_EMAIL_TO: "owner@example.com" },
       { email: true },
     );
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(service);
     const people: string[] = [];
-    for (let id = 200; id < 203; id++) people.push((await service.signIn({ id, login: `person${id}` }, { invite: await createInvite(service, admin) })).access_token);
+    for (let id = 200; id < 203; id++) people.push((await service.signIn({ id, login: `person${id}` }, { invite: await createInvite(service) })).access_token);
     service.setLuminal(busy);
     for (const token of people) await chat(service, token);
     const sent = slowEmails(service);
@@ -275,7 +277,7 @@ describe("switching upstream from /admin", () => {
     const member = await service.request("POST", "/admin/dashboard/upstream", { token: people[0]!, headers: { origin: "https://free.test" }, form: { upstream: "openrouter", csrf } });
     assert.equal(member.status, 401, "a bearer token isn't a dashboard session");
     assert.equal((await post({ upstream: "elsewhere", csrf })).status, 400);
-    const config = async () => (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { effective: { primaryUpstream: string }; log: Array<Record<string, unknown>> };
+    const config = async () => (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { effective: { primaryUpstream: string }; log: Array<Record<string, unknown>> };
     assert.equal((await config()).effective.primaryUpstream, "luminal", "nothing changed yet");
 
     const done = await post({ upstream: "openrouter", csrf });

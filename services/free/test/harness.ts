@@ -673,7 +673,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     return (await response.json()) as Tokens;
   };
 
-  return {
+  const service: Service = {
     env: envRef.env,
     clock,
     background,
@@ -733,6 +733,8 @@ export async function createService(vars: Record<string, string> = {}, options: 
     account: (githubId) => namespaces.ACCOUNT.getByName(`gh:${githubId}`),
     namespaces: namespaces as never,
   };
+  requestsOf.set(request, service);
+  return service;
 }
 
 /**
@@ -753,6 +755,9 @@ export async function startBrowserFlow(
     headers: { cookie },
   });
   let page = await callback.text();
+  // ENG-410: the person sees the consent page after GitHub and approves the terminal before
+  // anything else happens (the details step stays after it, for its callers).
+  if (consentTicket(page)) page = (await approveTerminal(request, page, "approve", cookie)).page;
   let status = callback.status;
   if (!options.stopAtDetails && page.includes('action="/device/details"')) {
     const done = await submitDetails(request, page, options);
@@ -777,13 +782,111 @@ export async function submitDetails(
   return { page: await response.text(), status: response.status };
 }
 
-export async function authorize(request: Service["request"], userCode: string): Promise<{ state: string; cookie: string; location: string }> {
-  const response = await request("GET", `/device/authorize?user_code=${userCode}`);
+/**
+ * The confirm page's own form (ENG-410): GET /device for the code sets the browser's confirm
+ * cookie, then POST /device/authorize from this origin spends it and answers with the GitHub
+ * redirect. A fresh browser by default: the confirm cookie it sets is what the POST spends.
+ */
+export async function authorize(request: Service["request"], userCode: string): Promise<{ state: string; cookie: string; confirmCookie: string; location: string }> {
+  const page = await request("GET", `/device?user_code=${userCode}`);
+  if (page.status !== 200) throw new Error(`confirm page: ${page.status} ${await page.text()}`);
+  const confirmCookie = page.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_confirm="))?.split(";")[0];
+  if (!confirmCookie) throw new Error("confirm page: no confirm cookie");
+  return authorizeWith(request, userCode, confirmCookie);
+}
+
+/** POST /device/authorize with the given confirm cookie (the other browser's cookie fails it). */
+export async function authorizeWith(request: Service["request"], userCode: string, confirmCookie: string | undefined): Promise<{ state: string; cookie: string; confirmCookie: string; location: string }> {
+  const response = await request("POST", "/device/authorize", {
+    form: { user_code: userCode },
+    headers: { origin: "https://free.test", ...(confirmCookie ? { cookie: confirmCookie } : {}) },
+  });
   if (response.status !== 302) throw new Error(`authorize: ${response.status} ${await response.text()}`);
   const location = response.headers.get("location")!;
   const state = new URL(location).searchParams.get("state")!;
   const cookie = response.headers.get("set-cookie")!.split(";")[0]!;
-  return { state, cookie, location };
+  return { state, cookie, confirmCookie: confirmCookie ?? "", location };
+}
+
+/**
+ * A request's Cookie header from `key=value` pairs (each from a Set-Cookie), joined with "; ". A
+ * page made with `new Response` can carry several (an admin round trip's), so tests that present
+ * two cookies should use this rather than one string.
+ */
+export function cookieHeader(...pairs: Array<string | undefined>): string {
+  return pairs.filter((pair): pair is string => pair !== undefined && pair !== "").join("; ");
+}
+
+/** `?code=<user JSON>&state=`: the fake GitHub app's callback query. */
+export function ghCallbackQuery(user: GitHubUserFixture, state: string): string {
+  return `code=${encodeURIComponent(JSON.stringify(user))}&state=${encodeURIComponent(state)}`;
+}
+
+/**
+ * GET /device/callback for a finished GitHub sign-in, then, when the answer is the consent page
+ * (ENG-410: the CLI's device flow), "Approve this terminal", as the person would. A web sign-in
+ * (`/web/signin`) needs no consent: it is the server's own round trip. `stopAtConsent` returns
+ * the consent page as it is.
+ */
+export async function finishGitHub(
+  request: Service["request"],
+  user: GitHubUserFixture,
+  state: string,
+  oauthCookie: string,
+  options: { stopAtConsent?: boolean; ip?: string } = {},
+): Promise<{ page: string; status: number }> {
+  const callback = await request("GET", `/device/callback?${ghCallbackQuery(user, state)}`, { headers: { cookie: oauthCookie }, ...(options.ip ? { ip: options.ip } : {}) });
+  const page = await callback.text();
+  if (options.stopAtConsent || !consentTicket(page)) return { page, status: callback.status };
+  return approveTerminal(request, page, "approve", oauthCookie);
+}
+
+/** The consent page's ticket after GitHub, if the page is the consent step (ENG-410). */
+export function consentTicket(page: string): string | undefined {
+  return /action="\/device\/consent"/.test(page) ? /name="ticket" value="([^"]+)"/.exec(page)![1]! : undefined;
+}
+
+/** Presses "Approve this terminal" on the consent page (or "Not me / cancel"), as that browser. */
+export async function approveTerminal(request: Service["request"], page: string, decision: "approve" | "cancel" = "approve", oauthCookie?: string): Promise<{ page: string; status: number }> {
+  const ticket = consentTicket(page);
+  if (!ticket) throw new Error(`not a consent page: ${page}`);
+  const response = await request("POST", "/device/consent", { form: { ticket, decision }, headers: { origin: "https://free.test", ...(oauthCookie ? { cookie: oauthCookie } : {}) } });
+  return { page: await response.text(), status: response.status };
+}
+
+/** The admin dashboard's browser sign-in: GET /admin/signin → GitHub (fake) → the `__Host-dl_admin` cookie. */
+export async function adminSignIn(request: Service["request"], user: GitHubUserFixture = { id: ADMIN_ID, login: "owner" }): Promise<string> {
+  // One sign-in per fixture service: tests may ask for the session again after the clock moved,
+  // but a burst of sign-ins would meet the per-network limit (LIMITS.adminSignInIp) that a real
+  // dashboard never sees. From a fresh 10.250 network, so a test's own sign-in limit is its own.
+  const service = requestsOf.get(request);
+  if (service) {
+    // A session lasts an hour (ADMIN_SESSION_TTL_S): the cached one until it would expire, then a
+    // new sign-in (tests that move the clock past it get a fresh session, not a refusal).
+    const cached = adminSessions.get(service);
+    if (cached && service.clock.now < cached.expiresAt - 60_000) return cached.cookie;
+    const made = await freshAdminSignIn(request, service, user);
+    adminSessions.set(service, { cookie: made, expiresAt: service.clock.now + 3_600_000 });
+    return made;
+  }
+  return freshAdminSignIn(request, undefined, user);
+}
+
+/** Each fixture's request function back to its Service, for the session cache above. */
+const requestsOf = new WeakMap<Service["request"], Service>();
+const adminSessions = new WeakMap<Service, { cookie: string; expiresAt: number }>();
+
+async function freshAdminSignIn(request: Service["request"], service: Service | undefined, user: GitHubUserFixture): Promise<string> {
+  const start = await request("GET", "/admin/signin", service ? { ip: "10.250.0.1" } : {});
+  if (start.status !== 302) throw new Error(`admin signin: ${start.status}`);
+  const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+  const oauthCookie = start.headers.get("set-cookie")!.split(";")[0]!;
+  // GitHub's redirect carries no Origin; sameOrigin accepts `Origin: null` with the same-site
+  // Fetch Metadata signal the browser sends for the navigate.
+  const callback = await request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify(user))}&state=${encodeURIComponent(state)}`, { headers: { cookie: oauthCookie, origin: "null", "sec-fetch-site": "same-origin" }, ...(service ? { ip: "10.250.0.1" } : {}) });
+  const cookie = callback.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_admin="))?.split(";")[0];
+  if (!cookie) throw new Error(`admin signin: no admin cookie (${callback.status})`);
+  return cookie;
 }
 
 export async function errorCode(response: Response): Promise<string> {
@@ -800,10 +903,11 @@ export function allowServerKeys(service: Service, githubId: number): void {
   service.account(githubId).plan = async () => "pro";
 }
 
-/** An invite code from the admin API, signing the admin in first if needed. */
+/** An invite code from the admin API, signing the admin in through the dashboard first (ENG-410: a session, never a device token). */
 export async function createInvite(service: Service, adminToken?: string): Promise<string> {
-  const token = adminToken ?? (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const response = await service.request("POST", "/admin/invites", { token, body: { count: 1 } });
+  // An admin session cookie; a leftover device-flow access token argument is ignored.
+  const cookie = (adminToken ?? "").startsWith("__Host-dl_admin=") ? adminToken! : await adminSignIn(service.request);
+  const response = await service.request("POST", "/admin/invites", { headers: { cookie }, body: { count: 1 } });
   const body = (await response.json()) as { invites: Array<{ code: string }> };
   return body.invites[0]!.code;
 }

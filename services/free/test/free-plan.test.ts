@@ -6,6 +6,7 @@ import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { capacityFull, freeCapacityFullMessage, FREE_PLAN_DEFAULTS, FREE_PLAN_UPGRADE_URL, freePlanCountedLimit, freePlanLimitMessage, freePlanLine, freePlanWarning, oldEnough, plusLine, starterLine } from "../src/free-plan.js";
 import { renderUserEmail } from "../src/user-emails.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * dl.new's Free plan (free-plan.ts): no card, GitHub only, DeepSeek V4.1 Flash only, a weekly cap
@@ -38,7 +39,7 @@ async function admin(service: Service): Promise<string> {
 }
 
 async function setConfig(service: Service, body: Record<string, unknown>): Promise<void> {
-  const response = await service.request("POST", "/admin/config", { token: await admin(service), body });
+  const response = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body });
   assert.equal(response.status, 200, await response.clone().text());
 }
 
@@ -367,7 +368,7 @@ describe("the Free plan: switched on", () => {
     const before = await github(service, { id: 9041, login: "before", email: "before@example.com", createdAt: day }, "/trial", { trial: true });
     assert.equal(before.status, 200, await before.clone().text());
     const owner = await service.signIn({ id: ADMIN_ID, login: "owner" });
-    const invite = await createInvite(service, owner.access_token);
+    const invite = await createInvite(service);
     await service.signIn({ id: 9040, login: "peer", createdAt: day }, { invite });
     // Same age and allowlisted as "before", but a creation batch still refuses it.
     const batched = await github(service, { id: 9042, login: "batched", email: "batched@example.com", createdAt: day }, "/trial", { trial: true });
@@ -438,7 +439,7 @@ describe("the Free plan: the old free tier's accounts at freeEndsAt", () => {
     const blocked = (await service.signIn({ id: 9003, login: "blocked" })).access_token;
     await service.account(9004).applySubscription({ subscriptionId: "sub_9004", state: "active", periodEnd: ENDS + 60 * 86_400_000, eventAt: 1 });
     assert.equal(await service.account(9004).setPlanTier("starter"), true);
-    assert.equal((await service.request("POST", "/admin/people/9003/block", { token: await admin(service) })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/9003/block", { headers: { cookie: await adminCookie(service) } })).status, 200);
     // Past freeEndsAt: fresh access tokens (they expire).
     const at = async (now: number) => {
       service.clock.now = now;

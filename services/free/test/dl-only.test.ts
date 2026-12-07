@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, allowServerKeys, createInvite, createService, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, allowServerKeys, createInvite, createService, MODEL, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 const DL_ONLY = "Your dl sign-in works inside dl only. To use free tokens in another tool, make an API key for it: run dl api-key. Or use your own API key in that tool.";
 const HOUR = 3600_000;
@@ -9,7 +12,7 @@ const HOUR = 3600_000;
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; refreshToken: string; adminToken: string }> {
   const service = await createService({ DL_ONLY: "true", ...vars });
   const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const tokens = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) });
+  const tokens = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) });
   return { service, token: tokens.access_token, refreshToken: tokens.refresh_token, adminToken };
 }
 
@@ -46,7 +49,7 @@ describe("free tokens inside dl only", () => {
   it("is off by default: an account with no session events keeps getting free tokens", async () => {
     const service = await createService();
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
+    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
     assert.deepEqual(await chats(service, token, 25), Array(25).fill(200));
   });
 
@@ -139,10 +142,10 @@ describe("free tokens inside dl only", () => {
     const { service, token, adminToken } = await member();
     await chats(service, token, 20);
     assert.equal((await chat(service, token)).status, 403);
-    const off = await service.request("POST", "/admin/config", { token: adminToken, body: { dlOnly: false } });
+    const off = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { dlOnly: false } });
     assert.equal(off.status, 200);
     assert.equal((await chat(service, token)).status, 200);
-    await service.request("POST", "/admin/config", { token: adminToken, body: { dlOnly: null } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { dlOnly: null } });
     assert.equal((await errorOf(await chat(service, token))).code, "dl_only");
   });
 
@@ -159,7 +162,7 @@ describe("dl sessions for admins", () => {
     await sendEvent(service, token, "s-1");
     await sendEvent(service, token, "s-1", "turn.end");
     await sendEvent(service, token, "s-2");
-    const { people } = (await (await service.request("GET", "/v1/admin/people", { token: adminToken })).json()) as { people: Array<{ login: string; dlSessionsThisWeek: number }> };
+    const { people } = (await (await service.request("GET", "/v1/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<{ login: string; dlSessionsThisWeek: number }> };
     assert.equal(people.find((person) => person.login === "alice")?.dlSessionsThisWeek, 2);
     assert.equal(people.find((person) => person.login === "owner")?.dlSessionsThisWeek, 0);
 

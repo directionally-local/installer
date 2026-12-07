@@ -6,6 +6,7 @@ import { activePromoCoupon, PROMO_DEFAULTS, promoPrice, promoView, welcomePromoL
 import { checkoutPromo } from "../src/stripe.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * dl.new's launch offer (Black Friday 2026): 50% off the first month on the Standard plans (not
@@ -135,7 +136,7 @@ describe("the launch offer: plan cards", () => {
 
   it("stops showing it when the owner turns it off", async () => {
     const { service } = await world();
-    assert.equal((await service.request("POST", "/admin/config", { token: await admin(service), body: { promoCouponId: "none" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { promoCouponId: "none" } })).status, 200);
     assert.equal((await plans(service)).promo.active, false);
   });
 });
@@ -194,7 +195,7 @@ describe("the launch offer: Checkout", () => {
     assert.equal(offAlerts.length, 1);
     assert.match(offAlerts[0]!, /POST \/admin\/config \{"promoCouponId": "dlnew-bf-2026"\}/);
     const owner = await admin(service);
-    const settings = (await (await service.request("GET", "/admin/config", { token: owner })).json()) as any;
+    const settings = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(settings.effective.promoCouponId, null);
     // The page stops promising it, and the next Checkout doesn't ask Stripe again.
     assert.equal((await plans(service)).promo.active, false);
@@ -204,7 +205,7 @@ describe("the launch offer: Checkout", () => {
     assert.equal(service.calls.emails.filter((message) => message.raw.includes("launch offer turned off")).length, 1, "alerted once");
     // Back on once the coupon exists.
     stripe.coupons.set("dlnew-bf-2026", 50);
-    assert.equal((await service.request("POST", "/admin/config", { token: owner, body: { promoCouponId: "dlnew-bf-2026" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { promoCouponId: "dlnew-bf-2026" } })).status, 200);
     assert.equal((await plans(service)).promo.active, true);
     assert.equal((await checkoutForm(service, stripe, "plus")).get("discounts[0][coupon]"), "dlnew-bf-2026");
   });
@@ -227,7 +228,7 @@ describe("the launch offer: after paying", () => {
     // Sina's welcome copy (ENG-89) is the same for a discounted and a full-price first month.
     assert.doesNotMatch(welcomeTo(service, "bf@example.com"), /first month|renews/);
     const owner = await admin(service);
-    const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { token: owner })).json()) as any;
+    const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.deepEqual(claimed.checkouts[0].promo, { coupon: "dlnew-bf-2026", discountCents: 1000, percentOff: 50 });
     assert.equal(claimed.checkouts[0].amountCents, 1000);
   });
@@ -239,7 +240,7 @@ describe("the launch offer: after paying", () => {
     await emailSignIn(service, "full@example.com", session.id);
     await service.settle();
     assert.doesNotMatch(welcomeTo(service, "full@example.com"), /first month|renews/);
-    const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { token: await admin(service) })).json()) as any;
+    const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(claimed.checkouts[0].promo, null);
   });
 
@@ -249,7 +250,7 @@ describe("the launch offer: after paying", () => {
     service.clock.now = END + 3 * 3_600_000;
     await emailSignIn(service, "late@example.com", session.id);
     await service.settle();
-    const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { token: await admin(service) })).json()) as any;
+    const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.deepEqual(claimed.checkouts[0].promo, { coupon: "dlnew-bf-2026", discountCents: 350, percentOff: 50 });
   });
 
@@ -265,7 +266,7 @@ describe("the launch offer: after paying", () => {
     assert.ok(owner, alerts(service).join("\n---\n"));
     assert.ok(owner.includes("Amount: $30 USD (subtotal $60, discount $30, tax $0)"), owner);
     assert.ok(owner.includes("Discount: dlnew-bf-2026 (50% off)"), owner);
-    const unclaimed = (await (await service.request("GET", "/admin/paid/checkouts", { token: await admin(service) })).json()) as any;
+    const unclaimed = (await (await service.request("GET", "/admin/paid/checkouts", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.deepEqual(unclaimed.checkouts[0].promo, { coupon: "dlnew-bf-2026", discountCents: 3000, percentOff: 50 });
   });
 
@@ -273,7 +274,7 @@ describe("the launch offer: after paying", () => {
     const { service, stripe } = await world();
     const session = await buy(service, stripe, "plus", "ref@example.com");
     const signedIn = await emailSignIn(service, "ref@example.com", session.id);
-    const refund = await service.request("POST", "/admin/paid/refund", { token: await admin(service), body: { accountId: signedIn.account.accountId } });
+    const refund = await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId } });
     assert.equal(refund.status, 200, await refund.clone().text());
     const form = stripe.refunds[0]!;
     assert.equal(form.get("payment_intent"), `pi_for_${stripe.subscriptions.get(session.subscription!)!.latest_invoice}`);
@@ -308,13 +309,13 @@ describe("freeForever", () => {
     assert.equal(((await refused.json()) as any).error.code, "plan_required");
     // The admin sees it, on the list and on the person.
     const owner = await admin(service);
-    const people = (await (await service.request("GET", "/admin/people", { token: owner })).json()) as any;
+    const people = (await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     const byId = new Map(people.people.map((person: any) => [person.githubId, person]));
     assert.equal((byId.get(100) as any).freeForever, true);
     assert.equal((byId.get(200) as any).freeForever, false);
-    assert.equal(((await (await service.request("GET", "/admin/people/100", { token: owner })).json()) as any).freeForever, true);
+    assert.equal(((await (await service.request("GET", "/admin/people/100", { headers: { cookie: await adminCookie(service) } })).json()) as any).freeForever, true);
     // A runtime setting: the owner adds bob without a release.
-    assert.equal((await service.request("POST", "/admin/config", { token: owner, body: { freeForever: [100, 200] } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freeForever: [100, 200] } })).status, 200);
     assert.equal((await chat(service, bob)).status, 200);
   });
 
@@ -324,7 +325,7 @@ describe("freeForever", () => {
     const alice = (await service.signIn({ id: 100, login: "alice" })).access_token;
     service.clock.now = Date.UTC(2026, 11, 8) + 60_000;
     const owner = await admin(service);
-    assert.equal((await service.request("POST", "/admin/people/100/block", { token: owner })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/100/block", { headers: { cookie: await adminCookie(service) } })).status, 200);
     const refused = await chat(service, alice);
     assert.notEqual(refused.status, 200);
     assert.notEqual(((await refused.json()) as any).error?.code, "plan_required");

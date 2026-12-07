@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { emailBlocked, normalizeEmail } from "../src/email-guard.js";
 import { ADMIN_ID, createService, startBrowserFlow, submitDetails, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
 
 async function open(vars: Record<string, string> = {}): Promise<Service> {
   const service = await createService({ OPEN_ADMISSION: "true", ...vars });
@@ -41,8 +42,8 @@ describe("one free account per inbox", () => {
     assert.match((await signUp(service, 111, "farm+k9l555u@example.net")).page, /can.{0,6}t be used for the free tier/);
     assert.match((await signUp(service, 112, "gh.acct665@sub.catchall.example")).page, /can.{0,6}t be used for the free tier/);
     assert.match((await signUp(service, 113, "fine@example.net")).page, /signed in/, "a different inbox on the same public domain is fine");
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { blockedEmails: ["@another.example"] } })).status, 200);
+    const admin = await adminCookie(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { blockedEmails: ["@another.example"] } })).status, 200);
     assert.match((await signUp(service, 114, "x@another.example")).page, /can.{0,6}t be used for the free tier/);
   });
 

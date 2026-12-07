@@ -1,12 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { constants as sqliteConstants, type DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, MODEL, NOW, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, MODEL, NOW, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 import { ADMIN_HOME_COLUMNS, ADMIN_HOME_QUERY_TAG, realAllowance, type AdminHomeData, type LevelSettings } from "../src/admin-home-data.js";
 import { CSV_TABLES } from "../src/dashboard-page.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { readFreeConfig } from "../src/config.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * The admin home (GET /admin): the old Kimiflare Cloud admin dashboard's data in dl's model.
@@ -351,14 +353,14 @@ describe("home: the page", () => {
     assert.doesNotMatch(await signedOut.text(), /fullfay|Total Users/);
     const member = (await service.signIn({ id: 100, login: "fullfay" })).access_token;
     const refused = await service.request("GET", "/admin", { token: member });
-    assert.equal(refused.status, 403);
+    assert.equal(refused.status, 401, "ENG-410: a device-flow token is never an admin one");
     assert.doesNotMatch(await refused.text(), /Total Users/);
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const bearer = await service.request("GET", "/admin", { token: admin });
-    assert.equal(bearer.status, 200);
-    const html = await bearer.text();
+    const admin = await adminCookie(service);
+    const page = await service.request("GET", "/admin", { headers: { cookie: admin } });
+    assert.equal(page.status, 200);
+    const html = await page.text();
     assert.match(html, /Total Users/);
-    assert.doesNotMatch(html, /name="csrf"|Sign out/);
+    assert.match(html, /<form method="post" action="\/admin\/signout">/, "a signed-in session (ENG-410: the only admin way in) has the sign-out form");
   });
 
   it("reads only its own columns, every query tagged, and never the request log", async () => {
@@ -395,8 +397,8 @@ describe("home: the page", () => {
 describe("person detail allowance", () => {
   it("shows each person's own level allowance, not the default", async () => {
     const { service } = await scenario({ BASIC_WEEKLY_TOKENS: "10000000", BASIC_WEEKLY_USD_CAP: "3", STARTER_WEEKLY_TOKENS: "2000000", STARTER_WEEKLY_USD_CAP: "0.5" });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const detail = async (id: number) => (await (await service.request("GET", `/v1/admin/people/${id}`, { token: admin })).json()) as { level: string; allowance: { tokensPerWeek: number; usdPerWeek: number | null } };
+    const admin = await adminCookie(service);
+    const detail = async (id: number) => (await (await service.request("GET", `/v1/admin/people/${id}`, { headers: { cookie: await adminCookie(service) } })).json()) as { level: string; allowance: { tokensPerWeek: number; usdPerWeek: number | null } };
     const basic = await detail(101);
     assert.equal(basic.level, "basic");
     assert.equal(basic.allowance.tokensPerWeek, 10_000_000);
@@ -450,8 +452,8 @@ describe("accessRequestAlerts", () => {
     assert.equal(alerts(off).length, 0);
 
     const service = await createService(BAR);
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("POST", "/v1/admin/config", { token: admin, body: { accessRequestAlerts: "daily" } })).status, 200);
+    const admin = await adminCookie(service);
+    assert.equal((await service.request("POST", "/v1/admin/config", { headers: { cookie: await adminCookie(service) }, body: { accessRequestAlerts: "daily" } })).status, 200);
     await ask(service, 200);
     await ask(service, 201);
     assert.equal(alerts(service).length, 0);

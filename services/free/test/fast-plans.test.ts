@@ -7,6 +7,7 @@ import { readFreeConfig } from "../src/config.js";
 import { countedLimit, isFastPlan, isPaidPlan, isPlanOnSale, planLimitFor, planLimits, planName } from "../src/plans.js";
 import { decide } from "../src/plan-limits.js";
 import { PLANS, planOfPrice } from "../src/plan-prices.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * The Fast plans (ENG-274): $20/$60/$129 DeepSeek-only plans with a hard weekly real-token cap
@@ -25,7 +26,7 @@ const ip = () => `10.21.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", LUMINAL_API_KEY: "lum-test", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, admin, token };
 }

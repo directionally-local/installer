@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, MODEL } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, MODEL } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Retention counts only people who could use dl (they had free tokens at sign-up), and the
@@ -23,19 +26,19 @@ const YOUNG = "2026-06-01T00:00:00Z";
 describe("retention on people who could use dl", () => {
   it("leaves people refused free tokens out of the cohorts, and counts them in the sign-up funnel", async () => {
     const s = await createService(BAR);
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(s);
     await s.signIn({ id: 100, login: "dev", createdAt: OLD, publicRepos: 0, contributions: 250, activeWeeks: 30 }); // Full
     await s.signIn({ id: 101, login: "mid", createdAt: OLD, publicRepos: 0, contributions: 10 }); // basic
     const refused = (await s.signIn({ id: 102, login: "new1", createdAt: YOUNG, publicRepos: 0, contributions: 3 })).access_token; // Starter, no tokens
     await s.signIn({ id: 103, login: "new2", createdAt: YOUNG, publicRepos: 0, contributions: 3 }); // Starter, never opened dl
     // An admin's grant counts as having tokens.
     await s.signIn({ id: 104, login: "granted", createdAt: YOUNG, publicRepos: 0, contributions: 3 });
-    assert.equal((await s.request("POST", "/v1/admin/grant", { token: admin, body: { logins: ["granted"] } })).status, 200);
+    assert.equal((await s.request("POST", "/v1/admin/grant", { headers: { cookie: await adminCookie(s) }, body: { logins: ["granted"] } })).status, 200);
     // The refused one opens dl and is refused.
     const response = await s.request("POST", "/v1/chat/completions", { token: refused, body: { model: MODEL, messages: [{ role: "user", content: "hi" }] } });
     assert.equal(response.status, 403);
 
-    const metrics = (await (await s.request("GET", "/v1/admin/metrics", { token: admin })).json()) as { cohorts: Array<Record<string, any>>; signupFunnel: Array<Record<string, any>> };
+    const metrics = (await (await s.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(s) } })).json()) as { cohorts: Array<Record<string, any>>; signupFunnel: Array<Record<string, any>> };
     // 100 and 101 had tokens at sign-up; 104 got them later from an admin, but signed up without: refused at sign-up.
     assert.equal(metrics.cohorts.length, 1);
     assert.equal(metrics.cohorts[0]!.size, 2);
@@ -45,10 +48,10 @@ describe("retention on people who could use dl", () => {
   it("counts an admin's pre-grant as tokens at sign-up", async () => {
     const s = await createService(BAR);
     s.setGithubProfile((login) => Response.json({ login, id: 105, type: "User", email: null }));
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await s.request("POST", "/v1/admin/grant", { token: admin, body: { logins: ["pre"] } })).status, 200);
+    const admin = await adminCookie(s);
+    assert.equal((await s.request("POST", "/v1/admin/grant", { headers: { cookie: await adminCookie(s) }, body: { logins: ["pre"] } })).status, 200);
     await s.signIn({ id: 105, login: "pre", createdAt: YOUNG, publicRepos: 0, contributions: 3 });
-    const metrics = (await (await s.request("GET", "/v1/admin/metrics", { token: admin })).json()) as { signupFunnel: Array<Record<string, any>> };
+    const metrics = (await (await s.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(s) } })).json()) as { signupFunnel: Array<Record<string, any>> };
     assert.equal(metrics.signupFunnel[0]!.gotTokens, 1);
   });
 });

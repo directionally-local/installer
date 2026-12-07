@@ -1,11 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, MODEL, type Service } from "./harness.js";
 import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
 import { renderUserEmail, shortTokens } from "../src/user-emails.js";
 import { weeklyResetTokens, weeklyResetWindow } from "../src/user-email-send.js";
 import { PROBE_CRON } from "../src/probes.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
@@ -186,8 +189,8 @@ describe("weekly reset email: who gets it", () => {
     // The dry run agrees, and sends nothing.
     const before = s.calls.resend.length;
     db(s).prepare("DELETE FROM user_emails").run();
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const preview = await s.request("GET", "/admin/emails/weekly-reset", { token: admin });
+    const admin = await adminCookie(s);
+    const preview = await s.request("GET", "/admin/emails/weekly-reset", { headers: { cookie: await adminCookie(s) } });
     assert.equal(preview.status, 200);
     const body = (await preview.json()) as Record<string, any>;
     assert.equal(s.calls.resend.length, before);
@@ -202,7 +205,7 @@ describe("weekly reset email: who gets it", () => {
     assert.deepEqual(db(s).prepare("SELECT * FROM user_emails").all(), [], "records nothing");
 
     const user = (await s.signIn({ id: 811, login: "Full-One" })).access_token;
-    assert.equal((await s.request("GET", "/admin/emails/weekly-reset", { token: user })).status, 403);
+    assert.equal((await s.request("GET", "/admin/emails/weekly-reset", { token: user })).status, 401, "ENG-410: a device-flow token is never an admin one");
   });
 
   it("honours stop: someone who pressed it after one week gets nothing the next", async () => {
@@ -238,8 +241,8 @@ describe("weekly reset email: once a week", () => {
     await scheduled(s, RUN + 7 * DAY + HOUR, PROBE_CRON);
     assert.equal(resets(s).length, 4);
 
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const metrics = (await (await s.request("GET", `/admin/metrics?from=2026-11-25&to=2026-12-08`, { token: admin })).json()) as Record<string, any>;
+    const admin = await adminCookie(s);
+    const metrics = (await (await s.request("GET", `/admin/metrics?from=2026-11-25&to=2026-12-08`, { headers: { cookie: await adminCookie(s) } })).json()) as Record<string, any>;
     assert.deepEqual(metrics.weeklyResetEmails, [
       { week: "2026-11-30", sent: 2, failed: 0 },
       { week: "2026-12-07", sent: 2, failed: 0 },
@@ -286,16 +289,16 @@ describe("weekly reset email: switches", () => {
   it("sends nothing while weeklyResetEmail or userEmails is off", async () => {
     const s = await service();
     await person(s, 861, "gus");
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { weeklyResetEmail: false } })).status, 200);
+    const admin = await adminCookie(s);
+    assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: admin }, body: { weeklyResetEmail: false } })).status, 200);
     await scheduled(s, RUN);
     assert.deepEqual(resets(s), []);
-    const again = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await s.request("POST", "/admin/config", { token: again, body: { weeklyResetEmail: null, userEmails: false } })).status, 200);
+    const again = await adminCookie(s);
+    assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: again }, body: { weeklyResetEmail: null, userEmails: false } })).status, 200);
     await scheduled(s, MONDAY + 2 * HOUR, PROBE_CRON);
     assert.deepEqual(resets(s), []);
-    const third = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await s.request("POST", "/admin/config", { token: third, body: { userEmails: null } })).status, 200);
+    const third = await adminCookie(s);
+    assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: third }, body: { userEmails: null } })).status, 200);
     await scheduled(s, MONDAY + 3 * HOUR, PROBE_CRON);
     assert.deepEqual(resetTo(s), ["gus@example.com"]);
   });

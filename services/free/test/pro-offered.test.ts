@@ -1,12 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, MODEL, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, MODEL, usage, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { PAID_VARS, FakeStripe } from "./paid-fixtures.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { forHarness, gptLimitMessage, harnessLimitMessage, quotaMessage, trialEndedMessage } from "../src/messages.js";
 import { basicLine, starterLine } from "../src/admission.js";
 import { renderUserEmail, type UserEmailKind } from "../src/user-emails.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 // app.js imports cloudflare:workers, which the harness maps once it has loaded.
 const { offers } = await import("../src/app.js");
 
@@ -35,7 +38,7 @@ async function me(service: Service, token: string): Promise<Record<string, any>>
 }
 
 async function setProOffered(service: Service, admin: string, value: boolean): Promise<void> {
-  const response = await service.request("POST", "/admin/config", { token: admin, body: { proOffered: value } });
+  const response = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { proOffered: value } });
   assert.equal(response.status, 200, await response.clone().text());
 }
 
@@ -60,7 +63,7 @@ async function goPro(service: Service, githubId: number): Promise<void> {
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", ...BILLING, ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const alice = (await service.signIn({ id: 100, login: "alice" })).access_token;
   const paid = (await service.signIn({ id: 200, login: "subscriber" })).access_token;
   await goPro(service, 200);
@@ -138,9 +141,9 @@ describe("the service with proOffered", () => {
     const { service, admin, alice } = await world();
     assert.equal((await me(service, alice)).offers.pro.price, "$7/month");
     assert.equal((await service.request("POST", "/v1/billing/checkout", { token: alice, body: { product: "pro" } })).status, 200);
-    const settings = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { effective: Record<string, unknown> };
+    const settings = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { effective: Record<string, unknown> };
     assert.equal(settings.effective.proOffered, true);
-    const home = await (await service.request("GET", "/admin", { token: admin })).text();
+    const home = await (await service.request("GET", "/admin", { headers: { cookie: await adminCookie(service) } })).text();
     assert.match(home, /Pro Offered/);
     assert.doesNotMatch(home, /Pro is hidden from new people/);
   });
@@ -161,9 +164,9 @@ describe("the service with proOffered", () => {
     assert.equal((await service.request("POST", "/v1/billing/checkout", { token: alice, body: { product: "topup" } })).status, 200);
     assert.equal(service.calls.stripe.length, before + 1);
     assert.equal(service.calls.stripe.at(-1)!.form.get("line_items[0][price]"), "price_topup123");
-    const settings = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { effective: Record<string, unknown> };
+    const settings = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { effective: Record<string, unknown> };
     assert.equal(settings.effective.proOffered, false);
-    assert.match(await (await service.request("GET", "/admin", { token: admin })).text(), /Pro is hidden from new people/);
+    assert.match(await (await service.request("GET", "/admin", { headers: { cookie: await adminCookie(service) } })).text(), /Pro is hidden from new people/);
   });
 
   it("off: an existing subscriber stays on Pro and still reaches the billing portal", async () => {
@@ -181,14 +184,14 @@ describe("the service with proOffered", () => {
   it("off: a free user's gpt_limit names no Pro and carries no Pro offer; a subscriber's still says Pro", async () => {
     const { service, admin, alice, paid } = await world();
     await setProOffered(service, admin, false);
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { spentUsdThisWeek: 2 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 2 } });
     const chat = (token: string, model: string) => service.request("POST", "/v1/chat/completions", { token, body: { model, messages: [{ role: "user", content: "hello" }] } });
     const error = await errorOf(await chat(alice, LUNA));
     assert.equal(error.code, "gpt_limit");
     assert.doesNotMatch(error.message, /\bpro\b/i);
     assert.equal("pro" in error.offers, false);
     assert.ok(error.offers.topup);
-    await service.request("POST", "/admin/people/200/grant", { token: admin, body: { spentUsdThisWeek: 6 } });
+    await service.request("POST", "/admin/people/200/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 6 } });
     const proError = await errorOf(await chat(paid, LUNA));
     assert.equal(proError.code, "gpt_limit");
     assert.match(proError.message, /this week's Pro GPT-6 allowance/);

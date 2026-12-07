@@ -6,6 +6,7 @@ import { parseAccountId } from "../src/accounts.js";
 import { countedLimit } from "../src/plans.js";
 import { autoTopupNotice, FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * Path E (ENG-104): when a Free account hits its week's cap, top it up automatically (+50M real
@@ -38,7 +39,7 @@ async function admin(service: Service): Promise<string> {
 }
 
 async function setConfig(service: Service, body: Record<string, unknown>): Promise<void> {
-  const response = await service.request("POST", "/admin/config", { token: await admin(service), body });
+  const response = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body });
   assert.equal(response.status, 200, await response.clone().text());
 }
 
@@ -64,7 +65,7 @@ async function content(response: Response): Promise<string> {
 }
 
 const personView = async (service: Service, token: string, githubId: number) =>
-  (await (await service.request("GET", `/admin/people/${githubId}`, { token })).json()) as Record<string, any>;
+  (await (await service.request("GET", `/admin/people/${githubId}`, { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
 
 // Build a Free account past its week: two requests each count 286, and the week's 321 counted
 // cap is crossed. They must be settled between requests (the in-flight estimate otherwise holds).
@@ -117,7 +118,7 @@ describe("the automatic top-up: the first cap hit", () => {
     assert.equal(view.tokenGrants[0].left, DEFAULT_TOPUP - 286);
     assert.ok(Date.parse(view.tokenGrants[0].expiresAt) > service.clock.now + 6 * 86_400_000, "about seven days");
     // The funnel: one topup_granted row, under the grant's id (a retry adds nothing).
-    const funnel = (await (await service.request("GET", "/admin/funnel?since=0", { token: adminToken })).json()) as any;
+    const funnel = (await (await service.request("GET", "/admin/funnel?since=0", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.deepEqual(funnel.events.topup_granted, { count: 1, accounts: 1 });
   });
 });
@@ -154,7 +155,7 @@ describe("the automatic top-up: once per account, ever", () => {
     const adminToken = await admin(service);
     const { key, account } = await pastTheWeek(service, { id: 8803, login: "blocked", email: "blocked@example.com" });
     await setConfig(service, { autoTopupOn: true });
-    assert.equal((await service.request("POST", `/admin/people/${account}/block`, { token: adminToken })).status, 200);
+    assert.equal((await service.request("POST", `/admin/people/${account}/block`, { headers: { cookie: await adminCookie(service) } })).status, 200);
 
     const refused = await chat(service, key);
     assert.equal(refused.status, 403);

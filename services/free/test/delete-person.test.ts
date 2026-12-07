@@ -1,15 +1,19 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { accountObjectName } from "../src/accounts.js";
-import { ADMIN_ID, completion, createInvite, createService, errorCode, MODEL, usage, type Service, type Tokens } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createInvite, createService, errorCode, MODEL, usage, type Service, type Tokens } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 type Db = { prepare(sql: string): { all(...args: unknown[]): Array<Record<string, unknown>>; get(...args: unknown[]): Record<string, unknown> | undefined } };
 
 async function setup(): Promise<{ service: Service; admin: string; alice: Tokens; key: string }> {
   const service = await createService();
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const alice = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin), deviceId: "device-alice" });
-  await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "full" } });
+  await service.signIn({ id: ADMIN_ID, login: "owner" });
+  const admin = await adminCookie(service);
+  const alice = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service), deviceId: "device-alice" });
+  await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "full" } });
   const { key } = (await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "box" } })).json()) as { key: string };
   service.setOpenRouter(() => completion(usage(100, 10)));
   assert.equal((await chat(service, alice.access_token)).status, 200);
@@ -20,7 +24,7 @@ async function setup(): Promise<{ service: Service; admin: string; alice: Tokens
 const me = (service: Service, token: string) => service.request("GET", "/v1/me", { token });
 const refresh = (service: Service, refreshToken: string) => service.request("POST", "/v1/token/refresh", { body: { refresh_token: refreshToken } });
 const chat = (service: Service, token: string) => service.request("POST", "/v1/chat/completions", { token, body: { model: MODEL, messages: [] } });
-const del = (service: Service, token: string, githubId: number, body: unknown) => service.request("POST", `/admin/people/${githubId}/delete`, { token, body });
+const del = (service: Service, cookie: string, githubId: number, body: unknown) => service.request("POST", `/admin/people/${githubId}/delete`, { headers: { cookie }, body });
 const db = (service: Service, namespace: string, name: string) => (service.namespaces[namespace]!.instances.get(name) as { state: { db: Db } }).state.db;
 
 /** Every table of a database with a `github_id` column, and its rows for `githubId`. */
@@ -37,7 +41,7 @@ function personRows(database: Db, githubId: number): Record<string, number> {
 describe("POST /admin/people/:githubId/delete", () => {
   it("needs the person's login to confirm, and an admin", async () => {
     const { service, admin, alice } = await setup();
-    assert.equal((await del(service, alice.access_token, 100, { confirmLogin: "alice" })).status, 403);
+    assert.equal((await del(service, `__Host-dl_admin=${alice.access_token}`, 100, { confirmLogin: "alice" })).status, 401, "ENG-410: a person's session is not an admin one");
     const missing = await del(service, admin, 100, {});
     assert.equal(missing.status, 400);
     assert.equal(await errorCode(missing), "invalid_request");
@@ -55,7 +59,7 @@ describe("POST /admin/people/:githubId/delete", () => {
     const response = await del(service, admin, ADMIN_ID, { confirmLogin: "owner" });
     assert.equal(response.status, 409);
     assert.equal(await errorCode(response), "is_admin");
-    assert.equal((await me(service, admin)).status, 200);
+    assert.equal((await me(service, await adminSignIn(service.request))).status, 401, "ENG-410: a dashboard session is not a /v1 token");
   });
 
   it("refuses an active or past-due Stripe subscription, but not a complimentary plan", async () => {
@@ -73,7 +77,7 @@ describe("POST /admin/people/:githubId/delete", () => {
     assert.equal((await me(service, alice.access_token)).status, 200);
     await service.directory().mirrorSubscription({ githubId: 100, state: "canceled", periodEnd: null, eventAt: 4 });
     // A complimentary plan is no Stripe money.
-    const plan = await service.request("POST", "/admin/people/100/plan", { token: admin, body: { plan: "starter", until: "2026-12-31" } });
+    const plan = await service.request("POST", "/admin/people/100/plan", { headers: { cookie: await adminCookie(service) }, body: { plan: "starter", until: "2026-12-31" } });
     assert.equal(plan.status, 200);
     assert.equal((await del(service, admin, 100, { confirmLogin: "alice" })).status, 200);
   });
@@ -150,18 +154,20 @@ describe("POST /admin/people/:githubId/delete", () => {
 
   it("a sign-in afterwards is a brand-new person", async () => {
     const { service, admin } = await setup();
-    const before = (await (await service.request("GET", "/admin/people/100", { token: admin })).json()) as { admittedAt: string };
+    const before = (await (await service.request("GET", "/admin/people/100", { headers: { cookie: await adminCookie(service) } })).json()) as { admittedAt: string };
     service.clock.now += 3_600_000;
-    assert.equal((await del(service, admin, 100, { confirmLogin: "alice" })).status, 200);
+    // The dashboard session from setup expired with the clock; sign in again.
+    const fresh = await adminCookie(service);
+    assert.equal((await del(service, fresh, 100, { confirmLogin: "alice" })).status, 200);
 
     // Their device is free again: someone else may sign up on it (device_taken before).
-    await service.signIn({ id: 300, login: "carol" }, { invite: await createInvite(service, admin), deviceId: "device-alice" });
+    await service.signIn({ id: 300, login: "carol" }, { invite: await createInvite(service), deviceId: "device-alice" });
 
     // Invite-only admission asks again, as for anyone new (an existing person would just sign in).
     await assert.rejects(service.signIn({ id: 100, login: "alice" }, { deviceId: "device-alice-2" }), /needs an invite/);
-    const again = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin), deviceId: "device-alice-2" });
+    const again = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service), deviceId: "device-alice-2" });
     assert.equal((await me(service, again.access_token)).status, 200);
-    const after = (await (await service.request("GET", "/admin/people/100", { token: admin })).json()) as { admittedAt: string; level: string; serverKeys: number; allowance: { usedThisWeek: number } };
+    const after = (await (await service.request("GET", "/admin/people/100", { headers: { cookie: await adminCookie(service) } })).json()) as { admittedAt: string; level: string; serverKeys: number; allowance: { usedThisWeek: number } };
     assert.notEqual(after.admittedAt, before.admittedAt);
     assert.equal(after.admittedAt, new Date(service.clock.now).toISOString());
     assert.equal(after.serverKeys, 0);
@@ -174,7 +180,7 @@ describe("POST /admin/people/:githubId/delete", () => {
   for (const action of ["delete", "reset"] as const) {
     it(`${action}: removes their agent picks, agent usage and agent requests; another person's and anonymous ones stay`, async () => {
       const { service, admin, alice, key } = await setup();
-      const bob = await service.signIn({ id: 200, login: "bob" }, { invite: await createInvite(service, admin), deviceId: "device-bob" });
+      const bob = await service.signIn({ id: 200, login: "bob" }, { invite: await createInvite(service), deviceId: "device-bob" });
       const pick = (token: string, agent: string) => service.request("POST", "/v1/agent-pick", { token, body: { agent, firstRun: true, found: ["claude-code", "opencode"], dlVersion: "0.50.0" } });
       const ask = (body: Record<string, unknown>, token?: string) => service.request("POST", "/v1/agent-request", { body, ip: "203.0.113.9", ...(token ? { token } : {}) });
       assert.equal((await pick(key, "claude-code")).status, 202);
@@ -194,12 +200,12 @@ describe("POST /admin/people/:githubId/delete", () => {
       assert.deepEqual(rows(100), { agent_pick_people: 1, agent_picks: 2, agent_daily: 1, agent_requests: 2 }, "the setup left agent rows to delete");
       assert.deepEqual(rows(200), { agent_pick_people: 1, agent_picks: 1, agent_daily: 0, agent_requests: 1 });
       const agents = async () => {
-        const report = (await (await service.request("GET", "/admin/agents?days=30", { token: admin })).json()) as { agents: Array<{ agent: string; pickers: number }>; found: { reported: number } };
+        const report = (await (await service.request("GET", "/admin/agents?days=30", { headers: { cookie: await adminCookie(service) } })).json()) as { agents: Array<{ agent: string; pickers: number }>; found: { reported: number } };
         return { pickers: Object.fromEntries(report.agents.filter((r) => r.pickers > 0).map((r) => [r.agent, r.pickers])), reported: report.found.reported };
       };
       assert.deepEqual(await agents(), { pickers: { "claude-code": 1, opencode: 1, pi: 1 }, reported: 2 });
 
-      const response = await service.request("POST", `/admin/people/100/${action}`, { token: admin, body: { confirmLogin: "alice" } });
+      const response = await service.request("POST", `/admin/people/100/${action}`, { headers: { cookie: await adminCookie(service) }, body: { confirmLogin: "alice" } });
       assert.equal(response.status, 200, await response.clone().text());
       const removed = ((await response.json()) as { removed: Record<string, number> }).removed;
       assert.equal(removed["directory.agent_pick_people"], 1);
@@ -211,7 +217,7 @@ describe("POST /admin/people/:githubId/delete", () => {
       assert.equal(directoryDb.prepare("SELECT COUNT(*) AS n FROM agent_requests WHERE login = 'alice'").get()!.n, 0);
       // Bob's rows and the anonymous request stay; the admin counts are read from the rows, so alice drops out.
       assert.deepEqual(rows(200), { agent_pick_people: 1, agent_picks: 1, agent_daily: 0, agent_requests: 1 });
-      const left = (await (await service.request("GET", "/admin/agent-requests", { token: admin })).json()) as { total: number; requests: Array<{ name: string; login: string | null }> };
+      const left = (await (await service.request("GET", "/admin/agent-requests", { headers: { cookie: await adminCookie(service) } })).json()) as { total: number; requests: Array<{ name: string; login: string | null }> };
       assert.deepEqual(left.requests.map((r) => [r.name, r.login]).sort(), [["Cline", null], ["Zed", "bob"]]);
       assert.equal(left.total, 2);
       assert.deepEqual(await agents(), { pickers: { pi: 1 }, reported: 1 });

@@ -7,6 +7,7 @@ import { userEmailRoute, userEmailRoutes } from "../src/user-email-send.js";
 import { tipsPlanLine } from "../src/user-emails.js";
 import { ADMIN_ID, createService, type Service } from "./harness.js";
 import { buy, emailSignIn, FakeStripe, PAID_VARS } from "./paid-fixtures.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * tips_d0, Nicole's day-0 tips email (user-emails.ts, user-email-send.ts): from the 10-minute
@@ -125,8 +126,8 @@ describe("tips_d0: who gets it and when", () => {
     await s.directory().setEmailStop(stopped);
     s.namespaces.DIRECTORY!.instances.get("directory")!.state.db.prepare("UPDATE people SET status = 'blocked' WHERE github_id = ?").run(blocked);
     // An internal service account made now, given an email, is still skipped.
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const made = await s.request("POST", "/admin/internal-accounts", { token: admin, body: { name: "svc-tips-test" } });
+    const admin = await adminCookie(s);
+    const made = await s.request("POST", "/admin/internal-accounts", { headers: { cookie: await adminCookie(s) }, body: { name: "svc-tips-test" } });
     assert.equal(made.status, 201, await made.clone().text());
     const internal = parseAccountId(((await made.json()) as { account: { accountId: string } }).account.accountId)!;
     await s.directory().setEmail(internal, "svc@example.com", false, NOW);
@@ -146,8 +147,8 @@ describe("tips_d0: switches", () => {
     await tick(s, NOW + 2 * HOUR);
     assert.equal(tipsSent(s).length, 0);
 
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { onboardingTips: true } })).status, 200);
+    const admin = await adminCookie(s);
+    assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: await adminCookie(s) }, body: { onboardingTips: true } })).status, 200);
     await tick(s, NOW + 2 * HOUR + 10 * 60_000);
     assert.equal(tipsTo(s, "off@example.com").length, 1);
   });

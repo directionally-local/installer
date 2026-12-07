@@ -135,6 +135,26 @@ const SCHEMA = [
      browser_hash TEXT NOT NULL,
      expires_at   INTEGER NOT NULL
    )`,
+  // ENG-410: a confirm page's grant, bound to the browser it was shown in (the
+  // `__Host-dl_confirm` cookie) and to that page's user code. POST /device/authorize spends it.
+  `CREATE TABLE IF NOT EXISTS confirm_grants (
+     grant_hash  TEXT PRIMARY KEY,
+     device_hash TEXT NOT NULL,
+     expires_at  INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS confirm_device ON confirm_grants (device_hash)`,
+  // ENG-410: the explicit approval after GitHub sign-in. The callback issues it, bound to the
+  // browser that did that GitHub round trip (its `__Host-dl_oauth` cookie); POST /device/consent
+  // spends it once, from that same browser, and only then approves the device code.
+  `CREATE TABLE IF NOT EXISTS consent_tickets (
+     ticket_hash  TEXT PRIMARY KEY,
+     device_hash  TEXT NOT NULL,
+     browser_hash TEXT NOT NULL,
+     github_id    INTEGER NOT NULL,
+     login        TEXT NOT NULL,
+     details_json TEXT,
+     expires_at   INTEGER NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS refresh_tokens (
      token_hash TEXT PRIMARY KEY,
      family     TEXT NOT NULL,
@@ -229,28 +249,126 @@ export class AuthObject extends DurableObject {
    * Starts the GitHub round trip for a pending code: a random `state` for the URL and a
    * random browser value for a cookie. The callback must present both.
    */
-  async beginOAuth(userCode: string, now: number, referralCode?: string): Promise<{ state: string; browser: string } | undefined> {
+  async beginOAuth(userCode: string, now: number, referralCode?: string, grant?: string): Promise<{ state: string; browser: string } | undefined> {
     const row = this.#byUserCode(userCode);
     if (!row || row.expires_at <= now || row.status !== "pending") return undefined;
+    // ENG-410: the browser POSTing the confirm page's form must hold that page's grant, which
+    // is bound to this same code and is spent here (once).
+    if (!grant || !(await this.#spendConfirm(row.device_hash, grant, now))) return undefined;
     // A code from the browser (`/device?ref=`) fills in when the terminal sent none.
     if (referralCode && row.referral_code === null) this.ctx.storage.sql.exec("UPDATE device_codes SET referral_code = ? WHERE device_hash = ?", referralCode, row.device_hash);
+    return this.#openOAuthState(row.device_hash, row.expires_at, now);
+  }
+
+  /** A GitHub round trip's one-time `state` and browser cookie value, for a pending code. */
+  async #openOAuthState(deviceHash: string, expiresAt: number, now: number): Promise<{ state: string; browser: string }> {
     const state = randomToken();
     const browser = randomToken();
     this.ctx.storage.sql.exec(
       "INSERT INTO oauth_states (state_hash, device_hash, browser_hash, expires_at) VALUES (?, ?, ?, ?)",
       await sha256Hex(state),
-      row.device_hash,
+      deviceHash,
       await sha256Hex(browser),
-      Math.min(row.expires_at, now + OAUTH_STATE_TTL_MS),
+      Math.min(expiresAt, now + OAUTH_STATE_TTL_MS),
     );
     return { state, browser };
+  }
+
+  /**
+   * The server's own GitHub round trip, with no browser confirm grant: called only by
+   * `webSignIn` (GET /web/signin), where this service issues dl.new's code itself and the
+   * browser never sees a confirm page. Not for the device flow: `beginOAuth` checks the grant.
+   */
+  async beginOAuthFromServer(userCode: string, now: number, referralCode?: string): Promise<{ state: string; browser: string } | undefined> {
+    const row = this.#byUserCode(userCode);
+    if (!row || row.expires_at <= now || row.status !== "pending") return undefined;
+    if (referralCode && row.referral_code === null) this.ctx.storage.sql.exec("UPDATE device_codes SET referral_code = ? WHERE device_hash = ?", referralCode, row.device_hash);
+    return this.#openOAuthState(row.device_hash, row.expires_at, now);
+  }
+
+  /**
+   * ENG-410: the confirm page (GET /device) records a grant for the browser it rendered in;
+   * its random value goes in the `__Host-dl_confirm` cookie and only this code can spend it.
+   */
+  async beginConfirm(userCode: string, now: number, ttlMs: number): Promise<string | undefined> {
+    const row = this.#byUserCode(userCode);
+    if (!row || row.expires_at <= now || row.status !== "pending") return undefined;
+    this.ctx.storage.sql.exec("DELETE FROM confirm_grants WHERE expires_at <= ?", now);
+    const grant = randomToken();
+    this.ctx.storage.sql.exec(
+      "INSERT INTO confirm_grants (grant_hash, device_hash, expires_at) VALUES (?, ?, ?)",
+      await sha256Hex(grant),
+      row.device_hash,
+      Math.min(row.expires_at, now + ttlMs),
+    );
+    return grant;
+  }
+
+  /** Spends a confirm grant: it must exist, be unexpired and belong to this device; all of the device's go. */
+  async #spendConfirm(deviceHash: string, grant: string, now: number): Promise<boolean> {
+    const grantHash = await sha256Hex(grant);
+    const row = this.ctx.storage.sql
+      .exec<{ device_hash: string; expires_at: number }>("SELECT device_hash, expires_at FROM confirm_grants WHERE grant_hash = ?", grantHash)
+      .toArray()[0];
+    this.ctx.storage.sql.exec("DELETE FROM confirm_grants WHERE device_hash = ?", deviceHash);
+    return row !== undefined && row.device_hash === deviceHash && row.expires_at > now;
+  }
+
+  /**
+   * ENG-410: after GitHub sign-in the callback issues a one-time consent ticket, and only
+   * POST /device/consent (the approval button) spends it to approve the device code. `browser`
+   * is that round trip's `__Host-dl_oauth` cookie value (undefined when this browser never sent
+   * one: then nobody can match it); only a request carrying it spends the ticket, so the
+   * consent page's form can't be completed from another browser.
+   */
+  async issueConsent(deviceRef: string, browser: string | undefined, identity: Identity, detailsJson: string | null, now: number, ttlMs: number): Promise<string> {
+    this.ctx.storage.sql.exec("DELETE FROM consent_tickets WHERE expires_at <= ?", now);
+    const ticket = randomToken();
+    this.ctx.storage.sql.exec(
+      "INSERT INTO consent_tickets (ticket_hash, device_hash, browser_hash, github_id, login, details_json, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      await sha256Hex(ticket),
+      deviceRef,
+      await sha256Hex(browser ?? ""),
+      identity.githubId,
+      identity.login,
+      detailsJson,
+      now + ttlMs,
+    );
+    return ticket;
+  }
+
+  /** Whether this ticket was issued to this browser (the check before spending it), unspent and unexpired. */
+  async consentBrowser(ticket: string, browser: string, now: number): Promise<boolean> {
+    const row = this.ctx.storage.sql
+      .exec<{ browser_hash: string; expires_at: number }>("SELECT browser_hash, expires_at FROM consent_tickets WHERE ticket_hash = ?", await sha256Hex(ticket))
+      .toArray()[0];
+    return row !== undefined && row.expires_at > now && timingSafeEqual(await sha256Hex(browser), row.browser_hash);
+  }
+
+  /**
+   * Spends a consent ticket: once, unexpired, only for a code still pending, and only from the
+   * browser (`browser`, the `__Host-dl_oauth` cookie) the ticket was issued to.
+   */
+  async claimConsent(ticket: string, browser: string, now: number): Promise<{ deviceRef: string; userCode: string; clientDeviceId: string | null; referralCode: string | null; githubId: number; login: string; details: string | null } | undefined> {
+    const ticketHash = await sha256Hex(ticket);
+    const row = this.ctx.storage.sql
+      .exec<{ device_hash: string; browser_hash: string; github_id: number; login: string; details_json: string | null; expires_at: number }>("SELECT * FROM consent_tickets WHERE ticket_hash = ?", ticketHash)
+      .toArray()[0];
+    if (!row) return undefined;
+    // Another browser's request leaves the ticket alone (unspent for the right one).
+    if (!timingSafeEqual(await sha256Hex(browser), row.browser_hash)) return undefined;
+    this.ctx.storage.sql.exec("DELETE FROM consent_tickets WHERE ticket_hash = ?", ticketHash);
+    if (row.expires_at <= now) return undefined;
+    const device = this.#byHash(row.device_hash);
+    if (!device || device.expires_at <= now || device.status !== "pending") return undefined;
+    return { deviceRef: device.device_hash, userCode: device.user_code, clientDeviceId: device.client_device_id, referralCode: device.referral_code, githubId: row.github_id, login: row.login, details: row.details_json };
   }
 
   /**
    * Consumes a `state` from the callback. It must exist, be unexpired, belong to a code that
    * is still pending, and come with the browser cookie set when it was issued.
    */
-  async claimOAuthState(state: string, browser: string, now: number): Promise<{ deviceRef: string; clientDeviceId: string | null; referralCode: string | null } | undefined> {
+  async claimOAuthState(state: string, browser: string, now: number): Promise<{ deviceRef: string; userCode: string; clientDeviceId: string | null; referralCode: string | null } | undefined> {
     const stateHash = await sha256Hex(state);
     const row = this.ctx.storage.sql
       .exec<{ device_hash: string; browser_hash: string; expires_at: number; purpose: string }>("SELECT * FROM oauth_states WHERE state_hash = ?", stateHash)
@@ -261,7 +379,7 @@ export class AuthObject extends DurableObject {
     if (!timingSafeEqual(await sha256Hex(browser), row.browser_hash)) return undefined;
     const device = this.#byHash(row.device_hash);
     if (!device || device.expires_at <= now || device.status !== "pending") return undefined;
-    return { deviceRef: device.device_hash, clientDeviceId: device.client_device_id, referralCode: device.referral_code };
+    return { deviceRef: device.device_hash, userCode: device.user_code, clientDeviceId: device.client_device_id, referralCode: device.referral_code };
   }
 
   /**
@@ -418,10 +536,15 @@ export class AuthObject extends DurableObject {
     return { githubId: row.github_id, login: row.login, refreshToken: next, family: row.family };
   }
 
-  /** The sign-in session (family) and person behind a refresh token, used or not. */
-  async familyOf(refreshToken: string): Promise<{ family: string; githubId: number } | undefined> {
+  /**
+   * The sign-in session (family) and person behind a refresh token, used or not. `expiresAt` is for
+   * readers that must not hand out a session for an expired token (POST /admin/session; /v1/token/refresh
+   * doesn't need it: rotate refuses an expired one itself). Revoked or deleted tokens have no row.
+   */
+  async familyOf(refreshToken: string, now?: number): Promise<{ family: string; githubId: number; login: string; expiresAt: number } | undefined> {
     const row = this.ctx.storage.sql.exec<RefreshRow>("SELECT * FROM refresh_tokens WHERE token_hash = ?", await sha256Hex(refreshToken)).toArray()[0];
-    return row ? { family: row.family, githubId: row.github_id } : undefined;
+    if (!row || (now !== undefined && row.expires_at <= now)) return undefined;
+    return { family: row.family, githubId: row.github_id, login: row.login, expiresAt: row.expires_at };
   }
 
   /** Deletes every refresh token of these families, so none of them can be refreshed again. */
@@ -653,6 +776,8 @@ export class AuthObject extends DurableObject {
     this.ctx.storage.sql.exec("DELETE FROM install_codes WHERE expires_at <= ?", now - INSTALL_CODE_TTL_MS);
     this.ctx.storage.sql.exec("DELETE FROM device_codes WHERE expires_at <= ?", now - DEVICE_CODE_TTL_MS);
     this.ctx.storage.sql.exec("DELETE FROM oauth_states WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec("DELETE FROM confirm_grants WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec("DELETE FROM consent_tickets WHERE expires_at <= ?", now);
     this.ctx.storage.sql.exec("DELETE FROM refresh_tokens WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at <= ?)", now, now - REFRESH_TTL_MS);
     prunePaidAuth(this.ctx.storage.sql, now);
     const pending =

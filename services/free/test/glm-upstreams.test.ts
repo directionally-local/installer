@@ -6,6 +6,7 @@ import { readFreeConfig } from "../src/config.js";
 import { modelById, onUpstream, upstreamsOf } from "../src/models.js";
 import { accessOf, approxTokens, modelPlans, personCapUsd, proOnly, registryRoute } from "../src/providers.js";
 import { signatureHeader } from "../src/stripe.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * GLM 5.3 Flash's upstreams (models.ts): DeepInfra first (ENG-287), then Open Relay, then Liquid
@@ -32,7 +33,7 @@ const ip = () => `10.11.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, token, admin };
 }

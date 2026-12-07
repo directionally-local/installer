@@ -2,7 +2,10 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFreeConfig } from "../src/config.js";
 import { applyOverrides, parseSettingsUpdate, readOverrides, settingsView } from "../src/runtime-config.js";
-import { ADMIN_ID, completion, createInvite, createService, errorCode, MODEL, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createInvite, createService, errorCode, MODEL, usage, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
 
@@ -304,8 +307,8 @@ describe("runtime settings (units)", () => {
 
 async function setup(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string; token: string }> {
   const service = await createService(vars);
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) })).access_token;
+  const admin = await adminCookie(service);
+  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
   return { service, admin, token };
 }
 
@@ -316,13 +319,15 @@ const allowance = async (service: Service, token: string) =>
 describe("admin config", () => {
   it("is admins only", async () => {
     const { service, token } = await setup();
-    assert.equal((await service.request("GET", "/admin/config", { token })).status, 403);
-    assert.equal((await service.request("POST", "/admin/config", { token, body: { weeklyTokens: 1 } })).status, 403);
+    // ENG-410: a person's device-flow token is never an admin credential, as a bearer or a cookie.
+    assert.equal((await service.request("GET", "/admin/config", { token })).status, 401);
+    assert.equal((await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { token, body: { weeklyTokens: 1 } })).status, 401);
   });
 
   it("shows the env values until something is overridden", async () => {
     const { service, admin } = await setup({ WEEKLY_TOKENS: "40000000" });
-    const view = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as Record<string, any>;
+    const view = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.equal(view.effective.weeklyTokens, 40_000_000);
     assert.deepEqual(view.effective, view.env);
     assert.deepEqual(view.overrides, {});
@@ -333,20 +338,20 @@ describe("admin config", () => {
     const { service, admin, token } = await setup();
     // As the live store held it when the country rules were removed.
     service.directory().ctx.storage.sql.exec("INSERT INTO settings (key, value) VALUES (?, ?)", "override:countryRules", '"off"');
-    const view = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as Record<string, any>;
+    const view = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.deepEqual(view.overrides, {});
     assert.equal("countryRules" in view.effective, false);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { weeklyTokens: 1000 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { weeklyTokens: 1000 } })).status, 200);
     assert.equal((await allowance(service, token)).tokensPerWeek, 1000);
     service.setOpenRouter(() => completion(usage(100, 10)));
     assert.equal((await chat(service, token)).status, 200);
     // It can't be set again.
-    assert.equal(await errorCode(await service.request("POST", "/admin/config", { token: admin, body: { countryRules: "off" } })), "invalid_request");
+    assert.equal(await errorCode(await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { countryRules: "off" } })), "invalid_request");
   });
 
   it("changes the weekly token allowance and both per-person dollar budgets without a release", async () => {
     const { service, admin, token } = await setup();
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { weeklyTokens: 1000, perPersonWeeklyUsdCap: 2.5, deepseekWeeklyUsdCap: 0.0001 } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { weeklyTokens: 1000, perPersonWeeklyUsdCap: 2.5, deepseekWeeklyUsdCap: 0.0001 } });
     assert.equal(set.status, 200);
     const lowered = await allowance(service, token);
     assert.equal(lowered.tokensPerWeek, 1000);
@@ -358,7 +363,7 @@ describe("admin config", () => {
     assert.equal(refused.status, 402, "the lower allowance applies to the next request");
     assert.equal(await errorCode(refused), "quota_exceeded");
 
-    await service.request("POST", "/admin/config", { token: admin, body: { weeklyTokens: null, perPersonWeeklyUsdCap: null, deepseekWeeklyUsdCap: null } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { weeklyTokens: null, perPersonWeeklyUsdCap: null, deepseekWeeklyUsdCap: null } });
     const back = await allowance(service, token);
     assert.equal(back.tokensPerWeek, 50_000_000);
     assert.equal(back.usdPerWeek, 2);
@@ -367,8 +372,8 @@ describe("admin config", () => {
 
   it("a per-person grant still wins over the runtime default", async () => {
     const { service, admin, token } = await setup();
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { tokensPerWeek: 7 } });
-    await service.request("POST", "/admin/config", { token: admin, body: { weeklyTokens: 1000 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { tokensPerWeek: 7 } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { weeklyTokens: 1000 } });
     assert.equal((await allowance(service, token)).tokensPerWeek, 7);
   });
 
@@ -377,39 +382,39 @@ describe("admin config", () => {
     service.setOpenRouter(() => completion(usage(100, 10, 0, 0.03)));
     assert.equal((await chat(service, token)).status, 200);
 
-    await service.request("POST", "/admin/config", { token: admin, body: { globalWeeklyUsdCap: 0.02 } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { globalWeeklyUsdCap: 0.02 } });
     assert.equal(await errorCode(await chat(service, token)), "global_weekly_budget_reached");
-    await service.request("POST", "/admin/config", { token: admin, body: { globalWeeklyUsdCap: "none" } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { globalWeeklyUsdCap: "none" } });
     assert.equal((await chat(service, token)).status, 200);
 
-    await service.request("POST", "/admin/config", { token: admin, body: { globalTotalUsdCap: 0.05 } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { globalTotalUsdCap: 0.05 } });
     assert.equal(await errorCode(await chat(service, token)), "global_total_budget_reached");
-    await service.request("POST", "/admin/config", { token: admin, body: { globalTotalUsdCap: 100 } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { globalTotalUsdCap: 100 } });
     assert.equal((await chat(service, token)).status, 200);
 
-    const spend = (await (await service.request("GET", "/admin/spend", { token: admin })).json()) as { caps: Record<string, number | null> };
+    const spend = (await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { caps: Record<string, number | null> };
     assert.deepEqual(spend.caps, { globalWeeklyUsd: null, globalTotalUsd: 100, perPersonWeeklyUsd: 2, deepseekWeeklyUsd: 8, weeklyTokens: 50_000_000 });
   });
 
   it("validates input and changes nothing on a bad request", async () => {
     const { service, admin } = await setup();
     for (const body of [{ weeklyTokens: -1 }, { weeklyTokens: 5, maxActiveUsers: "many" }, { nope: 1 }, {}, "[]"]) {
-      const response = await service.request("POST", "/admin/config", { token: admin, body });
+      const response = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body });
       assert.equal(response.status, 400, JSON.stringify(body));
       assert.equal(await errorCode(response), "invalid_request");
     }
-    const view = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as Record<string, any>;
+    const view = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.deepEqual(view.overrides, {});
   });
 
   it("logs who changed what and when, including pauses", async () => {
     const { service, admin } = await setup();
-    await service.request("POST", "/admin/config", { token: admin, body: { weeklyTokens: 60_000_000 } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { weeklyTokens: 60_000_000 } });
     service.clock.now += 60_000;
-    await service.request("POST", "/admin/config", { token: admin, body: { weeklyTokens: 60_000_000 } }); // no change, no entry
-    await service.request("POST", "/admin/config", { token: admin, body: { weeklyTokens: null, globalTotalUsdCap: "none" } });
-    await service.request("POST", "/admin/pause", { token: admin });
-    const view = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { log: Array<Record<string, unknown>>; paused: boolean };
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { weeklyTokens: 60_000_000 } }); // no change, no entry
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { weeklyTokens: null, globalTotalUsdCap: "none" } });
+    await service.request("POST", "/admin/pause", { headers: { cookie: await adminCookie(service) } });
+    const view = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { log: Array<Record<string, unknown>>; paused: boolean };
     assert.equal(view.paused, true);
     assert.deepEqual(
       view.log.map(({ key, oldValue, newValue, changedBy, changedByLogin }) => ({ key, oldValue, newValue, changedBy, changedByLogin })),

@@ -1,9 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, errorCode, MODEL, NOW, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, errorCode, MODEL, NOW, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, PAID_VARS } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { agentsCard, parseAgentPick, requestAgent, type AgentsReport } from "../src/agent-picks.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Router tracking (agent-picks.ts): POST /v1/agent-pick from dl's router, the agent every chat
@@ -25,7 +28,7 @@ async function toolKey(s: Service, token: string): Promise<string> {
 }
 
 async function report(s: Service, admin: string, days = 30): Promise<AgentsReport> {
-  const response = await s.request("GET", `/admin/agents?days=${days}`, { token: admin });
+  const response = await s.request("GET", `/admin/agents?days=${days}`, { headers: { cookie: await adminCookie(s) } });
   assert.equal(response.status, 200, await response.clone().text());
   return (await response.json()) as AgentsReport;
 }
@@ -133,6 +136,7 @@ describe("usage by agent", () => {
 
   it("leaves admins out of the rollup", async () => {
     const s = await createService(VARS);
+    await s.signIn({ id: ADMIN_ID, login: "owner" });
     const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     assert.equal((await chat(s, admin)).status, 200);
     assert.equal(sql(s).exec("SELECT COUNT(*) AS n FROM agent_daily").toArray()[0].n, 0);
@@ -142,6 +146,7 @@ describe("usage by agent", () => {
 describe("GET /admin/agents", () => {
   it("shows first-run picks, weekly actives, week-2 retention by first pick, paying people by primary agent, tokens and what dl found", async () => {
     const s = await createService(VARS);
+    // The admin's own pick isn't counted: the owner signed in as a person.
     let admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     const alice = (await s.signIn({ id: 100, login: "alice" })).access_token;
     const bob = (await s.signIn({ id: 101, login: "bob" })).access_token;
@@ -158,7 +163,7 @@ describe("GET /admin/agents", () => {
     sql(s).exec("INSERT INTO subscriptions (github_id, state, period_end, state_at) VALUES (100, 'active', NULL, ?)", s.clock.now);
     s.clock.now = NOW + 15 * DAY;
     // Access tokens are short-lived: the admin signs in again.
-    admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    admin = await adminCookie(s);
 
     const data = await report(s, admin);
     assert.equal(data.days, 30);
@@ -196,11 +201,11 @@ describe("GET /admin/agents", () => {
 
   it("is for admins only and checks ?days", async () => {
     const s = await createService(VARS);
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(s);
     const alice = (await s.signIn({ id: 100, login: "alice" })).access_token;
-    assert.equal((await s.request("GET", "/admin/agents", { token: alice })).status, 403);
-    assert.equal((await s.request("GET", "/admin/agents?days=0", { token: admin })).status, 400);
-    assert.equal((await s.request("GET", "/v1/admin/agents?days=7", { token: admin })).status, 200);
+    assert.equal((await s.request("GET", "/admin/agents", { token: alice })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    assert.equal((await s.request("GET", "/admin/agents?days=0", { headers: { cookie: await adminCookie(s) } })).status, 400);
+    assert.equal((await s.request("GET", "/v1/admin/agents?days=7", { headers: { cookie: await adminCookie(s) } })).status, 200);
   });
 });
 

@@ -6,6 +6,7 @@ import { ConfigError, readFreeConfig } from "../src/config.js";
 import { modelById } from "../src/models.js";
 import { firstChoiceFor, firstChoicePercent, splitBucket, type ProviderId, type ProviderSpend } from "../src/providers.js";
 import { applyOverrides, parseSettingsUpdate, readOverrides } from "../src/runtime-config.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * The sticky per-person split of DeepSeek between Luminal and Open Relay
@@ -174,9 +175,8 @@ function answer(): Response {
 describe("DeepSeek split: requests", () => {
   it("sends each person to their upstream every time, Luminal's people to Open Relay on a Luminal failure, and shows the split on /v1/admin/providers", async () => {
     const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...ON, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "50" });
-    const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     // ENG-385: 50% is above the canary cap, so it needs the explicit force.
-    assert.equal((await service.request("POST", "/admin/config", { token: owner, body: { [KEY_NAME]: 50, force: true } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { [KEY_NAME]: 50, force: true } })).status, 200);
     service.setOpenRelay(() => answer());
     const onRelay = ids(10_000, 200).find((id) => splitBucket(id, "openrelay", MODEL) < 50)!;
     const onLuminal = ids(10_000, 200).find((id) => splitBucket(id, "openrelay", MODEL) >= 50)!;
@@ -200,7 +200,7 @@ describe("DeepSeek split: requests", () => {
     assert.equal(response.headers.get("x-dl-fallback"), null);
     assert.deepEqual(rows(service).slice(-2).map((row) => [row.upstream, row.status]), [["luminal", "upstream_error"], ["openrelay", "ok"]]);
 
-    const view = (await (await service.request("GET", "/v1/admin/providers?days=7", { token: owner })).json()) as { providers: Array<{ id: string; models?: Array<Record<string, unknown>> }> };
+    const view = (await (await service.request("GET", "/v1/admin/providers?days=7", { headers: { cookie: await adminCookie(service) } })).json()) as { providers: Array<{ id: string; models?: Array<Record<string, unknown>> }> };
     const models = view.providers.find((provider) => provider.id === "openrelay")!.models!;
     assert.equal(models.find((model) => model.id === MODEL)!.firstChoicePercent, 50);
     assert.equal("firstChoicePercent" in models.find((model) => model.id === KIMI)!, false);
