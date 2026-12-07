@@ -6558,6 +6558,20 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       decisions: rows.map((row) => ({ login: row.login, githubId: row.githubId, verdict: row.verdict, confidence: row.confidence, reason: row.reason, action: row.action, category: row.category, sessionId: row.sessionId, labelId: row.labelId, model: row.model, error: row.error, at: new Date(row.at).toISOString() })),
     });
   }
+  if (method === "GET" && rest === "provider-report.json") {
+    // Per-upstream, per-week aggregates for a provider report. ?since= and ?until= are epoch ms,
+    // required, integers, until > since, window <= 60 days.
+    const sinceRaw = c.url.searchParams.get("since");
+    const untilRaw = c.url.searchParams.get("until");
+    if (sinceRaw === null || untilRaw === null) return apiError(400, "invalid_request", "Use ?since=<ms>&until=<ms>.");
+    const since = Number(sinceRaw);
+    const until = Number(untilRaw);
+    if (!Number.isInteger(since) || !Number.isInteger(until) || since >= until || until - since > 60 * DAY_MS) {
+      return apiError(400, "invalid_request", "Use integer epoch ms, until > since, window <= 60 days.");
+    }
+    const report = await directory(c).providerReport({ since, until, extraExcludedGithubIds: [...c.config.adminGithubIds] });
+    return json({ since: new Date(since).toISOString(), until: new Date(until).toISOString(), weeks: report.weeks, providers: report.providers });
+  }
   if (method === "GET" && rest === "allocator") {
     // Token allocator decisions and graces (allocator.ts): ?days= (1 to 90, default 7), ?limit=
     // (1 to 1000, default 200), newest first, and counts per UTC day. No content.
