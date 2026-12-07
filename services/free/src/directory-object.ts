@@ -5755,13 +5755,18 @@ export class DirectoryObject extends DurableObject {
       funnel,
       funnelNotBlocked,
       top: { byTokens: byPerson("tokens", top), byCost: byPerson("cost", top) },
-      cacheByPerson: byPerson("tokens", 1000).map(({ githubId, login, tokensIn, tokensCached, cachedShare, costUsd }) => ({
+      // ENG-350: keep the real-token total, the request count and the admin flag. The stats
+      // feed needs them to report the same figures /admin/people shows and to leave admins out.
+      cacheByPerson: byPerson("tokens", 1000).map(({ githubId, login, isAdmin, tokens, tokensIn, tokensCached, cachedShare, costUsd, requests }) => ({
         githubId,
         login,
+        isAdmin,
+        tokens,
         tokensIn,
         tokensCached,
         cachedShare,
         costUsd,
+        requests,
       })),
       // The Directory's own storage: size, big tables' rows, and the raw log's retention.
       storage: this.#storage(input.rawLogKeepDays),
