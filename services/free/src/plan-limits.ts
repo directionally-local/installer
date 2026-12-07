@@ -7,7 +7,7 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { allowanceTokens, approxTokens, countedFactor, isBudgetModel, isBudgetModelKey, isFastPlan, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, budgetRate, countedFactor, isBudgetModel, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
 import { weekEnd } from "./week.js";
 import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
@@ -121,12 +121,6 @@ export type PlanDecision =
 
 export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: number; planBudgetOn?: boolean };
 
-/** The shared budget's rate for a model id (DeepSeek 1, Hy4 2/3, GLM 10/3); undefined off the budget. */
-function budgetRate(modelId: string): number | undefined {
-  const key = (Object.keys(PLAN_MODEL_KEYS) as Array<keyof typeof PLAN_MODEL_KEYS>).find((k) => PLAN_MODEL_KEYS[k] === modelId);
-  return key !== undefined && isBudgetModelKey(key) ? PLAN_MODEL_RATES[key] : undefined;
-}
-
 /**
  * What the rest of the plan still has this week when `except` hit its cap, as one sentence the
  * refusal carries: "Kimi K3.1 still has ~1.2M left: switch your model to
@@ -136,17 +130,17 @@ function budgetRate(modelId: string): number | undefined {
  * budget nearly spent never promises the model's whole cap. Undefined when nothing else has room:
  * the refusal then stands on its own, never claiming there is a way left when there isn't.
  */
-export function stillAvailableLine(plan: PaidPlan, counted: Readonly<Record<string, number>>, config: PlanDecisionConfig, except: string): string | undefined {
+export function stillAvailableLine(plan: PaidPlan, counted: Readonly<Record<string, number>>, config: PlanDecisionConfig, except: string, drawn?: number): string | undefined {
   const budgetOn = config.planBudgetOn !== false && !isFastPlan(plan);
   const budget = planBudget(plan, config);
-  const budgetLeft = budgetOn ? budget.countedUnits - planBudgetUsed(plan, counted, config) : 0;
+  const budgetLeft = budgetOn ? budget.countedUnits - planBudgetUsed(plan, counted, config, drawn) : 0;
   const factor = countedFactor(config.cachedTokenWeight);
   for (const limit of planLimits(plan, config)) {
     if (limit.model === except || limit.countedTokens <= 0) continue;
     const used = counted[limit.model] ?? 0;
     if (used >= limit.countedTokens) continue;
     let leftCounted = limit.countedTokens - used;
-    const rate = budgetRate(limit.model);
+    const rate = budgetRate(limit.model)?.rate;
     if (budgetOn && rate !== undefined) {
       // The shared budget has the final say on a budget model (ENG-369).
       if (budgetLeft <= 0) continue;
@@ -174,6 +168,8 @@ export function decide(input: {
   plan: PaidPlan;
   requested: string;
   counted: Readonly<Record<string, number>>;
+  /** This week's budget units actually drawn (ENG-428); undefined: computed from `counted` (none drawn yet). */
+  budgetDrawnUnits?: number;
   fallback: boolean;
   /** Whether DeepSeek can serve right now (its provider has credit). */
   deepseekAvailable: boolean;
@@ -205,12 +201,12 @@ export function decide(input: {
   const budgetSpent = () => {
     if (!budgetOn) return undefined;
     const budget = planBudget(plan, config);
-    const used = planBudgetUsed(plan, input.counted, config);
+    const used = planBudgetUsed(plan, input.counted, config, input.budgetDrawnUnits);
     return used >= budget.countedUnits ? { budget, used } : undefined;
   };
   if (isBudgetModel(requested)) {
     const spent = budgetSpent();
-    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback, input.counted);
+    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits);
   }
   if (meter.counted < meter.limit) return { kind: "serve", model: requested, meter, fellBack: false };
   // Used up: DeepSeek in its place when the person allows it and DeepSeek has room. DeepSeek
@@ -219,13 +215,13 @@ export function decide(input: {
     const deepseek = meterFor(plan, DEEPSEEK_MODEL, input.counted[DEEPSEEK_MODEL] ?? 0, config);
     if (deepseek) {
       const spent = budgetSpent();
-      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback, input.counted);
+      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits);
       if (deepseek.counted < deepseek.limit) {
         return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
       }
     }
   }
-  return limitRefusal(plan, meter, now, config, input.fallback, input.counted);
+  return limitRefusal(plan, meter, now, config, input.fallback, input.counted, input.budgetDrawnUnits);
 }
 
 /**
@@ -249,10 +245,11 @@ export function budgetRefusal(
   config: PlanDecisionConfig,
   fallback = true,
   counted?: Readonly<Record<string, number>>,
+  drawn?: number,
 ): Extract<PlanDecision, { kind: "refuse" }> {
   const upgrade = upgradeFor(plan, meter.model, config);
   const usedReal = usedUnits / countedFactor(config.cachedTokenWeight);
-  const available = counted ? stillAvailableLine(plan, counted, config, meter.model) : undefined;
+  const available = counted ? stillAvailableLine(plan, counted, config, meter.model, drawn) : undefined;
   return {
     kind: "refuse",
     status: 402,
@@ -274,14 +271,14 @@ export function budgetRefusal(
 }
 
 /** The 100% refusal for a meter, with the upgrade line when a bigger plan has more of the model. */
-export function limitRefusal(plan: PaidPlan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true, counted?: Readonly<Record<string, number>>): Extract<PlanDecision, { kind: "refuse" }> {
+export function limitRefusal(plan: PaidPlan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true, counted?: Readonly<Record<string, number>>, drawn?: number): Extract<PlanDecision, { kind: "refuse" }> {
   const upgrade = upgradeFor(plan, meter.model, config);
   const resetsAt = new Date(weekEnd(now)).toISOString();
   // On a standard plan with the budget on, a budget model's cap is a safety net inside the budget,
   // not an allowance of its own (the Fast line's single model is the plan's whole allowance).
   // Kimi's cap IS its own weekly allowance (ENG-310), so it reads as a weekly limit.
   const safetyCap = config.planBudgetOn !== false && !isFastPlan(plan) && isBudgetModel(meter.model);
-  const available = counted ? stillAvailableLine(plan, counted, config, meter.model) : undefined;
+  const available = counted ? stillAvailableLine(plan, counted, config, meter.model, drawn) : undefined;
   return {
     kind: "refuse",
     status: 402,

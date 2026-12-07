@@ -26,7 +26,7 @@ import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { InternalAccountError } from "./internal-accounts.js";
-import { META, METER_SCHEMA, bonusUsdThisWeek, claimNotice, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, pruneMeters, readMeta, recordMeter, tierOf, writeMeta, type MeterSnapshot } from "./plan-meter.js";
+import { META, METER_SCHEMA, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimNotice, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, pruneMeters, readMeta, recordMeter, tierOf, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
   addTrialUsage,
@@ -41,7 +41,7 @@ import {
   type TrialKind,
   type TrialMeter,
 } from "./trials.js";
-import { isPaidPlan, PLAN_CACHED_SHARE, type PlanTier } from "./plans.js";
+import { budgetRate, isPaidPlan, PLAN_CACHED_SHARE, type PlanTier } from "./plans.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 
 /**
@@ -298,6 +298,13 @@ export interface PlanState {
   converting: boolean;
   /** The account is on dl.new's Free plan (free-plan.ts): no card, DeepSeek only, a weekly cap. */
   freePlan: boolean;
+  /**
+   * This week's shared budget actually drawn, in budget units (ENG-428): each request at the rate
+   * of the model the person asked for. Undefined before the first draw of the week (before
+   * budget_usage shipped, or a week with nothing drawn yet): the budget is then computed from the
+   * per-model meters as before.
+   */
+  budgetDrawnUnits?: number;
 }
 
 export type ReserveResult =
@@ -518,6 +525,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       for (const statement of SCHEMA) this.ctx.storage.sql.exec(statement);
       for (const statement of METER_SCHEMA) this.ctx.storage.sql.exec(statement);
       migrateMeters(this.ctx.storage.sql);
+      // Weeks recorded before budget_usage shipped read as planBudgetUsed computed them (ENG-428).
+      backfillBudgetUsage(this.ctx.storage.sql);
       for (const statement of ACCOUNT_TRIAL_SCHEMA) this.ctx.storage.sql.exec(statement);
       for (const statement of ACCOUNT_NOTICE_SCHEMA) this.ctx.storage.sql.exec(statement);
       // Reservations made before billing were all against the weekly allowance, unpaid.
@@ -814,7 +823,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const counted: Record<string, number> = {};
     for (const model of models) counted[model] = countedThisWeek(sql, model, now);
-    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() };
+    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now) };
   }
 
   /**
@@ -948,6 +957,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
     noUsage?: { outputTokens: number; prices: TokenPrices | undefined; cachedTokenWeight: number };
     /** For the per-model meters (plan-meter.ts): the client, whether a backup or fallback served, and whether the GPT-6 bonus paid. */
     meter?: { tool: string; failover: boolean; bonus: boolean; trial?: boolean };
+    /**
+     * The model the person asked for, when it draws the shared budget (ENG-428): the budget is
+     * recorded at its rate, not the rate of the fallback that served. Undefined: no budget draw.
+     */
+    budgetModel?: string;
     limits: Limits;
     now: number;
     /**
@@ -1009,6 +1023,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
           failover: input.meter.failover,
           bonus: input.meter.bonus,
           ...(input.meter.trial ? { trial: true } : {}),
+          budget: budgetRate(input.budgetModel),
           now: input.now,
         });
       }
