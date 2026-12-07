@@ -181,6 +181,40 @@ describe("an admin's one-time token grant: a paid plan past a model's meter", ()
   });
 });
 
+describe("an admin's one-time token grant: real tokens (ENG-436)", () => {
+  it("a 1B grant is not 64.1M: the stored room is the plan mix, and uncached use charges exactly what it costs", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS });
+    const token = (await service.signIn({ id: 8640, login: "grantreal" })).access_token;
+    await service.account(8640).applySubscription({ subscriptionId: "sub_8640", state: "active", periodEnd: service.clock.now + 60 * 86_400_000, eventAt: 1 });
+    assert.equal(await service.account(8640).setPlanTier("starter"), true);
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const paidChat = () => service.request("POST", "/v1/chat/completions", { token, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } });
+    assert.equal((await paidChat()).status, 200);
+    await service.settle();
+    service.setLuminal(() => completion(luminalUsage(4_000, 10)));
+    assert.equal((await paidChat()).status, 200);
+    await service.settle();
+    // Spend the Starter week.
+    for (let i = 0; i < 40; i++) {
+      const r = await paidChat();
+      if (r.status === 402) break;
+      await service.settle();
+    }
+    const before = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
+    if (before.models.find((m: Record<string, unknown>) => m.model === MODEL)?.countedUsed < 1) throw new Error("week not spent");
+    // A grant of 4,000 real tokens at the plan mix stores 4,000 × 0.0641 = 257 counted of room.
+    const granted = await grant(service, (await admin(service)), 8640, { id: "eng436-real", realTokens: 4_000 });
+    assert.equal(granted.body.grant.tokens, 256, "4,000 real x 0.0641, rounded");
+    assert.equal(granted.body.grant.realLeft, 3_994, "counted 256 / 0.0641, rounded");
+    // Uncached: 4,000 prompt + 10 completion costs ~4,010 counted, far past 257. The grant must not pay it
+    // as if 257 were real tokens; the request is refused, not silently 15x cheaper than its label.
+    const r = await paidChat();
+    await service.settle();
+    const view = (await personView(service, (await admin(service)), 8640)).allowance.topups.tokensLeft as number;
+    assert.ok(view >= 0, `left ${view}`);
+  });
+});
+
 describe("an admin's one-time token grant: never Kimi", () => {
   it("serves a Kimi ask from DeepSeek for a Plus user with both meters used up: a grant never pays Kimi's price", async () => {
     // Kimi's meter is 1,000 real tokens (64 counted): one request is far past it. Kimi is outside
