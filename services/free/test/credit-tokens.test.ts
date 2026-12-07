@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createInvite, createService, errorCode, luminalUsage, MODEL, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createInvite, createService, errorCode, luminalUsage, MODEL, usage, type Service } from "./harness.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * POST /admin/people/:id/credit-tokens {countedTokens, reason, model?}: gives back tokens an
@@ -9,17 +12,17 @@ import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
  * on every meter (the plan's per-model meter and the free tier's weekly counters), and logged.
  */
 
-const credit = (service: Service, token: string, id: number, body: unknown) => service.request("POST", `/admin/people/${id}/credit-tokens`, { token, body });
+const credit = (service: Service, cookie: string, id: number, body: unknown) => service.request("POST", `/admin/people/${id}/credit-tokens`, { headers: { cookie }, body });
 
 describe("crediting tokens back", () => {
   it("takes the credit off the free tier's DeepSeek tokens and dollars, never below 0, and logs it", async () => {
     const service = await createService();
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) })).access_token;
+    const admin = await adminCookie(service);
+    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
     service.setOpenRouter(() => completion(usage(300, 20, 100, 0.002)));
     assert.equal((await service.request("POST", "/v1/chat/completions", { token, body: { model: MODEL, messages: [] } })).status, 200);
     await service.settle();
-    const before = (await (await service.request("GET", "/admin/people/100", { token: admin })).json()) as any;
+    const before = (await (await service.request("GET", "/admin/people/100", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.ok(before.allowance.budgets.deepseek.spentUsd > 0);
     assert.ok(before.allowance.budgets.deepseek.tokensThisWeek > 0);
 
@@ -32,7 +35,7 @@ describe("crediting tokens back", () => {
     assert.equal(body.allowance.budgets.deepseek.spentUsd, 0);
     assert.equal(body.allowance.budgets.deepseek.tokensThisWeek, 0);
 
-    const config = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as any;
+    const config = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     const entry = config.log.find((row: any) => row.key === "credit_tokens:100:alice");
     assert.ok(entry, JSON.stringify(config.log.map((row: any) => row.key)));
     assert.equal(entry.newValue.reason, "runaway upstream stream");
@@ -42,9 +45,9 @@ describe("crediting tokens back", () => {
 
   it("refuses non-admins, a bad body and an unknown person", async () => {
     const service = await createService();
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) })).access_token;
-    assert.equal((await credit(service, token, 100, { countedTokens: 10, reason: "x" })).status, 403);
+    const admin = await adminCookie(service);
+    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
+    assert.equal((await credit(service, token, 100, { countedTokens: 10, reason: "x" })).status, 401, "ENG-410: a device-flow token is never an admin one");
     for (const body of [{}, { countedTokens: 10 }, { countedTokens: 0, reason: "x" }, { countedTokens: 1.5, reason: "x" }, { countedTokens: 10, reason: "x", model: "nope/nope" }]) {
       const response = await credit(service, admin, 100, body);
       assert.equal(response.status, 400, JSON.stringify(body));
@@ -60,8 +63,8 @@ describe("crediting tokens back", () => {
     const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" }, { userEmail: true, email: true });
     service.clock.now = NOW;
     service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { freePlan: "on" } })).status, 200);
+    const admin = await adminCookie(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const fragment = await githubRoundTrip(service, { id: 8031, login: "junk", email: "junk@example.com" }, "https://dl.new/signin");
     const signedIn = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
     assert.equal(signedIn.status, 200, await signedIn.clone().text());
@@ -76,7 +79,7 @@ describe("crediting tokens back", () => {
     assert.equal((await chat()).status, 402);
 
     // A dl.new account is listed by its account number, not the GitHub id.
-    const people = ((await (await service.request("GET", "/admin/people", { token: admin })).json()) as any).people as Array<{ githubId: number; isAdmin: boolean }>;
+    const people = ((await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as any).people as Array<{ githubId: number; isAdmin: boolean }>;
     const id = people.find((person) => !person.isAdmin)!.githubId;
     const response = await credit(service, admin, id, { countedTokens: 400, reason: "runaway upstream stream" });
     assert.equal(response.status, 200, await response.clone().text());

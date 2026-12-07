@@ -6,6 +6,7 @@ import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
 import { broadcastCopyProblem, hasCapitals } from "../src/broadcast.js";
 import { bindingSender, userEmailRoute, userEmailRoutes, userEmailTransport } from "../src/user-email-send.js";
+import { adminCookie } from "./admin-web.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
@@ -141,8 +142,8 @@ describe("emails to users through Cloudflare Email Service", () => {
 describe("POST /admin/emails/test", () => {
   it("sends one email of the kind to the address, exactly as a user gets it, and touches no user record", async () => {
     const s = await createService({ OPEN_ADMISSION: "true", USER_EMAILS: "false" }, { userEmail: true });
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const response = await s.request("POST", "/admin/emails/test", { token: admin, body: { kind: "gone_quiet", to: "me@example.org" } });
+    const admin = await adminCookie(s);
+    const response = await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { kind: "gone_quiet", to: "me@example.org" } });
     assert.equal(response.status, 200);
     const body = (await response.json()) as { sent: boolean; provider: string; messageId: string };
     assert.deepEqual([body.sent, body.provider, body.messageId], [true, "cloudflare", "cf-1"]);
@@ -152,58 +153,61 @@ describe("POST /admin/emails/test", () => {
     assert.equal(message.subject, "quick question");
     assert.match((message.headers as Record<string, string>)["List-Unsubscribe"]!, new RegExp(`/email/stop\\?u=${ADMIN_ID}&t=`));
     assert.deepEqual(rows(s), [], "no user_emails row: it counts as a send for nobody");
-    assert.equal((await s.directory().getPerson(ADMIN_ID)).email_stop, 0);
+    // The dashboard sign-in (ENG-410) lists no person in the Directory; create none for it.
+    assert.equal(await s.directory().getPerson(ADMIN_ID), undefined, "a dashboard sign-in doesn't sign the owner up");
   });
 
   it("sends typed copy as a broadcast would, to the admin's own address unless one is given", async () => {
     const s = await createService({ OPEN_ADMISSION: "true", USER_EMAILS: "false" }, { userEmail: true });
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const own = await s.request("POST", "/admin/emails/test", { token: admin, body: { subject: "GPT-6 is in", text: "hey,\r\n\nline two  \n\n" } });
+    // The default `to` is the admin's own contact email, so the owner is signed in (as a person).
+    await s.signIn({ id: ADMIN_ID, login: "owner" });
+    const admin = await adminCookie(s);
+    const own = await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { subject: "GPT-6 is in", text: "hey,\r\n\nline two  \n\n" } });
     assert.equal(own.status, 200);
     const message = s.calls.userEmail.at(-1)!;
     assert.equal(message.to, "owner.1@example.com");
     assert.equal(message.subject, "GPT-6 is in");
     assert.match(String(message.text), /^hey,\n\nline two\n\n.*\/email\/stop\?u=1&t=/s);
-    const other = await s.request("POST", "/admin/emails/test", { token: admin, body: { subject: "hi", text: "hey", to: "me@example.org" } });
+    const other = await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { subject: "hi", text: "hey", to: "me@example.org" } });
     assert.equal(other.status, 200);
     assert.equal(s.calls.userEmail.at(-1)!.to, "me@example.org");
-    assert.equal((await s.request("POST", "/admin/emails/test", { token: admin, body: { subject: "hi — there", text: "hey" } })).status, 400);
-    assert.equal((await s.request("POST", "/admin/emails/test", { token: admin, body: { subject: "", text: "hey" } })).status, 400);
+    assert.equal((await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { subject: "hi — there", text: "hey" } })).status, 400);
+    assert.equal((await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { subject: "", text: "hey" } })).status, 400);
     assert.deepEqual(rows(s), []);
   });
 
   it("is for admins only and checks its input", async () => {
     const s = await createService({ OPEN_ADMISSION: "true" }, { userEmail: true });
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(s);
     const user = (await s.signIn({ id: 401, login: "finn" })).access_token;
     const before = s.calls.userEmail.length;
-    assert.equal((await s.request("POST", "/admin/emails/test", { token: user, body: { kind: "welcome", to: "me@example.org" } })).status, 403);
-    assert.equal((await s.request("POST", "/admin/emails/test", { token: admin, body: { kind: "nope", to: "me@example.org" } })).status, 400);
-    assert.equal((await s.request("POST", "/admin/emails/test", { token: admin, body: { kind: "welcome", to: "me@example.org\r\nBcc: x@y.z" } })).status, 400);
+    assert.equal((await s.request("POST", "/admin/emails/test", { token: user, body: { kind: "welcome", to: "me@example.org" } })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    assert.equal((await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { kind: "nope", to: "me@example.org" } })).status, 400);
+    assert.equal((await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { kind: "welcome", to: "me@example.org\r\nBcc: x@y.z" } })).status, 400);
     assert.equal(s.calls.userEmail.length, before);
   });
 
   it("reports the provider's refusal code", async () => {
     const s = await createService({ OPEN_ADMISSION: "true" }, { userEmail: true });
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(s);
     s.setUserEmail(() => {
       throw refusal("E_SENDER_NOT_VERIFIED");
     });
-    const response = await s.request("POST", "/admin/emails/test", { token: admin, body: { kind: "welcome", to: "me@example.org" } });
+    const response = await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { kind: "welcome", to: "me@example.org" } });
     assert.equal(response.status, 502);
     assert.match(await response.text(), /E_SENDER_NOT_VERIFIED/);
   });
 
   it("says so when there is no provider", async () => {
     const s = await createService({ OPEN_ADMISSION: "true" });
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await s.request("POST", "/admin/emails/test", { token: admin, body: { kind: "welcome", to: "me@example.org" } })).status, 503);
+    const admin = await adminCookie(s);
+    assert.equal((await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { kind: "welcome", to: "me@example.org" } })).status, 503);
   });
 
   it("goes through Resend when there is no binding", async () => {
     const s = await createService({ OPEN_ADMISSION: "true", RESEND_API_KEY: "re_test_key" });
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const response = await s.request("POST", "/admin/emails/test", { token: admin, body: { kind: "week_80", to: "me@example.org" } });
+    const admin = await adminCookie(s);
+    const response = await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { kind: "week_80", to: "me@example.org" } });
     assert.equal(response.status, 200);
     assert.equal(s.calls.resend.length, 1);
     assert.deepEqual(s.calls.resend[0]!.body.to, ["me@example.org"]);
@@ -228,11 +232,12 @@ describe("POST /admin/emails/broadcast", () => {
     await s.directory().setEmailStop(504);
     await admit(s, 505, "lou", Date.parse("2026-10-23T10:00:00Z"), null); // no email
     s.clock.now = NOW + DAY; // a new day: no other email went today
-    return { s, admin: (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token };
+    return { s, admin: await adminCookie(s) };
   }
 
   async function broadcast(s: Service, admin: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, any> }> {
-    const response = await s.request("POST", "/admin/emails/broadcast", { token: admin, body });
+    // `admin` is an admin session cookie; anyone else's is refused.
+    const response = await s.request("POST", "/admin/emails/broadcast", { headers: { cookie: admin }, body });
     return { status: response.status, body: (await response.json()) as Record<string, any> };
   }
 
@@ -269,7 +274,8 @@ describe("POST /admin/emails/broadcast", () => {
     assert.deepEqual([first.body.sent, first.body.failed], [1, 0]);
     assert.deepEqual(s.calls.userEmail.slice(before).map((message) => message.to), ["sasha@example.com"]);
     s.clock.now += DAY;
-    const fresh = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    // A session for the new day (the first one is an hour old by now); the same admin.
+    const fresh = await adminCookie(s);
     const second = await broadcast(s, fresh, { ...COPY, audience: "all", dryRun: false, githubIds: [paid] });
     assert.equal(second.body.sent, 0);
     assert.equal(s.calls.userEmail.length, before + 1);
@@ -308,7 +314,7 @@ describe("POST /admin/emails/broadcast", () => {
     const first = await broadcast(s, admin, { ...COPY, audience: "full", dryRun: false });
     assert.equal(first.body.sent, 2, "gail and iris got the first wording");
     s.clock.now += DAY;
-    admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    admin = await adminCookie(s);
     const reworded = { ...COPY, subject: "a shorter check-in" };
     const dry = await broadcast(s, admin, { ...reworded, audience: "all", dryRun: true, skipIfSent: first.body.id });
     assert.deepEqual(dry.body.sample.map((person: { githubId: number }) => person.githubId), [501], "only hal, who didn't get it");
@@ -340,7 +346,8 @@ describe("POST /admin/emails/broadcast", () => {
     const again = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: false });
     assert.deepEqual([again.body.sent, again.body.remaining], [0, 0]);
     s.clock.now += 3 * DAY;
-    const fresh = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    // Signing in again moves who "the admin" is, not which session signs in.
+    const fresh = (await s.signIn({ id: ADMIN_ID, login: "owner" })) && (await adminCookie(s));
     const later = await broadcast(s, fresh, { ...COPY, audience: "full", dryRun: false });
     assert.equal(later.body.sent, 0, "the same message never goes twice, whatever the filters");
     assert.equal(s.calls.userEmail.length, before + 3);
@@ -385,7 +392,8 @@ describe("POST /admin/emails/broadcast", () => {
     assert.deepEqual(rows(s).filter((row) => row.kind === "broadcast" && row.status === "sent").map((row) => row.github_id).sort(), [500, 502]);
     // A retry sends nothing twice; hal, never listed, was never emailed.
     s.clock.now += DAY;
-    const fresh = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    // Signing in again moves who "the admin" is, not which session signs in.
+    const fresh = (await s.signIn({ id: ADMIN_ID, login: "owner" })) && (await adminCookie(s));
     assert.equal((await broadcast(s, fresh, { ...COPY, audience: "all", dryRun: true, githubIds: listed })).body.count, 0);
     assert.equal((await broadcast(s, fresh, { ...COPY, audience: "all", dryRun: true })).body.count, 1, "hal is still waiting");
     // A reworded resend with skipIfSent skips the listed people who got the first one.
@@ -411,7 +419,8 @@ describe("POST /admin/emails/broadcast", () => {
     const dry = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: true });
     assert.deepEqual([dry.body.count, dry.body.waitingForTomorrow], [3, 1]);
     s.clock.now += DAY;
-    const fresh = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    // Signing in again moves who "the admin" is, not which session signs in.
+    const fresh = (await s.signIn({ id: ADMIN_ID, login: "owner" })) && (await adminCookie(s));
     const next = await broadcast(s, fresh, { ...COPY, audience: "all", dryRun: true });
     assert.deepEqual([next.body.count, next.body.waitingForTomorrow], [4, 0]);
   });
@@ -451,8 +460,8 @@ describe("POST /admin/emails/broadcast", () => {
   it("is for admins only, and refuses to send while user emails are off", async () => {
     const { s, admin } = await setup();
     const user = (await s.signIn({ id: 502, login: "iris" })).access_token;
-    assert.equal((await broadcast(s, user, { ...COPY, audience: "all", dryRun: true })).status, 403);
-    assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { userEmails: false } })).status, 200);
+    assert.equal((await broadcast(s, user, { ...COPY, audience: "all", dryRun: true })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: await adminCookie(s) }, body: { userEmails: false } })).status, 200);
     assert.equal((await broadcast(s, admin, { ...COPY, audience: "all", dryRun: false })).status, 409);
     assert.equal((await broadcast(s, admin, { ...COPY, audience: "all", dryRun: true })).status, 200);
   });
@@ -497,7 +506,7 @@ describe("POST /admin/emails/broadcast", () => {
       assert.equal(s.calls.resend.length, 2);
       assert.equal((await broadcast(s, admin, { ...COPY, audience: "all", dryRun: false })).body.sent, 0, "no room left today");
       // The setting changes at runtime like the others.
-      assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { resendBulkDailyMax: 3 } })).status, 200);
+      assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: await adminCookie(s) }, body: { resendBulkDailyMax: 3 } })).status, 200);
       const raised = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: false });
       assert.deepEqual([raised.body.sent, raised.body.remaining], [1, 0]);
       assert.equal(budgetRows(s).resend_bulk, 3);
@@ -530,8 +539,8 @@ describe("POST /admin/emails/broadcast", () => {
 
     it("goes back to the binding with broadcastEmailProvider cloudflare (POST /admin/config), against the binding's bulk share", async () => {
       const { s, admin } = await setup(RESEND);
-      assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { broadcastEmailProvider: "mailgun" } })).status, 400);
-      assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { broadcastEmailProvider: "cloudflare" } })).status, 200);
+      assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: await adminCookie(s) }, body: { broadcastEmailProvider: "mailgun" } })).status, 400);
+      assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: await adminCookie(s) }, body: { broadcastEmailProvider: "cloudflare" } })).status, 200);
       const result = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: false });
       assert.deepEqual([result.body.provider, result.body.sent], ["cloudflare", 3]);
       assert.equal(s.calls.resend.length, 0);
@@ -548,9 +557,9 @@ describe("POST /admin/emails/broadcast", () => {
       assert.equal(s.calls.userEmail.length, 0);
       assert.equal(budgetRows(s).resend_bulk, 1);
       // The admin's test email takes the provider the real one would: typed copy as a broadcast, a kind like any other.
-      const typed = await s.request("POST", "/admin/emails/test", { token: admin, body: { subject: "hi", text: "hey", to: "me@example.org" } });
+      const typed = await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { subject: "hi", text: "hey", to: "me@example.org" } });
       assert.equal(((await typed.json()) as { provider: string }).provider, "resend");
-      const granted = await s.request("POST", "/admin/emails/test", { token: admin, body: { kind: "access_granted", to: "me@example.org" } });
+      const granted = await s.request("POST", "/admin/emails/test", { headers: { cookie: await adminCookie(s) }, body: { kind: "access_granted", to: "me@example.org" } });
       assert.equal(((await granted.json()) as { provider: string }).provider, "resend");
       assert.equal((s.calls.resend.at(-1)!.body.to as string[])[0], "me@example.org");
     });

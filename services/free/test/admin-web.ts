@@ -1,14 +1,8 @@
-import { ADMIN_ID, type Service } from "./harness.js";
+import { adminSignIn, type Service } from "./harness.js";
 
-/** The dashboard's browser session for the admin. */
+/** The dashboard's browser session for the admin (ENG-410: admins only through this session). */
 export async function adminCookie(s: Service): Promise<string> {
-  const start = await s.request("GET", "/admin/signin");
-  const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
-  const oauthCookie = start.headers.get("set-cookie")!.split(";")[0]!;
-  const response = await s.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, {
-    headers: { cookie: oauthCookie },
-  });
-  return response.headers.getSetCookie().find((cookie) => cookie.startsWith("__Host-dl_admin="))!.split(";")[0]!;
+  return adminSignIn(s.request);
 }
 
 export const csrfOf = (html: string) => /name="csrf" value="([0-9a-f]{64})"/.exec(html)![1]!;

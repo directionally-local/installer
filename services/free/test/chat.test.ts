@@ -1,13 +1,16 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createInvite, createService, errorCode, MODEL, openaiResponse, responsesUsage, sse, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createInvite, createService, errorCode, MODEL, openaiResponse, responsesUsage, sse, usage, type Service } from "./harness.js";
 import { chargedTokens, estimatedUsage } from "../src/quota.js";
 import { PLAN_CACHED_SHARE } from "../src/plans.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; adminToken: string }> {
   const service = await createService(vars);
   const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
+  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
   return { service, token, adminToken };
 }
 
@@ -85,7 +88,8 @@ describe("chat completions", () => {
 
   it("lets the admin change the routing at runtime, and validates it", async () => {
     const { service, token, adminToken } = await member();
-    const set = (body: unknown) => service.request("POST", "/admin/config", { token: adminToken, body });
+    const cookie = await adminCookie(service);
+    const set = (body: unknown) => service.request("POST", "/admin/config", { headers: { cookie }, body });
     assert.equal((await set({ openRouterProviderOrder: ["deepinfra"], openRouterQuantizations: ["bf16"], openRouterDataCollection: "allow" })).status, 200);
     await chat(service, token);
     assert.deepEqual(service.calls.openRouter.at(-1)!.body.provider, { order: ["deepinfra"], allow_fallbacks: true, quantizations: ["bf16"], data_collection: "allow" });
@@ -127,11 +131,11 @@ describe("chat completions", () => {
   it("lets the admin change the cached-token weight at runtime", async () => {
     const { service, token, adminToken } = await member();
     service.setOpenRouter(() => completion(usage(1200, 34, 1000)));
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { cachedTokenWeight: 0.25 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { cachedTokenWeight: 0.25 } })).status, 200);
     await chat(service, token);
     assert.equal((await me(service, token)).usedThisWeek, 484);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { cachedTokenWeight: 1.5 } })).status, 400);
-    await service.request("POST", "/admin/config", { token: adminToken, body: { cachedTokenWeight: null } });
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { cachedTokenWeight: 1.5 } })).status, 400);
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { cachedTokenWeight: null } });
     await chat(service, token);
     assert.equal((await me(service, token)).usedThisWeek, 484 + 254);
   });
@@ -187,15 +191,15 @@ describe("chat completions", () => {
   it("clamps max_tokens so a request can't overshoot, then refuses with quota_exceeded", async () => {
     // GPT-6 Luna: DeepSeek has no token cap to clamp to.
     const { service, token, adminToken } = await member({ OPENAI_API_KEY: "sk-openai-test" });
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { tokensPerWeek: 5000 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { tokensPerWeek: 5000 } });
     service.setOpenAI(() => openaiResponse(responsesUsage(40, 10)));
     await lunaChat(service, token, { max_tokens: 100_000 });
     const firstMax = service.calls.openai[0]!.body.max_output_tokens as number;
     assert.ok(firstMax <= 5000 && firstMax > 0);
 
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { usedThisWeek: 4900 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { usedThisWeek: 4900 } });
     // DeepSeek's week used up too: the existing quota_exceeded applies (see gpt_limit for the other case).
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { deepseekSpentUsdThisWeek: 1000 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { deepseekSpentUsdThisWeek: 1000 } });
     const refused = await lunaChat(service, token);
     assert.equal(refused.status, 402);
     const body = (await refused.json()) as { error: { code: string; resetsAt: string; reason: string } };
@@ -208,7 +212,7 @@ describe("chat completions", () => {
 
   it("holds concurrent reservations against the same allowance", async () => {
     const { service, token, adminToken } = await member({ OPENAI_API_KEY: "sk-openai-test" });
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { tokensPerWeek: 2000 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { tokensPerWeek: 2000 } });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     service.setOpenAI(async () => {
@@ -239,7 +243,7 @@ describe("chat completions", () => {
 
   it("resets the allowance on Monday 00:00 UTC", async () => {
     const { service, token, adminToken } = await member();
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { usedThisWeek: 50_000_000, spentUsdThisWeek: 1000, deepseekSpentUsdThisWeek: 1000 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { usedThisWeek: 50_000_000, spentUsdThisWeek: 1000, deepseekSpentUsdThisWeek: 1000 } });
     assert.equal(await errorCode(await chat(service, token)), "quota_exceeded");
     service.clock.now = Date.parse("2026-11-08T23:59:59.000Z");
     const refreshed = (await (await service.request("POST", "/v1/token/refresh", { body: { refresh_token: (await service.signIn({ id: 100, login: "alice" })).refresh_token } })).json()) as { access_token: string };
@@ -365,7 +369,7 @@ describe("kill switch and global caps", () => {
 
   it("pauses and unpauses from the admin API", async () => {
     const { service, token, adminToken } = await member();
-    assert.equal((await service.request("POST", "/admin/pause", { token: adminToken })).status, 200);
+    assert.equal((await service.request("POST", "/admin/pause", { headers: { cookie: await adminCookie(service) } })).status, 200);
     assert.equal(await errorCode(await chat(service, token)), "service_paused");
     const admin = await chat(service, adminToken);
     assert.equal(admin.status, 503);
@@ -373,7 +377,7 @@ describe("kill switch and global caps", () => {
     assert.equal(pausedBody.error.code, "service_paused", "the kill switch stops admins too");
     assert.equal(pausedBody.error.message, "dl is paused for everyone right now; your own key still works. Try again later.");
     assert.doesNotMatch(pausedBody.error.message, /free tier|free tokens/i);
-    await service.request("POST", "/admin/unpause", { token: adminToken });
+    await service.request("POST", "/admin/unpause", { headers: { cookie: await adminCookie(service) } });
     assert.equal((await chat(service, token)).status, 200);
   });
 
@@ -394,7 +398,7 @@ describe("kill switch and global caps", () => {
     assert.equal(stopped.headers.get("retry-after"), String((Date.parse("2026-11-09T00:00:00.000Z") - service.clock.now) / 1000));
     assert.equal((await chat(service, adminToken)).status, 200, "admins aren't stopped by the global caps");
 
-    const spend = (await (await service.request("GET", "/admin/spend", { token: adminToken })).json()) as Record<string, number>;
+    const spend = (await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, number>;
     assert.equal(spend.spentUsd, 0.06);
     assert.equal(spend.adminSpentUsd, 0.12);
 

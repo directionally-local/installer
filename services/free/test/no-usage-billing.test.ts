@@ -1,10 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createInvite, createService, luminalUsage, MODEL, openaiResponse, openRelayCompletion, openRelayUsage, responsesUsage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createInvite, createService, luminalUsage, MODEL, openaiResponse, openRelayCompletion, openRelayUsage, responsesUsage, type Service } from "./harness.js";
 import { modelById } from "../src/models.js";
 import { PLAN_CACHED_SHARE } from "../src/plans.js";
 import { chargedTokens, costAtPrices, costAtPricesOrFallback, DEEPSEEK_MAX_OUTPUT_TOKENS, estimatedUsage, FALLBACK_USD_PER_MILLION_TOKENS, realisticPromptTokens, streamedOutputTokens, type Usage } from "../src/quota.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Requests that end without the provider reporting usage: a client that hangs up, an upstream
@@ -22,8 +25,8 @@ const ip = () => `10.12.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; admin: string }> {
   const service = await createService({ LUMINAL_API_KEY: "lum-test", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) })).access_token;
+  const admin = await adminCookie(service);
+  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
   return { service, token, admin };
 }
 
@@ -251,7 +254,7 @@ describe("the no-usage estimate", () => {
     await assert.rejects((await chat(service, token, agentBody())).text());
     service.setLuminal(() => upstream([], "error"));
     await assert.rejects((await chat(service, token, agentBody())).text());
-    const metrics = (await (await service.request("GET", "/admin/metrics", { token: admin })).json()) as { daily: Array<Record<string, number>> };
+    const metrics = (await (await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { daily: Array<Record<string, number>> };
     const today = metrics.daily.at(-1)!;
     assert.equal(today.noUsageRequests, 2);
     assert.equal(today.noUsagePeople, 1);

@@ -7,6 +7,7 @@ import { readFreeConfig } from "../src/config.js";
 import { emailCampaign, FOOTER, renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS } from "../src/user-emails.js";
 import { planAllowanceText, planBudgetLines, planDescription } from "../src/plan-prices.js";
 import { PLAN_DEFAULTS, planLimits } from "../src/plans.js";
+import { adminCookie } from "./admin-web.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
@@ -349,14 +350,14 @@ describe("emails to users: switches and failures", () => {
 
   it("sends nothing while the userEmails runtime setting is off", async () => {
     const s = await service();
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { userEmails: false } })).status, 200);
+    const admin = await adminCookie(s);
+    assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: await adminCookie(s) }, body: { userEmails: false } })).status, 200);
     await startBrowserFlow(s.request, { id: 702, login: "tess" });
     await admit(s, 703, "uma", RUN - 30 * HOUR);
     await scheduled(s, RUN);
     assert.equal(s.calls.resend.length, 0);
-    const again = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token; // the clock moved on
-    assert.equal((await s.request("POST", "/admin/config", { token: again, body: { userEmails: null } })).status, 200);
+    const again = await adminCookie(s); // the clock moved on
+    assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: again }, body: { userEmails: null } })).status, 200);
     await startBrowserFlow(s.request, { id: 704, login: "vic" });
     assert.deepEqual(sentTo(s), ["vic.704@example.com"]);
   });

@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, MODEL, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 // After the harness: it registers the hooks that stub cloudflare:workers.
 const { providerWeekStartUtc, weekKeyOf } = await import("../src/directory-object.js");
@@ -71,7 +74,7 @@ describe("GET /admin/provider-report.json", () => {
       // An admin's request: never counted.
       { githubId: ADMIN_ID, at: W9 + HOUR, upstream: "openrelay", prompt: 999_999 },
     ]);
-    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W16 + WEEK_MS}`, { token });
+    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W16 + WEEK_MS}`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as { weeks: string[]; providers: ProviderBlock[] };
     assert.deepEqual(body.weeks, ["2026-11-09", "2026-11-16"]);
@@ -105,7 +108,7 @@ describe("GET /admin/provider-report.json", () => {
       { githubId: 424242, at: W9 + HOUR, upstream: "openrelay", prompt: 50_000_000 },
       { githubId: 100, at: W9 + HOUR, upstream: "openrelay", prompt: 10 },
     ]);
-    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W9 + WEEK_MS}`, { token });
+    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W9 + WEEK_MS}`, { headers: { cookie: await adminCookie(service) } });
     const body = (await response.json()) as { providers: ProviderBlock[] };
     assert.equal(provider(body, "openrelay").totals.requests, 1);
     assert.equal(provider(body, "openrelay").totals.users, 1);
@@ -114,9 +117,9 @@ describe("GET /admin/provider-report.json", () => {
   it("is admins only and refuses a bad window", async () => {
     const service = await createService({ OPEN_ADMISSION: "true" });
     const user = (await service.signIn({ id: 100, login: "alice" })).access_token;
-    assert.equal((await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W16}`, { token: user })).status, 403);
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("GET", "/admin/provider-report.json", { token: admin })).status, 400);
-    assert.equal((await service.request("GET", `/admin/provider-report.json?since=${W16}&until=${W9}`, { token: admin })).status, 400);
+    assert.equal((await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W16}`, { token: user })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    const admin = await adminCookie(service);
+    assert.equal((await service.request("GET", "/admin/provider-report.json", { headers: { cookie: admin } })).status, 400);
+    assert.equal((await service.request("GET", `/admin/provider-report.json?since=${W16}&until=${W9}`, { headers: { cookie: admin } })).status, 400);
   });
 });

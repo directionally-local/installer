@@ -6,6 +6,7 @@ import { ConfigError, readFreeConfig } from "../src/config.js";
 import { modelById } from "../src/models.js";
 import { firstChoiceFor, firstChoicePercent, splitBucket, type ProviderSpend } from "../src/providers.js";
 import { applyOverrides, parseSettingsUpdate, readOverrides } from "../src/runtime-config.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * The sticky per-person split of DeepSeek between Luminal and Open Relay
@@ -178,8 +179,7 @@ describe("DeepSeek split: requests", () => {
     assert.equal(response.headers.get("x-dl-fallback"), null);
     assert.deepEqual(rows(service).slice(-2).map((row) => [row.upstream, row.status]), [["luminal", "upstream_error"], ["openrelay", "ok"]]);
 
-    const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const view = (await (await service.request("GET", "/v1/admin/providers?days=7", { token: owner })).json()) as { providers: Array<{ id: string; models?: Array<Record<string, unknown>> }> };
+    const view = (await (await service.request("GET", "/v1/admin/providers?days=7", { headers: { cookie: await adminCookie(service) } })).json()) as { providers: Array<{ id: string; models?: Array<Record<string, unknown>> }> };
     const models = view.providers.find((provider) => provider.id === "openrelay")!.models!;
     assert.equal(models.find((model) => model.id === MODEL)!.firstChoicePercent, 50);
     assert.equal("firstChoicePercent" in models.find((model) => model.id === KIMI)!, false);

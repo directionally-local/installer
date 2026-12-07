@@ -1,9 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { accountObjectName, parseAccountId } from "../src/accounts.js";
 import { DEFAULT_GRANT_DAYS, MAX_GRANT_REAL_TOKENS, parseTokenGrant, TOKEN_GRANT_USAGE } from "../src/grant.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * An admin's one-time token grant (ENG-95): POST /admin/people/:githubId/grant {id, realTokens,
@@ -51,12 +54,12 @@ async function freeAccount(service: Service, user: { id: number; login: string; 
 const chat = (service: Service, key: string, model = MODEL) => service.request("POST", "/v1/chat/completions", { token: key, body: { model, messages: [{ role: "user", content: "hello" }] } });
 
 const grant = async (service: Service, token: string, githubId: number, body: Record<string, unknown>) => {
-  const response = await service.request("POST", `/admin/people/${githubId}/grant`, { token, body });
+  const response = await service.request("POST", `/admin/people/${githubId}/grant`, { headers: { cookie: await adminCookie(service) }, body });
   return { status: response.status, body: (await response.json()) as Record<string, any> };
 };
 
 const personView = async (service: Service, token: string, githubId: number) =>
-  (await (await service.request("GET", `/admin/people/${githubId}`, { token })).json()) as Record<string, any>;
+  (await (await service.request("GET", `/admin/people/${githubId}`, { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
 
 describe("an admin's one-time token grant: parsing", () => {
   it("takes {id, realTokens, days?} in real tokens, and refuses the rest", () => {
@@ -86,7 +89,7 @@ describe("an admin's one-time token grant: a Free account past its week", () => 
   it("serves past the Free plan's cap off the grant, shows it in the admin view, and is idempotent on id", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { key, account } = await freeAccount(service, { id: 8500, login: "burner", email: "burner@example.com" });
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
@@ -137,7 +140,7 @@ describe("an admin's one-time token grant: a Free account past its week", () => 
   it("refuses a grant with no person, or one past the limits", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     assert.equal((await grant(service, adminToken, 999_999, { id: "nobody", realTokens: 1000 })).status, 404);
     const { key, account } = await freeAccount(service, { id: 8510, login: "someone", email: "someone@example.com" });
     assert.equal((await chat(service, key)).status, 200);
@@ -285,7 +288,7 @@ describe("an admin's one-time token grant: a family budget of zero stays off (EN
   it("and a grant expires: past its days it serves nothing", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { key, account } = await freeAccount(service, { id: 8710, login: "expiring", email: "expiring@example.com" });
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
@@ -305,16 +308,16 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
   it("removes the grant from the view and the allowance, and leaves sessions and keys alone", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { key, account } = await freeAccount(service, { id: 8800, login: "mistake", email: "mistake@example.com" });
     assert.equal((await grant(service, adminToken, account, { id: "eng141-oops", realTokens: 10_000, days: 30 })).status, 200);
     const before = await personView(service, adminToken, account);
     assert.equal(before.tokenGrants.length, 1);
     assert.equal(before.allowance.topups.tokensLeft, 641);
-    assert.equal((await service.request("POST", `/admin/people/${account}/grant`, { token: adminToken, body: { id: "eng141-keep", realTokens: 10_000, days: 30 } })).status, 200);
+    assert.equal((await service.request("POST", `/admin/people/${account}/grant`, { headers: { cookie: await adminCookie(service) }, body: { id: "eng141-keep", realTokens: 10_000, days: 30 } })).status, 200);
 
     // The grant id is the one the grant route answers with; it carries a colon, so the route takes the rest of the path.
-    const revoked = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-oops")}`, { token: adminToken });
+    const revoked = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-oops")}`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(revoked.status, 200, await revoked.clone().text());
     const body = (await revoked.json()) as Record<string, any>;
     assert.equal(body.revoked.id, "grant:eng141-oops");
@@ -328,37 +331,36 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
     assert.equal(after.allowance.topups.tokensLeft, 641);
 
     // Sessions and keys are untouched: the web token still works and the key still counts.
-    assert.equal((await service.request("GET", "/admin/people", { token: adminToken })).status, 200);
+    assert.equal((await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).status, 200);
     assert.equal(after.serverKeys, before.serverKeys);
     assert.equal(after.toolKeys, before.toolKeys);
     assert.equal((await chat(service, key)).status, 200, "the revoked grant does not break the person's key");
     // And the admin's own web session is still valid (the DELETE did not end any session).
-    assert.equal((await service.request("GET", `/admin/people/${account}`, { token: adminToken })).status, 200);
+    assert.equal((await service.request("GET", `/admin/people/${account}`, { headers: { cookie: await adminCookie(service) } })).status, 200);
   });
 
   it("404 for a grant that is not there and for a person that is not there, 403 for a non-admin, 405 for POST", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { token, account } = await freeAccount(service, { id: 8810, login: "nogrunt", email: "nogrunt@example.com" });
     assert.equal((await grant(service, adminToken, account, { id: "eng141-once", realTokens: 1000 })).status, 200);
-    const missing = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:not-here")}`, { token: adminToken });
+    const missing = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:not-here")}`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(missing.status, 404);
     assert.equal(((await missing.json()) as any).error.code, "not_found");
-    assert.equal((await service.request("DELETE", `/admin/people/999999/grants/${encodeURIComponent("grant:eng141-once")}`, { token: adminToken })).status, 404);
+    assert.equal((await service.request("DELETE", `/admin/people/999999/grants/${encodeURIComponent("grant:eng141-once")}`, { headers: { cookie: await adminCookie(service) } })).status, 404);
     // The real grant is still there after the misses.
     assert.equal((await personView(service, adminToken, account)).tokenGrants.length, 1);
-    // A signed-in non-admin gets 403, from the admin gate, before any lookup. (The web session
-    // token is not an access token, so use the non-admin's access token here.)
+    // A signed-in non-admin never gets past the admin gate (ENG-410: its token isn't an admin one).
     const nonAdmin = (await service.signIn({ id: 8810, login: "nogrunt" })).access_token;
-    assert.equal((await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-once")}`, { token: nonAdmin })).status, 403);
-    assert.equal((await service.request("POST", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-once")}`, { token: adminToken })).status, 405);
+    assert.equal((await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-once")}`, { token: nonAdmin })).status, 401);
+    assert.equal((await service.request("POST", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-once")}`, { headers: { cookie: await adminCookie(service) } })).status, 405);
   });
 
   it("takes the bare id the grant route answers with (the DB stores grant:<id>)", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { account } = await freeAccount(service, { id: 8820, login: "bareid", email: "bareid@example.com" });
     const made = await grant(service, adminToken, account, { id: "eng141-bare", realTokens: 10_000, days: 30 });
     assert.equal(made.status, 200);
@@ -366,7 +368,7 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
     const bareId = made.body.grant.id as string;
     assert.equal(bareId, "eng141-bare");
 
-    const revoked = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent(bareId)}`, { token: adminToken });
+    const revoked = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent(bareId)}`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(revoked.status, 200, await revoked.clone().text());
     const body = (await revoked.json()) as Record<string, any>;
     assert.equal(body.revoked.id, `grant:${bareId}`);
@@ -378,9 +380,9 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
   it("400 for a path segment that is not valid percent-encoding", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { account } = await freeAccount(service, { id: 8830, login: "badpct", email: "badpct@example.com" });
-    const bad = await service.request("DELETE", `/admin/people/${account}/grants/%`, { token: adminToken });
+    const bad = await service.request("DELETE", `/admin/people/${account}/grants/%`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(bad.status, 400);
     assert.equal(((await bad.json()) as any).error.code, "invalid_request");
   });
@@ -388,7 +390,7 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
   it("404 for a legacy top-up id, and the row is left alone (grants only)", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { account } = await freeAccount(service, { id: 8840, login: "legacy", email: "legacy@example.com" });
     // An old paid Stripe top-up: id is the bare object id, not a grant.
     await (service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as { grantTopup(input: unknown): Promise<unknown> }).grantTopup({
@@ -398,7 +400,7 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
       expiresAt: service.clock.now + 86_400_000,
     });
 
-    const refused = await service.request("DELETE", `/admin/people/${account}/grants/12345`, { token: adminToken });
+    const refused = await service.request("DELETE", `/admin/people/${account}/grants/12345`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(refused.status, 404);
     assert.equal(((await refused.json()) as any).error.code, "not_found");
 
@@ -409,7 +411,7 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
   it("404 for a paid dollar top-up id, and the row is left alone", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { account } = await freeAccount(service, { id: 8850, login: "usdtopup", email: "usdtopup@example.com" });
     // A paid dollar top-up: dollars bought, no tokens. The admin grant path never makes one.
     await (service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as { grantCredit(input: unknown): Promise<unknown> }).grantCredit({
@@ -419,7 +421,7 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
       expiresAt: service.clock.now + 86_400_000,
     });
 
-    const refused = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("cs_eng141_usd")}`, { token: adminToken });
+    const refused = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("cs_eng141_usd")}`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(refused.status, 404);
     assert.equal(((await refused.json()) as any).error.code, "not_found");
 
@@ -429,7 +431,7 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
   it("404 for a grant: id that carries dollars, and the row is left alone", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { account } = await freeAccount(service, { id: 8860, login: "usdgrant", email: "usdgrant@example.com" });
     // The id looks like a grant, but the row carries dollars: the DB delete's usd IS NULL refuses
     // it. Give it tokens too, so the refusal is the usd guard, not the tokens > 0 one.
@@ -442,7 +444,7 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
     const state = (service.namespaces.ACCOUNT!.instances.get(accountObjectName(account)) as { state: { db: { prepare(sql: string): { run(...values: unknown[]): unknown } } } }).state;
     state.db.prepare("UPDATE topups SET tokens = 100 WHERE id = ?").run("grant:eng141-usd");
 
-    const refused = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-usd")}`, { token: adminToken });
+    const refused = await service.request("DELETE", `/admin/people/${account}/grants/${encodeURIComponent("grant:eng141-usd")}`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(refused.status, 404);
     assert.equal(((await refused.json()) as any).error.code, "not_found");
 
@@ -454,13 +456,13 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
   it("a grant id belonging to someone else is refused and left alone", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const a = await freeAccount(service, { id: 8870, login: "owner-a", email: "owner-a@example.com" });
     const b = await freeAccount(service, { id: 8871, login: "owner-b", email: "owner-b@example.com" });
     assert.equal((await grant(service, adminToken, b.account, { id: "eng141-b", realTokens: 10_000, days: 30 })).status, 200);
 
     // B's grant id on A's path: A's account has no such row, so nothing is removed.
-    const refused = await service.request("DELETE", `/admin/people/${a.account}/grants/${encodeURIComponent("grant:eng141-b")}`, { token: adminToken });
+    const refused = await service.request("DELETE", `/admin/people/${a.account}/grants/${encodeURIComponent("grant:eng141-b")}`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(refused.status, 404);
     assert.equal(((await refused.json()) as any).error.code, "not_found");
 
@@ -471,7 +473,7 @@ describe("an admin's one-time token grant: revoking a mistaken grant (ENG-141)",
   it("restoreGrant puts a deleted grant back exactly as it was", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { account } = await freeAccount(service, { id: 8880, login: "restore", email: "restore@example.com" });
     const doAccount = service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as {
       grantTopup(input: unknown): Promise<unknown>;

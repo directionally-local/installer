@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import { joinedSecret, readFreeConfig } from "../src/config.js";
 import { DEFAULT_DETECTION_RULES, detectionRulesFrom, parseDetectionRules } from "../src/detection-rules.js";
 import { securitySignal } from "../src/security-route.js";
-import { ADMIN_ID, createService } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService } from "./harness.js";
 import { SYNTHETIC_RULES, SYNTHETIC_RULES_JSON } from "./detection-fixture.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * The anti-abuse rules come from the private DETECTION_RULES secret (detection-rules.ts), with
@@ -108,8 +111,8 @@ describe("DETECTION_RULES (units)", () => {
 describe("DETECTION_RULES in the service", () => {
   const view = async (vars: Record<string, string>) => {
     const service = await createService(vars);
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const res = await service.request("GET", "/admin/config", { token: admin });
+    const admin = await adminCookie(service);
+    const res = await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } });
     assert.equal(res.status, 200);
     const text = await res.text();
     return { service, admin, text, body: JSON.parse(text) as { detectionRules: Record<string, unknown>; effective: Record<string, unknown> } };
@@ -137,8 +140,8 @@ describe("DETECTION_RULES in the service", () => {
 
   it("lets an admin override win over the secret's threshold", async () => {
     const { service, admin } = await view({ DETECTION_RULES: SYNTHETIC_RULES_JSON });
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { batchSize: 25 } })).status, 200);
-    const body = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { effective: Record<string, unknown>; env: Record<string, unknown> };
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { batchSize: 25 } })).status, 200);
+    const body = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { effective: Record<string, unknown>; env: Record<string, unknown> };
     assert.equal(body.effective.batchSize, 25);
     assert.equal(body.env.batchSize, 7);
   });

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, createService } from "./harness.js";
 import { creditProviders, spendTotals, type SpendView } from "../src/dashboard-page.js";
 import { weeklyBudget } from "../src/admin-home-page.js";
+import { adminCookie } from "./admin-web.js";
 
 const MONDAY = Date.parse("2026-11-09T00:00:00Z");
 
@@ -89,7 +90,7 @@ describe("dashboard spend", () => {
       MIN_FOLLOWERS: "43",
     });
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const csv = (await (await service.request("GET", "/admin/dashboard/spend.csv", { token: adminToken })).text()).trim().split("\r\n");
+    const csv = (await (await service.request("GET", "/admin/dashboard/spend.csv", { headers: { cookie: await adminCookie(service) } })).text()).trim().split("\r\n");
     const row = Object.fromEntries(csv[0]!.split(",").map((name, index) => [name, csv[1]!.split(",")[index]]));
     assert.equal(row.openai_credit_usd, "5000");
     assert.equal(row.spent_all_time_usd, "0");

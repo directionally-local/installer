@@ -7,6 +7,7 @@ import { classOfKind, emailRoom, type EmailBudget } from "../src/email-budget.js
 import { planResetValues } from "../src/plan-reset.js";
 import { PLAN_DEFAULTS } from "../src/plans.js";
 import { SAFEGUARD_MODEL } from "../src/presend-guard.js";
+import { adminCookie } from "./admin-web.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
@@ -106,7 +107,7 @@ describe("parts A and B: one plan", () => {
   it("builds /web/plans from the live plan settings, with A's prices and the bonus offer", async () => {
     const { service } = await world();
     const owner = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: owner, body: { "planTokens.starter.deepseek": 70_000_000 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "planTokens.starter.deepseek": 70_000_000 } })).status, 200);
     const body = (await (await service.request("GET", "/web/plans", { headers: DL })).json()) as any;
     assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd]), [["starter", 7], ["plus", 20], ["max", 60]]);
     assert.equal(body.plans[0].models[0].tokensPerWeek, 70_000_000);

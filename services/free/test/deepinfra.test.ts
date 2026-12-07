@@ -5,6 +5,7 @@ import { ADMIN_ID, createService, luminalUsage, MODEL, type Service } from "./ha
 import { readFreeConfig } from "../src/config.js";
 import { modelById, upstreamsOf } from "../src/models.js";
 import { firstChoiceFor, firstChoiceUpstreams, providerSettings } from "../src/providers.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * DeepInfra (providers.ts, kind "registry"): the second first-choice upstream of DeepSeek V4.1
@@ -30,7 +31,7 @@ const ip = () => `10.17.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, token, admin };
 }
@@ -150,7 +151,7 @@ describe("DeepInfra: routing", () => {
     const { service, token, admin } = await member({ DEEPINFRA_API_KEY: KEY });
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.deepinfra.length, 0);
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.deepinfra": "on", "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 100 } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.deepinfra": "on", "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 100 } });
     assert.equal(set.status, 200, await set.clone().text());
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.deepinfra.length, 1);

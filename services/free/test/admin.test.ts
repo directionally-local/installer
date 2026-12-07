@@ -1,35 +1,117 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createInvite, createService, errorCode, MODEL, NOW, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createInvite, createService, errorCode, MODEL, NOW, usage, type Service } from "./harness.js";
 
-async function setup(): Promise<{ service: Service; adminToken: string; token: string }> {
+/**
+ * ENG-410: /admin takes only the dashboard's browser session. Setup signs the admin in through
+ * the dashboard (an `__Host-dl_admin` cookie) and alice through the CLI's device flow.
+ */
+async function setup(): Promise<{ service: Service; adminCookie: string; token: string }> {
   const service = await createService();
-  const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
-  return { service, adminToken, token };
+  // The owner's CLI sign-in admits them to the directory (the dashboard sign-in doesn't); the
+  // dashboard session is what /admin takes.
+  await service.signIn({ id: ADMIN_ID, login: "owner" });
+  const adminCookie = await adminSignIn(service.request);
+  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
+  return { service, adminCookie, token };
 }
 
 describe("admin auth", () => {
-  it("needs a token from an admin GitHub account", async () => {
-    const { service, token } = await setup();
+  it("needs the admin's browser session, never a CLI or device token", async () => {
+    const { service, adminCookie, token } = await setup();
     const anonymous = await service.request("GET", "/admin/people");
     assert.equal(anonymous.status, 401);
     assert.equal(await errorCode(anonymous), "invalid_token");
+    // Alice's device-flow access token is not an admin credential, as a bearer or as a cookie.
     const member = await service.request("GET", "/admin/people", { token });
-    assert.equal(member.status, 403);
-    assert.equal(await errorCode(member), "forbidden");
-    for (const path of ["/admin/metrics", "/admin/spend", "/admin/invites", "/admin/people/100"]) {
-      assert.equal((await service.request("GET", path, { token })).status, 403, path);
+    assert.equal(member.status, 401);
+    assert.equal(await errorCode(member), "invalid_token");
+    for (const path of ["/admin/metrics", "/admin/spend", "/admin/invites", "/admin/people/100", "/v1/admin/metrics"]) {
+      assert.equal((await service.request("GET", path, { token })).status, 401, path);
     }
+    assert.equal((await service.request("GET", "/admin/people", { headers: { cookie: `__Host-dl_admin=${token}` } })).status, 401);
+    // The admin's own device-flow token isn't one either: only the session sign-in is.
+    const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    assert.equal((await service.request("GET", "/admin/people", { token: owner })).status, 401);
+    // A server key as the bearer is refused too.
+    const key = ((await (await service.request("POST", "/v1/keys", { token, body: { name: "box" } })).json()) as { key?: string }).key;
+    if (key) assert.equal((await service.request("GET", "/admin", { token: key })).status, 401);
+    // The dashboard's session works.
+    assert.equal((await service.request("GET", "/admin/people", { headers: { cookie: adminCookie } })).status, 200);
+  });
+
+  it("exchanges an admin's refresh token at POST /admin/session without spending it; the token works on /admin and /v1/admin", async () => {
+    const service = await createService();
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const exchange = async () => {
+      const response = await service.request("POST", "/admin/session", { body: { refresh_token: admin.refresh_token } });
+      assert.equal(response.status, 200, await response.clone().text());
+      return (await response.json()) as { access_token: string; token_type: string; expires_in: number };
+    };
+    const first = await exchange();
+    assert.deepEqual([first.token_type, first.expires_in], ["Bearer", 3600]);
+    // Two exchanges of the same token both work: the token isn't consumed by either.
+    const second = await exchange();
+    for (const { access_token } of [first, second]) {
+      assert.equal((await service.request("GET", "/v1/admin/metrics", { token: access_token })).status, 200);
+      assert.equal((await service.request("GET", "/admin/people", { token: access_token })).status, 200);
+      assert.equal((await service.request("GET", "/admin", { token: access_token })).status, 200);
+    }
+    // A tampered token isn't one.
+    assert.equal((await service.request("GET", "/admin/people", { token: `${first.access_token}x` })).status, 401);
+    // The CLI session is untouched: the same refresh token still refreshes at /v1/token/refresh.
+    assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: admin.refresh_token } })).status, 200);
+  });
+
+  it("signs the exchange token with the refresh token's session, so signing that CLI session out ends it too", async () => {
+    const service = await createService();
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const { access_token } = (await (await service.request("POST", "/admin/session", { body: { refresh_token: admin.refresh_token } })).json()) as { access_token: string };
+    assert.equal((await service.request("GET", "/v1/admin/metrics", { token: access_token })).status, 200);
+    const out = await service.request("POST", "/v1/token/revoke", { body: { refresh_token: admin.refresh_token } });
+    assert.equal(out.status, 200, await out.clone().text());
+    assert.equal((await service.request("GET", "/v1/admin/metrics", { token: access_token })).status, 401);
+  });
+
+  it("refuses a non-admin's refresh token at POST /admin/session with 403, and their CLI token still refreshes", async () => {
+    const { service } = await setup();
+    const alice = await service.signIn({ id: 100, login: "alice" });
+    const refused = await service.request("POST", "/admin/session", { body: { refresh_token: alice.refresh_token } });
+    assert.equal(refused.status, 403);
+    assert.equal(await errorCode(refused), "forbidden");
+    assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: alice.refresh_token } })).status, 200);
+  });
+
+  it("refuses an unknown or expired refresh token at POST /admin/session with 401", async () => {
+    const service = await createService();
+    for (const body of [{}, { refresh_token: "" }, { refresh_token: "not-a-token" }, { refresh_token: 7 }] as unknown[]) {
+      const response = await service.request("POST", "/admin/session", { body });
+      assert.equal(response.status, 401, JSON.stringify(body));
+      assert.equal(await errorCode(response), "invalid_grant");
+    }
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    service.clock.now += 31 * 86_400_000; // past REFRESH_TTL_MS
+    assert.equal((await service.request("POST", "/admin/session", { body: { refresh_token: admin.refresh_token } })).status, 401);
+  });
+
+  it("refuses a dl_sk_ key as a bearer on /admin", async () => {
+    const service = await createService();
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    // A dl_sk_ tool key, as an account on a paid plan makes one.
+    const made = (await service.account(ADMIN_ID).createKey({ name: "script", now: service.clock.now, kind: "tool", format: "dl_sk" })) as { ok: true; key: string };
+    const key = made.key;
+    assert.match(key, /^dl_sk_/);
+    assert.equal((await service.request("GET", "/admin", { token: key })).status, 401);
+    assert.equal((await service.request("GET", "/v1/admin/metrics", { token: key })).status, 401);
   });
 });
 
 describe("admin endpoints", () => {
   it("lists people with this week's usage", async () => {
-    const { service, adminToken, token } = await setup();
+    const { service, adminCookie, token } = await setup();
     service.setOpenRouter(() => completion(usage(300, 20, 100, 0.002)));
     await service.request("POST", "/v1/chat/completions", { token, body: { model: MODEL, messages: [] } });
-    const body = (await (await service.request("GET", "/admin/people", { token: adminToken })).json()) as {
+    const body = (await (await service.request("GET", "/admin/people", { headers: { cookie: adminCookie } })).json()) as {
       people: Array<{ login: string; isAdmin: boolean; admittedVia: string; allowance: { usedThisWeek: number; spentUsdThisWeek: number; budgets: Record<string, { spentUsd: number }> } }>;
     };
     assert.deepEqual(body.people.map((person) => person.login), ["owner", "alice"]);
@@ -45,9 +127,9 @@ describe("admin endpoints", () => {
   });
 
   it("shows whether a person has stopped emails", async () => {
-    const { service, adminToken } = await setup();
+    const { service, adminCookie } = await setup();
     await service.directory().setEmailStop(100);
-    const body = (await (await service.request("GET", "/admin/people", { token: adminToken })).json()) as {
+    const body = (await (await service.request("GET", "/admin/people", { headers: { cookie: adminCookie } })).json()) as {
       people: Array<{ login: string; contact: { address: string | null; updates: boolean | null; stopped: boolean } }>;
     };
     assert.equal(body.people.find((person) => person.login === "alice")!.contact.stopped, true);
@@ -55,62 +137,62 @@ describe("admin endpoints", () => {
   });
 
   it("shows the contact email and unsubscribe state on one person", async () => {
-    const { service, adminToken } = await setup();
+    const { service, adminCookie } = await setup();
     await service.directory().setEmailStop(100);
     type Contact = { address: string | null; updates: boolean | null; stopped: boolean };
-    const detail = (await (await service.request("GET", "/admin/people/100", { token: adminToken })).json()) as { contact: Contact };
+    const detail = (await (await service.request("GET", "/admin/people/100", { headers: { cookie: adminCookie } })).json()) as { contact: Contact };
     assert.equal(detail.contact.stopped, true, "alice stopped emails");
     assert.deepEqual(Object.keys(detail.contact).sort(), ["address", "stopped", "updates"]);
     assert.ok(detail.contact.address === null || typeof detail.contact.address === "string");
     assert.ok(detail.contact.updates === null || typeof detail.contact.updates === "boolean");
     assert.equal(typeof detail.contact.stopped, "boolean");
-    const owner = (await (await service.request("GET", `/admin/people/${ADMIN_ID}`, { token: adminToken })).json()) as { contact: Contact };
+    const owner = (await (await service.request("GET", `/admin/people/${ADMIN_ID}`, { headers: { cookie: adminCookie } })).json()) as { contact: Contact };
     assert.equal(owner.contact.stopped, false, "the owner has not stopped emails");
-    const list = (await (await service.request("GET", "/admin/people", { token: adminToken })).json()) as { people: Array<{ githubId: number; contact: Contact }> };
+    const list = (await (await service.request("GET", "/admin/people", { headers: { cookie: adminCookie } })).json()) as { people: Array<{ githubId: number; contact: Contact }> };
     assert.deepEqual(list.people.find((person) => person.githubId === 100)!.contact, detail.contact, "the list and the detail agree");
   });
 
   it("creates and lists invites without revealing stored codes", async () => {
-    const { service, adminToken } = await setup();
-    const created = await service.request("POST", "/admin/invites", { token: adminToken, body: { count: 3, note: "first cohort" } });
+    const { service, adminCookie } = await setup();
+    const created = await service.request("POST", "/admin/invites", { headers: { cookie: adminCookie }, body: { count: 3, note: "first cohort" } });
     assert.equal(created.status, 201);
     const { invites } = (await created.json()) as { invites: Array<{ code: string }> };
     assert.equal(invites.length, 3);
     for (const invite of invites) assert.match(invite.code, /^DL-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
-    const listed = (await (await service.request("GET", "/admin/invites", { token: adminToken })).json()) as { invites: Array<Record<string, unknown>> };
+    const listed = (await (await service.request("GET", "/admin/invites", { headers: { cookie: adminCookie } })).json()) as { invites: Array<Record<string, unknown>> };
     assert.equal(listed.invites.length, 4);
     assert.equal(listed.invites.filter((invite) => invite.usedBy === 100).length, 1);
     assert.ok(listed.invites.every((invite) => !("code" in invite)));
-    assert.equal((await service.request("POST", "/admin/invites", { token: adminToken, body: { count: 500 } })).status, 400);
+    assert.equal((await service.request("POST", "/admin/invites", { headers: { cookie: adminCookie }, body: { count: 500 } })).status, 400);
   });
 
   it("suspends and unsuspends", async () => {
-    const { service, adminToken, token } = await setup();
-    assert.equal((await service.request("POST", "/admin/people/100/suspend", { token: adminToken })).status, 200);
+    const { service, adminCookie, token } = await setup();
+    assert.equal((await service.request("POST", "/admin/people/100/suspend", { headers: { cookie: adminCookie } })).status, 200);
     const refused = await service.request("POST", "/v1/chat/completions", { token, body: { model: MODEL, messages: [] } });
     assert.equal(refused.status, 403);
     assert.equal(await errorCode(refused), "suspended");
-    await service.request("POST", "/admin/people/100/unsuspend", { token: adminToken });
+    await service.request("POST", "/admin/people/100/unsuspend", { headers: { cookie: adminCookie } });
     assert.equal((await service.request("POST", "/v1/chat/completions", { token, body: { model: MODEL, messages: [] } })).status, 200);
-    assert.equal((await service.request("POST", "/admin/people/999/suspend", { token: adminToken })).status, 404);
+    assert.equal((await service.request("POST", "/admin/people/999/suspend", { headers: { cookie: adminCookie } })).status, 404);
   });
 
   it("adjusts a grant and puts it back to the default", async () => {
-    const { service, adminToken, token } = await setup();
-    const set = await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { tokensPerWeek: 1_000_000, usdPerWeek: 1 } });
+    const { service, adminCookie, token } = await setup();
+    const set = await service.request("POST", "/admin/people/100/grant", { headers: { cookie: adminCookie }, body: { tokensPerWeek: 1_000_000, usdPerWeek: 1 } });
     const body = (await set.json()) as { allowance: { tokensPerWeek: number; usdPerWeek: number } };
     assert.equal(body.allowance.tokensPerWeek, 1_000_000);
     assert.equal(body.allowance.usdPerWeek, 1);
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { tokensPerWeek: null, usdPerWeek: null } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: adminCookie }, body: { tokensPerWeek: null, usdPerWeek: null } });
     const me = (await (await service.request("GET", "/v1/me", { token })).json()) as { allowance: { tokensPerWeek: number; usdPerWeek: number } };
     assert.equal(me.allowance.tokensPerWeek, 50_000_000);
     assert.equal(me.allowance.usdPerWeek, 2);
-    assert.equal((await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { tokensPerWeek: -1 } })).status, 400);
+    assert.equal((await service.request("POST", "/admin/people/100/grant", { headers: { cookie: adminCookie }, body: { tokensPerWeek: -1 } })).status, 400);
   });
 
   it("reports spend and caps", async () => {
-    const { service, adminToken } = await setup();
-    const body = (await (await service.request("GET", "/admin/spend", { token: adminToken })).json()) as Record<string, unknown>;
+    const { service, adminCookie } = await setup();
+    const body = (await (await service.request("GET", "/admin/spend", { headers: { cookie: adminCookie } })).json()) as Record<string, unknown>;
     assert.equal(body.weekStart, "2026-11-02T00:00:00.000Z");
     assert.equal(body.spentUsd, 0);
     assert.deepEqual(body.caps, { globalWeeklyUsd: 2000, globalTotalUsd: 7000, perPersonWeeklyUsd: 2, deepseekWeeklyUsd: 8, weeklyTokens: 50_000_000 });
@@ -120,7 +202,7 @@ describe("admin endpoints", () => {
 
 describe("events", () => {
   it("keeps only allowlisted props, ignores duplicate ids and caps a call at 100", async () => {
-    const { service, adminToken, token } = await setup();
+    const { service, adminCookie, token } = await setup();
     const repoHash = "a".repeat(64);
     const first = await service.request("POST", "/v1/events", {
       token,
@@ -148,7 +230,7 @@ describe("events", () => {
       events: { byType: Record<string, number>; recent: Array<{ id: string; props: Record<string, unknown> }> };
       sessions: { totalTurns: number; totalDurationMs: number };
     };
-    const detail = (await (await service.request("GET", "/admin/people/100", { token: adminToken })).json()) as Detail;
+    const detail = (await (await service.request("GET", "/admin/people/100", { headers: { cookie: adminCookie } })).json()) as Detail;
     const stored = detail.events.recent.find((event) => event.id === "e1")!;
     assert.deepEqual(stored.props, { turns: 3, durationMs: 1500, model: MODEL, os: "darwin", repoHash, toolCalls: { bash: 2 } });
     assert.deepEqual(detail.events.recent.find((event) => event.id === "e3")!.props, {}, "a URL is not a hash");
@@ -157,7 +239,7 @@ describe("events", () => {
 
     const many = Array.from({ length: 150 }, (_, index) => ({ id: `bulk-${index}`, type: "turn.end" }));
     assert.deepEqual(await (await service.request("POST", "/v1/events", { token, body: { events: many } })).json(), { accepted: 100 });
-    const after = (await (await service.request("GET", "/admin/people/100", { token: adminToken })).json()) as Detail;
+    const after = (await (await service.request("GET", "/admin/people/100", { headers: { cookie: adminCookie } })).json()) as Detail;
     assert.equal(after.events.byType["turn.end"], 101);
   });
 
@@ -173,6 +255,7 @@ describe("metrics", () => {
 
   async function fixture() {
     const service = await createService();
+    const adminCookie = await adminSignIn(service.request);
     const directory = service.directory();
     const admit = (githubId: number, at: number, isAdmin = false) =>
       directory.admit({ githubId, login: `p${githubId}`, isAdmin: true, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, maxActive: 50, now: at }).then(() => isAdmin);
@@ -195,17 +278,16 @@ describe("metrics", () => {
       { id: "b", type: "pr.opened", sessionId: "s", at: MON + 3800_000, props: {} },
     ], NOW);
     await directory.recordEvents(11, [{ id: "c", type: "error", sessionId: "t", at: MON + DAY + 70_000, props: { errorCode: "x" } }], NOW);
-    return service;
+    return { service, adminCookie };
   }
 
   it("also reports the funnel and retention with blocked accounts left out", async () => {
-    const service = await fixture();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const get = async () => (await (await service.request("GET", "/admin/metrics?from=2026-10-26&to=2026-11-03", { token: adminToken })).json()) as any;
+    const { service, adminCookie } = await fixture();
+    const get = async () => (await (await service.request("GET", "/admin/metrics?from=2026-10-26&to=2026-11-03", { headers: { cookie: adminCookie } })).json()) as any;
     const before = await get();
     assert.deepEqual(before.funnelNotBlocked, { ...before.funnel, blocked: 0 });
     assert.deepEqual(before.retentionNotBlocked, before.retention);
-    assert.equal((await service.request("POST", "/admin/people/10/block", { token: adminToken })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/10/block", { headers: { cookie: adminCookie } })).status, 200);
     const after = await get();
     assert.deepEqual(after.funnel, before.funnel, "the all-accounts funnel is unchanged");
     assert.deepEqual(after.weeklyActive, [
@@ -220,9 +302,8 @@ describe("metrics", () => {
   });
 
   it("computes the daily series, weekly active, retention, funnel and top people", async () => {
-    const service = await fixture();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const response = await service.request("GET", "/admin/metrics?from=2026-10-26&to=2026-11-03", { token: adminToken });
+    const { service, adminCookie } = await fixture();
+    const response = await service.request("GET", "/admin/metrics?from=2026-10-26&to=2026-11-03", { headers: { cookie: adminCookie } });
     assert.equal(response.status, 200);
     const metrics = (await response.json()) as any;
 
@@ -299,9 +380,8 @@ describe("metrics", () => {
   });
 
   it("summarises one person by week", async () => {
-    const service = await fixture();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const detail = (await (await service.request("GET", "/admin/people/10", { token: adminToken })).json()) as any;
+    const { service, adminCookie } = await fixture();
+    const detail = (await (await service.request("GET", "/admin/people/10", { headers: { cookie: adminCookie } })).json()) as any;
     assert.equal(detail.login, "p10");
     const weeks = detail.weekly.slice(-2);
     assert.deepEqual(weeks.map((week: any) => [week.weekStart, week.requests, week.tokensIn, week.cachedShare]), [
@@ -310,15 +390,15 @@ describe("metrics", () => {
     ]);
     assert.equal(detail.sessions.count, 1);
     assert.equal(detail.events.byType["pr.opened"], 1);
-    assert.equal((await service.request("GET", "/admin/people/424242", { token: adminToken })).status, 404);
+    assert.equal((await service.request("GET", "/admin/people/424242", { headers: { cookie: adminCookie } })).status, 404);
   });
 
   it("validates the range", async () => {
     const service = await createService();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("GET", "/admin/metrics?from=2026-11-03&to=2026-11-01", { token: adminToken })).status, 400);
-    assert.equal((await service.request("GET", "/admin/metrics?from=2024-01-01&to=2026-11-01", { token: adminToken })).status, 400);
-    const defaults = (await (await service.request("GET", "/admin/metrics", { token: adminToken })).json()) as { daily: unknown[] };
+    const adminCookie = await adminSignIn(service.request);
+    assert.equal((await service.request("GET", "/admin/metrics?from=2026-11-03&to=2026-11-01", { headers: { cookie: adminCookie } })).status, 400);
+    assert.equal((await service.request("GET", "/admin/metrics?from=2024-01-01&to=2026-11-01", { headers: { cookie: adminCookie } })).status, 400);
+    const defaults = (await (await service.request("GET", "/admin/metrics", { headers: { cookie: adminCookie } })).json()) as { daily: unknown[] };
     assert.equal(defaults.daily.length, 28);
   });
 });

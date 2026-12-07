@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, authorize, createInvite, createService, startBrowserFlow, submitDetails, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, authorize, createInvite, createService, startBrowserFlow, submitDetails, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * The sign-in step after GitHub: a contact email (prefilled from the primary verified address,
@@ -11,12 +14,12 @@ const NEW = "2026-10-20T00:00:00Z"; // 15 days before the harness clock: a Start
 
 async function open(): Promise<{ service: Service; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true" });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
 async function person(service: Service, admin: string, id: number): Promise<{ level: string; levelReason: string; contact: { address: string | null; updates: boolean | null; stopped: boolean } }> {
-  const body = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as {
+  const body = (await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as {
     people: Array<{ githubId: number; level: string; levelReason: string; contact: { address: string | null; updates: boolean | null; stopped: boolean } }>;
   };
   const row = body.people.find((p) => p.githubId === id);
@@ -80,7 +83,7 @@ describe("the sign-in details step", () => {
 
   it("offers a Starter account the invite field; a valid code makes it Full, a bad one asks again", async () => {
     const { service, admin } = await open();
-    const code = await createInvite(service, admin);
+    const code = await createInvite(service);
     const flow = await startBrowserFlow(service.request, { id: 104, login: "erin", createdAt: NEW, publicRepos: 0 }, undefined, { stopAtDetails: true });
     assert.match(flow.page, /name="invite_code"/);
     assert.match(flow.page, /Free: every model, up to \$2 of GPT-6 and \$8 of DeepSeek a week/);
@@ -109,7 +112,7 @@ describe("the sign-in details step", () => {
     const starter = { id: 106, login: "gina", createdAt: NEW, publicRepos: 0 };
     await service.signIn(starter);
     assert.equal((await person(service, admin, 106)).level, "starter");
-    const code = await createInvite(service, admin);
+    const code = await createInvite(service);
     await service.signIn(starter, { invite: code });
     const row = await person(service, admin, 106);
     assert.equal(row.level, "full");

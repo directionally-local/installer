@@ -1,12 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ADMIN_ID, completion, createService, luminalUsage, MODEL, usage, type OpenRouterHandler, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, luminalUsage, MODEL, usage, type OpenRouterHandler, type Service } from "./harness.js";
 import { GUARD_INPUT_CHARS, guardInput, newContentTexts, safeguardVerdict, SAFEGUARD_MODEL, MODERATION_MODEL } from "../src/presend-guard.js";
 import { toChatRequest } from "../src/anthropic.js";
 import { toResponsesRequest } from "../src/openai-responses.js";
 import { trustOf, TRUST_MIN_SPREAD_MS, type TrustFacts } from "../src/gpt6-trust.js";
 import { DEFAULT_DETECTION_RULES, parseDetectionRules } from "../src/detection-rules.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * GPT-6's pre-send checks (presend-guard.ts) and trust gate (gpt6-trust.ts), for every agent that
@@ -270,9 +273,9 @@ describe("pre-send checks on GPT-6 requests", () => {
   it("can be turned off at runtime", async () => {
     const { service, admin, token, answers } = await world();
     answers.openai = "flag";
-    assert.equal((await service.request("POST", "/v1/admin/config", { token: admin, body: { gpt6PresendGuard: "off" } })).status, 200);
+    assert.equal((await service.request("POST", "/v1/admin/config", { headers: { cookie: await adminCookie(service) }, body: { gpt6PresendGuard: "off" } })).status, 200);
     assert.equal((await chat(service, token, AUTOPILOT)).status, 200);
-    assert.equal((await service.request("POST", "/v1/admin/config", { token: admin, body: { gpt6PresendGuard: "maybe" } })).status, 400);
+    assert.equal((await service.request("POST", "/v1/admin/config", { headers: { cookie: await adminCookie(service) }, body: { gpt6PresendGuard: "maybe" } })).status, 400);
   });
 
   it("never checks DeepSeek requests", async () => {
@@ -316,7 +319,7 @@ describe("pre-send checks on GPT-6 requests", () => {
     answers.openai = "error";
     await chat(service, token, AUTOPILOT, "b");
     await service.settle();
-    const metrics = (await (await service.request("GET", "/v1/admin/metrics", { token: admin })).json()) as { gpt6Guard: Array<Record<string, unknown>>; gpt6Trusted: number };
+    const metrics = (await (await service.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { gpt6Guard: Array<Record<string, unknown>>; gpt6Trusted: number };
     assert.equal(metrics.gpt6Guard.length, 1);
     assert.equal(metrics.gpt6Guard[0]!.passed, 1);
     assert.equal(metrics.gpt6Guard[0]!.error, 1);
@@ -392,12 +395,12 @@ describe("GPT-6 trust gate", () => {
     assert.equal((await chat(service, next, simple("hi", MODEL), "ap-2")).status, 200);
     const response = await chat(service, next, simple("hi"), "ap-2");
     assert.equal(response.status, 200, await response.clone().text());
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const people = (await (await service.request("GET", "/v1/admin/people", { token: admin })).json()) as { people: Array<{ githubId: number; gpt6Trusted: boolean; gpt6TrustReasons: string[] }> };
+    const admin = await adminCookie(service);
+    const people = (await (await service.request("GET", "/v1/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<{ githubId: number; gpt6Trusted: boolean; gpt6TrustReasons: string[] }> };
     const alice = people.people.find((person) => person.githubId === 100)!;
     assert.equal(alice.gpt6Trusted, true);
     assert.deepEqual(alice.gpt6TrustReasons, ["earned"]);
-    const metrics = (await (await service.request("GET", "/v1/admin/metrics", { token: admin })).json()) as { gpt6Trusted: number };
+    const metrics = (await (await service.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { gpt6Trusted: number };
     assert.equal(metrics.gpt6Trusted, 1, "admins aren't counted");
   });
 

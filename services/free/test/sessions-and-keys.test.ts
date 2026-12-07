@@ -1,17 +1,20 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createInvite, createService, errorCode, MODEL, usage, type Service, type Tokens } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createInvite, createService, errorCode, MODEL, usage, type Service, type Tokens } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /** A key's secret: everything after dlk_<n>_<id>_. Splitting on "_" isn't it, as the secret itself can hold "_". */
 const keySecret = (key: string) => key.replace(/^dlk_[0-9]+_[a-z0-9]{12}_/, "");
 
 async function setup(): Promise<{ service: Service; admin: string; alice: Tokens; invite: () => Promise<string> }> {
   const service = await createService();
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const alice = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) });
+  const admin = await adminCookie(service);
+  const alice = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) });
   // Server keys are for people an admin granted them (see "who may have server keys" below).
-  await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "full" } });
-  return { service, admin, alice, invite: () => createInvite(service, admin) };
+  await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "full" } });
+  return { service, admin, alice, invite: () => createInvite(service) };
 }
 
 const me = (service: Service, token: string) => service.request("GET", "/v1/me", { token });
@@ -52,7 +55,7 @@ describe("sign-out (POST /v1/token/revoke)", () => {
 
   it("won't end someone else's session through a refresh token in the body", async () => {
     const { service, admin, alice } = await setup();
-    const bob = await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service, admin) });
+    const bob = await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) });
     const response = await service.request("POST", "/v1/token/revoke", { token: alice.access_token, body: { refresh_token: bob.refresh_token } });
     assert.deepEqual(await response.json(), { revoked: true, sessions: 1 });
     assert.equal((await refresh(service, bob.refresh_token)).status, 200, "bob is still signed in");
@@ -72,8 +75,8 @@ describe("admin: revoke all of one person's tokens", () => {
     const laptop = await service.signIn({ id: 100, login: "alice" });
     const created = (await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "build-box" } })).json()) as { key: string };
 
-    assert.equal((await service.request("POST", "/admin/people/100/revoke-tokens", { token: alice.access_token })).status, 403);
-    const response = await service.request("POST", "/admin/people/100/revoke-tokens", { token: admin });
+    assert.equal((await service.request("POST", "/admin/people/100/revoke-tokens", { token: alice.access_token })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    const response = await service.request("POST", "/admin/people/100/revoke-tokens", { headers: { cookie: await adminCookie(service) } });
     assert.deepEqual(await response.json(), { githubId: 100, sessions: 2, serverKeys: 1 });
 
     for (const tokens of [alice, laptop]) {
@@ -84,7 +87,7 @@ describe("admin: revoke all of one person's tokens", () => {
 
     const again = await service.signIn({ id: 100, login: "alice" });
     assert.equal((await me(service, again.access_token)).status, 200);
-    assert.equal((await service.request("POST", "/admin/people/999/revoke-tokens", { token: admin })).status, 404);
+    assert.equal((await service.request("POST", "/admin/people/999/revoke-tokens", { headers: { cookie: await adminCookie(service) } })).status, 404);
   });
 });
 
@@ -111,10 +114,10 @@ describe("server keys", () => {
     assert.ok(!text.includes(keySecret(body.key)), "the secret is never listed");
     assert.deepEqual(JSON.parse(text), { keys: [{ id: body.id, name: "hetzner-1", kind: "server", createdAt: "2026-11-04T12:00:00.000Z", lastUsedAt: "2026-11-04T12:00:05.000Z", lastTool: null }], max: 5, maxToolKeys: 3, toolKeys: true });
 
-    const people = await (await service.request("GET", "/admin/people", { token: admin })).text();
+    const people = await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).text();
     assert.ok(!people.includes("dlk_"));
     assert.equal((JSON.parse(people) as { people: Array<{ githubId: number; serverKeys: number }> }).people.find((person) => person.githubId === 100)!.serverKeys, 1);
-    assert.equal(((await (await service.request("GET", "/admin/people/100", { token: admin })).json()) as { serverKeys: number }).serverKeys, 1);
+    assert.equal(((await (await service.request("GET", "/admin/people/100", { headers: { cookie: await adminCookie(service) } })).json()) as { serverKeys: number }).serverKeys, 1);
   });
 
   it("stores only a hash of the secret", async () => {
@@ -157,7 +160,7 @@ describe("server keys", () => {
 
   it("only its owner can revoke a key", async () => {
     const { service, admin, alice } = await setup();
-    const bob = await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service, admin) });
+    const bob = await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) });
     const { id, key } = (await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "box" } })).json()) as { id: string; key: string };
     assert.equal((await service.request("DELETE", `/v1/keys/${id}`, { token: bob.access_token })).status, 404);
     assert.equal((await chat(service, key)).status, 200);
@@ -181,7 +184,7 @@ describe("server keys", () => {
 
   it("refuses tampered keys and keys pointed at another account", async () => {
     const { service, admin, alice } = await setup();
-    await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service, admin) });
+    await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) });
     const { key } = (await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "box" } })).json()) as { key: string };
     const secret = key.split("_").slice(3).join("_");
     const flipped = key.slice(0, -1) + (key.endsWith("A") ? "B" : "A");
@@ -195,7 +198,7 @@ describe("server keys", () => {
   it("is refused while its account is suspended", async () => {
     const { service, admin, alice } = await setup();
     const { key } = (await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "box" } })).json()) as { key: string };
-    await service.request("POST", "/admin/people/100/suspend", { token: admin });
+    await service.request("POST", "/admin/people/100/suspend", { headers: { cookie: await adminCookie(service) } });
     assert.equal(await errorCode(await chat(service, key)), "suspended");
     assert.equal(await errorCode(await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "other" } })), "suspended");
   });
@@ -216,8 +219,9 @@ describe("who may have server keys", () => {
   /** Alice on Full through an invite, with no admin grant. */
   async function ungranted(): Promise<{ service: Service; admin: string; alice: Tokens }> {
     const service = await createService();
+    // `admin` is the owner's own token for /v1 (admins make server keys); the cookie is for /admin.
     const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const alice = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) });
+    const alice = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) });
     return { service, admin, alice };
   }
 
@@ -239,16 +243,16 @@ describe("who may have server keys", () => {
   it("lets admins, and people whose level an admin set, create keys", async () => {
     const { service, admin, alice } = await ungranted();
     assert.equal((await createKey(service, admin)).status, 201, "an admin");
-    assert.equal((await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "full" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "full" } })).status, 200);
     assert.equal((await createKey(service, alice.access_token)).status, 201, "granted by an admin");
   });
 
   it("lets someone granted from the Tools tab create keys", async () => {
     const { service, admin } = await ungranted();
     service.setGithubProfile((login) => Response.json({ login, id: 101, type: "User", email: null }));
-    const bob = await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service, admin) });
+    const bob = await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) });
     assert.equal(await errorCode(await createKey(service, bob.access_token)), "server_keys_unavailable");
-    assert.equal((await service.request("POST", "/v1/admin/grant", { token: admin, body: { logins: ["bob"] } })).status, 200);
+    assert.equal((await service.request("POST", "/v1/admin/grant", { headers: { cookie: await adminCookie(service) }, body: { logins: ["bob"] } })).status, 200);
     assert.equal((await createKey(service, bob.access_token)).status, 201);
   });
 
@@ -265,7 +269,7 @@ describe("who may have server keys", () => {
     const listed = (await (await service.request("GET", "/v1/keys", { token: alice.access_token })).json()) as { keys: Array<{ id: string }> };
     assert.deepEqual(listed.keys.map((k) => k.id), [id]);
 
-    await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "full" } });
+    await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "full" } });
     assert.equal((await chat(service, key)).status, 200, "works again once granted");
 
     const deleted = await service.request("DELETE", `/v1/keys/${id}`, { token: alice.access_token });
@@ -284,8 +288,8 @@ describe("who may have server keys", () => {
       assert.equal(await errorCode(await service.request(method, path, { token: key, ...(method === "POST" ? { body: {} } : {}) })), "server_keys_unavailable", `${method} ${path}`);
     }
     // Granting the request gives the account keys: the same key works again.
-    const requests = ((await (await service.request("GET", "/v1/admin/access-requests", { token: admin })).json()) as { requests: Array<{ id: number }> }).requests;
-    assert.equal((await service.request("POST", `/v1/admin/access-requests/${requests[0]!.id}/grant`, { token: admin, body: {} })).status, 200);
+    const requests = ((await (await service.request("GET", "/v1/admin/access-requests", { headers: { cookie: await adminCookie(service) } })).json()) as { requests: Array<{ id: number }> }).requests;
+    assert.equal((await service.request("POST", `/v1/admin/access-requests/${requests[0]!.id}/grant`, { headers: { cookie: await adminCookie(service) }, body: {} })).status, 200);
     assert.equal((await chat(service, key)).status, 200);
   });
 
@@ -299,15 +303,15 @@ describe("who may have server keys", () => {
   it("keeps blocked and suspended accounts refused as before, granted or not", async () => {
     const { service, admin, alice } = await ungranted();
     const { key } = await oldKey(service);
-    await service.request("POST", "/admin/people/100/block", { token: admin });
+    await service.request("POST", "/admin/people/100/block", { headers: { cookie: await adminCookie(service) } });
     assert.equal(await errorCode(await chat(service, key)), "blocked");
     assert.equal(await errorCode(await createKey(service, alice.access_token, "other")), "blocked");
-    await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "full" } });
+    await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "full" } });
     assert.equal(await errorCode(await chat(service, key)), "blocked", "a grant doesn't unblock");
-    await service.request("POST", "/admin/people/100/unblock", { token: admin });
+    await service.request("POST", "/admin/people/100/unblock", { headers: { cookie: await adminCookie(service) } });
     assert.equal((await chat(service, key)).status, 200);
 
-    await service.request("POST", "/admin/people/100/suspend", { token: admin });
+    await service.request("POST", "/admin/people/100/suspend", { headers: { cookie: await adminCookie(service) } });
     assert.equal(await errorCode(await chat(service, key)), "suspended");
   });
 });

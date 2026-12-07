@@ -73,7 +73,7 @@ import {
   weeklyBudgetMessage,
   type SignInRefusal,
 } from "./messages.js";
-import { codeAge, confirmPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
+import { codeAge, confirmPage, consentPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
 import { chargedTokens, costAtPrices, costOf, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, streamedOutputTokens, type Usage } from "./quota.js";
 import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
@@ -247,6 +247,10 @@ const REVOKED_SESSION_TTL_MS = (ACCESS_TTL_S + 120) * 1000;
 export const ISSUER = "directionallylocal-free";
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const OAUTH_COOKIE = "__Host-dl_oauth";
+/** ENG-410: binds the confirm page to the browser it was shown in (POST /device/authorize spends it). */
+const CONFIRM_COOKIE = "__Host-dl_confirm";
+/** How long a confirm page's grant and a consent ticket stay good. */
+const DEVICE_CONFIRM_TTL_MS = 10 * 60_000;
 /** The admin dashboard's browser session (see `adminWeb`). */
 const ADMIN_COOKIE = "__Host-dl_admin";
 /** Binds an admin GitHub round trip to the browser that started it. */
@@ -672,7 +676,10 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "POST" && path === "/v1/billing/webhook") return billingWebhook(c);
 
   if (method === "GET" && path === "/device") return devicePage(c);
-  if (method === "GET" && path === "/device/authorize") return deviceAuthorize(c);
+  // ENG-410: only the confirm page's own form (a POST from this origin, with its grant cookie)
+  // starts the browser's GitHub sign-in; a link (GET) does nothing.
+  if (path === "/device/authorize") return method === "POST" ? deviceAuthorize(c) : donePage("Use the form", "Start sign-in from the confirm page your terminal opened.", 405);
+  if (method === "POST" && path === "/device/consent") return deviceConsent(c);
   if (method === "GET" && path === CALLBACK_PATH) return oauthCallback(c);
   if (method === "POST" && path === "/device/deny") return deviceDeny(c);
   if (method === "POST" && path === "/device/invite") return deviceInvite(c);
@@ -682,6 +689,8 @@ async function route(c: Ctx): Promise<Response> {
   if ((method === "GET" || method === "POST") && path === NO_GITHUB_PATH) return noGithub(c, method);
   if (method === "GET" && path === LEGACY_ADMIN_CALLBACK_PATH) return adminCallback(c, LEGACY_ADMIN_CALLBACK_PATH);
 
+  // The refresh-token → admin JWT exchange, for scripts and timers (no browser session needed).
+  if (method === "POST" && path === "/admin/session") return adminSessionExchange(c);
   if (path === "/admin" || path === "/admin/signin" || path === "/admin/signout" || path.startsWith("/admin/dashboard/")) return adminWeb(c, path, method);
 
   const adminPath = path.startsWith("/v1/admin/") ? path.slice(3) : path;
@@ -2274,7 +2283,12 @@ async function devicePage(c: Ctx): Promise<Response> {
   const found = userCode ? await auth(c).lookup(userCode, c.now()) : undefined;
   if (!userCode || !found) return enterCodePage("That code is unknown or has expired. Start sign-in again in your terminal.", ref);
   if (found.status !== "pending") return donePage("Code already used", "This code was already used. Start sign-in again in your terminal if you need to.", 409);
-  return confirmPage(userCode, ref, codeAge(found.createdAt, c.now()));
+  // ENG-410: the confirm page hands this browser a grant for this one code; its form spends it.
+  const grant = await auth(c).beginConfirm(userCode, c.now(), DEVICE_CONFIRM_TTL_MS);
+  if (!grant) return enterCodePage("That code is unknown or has expired. Start sign-in again in your terminal.", ref);
+  const response = confirmPage(userCode, ref, codeAge(found.createdAt, c.now()));
+  response.headers.append("set-cookie", `${CONFIRM_COOKIE}=${grant}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${DEVICE_CONFIRM_TTL_MS / 1000}`);
+  return response;
 }
 
 /**
@@ -2289,18 +2303,27 @@ async function devicePageLimited(c: Ctx): Promise<Response | undefined> {
   return response;
 }
 
+/**
+ * POST /device/authorize (ENG-410): the confirm page's form. It must come from this site and
+ * carry the grant cookie that page set; the code must be the page's (`beginOAuth` checks the
+ * grant against it). Without either, nothing signs in.
+ */
 async function deviceAuthorize(c: Ctx): Promise<Response> {
+  if (!sameOrigin(c)) return donePage("Not confirmed", "Start sign-in from the confirm page your terminal opened.", 403);
   const throttled = await devicePageLimited(c);
   if (throttled) return throttled;
-  const userCode = normalizeUserCode(c.url.searchParams.get("user_code") ?? "");
+  const form = await readForm(c);
+  const userCode = normalizeUserCode(form.get("user_code") ?? c.url.searchParams.get("user_code") ?? "");
   if (await isPaused(c)) {
     // Tell the waiting terminal too, instead of letting its code run out.
     if (userCode) await auth(c).deny(userCode, c.now(), "service_paused");
     await countRefusal(c, "signin_paused");
     return donePage("Paused", PAUSED_MESSAGE, 503);
   }
-  const ref = normalizeReferralCode(c.url.searchParams.get("ref") ?? undefined);
-  const begun = userCode ? await auth(c).beginOAuth(userCode, c.now(), ref) : undefined;
+  const grant = readCookie(c.request, CONFIRM_COOKIE);
+  if (!grant) return donePage("Confirm sign-in first", "Open the link from your terminal, then press Continue with GitHub on that page.", 403);
+  const ref = normalizeReferralCode(form.get("ref") ?? undefined);
+  const begun = userCode ? await auth(c).beginOAuth(userCode, c.now(), ref, grant) : undefined;
   if (!begun) return enterCodePage("That code is unknown, used or expired. Start sign-in again in your terminal.");
   return toGitHub(c, begun);
 }
@@ -2368,59 +2391,124 @@ async function deviceCallback(c: Ctx): Promise<Response> {
   // An admin gave this account free tokens before it signed up (grant.ts): Full, the admin's choice.
   const level: SignInLevel = (await directory(c).hasPregrant(user.id)) ? { ...read, level: "full", levelReason: "admin" } : read;
   const person = await directory(c).getPerson(user.id);
-  // The Free plan from the terminal (ENG-152, freePlanDeviceSignIn): a new GitHub sign-in with no
-  // account makes its Free account here, so `dl` is command → GitHub → first request, with no plan
-  // step. The admission is freePlanSignIn's, unchanged (level and age checks, creation batch,
-  // per-network and per-domain limits, disposable and blocked emails, one account per verified
-  // email). The signals are the ones this callback already read, so nothing is read twice. A
-  // refusal, or a GitHub account with no email to hold, falls back to the steps below.
+  // ENG-410: a successful GitHub sign-in approves nothing by itself. The person approves this
+  // terminal on a page that names the account and the code (POST /device/consent); until then
+  // the terminal's poll stays pending. Free-plan eligibility and the contact email are read here
+  // (they need this sign-in's token) and carried with the ticket to the approval.
   const { config: signInConfig } = await runtime(c);
-  if (person === undefined && signInConfig.freePlanDeviceSignIn && freePlanOn(signInConfig) && !c.config.adminGithubIds.has(user.id)) {
-    const email = await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS);
-    if (email) {
-      const signupKey = await rateKey(c, `signup:ip:${c.ipNet}`);
-      const signupLimit = { capacity: signInConfig.networkSignupsPerDay, perHour: signInConfig.networkSignupsPerDay / 24 };
-      const signupsLeft = (await c.env.RATE_LIMITER.getByName(signupKey).check(signupKey, signupLimit, 1, c.now())).allowed;
-      const accountAgeDays = read.signals?.accountAgeDays;
-      const started = await freePlanSignIn(c, {
-        githubId: user.id,
-        login: user.login,
-        email,
-        check: {
-          trial: true,
-          level: read.level,
-          batchFlagged: read.batchFlagged === true,
-          networkLimited: !signupsLeft && read.level !== "full",
-          ...(accountAgeDays === undefined ? {} : { accountAgeDays }),
-        },
-      });
-      if (started instanceof Response) {
-        const body = (await started.clone().json().catch(() => undefined)) as { error?: { message?: string; reason?: string } } | undefined;
-        await countRefusal(c, body?.error?.reason === "used" ? "email_in_use" : "not_full_level", user.id);
-        await auth(c).decide(claimed.deviceRef, "denied", identity, c.now(), "free_plan_unavailable");
-        return donePage("Can't start on the Free plan", body?.error?.message ?? FREE_PLAN_NOT_ELIGIBLE_MESSAGE, 403);
-      }
-      await auth(c).decide(claimed.deviceRef, "approved", identity, c.now());
-      return signedInDonePage(`Signed in as ${identity.login}. Return to your terminal; you can close this tab.`);
+  const freePlan = person === undefined && signInConfig.freePlanDeviceSignIn && freePlanOn(signInConfig) && !c.config.adminGithubIds.has(user.id);
+  // The free-plan branch reads the email first; the details branch then applies after consent.
+  const freeEmail = freePlan ? await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS) : null;
+  const details = freeEmail === null && person?.status !== "blocked" && (!person?.email || effectiveLevel(person, level) !== "full");
+  const context: SignInContext = { level };
+  if (freeEmail) context.freePlan = { mail: freeEmail };
+  if (details) {
+    const email = person?.email ?? (await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS));
+    context.detailsEmail = email ?? null;
+    context.updates = person?.email_updates === 1;
+  }
+  const ticket = await auth(c).issueConsent(claimed.deviceRef, browser, identity, JSON.stringify(context), c.now(), DEVICE_CONFIRM_TTL_MS);
+  return consentPage(ticket, identity.login, claimed.userCode, claimed.clientDeviceId);
+}
+
+/** ENG-410: what the callback learned about this sign-in, carried with the consent ticket to the approval. */
+interface SignInContext {
+  level: SignInLevel;
+  /** The Free plan branch's verified email, when it applies (else the details step follows consent). */
+  freePlan?: { mail: string };
+  /** The details step's prefill, when the step follows consent. */
+  detailsEmail?: string | null;
+  updates?: boolean;
+}
+
+/**
+ * ENG-410: after consent, the sign-in finishes here, exactly as the callback used to (free-plan
+ * creation, the details step, invite, admission); only the approval waited for the consent POST.
+ */
+async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDeviceId: string | null; referralCode: string | null }, identity: Identity, context: SignInContext): Promise<Response> {
+  const { level, freePlan } = context;
+  if (freePlan) {
+    const email = freePlan.mail;
+    const { config: signInConfig } = await runtime(c);
+    const signupKey = await rateKey(c, `signup:ip:${c.ipNet}`);
+    const signupLimit = { capacity: signInConfig.networkSignupsPerDay, perHour: signInConfig.networkSignupsPerDay / 24 };
+    const signupsLeft = (await c.env.RATE_LIMITER.getByName(signupKey).check(signupKey, signupLimit, 1, c.now())).allowed;
+    const accountAgeDays = level.signals?.accountAgeDays;
+    const started = await freePlanSignIn(c, {
+      githubId: identity.githubId,
+      login: identity.login,
+      email,
+      check: {
+        trial: true,
+        level: level.level,
+        batchFlagged: level.batchFlagged === true,
+        networkLimited: !signupsLeft && level.level !== "full",
+        ...(accountAgeDays === undefined ? {} : { accountAgeDays }),
+      },
+    });
+    if (started instanceof Response) {
+      const body = (await started.clone().json().catch(() => undefined)) as { error?: { message?: string; reason?: string } } | undefined;
+      await countRefusal(c, body?.error?.reason === "used" ? "email_in_use" : "not_full_level", identity.githubId);
+      await auth(c).decide(target.deviceRef, "denied", identity, c.now(), "free_plan_unavailable");
+      return donePage("Can't start on the Free plan", body?.error?.message ?? FREE_PLAN_NOT_ELIGIBLE_MESSAGE, 403);
     }
+    await auth(c).decide(target.deviceRef, "approved", identity, c.now());
+    return signedInDonePage(`Signed in as ${identity.login}. Return to your terminal; you can close this tab.`);
   }
   // The details step: the contact email, asked once, and the level's line with an invite field
   // for a basic or Starter account. A returning Full account that already gave an email goes
   // straight through.
-  if (person?.status !== "blocked") {
+  if (context.detailsEmail !== undefined) {
+    const person = await directory(c).getPerson(identity.githubId);
     const below = effectiveLevel(person, level) !== "full";
-    if (!person?.email || below) {
-      const email = person?.email ?? (await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS));
-      const details: SignInDetails = { level };
-      const issued = await auth(c).decide(claimed.deviceRef, "needs_details", identity, c.now(), undefined, JSON.stringify(details));
-      return detailsPage(issued.ticket ?? "", identity.login, {
-        ...(email ? { email } : {}),
-        updates: person?.email_updates === 1,
-        ...(below ? { starter: await levelDetails(c, person, level) } : {}),
-      });
-    }
+    const details: SignInDetails = { level };
+    const issued = await auth(c).decide(target.deviceRef, "needs_details", identity, c.now(), undefined, JSON.stringify(details));
+    const email = context.detailsEmail;
+    return detailsPage(issued.ticket ?? "", identity.login, {
+      ...(email ? { email } : {}),
+      updates: context.updates === true,
+      ...(below ? { starter: await levelDetails(c, person, level) } : {}),
+    });
   }
-  return admitAndFinish(c, claimed.deviceRef, claimed.clientDeviceId, identity, undefined, undefined, undefined, claimed.referralCode ?? undefined, level);
+  return admitAndFinish(c, target.deviceRef, target.clientDeviceId, identity, undefined, undefined, undefined, target.referralCode ?? undefined, level);
+}
+
+/**
+ * POST /device/consent (ENG-410): the approval button after GitHub sign-in. It must come from
+ * this site's consent page and carry that page's one-time ticket; `cancel` denies the code and
+ * leaves it pending, waiting for its terminal to expire. Only an approval finishes the sign-in.
+ */
+async function deviceConsent(c: Ctx): Promise<Response> {
+  if (!sameOrigin(c)) return donePage("Not approved", "Approve the terminal from the page itself.", 403);
+  const throttled = await devicePageLimited(c);
+  if (throttled) return throttled;
+  const form = await readForm(c);
+  // The ticket is bound to the browser that did the GitHub round trip: this request must carry
+  // that `__Host-dl_oauth` cookie, or the form does nothing (it stays unspent for the real one).
+  const browser = readCookie(c.request, OAUTH_COOKIE);
+  const ticket = form.get("ticket") ?? "";
+  const fromThisBrowser = browser !== undefined && (await auth(c).consentBrowser(ticket, browser, c.now()));
+  if (!fromThisBrowser || browser === undefined) return donePage("Not approved", "Approve the terminal from the browser that signed in to GitHub for it.", 403);
+  // Approve or cancel both spend it: a cancel at this step is meant to stop the terminal, so the
+  // ticket has done its job (the terminal still needs a new sign-in to try again).
+  const found = await auth(c).claimConsent(ticket, browser, c.now());
+  if (!found) return donePage("Sign-in expired", "This step expired. Start sign-in again in your terminal.", 400);
+  const identity: Identity = { githubId: found.githubId, login: found.login };
+  if (form.get("decision") !== "approve") {
+    await auth(c).decide(found.deviceRef, "denied", identity, c.now());
+    return donePage("Sign-in cancelled", "Nothing was signed in. You can close this tab.");
+  }
+  return finishDeviceSignIn(c, found, identity, parseSignInContext(found.details));
+}
+
+function parseSignInContext(raw: string | null): SignInContext {
+  try {
+    const parsed = JSON.parse(raw ?? "") as SignInContext;
+    if (parsed && typeof parsed === "object" && parsed.level && (parsed.level.level === "full" || parsed.level.level === "basic" || parsed.level.level === "starter")) return parsed;
+  } catch {
+    // Fall through: an unreadable context is a plain Full sign-in, as parseDetails treats one.
+  }
+  return { level: { level: "full", levelReason: "qualifies" } };
 }
 
 /** The GitHub scope device sign-in asks for: read-only email addresses, to prefill the contact email. */
@@ -2486,9 +2574,10 @@ function eventCodeLevel(c: Ctx, config: FreeConfig, signIn: SignInLevel, full: b
 }
 
 /**
- * POST /device/details: the step after GitHub. Saves the contact email and the updates choice,
- * and redeems an invite code or an event code when a basic or Starter account gives one, then
- * finishes sign-in.
+ * POST /device/details: the step after GitHub and after consent (ENG-410: the consent page's
+ * "Approve this terminal" comes first; a new account then lands here). Saves the contact email
+ * and the updates choice, redeems an invite code or an event code when a basic or Starter
+ * account gives one, then finishes sign-in.
  */
 async function deviceDetails(c: Ctx): Promise<Response> {
   const form = await readForm(c);
@@ -6491,9 +6580,11 @@ async function claim(c: Ctx, token: string, method: string): Promise<Response> {
 }
 
 async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
-  const identity = await authenticate(c);
-  if (identity instanceof Response) return identity;
-  if (!c.config.adminGithubIds.has(identity.githubId)) return apiError(403, "forbidden", "Admins only.");
+  // ENG-410: admins only through the admin dashboard's browser session; a CLI or device token
+  // (or any bearer) is never an admin credential.
+  const session = await adminSession(c);
+  if (!session) return apiError(401, "invalid_token", "Admins only: sign in at /admin.");
+  const identity: Identity = session;
   const retry = await limited(c, `admin:gh:${identity.githubId}`, LIMITS.apiPerson);
   if (retry !== undefined) return rateLimited(retry);
   const now = c.now();
@@ -7603,7 +7694,9 @@ async function adminMetrics(c: Ctx): Promise<Response> {
 // ─── Admin dashboard (browser) ──────────────────────────────────────────────
 //
 // GET /admin is a server-rendered page; GET /admin/dashboard/<table>.csv downloads one table.
-// Both take an admin's browser session or, for scripts, an admin access token as the bearer.
+// Both take only an admin's browser session (`__Host-dl_admin`): ENG-410 dropped the admin
+// access-token bearer, since a device flow (or an admin clicking a crafted consent link) hands
+// out exactly that token.
 //
 // Browser sign-in is the OAuth web flow against the same GitHub app, with exactly its
 // registered redirect_uri, /device/callback (the app matches redirect URIs exactly). GET
@@ -7630,9 +7723,13 @@ interface AdminSession extends Identity {
   exp: number;
 }
 
-/** The admin behind the session cookie, or undefined (no cookie, bad, expired, signed out, or no longer an admin). */
+/** The admin behind the session cookie or an admin bearer token, or undefined (none, bad, expired, signed out, or no longer an admin). */
 async function adminSession(c: Ctx): Promise<AdminSession | undefined> {
-  const token = readCookie(c.request, ADMIN_COOKIE);
+  // The dashboard's cookie, or (ENG-410, for scripts and timers) `POST /admin/session`'s token as
+  // a bearer. Both must be a typ-"admin" JWT for a current admin with a live session; an access,
+  // web or key token is never one.
+  const bearer = /^Bearer\s+(\S+)$/i.exec(c.request.headers.get("authorization") ?? "")?.[1];
+  const token = readCookie(c.request, ADMIN_COOKIE) ?? bearer;
   if (!token) return undefined;
   const claims = await verifyJwt(token, await jwtVerifyKeys(c.config), Math.floor(c.now() / 1000), 0);
   if (!claims || claims.typ !== "admin" || claims.iss !== ISSUER || typeof claims.login !== "string" || typeof claims.sid !== "string") return undefined;
@@ -7719,25 +7816,16 @@ async function adminWeb(c: Ctx, path: string, method: string): Promise<Response>
     return apiError(404, "not_found", `${method} ${c.url.pathname} isn't a route.`);
   }
 
-  let identity: Identity;
-  let viaCookie = false;
-  let csrf: string | undefined;
-  if (c.request.headers.has("authorization")) {
-    const caller = await authenticate(c);
-    if (caller instanceof Response) return caller;
-    if (!c.config.adminGithubIds.has(caller.githubId)) return apiError(403, "forbidden", "Admins only.");
-    identity = caller;
-  } else {
-    const session = await adminSession(c);
-    if (!session) {
-      return csv === undefined
-        ? signInPage(undefined, 401)
-        : apiError(401, "invalid_token", "Sign in at /admin first, or send an admin access token as the bearer.");
-    }
-    identity = session;
-    viaCookie = true;
-    csrf = await adminCsrf(c, session);
+  // ENG-410: the dashboard takes only the admin browser session; a bearer is never an admin.
+  const session = await adminSession(c);
+  if (!session) {
+    return csv === undefined
+      ? signInPage(undefined, 401)
+      : apiError(401, "invalid_token", "Sign in at /admin first, then download from the signed-in browser.");
   }
+  const identity: Identity = session;
+  const viaCookie = true;
+  const csrf = await adminCsrf(c, session);
   const retry = await limited(c, `admin:gh:${identity.githubId}`, LIMITS.apiPerson);
   if (retry !== undefined) return rateLimited(retry);
 
@@ -8036,6 +8124,40 @@ async function adminWebTools(c: Ctx): Promise<Response> {
   return state({ grant: { text: "" }, compose: { ...draft, preview, ...(result.count > 0 ? { confirm: token, confirming: true } : {}), ...changed } });
 }
 
+/**
+ * POST /admin/session {refresh_token}: a short-lived admin token for scripts and timers that must
+ * call /admin or /v1/admin with no browser. adm.py and the usage timer call it right after a CLI
+ * sign-in. The refresh token is only looked up (never rotated or deleted), so the CLI session it
+ * belongs to keeps refreshing at /v1/token/refresh; it shares that route's per-network limiter.
+ * Unknown or expired tokens are 401; a blocked account, or one not in ADMIN_GITHUB_IDS, is
+ * refused, and nothing is spent either way. The answer is a JWT with typ "admin" (1 hour, signed
+ * as the dashboard cookie is; its `sid` is the refresh token's session, so revoking that sign-in
+ * revokes this token), which `adminSession` takes as a bearer: `{access_token, token_type:
+ * "Bearer", expires_in}`.
+ */
+async function adminSessionExchange(c: Ctx): Promise<Response> {
+  const retry = await limited(c, `refresh:ip:${c.ipNet}`, LIMITS.refreshIp);
+  if (retry !== undefined) return rateLimited(retry);
+  const body = await readJson(c);
+  const token = body?.refresh_token;
+  const invalid = () => apiError(401, "invalid_grant", "The refresh token is invalid or expired. Sign in again.");
+  if (typeof token !== "string" || !token) return invalid();
+  // A read, never a rotation: adm.py and the usage timer share one CLI sign-in with
+  // /v1/token/refresh, so spending (or deleting) this token here would end that session.
+  const session = await auth(c).familyOf(token, c.now());
+  if (!session) return invalid();
+  if ((await directory(c).getPerson(session.githubId))?.status === "blocked") return blockedError();
+  if (!Number.isSafeInteger(session.githubId) || !c.config.adminGithubIds.has(session.githubId)) return apiError(403, "forbidden", "Admins only.");
+  // The refresh token's family is the admin token's session id: revoking that CLI sign-in (sign-out,
+  // reuse after the grace) revokes this token too, through adminSession's sessionAllowed check.
+  const iat = Math.floor(c.now() / 1000);
+  const accessToken = await signJwt(
+    { iss: ISSUER, typ: "admin", sub: String(session.githubId), login: session.login, sid: session.family, iat, exp: iat + ADMIN_SESSION_TTL_S },
+    await signingKey(c.config),
+  );
+  return json({ access_token: accessToken, token_type: "Bearer", expires_in: ADMIN_SESSION_TTL_S });
+}
+
 async function adminSignIn(c: Ctx): Promise<Response> {
   const retry = await limited(c, `admin-signin:ip:${c.ipNet}`, LIMITS.adminSignInIp);
   if (retry !== undefined) return signInPage(`Too many sign-in attempts. Try again in ${Math.ceil(retry / 60)} minutes.`, 429);
@@ -8053,6 +8175,8 @@ async function adminSignIn(c: Ctx): Promise<Response> {
 
 /** `callbackPath` is the path GitHub sent the browser back to; the code exchange must name the same redirect_uri. */
 async function adminCallback(c: Ctx, callbackPath: string): Promise<Response> {
+  // GitHub's redirect back is a top-level navigation: no cross-site form can drive it.
+  if (!sameOrigin(c)) return donePage("Sign-in not accepted", "Start the dashboard sign-in from /admin itself.", 403);
   const state = c.url.searchParams.get("state");
   const browser = readCookie(c.request, ADMIN_OAUTH_COOKIE);
   const clear = { "set-cookie": CLEAR_ADMIN_OAUTH };
@@ -8204,7 +8328,8 @@ async function webSignIn(c: Ctx): Promise<Response> {
   // The link campaign the page's visit came from (first touch), if any: counted when the sign-in finishes.
   const campaign = campaignFromParams(c.url.searchParams);
   const issued = await auth(c).issueDeviceCode({ clientDeviceId: null, referralCode: ref, now: c.now(), web: { returnUrl: signupUrl, state, ...(campaign ? { campaign } : {}) } });
-  const begun = await auth(c).beginOAuth(issued.userCode, c.now());
+  // No confirm page here (this service issued the code itself), so no grant: see beginOAuthFromServer.
+  const begun = await auth(c).beginOAuthFromServer(issued.userCode, c.now());
   if (!begun) return webSignInProblem(c, "Sign-in didn't start", "Something went wrong starting the sign-in.", 500);
   return toGitHub(c, begun);
 }

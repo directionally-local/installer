@@ -5,6 +5,7 @@ import { ADMIN_ID, completion, createService, luminalUsage, MODEL, sse, type Ser
 import { readFreeConfig } from "../src/config.js";
 import { modelById, upstreamsOf } from "../src/models.js";
 import { providerSettings } from "../src/providers.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * Autoloops (providers.ts, kind "registry"): the last upstream tried for DeepSeek V4.1 Flash,
@@ -26,7 +27,7 @@ const ip = () => `10.18.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, token, admin };
 }

@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * A request whose caller hangs up before the upstream answers: on Workers the handler stops
@@ -10,7 +13,7 @@ import { ADMIN_ID, createService } from "./harness.js";
 describe("a reservation the request never settled", () => {
   it("is recorded on the provider that served it, not as OpenRouter cash, and charges the person nothing", async () => {
     const service = await createService({ OPEN_ADMISSION: "true", PRIMARY_UPSTREAM: "luminal", LUMINAL_API_KEY: "lum-test" });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(service);
     const person = await service.signIn({ id: 100, login: "alice" });
     service.setLuminal(() => new Promise<Response>(() => {})); // never answers: the caller hung up
     void service.request("POST", "/v1/chat/completions", {
@@ -22,8 +25,8 @@ describe("a reservation the request never settled", () => {
     service.clock.now += 31 * 60_000;
     assert.equal(await service.account(100).sweep(service.clock.now), 1, "one reservation was left");
 
-    const spend = (await (await service.request("GET", "/v1/admin/spend", { token: admin })).json()) as Record<string, unknown>;
-    const people = (await (await service.request("GET", "/v1/admin/people", { token: admin })).json()) as {
+    const spend = (await (await service.request("GET", "/v1/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, unknown>;
+    const people = (await (await service.request("GET", "/v1/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as {
       people: Array<{ githubId: number; allowance: { usedThisWeek: number; spentUsdThisWeek: number } }>;
     };
     const alice = people.people.find((p) => p.githubId === 100)!;

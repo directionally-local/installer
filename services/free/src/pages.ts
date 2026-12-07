@@ -147,7 +147,6 @@ export function codeAge(createdAt: number, now: number): string {
  */
 export function confirmPage(userCode: string, ref?: string, requested?: string): Response {
   const code = escapeHtml(userCode);
-  const authorize = `/device/authorize?user_code=${encodeURIComponent(userCode)}${ref ? `&ref=${encodeURIComponent(ref)}` : ""}`;
   const when = requested ? `<p class="fine">This code was requested ${escapeHtml(requested)}. Only continue if you started <code>dl</code> sign-in yourself, on your own computer, just now.</p>\n` : "";
   return shell(
     "Confirm sign-in",
@@ -156,11 +155,44 @@ export function confirmPage(userCode: string, ref?: string, requested?: string):
 <p class="chip"><code>${code}</code></p>
 ${when}
 <div class="actions">
-  <a class="btn" href="${escapeHtml(authorize)}">${GITHUB_MARK}Continue with GitHub</a>
+  <form method="post" action="/device/authorize">
+    <input type="hidden" name="user_code" value="${code}">
+${ref ? `    <input type="hidden" name="ref" value="${escapeHtml(ref)}">\n` : ""}    <button class="btn" type="submit">${GITHUB_MARK}Continue with GitHub</button>
+  </form>
   <a class="link" href="/no-github?from=device">Don't have GitHub?</a>
   <form method="post" action="/device/deny">
     <input type="hidden" name="user_code" value="${code}">
     <button class="link" type="submit">This isn't my code</button>
+  </form>
+</div>
+${DISCLOSURE}`,
+  );
+}
+
+/**
+ * ENG-410: the step after GitHub sign-in, before the terminal is approved. It names the GitHub
+ * account, the terminal's code and (when the terminal sent one) its device name, and approval
+ * is this page's explicit POST: a link, or a sign-in the person didn't mean to finish here,
+ * approves nothing.
+ */
+export function consentPage(ticket: string, login: string, userCode: string, clientDeviceId?: string | null): Response {
+  const device = clientDeviceId ? `<p class="fine">Terminal: <code>${escapeHtml(clientDeviceId)}</code></p>\n` : "";
+  return shell(
+    "Approve this terminal",
+    `<h1>Approve this terminal?</h1>
+<p class="lede">Signed in as <strong>${escapeHtml(login)}</strong>. Only approve if your own terminal started this sign-in.</p>
+<p class="chip"><code>${escapeHtml(userCode)}</code></p>
+${device}
+<div class="actions">
+  <form method="post" action="/device/consent">
+    <input type="hidden" name="ticket" value="${escapeHtml(ticket)}">
+    <input type="hidden" name="decision" value="approve">
+    <button class="btn" type="submit">Approve this terminal</button>
+  </form>
+  <form method="post" action="/device/consent">
+    <input type="hidden" name="ticket" value="${escapeHtml(ticket)}">
+    <input type="hidden" name="decision" value="cancel">
+    <button class="link" type="submit">Not me / cancel</button>
   </form>
 </div>
 ${DISCLOSURE}`,

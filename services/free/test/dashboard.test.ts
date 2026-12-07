@@ -27,7 +27,7 @@ async function browserSignIn(
   const state = new URL(location).searchParams.get("state")!;
   const oauthCookie = start.headers.get("set-cookie")!.split(";")[0]!;
   const response = await service.request("GET", `${callbackPath}?code=${encodeURIComponent(JSON.stringify(user))}&state=${encodeURIComponent(state)}`, {
-    headers: { cookie: oauthCookie },
+    headers: { cookie: oauthCookie, origin: "null", "sec-fetch-site": "same-origin" },
   });
   const session = response.headers
     .getSetCookie()
@@ -94,10 +94,10 @@ describe("admin dashboard sign-in", () => {
     const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
     const oauthCookie = start.headers.get("set-cookie")!.split(";")[0]!;
     const code = encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }));
-    const otherBrowser = await service.request("GET", `/device/callback?code=${code}&state=${state}`, { headers: { cookie: "__Host-dl_admin_oauth=someone-else" } });
+    const otherBrowser = await service.request("GET", `/device/callback?code=${code}&state=${state}`, { headers: { cookie: "__Host-dl_admin_oauth=someone-else", origin: "null", "sec-fetch-site": "same-origin" } });
     assert.equal(otherBrowser.status, 400);
     // The failed attempt used the state up.
-    const retried = await service.request("GET", `/device/callback?code=${code}&state=${state}`, { headers: { cookie: oauthCookie } });
+    const retried = await service.request("GET", `/device/callback?code=${code}&state=${state}`, { headers: { cookie: oauthCookie, origin: "null", "sec-fetch-site": "same-origin" } });
     assert.equal(retried.status, 400);
     assert.equal(service.calls.githubTokens.length, 0);
   });
@@ -108,10 +108,10 @@ describe("admin dashboard sign-in", () => {
     const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
     const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
     const path = `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${state}`;
-    const first = await service.request("GET", path, { headers: { cookie } });
+    const first = await service.request("GET", path, { headers: { cookie, origin: "null", "sec-fetch-site": "same-origin" } });
     assert.equal(first.status, 200);
     assert.ok(first.headers.getSetCookie().some((value) => value.startsWith("__Host-dl_admin=")));
-    const replay = await service.request("GET", path, { headers: { cookie } });
+    const replay = await service.request("GET", path, { headers: { cookie, origin: "null", "sec-fetch-site": "same-origin" } });
     assert.equal(replay.status, 400);
     assert.ok(!replay.headers.getSetCookie().some((value) => value.startsWith("__Host-dl_admin=")));
   });
@@ -124,14 +124,18 @@ describe("admin dashboard sign-in", () => {
     assert.equal(service.calls.githubTokens.at(-1)?.redirect_uri, "https://free.test/device/callback/admin");
   });
 
-  it("keeps the session cookie and bearer tokens apart, and expires the session", async () => {
+  it("takes the session cookie or its admin JWT as a bearer (never an access token), and expires the session", async () => {
     const service = await createService();
     const cookie = await adminCookie(service);
     const sessionToken = cookie.slice("__Host-dl_admin=".length);
-    assert.equal((await service.request("GET", "/admin/people", { token: sessionToken })).status, 401);
+    // ENG-410: the admin JWT is the same credential either way, so scripts can carry it.
+    assert.equal((await service.request("GET", "/admin/people", { token: sessionToken })).status, 200);
     const accessToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     assert.equal((await service.request("GET", "/admin", { headers: { cookie: `__Host-dl_admin=${accessToken}` } })).status, 401);
-    assert.equal((await service.request("GET", "/admin", { token: accessToken })).status, 200);
+    // ENG-410: an admin's device-flow access token is not an admin session, as a bearer or a cookie.
+    assert.equal((await service.request("GET", "/admin", { token: accessToken })).status, 401);
+    assert.equal((await service.request("GET", "/admin", { token: sessionToken })).status, 200);
+    assert.equal((await service.request("GET", "/admin/people", { token: accessToken })).status, 401);
     service.clock.now += 3600_000 + 1000;
     assert.equal((await service.request("GET", "/admin", { headers: { cookie } })).status, 401);
   });
@@ -155,17 +159,20 @@ describe("admin dashboard sign-in", () => {
     assert.equal((await service.request("GET", "/admin", { headers: { cookie } })).status, 401);
   });
 
-  it("serves the page and CSVs to an admin bearer token, and 403 to anyone else", async () => {
+  it("serves the page and CSVs to the admin session only, never to anyone else's token (ENG-410)", async () => {
     const service = await createService();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
-    const member = await service.request("GET", "/admin/dashboard/limits.csv", { token });
-    assert.equal(member.status, 403);
-    assert.equal(await errorCode(member), "forbidden");
-    assert.equal((await service.request("GET", "/admin", { token })).status, 403);
-    assert.equal((await service.request("GET", "/admin/dashboard/limits.csv", { token: adminToken })).status, 200);
-    assert.equal((await service.request("GET", "/admin/dashboard/nope.csv", { token: adminToken })).status, 404);
+    const cookie = await adminCookie(service);
+    const ownerToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
+    // A person's bearer, even as the session cookie, gets the sign-in page, not the dashboard.
+    assert.equal((await service.request("GET", "/admin", { headers: { cookie: `__Host-dl_admin=${token}` } })).status, 401);
+    assert.equal((await service.request("GET", "/admin", { token })).status, 401);
+    assert.equal((await service.request("GET", "/admin", { token: ownerToken })).status, 401);
+    assert.equal((await service.request("GET", "/admin", { headers: { cookie } })).status, 200);
+    assert.equal((await service.request("GET", "/admin/dashboard/limits.csv", { headers: { cookie } })).status, 200);
+    assert.equal((await service.request("GET", "/admin/dashboard/nope.csv", { headers: { cookie } })).status, 404);
     assert.equal((await service.request("GET", "/admin/dashboard/limits.csv")).status, 401);
+    assert.equal((await service.request("GET", "/admin/dashboard/limits.csv", { token: ownerToken })).status, 401);
   });
 });
 
@@ -320,7 +327,7 @@ describe("admin dashboard numbers", () => {
     assert.equal(row!.paused, "false");
     assert.equal(row!.admitted, "3");
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    await service.request("POST", "/admin/pause", { token: adminToken });
+    await service.request("POST", "/admin/pause", { headers: { cookie: await adminCookie(service) } });
     assert.equal((await csv(service, cookie, "spend"))[0]!.paused, "true");
   });
 
@@ -338,13 +345,13 @@ describe("admin dashboard numbers", () => {
   it("copies admin grants for the limit table", async () => {
     const service = await createService();
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) });
+    await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) });
     const grants = () => directoryEntry(service).state.db.prepare("SELECT * FROM grants").all().map((row) => ({ ...row }));
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { tokensPerWeek: 1_000_000 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { tokensPerWeek: 1_000_000 } });
     assert.deepEqual(grants(), [{ github_id: 100, weekly_tokens: 1_000_000, weekly_usd: null }]);
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { usdPerWeek: 2 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { usdPerWeek: 2 } });
     assert.deepEqual(grants(), [{ github_id: 100, weekly_tokens: 1_000_000, weekly_usd: 2 }]);
-    await service.request("POST", "/admin/people/100/grant", { token: adminToken, body: { tokensPerWeek: null, usdPerWeek: null } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { tokensPerWeek: null, usdPerWeek: null } });
     assert.deepEqual(grants(), []);
   });
 });
@@ -414,7 +421,7 @@ describe("admin dashboard daily retention", () => {
     );
 
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const metrics = (await (await service.request("GET", "/admin/metrics", { token: adminToken })).json()) as { cohorts: Array<{ day: string; size: number; d: Record<string, number | null> }> };
+    const metrics = (await (await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { cohorts: Array<{ day: string; size: number; d: Record<string, number | null> }> };
     assert.deepEqual(metrics.cohorts, [
       { day: "2026-11-04", size: 1, d: { 0: null, 1: null, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null, 14: null } },
       { day: "2026-11-02", size: 1, d: { 0: 1, 1: 0, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null, 14: null } },

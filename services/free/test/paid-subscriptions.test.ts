@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, createService, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, PAID_VARS } from "./paid-fixtures.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * GET /admin/paid/subscriptions: the read-only admin view of Stripe's subscriptions, with the
@@ -55,7 +56,7 @@ describe("GET /admin/paid/subscriptions", () => {
     const trial = await claimedTrial(service, stripe, "starter", "trial@example.com");
 
     const token = await adminToken(service);
-    const response = await service.request("GET", "/admin/paid/subscriptions", { token });
+    const response = await service.request("GET", "/admin/paid/subscriptions", { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as any;
 
@@ -109,7 +110,7 @@ describe("GET /admin/paid/subscriptions", () => {
     canceled.subscription.status = "canceled";
 
     const token = await adminToken(service);
-    const body = (await (await service.request("GET", "/admin/paid/subscriptions", { token })).json()) as any;
+    const body = (await (await service.request("GET", "/admin/paid/subscriptions", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(body.subscriptions.length, 1);
     assert.equal(body.subscriptions[0].accountId, active.subscription.metadata.account_id);
     assert.equal(body.totals.mrrListUsd, 7);
@@ -118,15 +119,16 @@ describe("GET /admin/paid/subscriptions", () => {
   it("is admins only", async () => {
     const { service } = await world();
     const token = (await service.signIn({ id: 77, login: "someone" })).access_token;
-    const response = await service.request("GET", "/admin/paid/subscriptions", { token });
-    assert.equal(response.status, 403);
+    // A non-admin's device-flow token is never an admin credential (ENG-410).
+    assert.equal((await service.request("GET", "/admin/paid/subscriptions", { token })).status, 401);
+    assert.equal((await service.request("GET", "/admin/paid/subscriptions", { headers: { cookie: await adminCookie(service) } })).status, 200);
   });
 
   it("never returns an email address", async () => {
     const { service, stripe } = await world();
     await claimed(service, stripe, "starter", "secret@example.com");
     const token = await adminToken(service);
-    const body = (await (await service.request("GET", "/admin/paid/subscriptions", { token })).json()) as any;
+    const body = (await (await service.request("GET", "/admin/paid/subscriptions", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.ok(!keys(body).some((key) => /email/i.test(key)), "no email key");
     assert.doesNotMatch(JSON.stringify(body), /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
   });
@@ -137,12 +139,12 @@ describe("GET /admin/paid/subscriptions", () => {
     await claimed(service, stripe, "starter", "refunded@example.com");
 
     const token = await adminToken(service);
-    const before = (await (await service.request("GET", "/admin/paid/subscriptions", { token })).json()) as any;
+    const before = (await (await service.request("GET", "/admin/paid/subscriptions", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(before.totals.collectedThisMonthUsd, 7);
 
     stripe.refundRecords.push({ id: "re_test_1", amount: 700, created: stripe.now });
 
-    const after = (await (await service.request("GET", "/admin/paid/subscriptions", { token })).json()) as any;
+    const after = (await (await service.request("GET", "/admin/paid/subscriptions", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(after.totals.collectedThisMonthUsd, 0);
     assert.equal(after.totals.mrrListUsd, 7);
     assert.equal(after.totals.nextMonthUsd, 7);

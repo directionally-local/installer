@@ -1,8 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
 import { forHarness, gptLimitMessage } from "../src/messages.js";
 import { requestClient } from "../src/refusals.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Pi through `dl pi`: a harness key for "pi" on the OpenAI-compatible chat completions endpoint
@@ -16,7 +19,7 @@ const BOTH = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test" };
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", ...BOTH, ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const tokens = await service.signIn({ id: 100, login: "alice" });
   return { service, admin, token: tokens.access_token };
 }
@@ -96,7 +99,7 @@ describe("Pi harness keys", () => {
     assert.equal(expired.status, 401);
     assert.equal((await apiError(expired)).message, "This dl pi session's key has expired. Quit Pi and run dl pi again.");
 
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { allowOtherHarnesses: false } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { allowOtherHarnesses: false } })).status, 200);
     const refused = await chat(service, second.key);
     assert.equal(refused.status, 403);
     const error = await apiError(refused);
@@ -104,7 +107,7 @@ describe("Pi harness keys", () => {
     assert.equal(error.message, "Free tokens in Pi are switched off for now. Free tokens still work in dl (Autopilot), and Pi works with your own provider key.");
     const mintRefused = await service.request("POST", "/v1/harness-keys", { token, body: { harness: "pi" } });
     assert.equal(mintRefused.status, 403);
-    const metrics = (await (await service.request("GET", "/admin/metrics", { token: admin })).json()) as { refusals: Array<{ reason: string; client: string; count: number }> };
+    const metrics = (await (await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { refusals: Array<{ reason: string; client: string; count: number }> };
     assert.equal(metrics.refusals.find((row) => row.reason === "harness_not_allowed" && row.client === "pi")?.count, 2);
   });
 });

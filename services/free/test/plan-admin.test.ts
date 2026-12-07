@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, createService, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
 
 const DAY = 86_400_000;
 import { PAID_VARS } from "./paid-fixtures.js";
@@ -26,11 +27,12 @@ async function paidPerson(service: Awaited<ReturnType<typeof world>>, adminToken
 describe("admin: an account's plan, as the next request sees it", () => {
   it("shows a Max account its budget, its meters and its grants, and still serves DeepSeek", async () => {
     const service = await world();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const adminToken = await adminCookie(service);
     await paidPerson(service, adminToken, 100, "max");
-    assert.equal((await service.request("POST", `/admin/people/100/grant`, { token: adminToken, body: { id: "day1", realTokens: 1_000_000_000, days: 7 } })).status, 200);
+    assert.equal((await service.request("POST", `/admin/people/100/grant`, { headers: { cookie: adminToken }, body: { id: "day1", realTokens: 1_000_000_000, days: 7 } })).status, 200);
 
-    const response = await service.request("GET", `/admin/people/100/plan`, { token: adminToken });
+    const response = await service.request("GET", `/admin/people/100/plan`, { headers: { cookie: adminToken } });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as Record<string, any>;
     assert.equal(body.plan, "max");
@@ -53,12 +55,13 @@ describe("admin: an account's plan, as the next request sees it", () => {
 
   it("reads the shared budget as spent when this week's counted draws are past its size", async () => {
     const service = await world();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const adminToken = await adminCookie(service);
     // A share of the week's budget already spent: the same numbers the exchange rate was wrong
     // about (the 5 Dec bundle), so the diagnostic must draw them as the request path holds them.
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { "planBudget.max": 50_000_000 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: adminToken }, body: { "planBudget.max": 50_000_000 } })).status, 200);
     await paidPerson(service, adminToken, 100, "max");
-    const response = await service.request("GET", `/admin/people/100/plan`, { token: adminToken });
+    const response = await service.request("GET", `/admin/people/100/plan`, { headers: { cookie: adminToken } });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as Record<string, any>;
     assert.equal(body.budget.realLimit, 50_000_000);
@@ -69,23 +72,25 @@ describe("admin: an account's plan, as the next request sees it", () => {
 
   it("refuses a non-admin, answers 404 for no such person, and allows only GET", async () => {
     const service = await world();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const adminToken = await adminCookie(service);
     const user = (await service.signIn({ id: 4242, login: "someone" })).access_token;
-    assert.equal((await service.request("GET", `/admin/people/4242/plan`, { token: user })).status, 403);
-    assert.equal((await service.request("GET", `/admin/people/999999/plan`, { token: adminToken })).status, 404);
+    assert.equal((await service.request("GET", `/admin/people/4242/plan`, { token: user })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    assert.equal((await service.request("GET", `/admin/people/999999/plan`, { headers: { cookie: adminToken } })).status, 404);
     // A GET for anyone who exists answers, plan or not (a free account reads plan: null).
-    assert.equal((await service.request("GET", `/admin/people/4242/plan`, { token: adminToken })).status, 200);
+    assert.equal((await service.request("GET", `/admin/people/4242/plan`, { headers: { cookie: adminToken } })).status, 200);
     // A POST to this path is the complimentary-plan route's own, not this read: no plan, nothing written.
-    assert.equal((await service.request("POST", `/admin/people/4242/plan`, { token: adminToken, body: {} })).status, 400);
+    assert.equal((await service.request("POST", `/admin/people/4242/plan`, { headers: { cookie: adminToken }, body: {} })).status, 400);
   });
 });
 
 describe("admin: an account's plan, the page's own reading", () => {
   it("draws each model as the customer's page does, and says when the budget is spent over it", async () => {
     const service = await world();
-    const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const adminToken = await adminCookie(service);
     await paidPerson(service, adminToken, 100, "max");
-    const response = await service.request("GET", `/admin/people/100/plan`, { token: adminToken });
+    const response = await service.request("GET", `/admin/people/100/plan`, { headers: { cookie: adminToken } });
     const body = (await response.json()) as Record<string, any>;
     const deepseek = body.models.find((row: any) => row.model === "deepseek/deepseek-v4.1-flash-1017");
     // Nothing drawn: the page's bar is 0 of its 1B, and the model reads "ok".

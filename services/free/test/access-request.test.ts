@@ -1,8 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, errorCode, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, errorCode, type GitHubUserFixture, type Service } from "./harness.js";
 import { parseAccessRequest } from "../src/access-request.js";
 import { adminCookie, tools } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Access requests from inside dl (/request): POST and GET /v1/access-request, the owner's alert,
@@ -29,7 +31,7 @@ const BUILDING = "a CLI that turns my lab's CSV exports into plots";
 
 async function open(): Promise<{ s: Service; admin: string }> {
   const s = await createService(BAR);
-  const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(s);
   return { s, admin };
 }
 
@@ -38,8 +40,8 @@ const submit = async (s: Service, token: string, body: unknown) => {
   return { status: response.status, body: (await response.json()) as Record<string, any> };
 };
 const status = async (s: Service, token: string) => (await (await s.request("GET", "/v1/access-request", { token })).json()) as Record<string, any>;
-const pending = async (s: Service, admin: string) => ((await (await s.request("GET", "/v1/admin/access-requests", { token: admin })).json()) as { requests: Array<Record<string, any>> }).requests;
-const decide = (s: Service, admin: string, id: number, decision: "grant" | "decline") => s.request("POST", `/v1/admin/access-requests/${id}/${decision}`, { token: admin, body: {} });
+const pending = async (s: Service, admin: string) => ((await (await s.request("GET", "/v1/admin/access-requests", { headers: { cookie: await adminCookie(s) } })).json()) as { requests: Array<Record<string, any>> }).requests;
+const decide = (s: Service, admin: string, id: number, decision: "grant" | "decline") => s.request("POST", `/v1/admin/access-requests/${id}/${decision}`, { headers: { cookie: admin }, body: {} });
 
 describe("POST /v1/access-request: what it takes", () => {
   it("checks building (10 to 600 characters after trimming) and an optional http(s) link of at most 300", () => {
@@ -106,11 +108,12 @@ describe("POST /v1/access-request", () => {
     const { access_token: dev } = await s.signIn({ id: 101, login: "dev", createdAt: "2019-01-01T00:00:00Z", publicRepos: 0, contributions: 250, activeWeeks: 30 });
     // Full on its own signals, without server keys: may ask for them.
     assert.equal((await submit(s, dev, { building: "a build server for my side project, to run dl on" })).status, 201);
-    await s.request("POST", "/admin/people/101/level", { token: admin, body: { level: "full" } });
+    await s.request("POST", "/admin/people/101/level", { headers: { cookie: await adminCookie(s) }, body: { level: "full" } });
     const full = await submit(s, dev, { building: BUILDING });
     assert.equal(full.status, 409);
     assert.equal(full.body.error.code, "already_full");
-    assert.equal((await submit(s, admin, { building: BUILDING })).body.error.code, "already_full");
+    // The admin, signed in as a person, is already Full too.
+    assert.equal((await submit(s, (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token, { building: BUILDING })).body.error.code, "already_full");
   });
 
   it("takes basic accounts, and refuses blocked ones", async () => {
@@ -118,7 +121,7 @@ describe("POST /v1/access-request", () => {
     const { access_token: basic } = await s.signIn(starter(102, { createdAt: "2019-01-01T00:00:00Z" }));
     assert.equal((await submit(s, basic, { building: BUILDING })).status, 201);
     const { access_token: blocked } = await s.signIn(starter(103));
-    assert.equal((await s.request("POST", "/admin/people/103/block", { token: admin })).status, 200);
+    assert.equal((await s.request("POST", "/admin/people/103/block", { headers: { cookie: await adminCookie(s) } })).status, 200);
     const refused = await s.request("POST", "/v1/access-request", { token: blocked, body: { building: BUILDING } });
     assert.equal(refused.status, 403);
     assert.equal(await errorCode(refused), "blocked");
@@ -147,7 +150,7 @@ describe("answering access requests", () => {
     await s.signIn(starter(100));
     s.clock.now += DAY; // the welcome went yesterday
     const { access_token: token } = await s.signIn(starter(100));
-    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(s);
     await submit(s, token, { building: BUILDING });
     const [request] = await pending(s, admin);
     assert.equal(request!.login, "user100");
@@ -157,7 +160,7 @@ describe("answering access requests", () => {
     const granted = await decide(s, admin, request!.id, "grant");
     assert.equal(granted.status, 200);
     assert.equal(((await granted.json()) as Record<string, unknown>).status, "granted");
-    const people = ((await (await s.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> }).people;
+    const people = ((await (await s.request("GET", "/admin/people", { headers: { cookie: await adminCookie(s) } })).json()) as { people: Array<Record<string, any>> }).people;
     const row = people.find((person) => person.githubId === 100)!;
     assert.equal(row.level, "full");
     assert.equal(row.levelReason, "admin");
@@ -194,7 +197,7 @@ describe("answering access requests", () => {
     assert.equal((await decide(s, admin, request!.id, "decline")).status, 200);
     assert.equal(s.calls.resend.length, before);
     assert.equal((await status(s, token)).status, "declined");
-    const people = ((await (await s.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> }).people;
+    const people = ((await (await s.request("GET", "/admin/people", { headers: { cookie: await adminCookie(s) } })).json()) as { people: Array<Record<string, any>> }).people;
     assert.equal(people.find((person) => person.githubId === 100)!.level, "starter");
   });
 

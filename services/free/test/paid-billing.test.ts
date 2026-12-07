@@ -1,8 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, lastCode, PAID_VARS, PRICES, webhook, type SessionResponse } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * dl.new's paid launch after the account step (docs/web-api-paid.md): dl_sk_ keys, the plan
@@ -112,18 +115,18 @@ describe("plan webhooks", () => {
     // Plan events before the claim are acknowledged and left for the claim.
     assert.equal((await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(stripe.subscriptions.get(session.subscription!)!))).body.outcome, "plan_unclaimed");
     const admin = await adminToken(service);
-    const unclaimed = (await (await service.request("GET", "/admin/paid/checkouts", { token: admin })).json()) as { checkouts: Array<Record<string, unknown>> };
+    const unclaimed = (await (await service.request("GET", "/admin/paid/checkouts", { headers: { cookie: await adminCookie(service) } })).json()) as { checkouts: Array<Record<string, unknown>> };
     assert.equal(unclaimed.checkouts.length, 1);
     assert.equal(unclaimed.checkouts[0]!.sessionId, session.id);
     assert.equal(unclaimed.checkouts[0]!.claimedBy, null);
     assert.ok(unclaimed.checkouts[0]!.claimEmailSentAt);
     const signedIn = await emailSignIn(service, "late@example.com", session.id);
     assert.equal(signedIn.account.plan.id, "plus");
-    assert.equal(((await (await service.request("GET", "/admin/paid/checkouts", { token: admin })).json()) as any).checkouts.length, 0);
-    const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { token: admin })).json()) as any;
+    assert.equal(((await (await service.request("GET", "/admin/paid/checkouts", { headers: { cookie: await adminCookie(service) } })).json()) as any).checkouts.length, 0);
+    const claimed = (await (await service.request("GET", "/admin/paid/checkouts?status=claimed", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(claimed.checkouts[0].claimedBy, signedIn.account.accountId);
     // Non-admins can't list them.
-    assert.equal((await service.request("GET", "/admin/paid/checkouts", { token: (await service.signIn({ id: 77, login: "someone" })).access_token })).status, 403);
+    assert.equal((await service.request("GET", "/admin/paid/checkouts", { token: (await service.signIn({ id: 77, login: "someone" })).access_token })).status, 401, "ENG-410: a device-flow token is never an admin one");
   });
 
   it("follows the subscription: plan changes, a failed renewal keeps the plan, cancellation ends it", async () => {
@@ -328,16 +331,16 @@ describe("billing", () => {
     assert.equal(answer.policy, undefined, "no public refund policy");
     assert.ok(service.calls.emails.some((message) => message.raw.includes("refund request")));
     const admin = await adminToken(service);
-    const listed = (await (await service.request("GET", "/admin/paid/refund-requests", { token: admin })).json()) as any;
+    const listed = (await (await service.request("GET", "/admin/paid/refund-requests", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(listed.requests[0].reason, "not for me");
-    const refund = await service.request("POST", "/admin/paid/refund", { token: admin, body: { accountId: signedIn.account.accountId } });
+    const refund = await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId } });
     assert.equal(refund.status, 200, await refund.clone().text());
     assert.deepEqual(await refund.json(), { refunded: true, amountCents: 700, refundId: "re_1", subscriptionCanceled: true });
     assert.equal(stripe.refunds[0]!.get("payment_intent"), `pi_for_${stripe.subscriptions.get(session.subscription!)!.latest_invoice}`);
     assert.equal(stripe.subscriptions.get(session.subscription!)!.status, "canceled");
     assert.equal(await accountObject(service, account).paidPlan(service.clock.now), null);
-    assert.equal(await errorCode(await service.request("POST", "/admin/paid/refund", { token: admin, body: { accountId: signedIn.account.accountId } })), "already_refunded");
-    assert.equal(((await (await service.request("GET", "/admin/paid/refund-requests", { token: admin })).json()) as any).requests[0].refundedAt !== null, true);
+    assert.equal(await errorCode(await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId } })), "already_refunded");
+    assert.equal(((await (await service.request("GET", "/admin/paid/refund-requests", { headers: { cookie: await adminCookie(service) } })).json()) as any).requests[0].refundedAt !== null, true);
   });
 
   it("refuses a refund after 24 hours unless forced", async () => {
@@ -350,20 +353,20 @@ describe("billing", () => {
     assert.equal(late.eligible, false);
     assert.equal(late.notEligible, "refund_not_eligible: refund window passed");
     const admin = await adminToken(service);
-    const refused = await service.request("POST", "/admin/paid/refund", { token: admin, body: { accountId: signedIn.account.accountId } });
+    const refused = await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId } });
     assert.equal(refused.status, 409);
     assert.match(((await refused.clone().json()) as any).error.message, /more than 24 hours old/);
     assert.equal(await errorCode(refused), "refund_window_passed");
-    assert.equal((await service.request("POST", "/admin/paid/refund", { token: admin, body: { accountId: signedIn.account.accountId, force: true } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId, force: true } })).status, 200);
   });
 
   it("takes the refund window from the runtime setting refundWindowHours", async () => {
     const { service, stripe } = await world();
     const { signedIn } = await paidAccount(service, stripe);
-    assert.equal((await service.request("POST", "/admin/config", { token: await adminToken(service), body: { refundWindowHours: 72 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { refundWindowHours: 72 } })).status, 200);
     service.clock.now += 48 * 3_600_000;
     const admin = await adminToken(service);
-    assert.equal((await service.request("POST", "/admin/paid/refund", { token: admin, body: { accountId: signedIn.account.accountId } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId } })).status, 200);
   });
 
   it("refuses a refund once a plan model's weekly limit is reached, inside the 24 hours, unless forced", async () => {
@@ -381,16 +384,16 @@ describe("billing", () => {
     assert.equal(request.notEligible, "refund_not_eligible: weekly limit reached");
     assert.deepEqual(request.limitsReached, ["DeepSeek V4.1 Flash"]);
     const admin = await adminToken(service);
-    const listed = (await (await service.request("GET", "/admin/paid/refund-requests", { token: admin })).json()) as any;
+    const listed = (await (await service.request("GET", "/admin/paid/refund-requests", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(listed.requests[0].eligible, false);
     assert.equal(listed.requests[0].notEligible, "refund_not_eligible: weekly limit reached");
-    const refused = await service.request("POST", "/admin/paid/refund", { token: admin, body: { accountId: signedIn.account.accountId } });
+    const refused = await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId } });
     assert.equal(refused.status, 409);
     const error = ((await refused.json()) as any).error;
     assert.equal(error.code, "refund_not_eligible");
     assert.equal(error.reason, "weekly limit reached");
     assert.equal(stripe.refunds.length, 0);
-    assert.equal((await service.request("POST", "/admin/paid/refund", { token: admin, body: { accountId: signedIn.account.accountId, force: true } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId, force: true } })).status, 200);
     assert.equal(stripe.refunds.length, 1);
   });
 
@@ -398,7 +401,7 @@ describe("billing", () => {
     const { service, stripe } = await world({ CHECKOUT_TERMS_CONSENT: "false", PLAN_TOKENS_STARTER_DEEPSEEK: "1000", ALERT_EMAIL_TO: "owner@example.com" });
     const { session, signedIn, token } = await paidAccount(service, stripe);
     const admin = await adminToken(service);
-    const listed = (await (await service.request("GET", "/admin/paid/checkouts?status=all", { token: admin })).json()) as any;
+    const listed = (await (await service.request("GET", "/admin/paid/checkouts?status=all", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(listed.checkouts[0].termsAcceptedAt, null);
     const key = ((await (await service.request("POST", "/web/api-keys", { token, body: { name: "cc" } })).json()) as any).key as string;
     service.setLuminal(() => completion(luminalUsage(1000, 50, 0)));
@@ -413,7 +416,7 @@ describe("billing", () => {
     assert.equal(request.notEligible, null);
     assert.equal(request.deadline, new Date(session.created * 1000 + 14 * 86_400_000).toISOString());
     assert.ok(service.calls.emails.some((message) => message.raw.includes("refund request") && Buffer.from(message.raw.split(/\r?\n\r?\n/).slice(1).join("").replace(/\s+/g, ""), "base64").toString("utf8").includes("inside the 14-day withdrawal period")));
-    const refund = await service.request("POST", "/admin/paid/refund", { token: await adminToken(service), body: { accountId: signedIn.account.accountId } });
+    const refund = await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId } });
     assert.equal(refund.status, 200, await refund.clone().text());
   });
 
@@ -425,7 +428,7 @@ describe("billing", () => {
     const request = (await (await service.request("POST", "/web/billing/refund-request", { token, body: {} })).json()) as any;
     assert.equal(request.eligible, false);
     assert.equal(request.notEligible, "refund_not_eligible: refund window passed");
-    assert.equal(await errorCode(await service.request("POST", "/admin/paid/refund", { token: await adminToken(service), body: { accountId: signedIn.account.accountId } })), "refund_window_passed");
+    assert.equal(await errorCode(await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId } })), "refund_window_passed");
   });
 
   it("changes the contact email with a code to the new address, and Stripe's customer email with it", async () => {
