@@ -14,7 +14,7 @@ import { account, directory, mapLimited, readJson, type Ctx } from "./app.js";
 import type { FreeConfig } from "./config.js";
 import { apiError, json } from "./errors.js";
 import { DEEPSEEK_MODEL } from "./models.js";
-import { planLimits } from "./plans.js";
+import { isPlan, planLimits } from "./plans.js";
 import { PLAN_METER_MODELS } from "./plan-route.js";
 import { isTeamTier, teamMrrUsd, type TeamRow } from "./team-plans.js";
 import { createAndSendTeamInvite, teamHasEmail } from "./team-invites.js";
@@ -26,6 +26,16 @@ const TEAM_MEMBER_CONCURRENCY = 5;
 
 /** The most seats a team may have (the manual set-up's guard). */
 const MAX_TEAM_SEATS = 1000;
+
+/**
+ * Whether a member's billing is money a team delete must keep: the same rule deletePerson applies
+ * (app.ts). Only an active or past-due subscription counts, and a hand-set complimentary plan
+ * (POST /admin/people/:id/plan, subscriptionId "complimentary_<id>") is no Stripe subscription at
+ * all. A cancelled subscription keeps its id, so the id alone is not proof of payment.
+ */
+export function payingMember(billing: { proState: string; subscriptionId: string | null }): boolean {
+  return (billing.proState === "active" || billing.proState === "past_due") && !billing.subscriptionId?.startsWith("complimentary_");
+}
 
 /** One member's plan meters and limits, as the team view shows them. */
 async function memberView(c: Ctx, config: FreeConfig, member: { account: number; role: "owner" | "member"; seat: number; addedAt: number }, now: number): Promise<Record<string, unknown>> {
@@ -139,6 +149,13 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
       if (!isTeamTier(tier)) return apiError(400, "invalid_request", "tier must be team, team_plus or team_max.");
       if (seats === undefined) return apiError(400, "invalid_request", `seats must be 1 to ${MAX_TEAM_SEATS}.`);
       if (!(await account(c, owner).exists())) return apiError(404, "not_found", "No such account.");
+      // Making an account the owner moves it off its own individual plan, so an admin must say so
+      // explicitly. A team seat (even a stale one on a team that is gone) is not an individual plan:
+      // admin create is the recovery path for exactly that, and no keepPlan could fix it.
+      const own = await account(c, owner).planState(now, []);
+      if (isPlan(own.tier) && payingMember(await account(c, owner).billing()) && body.keepPlan !== true) {
+        return apiError(409, "owner_has_plan", `That account is on ${own.tier} of its own; making it the team's owner moves it to the team tier and ends its own plan early. Send keepPlan: true to confirm.`);
+      }
       const made = await dir.createTeam({ owner, tier, seats, actor, now });
       if (!made.ok) return apiError(409, "already_in_team", "That account is already on a team.");
       // The Directory has the seat; now the account's own meters enforce the tier.
@@ -265,7 +282,7 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
     const still: Array<{ account: number; plan: string | null }> = [];
     for (const member of found.members) {
       const billing = await account(c, member.account).billing();
-      if (billing.subscriptionId !== null) still.push({ account: member.account, plan: billing.tier });
+      if (payingMember(billing)) still.push({ account: member.account, plan: billing.tier });
     }
     if (still.length > 0) {
       return apiError(409, "member_still_paying", `Cancel the individual plan of ${still.map((one) => `${one.account} (${one.plan})`).join(", ")} first; deleting the team would end it early.`, { members: still });

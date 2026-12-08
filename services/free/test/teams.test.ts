@@ -247,4 +247,83 @@ describe("team plans: the manual set-up (ENG-189)", () => {
     assert.deepEqual(error.members, [{ account: 101, plan: "plus" }]);
     assert.equal((await service.account(100).planState(service.clock.now)).tier, "team");
   });
+
+  it("deletes a team after its owner's subscription was cancelled", async () => {
+    const { service, admin } = await world();
+    const team = ((await (await teamAdmin(service, admin, "POST", "", { owner: 100, tier: "team", seats: 2 })).json()) as any).team;
+    assert.equal((await teamAdmin(service, admin, "POST", `/${team.id}/members`, { account: 101 })).status, 200);
+    // The owner had a subscription, then cancelled it: the id stays on the billing row (ENG-462).
+    await service.account(100).applySubscription({ subscriptionId: "sub_test_100", state: "active", periodEnd: service.clock.now + 30 * 86_400_000, tier: "plus", eventAt: service.clock.now });
+    await service.account(100).applySubscription({ subscriptionId: "sub_test_100", state: "canceled", periodEnd: null, eventAt: service.clock.now + 1 });
+
+    const deleted = await teamAdmin(service, admin, "POST", `/${team.id}/delete`);
+    assert.equal(deleted.status, 200, await deleted.clone().text());
+    assert.equal((await teamAdmin(service, admin, "GET", `/${team.id}`)).status, 404);
+    for (const id of [100, 101]) {
+      const state = await service.account(id).planState(service.clock.now);
+      assert.equal(state.tier, "none");
+      assert.equal(state.freePlan, true);
+    }
+  });
+
+  it("deletes a team whose member is on a complimentary plan", async () => {
+    const { service, admin } = await world();
+    const team = ((await (await teamAdmin(service, admin, "POST", "", { owner: 100, tier: "team", seats: 2 })).json()) as any).team;
+    assert.equal((await teamAdmin(service, admin, "POST", `/${team.id}/members`, { account: 101 })).status, 200);
+    // A hand-set plan (POST /admin/people/:id/plan) is no Stripe subscription: no money to keep.
+    const until = new Date(service.clock.now + 30 * 86_400_000).toISOString().slice(0, 10);
+    assert.equal((await service.request("POST", "/admin/people/101/plan", { headers: { cookie: admin }, body: { plan: "plus", until } })).status, 200);
+
+    const deleted = await teamAdmin(service, admin, "POST", `/${team.id}/delete`);
+    assert.equal(deleted.status, 200, await deleted.clone().text());
+    assert.equal((await teamAdmin(service, admin, "GET", `/${team.id}`)).status, 404);
+    // Only the seat is handed back: the member's own complimentary plan is untouched.
+    assert.equal((await service.account(101).planState(service.clock.now)).tier, "plus");
+  });
+
+  it("refuses to make an account on its own plan the owner unless the admin confirms it", async () => {
+    const { service, admin } = await world();
+    await service.account(100).applySubscription({ subscriptionId: "sub_test_100", state: "active", periodEnd: service.clock.now + 30 * 86_400_000, tier: "plus", eventAt: service.clock.now });
+
+    const refused = await teamAdmin(service, admin, "POST", "", { owner: 100, tier: "team", seats: 2 });
+    assert.equal(refused.status, 409, await refused.clone().text());
+    const error = await errorOf(refused);
+    assert.equal(error.code, "owner_has_plan");
+    assert.match(error.message, /on plus of its own/);
+    assert.equal((await teamAdmin(service, admin, "GET", "")).status, 200);
+    assert.equal(((await (await teamAdmin(service, admin, "GET", "")).json()) as any).teams.length, 0);
+    assert.equal((await service.account(100).planState(service.clock.now)).tier, "plus");
+
+    const confirmed = await teamAdmin(service, admin, "POST", "", { owner: 100, tier: "team", seats: 2, keepPlan: true });
+    assert.equal(confirmed.status, 201, await confirmed.clone().text());
+    assert.equal((await service.account(100).planState(service.clock.now)).tier, "team");
+  });
+
+  it("makes an account that already holds a team seat the owner without keepPlan", async () => {
+    const { service, admin } = await world();
+    // A stale seat on a team that no longer exists: admin create is the recovery path, and no
+    // keepPlan could fix it. The tier is "team", but there is no individual plan to move off.
+    await service.account(100).setTeamSeat({ teamId: "gone", tier: "team" });
+    assert.equal((await service.account(100).planState(service.clock.now)).tier, "team");
+
+    const created = await teamAdmin(service, admin, "POST", "", { owner: 100, tier: "team", seats: 2 });
+    assert.equal(created.status, 201, await created.clone().text());
+    const team = ((await created.json()) as any).team;
+    assert.equal(team.members[0].account, 100);
+    assert.equal(team.members[0].role, "owner");
+    const state = await service.account(100).planState(service.clock.now);
+    assert.equal(state.tier, "team");
+    assert.equal(state.team?.id, team.id);
+  });
+
+  it("makes an account whose individual subscription was cancelled the owner without keepPlan", async () => {
+    const { service, admin } = await world();
+    // The id stays on the billing row after a cancel (ENG-462), but it is no longer paying.
+    await service.account(100).applySubscription({ subscriptionId: "sub_test_100", state: "active", periodEnd: service.clock.now + 30 * 86_400_000, tier: "plus", eventAt: service.clock.now });
+    await service.account(100).applySubscription({ subscriptionId: "sub_test_100", state: "canceled", periodEnd: null, eventAt: service.clock.now + 1 });
+
+    const created = await teamAdmin(service, admin, "POST", "", { owner: 100, tier: "team", seats: 2 });
+    assert.equal(created.status, 201, await created.clone().text());
+    assert.equal((await service.account(100).planState(service.clock.now)).tier, "team");
+  });
 });
