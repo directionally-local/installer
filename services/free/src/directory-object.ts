@@ -73,7 +73,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
-import { TEAM_SCHEMA, isTeamTier, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
+import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
   endTrialRow,
   hadOtherCardTrial,
@@ -1336,6 +1336,25 @@ function teamRow(row: TeamRowRaw): TeamRow {
 /** A stored team seat as the camelCase TeamMemberRow (ENG-189). */
 function teamMemberRow(row: TeamMemberRowRaw): TeamMemberRow {
   return { teamId: row.team_id, account: row.account, seat: row.seat, role: row.role === "owner" ? "owner" : "member", addedAt: row.added_at, removedAt: row.removed_at };
+}
+
+/** A team invite as stored (team-plans.ts TEAM_SCHEMA). */
+interface TeamInviteRowRaw {
+  id: string;
+  team_id: string;
+  email_norm: string;
+  token_hash: string;
+  invited_by: number;
+  created_at: number;
+  expires_at: number;
+  accepted_at: number | null;
+  accepted_account: number | null;
+  revoked_at: number | null;
+}
+
+/** A stored team invite as the camelCase TeamInviteRow (ENG-189). The token hash is never returned. */
+function teamInviteRow(row: TeamInviteRowRaw): TeamInviteRow {
+  return { id: row.id, teamId: row.team_id, emailNorm: row.email_norm, invitedBy: row.invited_by, createdAt: row.created_at, expiresAt: row.expires_at, acceptedAt: row.accepted_at, acceptedAccount: row.accepted_account, revokedAt: row.revoked_at };
 }
 
 export class DirectoryObject extends DurableObject {
@@ -6468,6 +6487,111 @@ export class DirectoryObject extends DurableObject {
       sql.exec("DELETE FROM teams WHERE id = ?", input.teamId);
       this.#log(`team:${input.teamId}`, { owner: team.owner, tier: team.tier, seats: team.seats }, { deleted: true }, input.actor);
       return { ok: true as const };
+    });
+  }
+
+  // ─── Team invites (ENG-189): one address, one reserved seat ─────────────────
+
+  /**
+   * Creates or refreshes an invite for one address (ENG-189). Open members plus open invites may
+   * never exceed the team's seats. A second invite for the same address refreshes the first in
+   * place (a new token), so one address holds one open invite per team.
+   */
+  async createTeamInvite(input: { teamId: string; emailNorm: string; tokenHash: string; invitedBy: number; now: number; expiresAt: number }): Promise<{ ok: true; invite: TeamInviteRow } | { ok: false; reason: "no_such_team" | "seats_full" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      // The invite being refreshed already holds its seat, so it is not counted again.
+      const existing = sql
+        .exec<TeamInviteRowRaw>("SELECT id, team_id, email_norm, token_hash, invited_by, created_at, expires_at, accepted_at, accepted_account, revoked_at FROM team_invites WHERE team_id = ? AND email_norm = ? AND accepted_at IS NULL AND revoked_at IS NULL", input.teamId, input.emailNorm)
+        .toArray()[0];
+      const members = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM team_members WHERE team_id = ? AND removed_at IS NULL", input.teamId).toArray()[0]?.n ?? 0;
+      const open = sql
+        .exec<{ id: string }>("SELECT id FROM team_invites WHERE team_id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?", input.teamId, input.now)
+        .toArray()
+        .filter((row) => row.id !== existing?.id).length;
+      if (members + open >= team.seats) return { ok: false as const, reason: "seats_full" as const };
+      const actor = { githubId: input.invitedBy, login: "", now: input.now };
+      if (existing) {
+        sql.exec("UPDATE team_invites SET token_hash = ?, invited_by = ?, created_at = ?, expires_at = ?, accepted_at = NULL, accepted_account = NULL, revoked_at = NULL WHERE id = ?", input.tokenHash, input.invitedBy, input.now, input.expiresAt, existing.id);
+        this.#log(`team_invite:${existing.id}`, null, { teamId: input.teamId, emailNorm: input.emailNorm, expiresAt: input.expiresAt }, actor);
+        return { ok: true as const, invite: { id: existing.id, teamId: input.teamId, emailNorm: input.emailNorm, invitedBy: input.invitedBy, createdAt: input.now, expiresAt: input.expiresAt, acceptedAt: null, acceptedAccount: null, revokedAt: null } };
+      }
+      const id = crypto.randomUUID();
+      sql.exec("INSERT INTO team_invites (id, team_id, email_norm, token_hash, invited_by, created_at, expires_at, accepted_at, accepted_account, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)", id, input.teamId, input.emailNorm, input.tokenHash, input.invitedBy, input.now, input.expiresAt);
+      this.#log(`team_invite:${id}`, null, { teamId: input.teamId, emailNorm: input.emailNorm, expiresAt: input.expiresAt }, actor);
+      return { ok: true as const, invite: { id, teamId: input.teamId, emailNorm: input.emailNorm, invitedBy: input.invitedBy, createdAt: input.now, expiresAt: input.expiresAt, acceptedAt: null, acceptedAccount: null, revokedAt: null } };
+    });
+  }
+
+  /** A team's open invites (neither accepted nor revoked, not expired), newest first (ENG-189). */
+  async teamInvites(teamId: string, now: number): Promise<TeamInviteRow[]> {
+    return this.ctx.storage.sql
+      .exec<TeamInviteRowRaw>("SELECT id, team_id, email_norm, token_hash, invited_by, created_at, expires_at, accepted_at, accepted_account, revoked_at FROM team_invites WHERE team_id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC, id DESC", teamId, now)
+      .toArray()
+      .map(teamInviteRow);
+  }
+
+  /** Revokes an open invite (ENG-189); an accepted, revoked or expired one is not found. */
+  async revokeTeamInvite(input: { teamId: string; inviteId: string; now: number; actor: { githubId: number; login: string; now: number } }): Promise<{ ok: true } | { ok: false; reason: "no_such_invite" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const invite = sql
+        .exec<TeamInviteRowRaw>("SELECT id, team_id, email_norm, token_hash, invited_by, created_at, expires_at, accepted_at, accepted_account, revoked_at FROM team_invites WHERE id = ? AND team_id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?", input.inviteId, input.teamId, input.now)
+        .toArray()[0];
+      if (!invite) return { ok: false as const, reason: "no_such_invite" as const };
+      sql.exec("UPDATE team_invites SET revoked_at = ? WHERE id = ?", input.now, input.inviteId);
+      this.#log(`team_invite:${input.inviteId}`, { open: true }, { revoked: true }, input.actor);
+      return { ok: true as const };
+    });
+  }
+
+  /** The open invite a token's SHA-256 names, with its team (ENG-189), or undefined. */
+  async inviteByToken(tokenHash: string, now: number): Promise<{ invite: TeamInviteRow; team: TeamRow } | undefined> {
+    const sql = this.ctx.storage.sql;
+    const invite = sql
+      .exec<TeamInviteRowRaw>("SELECT id, team_id, email_norm, token_hash, invited_by, created_at, expires_at, accepted_at, accepted_account, revoked_at FROM team_invites WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?", tokenHash, now)
+      .toArray()[0];
+    if (!invite) return undefined;
+    const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", invite.team_id).toArray()[0];
+    if (!team) return undefined;
+    return { invite: teamInviteRow(invite), team: teamRow(team) };
+  }
+
+  /**
+   * Accepts an open invite for an account (ENG-189): the account takes the lowest free seat and
+   * the invite is marked accepted. An account already on a team is refused; a removed member of
+   * this team reuses their row. The caller sets the account's team tier after this write.
+   */
+  async acceptTeamInvite(input: { tokenHash: string; account: number; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow; member: TeamMemberRow; invite: TeamInviteRow } | { ok: false; reason: "invite_gone" | "no_such_team" | "seats_full" | "already_in_team" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const invite = sql
+        .exec<TeamInviteRowRaw>("SELECT id, team_id, email_norm, token_hash, invited_by, created_at, expires_at, accepted_at, accepted_account, revoked_at FROM team_invites WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?", input.tokenHash, input.now)
+        .toArray()[0];
+      if (!invite) return { ok: false as const, reason: "invite_gone" as const };
+      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", invite.team_id).toArray()[0];
+      if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      const open = sql.exec<{ team_id: string }>("SELECT team_id FROM team_members WHERE account = ? AND removed_at IS NULL LIMIT 1", input.account).toArray()[0];
+      if (open) return { ok: false as const, reason: "already_in_team" as const };
+      const taken = new Set(sql.exec<{ seat: number }>("SELECT seat FROM team_members WHERE team_id = ? AND removed_at IS NULL", team.id).toArray().map((row) => row.seat));
+      let seat: number | undefined;
+      for (let n = 1; n <= team.seats; n++) {
+        if (!taken.has(n)) {
+          seat = n;
+          break;
+        }
+      }
+      if (seat === undefined) return { ok: false as const, reason: "seats_full" as const };
+      const previous = sql.exec<{ account: number }>("SELECT account FROM team_members WHERE team_id = ? AND account = ?", team.id, input.account).toArray()[0];
+      if (previous) sql.exec("UPDATE team_members SET seat = ?, role = 'member', added_at = ?, removed_at = NULL WHERE team_id = ? AND account = ?", seat, input.now, team.id, input.account);
+      else sql.exec("INSERT INTO team_members (team_id, account, seat, role, added_at, removed_at) VALUES (?, ?, ?, 'member', ?, NULL)", team.id, input.account, seat, input.now);
+      sql.exec("UPDATE teams SET updated_at = ? WHERE id = ?", input.now, team.id);
+      sql.exec("UPDATE team_invites SET accepted_at = ?, accepted_account = ? WHERE id = ?", input.now, input.account, invite.id);
+      this.#log(`team_member:${team.id}:${input.account}`, null, { seat, role: "member" }, input.actor);
+      this.#log(`team_invite:${invite.id}`, { open: true }, { acceptedAccount: input.account }, input.actor);
+      return { ok: true as const, team: { ...teamRow(team), updatedAt: input.now }, member: { teamId: team.id, account: input.account, seat, role: "member" as const, addedAt: input.now, removedAt: null }, invite: { ...teamInviteRow(invite), acceptedAt: input.now, acceptedAccount: input.account } };
     });
   }
 }

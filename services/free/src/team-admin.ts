@@ -17,6 +17,8 @@ import { DEEPSEEK_MODEL } from "./models.js";
 import { planLimits } from "./plans.js";
 import { PLAN_METER_MODELS } from "./plan-route.js";
 import { isTeamTier, teamMrrUsd, type TeamRow } from "./team-plans.js";
+import { createAndSendTeamInvite, teamHasEmail } from "./team-invites.js";
+import { checkedEmail } from "./paid-web.js";
 import { weekEnd } from "./week.js";
 
 /** Account calls one team view keeps in flight at once. */
@@ -79,6 +81,7 @@ async function memberView(c: Ctx, config: FreeConfig, member: { account: number;
 async function teamView(c: Ctx, config: FreeConfig, team: TeamRow, now: number): Promise<Record<string, unknown>> {
   const found = await directory(c).team(team.id);
   const members = await mapLimited(found?.members ?? [], TEAM_MEMBER_CONCURRENCY, (member) => memberView(c, config, member, now));
+  const invites = await directory(c).teamInvites(team.id, now);
   return {
     id: team.id,
     owner: team.owner,
@@ -88,6 +91,7 @@ async function teamView(c: Ctx, config: FreeConfig, team: TeamRow, now: number):
     createdAt: new Date(team.createdAt).toISOString(),
     updatedAt: new Date(team.updatedAt).toISOString(),
     members,
+    invites: invites.map((invite) => ({ id: invite.id, email: invite.emailNorm, createdAt: new Date(invite.createdAt).toISOString(), expiresAt: new Date(invite.expiresAt).toISOString() })),
   };
 }
 
@@ -194,6 +198,33 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
     return json({ team: await teamView(c, config, removed.team, now), member: { account: memberAccount, freeFrom: new Date(until).toISOString() } });
   }
 
+  if (action === "invites") {
+    const found = await dir.team(id);
+    if (!found) return apiError(404, "no_such_team", "No such team.");
+    if (method === "GET") {
+      const invites = await dir.teamInvites(id, now);
+      return json({ invites: invites.map((invite) => ({ id: invite.id, email: invite.emailNorm, createdAt: new Date(invite.createdAt).toISOString(), expiresAt: new Date(invite.expiresAt).toISOString() })) });
+    }
+    if (method === "POST") {
+      const body = await readJson(c);
+      if (!body) return apiError(400, "invalid_request", "Send {email}.");
+      const checked = await checkedEmail(c, body.email);
+      if (checked instanceof Response) return checked;
+      if (await teamHasEmail(c, id, checked.norm, now)) return apiError(409, "already_member", "That address is already on this team.");
+      const made = await createAndSendTeamInvite(c, { teamId: id, tier: found.team.tier, email: checked.email, norm: checked.norm, invitedBy: actor.githubId, actor, now });
+      if (!made.ok) return made.response;
+      return json({ invite: { id: made.invite.id, email: made.invite.emailNorm, createdAt: new Date(made.invite.createdAt).toISOString(), expiresAt: new Date(made.invite.expiresAt).toISOString() } }, 201);
+    }
+    return apiError(405, "method_not_allowed", "Use GET or POST /admin/teams/:id/invites.");
+  }
+
+  if (parts.length === 4 && parts[1] === "invites" && parts[3] === "revoke") {
+    if (method !== "POST") return apiError(405, "method_not_allowed", "Use POST /admin/teams/:id/invites/:inviteId/revoke.");
+    const revoked = await dir.revokeTeamInvite({ teamId: id, inviteId: parts[2]!, now, actor });
+    if (!revoked.ok) return apiError(404, "invite_not_found", "That invite is gone.");
+    return json({ revoked: true, id: parts[2]! });
+  }
+
   if (action === "seats") {
     if (method !== "POST") return apiError(405, "method_not_allowed", "Use POST /admin/teams/:id/seats.");
     const body = await readJson(c);
@@ -245,5 +276,5 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
     return json({ deleted: { id, tier: found.team.tier, seats: found.team.seats, members: found.members.length } });
   }
 
-  return apiError(405, "method_not_allowed", "Use GET /admin/teams, POST /admin/teams, GET /admin/teams/:id, POST /admin/teams/:id/members, POST /admin/teams/:id/members/:account/remove, POST /admin/teams/:id/seats, POST /admin/teams/:id/tier or POST /admin/teams/:id/delete.");
+  return apiError(405, "method_not_allowed", "Use GET /admin/teams, POST /admin/teams, GET /admin/teams/:id, POST /admin/teams/:id/members, POST /admin/teams/:id/members/:account/remove, GET or POST /admin/teams/:id/invites, POST /admin/teams/:id/invites/:inviteId/revoke, POST /admin/teams/:id/seats, POST /admin/teams/:id/tier or POST /admin/teams/:id/delete.");
 }

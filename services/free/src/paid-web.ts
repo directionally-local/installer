@@ -139,7 +139,7 @@ interface PaidCaller {
 }
 
 /** The account behind a web session (any: a dl.new one or an older GitHub one), or the 401/403. */
-async function paidCaller(c: Ctx): Promise<PaidCaller | Response> {
+export async function paidCaller(c: Ctx): Promise<PaidCaller | Response> {
   const match = /^Bearer\s+(\S+)$/i.exec(c.request.headers.get("authorization") ?? "");
   const invalid = () => apiError(401, "invalid_token", "Your dl.new sign-in expired. Sign in again.");
   if (!match) return invalid();
@@ -887,7 +887,7 @@ async function pendingSession(c: Ctx): Promise<Response> {
 }
 
 /** The address from a body, checked: plausible, not disposable, not blocked. */
-async function checkedEmail(c: Ctx, raw: unknown): Promise<{ email: string; norm: string } | Response> {
+export async function checkedEmail(c: Ctx, raw: unknown): Promise<{ email: string; norm: string } | Response> {
   const email = typeof raw === "string" ? raw.trim() : "";
   if (!plausibleEmail(email)) return apiError(400, "invalid_email", "Enter an email address we can reach you at.");
   const norm = normalizeEmail(email);

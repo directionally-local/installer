@@ -569,6 +569,59 @@ Settings: `cardTrial` (true), `cardTrialTokens` (20000000), `cardTrialDays` (30,
 `CARD_TRIAL_TOKENS`, `CARD_TRIAL_DAYS`, `TRIAL_BUDGET_USD`, `NO_CARD_TRIAL`,
 `NO_CARD_TRIAL_TOKENS`, `NO_CARD_TRIAL_BUDGET_USD`, `TRIAL_USD_PER_MILLION_COUNTED`.
 
+## 11. Teams (ENG-189)
+
+A team is one owner, a tier (`team`, `team_plus`, `team_max`) and a seat count. An invite is for
+one email address and reserves one seat: it never makes an account, never links one automatically
+and never touches billing. Accepting it links it to an account that already signs in with that
+address, and that account's own seat gets the team tier. Only the SHA-256 of the emailed token is
+stored; the token appears only in the link. An invite link works 7 days.
+
+### GET /web/team (web token)
+
+The owner's team. 404 `no_team` when the caller is on no team; 403 `not_owner` when the caller
+is a member but not the owner.
+
+```json
+{"team": {"id": "…", "tier": "team", "tierName": "Team", "seats": 3, "mrrUsd": 300,
+          "members": [{"account": 100, "login": "alice", "role": "owner", "seat": 1}],
+          "invites": [{"id": "…", "email": "a@example.com", "createdAt": "…", "expiresAt": "…"}]}}
+```
+
+`invites` are the open ones (not accepted, not revoked, not expired), newest first. The full
+address is shown to the owner only.
+
+### POST /web/team/invites {email} (web token) → `201 {"invite": {"id", "email", "createdAt", "expiresAt"}}`
+
+Owner only. Checks the address as `/web/auth/email/start` does: 400 `invalid_email`, 400
+`email_disposable`. 409 `already_member` when the address already belongs to an open member.
+409 `seats_full` when open members plus open invites already fill the seats. 503
+`email_unavailable` when the email cannot go out (the invite is revoked again). Rate limited per
+account (20 an hour).
+
+### POST /web/team/invites/:id/revoke (web token) → `{"revoked": true, "id"}`
+
+Owner only; 404 `invite_not_found` when the invite is not open.
+
+### GET /web/team/invite/:token (no session)
+
+The public invite page's line: `{"tier": "team", "tierName": "Team", "email": "j***@example.com"}`.
+The address is masked (first character, `***`, then `@domain`). 404 `invite_gone` when the token
+is not an open invite. Nothing else is returned: no team id, no seat count.
+
+### POST /web/team/join {token} (web token) → `{"joined": true, "team": {"id", "tier", "tierName", "seats"}, "member": {"seat"}, "ownPlan": {"active", "tier", "message"}}`
+
+Takes the invite's seat for the signed-in account. The account must resolve from the invite's
+address (`resolveIdentity("email", …)`); otherwise 403 `wrong_email` ("This invite is for
+`j***@example.com`. Sign in with that address to join."). 404 `invite_gone` when the token is not
+an open invite; 409 `already_in_team` ("You're already on a team."); 409 `seats_full` ("This team
+has no free seat now."). Rate limited per account (60 an hour).
+
+The Directory write comes first, then `AccountObject.setTeamSeat` sets the account's tier. No
+Stripe call, no subscription change and no meter write: `ownPlan` says what the account's own
+plan does (`active` when it has a subscription; `message` names the plan and the team tier's
+allowance).
+
 ## For part B (how to read the account)
 
 - **An account made on dl.new (number ≥ 2^50) with no active plan must get nothing.** Today such
