@@ -17,6 +17,7 @@ import { PROMO_DEFAULTS, REFUND_WINDOW_HOURS, type PromoSettingsConfig } from ".
 import { MAX_TRIAL_DAYS, TRIAL_DEFAULTS, type TrialSettingsConfig } from "./trials.js";
 import { FREE_PLAN_DEFAULTS, FREE_PLAN_MODES, type FreePlanMode, type FreePlanSettingsConfig } from "./free-plan.js";
 import { BROADCAST_EMAIL_PROVIDERS, EMAIL_BUDGET_DEFAULTS, type BroadcastEmailProvider, type EmailBudgetSettingsConfig } from "./email-budget.js";
+import { isTopupPack, TOPUP_PACK_DEFAULTS, type TopupPack } from "./topup-pack.js";
 
 export class ConfigError extends Error {}
 
@@ -30,6 +31,12 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   refundWindowHours: number;
   /** The plan Checkout requires the terms consent with the withdrawal waiver (CHECKOUT_TERMS_CONSENT, default on; also a runtime setting). */
   checkoutTermsConsent: boolean;
+  /**
+   * The DeepSeek top-up packs on sale (TOPUP_PACKS, a JSON array; ENG-366): each {id, usd,
+   * realDeepseekTokens, days}. The default is the $20 ds-1b pack. Adding the $5 pack is a config
+   * change; an empty list turns the pack off.
+   */
+  topupPacks: readonly TopupPack[];
   /**
    * When free tokens end for non-paying accounts (FREE_ENDS_AT, default Tue 8 Dec 2026 00:00 UTC;
    * Unix ms here; also a runtime setting): after it their requests get 402 plan_required. Paying
@@ -837,6 +844,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     emailCodesDailyMax: whole(env.EMAIL_CODES_DAILY_MAX, EMAIL_BUDGET_DEFAULTS.emailCodesDailyMax, "EMAIL_CODES_DAILY_MAX"),
     resendBulkDailyMax: whole(env.RESEND_BULK_DAILY_MAX, EMAIL_BUDGET_DEFAULTS.resendBulkDailyMax, "RESEND_BULK_DAILY_MAX"),
     paidPlans: flag(env.PAID_PLANS, false, "PAID_PLANS"),
+    topupPacks: topupPackList(env.TOPUP_PACKS),
     refundWindowHours: whole(env.REFUND_WINDOW_HOURS, REFUND_WINDOW_HOURS, "REFUND_WINDOW_HOURS"),
     checkoutTermsConsent: flag(env.CHECKOUT_TERMS_CONSENT, true, "CHECKOUT_TERMS_CONSENT"),
     freeEndsAt: env.FREE_ENDS_AT === undefined ? FREE_ENDS_AT : instant(env.FREE_ENDS_AT, "FREE_ENDS_AT"),
@@ -1435,6 +1443,24 @@ function moderationAllowlist(value: unknown): readonly string[] {
 /** GitHub logins or ids let onto Free without the level/age check (ENG-132). */
 function freePlanAllowlist(value: unknown): readonly string[] {
   return peopleList(value, "FREE_PLAN_ALLOWLIST");
+}
+
+/**
+ * The DeepSeek top-up packs (ENG-366), from TOPUP_PACKS: a JSON array of {id, usd,
+ * realDeepseekTokens, days}. Unset: the default ds-1b pack. An empty array sells none.
+ */
+function topupPackList(value: unknown): readonly TopupPack[] {
+  const raw = text(value);
+  if (raw === undefined) return TOPUP_PACK_DEFAULTS;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConfigError("TOPUP_PACKS isn't valid JSON.");
+  }
+  if (!Array.isArray(parsed) || !parsed.every(isTopupPack)) throw new ConfigError("TOPUP_PACKS must be a JSON array of {id, usd, realDeepseekTokens, days}, all whole and positive.");
+  if (new Set(parsed.map((pack: TopupPack) => pack.id)).size !== parsed.length) throw new ConfigError("TOPUP_PACKS has duplicate ids.");
+  return parsed;
 }
 
 function upstream(value: unknown): PrimaryUpstream {

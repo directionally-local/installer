@@ -1,0 +1,104 @@
+/**
+ * The DeepSeek top-up pack (ENG-366): a paying account whose DeepSeek meter is full this week
+ * buys DeepSeek tokens for cash, one Stripe payment each, granted as a DeepSeek-scoped token
+ * top-up (AccountObject.buyPack) so it serves past the plan's meter without touching the plan's
+ * week. Packs stack and can be bought again at any time; each lasts its own `days` from purchase.
+ *
+ * Sizes live in config (`topupPacks`, readFreeConfig): adding the $5 pack later is a config
+ * change, not code. The pack is for paid dl.new plans only: never a free plan, a trial, or the
+ * GPT-6 family. It is DeepSeek only (a Kimi, Hy4 or GLM request never draws from it), and a Fast
+ * plan's request paid from a pack goes over the Standard route, never Fireworks (app.ts chat).
+ */
+
+import { DEEPSEEK_MODEL } from "./models.js";
+import { countedLimit, isPaidPlan, type PlanTier } from "./plans.js";
+
+/** One pack as config sells it. */
+export interface TopupPack {
+  /** Stable id the buyer names at checkout (`ds-1b`); also the Stripe line's and the grant's metadata. */
+  id: string;
+  /** What it costs, in whole USD. */
+  usd: number;
+  /** What it grants, in real DeepSeek tokens (counted at the plan mix when it is bought). */
+  realDeepseekTokens: number;
+  /** How long the tokens last, from the purchase. */
+  days: number;
+}
+
+/** The packs on sale unless config says otherwise: the $20 DeepSeek pack Sina priced on 7 Dec. */
+export const TOPUP_PACK_DEFAULTS: readonly TopupPack[] = [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }];
+
+/** A pack as config may state it: every field present, whole and positive; the id short and safe. */
+export function isTopupPack(value: unknown): value is TopupPack {
+  if (!value || typeof value !== "object") return false;
+  const pack = value as Record<string, unknown>;
+  const whole = (field: unknown): field is number => typeof field === "number" && Number.isSafeInteger(field) && field > 0;
+  return typeof pack.id === "string" && pack.id.length > 0 && pack.id.length <= 40 && /^[a-z0-9-]+$/.test(pack.id) && whole(pack.usd) && whole(pack.realDeepseekTokens) && whole(pack.days);
+}
+
+/** The pack a checkout names, or undefined when there is no such pack on sale. */
+export function packById(packs: readonly TopupPack[], id: unknown): TopupPack | undefined {
+  return typeof id === "string" ? packs.find((pack) => pack.id === id) : undefined;
+}
+
+/** The pack's counted tokens at this config's mix (1B real = 64.1M counted at the default weight). */
+export function packCounted(pack: TopupPack, cachedTokenWeight: number): number {
+  return countedLimit(pack.realDeepseekTokens, cachedTokenWeight);
+}
+
+/** Why a pack can't be bought: not a paid plan (or a trial), or no such pack. */
+export type PackUnavailableReason = "not_paid" | "unknown_pack";
+
+/** Whether this account may buy a pack now, and which one. */
+export type PackEligibility = { available: true; pack: TopupPack } | { available: false; reason: PackUnavailableReason };
+
+/**
+ * Whether this account may buy a pack now: a paid dl.new plan (Starter, Plus, Max, every Fast
+ * plan), never a free plan or a trial, and a pack config still sells. Packs stack, so there is no
+ * per-week ceiling: a buyer may buy again at any time.
+ */
+export function packEligibility(input: { plan: PlanTier | undefined; trial: boolean; pack: TopupPack | undefined }): PackEligibility {
+  if (!isPaidPlan(input.plan) || input.trial) return { available: false, reason: "not_paid" };
+  if (!input.pack) return { available: false, reason: "unknown_pack" };
+  return { available: true, pack: input.pack };
+}
+
+/** The 403's message for a refused pack, in the house voice. */
+export function packRefusalMessage(reason: PackUnavailableReason): string {
+  if (reason === "not_paid") return "The DeepSeek top-up pack is for paid plans. Pick a plan at dl.new to buy one.";
+  return "There's no DeepSeek top-up pack with that id.";
+}
+
+/** How a pack's token count reads: 1B, 250M, 1.5B. */
+export function packTokenLabel(realTokens: number): string {
+  if (realTokens % 1_000_000_000 === 0) return `${realTokens / 1_000_000_000}B`;
+  if (realTokens % 1_000_000 === 0) return `${realTokens / 1_000_000}M`;
+  return String(realTokens);
+}
+
+/** The line a pack's Stripe product and receipt name: "DeepSeek top-up: 1B tokens, 90 days". */
+export function packProductName(pack: TopupPack): string {
+  return `DeepSeek top-up: ${packTokenLabel(pack.realDeepseekTokens)} tokens, ${pack.days} days`;
+}
+
+/**
+ * The pack a completed Checkout Session sold, read back from its metadata so the grant is what
+ * was bought even if config changed in between; config's list when the metadata is missing.
+ */
+export function packFromSession(metadata: Record<string, unknown> | undefined, packs: readonly TopupPack[]): TopupPack | undefined {
+  const whole = (field: unknown): number | undefined => (typeof field === "string" && /^\d{1,15}$/.test(field) && Number(field) > 0 ? Number(field) : undefined);
+  const id = typeof metadata?.pack === "string" ? metadata.pack : undefined;
+  const usd = whole(metadata?.pack_usd);
+  const realDeepseekTokens = whole(metadata?.pack_real_tokens);
+  const days = whole(metadata?.pack_days);
+  if (id !== undefined && usd !== undefined && realDeepseekTokens !== undefined && days !== undefined) return { id, usd, realDeepseekTokens, days };
+  return packById(packs, id);
+}
+
+/** The metadata a pack's Checkout Session carries, for the webhook's grant: what was sold, in full. */
+export function packMetadata(pack: TopupPack): Record<string, string> {
+  return { pack: pack.id, pack_usd: String(pack.usd), pack_real_tokens: String(pack.realDeepseekTokens), pack_days: String(pack.days) };
+}
+
+/** The model a pack's tokens serve: DeepSeek's, and no other (AccountObject.buyPack). */
+export const PACK_MODEL = DEEPSEEK_MODEL;

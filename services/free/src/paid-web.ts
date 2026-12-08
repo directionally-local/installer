@@ -52,7 +52,8 @@ import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcome
 import { countedLimit, isFastPlan, isPlanOnSale, planLimits, planName, plansAfter, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
-import { cancelSubscription } from "./stripe.js";
+import { cancelSubscription, createCheckout } from "./stripe.js";
+import { packById, packEligibility, packRefusalMessage } from "./topup-pack.js";
 import { claimable, type CheckoutPromo, type PaidCheckoutRow, type UsageRow } from "./paid-store.js";
 import { RECONCILE_SINCE_MS, reconcilePayments, stripePaidCheckout, type StripePaidCheckout } from "./paid-reconcile.js";
 import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from "./paid-auth.js";
@@ -177,6 +178,7 @@ const ROUTES: Record<string, PaidRoute> = {
   "/web/settings": { GET: getSettings, PUT: putSettings },
   "/web/api-keys": { GET: listApiKeys, POST: createApiKey },
   "/web/billing/portal": { POST: billingPortal },
+  "/web/topup/checkout": { POST: topupPackCheckout },
   "/web/billing/upgrade": { POST: billingUpgrade },
   "/web/billing/refund-request": { POST: refundRequest },
   "/web/usage": { GET: usage },
@@ -1354,6 +1356,39 @@ async function revokeApiKey(c: Ctx, id: string): Promise<Response> {
 }
 
 // ─── Billing ────────────────────────────────────────────────────────────────
+
+/**
+ * POST /web/topup/checkout {pack} → {url}: the DeepSeek top-up pack's Checkout (ENG-366) from
+ * the signed-in account page, for a paid plan (never a free plan or a trial). Packs stack, so a
+ * buyer may buy again at any time. 403 pack_not_available when the plan or pack doesn't fit.
+ */
+async function topupPackCheckout(c: Ctx): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  if (!billingOn(c)) return billingUnavailable();
+  const body = (await readJson(c)) ?? {};
+  const { config } = await runtime(c);
+  const person = account(c, caller.account);
+  const state = await person.planState(c.now());
+  const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack) });
+  if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
+  const billing = await person.billing();
+  try {
+    const session = await createCheckout(c.fetch, {
+      product: "topup_pack",
+      config: c.config.stripe,
+      githubId: caller.account,
+      login: caller.login,
+      customerId: billing.customerId,
+      idempotencyKey: crypto.randomUUID(),
+      pack: eligibility.pack,
+    });
+    return json({ url: session.url });
+  } catch (error) {
+    if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't start the checkout. Try again in a minute.");
+    throw error;
+  }
+}
 
 async function billingPortal(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);

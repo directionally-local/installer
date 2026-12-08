@@ -124,6 +124,7 @@ import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
 import { adminPersonPlan } from "./plan-admin.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
+import { packById, packCounted, packEligibility, packFromSession, packRefusalMessage } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
@@ -668,6 +669,7 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "GET" && path.startsWith("/v1/referrals/")) return referralLookup(c, path.slice("/v1/referrals/".length));
   if (path.startsWith("/v1/claim/")) return claim(c, path.slice("/v1/claim/".length), method);
   if (method === "POST" && path === "/v1/billing/checkout") return billingCheckout(c);
+  if (method === "POST" && path === "/v1/topup/checkout") return topupPackCheckout(c);
   if (method === "POST" && path === "/v1/billing/portal") return billingPortal(c);
   if (method === "POST" && path === "/v1/billing/webhook") return billingWebhook(c);
 
@@ -1518,19 +1520,28 @@ export async function subscriptionOffers(c: Ctx, config: FreeConfig): Promise<Su
   }));
 }
 
-export function offers(config: FreeConfig) {
+/**
+ * The one-time offers in a refusal or an account view. `paid`: a paying account, which never sees
+ * the old dollar top-up (ENG-366): it sells usage below cost; paid plans buy the DeepSeek top-up
+ * pack instead.
+ */
+export function offers(config: FreeConfig, options: { paid?: boolean } = {}) {
   const { pro, topup } = config.offers;
   return {
     ...(config.proOffered ? { pro: proOffer(config, pro) } : {}),
     // A dollar top-up: whole units of `unitPriceUsd`, each adding `usageMultiplier` times its price in usage.
-    topup: {
-      unitPriceUsd: topup.unitPriceUsd,
-      minQuantity: topup.minQuantity,
-      maxQuantity: topup.maxQuantity,
-      usageMultiplier: topup.usageMultiplier,
-      validDays: topup.validDays,
-      fromPrice: usdLabel(topup.unitPriceUsd * topup.minQuantity),
-    },
+    ...(options.paid
+      ? {}
+      : {
+          topup: {
+            unitPriceUsd: topup.unitPriceUsd,
+            minQuantity: topup.minQuantity,
+            maxQuantity: topup.maxQuantity,
+            usageMultiplier: topup.usageMultiplier,
+            validDays: topup.validDays,
+            fromPrice: usdLabel(topup.unitPriceUsd * topup.minQuantity),
+          },
+        }),
   };
 }
 
@@ -3188,12 +3199,13 @@ export async function planUsageFor(c: Ctx, githubId: number, at = c.now()) {
   c.callerId ??= githubId;
   const gate = await runtime(c);
   const person = account(c, githubId);
-  const [state, meters, bonus] = await Promise.all([
+  const [state, meters, bonus, packs] = await Promise.all([
     person.planState(c.now(), PLAN_METER_MODELS),
     person.meters(c.now(), at),
     directory(c).gpt6BonusStatus(githubId, bonusProjection(gate.config, gate, c.now())),
+    person.packsActive(at),
   ]);
-  return planUsageView({ state, meters, config: gate.config, bonus, now: at });
+  return planUsageView({ state, meters, config: gate.config, bonus, packs, now: at });
 }
 
 /**
@@ -3359,7 +3371,7 @@ async function me(c: Ctx): Promise<Response> {
           bonusApplies: allowance.plan !== "pro" && (limits.level ?? "full") === "full",
         }
       : null,
-    offers: offers(config),
+    offers: offers(config, { paid: allowance.plan === "pro" }),
     /** Monthly dl.new subscriptions: the primary conversion path; the top-up above remains secondary. */
     subscriptions: await bestEffort("plan catalogue not available for /v1/me", () => subscriptionOffers(c, config)),
     /**
@@ -3495,6 +3507,12 @@ async function billingCheckout(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const product = body.product;
   if (product !== "pro" && product !== "topup") return apiError(400, "invalid_request", 'Send {product: "pro"} or {product: "topup"}.');
+  // The old dollar top-up sells below cost: a paid account never buys it (ENG-366). Paid plans
+  // buy the DeepSeek top-up pack (POST /v1/topup/checkout) or move up a plan.
+  if (product === "topup") {
+    const state = await account(c, identity.githubId).planState(c.now());
+    if (state.tier !== "none") return apiError(403, "topup_not_for_plans", "The dollar top-up is for the free tier. Paid plans buy the DeepSeek top-up pack instead.");
+  }
   // A top-up's quantity in $1 units (default the minimum); the buyer can still change it on Checkout, within the range.
   const range = c.config.offers.topup;
   const quantity = body.quantity === undefined || body.quantity === null ? range.minQuantity : Number(body.quantity);
@@ -3538,6 +3556,47 @@ async function checkoutFor(c: Ctx, identity: Identity, product: Product, quantit
       idempotencyKey: crypto.randomUUID(),
       proPriceCents: Math.round(config.offers.pro.priceUsdMonthly * 100),
       ...(product === "topup" ? { topup: { quantity, minQuantity: range.minQuantity, maxQuantity: range.maxQuantity } } : {}),
+    });
+    return json({ url: session.url });
+  } catch (error) {
+    if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't start the checkout. Try again in a minute.");
+    throw error;
+  }
+}
+
+/**
+ * POST /v1/topup/checkout {pack} → {url}: the DeepSeek top-up pack's Checkout (ENG-366), for a
+ * paying account. Same auth as /v1/billing/checkout. The pack is priced inline from config, so no
+ * Stripe Price has to exist. 403 pack_not_available when the account isn't on a paid plan, is on
+ * a trial, or names no pack on sale. Packs stack: there is no per-week ceiling.
+ */
+async function topupPackCheckout(c: Ctx): Promise<Response> {
+  const identity = await authenticate(c);
+  if (identity instanceof Response) return identity;
+  const guarded = await apiGuard(c, identity);
+  if (guarded) return guarded;
+  const body = (await readJson(c)) ?? {};
+  const { config } = await runtime(c);
+  const person = account(c, identity.githubId);
+  const allowance = await person.allowance(c.now(), limitsFor(config));
+  if (!allowance.exists) return apiError(403, "not_invited", "This GitHub account isn't on the free tier.");
+  if (allowance.status === "blocked") return blockedError();
+  if (allowance.status === "suspended") return apiError(403, "suspended", "This account is suspended from the free tier.");
+  const state = await person.planState(c.now());
+  const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack) });
+  if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
+  const unavailable = billingReady(c, "topup_pack");
+  if (unavailable) return unavailable;
+  const billing = await person.billing();
+  try {
+    const session = await createCheckout(c.fetch, {
+      product: "topup_pack",
+      config: c.config.stripe,
+      githubId: identity.githubId,
+      login: identity.login,
+      customerId: billing.customerId,
+      idempotencyKey: crypto.randomUUID(),
+      pack: eligibility.pack,
     });
     return json({ url: session.url });
   } catch (error) {
@@ -3624,6 +3683,19 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
         await account(c, githubId).setCustomer(customerId);
       }
       const product = object.metadata?.product ?? (object.mode === "subscription" ? "pro" : "topup");
+      // The DeepSeek top-up pack (ENG-366): real tokens at the plan mix, scoped to DeepSeek, for
+      // the pack's days, once per Checkout Session (buyPack is idempotent on pack:<session>).
+      if (product === "topup_pack") {
+        if (object.payment_status !== "paid") return "unpaid";
+        const { config } = await runtime(c);
+        const pack = packFromSession(object.metadata as Record<string, unknown> | undefined, config.topupPacks);
+        if (!pack) return "unknown_pack";
+        const createdAt = eventAt * 1000;
+        const paidCents = cents(object.amount_subtotal ?? object.amount_total);
+        await account(c, githubId).buyPack({ sessionId: String(object.id), tokens: packCounted(pack, config.cachedTokenWeight), createdAt, expiresAt: createdAt + pack.days * DAY_MS });
+        await alert(c, [await directory(c).recordPayment({ id: String(object.id), githubId, kind: "topup", amountCents: paidCents, at: createdAt })].filter(isAlert));
+        return "topup_pack_granted";
+      }
       if (product === "topup") {
         if (object.payment_status !== "paid") return "unpaid";
         const { legacyTokens, usageMultiplier, validDays } = c.config.offers.topup;
@@ -4730,7 +4802,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // DeepSeek model's only: a refused Kimi request is served by DeepSeek instead (with the
     // fallback notice), never by Kimi at a grant's counted price (Kimi costs ~27x more).
     let served = routed;
-    if (served.kind === "refuse" && requested.family === "deepseek" && deepseekAvailable() && (await person.grantTokensLeft(c.now())) > 0) {
+    // A refused Kimi/Hy4/GLM request never serves from a DeepSeek top-up pack (ENG-366): packs are
+    // DeepSeek requests' only. Admin grants still carry another model past its meter, on DeepSeek.
+    if (served.kind === "refuse" && requested.family === "deepseek" && deepseekAvailable() && (await person.grantTokensLeft(c.now(), { packs: requested.id === DEEPSEEK_MODEL })) > 0) {
       const view = meterFor(paidPlan, DEEPSEEK_MODEL, planState.counted[DEEPSEEK_MODEL] ?? 0, gate.config);
       if (view) {
         served = {
@@ -4971,6 +5045,13 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quota);
   };
   let reservation = await reserveFor(pool, serving);
+  // A Fast plan's request paid from a top-up (ENG-366: a DeepSeek pack, or an admin grant) goes
+  // over the Standard route, never the Ultra-fast upstream (ENG-274): that upstream is for the
+  // plan's own week. The reservation keeps its topup source; only the upstream changes.
+  if (reservation.ok && fastPlan && reservation.source === "topup") {
+    const standard = servingModel(effective, gate, gate.config, identity.githubId, false);
+    if (standard) serving = standard;
+  }
   // The trial filled up between the read and the reservation (requests in parallel).
   if (!reservation.ok && reservation.code === "plan_limit" && trialMeter) {
     if (trialMeter.kind === "nocard") {
@@ -8332,7 +8413,7 @@ async function webMe(c: Ctx): Promise<Response> {
       usedThisWeek: tools.usedThisWeek,
       resetsAt: new Date(tools.resetsAt).toISOString(),
     },
-    offers: offers(config),
+    offers: offers(config, { paid: allowance.plan === "pro" }),
     subscriptions: await bestEffort("plan catalogue not available for web account", () => subscriptionOffers(c, config)),
     /** Pro's state for the account page: when it renews or ends, and whether it was set to end. */
     pro: allowance.plan === "pro" || allowance.proPeriodEnd !== null

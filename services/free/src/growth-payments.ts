@@ -14,6 +14,8 @@ export type GrowthPayment = {
   chargedCents: number;
   listCents: number | null;
   currency: string;
+  /** A DeepSeek top-up pack (ENG-366), not the dollar top-up: the head line names it. */
+  pack?: boolean;
 };
 
 /** What an event says for #growth, or undefined when it isn't a real payment. */
@@ -40,12 +42,14 @@ export function growthPayment(event: StripeEvent, prices: Partial<Record<PlanId,
     }
     case "checkout.session.completed": {
       // Plan Checkouts do NOT post here: their first invoice.paid already posts the "new"
-      // message, and two posts for one purchase is the bug we must avoid. Only top-ups here.
-      if (object.metadata?.product !== "topup" || object.payment_status !== "paid") return undefined;
+      // message, and two posts for one purchase is the bug we must avoid. Only top-ups and the
+      // DeepSeek top-up pack here; the pack keeps the "topup" kind so the text path is shared.
+      const product = object.metadata?.product;
+      if ((product !== "topup" && product !== "topup_pack") || object.payment_status !== "paid") return undefined;
       // Pre-tax, like the invoice path above: tax is collected, not revenue.
       const chargedCents = Math.round(Number(object.amount_subtotal ?? object.amount_total ?? 0));
       if (!Number.isFinite(chargedCents) || chargedCents <= 0) return undefined;
-      return { kind: "topup", plan: null, chargedCents, listCents: null, currency };
+      return { kind: "topup", plan: null, chargedCents, listCents: null, currency, ...(product === "topup_pack" ? { pack: true } : {}) };
     }
   }
   return undefined;
@@ -90,7 +94,7 @@ export function growthPaymentText(p: GrowthPayment): string {
       head = `Plan change — ${plan!.name} (${money(p.chargedCents, p.currency)} charged)`;
       break;
     case "topup":
-      head = `Top-up — ${money(p.chargedCents, p.currency)}`;
+      head = p.pack ? `DeepSeek pack — ${money(p.chargedCents, p.currency)}` : `Top-up — ${money(p.chargedCents, p.currency)}`;
       break;
   }
   const lines = [head];

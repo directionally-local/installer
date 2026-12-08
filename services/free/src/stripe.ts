@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "../../shared/src/auth.js";
 import type { StripeConfig } from "./config.js";
+import { packMetadata, packProductName, type TopupPack } from "./topup-pack.js";
 
 /**
  * Stripe, through its REST API with fetch (no SDK, so the Worker stays portable):
@@ -10,9 +11,10 @@ import type { StripeConfig } from "./config.js";
  *                                       tax or the card needs one)
  *   POST /v1/billing_portal/sessions    the Customer Portal, for cancelling or changing the card
  *
- * Pro is priced inline (`price_data`: USD, monthly, the amount from PRO_PRICE_USD_MONTHLY), so no
- * Stripe Product or Price has to exist before the first checkout. The top-up is a Stripe Price id
- * from config (STRIPE_PRICE_TOPUP; see scripts/stripe-setup.mjs). Webhooks are verified with
+ * Pro and the DeepSeek top-up pack are priced inline (`price_data`: the amount from
+ * PRO_PRICE_USD_MONTHLY, or the pack's `usd`), so no Stripe Product or Price has to exist ahead
+ * of the first checkout or when a pack size changes. The dollar top-up is a Stripe Price id from
+ * config (STRIPE_PRICE_TOPUP; see scripts/stripe-setup.mjs). Webhooks are verified with
  * STRIPE_WEBHOOK_SECRET (`verifyWebhook`).
  */
 
@@ -20,7 +22,7 @@ export const STRIPE_API = "https://api.stripe.com";
 /** How old a webhook's signed timestamp may be (Stripe's own default). */
 export const WEBHOOK_TOLERANCE_S = 300;
 
-export type Product = "pro" | "topup";
+export type Product = "pro" | "topup" | "topup_pack";
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -74,23 +76,35 @@ export function checkoutParams(input: {
   proPriceCents?: number;
   /** A top-up: how many $1 units to start at, and the range the buyer may change it to on the page. */
   topup?: TopupQuantity;
+  /** A DeepSeek top-up pack: what it sells, priced inline from config (ENG-366). */
+  pack?: TopupPack;
 }): Record<string, unknown> {
   const { product, config } = input;
   const price = config.priceTopup;
   // `topup_kind: usd`: a dollar top-up (usage dollars); a top-up session without it is the old token kind.
-  const metadata = { github_id: String(input.githubId), github_login: input.login, product, ...(product === "topup" ? { topup_kind: "usd" } : {}) };
+  // The pack carries what it sold (its id, price, tokens and days), so the grant is what was bought.
+  const metadata = {
+    github_id: String(input.githubId),
+    github_login: input.login,
+    product,
+    ...(product === "topup" ? { topup_kind: "usd" } : {}),
+    ...(product === "topup_pack" && input.pack ? packMetadata(input.pack) : {}),
+  };
   const topup = input.topup;
   const line =
     product === "topup" && topup
       ? { price, quantity: topup.quantity, adjustable_quantity: { enabled: true, minimum: topup.minQuantity, maximum: topup.maxQuantity } }
       : product === "pro"
         ? { price_data: proPriceData(input.proPriceCents), quantity: 1 }
-        : { price, quantity: 1 };
+        : product === "topup_pack"
+          ? { price_data: packPriceData(input.pack), quantity: 1 }
+          : { price, quantity: 1 };
   return {
     mode: product === "pro" ? "subscription" : "payment",
     line_items: [line],
     // dl.new's success page says "You're on Pro." or, for a top-up, that the usage was added.
-    success_url: product === "topup" ? `${config.successUrl}${config.successUrl.includes("?") ? "&" : "?"}product=topup` : config.successUrl,
+    success_url:
+      product === "topup" || product === "topup_pack" ? `${config.successUrl}${config.successUrl.includes("?") ? "&" : "?"}product=${product}` : config.successUrl,
     cancel_url: config.cancelUrl,
     client_reference_id: String(input.githubId),
     metadata,
@@ -101,7 +115,7 @@ export function checkoutParams(input: {
     ...(input.customerId
       ? // Stripe Tax needs the address saved on an existing customer.
         { customer: input.customerId, customer_update: { address: "auto", name: "auto" } }
-      : product === "topup"
+      : product === "topup" || product === "topup_pack"
         ? { customer_creation: "always" }
         : {}),
     ...(product === "pro" ? { subscription_data: { metadata } } : { payment_intent_data: { metadata } }),
@@ -127,6 +141,21 @@ export function proPriceData(cents: number | undefined): Record<string, unknown>
   };
 }
 
+/**
+ * A DeepSeek top-up pack's inline price: USD, one payment, tax added on top (exclusive, like the
+ * dollar top-up's Price), the pack's name as the line item. Nothing is set up in Stripe ahead of
+ * time, so a new pack size is a config change only (ENG-366).
+ */
+export function packPriceData(pack: TopupPack | undefined): Record<string, unknown> {
+  if (!pack) throw new StripeError("There's no DeepSeek top-up pack with that id.", 400);
+  return {
+    currency: "usd",
+    unit_amount: Math.round(pack.usd * 100),
+    tax_behavior: "exclusive",
+    product_data: { name: packProductName(pack), tax_code: "txcd_10000000", metadata: { product: "topup_pack", pack: pack.id } },
+  };
+}
+
 /** A dollar top-up's quantity ($1 units) and the range Checkout lets the buyer adjust it in. */
 export interface TopupQuantity {
   quantity: number;
@@ -136,7 +165,7 @@ export interface TopupQuantity {
 
 export async function createCheckout(
   fetcher: Fetch,
-  input: { product: Product; config: StripeConfig; githubId: number; login: string; customerId: string | null; idempotencyKey: string; proPriceCents?: number; topup?: TopupQuantity },
+  input: { product: Product; config: StripeConfig; githubId: number; login: string; customerId: string | null; idempotencyKey: string; proPriceCents?: number; topup?: TopupQuantity; pack?: TopupPack },
 ): Promise<{ id: string; url: string }> {
   let session: Record<string, unknown>;
   try {
