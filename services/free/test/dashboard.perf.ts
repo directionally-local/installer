@@ -5,7 +5,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, MODEL, NOW, type Service } from "./harness.js";
+import { adminSignIn, createService, MODEL, NOW, type Service } from "./harness.js";
 
 const DAY = 86_400_000;
 const REPO_HASH = "ab".repeat(32);
@@ -16,25 +16,10 @@ function directoryEntry(service: Service): { state: { db: DatabaseSync }; object
   return service.namespaces.DIRECTORY!.instances.get("directory") as never;
 }
 
-async function adminCookie(service: Service): Promise<string> {
-  const start = await service.request("GET", "/admin/signin");
-  const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
-  const oauthCookie = start.headers.get("set-cookie")!.split(";")[0]!;
-  const response = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, {
-    headers: { cookie: oauthCookie },
-  });
-  const cookie = response.headers
-    .getSetCookie()
-    .find((value) => value.startsWith("__Host-dl_admin="))
-    ?.split(";")[0];
-  assert.ok(cookie);
-  return cookie;
-}
-
 describe("admin dashboard speed", () => {
   it("loads in under 2 seconds with 5,000 accounts and 1M request rows", { timeout: 300_000 }, async () => {
     const service = await createService();
-    const cookie = await adminCookie(service);
+    const cookie = await adminSignIn(service.request);
     const entry = directoryEntry(service);
     const db = entry.state.db;
 
@@ -107,7 +92,7 @@ describe("admin dashboard speed", () => {
 describe("admin health CSV speed", () => {
   it("stays fast on a month of events", { timeout: 300_000 }, async () => {
     const service = await createService();
-    const cookie = await adminCookie(service);
+    const cookie = await adminSignIn(service.request);
     const { state } = directoryEntry(service);
     const db = state.db;
     const PEOPLE = 2000;
