@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { createService, luminalUsage, MODEL, openRelayUsage, sse, type Service } from "./harness.js";
 import { degenerate, DegenerateWatch, guardStream } from "../src/degenerate.js";
+import { chargedTokens, costAtPrices } from "../src/quota.js";
+import { modelById } from "../src/models.js";
 
 /**
  * Degenerate upstream output (degenerate.ts): Open Relay's DeepSeek V4.1 Flash streamed
  * `<|place_holder_mm_span_0442|>` over and over, with no tool call, on 27 Nov 2026. Junk from the
- * start is dropped before the client sees a byte and the turn goes to the next upstream; junk
- * later cuts the stream with an error; neither is charged.
+ * start is dropped before the client sees a byte and the turn goes to the next upstream, not
+ * charged; junk later cuts the stream with an error, and what reached the client is billed.
  */
 
 const JUNK = "<|place_holder_mm_span_0442|>";
@@ -30,7 +32,7 @@ const chat = (service: Service, token: string, body: Record<string, unknown> = {
 function rows(service: Service): Array<Record<string, any>> {
   service.directory();
   const db = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
-  return db.prepare("SELECT upstream, status, charged_tokens, cost_usd, credit_usd FROM requests ORDER BY id").all() as Array<Record<string, any>>;
+  return db.prepare("SELECT upstream, status, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, credit_usd FROM requests ORDER BY id").all() as Array<Record<string, any>>;
 }
 
 /** A stream of `text` pieces as reasoning, then `tail` chunks, then usage. */
@@ -139,7 +141,7 @@ describe("degenerate output: the service", () => {
     assert.deepEqual({ ...event, outputChars: undefined }, { event: "free.degenerate_stream", upstream: "openrelay", model: "openrelay/deepseek-v4.1-flash", stage: "head", reason: "special_tokens", outputChars: undefined, retried: true });
   });
 
-  it("cuts a stream that turns to junk after good output with an error, and charges nothing", async () => {
+  it("cuts a stream that turns to junk after good output with an error, and bills what reached the client", async () => {
     const { service, token } = await member(FIRST);
     const good = Array.from({ length: 30 }, (_, index) => `Step ${index}: read the next file and note what it does. `);
     service.setOpenRelay(() => reasoningStream([...good, ...Array(2_000).fill(JUNK)], [{ choices: [{ index: 0, delta: { content: "never sent" }, finish_reason: "stop" }] }]));
@@ -156,8 +158,35 @@ describe("degenerate output: the service", () => {
     // Junk passes only until it is half the window (about 60 tokens after this much good output), not 2,000.
     assert.ok((body.match(/place_holder/g) ?? []).length < 100, "only a window's worth of junk passed");
     assert.equal(service.calls.luminal.length, 0);
-    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status, row.charged_tokens, row.cost_usd]), [["openrelay", "degenerate_stream", 0, 0]]);
+    const [row] = rows(service);
+    assert.deepEqual([row!.upstream, row!.status], ["openrelay", "degenerate_stream"]);
+    assert.ok(row!.charged_tokens > 0, "the part that reached the client is billed");
+    assert.ok(row!.cost_usd > 0, "the part that reached the client costs");
     assert.ok(logged.some((line) => line.includes('"stage":"stream"')));
+  });
+
+  it("bills a cut stream the usage it reported", async () => {
+    const { service, token } = await member(FIRST);
+    const chunks = [
+      ...Array.from({ length: 30 }, (_, index) => ({ choices: [{ index: 0, delta: { reasoning_content: `Step ${index}: read the next file. ` } }] })),
+      { choices: [], usage: openRelayUsage(1_000, 500) },
+      ...Array.from({ length: 2_000 }, () => ({ choices: [{ index: 0, delta: { reasoning_content: JUNK } }] })),
+    ];
+    service.setOpenRelay(() => sse(chunks.map((chunk) => JSON.stringify(chunk)), { split: true }));
+    let body = "";
+    await captureErrors(async () => {
+      const response = await chat(service, token, { stream: true });
+      assert.equal(response.status, 200);
+      body = await response.text();
+    });
+    assert.ok(body.includes('"code":"degenerate_stream"'));
+    assert.ok(!body.includes("never"));
+    assert.equal(rows(service).length, 1);
+    const [row] = rows(service);
+    assert.deepEqual([row!.upstream, row!.status, row!.prompt_tokens, row!.completion_tokens, row!.cached_tokens], ["openrelay", "degenerate_stream", 1_000, 500, 0]);
+    const usage = { promptTokens: 1_000, completionTokens: 500, cachedTokens: 0, costUsd: undefined };
+    assert.equal(row!.charged_tokens, chargedTokens(usage, 0.02));
+    assert.equal(row!.cost_usd, costAtPrices(usage, modelById(MODEL)!.prices));
   });
 
   it("drops a junk non-streamed answer and retries on Luminal", async () => {
