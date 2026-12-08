@@ -183,13 +183,28 @@ describe("degenerate output: the service", () => {
   });
 
   it("bills a cut stream the usage it reported", async () => {
+    // Every stream here opens slowly in real use and in CI: the head is passed through unjudged after
+    // HEAD_WAIT_MS and the junk guard runs on the rest. With few chunks the wait can land mid-head,
+    // so this test pays the same 3.5s a real first chunk takes; a `debounce` style stand-in raced (ENG-411).
     const { service, token } = await member(FIRST);
     const chunks = [
       ...Array.from({ length: 30 }, (_, index) => ({ choices: [{ index: 0, delta: { content: `Step ${index}: read the next file. ` } }] })),
       { choices: [], usage: openRelayUsage(1_000, 500) },
       ...Array.from({ length: 2_000 }, () => ({ choices: [{ index: 0, delta: { reasoning_content: JUNK } }] })),
     ];
-    service.setOpenRelay(() => sse(chunks.map((chunk) => JSON.stringify(chunk)), { split: true }));
+    const slow = sse(chunks.map((chunk) => JSON.stringify(chunk)), { split: true });
+    service.setOpenRelay(() => new Response(new ReadableStream({
+      async start(controller) {
+        const reader = slow.body!.getReader();
+        await new Promise((resolve) => setTimeout(resolve, 3_500));
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          controller.enqueue(next.value);
+        }
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } }));
     let body = "";
     await captureErrors(async () => {
       const response = await chat(service, token, { stream: true });
