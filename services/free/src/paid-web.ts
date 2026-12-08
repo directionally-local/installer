@@ -1235,6 +1235,10 @@ async function accountView(c: Ctx, accountNumber: number) {
     // The extra tokens still spendable past the week (admin grants and DeepSeek packs), in real
     // tokens, with the earliest expiry; null when there are none. No ids or per-row data.
     extraTokens,
+    // ENG-366: the DeepSeek top-up packs on sale. Sizes and prices come from config so the /usage
+    // page needs no hard-coded sizes. Every account gets the list; the page decides who may buy
+    // (paid, non-trial), and the backend still enforces eligibility at checkout.
+    topupPacks: gate.config.topupPacks.map((pack) => ({ id: pack.id, usd: pack.usd, realTokens: pack.realDeepseekTokens, days: pack.days })),
     // The person's current personal notice (personal-notice.ts, ENG-97), or null: its text and
     // grant, for the usage card's claim button (the claim URL itself is never in an answer).
     notice: noticeRow ? { text: noticeRow.text, expiresAt: new Date(noticeRow.expires_at).toISOString(), grantTokens: noticeRow.grant_tokens } : null,

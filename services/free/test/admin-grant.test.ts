@@ -539,3 +539,17 @@ describe("an admin's one-time token grant: extra tokens on the account view (ENG
     assert.deepEqual(Object.keys(still), ["realTokensLeft", "expiresAt"]);
   });
 });
+
+describe("the account view's top-up pack catalog (ENG-366)", () => {
+  it("lists the packs on sale from config, for every account, with no other keys", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { freePlan: "on" } })).status, 200);
+    const { token } = await freeAccount(service, { id: 8895, login: "packscatalog", email: "packscatalog@example.com" });
+    const body = (await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as Record<string, any>;
+
+    assert.ok(Array.isArray(body.topupPacks), "topupPacks is an array");
+    assert.deepEqual(body.topupPacks, [{ id: "ds-1b", usd: 20, realTokens: 1_000_000_000, days: 90 }]);
+    assert.deepEqual(Object.keys(body.topupPacks[0]!), ["id", "usd", "realTokens", "days"], "no other keys leak");
+  });
+});
