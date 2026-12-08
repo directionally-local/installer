@@ -6,6 +6,7 @@ import { readFreeConfig } from "../src/config.js";
 import { modelById } from "../src/models.js";
 import { isUpstreamFailure } from "../src/routing-safety.js";
 import { applyOverrides } from "../src/runtime-config.js";
+import { adminCookie } from "./admin-web.js";
 import { FIRST_CHOICE_CANARY_PERCENT, firstChoicePercent, firstChoicePercentCapped, splitBucket, type ProviderId } from "../src/providers.js";
 import { autoPauseDecisions, modelFailureCounts, upstreamFailureCounts, type UpstreamFailureRow } from "../src/routing-safety.js";
 
@@ -56,9 +57,9 @@ const routeProvider = (config: ReturnType<typeof readFreeConfig>, personId: numb
 /** A service with Open Relay on and first for everyone (forced: 100% is above the canary cap). */
 async function relayFirst(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; owner: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", ...BASE_ENV, GITHUB_CLIENT_ID: "gh-client", GITHUB_CLIENT_SECRET: "gh-secret", TOKEN_SIGNING_KEY: SIGNING_KEY, ...vars });
-  const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const owner = await adminCookie(service);
   // A fresh config sets at most 50: Open Relay first for its half of people, Luminal for the rest.
-  const set = await service.request("POST", "/admin/config", { token: owner, body: { [PERCENT_KEY]: 50, force: true } });
+  const set = await service.request("POST", "/admin/config", { headers: { cookie: owner }, body: { [PERCENT_KEY]: 50, force: true } });
   assert.equal(set.status, 200, await set.clone().text());
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, token, owner };
@@ -111,8 +112,8 @@ describe("ENG-385 canary: one change can't take a model down", () => {
 
   it("/admin/config stores a share as sent and says when it routes as a canary", async () => {
     const { service, owner } = await relayFirst();
-    const post = (body: Record<string, unknown>) => service.request("POST", "/admin/config", { token: owner, body });
-    const view = async () => (await (await service.request("GET", "/admin/config", { token: owner })).json()) as { effective: Record<string, unknown>; log: Array<{ changedByLogin: string }> };
+    const post = (body: Record<string, unknown>) => service.request("POST", "/admin/config", { headers: { cookie: owner }, body });
+    const view = async () => (await (await service.request("GET", "/admin/config", { headers: { cookie: owner } })).json()) as { effective: Record<string, unknown>; log: Array<{ changedByLogin: string }> };
     // Start from no force: relayFirst forced its 50% share.
     assert.equal((await post({ [FORCE_KEY]: null })).status, 200);
     // 60 without force: stored as sent, and the reply says it routes as a canary.
@@ -319,8 +320,8 @@ describe("ENG-385 Directory auto-rollback", () => {
     assert.equal(await service.directory().liftAutoPause("openrelay", MODEL, NOW), true);
     const row = db(service).prepare("SELECT lifted_at FROM auto_pause_lift WHERE upstream = 'openrelay' AND model = ?").get(MODEL) as { lifted_at: number };
     assert.equal(row.lifted_at, NOW);
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const body = (await (await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.openrelay": "on", autoLift: true } })).json()) as { lifted?: string[] };
+    const admin = await adminCookie(service);
+    const body = (await (await service.request("POST", "/admin/config", { headers: { cookie: admin }, body: { "providerStatus.openrelay": "on", autoLift: true } })).json()) as { lifted?: string[] };
     assert.ok(body.lifted && body.lifted.length > 0, "the other models the provider serves are lifted");
     assert.ok(body.lifted!.every((entry) => entry.startsWith("openrelay|")));
   });

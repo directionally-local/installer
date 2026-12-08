@@ -1,11 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, allowServerKeys, authorize, completion, createService, errorCode, luminalUsage, MODEL, usage, submitDetails, type Service, type Tokens } from "./harness.js";
+import { ADMIN_ID, adminSignIn, allowServerKeys, authorize, completion, createService, errorCode, finishGitHub, luminalUsage, MODEL, usage, submitDetails, type Service, type Tokens } from "./harness.js";
 import { countedLimit } from "../src/plans.js";
 import { parseAccountId } from "../src/accounts.js";
 import { FREE_PLAN_DEFAULTS, freePlanLimitMessage, referralInviteLine, referralRewardCounted, referralRewardOn } from "../src/free-plan.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Path E (ENG-99): "give a friend 100M, you get 100M". A referred account's first request grants
@@ -39,8 +42,7 @@ async function signUp(service: Service, who: { id: number; login: string } & Sig
   if (referral) body.referral_code = referral;
   const issued = (await (await request("POST", "/v1/device/code", { body })).json()) as { device_code: string; user_code: string };
   const { state, cookie } = await authorize(request, issued.user_code);
-  const callback = await request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ createdAt: OLD, ...user }))}&state=${encodeURIComponent(state)}`, { headers: { cookie } });
-  let page = await callback.text();
+  let page = (await finishGitHub(request, { createdAt: OLD, ...user }, state, cookie)).page;
   if (page.includes('action="/device/details"')) ({ page } = await submitDetails(request, page));
   const token = await request("POST", "/v1/device/token", { body: { device_code: issued.device_code } });
   assert.equal(token.status, 200, `${user.login}: ${page}`);
@@ -54,12 +56,12 @@ async function signUp(service: Service, who: { id: number; login: string } & Sig
 async function openService(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", ...vars });
   service.setOpenRouter(() => completion(usage(10, 10)));
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
 async function setConfig(service: Service, admin: string, body: Record<string, unknown>): Promise<void> {
-  const response = await service.request("POST", "/admin/config", { token: admin, body });
+  const response = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body });
   assert.equal(response.status, 200, await response.clone().text());
 }
 
@@ -68,7 +70,7 @@ const chat = (service: Service, key: string) => service.request("POST", "/v1/cha
 const grants = async (service: Service, githubId: number) => service.account(githubId).tokenGrants(service.clock.now) as Array<{ id: string; tokens: number; left: number; model: string | null }>;
 
 const adminView = async (service: Service, admin: string, githubId: number) =>
-  (await (await service.request("GET", `/admin/people/${githubId}`, { token: admin })).json()) as Record<string, any>;
+  (await (await service.request("GET", `/admin/people/${githubId}`, { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
 
 describe("the referral reward: settings and copy", () => {
   it("is off by default, 100M a side and 10 rewards, both runtime settings", () => {
@@ -158,7 +160,7 @@ describe("the referral reward: first request", () => {
     await setConfig(service, admin, { referralRewardRealTokens: REWARD });
     await signUp(service, { id: 9031, login: "blockedref", ip: "198.51.100.31" });
     const pal = await signUp(service, { id: 9032, login: "blockedpal", ip: "198.51.100.32", referral: "blockedref" });
-    const blocked = await service.request("POST", "/admin/people/9031/block", { token: admin });
+    const blocked = await service.request("POST", "/admin/people/9031/block", { headers: { cookie: await adminCookie(service) } });
     assert.equal(blocked.status, 200, await blocked.clone().text());
     assert.equal((await chat(service, pal.token)).status, 200);
     assert.equal((await grants(service, 9031)).length, 0);
@@ -175,7 +177,7 @@ const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
 async function freeWorld(): Promise<{ service: Service; admin: string }> {
   const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...SMALL }, { userEmail: true, email: true });
   service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 

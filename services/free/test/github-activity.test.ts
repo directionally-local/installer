@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, allowServerKeys, completion, createInvite, createService, luminalUsage, MODEL, startBrowserFlow, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, allowServerKeys, completion, createInvite, createService, luminalUsage, MODEL, startBrowserFlow, type GitHubUserFixture, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Account levels: Full for accounts that look like working developers, Starter for everyone
@@ -13,19 +16,19 @@ const OLD = "2015-01-01T00:00:00Z";
 
 async function open(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-test", BASIC_WEEKLY_TOKENS: "0", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
 const signedIn = (page: string) => /Signed in as/.test(page);
 
 async function person(service: Service, admin: string, githubId: number): Promise<Record<string, any> | undefined> {
-  const body = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> };
+  const body = (await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> };
   return body.people.find((row) => row.githubId === githubId);
 }
 
 async function githubChecks(service: Service, admin: string): Promise<Record<string, number>> {
-  const body = (await (await service.request("GET", "/admin/metrics", { token: admin })).json()) as { githubChecks: Record<string, number> };
+  const body = (await (await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { githubChecks: Record<string, number> };
   return body.githubChecks;
 }
 
@@ -119,7 +122,7 @@ describe("account levels at sign-in", () => {
 
   it("gives Full to an invite, whatever the signals say", async () => {
     const { service, admin } = await open();
-    const invite = await createInvite(service, admin);
+    const invite = await createInvite(service);
     const flow = await startBrowserFlow(service.request, { id: 100, login: "invited", publicRepos: 0, contributions: 0 });
     // Open admission admits it as Starter first; the invite path is for invite-only mode.
     assert.ok(signedIn(flow.page));
@@ -189,14 +192,14 @@ describe("what a Starter account gets", () => {
       level: (await service.directory().getPerson(100))?.level as string,
       ...((await (await service.request("GET", "/v1/me", { token })).json()) as { allowance: { tokensPerWeek: number } }),
     });
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { starterWeeklyTokens: 5_000_000 } })).status, 200);
-    assert.equal((await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "full" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { starterWeeklyTokens: 5_000_000 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "full" } })).status, 200);
     assert.equal((await level()).level, "full");
     assert.equal((await level()).allowance.tokensPerWeek, 50_000_000);
-    assert.equal((await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "starter" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "starter" } })).status, 200);
     assert.equal((await level()).level, "starter");
     assert.equal((await level()).allowance.tokensPerWeek, 5_000_000);
-    assert.equal((await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "nope" } })).status, 400);
+    assert.equal((await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "nope" } })).status, 400);
   });
 
   it("is re-checked weekly from the public profile, and promoted when it qualifies", async () => {
@@ -219,15 +222,15 @@ describe("the admin people page", () => {
     const { service, admin } = await open();
     await service.signIn({ id: 100, login: "full", publicRepos: 4 });
     await service.signIn({ id: 101, login: "starter", createdAt: NEW, publicRepos: 0, contributions: 0 });
-    const all = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> };
+    const all = (await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> };
     const starter = all.people.find((row) => row.githubId === 101)!;
     assert.equal(starter.level, "starter");
     assert.equal(starter.signals.accountAgeDays, 15);
     assert.equal(starter.networks, 1);
 
-    const onlyStarter = (await (await service.request("GET", "/admin/people?level=starter", { token: admin })).json()) as { people: Array<Record<string, any>> };
+    const onlyStarter = (await (await service.request("GET", "/admin/people?level=starter", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> };
     assert.deepEqual(onlyStarter.people.map((row) => row.githubId), [101]);
-    const shared = (await (await service.request("GET", "/admin/people?shared=1", { token: admin })).json()) as { people: Array<Record<string, any>> };
+    const shared = (await (await service.request("GET", "/admin/people?shared=1", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> };
     assert.deepEqual(shared.people, [], "one network each");
   });
 });

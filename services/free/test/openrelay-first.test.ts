@@ -5,6 +5,7 @@ import { ADMIN_ID, createService, liquidCompletion, luminalUsage, MODEL, servedR
 import { readFreeConfig } from "../src/config.js";
 import { creditPrices, isFirstChoice, modelById, onUpstream, upstreamsOf } from "../src/models.js";
 import { contextTooLong, firstChoiceUpstreams, isRegistryModelList, providerSettings, registryRoute } from "../src/providers.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * Open Relay as the first-choice upstream of DeepSeek V4.1 Flash and Kimi K3.1 Pro (models.ts
@@ -112,7 +113,7 @@ describe("Open Relay first: settings", () => {
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.openrelay.length, 0);
     // ENG-385: 100% is above the canary cap, so it needs the explicit force (it has not served yet).
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.openrelay": "on", "providerModels.openrelay": [MODEL, KIMI], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100, force: true } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.openrelay": "on", "providerModels.openrelay": [MODEL, KIMI], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100, force: true } });
     assert.equal(set.status, 200, await set.clone().text());
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.openrelay.length, 1);
@@ -271,7 +272,7 @@ describe("Open Relay first: cache hit rate per upstream", () => {
     service.setLuminal(() => answer(luminalUsage(1_000, 10, 500)));
     assert.equal((await chat(service, token, MODEL)).status, 200);
     const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const view = (await (await service.request("GET", "/v1/admin/providers?days=7", { token: owner ?? admin })).json()) as { days: number; usage: Array<Record<string, any>>; providers: Array<Record<string, any>> };
+    const view = (await (await service.request("GET", "/v1/admin/providers?days=7", { headers: { cookie: await adminCookie(service) } })).json()) as { days: number; usage: Array<Record<string, any>>; providers: Array<Record<string, any>> };
     assert.equal(view.days, 7);
     const openrelay = view.usage.find((row) => row.upstream === "openrelay" && row.model === MODEL)!;
     assert.deepEqual(
@@ -283,6 +284,6 @@ describe("Open Relay first: cache hit rate per upstream", () => {
     assert.deepEqual({ requests: luminal.requests, cached: luminal.cachedTokens, hit: luminal.cacheHitRate }, { requests: 1, cached: 500, hit: 0.5 });
     const models = view.providers.find((provider) => provider.id === "openrelay")!.models as Array<Record<string, any>>;
     assert.deepEqual(models.map((model) => [model.id, model.role, model.on]), [[MODEL, "first", true], [KIMI, "first", true], [GLM_FLASH, "backup", false]]);
-    assert.equal((await service.request("GET", "/v1/admin/providers?days=61", { token: owner })).status, 400);
+    assert.equal((await service.request("GET", "/v1/admin/providers?days=61", { headers: { cookie: await adminCookie(service) } })).status, 400);
   });
 });

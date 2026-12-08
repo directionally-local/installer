@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, allowServerKeys, completion, createService, MODEL, NOW, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, allowServerKeys, completion, createService, MODEL, NOW, usage, type Service } from "./harness.js";
 import { checkoutParams, formEncode, signatureHeader, verifyWebhook } from "../src/stripe.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 const DAY = 86_400_000;
 const SECRET = "whsec_test_0123456789abcdef";
@@ -27,8 +30,8 @@ async function person(svc: Service, id = 100): Promise<{ access: string; key: st
 }
 
 async function invite(svc: Service): Promise<string> {
-  const admin = (await svc.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const response = await svc.request("POST", "/admin/invites", { token: admin, body: { count: 1 } });
+  const admin = await adminCookie(svc);
+  const response = await svc.request("POST", "/admin/invites", { headers: { cookie: await adminCookie(svc) }, body: { count: 1 } });
   return ((await response.json()) as { invites: Array<{ code: string }> }).invites[0]!.code;
 }
 
@@ -343,7 +346,7 @@ describe("Pro through its payment events", () => {
     assert.deepEqual(await first.json(), { received: true, outcome: "pro_active" });
     const again = await deliver(svc, "invoice.paid", invoice(100, "in_1", Math.floor((NOW + 30 * DAY) / 1000)), { id: "evt_same" });
     assert.deepEqual(await again.json(), { received: true, duplicate: true });
-    const spend = (await (await svc.request("GET", "/admin/dashboard/paid.csv", { token: (await svc.signIn({ id: ADMIN_ID, login: "owner" })).access_token })).text()).trim().split("\r\n");
+    const spend = (await (await svc.request("GET", "/admin/dashboard/paid.csv", { headers: { cookie: await adminCookie(svc) } })).text()).trim().split("\r\n");
     assert.match(spend[1]!, /^1,0,0,10,10,/, "one subscriber, $10 revenue once (before tax)");
   });
 
@@ -438,12 +441,12 @@ describe("the dashboard's paid numbers", () => {
     await deliver(svc, "checkout.session.completed", topupSession(101));
     svc.setOpenRouter(() => completion(usage(10, 10, 0, 0.25)));
     await chat(svc, pro.key);
-    const admin = (await svc.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const paid = (await (await svc.request("GET", "/admin/dashboard/paid.csv", { token: admin })).text()).trim().split("\r\n");
+    const admin = await adminCookie(svc);
+    const paid = (await (await svc.request("GET", "/admin/dashboard/paid.csv", { headers: { cookie: await adminCookie(svc) } })).text()).trim().split("\r\n");
     assert.equal(paid[0], "pro_subscribers,topups_this_week,topups_this_month,revenue_week_usd,revenue_month_usd,paid_cost_week_usd,paid_cost_month_usd,paid_requests_week");
     assert.match(paid[1]!, /^1,1,1,13,13,0\.25,0\.25,1$/);
     // The home page's paid row: one paying user on Pro, one top-up.
-    const html = await (await svc.request("GET", "/admin", { token: admin })).text();
+    const html = await (await svc.request("GET", "/admin", { headers: { cookie: await adminCookie(svc) } })).text();
     assert.match(html, /<div><b>1<\/b><span>Paying Users<\/span><\/div>/);
     assert.match(html, /<div><b>1<\/b><span>Top-ups<\/span><\/div>/);
     assert.match(html, /<tr data-q="user100">\n<td data-v="user100">user100<\/td>\n<td class="l"><span class="badge pro">Pro<\/span><\/td>/);

@@ -32,12 +32,13 @@ async function setup(vars: Record<string, string> = BAR, options: { userEmail?: 
     const id = GITHUB[login.toLowerCase()];
     return id ? Response.json({ login: login.toLowerCase(), id, type: "User", email: null }) : Response.json({ message: "Not Found" }, { status: 404 });
   });
-  const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  await s.signIn({ id: ADMIN_ID, login: "owner" });
+  const admin = await adminCookie(s);
   return { s, admin };
 }
 
-const grant = async (s: Service, token: string, logins: unknown) => {
-  const response = await s.request("POST", "/v1/admin/grant", { token, body: { logins } });
+const grant = async (s: Service, cookie: string, logins: unknown) => {
+  const response = await s.request("POST", "/v1/admin/grant", { headers: { cookie }, body: { logins } });
   return { status: response.status, body: (await response.json()) as Record<string, any> };
 };
 
@@ -47,9 +48,9 @@ async function adminCookie(s: Service): Promise<string> {
   const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
   const oauthCookie = start.headers.get("set-cookie")!.split(";")[0]!;
   const response = await s.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, {
-    headers: { cookie: oauthCookie },
+    headers: { cookie: oauthCookie, origin: "null", "sec-fetch-site": "same-origin" },
   });
-  return response.headers.getSetCookie().find((cookie) => cookie.startsWith("__Host-dl_admin="))!.split(";")[0]!;
+  return response.headers.getSetCookie().find((cookie) => cookie.startsWith("__Host-dl_admin="))!;
 }
 
 const csrfOf = (html: string) => /name="csrf" value="([0-9a-f]{64})"/.exec(html)![1]!;
@@ -101,7 +102,7 @@ describe("POST /v1/admin/grant", () => {
   it("never changes a blocked account", async () => {
     const { s, admin } = await setup();
     await startBrowserFlow(s.request, { id: 101, login: "bob", createdAt: YOUNG });
-    assert.equal((await s.request("POST", "/admin/people/101/block", { token: admin })).status, 200);
+    assert.equal((await s.request("POST", "/admin/people/101/block", { headers: { cookie: await adminCookie(s) } })).status, 200);
     const { body } = await grant(s, admin, ["bob"]);
     assert.equal(body.results[0].outcome, "blocked");
     const person = await s.directory().getPerson(101);
@@ -156,7 +157,7 @@ describe("POST /v1/admin/grant", () => {
     const { s, admin } = await setup();
     await startBrowserFlow(s.request, { id: 100, login: "alice", createdAt: YOUNG });
     const user = (await s.signIn({ id: 101, login: "bob" })).access_token;
-    assert.equal((await grant(s, user, ["alice"])).status, 403);
+    assert.equal((await grant(s, user, ["alice"])).status, 401, "a device-flow token is never an admin one (ENG-410)");
     assert.equal((await s.request("POST", "/v1/admin/grant", { body: { logins: ["alice"] } })).status, 401);
     assert.equal((await s.directory().getPerson(100)).level, "starter");
     assert.equal((await grant(s, admin, [])).status, 400);
@@ -190,7 +191,7 @@ describe("the dashboard's Tools tab", () => {
     const { s, admin } = await setup();
     await startBrowserFlow(s.request, { id: 100, login: "alice", createdAt: YOUNG });
     await startBrowserFlow(s.request, { id: 101, login: "bob", createdAt: YOUNG });
-    await s.request("POST", "/admin/people/101/block", { token: admin });
+    await s.request("POST", "/admin/people/101/block", { headers: { cookie: await adminCookie(s) } });
     const cookie = await adminCookie(s);
     const { status, html } = await tools(s, cookie, { tool: "grant", logins: "@alice, bob\ngithub.com/carol ghost" });
     assert.equal(status, 200);

@@ -1,10 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, MODEL, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, finishGitHub, MODEL, type GitHubUserFixture, type Service } from "./harness.js";
 import { signatureHeader } from "../src/stripe.js";
 import { proDigestLine } from "../src/pro-funnel.js";
 import { readFreeConfig } from "../src/config.js";
 import { policyOf } from "../src/queue.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * dl Pro, phase 1: $7 a month for 4x the free open-models budget. A free account whose week of
@@ -27,6 +30,7 @@ let counter = 0;
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ ...BILLING, ...vars });
+  // `admin` is the owner's own token for /v1; the dashboard session is for /admin.
   const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, admin, token };
@@ -40,7 +44,7 @@ async function errorOf(response: Response): Promise<Record<string, any>> {
 }
 
 async function useUpDeepseek(service: Service, admin: string, githubId = 100, usd = 8): Promise<void> {
-  const response = await service.request("POST", `/admin/people/${githubId}/grant`, { token: admin, body: { deepseekSpentUsdThisWeek: usd } });
+  const response = await service.request("POST", `/admin/people/${githubId}/grant`, { headers: { cookie: await adminCookie(service) }, body: { deepseekSpentUsdThisWeek: usd } });
   assert.equal(response.status, 200, await response.clone().text());
 }
 
@@ -74,7 +78,7 @@ const subscription = (githubId: number, status: string, extra: Record<string, un
 });
 
 async function funnel(service: Service, admin: string): Promise<{ days: Array<Record<string, number | string>>; activePro: number }> {
-  const metrics = (await (await service.request("GET", "/v1/admin/metrics", { token: admin })).json()) as { proFunnel: { days: Array<Record<string, number | string>>; activePro: number } };
+  const metrics = (await (await service.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { proFunnel: { days: Array<Record<string, number | string>>; activePro: number } };
   return metrics.proFunnel;
 }
 
@@ -104,7 +108,7 @@ describe("dl Pro phase 1: the prompt", () => {
     await useUpDeepseek(service, admin, ADMIN_ID);
     assert.equal((await errorOf(await chat(service, admin))).proPrompt, undefined, "not for admins");
     await useUpDeepseek(service, admin);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { proOffered: false } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { proOffered: false } })).status, 200);
     const off = await errorOf(await chat(service, token));
     assert.equal(off.code, "quota_exceeded");
     assert.equal(off.proPrompt, undefined);
@@ -138,9 +142,9 @@ describe("dl Pro phase 1: the prompt", () => {
     assert.equal(error.code, "quota_exceeded");
     assert.equal(error.proPrompt, undefined);
     // The multiplier is a runtime setting.
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { proOpenModelsMultiplier: 5 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { proOpenModelsMultiplier: 5 } })).status, 200);
     assert.equal(((await (await service.request("GET", "/v1/me", { token })).json()) as Record<string, any>).budgets.deepseek.usdPerWeek, 40);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { proOpenModelsMultiplier: 0.5 } })).status, 400);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { proOpenModelsMultiplier: 0.5 } })).status, 400);
   });
 });
 
@@ -199,14 +203,14 @@ describe("dl Pro phase 1: Upgrade, payment and cancellation", () => {
 });
 
 describe("dl Pro phase 1: dl.new/account", () => {
-  const ghCode = (user: GitHubUserFixture) => encodeURIComponent(JSON.stringify(user));
 
   async function webToken(service: Service, user: GitHubUserFixture): Promise<string> {
     const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}`);
     const location = new URL(start.headers.get("location")!);
     const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
-    let response = await service.request("GET", `/device/callback?code=${ghCode(user)}&state=${location.searchParams.get("state")}`, { headers: { cookie } });
-    const page = await response.clone().text();
+    const done = await finishGitHub(service.request, user, location.searchParams.get("state")!, cookie);
+    const page = done.page;
+    let response = new Response(page, { status: done.status });
     if (page.includes('action="/device/details"')) {
       const ticket = /name="ticket" value="([^"]+)"/.exec(page)![1]!;
       response = await service.request("POST", "/device/details", { form: { ticket, email: "someone@example.com" } });

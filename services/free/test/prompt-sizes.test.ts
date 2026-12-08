@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, MODEL, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * GET /admin/prompt-sizes (ENG-155): how big requests are per coding agent (the request row's
@@ -28,7 +31,7 @@ interface PromptSizes {
 
 async function world() {
   const service = await createService({ OPEN_ADMISSION: "true" });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
@@ -73,7 +76,7 @@ describe("GET /admin/prompt-sizes", () => {
   it("reports prompt-token percentiles per coding agent over the last 7 days", async () => {
     const { service, admin } = await world();
     seedAll(service);
-    const response = await service.request("GET", "/admin/prompt-sizes", { token: admin });
+    const response = await service.request("GET", "/admin/prompt-sizes", { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as PromptSizes;
     assert.equal(body.days, 7);
@@ -87,7 +90,7 @@ describe("GET /admin/prompt-sizes", () => {
   it("widens the window with ?days=, picking up older rows", async () => {
     const { service, admin } = await world();
     seedAll(service);
-    const response = await service.request("GET", "/admin/prompt-sizes?days=30", { token: admin });
+    const response = await service.request("GET", "/admin/prompt-sizes?days=30", { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as PromptSizes;
     assert.equal(body.days, 30);
@@ -98,20 +101,21 @@ describe("GET /admin/prompt-sizes", () => {
   it("is admins only", async () => {
     const { service } = await world();
     const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    // ENG-410: a device-flow token is never an admin credential.
     const response = await service.request("GET", "/admin/prompt-sizes", { token });
-    assert.equal(response.status, 403);
+    assert.equal(response.status, 401);
   });
 
   it("refuses a window outside 1 to 30 days", async () => {
     const { service, admin } = await world();
-    assert.equal((await service.request("GET", "/admin/prompt-sizes?days=0", { token: admin })).status, 400);
-    assert.equal((await service.request("GET", "/admin/prompt-sizes?days=36", { token: admin })).status, 400);
+    assert.equal((await service.request("GET", "/admin/prompt-sizes?days=0", { headers: { cookie: await adminCookie(service) } })).status, 400);
+    assert.equal((await service.request("GET", "/admin/prompt-sizes?days=36", { headers: { cookie: await adminCookie(service) } })).status, 400);
   });
 
   it("returns counts only: no GitHub ids and no per-person rows", async () => {
     const { service, admin } = await world();
     seedAll(service);
-    const response = await service.request("GET", "/admin/prompt-sizes", { token: admin });
+    const response = await service.request("GET", "/admin/prompt-sizes", { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200);
     const text = await response.clone().text();
     assert.doesNotMatch(text, /github/i);

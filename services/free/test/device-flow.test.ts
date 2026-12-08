@@ -1,7 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, authorize, createInvite, createService, errorCode, startBrowserFlow } from "./harness.js";
+import { adminSignIn, ADMIN_ID, approveTerminal, authorize, authorizeWith, consentTicket, cookieHeader, createInvite, createService, errorCode, startBrowserFlow, submitDetails, type Service } from "./harness.js";
 import { PAID_VARS } from "./paid-fixtures.js";
+
+/** POST /device/consent, same-origin, with (or without) the browser's cookies. */
+const consent = (service: Service, browserCookie: string | undefined, ticket: string, decision: string) =>
+  service.request("POST", "/device/consent", { form: { ticket, decision }, headers: { origin: "https://free.test", ...(browserCookie ? { cookie: browserCookie } : {}) } });
 
 describe("device code", () => {
   it("issues an RFC 8628 code with a verification link", async () => {
@@ -151,6 +155,114 @@ describe("browser sign-in", () => {
     assert.equal((await service.request("GET", `/device/callback?code=${code}&state=${other.state}`, { headers: { cookie: other.cookie } })).status, 400);
   });
 
+  /** POST /device/consent from a given jar, same-origin. */
+
+  it("ENG-410: signs in only from the confirm page's own form, never from a link", async () => {
+    const service = await createService();
+    const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string; device_code: string };
+    // A link (GET) does nothing at all.
+    const link = await service.request("GET", `/device/authorize?user_code=${issued.user_code}`);
+    assert.equal(link.status, 405);
+    assert.equal(link.headers.get("location"), null);
+    // The confirm page sets a cookie bound to this browser and this code.
+    const confirm = await service.request("GET", `/device?user_code=${issued.user_code}`);
+    const cookie = confirm.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_confirm="));
+    assert.ok(cookie, "a confirm cookie");
+    assert.match(cookie, /HttpOnly/);
+    assert.match(cookie, /Secure/);
+    assert.match(cookie, /SameSite=Lax/);
+    // A POST without it (or from another site) is refused, and nothing opened.
+    const noCookie = await service.request("POST", "/device/authorize", { form: { user_code: issued.user_code }, headers: { origin: "https://free.test" } });
+    assert.equal(noCookie.status, 403);
+    assert.equal((await service.request("POST", "/device/authorize", { form: { user_code: issued.user_code }, headers: { cookie: cookie.split(";")[0]!, origin: "https://evil.example" } })).status, 403);
+    assert.equal((await service.request("POST", "/device/authorize", { form: { user_code: "ABCD-9999" }, headers: { cookie: cookie.split(";")[0]!, origin: "https://free.test" } })).status, 400, "the grant is for its own code");
+    assert.equal(await errorCode(await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } })), "authorization_pending");
+  });
+
+  it("ENG-410: a grant from another browser's confirm page fails", async () => {
+    const service = await createService();
+    const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string };
+    // Browser B gets its own grant for A's code, but A's browser's grant is what A's form would carry.
+    const b = await service.request("GET", `/device?user_code=${issued.user_code}`);
+    const bCookie = b.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_confirm="))!.split(";")[0]!;
+    const a = await service.request("GET", `/device?user_code=${issued.user_code}`);
+    const aCookie = a.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_confirm="))!.split(";")[0]!;
+    const ok = await service.request("POST", "/device/authorize", { form: { user_code: issued.user_code }, headers: { cookie: aCookie, origin: "https://free.test" } });
+    assert.equal(ok.status, 302);
+    // The first use spent every grant for the code: B's now goes nowhere.
+    const again = await service.request("POST", "/device/authorize", { form: { user_code: issued.user_code }, headers: { cookie: bCookie, origin: "https://free.test" } });
+    assert.notEqual(again.status, 302);
+  });
+
+  it("ENG-410: after GitHub, the terminal waits for the person to approve it", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true" });
+    const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string; device_code: string };
+    const { state, cookie: oauth } = await authorize(service.request, issued.user_code);
+    const callback = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: 100, login: "alice" }))}&state=${state}`, { headers: { cookie: oauth } });
+    const page = await callback.text();
+    assert.equal(callback.status, 200);
+    assert.match(page, /<title>Approve this terminal · dl<\/title>/);
+    assert.match(page, /Signed in as <strong>alice<\/strong>/);
+    assert.match(page, new RegExp(issued.user_code));
+    assert.match(page, /<form method="post" action="\/device\/consent">/);
+    assert.match(page, /Not me \/ cancel/);
+    // Signed in on GitHub is not approved: the terminal keeps waiting.
+    assert.equal(await errorCode(await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } })), "authorization_pending");
+    // The consent form must come from the page, and with its one-time ticket.
+    const ticket = consentTicket(page)!;
+    // The right ticket from another browser (no `__Host-dl_oauth`) is refused, and stays unspent.
+    assert.equal((await consent(service, undefined, ticket, "approve")).status, 403);
+    assert.equal((await consent(service, "__Host-dl_oauth=someone-else", ticket, "approve")).status, 403);
+    assert.equal((await service.request("POST", "/device/consent", { form: { ticket, decision: "approve" }, headers: { cookie: oauth, origin: "https://evil.example" } })).status, 403);
+    assert.equal((await consent(service, oauth, "not-a-ticket", "approve")).status, 403, "a made-up ticket");
+    service.clock.now += 5000;
+    assert.equal(await errorCode(await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } })), "authorization_pending");
+
+    const approved = await approveTerminal(service.request, page, "approve", oauth);
+    assert.equal(approved.status, 200);
+    // A new account's details step follows consent; its form finishes the sign-in.
+    assert.match(approved.page, /action="\/device\/details"/);
+    const details = await submitDetails(service.request, approved.page);
+    assert.match(details.page, /signed in/);
+    // The CLI's polls after consent: the approval lands, then pays out.
+    let paid = await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } });
+    for (let poll = 0; poll < 6 && paid.status !== 200; poll++) {
+      service.clock.now += 30_000;
+      paid = await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } });
+    }
+    assert.equal(paid.status, 200);
+    // A replayed ticket approves nothing twice: spent, so no browser matches it any more.
+    assert.equal((await consent(service, oauth, ticket, "approve")).status, 403);
+  });
+
+  it("ENG-410: 'Not me / cancel' on the consent page denies the waiting terminal", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true" });
+    const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string; device_code: string };
+    const { state, cookie } = await authorize(service.request, issued.user_code);
+    const page = await (await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: 100, login: "alice" }))}&state=${state}`, { headers: { cookie } })).text();
+    const cancelled = await approveTerminal(service.request, page, "cancel", cookie);
+    assert.match(cancelled.page, /cancelled/);
+    assert.equal(await errorCode(await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } })), "access_denied");
+  });
+
+  it("ENG-410: the grant-free server begin is only webSignIn's; no other route starts a GitHub trip for a code", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true" });
+    const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string; device_code: string };
+    // Neither the confirm page (a GET), the authorize routes (POST, no grant), nor the web
+    // sign-in (a GET with no dl.new page it may return to) opens a GitHub trip for this code.
+    const tried = [
+      await service.request("GET", `/device?user_code=${issued.user_code}`),
+      await service.request("POST", "/device/authorize", { form: { user_code: issued.user_code }, headers: { origin: "https://free.test" } }),
+      await service.request("POST", `/v1/admin/authorize`, { form: { user_code: issued.user_code } }),
+      await service.request("GET", "/web/signin?return=x&state=y"),
+    ];
+    for (const response of tried) assert.notEqual(response.headers.get("location")?.includes("github.com"), true);
+    // No `state` was minted for it (the callback would need one to do anything).
+    const auth = service.namespaces.AUTH!.getByName("auth") as unknown as { ctx: { storage: { sql: { exec(q: string, ...a: unknown[]): { toArray(): unknown[] } } } } };
+    const states = auth.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM oauth_states").toArray() as Array<{ n: number }>;
+    assert.equal(states[0]!.n, 0);
+  });
+
   it("reports access_denied when the person cancels", async () => {
     const service = await createService();
     const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string; device_code: string };
@@ -186,7 +298,7 @@ describe("browser sign-in", () => {
     const page = await service.request("GET", "/device?user_code=ABCD-1235", { ip: "198.51.100.9" });
     assert.equal(page.status, 429);
     assert.ok(Number(page.headers.get("retry-after")) > 0);
-    assert.equal((await service.request("GET", "/device/authorize?user_code=ABCD-1235", { ip: "198.51.100.9" })).status, 429);
+    assert.equal((await service.request("POST", "/device/authorize", { form: { user_code: "ABCD-1235" }, headers: { origin: "https://free.test" }, ip: "198.51.100.9" })).status, 429);
     assert.equal((await service.request("POST", "/device/deny", { form: { user_code: "ABCD-1235" }, headers: { origin: "https://free.test" }, ip: "198.51.100.9" })).status, 429);
     // Another network isn't affected, and the page without a code isn't limited.
     assert.equal((await service.request("GET", "/device?user_code=ABCD-1235", { ip: "198.51.100.10" })).status, 400);
@@ -238,9 +350,8 @@ describe("browser sign-in", () => {
 
   it("enforces MAX_ACTIVE_USERS, not counting admins", async () => {
     const service = await createService({ MAX_ACTIVE_USERS: "1" });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) });
-    await createInvite(service, admin);
+    await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) });
+    await createInvite(service);
     const flow = await startBrowserFlow(service.request, { id: 101, login: "bob" });
     assert.equal(flow.status, 403);
     assert.match(flow.page, /full/);
@@ -262,8 +373,7 @@ describe("browser sign-in", () => {
 
   it("gives one grant per device", async () => {
     const service = await createService();
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin), deviceId: "device-0001" });
+    await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service), deviceId: "device-0001" });
     const flow = await startBrowserFlow(service.request, { id: 101, login: "alias" }, "device-0001");
     assert.equal(flow.status, 403);
     const body = (await (await service.request("POST", "/v1/device/token", { body: { device_code: flow.deviceCode } })).json()) as { error: { code: string; reason: string } };
@@ -278,10 +388,13 @@ describe("browser sign-in", () => {
 
   it("tells a waiting terminal when the free tier was paused before the browser step", async () => {
     const service = await createService();
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminSignIn(service.request);
     const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { device_code: string; user_code: string };
-    await service.request("POST", "/admin/pause", { token: admin });
-    const page = await service.request("GET", `/device/authorize?user_code=${issued.user_code}`);
+    await service.request("POST", "/admin/pause", { headers: { cookie: admin } });
+    // The confirm page's own form, paused: the terminal is told instead of waiting out its code.
+    const confirm = await service.request("GET", `/device?user_code=${issued.user_code}`);
+    const confirmCookie = confirm.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_confirm="))!.split(";")[0]!;
+    const page = await service.request("POST", "/device/authorize", { form: { user_code: issued.user_code }, headers: { cookie: confirmCookie, origin: "https://free.test" } });
     assert.equal(page.status, 503);
     const html = await page.text();
     const body = (await (await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } })).json()) as { error: { code: string; message: string } };
@@ -325,5 +438,26 @@ describe("Free plan from the terminal (ENG-152)", () => {
     assert.match(flow.page, /older than 90 days/);
     const token = await service.request("POST", "/v1/device/token", { body: { device_code: flow.deviceCode } });
     assert.notEqual(token.status, 200);
+  });
+
+  it("ENG-410: with no verified GitHub email, the details step follows consent instead of an admission", async () => {
+    const service = await createService({ ...FREE_VARS, FREE_PLAN_DEVICE_SIGN_IN: "true" });
+    service.clock.now = Date.UTC(2026, 10, 26, 9);
+    const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string; device_code: string };
+    const { state, cookie } = await authorize(service.request, issued.user_code);
+    // A Free-eligible new account whose /user/emails reports no verified email: there is no
+    // inbox to put on the account, so it must take the details step, not be admitted silently.
+    const user = { id: 8104, login: "noemail", email: null, createdAt: "2026-05-01T00:00:00Z" };
+    const callback = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify(user))}&state=${state}`, { headers: { cookie } });
+    const page = await callback.text();
+    assert.ok(consentTicket(page), "the terminal still consents first");
+    const approved = await approveTerminal(service.request, page, "approve", cookie);
+    assert.match(approved.page, /action="\/device\/details"/, "the details step, not an admission");
+    assert.equal(await service.directory().getPerson(8104), undefined, "no account before an email is given");
+    assert.equal(await errorCode(await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } })), "authorization_pending");
+    // The details form's own email finishes the sign-in.
+    const details = await submitDetails(service.request, approved.page, { email: "noemail.free@example.com" });
+    assert.match(details.page, /signed in/);
+    assert.equal((await service.directory().getPerson(8104)).email, "noemail.free@example.com");
   });
 });

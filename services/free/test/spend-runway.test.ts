@@ -7,6 +7,7 @@ import { readFreeConfig, type Upstream } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { runwayAlert, runwayFindings, type RunwayInput } from "../src/runway.js";
 import { weekEnd, weekStart } from "../src/week.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * Spend controls: the global caps count every provider's free spend (OpenRouter cash, OpenAI,
@@ -228,11 +229,11 @@ describe("runway: the 10-minute cron", () => {
 
   it("follows an admin override of the settings", async () => {
     const service = await createService({ ALERT_WEBHOOK_URL: HOOK, GLOBAL_WEEKLY_USD_CAP: "none", GLOBAL_TOTAL_USD_CAP: "100" });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(service);
     await record(service, { upstream: "openai", usd: 85, at: NOW - 7 * DAY }); // 15% left
     await tick(service);
     assert.equal(runwayTexts(service).length, 0);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { runwayTotalCapShare: 0.2 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { runwayTotalCapShare: 0.2 } })).status, 200);
     await tick(service);
     const sent = runwayTexts(service);
     assert.equal(sent.length, 1);

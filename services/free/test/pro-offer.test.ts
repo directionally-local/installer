@@ -1,10 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, allowServerKeys, completion, createService, MODEL, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, allowServerKeys, completion, createService, MODEL, usage, type Service } from "./harness.js";
 import { ConfigError, readFreeConfig } from "../src/config.js";
 // app.js imports cloudflare:workers, which the harness maps once it has loaded.
 const { ADMIN_PEOPLE_CONCURRENCY, mapLimited, offers, proDeepseekWeeklyUsd, topupUsage, usdLabel } = await import("../src/app.js");
 import type { Limits } from "../src/account-object.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * dl Pro as the way to keep going: its price shown exactly ("$7/month"), its weekly dollar
@@ -111,7 +114,7 @@ async function goPro(svc: Service, githubId: number): Promise<void> {
 describe("Pro's weekly dollar ceiling", () => {
   it("stops Pro's DeepSeek at $32 a week (4x free) through the API, as a spend limit, and says it is Pro's", async () => {
     const svc = await createService({ ...BILLING, OPEN_ADMISSION: "true" });
-    const admin = (await svc.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(svc);
     const tokens = await svc.signIn({ id: 100, login: "user100" });
     allowServerKeys(svc, 100);
     const key = ((await (await svc.request("POST", "/v1/keys", { token: tokens.access_token, body: { name: "k" } })).json()) as { key: string }).key;
@@ -124,11 +127,11 @@ describe("Pro's weekly dollar ceiling", () => {
     const chat = () => svc.request("POST", "/v1/chat/completions", { token: key, body: { model: MODEL, messages: [{ role: "user", content: "hi" }] } });
     assert.equal((await chat()).status, 200);
     // GPT-6's Pro week used up doesn't touch DeepSeek's.
-    await svc.request("POST", "/admin/people/100/grant", { token: admin, body: { spentUsdThisWeek: 2 } });
+    await svc.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(svc) }, body: { spentUsdThisWeek: 2 } });
     assert.equal((await chat()).status, 200);
-    await svc.request("POST", "/admin/people/100/grant", { token: admin, body: { deepseekSpentUsdThisWeek: 31.9 } });
+    await svc.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(svc) }, body: { deepseekSpentUsdThisWeek: 31.9 } });
     assert.equal((await chat()).status, 200, "8 x 4 = $32: more than the free $8");
-    await svc.request("POST", "/admin/people/100/grant", { token: admin, body: { deepseekSpentUsdThisWeek: 32 } });
+    await svc.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(svc) }, body: { deepseekSpentUsdThisWeek: 32 } });
     const refused = await chat();
     assert.equal(refused.status, 402);
     const error = ((await refused.json()) as { error: { code: string; reason: string; message: string } }).error;
@@ -332,10 +335,12 @@ describe("dollar top-ups through Stripe", () => {
 describe("the admin people list at scale", () => {
   async function seeded(people: number): Promise<{ svc: Service; admin: string }> {
     const svc = await createService();
-    const admin = (await svc.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(svc);
     svc.directory();
     const db = (svc.namespaces.DIRECTORY!.instances.get("directory") as any).state.db;
     db.exec("BEGIN");
+    // The owner, whom the session cookie is for, is a person here as a sign-in would make them.
+    db.prepare("INSERT OR IGNORE INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (1, 'owner', 'active', ?, 'open')").run(svc.clock.now);
     const insert = db.prepare("INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (?, ?, 'active', ?, 'invite:1')");
     const network = db.prepare("INSERT INTO person_networks (github_id, net_hash, first_at) VALUES (?, ?, ?)");
     for (let index = 0; index < people; index++) {
@@ -381,7 +386,7 @@ describe("the admin people list at scale", () => {
     const { svc, admin } = await seeded(600);
     const accounts = instrument(svc, "ACCOUNT");
     const directories = instrument(svc, "DIRECTORY");
-    const response = await svc.request("GET", "/v1/admin/people", { token: admin });
+    const response = await svc.request("GET", "/v1/admin/people", { headers: { cookie: await adminCookie(svc) } });
     assert.equal(response.status, 200);
     const body = (await response.json()) as { people: Array<Record<string, any>>; nextCursor: string | null; total: number };
     assert.equal(body.people.length, 601, "everyone, the admin too, without a limit (as before)");
@@ -410,7 +415,7 @@ describe("the admin people list at scale", () => {
     let pages = 0;
     do {
       const query: string = `/admin/people?limit=250${cursor ? `&cursor=${cursor}` : ""}`;
-      const body = (await (await svc.request("GET", query, { token: admin })).json()) as { people: Array<{ githubId: number }>; nextCursor: string | null; total: number };
+      const body = (await (await svc.request("GET", query, { headers: { cookie: await adminCookie(svc) } })).json()) as { people: Array<{ githubId: number }>; nextCursor: string | null; total: number };
       assert.ok(body.people.length <= 250);
       assert.equal(body.total, 601);
       seen.push(...body.people.map((person) => person.githubId));
@@ -422,14 +427,14 @@ describe("the admin people list at scale", () => {
     assert.equal(new Set(seen).size, 601, "no one twice");
 
     const accounts = instrument(svc, "ACCOUNT");
-    const shared = (await (await svc.request("GET", "/admin/people?shared=1", { token: admin })).json()) as { people: Array<{ networks: number }> };
+    const shared = (await (await svc.request("GET", "/admin/people?shared=1", { headers: { cookie: await adminCookie(svc) } })).json()) as { people: Array<{ networks: number }> };
     assert.equal(shared.people.length, 60);
     assert.ok(shared.people.every((person) => person.networks > 1));
     assert.equal(accounts.methods.get("adminSummary"), 60, "only the people listed are looked up");
 
-    assert.equal((await svc.request("GET", "/admin/people?limit=0", { token: admin })).status, 400);
-    assert.equal((await svc.request("GET", "/admin/people?limit=501", { token: admin })).status, 400);
-    assert.equal((await svc.request("GET", "/admin/people?cursor=nope", { token: admin })).status, 400);
+    assert.equal((await svc.request("GET", "/admin/people?limit=0", { headers: { cookie: await adminCookie(svc) } })).status, 400);
+    assert.equal((await svc.request("GET", "/admin/people?limit=501", { headers: { cookie: await adminCookie(svc) } })).status, 400);
+    assert.equal((await svc.request("GET", "/admin/people?cursor=nope", { headers: { cookie: await adminCookie(svc) } })).status, 400);
   });
 
   it("runs work at most `limit` at a time, in order", async () => {

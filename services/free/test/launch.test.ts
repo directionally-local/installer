@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, allowServerKeys, authorize, completion, createService, MODEL, NOW, usage, type Service, type Tokens, submitDetails } from "./harness.js";
+import { ADMIN_ID, finishGitHub, allowServerKeys, authorize, completion, createService, MODEL, NOW, usage, type Service, type Tokens, submitDetails } from "./harness.js";
 import { etaAt, forecast, queueOrder, shouldQueue, waitText } from "../src/queue.js";
 import { codeFor, normalizeReferralCode } from "../src/referrals.js";
 import { networkOf } from "../src/network.js";
@@ -22,6 +22,12 @@ let keys = 0;
 async function adminToken(service: Service): Promise<string> {
   return (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
 }
+
+/** The dashboard's session cookie, fresh (the clock may have moved past the last one's hour). */
+const adminSession = (service: Service): Promise<string> => adminCookie(service);
+
+/** The owner's own sign-in token, for /v1 calls (admins are never queued). */
+const adminAccess = (service: Service): Promise<string> => adminToken(service);
 
 interface SignUpOptions {
   ip?: string;
@@ -46,17 +52,20 @@ async function signUp(
   let state: string;
   let cookie: string;
   if (options.refInBrowser) {
-    const confirm = await (await request("GET", `/device?user_code=${issued.user_code}&ref=${encodeURIComponent(options.refInBrowser)}`)).text();
-    const href = /href="([^"]*device\/authorize[^"]*)"/.exec(confirm)![1]!.replace(/&amp;/g, "&");
-    assert.match(href, /ref=/);
-    const response = await request("GET", href);
+    // ENG-410: the confirm page carries the referral in its form (a POST), not in a link.
+    const confirmPage = await request("GET", `/device?user_code=${issued.user_code}&ref=${encodeURIComponent(options.refInBrowser)}`);
+    const form = /<form method="post" action="\/device\/authorize">([\s\S]*?)<\/form>/.exec(await confirmPage.text())![1]!;
+    assert.match(form, /name="ref"/);
+    const confirmCookie = confirmPage.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_confirm="))!.split(";")[0]!;
+    const userCode = /name="user_code" value="([^"]+)"/.exec(form)![1]!;
+    const ref = /name="ref" value="([^"]+)"/.exec(form)![1]!;
+    const response = await request("POST", "/device/authorize", { form: { user_code: userCode, ref }, headers: { cookie: confirmCookie, origin: "https://free.test" } });
     state = new URL(response.headers.get("location")!).searchParams.get("state")!;
     cookie = response.headers.get("set-cookie")!.split(";")[0]!;
   } else {
     ({ state, cookie } = await authorize(request, issued.user_code));
   }
-  const callback = await request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ createdAt: OLD, ...user }))}&state=${encodeURIComponent(state)}`, { headers: { cookie } });
-  let page = await callback.text();
+  let page = (await finishGitHub(request, { createdAt: OLD, ...user }, state, cookie)).page;
   if (page.includes('action="/device/details"')) ({ page } = await submitDetails(request, page));
   const token = await request("POST", "/v1/device/token", { body: { device_code: issued.device_code } });
   assert.equal(token.status, 200, `${user.login}: ${page}`);
@@ -70,7 +79,7 @@ async function signUp(
 
 async function openService(vars: Record<string, string> = {}, options: { email?: boolean } = {}): Promise<{ service: Service; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", ALERT_WEBHOOK_URL: "https://alerts.test/hook", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", ...vars }, options);
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
@@ -219,15 +228,15 @@ describe("open sign-up and the queue", () => {
     const started = service.calls.webhooks.filter((hook) => String(hook.body.text).includes("queue started"));
     assert.equal(started.length, 1);
 
-    const queue = (await (await service.request("GET", "/admin/queue", { token: admin })).json()) as { waiting: Array<{ githubId: number; position: number }> };
+    const queue = (await (await service.request("GET", "/admin/queue", { headers: { cookie: await adminCookie(service) } })).json()) as { waiting: Array<{ githubId: number; position: number }> };
     assert.deepEqual(queue.waiting.map((person) => [person.position, person.githubId]), [[1, 200], [2, 201]]);
   });
 
   it("doesn't queue invited people or admins", async () => {
     const service = await createService({ OPEN_ADMISSION: "true" });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminAccess(service);
     await spend(service, 240);
-    const invite = ((await (await service.request("POST", "/admin/invites", { token: admin, body: { count: 1 } })).json()) as { invites: Array<{ code: string }> }).invites[0]!.code;
+    const invite = ((await (await service.request("POST", "/admin/invites", { headers: { cookie: await adminCookie(service) }, body: { count: 1 } })).json()) as { invites: Array<{ code: string }> }).invites[0]!.code;
     const young = await service.signIn({ id: 300, login: "young", createdAt: "2026-10-30T00:00:00Z" }, { invite });
     assert.equal((await me(service, young.access_token)).queue, null);
     assert.equal((await me(service, admin)).queue, null);
@@ -248,14 +257,14 @@ describe("open sign-up and the queue", () => {
     // floor(40 / 20) − 2 = 0. Nobody gets in.
     service.clock.now = NEXT_MONDAY + 3_600_000;
     type QueueView = { runs: Array<Record<string, unknown>>; waiting: Array<{ githubId: number }> };
-    let queue = (await (await service.request("GET", "/admin/queue", { token: await adminToken(service) })).json()) as QueueView;
+    let queue = (await (await service.request("GET", "/admin/queue", { headers: { cookie: await adminCookie(service) } })).json()) as QueueView;
     assert.deepEqual(queue.runs[0], { weekStart: "2026-11-09", ranAt: new Date(service.clock.now).toISOString(), admitted: 0, waitingBefore: 5, avgUsd: 20, actives: 2, budgetUsd: 40 });
 
     // The Monday after a quiet week: no data, so the per-person budgets ($12 GPT-6 + $8 DeepSeek) are the estimate:
     // floor(40 / 20) − 0 = 2 get in, front of the line first.
     service.clock.now = NEXT_MONDAY + WEEK + 3_600_000;
-    const later = await adminToken(service);
-    queue = (await (await service.request("GET", "/admin/queue", { token: later })).json()) as QueueView;
+    const later = await adminCookie(service);
+    queue = (await (await service.request("GET", "/admin/queue", { headers: { cookie: later } })).json()) as QueueView;
     assert.equal(queue.runs[0]!.admitted, 2);
     assert.deepEqual(queue.waiting.map((person) => person.githubId), [201, 202, 203]);
     assert.equal((await me(service, tokens[4]!.access_token)).queue, null);
@@ -265,7 +274,7 @@ describe("open sign-up and the queue", () => {
     // Two a week: #1 expects the next Monday.
     assert.equal(next.queue.etaAt, new Date(NEXT_MONDAY + 2 * WEEK).toISOString());
     // Admission runs once a week.
-    queue = (await (await service.request("GET", "/admin/queue", { token: later })).json()) as QueueView;
+    queue = (await (await service.request("GET", "/admin/queue", { headers: { cookie: later } })).json()) as QueueView;
     assert.equal(queue.waiting.length, 3);
   });
 
@@ -295,7 +304,7 @@ describe("open sign-up and the queue", () => {
     const { service, admin } = await openService();
     await spend(service, 220);
     const waiting = await signUp(service, { id: 200, login: "w" });
-    const response = await service.request("POST", "/admin/queue/admit", { token: admin, body: { count: 1 } });
+    const response = await service.request("POST", "/admin/queue/admit", { headers: { cookie: await adminCookie(service) }, body: { count: 1 } });
     assert.deepEqual(await response.json(), { admitted: [200] });
     assert.equal((await me(service, waiting.tokens.access_token)).queue, null);
   });
@@ -478,10 +487,10 @@ describe("the trial referral bonus", () => {
     assert.equal((await me(service, pal.tokens.access_token)).trial.tokens, 20_000_000);
     // The admin views show the same trial.
     const admin = await adminToken(service);
-    const person = (await (await service.request("GET", "/admin/people/101", { token: admin })).json()) as Record<string, any>;
+    const person = (await (await service.request("GET", "/admin/people/101", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.equal(person.access, "trial");
     assert.equal(person.trial.tokens, 20_000_000);
-    const list = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> };
+    const list = (await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> };
     assert.equal(list.people.find((row) => row.githubId === 101)!.trial.tokens, 20_000_000);
     assert.equal(list.people.find((row) => row.githubId === 100)!.trial.tokens, 20_000_000);
   });
@@ -510,7 +519,7 @@ describe("the trial referral bonus", () => {
     const { service, admin } = await openService();
     const referrer = await signUp(service, { id: 100, login: "ref", ip: "198.51.100.1" });
     // The trial starts after the referrer joined; the friend is on it.
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { trialCutoff: new Date(NOW + 60_000).toISOString() } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { trialCutoff: new Date(NOW + 60_000).toISOString() } });
     assert.equal(set.status, 200, await set.clone().text());
     service.clock.now = NOW + 120_000;
     const pal = await signUp(service, { id: 101, login: "pal", ip: "198.51.100.2", referral: "ref" });
@@ -540,7 +549,7 @@ describe("GET /v1/referrals/<code>", () => {
     assert.deepEqual(await missing.json(), { valid: false });
     assert.equal((await service.request("GET", "/v1/referrals/%E0%A4%A")).status, 404);
 
-    await service.request("POST", "/admin/people/100/suspend", { token: admin });
+    await service.request("POST", "/admin/people/100/suspend", { headers: { cookie: await adminCookie(service) } });
     assert.deepEqual(await (await service.request("GET", "/v1/referrals/alice")).json(), { valid: false });
   });
 
@@ -637,9 +646,9 @@ describe("spend alerts", () => {
 
   it("alerts on the kill switch", async () => {
     const { service, admin } = await openService();
-    await service.request("POST", "/admin/pause", { token: admin });
-    await service.request("POST", "/admin/pause", { token: admin }); // no change, no alert
-    await service.request("POST", "/admin/unpause", { token: admin });
+    await service.request("POST", "/admin/pause", { headers: { cookie: await adminCookie(service) } });
+    await service.request("POST", "/admin/pause", { headers: { cookie: await adminCookie(service) } }); // no change, no alert
+    await service.request("POST", "/admin/unpause", { headers: { cookie: await adminCookie(service) } });
     assert.deepEqual(service.calls.webhooks.map((hook) => hook.body.text).filter((t) => !/ spent (so far|in total)/.test(String(t))), [
       "dl free tier: free tokens paused for everyone by owner (kill switch).",
       "dl free tier: free tokens resumed by owner (kill switch off).",
@@ -737,6 +746,6 @@ async function adminCookie(service: Service): Promise<string> {
   const start = await service.request("GET", "/admin/signin");
   const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
   const oauthCookie = start.headers.get("set-cookie")!.split(";")[0]!;
-  const response = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, { headers: { cookie: oauthCookie } });
-  return response.headers.getSetCookie().find((cookie) => cookie.startsWith("__Host-dl_admin="))!.split(";")[0]!;
+  const response = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, { headers: { cookie: oauthCookie, origin: "null", "sec-fetch-site": "same-origin" } });
+  return response.headers.getSetCookie().find((cookie) => cookie.startsWith("__Host-dl_admin="))!;
 }

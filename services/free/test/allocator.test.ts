@@ -1,12 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, completion, createService, MODEL, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, MODEL, usage, type Service } from "./harness.js";
 import { readFileSync } from "node:fs";
 import { allocatedLimits, ALLOCATOR_IDLE_MS, ALLOCATOR_MODEL, anthropicSessionHint, finalStage, logSessions, parseAllocation, sessionKeyOf, type AllocatorFacts, type AllocatorSettings } from "../src/allocator.js";
 import { dailyDigestAlert } from "../src/alerts.js";
 import type { Limits } from "../src/account-object.js";
 import { readFreeConfig } from "../src/config.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * The token allocator (allocator.ts): a 1M start grant for every account that isn't blocked, a
@@ -43,7 +46,7 @@ async function setup(vars: Record<string, string> = {}, allocate: Allocate = () 
   const service = await createService({ ...BAR, ...vars });
   const charge = { tokens: 1000 };
   service.setOpenRouter((body) => (isAllocator(body) ? allocate(body) : completion(usage(charge.tokens, 0))));
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn(NEWBIE)).access_token;
   return { service, admin, token, charge };
 }
@@ -87,10 +90,10 @@ describe("the start grant", () => {
     db(service).prepare("UPDATE people SET batch_flag = 1 WHERE github_id = ?").run(NEWBIE.id);
     type Allowance = { tokensPerWeek: number; budgets: { gpt6: { usdPerWeek: number | null }; deepseek: { usdPerWeek: number | null } } };
     const listed = async () => {
-      const people = ((await (await service.request("GET", "/v1/admin/people", { token: admin })).json()) as { people: Array<{ githubId: number; allowance: Allowance }> }).people;
+      const people = ((await (await service.request("GET", "/v1/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<{ githubId: number; allowance: Allowance }> }).people;
       return people.find((person) => person.githubId === NEWBIE.id)!.allowance;
     };
-    const detail = async () => ((await (await service.request("GET", `/v1/admin/people/${NEWBIE.id}`, { token: admin })).json()) as { allowance: Allowance }).allowance;
+    const detail = async () => ((await (await service.request("GET", `/v1/admin/people/${NEWBIE.id}`, { headers: { cookie: await adminCookie(service) } })).json()) as { allowance: Allowance }).allowance;
     for (const view of [await listed(), await detail()]) {
       assert.equal(view.tokensPerWeek, 1_000_000);
       assert.equal(view.budgets.deepseek.usdPerWeek, 8);
@@ -100,18 +103,18 @@ describe("the start grant", () => {
     assert.equal(await weekly(service, token), 1_000_000);
     assert.equal((await chat(service, token)).status, 200);
     // With the allocator off, the list says 0 again, as the requests do.
-    assert.equal((await service.request("POST", "/v1/admin/config", { token: admin, body: { allocator: "off" } })).status, 200);
+    assert.equal((await service.request("POST", "/v1/admin/config", { headers: { cookie: await adminCookie(service) }, body: { allocator: "off" } })).status, 200);
     assert.equal((await listed()).tokensPerWeek, 0);
     assert.equal((await chat(service, token)).status, 403);
   });
 
   it("follows allocatorStartTokens, and is off with allocator \"off\"", async () => {
     const { service, admin, token } = await setup();
-    assert.equal((await service.request("POST", "/v1/admin/config", { token: admin, body: { allocatorStartTokens: 2_000_000 } })).status, 200);
+    assert.equal((await service.request("POST", "/v1/admin/config", { headers: { cookie: await adminCookie(service) }, body: { allocatorStartTokens: 2_000_000 } })).status, 200);
     assert.equal(await weekly(service, token), 2_000_000);
-    assert.equal((await service.request("POST", "/v1/admin/config", { token: admin, body: { allocator: "off" } })).status, 200);
+    assert.equal((await service.request("POST", "/v1/admin/config", { headers: { cookie: await adminCookie(service) }, body: { allocator: "off" } })).status, 200);
     assert.equal(await weekly(service, token), 500_000);
-    assert.equal((await service.request("POST", "/v1/admin/config", { token: admin, body: { allocator: "maybe" } })).status, 400);
+    assert.equal((await service.request("POST", "/v1/admin/config", { headers: { cookie: await adminCookie(service) }, body: { allocator: "maybe" } })).status, 400);
   });
 
   it("never lowers a higher allowance", async () => {
@@ -205,9 +208,9 @@ describe("decisions", () => {
     charge.tokens = 900_000;
     await chat(service, token);
     await service.settle();
-    assert.equal((await service.request("GET", "/v1/admin/allocator?days=1", { token })).status, 403);
-    assert.equal((await service.request("GET", "/v1/admin/allocator?days=0", { token: admin })).status, 400);
-    const body = (await (await service.request("GET", "/v1/admin/allocator?days=1", { token: admin })).json()) as {
+    assert.equal((await service.request("GET", "/v1/admin/allocator?days=1", { token })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    assert.equal((await service.request("GET", "/v1/admin/allocator?days=0", { headers: { cookie: await adminCookie(service) } })).status, 400);
+    const body = (await (await service.request("GET", "/v1/admin/allocator?days=1", { headers: { cookie: await adminCookie(service) } })).json()) as {
       decisions: Array<Record<string, unknown>>;
       daily: Array<Record<string, unknown>>;
     };
@@ -272,7 +275,7 @@ describe("never stuck on our system", () => {
 
   it("serves nothing to a blocked account", async () => {
     const { service, admin, token } = await setup();
-    assert.equal((await service.request("POST", `/v1/admin/people/${NEWBIE.id}/block`, { token: admin })).status, 200);
+    assert.equal((await service.request("POST", `/v1/admin/people/${NEWBIE.id}/block`, { headers: { cookie: await adminCookie(service) } })).status, 200);
     assert.notEqual((await chat(service, token)).status, 200);
     assert.equal(allocatorCalls(service).length, 0);
   });

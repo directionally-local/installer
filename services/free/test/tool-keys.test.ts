@@ -1,8 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
 import { forTool, toolName } from "../src/tool-keys.js";
 import { AUTOPILOT_ONLY_REASON } from "../src/gpt6-clients.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * API keys for any tool (tool-keys.ts): a `dlk_` key of kind "tool" that an account in good
@@ -17,7 +20,7 @@ const CURSOR = { "user-agent": "Cursor/1.9 (darwin arm64)" };
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", ...BOTH, ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, admin, token };
 }
@@ -60,7 +63,7 @@ describe("tool keys: making and managing them", () => {
     const fourth = await service.request("POST", "/v1/keys", { token, body: { name: "d", kind: "tool" } });
     assert.equal(fourth.status, 409);
     assert.match((await errorOf(fourth)).message, /already has 3 API keys for other tools/);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeysMax: 4 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { toolKeysMax: 4 } })).status, 200);
     assert.equal((await service.request("POST", "/v1/keys", { token, body: { name: "d", kind: "tool" } })).status, 201);
   });
 
@@ -93,7 +96,7 @@ describe("tool keys: making and managing them", () => {
   it("refuses blocked accounts, and their existing keys stop working", async () => {
     const { service, admin, token } = await world();
     const { key } = await makeKey(service, token);
-    assert.equal((await service.request("POST", "/admin/people/100/block", { token: admin })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/100/block", { headers: { cookie: await adminCookie(service) } })).status, 200);
     const used = await chat(service, key);
     assert.equal(used.status, 403);
     assert.equal(await errorCode(used), "blocked");
@@ -102,12 +105,12 @@ describe("tool keys: making and managing them", () => {
   it("is turned off by the toolKeys setting: none made, existing ones refused but kept", async () => {
     const { service, admin, token } = await world();
     const { key } = await makeKey(service, token);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeys: false } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { toolKeys: false } })).status, 200);
     const made = await service.request("POST", "/v1/keys", { token, body: { name: "zed", kind: "tool" } });
     assert.equal(made.status, 403);
     assert.equal(await errorCode(made), "tool_keys_off");
     assert.equal(await errorCode(await chat(service, key)), "tool_keys_off");
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeys: null } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { toolKeys: null } })).status, 200);
     assert.equal((await chat(service, key)).status, 200);
   });
 
@@ -179,7 +182,7 @@ describe("tool keys: using them", () => {
 
   it("has its own per-minute rate limit under the person's", async () => {
     const { service, admin, token } = await world();
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeyRequestsPerMinute: 2 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { toolKeyRequestsPerMinute: 2 } })).status, 200);
     const { key } = await makeKey(service, token);
     assert.equal((await chat(service, key)).status, 200);
     assert.equal((await chat(service, key)).status, 200);
@@ -214,7 +217,7 @@ describe("tool keys: using them", () => {
     await chat(service, key, {}, { "user-agent": "aider/0.90" });
     const rows = service.directory().ctx.storage.sql.exec("SELECT harness FROM requests WHERE github_id = 100 ORDER BY id").toArray().map((row: { harness: string }) => row.harness);
     assert.deepEqual(rows, ["tool:cursor", "tool:cline", "tool:aider"]);
-    const usage = (await (await service.request("GET", "/admin/tool-usage", { token: admin })).json()) as { tools: Array<{ tool: string; requests: number; people: number }> };
+    const usage = (await (await service.request("GET", "/admin/tool-usage", { headers: { cookie: await adminCookie(service) } })).json()) as { tools: Array<{ tool: string; requests: number; people: number }> };
     assert.deepEqual(usage.tools.map((row) => [row.tool, row.requests, row.people]).sort(), [["aider", 1, 1], ["cline", 1, 1], ["cursor", 1, 1]]);
   });
 
@@ -226,7 +229,7 @@ describe("tool keys: using them", () => {
     await chat(service, key, {}, { "user-agent": "openai/Python 1.99.0", "x-dl-harness": "made-up" });
     const rows = service.directory().ctx.storage.sql.exec("SELECT harness FROM requests WHERE github_id = 100 ORDER BY id").toArray().map((row: { harness: string }) => row.harness);
     assert.deepEqual(rows, ["tool:pi", "tool:codex", "tool:openai-sdk"]);
-    const usage = (await (await service.request("GET", "/admin/tool-usage", { token: admin })).json()) as { tools: Array<{ tool: string; requests: number; people: number }> };
+    const usage = (await (await service.request("GET", "/admin/tool-usage", { headers: { cookie: await adminCookie(service) } })).json()) as { tools: Array<{ tool: string; requests: number; people: number }> };
     assert.deepEqual(usage.tools.map((row) => [row.tool, row.requests, row.people]).sort(), [["codex", 1, 1], ["openai-sdk", 1, 1], ["pi", 1, 1]]);
   });
 });

@@ -4,6 +4,7 @@ import { ADMIN_ID, createService, type Service } from "./harness.js";
 import { DL, FakeStripe, PAID_VARS, webhook } from "./paid-fixtures.js";
 import { campaignFromMetadata, campaignMetadata, campaignTotals } from "../src/web-signup.js";
 import { planCheckoutParams } from "../src/stripe.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * Link campaigns through to the money (ENG-81): dl.new's first-touch campaign on a plan Checkout
@@ -72,7 +73,7 @@ describe("link campaigns at Checkout", () => {
 
     // In /v1/admin/metrics (the stats feed's source), tags and counts only.
     const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
-    const metrics = (await (await service.request("GET", "/v1/admin/metrics", { token: admin.access_token })).json()) as { campaigns: { totals: Array<Record<string, unknown>> } };
+    const metrics = (await (await service.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { campaigns: { totals: Array<Record<string, unknown>> } };
     assert.deepEqual(metrics.campaigns.totals, after);
     assert.ok(!JSON.stringify(metrics.campaigns).includes("payer@"));
   });

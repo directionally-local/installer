@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, allowServerKeys, createInvite, createService, errorCode, MODEL, startBrowserFlow, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, allowServerKeys, createInvite, createService, errorCode, MODEL, startBrowserFlow, type GitHubUserFixture, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * The additional account signals behind Full: active weeks, contributions to others' work, an
@@ -32,12 +35,12 @@ const body = { model: MODEL, messages: [{ role: "user", content: "hi" }] };
 
 async function open(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
   const service = await createService({ ...BAR, ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
 async function person(service: Service, admin: string, githubId: number): Promise<Record<string, any>> {
-  const res = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> };
+  const res = (await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> };
   return res.people.find((row) => row.githubId === githubId)!;
 }
 
@@ -158,7 +161,7 @@ describe("additional account signals", () => {
 
   it("takes every threshold from the admin settings", async () => {
     const { service, admin } = await open();
-    const config = async (settings: Record<string, unknown>) => assert.equal((await service.request("POST", "/admin/config", { token: admin, body: settings })).status, 200);
+    const config = async (settings: Record<string, unknown>) => assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: settings })).status, 200);
     // The public bar and one signal: Starter by default (one fewer than humanSignalsNeeded).
     await service.signIn(above(100, { activeWeeks: 10 }));
     assert.equal((await person(service, admin, 100)).level, "starter");
@@ -188,7 +191,7 @@ describe("additional account signals", () => {
     await service.signIn(below(105, { activeWeeks: 10, social: 30, followers: 0, outsideCommits: 1 }));
     assert.equal((await person(service, admin, 105)).checks.creationBatch, false);
     // The settings are listed with the rest.
-    const settings = ((await (await service.request("GET", "/admin/config", { token: admin })).json()) as { effective: Record<string, unknown> }).effective;
+    const settings = ((await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { effective: Record<string, unknown> }).effective;
     for (const name of ["humanSignalsNeeded", "minActiveWeeks", "minRepoAgeDays", "minSocial", "minFollowers", "batchWindowDays", "batchSize"]) assert.ok(name in settings, name);
   });
 
@@ -248,7 +251,7 @@ describe("the weekly re-check with the additional signals", () => {
     const { service, admin, key } = await starterWithKey(above(100, { activeWeeks: 10, social: 20, followers: 5 }));
     assert.equal((await service.directory().getPerson(100))?.level, "full");
     // Tighter settings and a profile that no longer passes: still Full.
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { humanSignalsNeeded: 5 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { humanSignalsNeeded: 5 } })).status, 200);
     service.setGithubProfile((login) => Response.json({ login, email: null, created_at: OLD, public_repos: 0, followers: 0 }));
     service.clock.now += 8 * 86_400_000;
     assert.equal((await chat(service, key)).status, 200);
@@ -257,7 +260,7 @@ describe("the weekly re-check with the additional signals", () => {
 
   it("leaves an admin's choice of Starter alone, even when the signals pass", async () => {
     const { service, admin, key } = await starterWithKey(above(100, { activeWeeks: 10, social: 20, followers: 5 }));
-    assert.equal((await service.request("POST", "/admin/people/100/level", { token: admin, body: { level: "starter" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(service) }, body: { level: "starter" } })).status, 200);
     service.setGithubProfile((login) => Response.json({ login, email: null, created_at: OLD, public_repos: 0, followers: 5 }));
     service.clock.now += 8 * 86_400_000;
     assert.equal(await errorCode(await chat(service, key)), "below_bar");
@@ -279,7 +282,7 @@ describe("the weekly re-check with the additional signals", () => {
     const key = await keyFor(below(100, { createdAt: day }));
     const kept = await keyFor(below(101, { createdAt: day }));
     assert.equal((await service.directory().getPerson(100))?.level, "basic");
-    assert.equal((await service.request("POST", "/admin/people/101/level", { token: admin, body: { level: "basic" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/101/level", { headers: { cookie: await adminCookie(service) }, body: { level: "basic" } })).status, 200);
     for (let id = 200; id < 220; id++) await service.signIn(below(id, { createdAt: day, followers: 11 }));
     service.setGithubProfile((login) => Response.json({ login, email: null, created_at: day, public_repos: 0, followers: 11 }));
     service.clock.now += 8 * 86_400_000;
@@ -293,7 +296,7 @@ describe("the weekly re-check with the additional signals", () => {
 
   it("keeps an invite's Full when the signals don't pass", async () => {
     const { service, admin } = await open({ OPEN_ADMISSION: "false" });
-    const invite = await createInvite(service, admin);
+    const invite = await createInvite(service);
     const tokens = await service.signIn(below(100), { invite });
     const row = await person(service, admin, 100);
     assert.equal(row.level, "full");

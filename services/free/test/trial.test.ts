@@ -1,12 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, MODEL, NOW, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, MODEL, NOW, usage, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { renderUserEmail } from "../src/user-emails.js";
 import { trialMostlyUsed } from "../src/user-email-send.js";
 import type { AdminHomeData } from "../src/admin-home-data.js";
 import type { Limits } from "../src/account-object.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { onTrial } = await import("../src/app.js");
@@ -41,10 +44,11 @@ async function errorOf(response: Response): Promise<Record<string, any>> {
  */
 async function world(options: { cutoff?: boolean; perRequest?: number; vars?: Record<string, string> } = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", ...options.vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  await service.signIn({ id: ADMIN_ID, login: "owner" });
+  const admin = await adminCookie(service);
   const alice = (await service.signIn({ id: 100, login: "alice" })).access_token;
   if (options.cutoff !== false) {
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { trialCutoff: new Date(CUTOFF).toISOString() } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { trialCutoff: new Date(CUTOFF).toISOString() } });
     assert.equal(set.status, 200, await set.clone().text());
   }
   service.clock.now = CUTOFF + MINUTE;
@@ -104,7 +108,8 @@ describe("the new-user trial", () => {
   });
 
   it("never puts admins on trial, even when they sign in after the cutoff", async () => {
-    const { service, admin } = await world();
+    const { service } = await world();
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     assert.equal((await me(service, admin)).trial, null);
     for (let i = 0; i < 3; i++) assert.equal((await chat(service, admin)).status, 200);
     assert.equal(onTrial({ trialCutoff: CUTOFF, adminGithubIds: new Set([ADMIN_ID]) }, ADMIN_ID, CUTOFF + 1), false);
@@ -181,24 +186,24 @@ describe("the new-user trial", () => {
     assert.throws(() => config({ TRIAL_CUTOFF: "next week" }));
 
     const { service, admin, bob } = await world();
-    const view = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as Record<string, any>;
+    const view = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.equal(view.effective.trialCutoff, CUTOFF);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { trialCutoff: "soon" } })).status, 400);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { trialCutoff: "soon" } })).status, 400);
     // Turned off: bob is back on the weekly allowance, and the count he built up is kept.
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { trialCutoff: "none" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { trialCutoff: "none" } })).status, 200);
     assert.equal((await me(service, bob)).trial, null);
   });
 
   it("shows trial or grandfathered in the admin people list and person view", async () => {
     const { service, admin } = await world();
-    const people = ((await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> }).people;
+    const people = ((await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> }).people;
     const by = new Map(people.map((person) => [person.login, person]));
     assert.equal(by.get("alice")!.access, "grandfathered");
     assert.equal(by.get("alice")!.trial, null);
     assert.equal(by.get("owner")!.access, "grandfathered");
     assert.equal(by.get("bob")!.access, "trial");
     assert.deepEqual(by.get("bob")!.trial, { tokens: 10_000_000, used: 0, remaining: 10_000_000, ended: false });
-    const detail = (await (await service.request("GET", "/admin/people/200", { token: admin })).json()) as Record<string, any>;
+    const detail = (await (await service.request("GET", "/admin/people/200", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     assert.equal(detail.access, "trial");
   });
 
@@ -222,7 +227,7 @@ describe("the new-user trial", () => {
     const off = (await directory.adminHome({ now: service.clock.now, adminIds: [ADMIN_ID] })) as AdminHomeData;
     assert.deepEqual(off.trial, { cutoff: null, users: 0, converted: 0, pro: 0, topup: 0 });
 
-    const page = await (await service.request("GET", "/admin", { token: admin })).text();
+    const page = await (await service.request("GET", "/admin", { headers: { cookie: await adminCookie(service) } })).text();
     assert.match(page, /New-User Trial/);
     assert.match(page, /<span class="badge trial">Trial<\/span>/);
   });

@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, type Service } from "./harness.js";
 import { PROVIDER_INQUIRIES_PER_DAY, PROVIDER_INQUIRY_EMAILS_PER_DAY, parseProviderInquiry } from "../src/provider-inquiry.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /** POST /web/provider-inquiry (dl.new/providers' form), its owner email, and the admin list. */
 
@@ -23,13 +26,13 @@ const submit = (s: Service, body: unknown, ip = "203.0.113.7") => s.request("POS
 
 async function open(): Promise<{ s: Service; admin: string }> {
   const s = await createService(VARS, { email: true });
-  const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(s);
   s.calls.emails.length = 0;
   return { s, admin };
 }
 
 async function list(s: Service, admin: string): Promise<{ total: number; inquiries: Array<Record<string, unknown>> }> {
-  const response = await s.request("GET", "/v1/admin/provider-inquiries", { token: admin });
+  const response = await s.request("GET", "/v1/admin/provider-inquiries", { headers: { cookie: await adminCookie(s) } });
   assert.equal(response.status, 200);
   return (await response.json()) as { total: number; inquiries: Array<Record<string, unknown>> };
 }
@@ -75,7 +78,7 @@ describe("POST /web/provider-inquiry", () => {
       assert.ok(sent[0]!.body.includes(line), line);
     }
 
-    const tools = await (await s.request("GET", "/admin?view=tools", { token: admin })).text();
+    const tools = await (await s.request("GET", "/admin?view=tools", { headers: { cookie: await adminCookie(s) } })).text();
     assert.match(tools, /<h2>Provider inquiries<\/h2>/);
     assert.match(tools, /Acme Inference/);
   });
@@ -94,7 +97,7 @@ describe("POST /web/provider-inquiry", () => {
   it("escapes what people wrote on the admin Tools tab", async () => {
     const { s, admin } = await open();
     await submit(s, { ...VALID, notes: "<script>alert(1)</script>" });
-    const tools = await (await s.request("GET", "/admin?view=tools", { token: admin })).text();
+    const tools = await (await s.request("GET", "/admin?view=tools", { headers: { cookie: await adminCookie(s) } })).text();
     assert.doesNotMatch(tools, /<script>alert\(1\)<\/script>/);
     assert.match(tools, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   });
@@ -194,7 +197,7 @@ describe("POST /web/provider-inquiry", () => {
   it("is admins-only to list", async () => {
     const { s } = await open();
     const someone = (await s.signIn({ id: 4242, login: "someone" })).access_token;
-    assert.equal((await s.request("GET", "/v1/admin/provider-inquiries", { token: someone })).status, 403);
+    assert.equal((await s.request("GET", "/v1/admin/provider-inquiries", { token: someone })).status, 401, "ENG-410: a device-flow token is never an admin one");
   });
 });
 

@@ -1,13 +1,16 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, completion, createService, exchangeBlock, liquidCompletion, liquidStream, luminalUsage, MODEL, openaiResponse, responsesUsage, sse, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, exchangeBlock, liquidCompletion, liquidStream, luminalUsage, MODEL, openaiResponse, responsesUsage, sse, usage, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { FREE_MODELS, modelById } from "../src/models.js";
 import { PROBE_CRON, PROBE_MAX_TOKENS, PROBE_PROMPT } from "../src/probes.js";
 import { PROVIDERS, providerSettings, registryBlock } from "../src/providers.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { signatureHeader } from "../src/stripe.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * The provider registry (providers.ts): OpenAI and Luminal moved into it unchanged, Liquid
@@ -31,9 +34,11 @@ const ip = () => `10.9.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ALERT_WEBHOOK_URL: HOOK, ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
-  return { service, token, admin };
+  // `admin` is the owner's own sign-in token for /v1 calls; the dashboard cookie is for /admin.
+  const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  return { service, token, admin: owner };
 }
 
 const chat = (service: Service, token: string, model: string, body: Record<string, unknown> = {}, headers: Record<string, string> = {}) =>
@@ -87,9 +92,9 @@ describe("provider registry: OpenAI and Luminal unchanged", () => {
 
   it("an alias update changes the old setting", async () => {
     const { service, admin } = await member();
-    const response = await service.request("POST", "/admin/config", { token: admin, body: { "providerCredit.luminal": 1234 } });
+    const response = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerCredit.luminal": 1234 } });
     assert.equal(response.status, 200);
-    const view = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { effective: Record<string, unknown> };
+    const view = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { effective: Record<string, unknown> };
     assert.equal(view.effective.luminalCreditUsd, 1234);
     assert.equal(view.effective["providerCredit.luminal"], 1234);
   });
@@ -188,7 +193,7 @@ describe("Liquid Inference routing", () => {
 
   it("takes the seller list and price ceilings from the runtime settings", async () => {
     const { service, token, admin } = await member(LIQUID_ON);
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { "exchangeAllow.kimi-k3.1-pro": ["deeprelay", "EmpirioLabs AI"], "exchangeMaxPrices.kimi-k3.1-pro": [2, 0.2, 10] } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "exchangeAllow.kimi-k3.1-pro": ["deeprelay", "EmpirioLabs AI"], "exchangeMaxPrices.kimi-k3.1-pro": [2, 0.2, 10] } });
     assert.equal(set.status, 200);
     assert.equal((await chat(service, token, KIMI)).status, 200);
     const exchange = service.calls.liquid[0]!.body.exchange as Record<string, any>;
@@ -214,7 +219,7 @@ describe("Liquid Inference routing", () => {
     assert.equal(error.reason, "paused");
     assert.equal(error.alternative, MODEL);
     assert.equal(service.calls.liquid.length, 0);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.liquid": "on" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.liquid": "on" } })).status, 200);
     assert.ok((await listed(service, token)).includes(KIMI));
     assert.equal((await chat(service, token, KIMI)).status, 200);
     assert.equal((await errorOf(await chat(service, token, GLM))).code, "model_not_allowed");
@@ -421,7 +426,7 @@ describe("Kimi is a dl Pro perk (providerPlans.liquid \"pro\", the default)", ()
 
   it("\"all\" lets free accounts in, each held to the per-person cap", async () => {
     const { service, token, admin } = await member({ ...PRO_ONLY, LIQUID_PERSON_WEEKLY_USD: "0.15" });
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { "providerPlans.liquid": "all" } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerPlans.liquid": "all" } })).status, 200);
     service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 0.1));
     const models = (await (await service.request("GET", "/v1/models", { token, ip: ip() })).json()) as { data: Array<Record<string, any>> };
     assert.equal(models.data.find((model) => model.id === KIMI)?.access, "opt-in");
@@ -506,7 +511,7 @@ describe("out of credit", () => {
     const providers = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<{ id: string; models: Array<{ id: string; status: string }> }> };
     assert.equal(providers.providers.find((provider) => provider.id === "liquid")!.models[0]!.status, "out_of_credit");
     // Raising the credit after a top-up brings it back.
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { "providerCredit.liquid": 100 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerCredit.liquid": 100 } })).status, 200);
     assert.ok((await listed(service, token)).includes(KIMI));
   });
 
@@ -541,7 +546,7 @@ describe("credit alerts at 50/70/80/100%", () => {
     const { service, token, admin } = await member({ ...LIQUID_ON, LIQUID_CREDIT_USD: "1", LIQUID_WEEKLY_CREDIT_USD: "none", LIQUID_PERSON_WEEKLY_USD: "none" });
     service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 0.75));
     assert.equal((await chat(service, token, KIMI)).status, 200);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { "providerCredit.liquid": 1.1 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerCredit.liquid": 1.1 } })).status, 200);
     service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 0.05));
     assert.equal((await chat(service, token, KIMI)).status, 200);
     const liquid = alertTexts(service).filter((text) => text.includes("Liquid Inference credit used"));
@@ -612,7 +617,7 @@ describe("speed probes", () => {
     assert.equal(rows.filter((row) => row.provider === "openai").every((row) => row.ok === 0 && row.error === "http_503"), true);
     // Probes aren't anyone's usage: no request rows, but the cost is on Liquid's credit.
     assert.equal((db(service).prepare("SELECT COUNT(*) AS n FROM requests").get() as { n: number }).n, 0);
-    const view = (await (await service.request("GET", "/v1/admin/providers", { token: admin })).json()) as { providers: Array<Record<string, any>>; probes: Array<Record<string, any>> };
+    const view = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: await adminCookie(service) } })).json()) as { providers: Array<Record<string, any>>; probes: Array<Record<string, any>> };
     const liquid = view.providers.find((provider) => provider.id === "liquid")!;
     assert.equal(liquid.usedUsd, 0.002);
     assert.equal(liquid.probeWeekUsd, 0.002);
@@ -768,8 +773,9 @@ describe("admin providers", () => {
     service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 1.5));
     service.setOpenRouter(() => completion(usage(100, 10)));
     assert.equal((await chat(service, token, KIMI)).status, 200);
-    assert.equal((await service.request("GET", "/v1/admin/providers", { token })).status, 403);
-    const view = (await (await service.request("GET", "/v1/admin/providers", { token: admin })).json()) as { providers: Array<Record<string, any>> };
+    // ENG-410: a person's device-flow token is never an admin credential.
+    assert.equal((await service.request("GET", "/v1/admin/providers", { token })).status, 401);
+    const view = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: await adminCookie(service) } })).json()) as { providers: Array<Record<string, any>> };
     const liquid = view.providers.find((provider) => provider.id === "liquid")!;
     assert.deepEqual(
       { balance: liquid.balanceUsd, used: liquid.usedUsd, left: liquid.leftUsd, week: liquid.userWeekUsd, free: liquid.freeWeekUsd, weekly: liquid.weeklyBudgetUsd, status: liquid.status },

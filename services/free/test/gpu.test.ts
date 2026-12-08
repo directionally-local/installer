@@ -186,7 +186,7 @@ describe("gpu.* events on /v1/events", () => {
   it("are accepted with their props cleaned", async () => {
     const service = await createService();
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
+    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
     const sent = await service.request("POST", "/v1/events", {
       token,
       body: {
@@ -311,8 +311,8 @@ describe("GPU early-access emails", () => {
     assert.deepEqual(leads(service), []);
     assert.equal(gpuRows(service)[0]!.n, 10, "every one counted");
     // The runtime setting blocks too.
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { blockedEmails: ["@another.example"] } })).status, 200);
+    const admin = await adminCookie(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { blockedEmails: ["@another.example"] } })).status, 200);
     assert.equal((await post(service, { ...AMD_YES, email: "x@another.example" })).status, 204);
     assert.equal((await post(service, { ...AMD_YES, email: "fine@example.org" })).status, 204);
     assert.deepEqual(leads(service).map((row) => row.email), ["fine@example.org"]);
@@ -391,9 +391,9 @@ describe("GPU early-access emails", () => {
     // Admins only.
     assert.equal((await service.request("GET", "/admin/dashboard/early-access.csv")).status, 401);
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const person = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
-    assert.equal((await service.request("GET", "/admin/dashboard/early-access.csv", { token: person })).status, 403);
-    assert.equal((await service.request("GET", "/admin?view=tools", { token: person })).status, 403);
+    const person = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
+    assert.equal((await service.request("GET", "/admin/dashboard/early-access.csv", { token: person })).status, 401);
+    assert.equal((await service.request("GET", "/admin?view=tools", { token: person })).status, 401);
     const signedOut = await (await service.request("GET", "/admin?view=tools")).text();
     assert.doesNotMatch(signedOut, /carol@example\.com/);
   });

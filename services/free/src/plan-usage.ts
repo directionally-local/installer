@@ -8,7 +8,7 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanExtra, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -100,7 +100,7 @@ export function planUsageView(input: {
 }) {
   const { state, meters, config, now } = input;
   const plan: PlanTier = state.tier;
-  const limits = plan === "none" ? [] : planLimits(plan as PaidPlan, config);
+  const limits = plan === "none" ? [] : planLimits(plan as PaidPlan, config, state.extra);
   const rowOf = (model: string) => meters.models.find((row) => row.model === model);
   const modelView = (model: string, name: string, limit?: { realTokens: number; countedTokens: number }) => {
     const row = rowOf(model);
@@ -185,7 +185,21 @@ export function planUsageView(input: {
       remainingRealTokens: Math.round(pack.left / countedFactor(config.cachedTokenWeight)),
       expiresAt: new Date(pack.expiresAt).toISOString(),
     })),
+    /** This week's pro-rata upgrade extra (ENG-416), or null: the bigger plan's share unlocked. */
+    planExtra: planExtraView(state.extra),
     bonus,
+  };
+}
+
+/** The week's pro-rata upgrade extra as the account pages show it, or null. */
+export function planExtraView(extra: PlanExtra | undefined) {
+  if (!extra) return null;
+  return {
+    basePlan: extra.baseTier,
+    plan: extra.targetTier,
+    fraction: extra.fraction,
+    budgetRealTokens: Math.round(extra.budgetRealTokens),
+    models: Object.fromEntries(Object.entries(extra.modelRealTokens).map(([model, realTokens]) => [model, Math.round(realTokens)])),
   };
 }
 
@@ -197,7 +211,7 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
   const { state, meters, config, now } = input;
   if (state.tier === "none") return null;
   const resetsAt = new Date(weekEnd(now)).toISOString();
-  return planLimits(state.tier, config).map((limit) => {
+  return planLimits(state.tier, config, state.extra).map((limit) => {
     const row = meters.models.find((entry) => entry.model === limit.model);
     const countedUsed = Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
     const percent = limit.countedTokens > 0 ? Math.min(100, Math.floor((countedUsed / limit.countedTokens) * 100)) : 100;

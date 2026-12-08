@@ -196,20 +196,46 @@ export interface PlanModelLimit {
   countedTokens: number;
 }
 
+/**
+ * This week's pro-rata upgrade extra (ENG-416): the share of a bigger plan's extra weekly
+ * allowance that an upgrade within a billing period unlocks for the rest of the week. Real
+ * tokens; counted follows at the plan mix. Week-scoped: it resets with the plan budget on
+ * Monday 00:00 UTC and never carries over.
+ */
+export interface PlanExtra {
+  /** The plan before the first upgrade this week. */
+  baseTier: PaidPlan;
+  /** The plan the extra is computed for (the current plan). */
+  targetTier: PaidPlan;
+  /** The share of the difference unlocked (0..1), fixed at the first upgrade. */
+  fraction: number;
+  /** The base plan's weekly budget in real tokens: the allowance the week started with. */
+  baseBudgetRealTokens: number;
+  /** Extra real tokens for the shared budget: (target - base) x fraction. */
+  budgetRealTokens: number;
+  /** The base plan's real tokens per model. */
+  baseModelRealTokens: Readonly<Record<string, number>>;
+  /** Extra real tokens per model: (target - base) x fraction. */
+  modelRealTokens: Readonly<Record<string, number>>;
+}
+
 /** A plan's models and their limits, the default model first. A model set to 0 tokens is left out. */
-export function planLimits(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): PlanModelLimit[] {
+export function planLimits(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): PlanModelLimit[] {
   return PLAN_MODELS[plan]
     .map((key) => {
       const model = modelById(PLAN_MODEL_KEYS[key])!;
-      const realTokens = config[`planTokens.${plan}.${key}` as keyof PlanSettingsConfig];
+      const baseReal = config[`planTokens.${plan}.${key}` as keyof PlanSettingsConfig];
+      // With an upgrade extra, the week's allowance is the base plan's plus the pro-rated share of
+      // the difference, never the target plan's whole allowance (ENG-416).
+      const realTokens = extra === undefined ? baseReal : (extra.baseModelRealTokens[model.id] ?? 0) + (extra.modelRealTokens[model.id] ?? 0);
       return { model: model.id, name: displayName(model), realTokens, countedTokens: countedLimit(realTokens, config.cachedTokenWeight) };
     })
     .filter((limit) => limit.realTokens > 0);
 }
 
 /** One model's limit on a plan, or undefined when the plan doesn't include it. */
-export function planLimitFor(plan: PaidPlan, modelId: string, config: PlanSettingsConfig & { cachedTokenWeight: number }): PlanModelLimit | undefined {
-  return planLimits(plan, config).find((limit) => limit.model === modelId);
+export function planLimitFor(plan: PaidPlan, modelId: string, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): PlanModelLimit | undefined {
+  return planLimits(plan, config, extra).find((limit) => limit.model === modelId);
 }
 
 /**
@@ -291,8 +317,10 @@ export function planBudgetRealTokens(plan: PaidPlan, config: PlanSettingsConfig)
 }
 
 /** A plan's weekly budget in budget units (counted, what is enforced) and the rates that spend it (budget models only). */
-export function planBudget(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } {
-  const realUnits = planBudgetRealTokens(plan, config);
+export function planBudget(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } {
+  // With an upgrade extra, the week's budget is the base plan's plus the pro-rated share of the
+  // difference, never the target plan's whole budget (ENG-416).
+  const realUnits = extra === undefined ? planBudgetRealTokens(plan, config) : extra.baseBudgetRealTokens + extra.budgetRealTokens;
   return { realUnits, countedUnits: countedLimit(realUnits, config.cachedTokenWeight), rates: PLAN_MODEL_RATES };
 }
 
@@ -312,9 +340,9 @@ export function planBudgetUsed(plan: PaidPlan, counted: Readonly<Record<string, 
  * and the rate each budget model on the plan spends (never Kimi, ENG-310). The per-model meters
  * stay as the safety net.
  */
-export function planBudgetMeter(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): { units: number; rates: Readonly<Record<string, number>> } {
+export function planBudgetMeter(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): { units: number; rates: Readonly<Record<string, number>> } {
   return {
-    units: planBudget(plan, config).countedUnits,
+    units: planBudget(plan, config, extra).countedUnits,
     rates: Object.fromEntries(PLAN_MODELS[plan].filter(isBudgetModelKey).map((key) => [PLAN_MODEL_KEYS[key], PLAN_MODEL_RATES[key]])),
   };
 }

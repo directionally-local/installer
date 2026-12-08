@@ -1,8 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, NOW, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, NOW, type Service } from "./harness.js";
 import { weekStart } from "../src/week.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 type Status = {
   free: string;
@@ -129,8 +132,8 @@ describe("GET /v1/status", () => {
     assert.deepEqual(core(body), { free: "paused", reason: "kill_switch", message: "The free tier is paused for now. Bring your own key, or check back soon.", opensAt: null, updatedAt: new Date(NOW).toISOString() });
 
     const service = await createService();
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("POST", "/admin/pause", { token: admin })).status, 200);
+    const admin = await adminCookie(service);
+    assert.equal((await service.request("POST", "/admin/pause", { headers: { cookie: await adminCookie(service) } })).status, 200);
     assert.equal((await get(service)).body.reason, "kill_switch");
   });
 

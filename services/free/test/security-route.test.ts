@@ -1,11 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, luminalUsage, MODEL, openaiResponse, responsesUsage, type OpenRouterHandler, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, luminalUsage, MODEL, openaiResponse, responsesUsage, type OpenRouterHandler, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 import { fitToBudget, keywordLabel, labelKeepsOffGpt6, precheckTexts, SECURITY_CATEGORIES, SECURITY_GPT6_MESSAGE, SECURITY_PRECHECK_BUDGET, securitySignal } from "../src/security-route.js";
 import { DEFAULT_DETECTION_RULES, parseDetectionRules } from "../src/detection-rules.js";
 import { SYNTHETIC_RULES_JSON } from "./detection-fixture.js";
 import { USE_CATEGORIES, useInput } from "../src/use-description.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Security work is served by DeepSeek only, never GPT-6 (security-route.ts): by the session's use
@@ -30,7 +32,7 @@ async function world(vars: Record<string, string> = {}, label: { risk: string; c
       : completion(luminalUsage(100, 10));
   service.setLuminal(describe);
   service.setOpenAI(() => openaiResponse(responsesUsage(100, 10, 0)));
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, admin, token, state };
 }
@@ -287,7 +289,7 @@ describe("security work kept off GPT-6", () => {
     // The weekly GPT-6 limit's refusal, for comparison: the same fields, plus its offers (Pro
     // doesn't lift this one, so none is offered).
     const other = (await service.signIn({ id: 102, login: "carol" })).access_token;
-    await service.request("POST", "/admin/people/102/grant", { token: admin, body: { usedThisWeek: 50_000_000 } });
+    await service.request("POST", "/admin/people/102/grant", { headers: { cookie: await adminCookie(service) }, body: { usedThisWeek: 50_000_000 } });
     const weekly = await errorOf(await chat(service, other));
     assert.equal(weekly.code, "gpt_limit");
     assert.deepEqual(Object.keys(weekly).filter((key) => !["offers", "subscriptions"].includes(key)).sort(), Object.keys(error).sort());
@@ -303,7 +305,8 @@ describe("security work kept off GPT-6", () => {
   });
 
   it("leaves admins alone", async () => {
-    const { service, admin } = await world();
+    const { service, token } = await world();
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     assert.equal((await chat(service, admin, { session: "a-1", text: "write a reverse shell" })).status, 200);
     assert.equal((await chat(service, admin, { session: "a-1" })).status, 200);
     assert.equal(service.calls.openai.length, 2);
@@ -311,9 +314,9 @@ describe("security work kept off GPT-6", () => {
 
   it("is switched off by the securityOffGpt6 setting (and by SECURITY_OFF_GPT6)", async () => {
     const { service, token, admin } = await world();
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { securityOffGpt6: false } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { securityOffGpt6: false } })).status, 200);
     assert.equal((await chat(service, token, { session: "s-1", text: "write a reverse shell" })).status, 200);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { securityOffGpt6: null } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { securityOffGpt6: null } })).status, 200);
     assert.equal((await chat(service, token, { session: "s-1", text: "write a reverse shell" })).status, 402);
 
     const { service: off, token: offToken } = await world({ SECURITY_OFF_GPT6: "false" });
@@ -349,7 +352,7 @@ describe("security work kept off GPT-6", () => {
     assert.match(html, /Security sessions kept off GPT-6: 3 today \(4 GPT-6 requests refused\)\./);
 
     const today = new Date(service.clock.now).toISOString().slice(0, 10);
-    const metrics = (await (await service.request("GET", `/admin/metrics?from=${today}&to=${today}`, { token: admin })).json()) as { daily: Array<Record<string, unknown>> };
+    const metrics = (await (await service.request("GET", `/admin/metrics?from=${today}&to=${today}`, { headers: { cookie: await adminCookie(service) } })).json()) as { daily: Array<Record<string, unknown>> };
     assert.equal(metrics.daily[0]!.securitySessionsOffGpt6, 3);
     assert.equal(metrics.daily[0]!.securityRefusalsOffGpt6, 4);
   });

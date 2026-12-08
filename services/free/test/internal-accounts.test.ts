@@ -4,6 +4,7 @@ import { ADMIN_ID, completion, createService, errorCode, luminalUsage, MODEL, ty
 import { PAID_VARS } from "./paid-fixtures.js";
 import { accountObjectName, API_KEY_PREFIX, isPaidAccountNumber, parseApiKey } from "../src/accounts.js";
 import { InternalAccountError } from "../src/internal-accounts.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * Internal service accounts (internal-accounts.ts): POST /admin/internal-accounts makes one, with
@@ -27,11 +28,12 @@ interface Made {
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", LUMINAL_API_KEY: "lum-test", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  await service.signIn({ id: ADMIN_ID, login: "owner" });
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
-const make = (service: Service, token: string, body: unknown) => service.request("POST", "/admin/internal-accounts", { token, body });
+const make = async (service: Service, token: string, body: unknown) => service.request("POST", "/admin/internal-accounts", token.startsWith("__Host-dl_admin=") ? { headers: { cookie: token }, body } : { token, body });
 
 async function internal(service: Service, admin: string): Promise<Made & { key: string }> {
   const response = await make(service, admin, { name: NAME });
@@ -53,7 +55,7 @@ describe("POST /admin/internal-accounts", () => {
   it("is for admins only, and needs a name", async () => {
     const { service, admin } = await world();
     const alice = (await service.signIn({ id: 100, login: "alice" })).access_token;
-    assert.equal((await make(service, alice, { name: NAME })).status, 403);
+    assert.equal((await make(service, alice, { name: NAME })).status, 401, "a person's token is never an admin one (ENG-410)");
     for (const body of [{}, { name: "" }, { name: "   " }, { name: "x".repeat(65) }, { name: "a\nb" }, { name: 7 }]) {
       const response = await make(service, admin, body);
       assert.equal(response.status, 400, JSON.stringify(body));
@@ -120,7 +122,7 @@ describe("an internal account's key", () => {
     assert.equal(v1.status, 200, await v1.clone().text());
     const messages = await anthropic(service, key);
     assert.equal(messages.status, 200, await messages.clone().text());
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeys: false } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { toolKeys: false } })).status, 200);
     assert.equal((await chat(service, key)).status, 200);
   });
 
@@ -174,14 +176,14 @@ describe("an internal account's key", () => {
 describe("an internal account's rate limit", () => {
   it("skips the per-key limit and has a higher per-account limit than a person's 60 a minute", async () => {
     const { service, admin } = await world();
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeyRequestsPerMinute: 2 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { toolKeyRequestsPerMinute: 2 } })).status, 200);
     const { key } = await internal(service, admin);
     for (let i = 0; i < 70; i++) assert.equal((await chat(service, key)).status, 200, `request ${i + 1}`);
   });
 
   it("an ordinary tool key is still held by toolKeyRequestsPerMinute", async () => {
     const { service, admin } = await world();
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeyRequestsPerMinute: 2 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { toolKeyRequestsPerMinute: 2 } })).status, 200);
     const alice = (await service.signIn({ id: 100, login: "alice" })).access_token;
     const made = await service.request("POST", "/v1/keys", { token: alice, body: { name: "zed", kind: "tool" } });
     assert.equal(made.status, 201, await made.clone().text());
@@ -200,7 +202,7 @@ describe("reset and delete refuse an internal account", () => {
       assert.equal((await chat(service, key)).status, 200);
       await service.settle();
       const stripeCalls = service.calls.stripe.length;
-      const response = await service.request("POST", `/admin/people/${account.githubId}/${action}`, { token: admin, body: { confirmLogin: account.login } });
+      const response = await service.request("POST", `/admin/people/${account.githubId}/${action}`, { headers: { cookie: await adminCookie(service) }, body: { confirmLogin: account.login } });
       assert.equal(response.status, 409);
       const body = (await response.json()) as { error: { code: string; message: string; accounts: number[] } };
       assert.equal(body.error.code, "internal_account");
@@ -228,7 +230,7 @@ describe("reset and delete refuse an internal account", () => {
     const { service, admin } = await world();
     await internal(service, admin);
     await service.signIn({ id: 100, login: "alice" });
-    const response = await service.request("POST", "/admin/people/100/delete", { token: admin, body: { confirmLogin: "alice" } });
+    const response = await service.request("POST", "/admin/people/100/delete", { headers: { cookie: await adminCookie(service) }, body: { confirmLogin: "alice" } });
     assert.equal(response.status, 200, await response.clone().text());
   });
 });

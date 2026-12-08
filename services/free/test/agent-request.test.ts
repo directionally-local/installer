@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, type Service } from "./harness.js";
 import { AGENT_REQUESTS_PER_DAY, AGENT_REQUEST_EMAILS_PER_DAY, parseAgentRequest } from "../src/agent-request.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /** POST /v1/agent-request (dl's "my coding agent isn't supported"), its owner email, and the admin list. */
 
@@ -21,13 +24,13 @@ const submit = (s: Service, body: unknown, options: { ip?: string; token?: strin
 
 async function open(): Promise<{ s: Service; admin: string }> {
   const s = await createService(VARS, { email: true });
-  const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(s);
   s.calls.emails.length = 0;
   return { s, admin };
 }
 
 async function list(s: Service, admin: string, path = "/admin/agent-requests"): Promise<{ total: number; requests: Array<Record<string, unknown>> }> {
-  const response = await s.request("GET", path, { token: admin });
+  const response = await s.request("GET", path, { headers: { cookie: await adminCookie(s) } });
   assert.equal(response.status, 200);
   return (await response.json()) as { total: number; requests: Array<Record<string, unknown>> };
 }
@@ -166,7 +169,7 @@ describe("POST /v1/agent-request", () => {
   it("is admins-only to list", async () => {
     const { s } = await open();
     const someone = (await s.signIn({ id: 4242, login: "someone" })).access_token;
-    assert.equal((await s.request("GET", "/admin/agent-requests", { token: someone })).status, 403);
+    assert.equal((await s.request("GET", "/admin/agent-requests", { token: someone })).status, 401, "ENG-410: a device-flow token is never an admin one");
     assert.equal((await s.request("GET", "/admin/agent-requests")).status, 401);
   });
 });

@@ -1,11 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, MODEL, NOW, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, MODEL, NOW, type Service } from "./harness.js";
 import { readFreeConfig, ConfigError } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { requestRefusalReason } from "../src/refusals.js";
 import { autopilotOnlyMessage, gpt6ServedTo, modelClients } from "../src/gpt6-clients.js";
 import { FREE_MODELS } from "../src/models.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * GPT-6 in Autopilot only (`gpt6Clients`, gpt6-clients.ts): another coding agent dl launches with
@@ -48,7 +51,7 @@ async function listed(service: Service, key: string): Promise<string[]> {
 }
 
 async function refusals(service: Service, admin: string): Promise<Record<string, number>> {
-  const response = await service.request("GET", "/admin/metrics", { token: admin });
+  const response = await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } });
   const body = (await response.json()) as { refusals: Array<{ day: string; reason: string; client: string; count: number }> };
   return Object.fromEntries(body.refusals.filter((row) => row.day === TODAY).map((row) => [`${row.reason}|${row.client}`, row.count]));
 }
@@ -123,13 +126,13 @@ describe("GPT-6 in Autopilot only (gpt6Clients)", () => {
     const { service, admin, token } = await world();
     const key = await mint(service, token, "pi");
     assert.equal((await chat(service, key, "gpt-6-luna")).status, 402);
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { gpt6Clients: "all" } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { gpt6Clients: "all" } });
     assert.equal(set.status, 200, await set.clone().text());
     assert.equal((await chat(service, key, "gpt-6-luna")).status, 200);
     const providers = (await (await service.request("GET", "/v1/providers")).json()) as { providers: Array<{ models: Array<{ id: string; clients: string[] }> }> };
     const luna = providers.providers.flatMap((provider) => provider.models).find((model) => model.id === "gpt-6-luna");
     assert.deepEqual(luna?.clients, ["autopilot", "opencode", "pi", "codex", "grok"]);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { gpt6Clients: "everyone" } })).status, 400);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { gpt6Clients: "everyone" } })).status, 400);
   });
 
   it("parses the setting and counts the refusal by its reason", () => {
