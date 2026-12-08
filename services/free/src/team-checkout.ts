@@ -15,7 +15,7 @@
 import { account, directory, mapLimited, readJson, runtime, webOrigin, type Ctx } from "./app.js";
 import { apiError, json } from "./errors.js";
 import { paidCaller, type PaidRoute } from "./paid-web.js";
-import { CHECKOUT_SESSION_ID, StripeError, createPlanCheckout, idOf, periodEnd, scheduleTierDowngrade, stripeRequest } from "./stripe.js";
+import { CHECKOUT_SESSION_ID, clearTierSchedule, StripeError, createPlanCheckout, idOf, periodEnd, scheduleTierDowngrade, stripeRequest } from "./stripe.js";
 import { TEAM_TIERS, isTeamTier, teamMrrUsd, teamTierName, type TeamRow, type TeamTier } from "./team-plans.js";
 
 /** The seats a team may have (ENG-189: no minimum, 1 to 100). */
@@ -279,12 +279,16 @@ async function webTeamTier(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const tier = body.tier;
   if (!isTeamTier(tier)) return apiError(400, "invalid_tier", "tier must be team, team_plus or team_max.");
-  const up = TEAM_TIERS.indexOf(tier) > TEAM_TIERS.indexOf(team.tier);
-  const down = TEAM_TIERS.indexOf(tier) < TEAM_TIERS.indexOf(team.tier);
+  // Compare against the tier the team will be on: a pending downgrade is what the renewal bills,
+  // so asking for the current tier again is an upgrade that releases that schedule.
+  const current = team.tierPending ?? team.tier;
+  const up = TEAM_TIERS.indexOf(tier) > TEAM_TIERS.indexOf(current);
+  const down = TEAM_TIERS.indexOf(tier) < TEAM_TIERS.indexOf(current);
   if (up) {
     const price = c.config.stripe.teamPrices?.[tier];
     if (!price) return apiError(503, "billing_unavailable", "Paying for a team isn't open yet. Try again soon.");
     try {
+      await clearTierSchedule(c.fetch, c.config.stripe.secretKey!, team.subscriptionId, `team-tier-release-${team.id}-${Math.floor(c.now() / 60_000)}`);
       await stripeRequest(
         c.fetch,
         c.config.stripe.secretKey!,
@@ -304,6 +308,7 @@ async function webTeamTier(c: Ctx): Promise<Response> {
     const price = c.config.stripe.teamPrices?.[tier];
     if (!price) return apiError(503, "billing_unavailable", "Paying for a team isn't open yet. Try again soon.");
     try {
+      await clearTierSchedule(c.fetch, c.config.stripe.secretKey!, team.subscriptionId, `team-downgrade-release-${team.id}-${Math.floor(c.now() / 60_000)}`);
       await scheduleTierDowngrade(c.fetch, {
         secretKey: c.config.stripe.secretKey!,
         subscriptionId: team.subscriptionId,

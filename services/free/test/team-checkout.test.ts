@@ -322,6 +322,74 @@ describe("team checkout (ENG-189 slice 4)", () => {
     assert.equal((await accountObject(service, account).planState(service.clock.now)).tier, "team_plus");
   });
 
+  it("a second downgrade releases the first schedule and ends on the newest tier", async () => {
+    const { service, stripe } = await world();
+    const owner = await emailSignIn(service, "owner@example.com");
+    const account = accountNumber(owner);
+    await buyTeam(service, stripe, owner.token, "team_max", 2);
+    const team = (await service.directory().teamOf(account))!;
+
+    const first = await web(service, owner.token, "POST", "/web/team/tier", { tier: "team_plus" });
+    assert.equal(first.status, 200, await first.clone().text());
+    const [firstScheduleId] = [...stripe.schedules.keys()];
+    assert.ok(firstScheduleId, "the first downgrade scheduled the lower price");
+
+    const second = await web(service, owner.token, "POST", "/web/team/tier", { tier: "team" });
+    assert.equal(second.status, 200, await second.clone().text());
+    assert.equal(stripe.schedules.get(firstScheduleId!)!.released, true, "the old schedule is released");
+    const newest = [...stripe.schedules.values()].reverse()[0]!;
+    assert.equal(stripe.schedules.size, 2);
+    assert.equal(newest.phases.length, 2, "one phase now, one at the renewal");
+    assert.equal(newest.phases[0]!.items[0]!.price, TEAM_PRICES.team_max);
+    assert.equal(newest.phases[1]!.items[0]!.price, TEAM_PRICES.team);
+    const view = ((await second.json()) as any).team;
+    assert.equal(view.tier, "team_max");
+    assert.equal(view.tierPending, "team");
+  });
+
+  it("a downgrade then an upgrade bills prorated now and releases the schedule", async () => {
+    const { service, stripe } = await world();
+    const owner = await emailSignIn(service, "owner@example.com");
+    const account = accountNumber(owner);
+    await buyTeam(service, stripe, owner.token, "team_max", 2);
+    const team = (await service.directory().teamOf(account))!;
+
+    const down = await web(service, owner.token, "POST", "/web/team/tier", { tier: "team_plus" });
+    assert.equal(down.status, 200, await down.clone().text());
+    const scheduleId = [...stripe.schedules.keys()][0]!;
+
+    const up = await web(service, owner.token, "POST", "/web/team/tier", { tier: "team_max" });
+    assert.equal(up.status, 200, await up.clone().text());
+    assert.equal(stripe.schedules.get(scheduleId)!.released, true, "the schedule is released before the price change");
+    const call = [...service.calls.stripe].reverse().find((entry) => entry.method === "POST" && entry.path === `/v1/subscriptions/${team.subscriptionId}`)!;
+    assert.equal(call.form.get("items[0][price]"), TEAM_PRICES.team_max);
+    assert.equal(call.form.get("proration_behavior"), "always_invoice");
+    const stored = (await service.directory().team(team.id))!.team;
+    assert.equal(stored.tier, "team_max");
+    assert.equal(stored.tierPending, null);
+  });
+
+  it("answers 502 and attempts no price change when Stripe refuses the schedule release", async () => {
+    const { service, stripe } = await world();
+    const owner = await emailSignIn(service, "owner@example.com");
+    const account = accountNumber(owner);
+    await buyTeam(service, stripe, owner.token, "team_max", 2);
+    const team = (await service.directory().teamOf(account))!;
+    const down = await web(service, owner.token, "POST", "/web/team/tier", { tier: "team_plus" });
+    assert.equal(down.status, 200, await down.clone().text());
+
+    const before = service.calls.stripe.filter((entry) => entry.method === "POST" && entry.path === `/v1/subscriptions/${team.subscriptionId}`).length;
+    stripe.failScheduleRelease = true;
+    const up = await web(service, owner.token, "POST", "/web/team/tier", { tier: "team_max" });
+    assert.equal(up.status, 502);
+    assert.equal((await errorOf(up)).code, "billing_error");
+    const after = service.directory().team(team.id);
+    assert.equal((await after)!.team.tier, "team_max");
+    assert.equal((await after)!.team.tierPending, "team_plus");
+    const writes = service.calls.stripe.filter((entry) => entry.method === "POST" && entry.path === `/v1/subscriptions/${team.subscriptionId}`).length;
+    assert.equal(writes, before, "the release failed before any price change was attempted");
+  });
+
   it("cancels at the period end, then a deleted subscription ends every seat and archives the team", async () => {
     const { service, stripe, admin } = await world();
     const owner = await emailSignIn(service, "owner@example.com");

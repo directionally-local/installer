@@ -81,6 +81,8 @@ export interface FakeSubscription {
   discounts: string[];
   /** The subscription item's quantity (a team's seats; 1 otherwise). */
   quantity: number;
+  /** The subscription schedule that manages this subscription, if any. */
+  schedule?: string;
 }
 
 /** A subscription schedule the fake keeps (a team tier downgrade, ENG-189 slice 4). */
@@ -129,6 +131,8 @@ export class FakeStripe {
   scheduleCalls: Array<{ id: string; form: URLSearchParams }> = [];
   /** Set to make creating a subscription schedule fail as a Stripe error (a 500). */
   failSchedule = false;
+  /** Set to make releasing a subscription schedule fail as a Stripe error (a 500). */
+  failScheduleRelease = false;
   /** Coupons Stripe knows, with their percent off (duration once); others are refused at Checkout as Stripe does. */
   coupons = new Map<string, number>([["dlnew-bf-2026", 50]]);
   #n = 0;
@@ -221,6 +225,10 @@ export class FakeStripe {
       const subscription = this.subscriptions.get(match[1]!);
       if (!subscription) return Response.json({ error: { message: "No such subscription" } }, { status: 404 });
       if (method === "POST") {
+        // Stripe refuses to change a subscription a schedule manages: the schedule owns its items.
+        if (subscription.schedule) {
+          return Response.json({ error: { message: "This subscription is managed by a subscription schedule. Use the subscription schedule to update it." } }, { status: 400 });
+        }
         if (this.declineNext && form.get("items[0][price]")) {
           this.declineNext = false;
           return Response.json({ error: { message: "Your card was declined.", code: "card_declined" } }, { status: 402 });
@@ -276,6 +284,9 @@ export class FakeStripe {
       if (this.failSchedule) return Response.json({ error: { type: "api_error", message: "An error occurred with our connection to Stripe." } }, { status: 500 });
       const subscription = this.subscriptions.get(form.get("from_subscription") ?? "");
       if (!subscription) return Response.json({ error: { message: "No such subscription" } }, { status: 404 });
+      if (subscription.schedule) {
+        return Response.json({ error: { message: "This subscription is already managed by a subscription schedule. Release the existing schedule before creating a new one." } }, { status: 400 });
+      }
       const id = `sub_sched_${String(++this.#n).padStart(12, "a")}`;
       const schedule: FakeSchedule = {
         id,
@@ -286,15 +297,19 @@ export class FakeStripe {
         released: false,
       };
       this.schedules.set(id, schedule);
+      subscription.schedule = id;
       this.scheduleCalls.push({ id, form });
       return Response.json(this.scheduleObject(schedule));
     }
     match = /^\/v1\/subscription_schedules\/(.+)\/release$/.exec(path);
     if (method === "POST" && match) {
+      if (this.failScheduleRelease) return Response.json({ error: { type: "api_error", message: "An error occurred with our connection to Stripe." } }, { status: 500 });
       const schedule = this.schedules.get(match[1]!);
       if (!schedule) return Response.json({ error: { message: "No such subscription schedule" } }, { status: 404 });
       schedule.released = true;
       schedule.status = "released";
+      const managed = this.subscriptions.get(schedule.subscription);
+      if (managed) managed.schedule = undefined;
       this.scheduleCalls.push({ id: schedule.id, form });
       return Response.json(this.scheduleObject(schedule));
     }
@@ -516,6 +531,7 @@ export class FakeStripe {
       current_period_end: subscription.current_period_end,
       trial_end: subscription.trial_end,
       discounts: subscription.discounts,
+      schedule: subscription.schedule ? { id: subscription.schedule } : null,
       items: { data: [{ id: subscription.item, quantity: subscription.quantity, price: this.priceObject(subscription.price), current_period_end: subscription.current_period_end }] },
     };
   }

@@ -505,9 +505,9 @@ export async function cancelSubscription(fetcher: Fetch, secretKey: string, subs
  *
  * The current item (price and quantity) is read from the subscription here, not passed in: it is
  * what Stripe bills now, and the schedule's phase 0 must match it. The phase 0 end is Stripe's own
- * `end_date`, never our stored period end; `periodEndSeconds` only picks the current phase when a
- * schedule already has more than one (a second downgrade), and such a schedule is released first
- * so the two phases below are the only ones.
+ * `end_date`, never our stored period end. The caller releases any schedule already attached first
+ * (clearTierSchedule), so this always starts a fresh one-phase schedule and the two phases below are
+ * the only ones.
  */
 export async function scheduleTierDowngrade(
   fetcher: Fetch,
@@ -519,16 +519,8 @@ export async function scheduleTierDowngrade(
   const currentQuantity = Number(item?.quantity);
   if (!currentPrice || !Number.isSafeInteger(currentQuantity) || currentQuantity <= 0) throw new StripeError("Stripe didn't return the subscription's item.", 502);
 
-  let schedule = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/subscription_schedules", { from_subscription: input.subscriptionId }, input.idempotencyKey);
-  let phases = Array.isArray(schedule.phases) ? (schedule.phases as Array<Record<string, any>>) : [];
-  if (phases.length > 1) {
-    // A schedule from an earlier downgrade: release it and start over, so this one has one phase.
-    const existing = typeof schedule.id === "string" ? schedule.id : undefined;
-    if (!existing) throw new StripeError("Stripe didn't return a subscription schedule.", 502);
-    await stripeRequest(fetcher, input.secretKey, "POST", `/v1/subscription_schedules/${encodeURIComponent(existing)}/release`, {}, `${input.idempotencyKey}-release`);
-    schedule = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/subscription_schedules", { from_subscription: input.subscriptionId }, `${input.idempotencyKey}-restart`);
-    phases = Array.isArray(schedule.phases) ? (schedule.phases as Array<Record<string, any>>) : [];
-  }
+  const schedule = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/subscription_schedules", { from_subscription: input.subscriptionId }, input.idempotencyKey);
+  const phases = Array.isArray(schedule.phases) ? (schedule.phases as Array<Record<string, any>>) : [];
   const scheduleId = typeof schedule.id === "string" ? schedule.id : undefined;
   if (!scheduleId) throw new StripeError("Stripe didn't return a subscription schedule.", 502);
   // The phase the subscription is in now: the one whose dates hold periodEndSeconds, else the first.
@@ -552,6 +544,26 @@ export async function scheduleTierDowngrade(
     `${input.idempotencyKey}-phases`,
   );
   return { scheduleId: typeof updated.id === "string" ? updated.id : scheduleId };
+}
+
+/**
+ * Releases the subscription schedule that manages a team subscription, if any (ENG-189 slice 4).
+ *
+ * A tier downgrade attaches a schedule, and Stripe then refuses both `from_subscription` and plain
+ * subscription updates while that schedule manages the subscription. Every self-serve tier change
+ * releases it first: the subscription keeps its current price and quantity, and the caller then
+ * schedules a fresh downgrade or changes the item's price. A subscription with no schedule is a no-op.
+ */
+export async function clearTierSchedule(
+  fetcher: Fetch,
+  secretKey: string,
+  subscriptionId: string,
+  idempotencyKey: string,
+): Promise<void> {
+  const subscription = await stripeRequest(fetcher, secretKey, "GET", `/v1/subscriptions/${encodeURIComponent(subscriptionId)}`);
+  const scheduleId = idOf(subscription.schedule);
+  if (!scheduleId) return;
+  await stripeRequest(fetcher, secretKey, "POST", `/v1/subscription_schedules/${encodeURIComponent(scheduleId)}/release`, {}, idempotencyKey);
 }
 
 /** The payment behind an invoice, for a refund: its PaymentIntent or charge, across API versions. */
