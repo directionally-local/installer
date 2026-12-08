@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.75.0](https://github.com/directionally-local/installer/compare/v0.74.0...v0.75.0) (2026-12-08)
+
+
+### Features
+
+* **admin:** include real tokens, requests and admin flag in metrics cacheByPerson ([#662](https://github.com/directionally-local/installer/issues/662)) ([dc6c32f](https://github.com/directionally-local/installer/commit/dc6c32f203f0fb85e995f2801d78c4d33acd6d4b))
+* **free:** add Autoloops as a DeepSeek V4.1 Flash upstream, off by default (ENG-364) ([#665](https://github.com/directionally-local/installer/issues/665)) ([1a20743](https://github.com/directionally-local/installer/commit/1a20743e228fecc5925e00bf96343b14915c7923))
+* **free:** an admin route for one account's plan meters (ENG-428) ([#685](https://github.com/directionally-local/installer/issues/685)) ([ab352b1](https://github.com/directionally-local/installer/commit/ab352b1a8b9a326a4eeae0e5df6c8dcfbc6b90b5))
+* **free:** read-only GET /admin/provider-report.json for per-provider weekly figures (ENG-382) ([#675](https://github.com/directionally-local/installer/issues/675)) ([8a3235f](https://github.com/directionally-local/installer/commit/8a3235fbb7a0ee3f76e61dd772571def1e8c65c3))
+* **free:** the DeepSeek top-up pack backend (ENG-366) ([#694](https://github.com/directionally-local/installer/issues/694)) ([3f00b3d](https://github.com/directionally-local/installer/commit/3f00b3dbe36015b797dd07f34df720edeaba9e2c))
+* **free:** the plan view also draws each model as the customer's page does (ENG-428) ([#686](https://github.com/directionally-local/installer/issues/686)) ([80b9446](https://github.com/directionally-local/installer/commit/80b94465f5f07852fbd07bea8c8edcc6bdc96e54))
+* **free:** the weekly budget draws at the rate of the model asked for (ENG-428) ([#690](https://github.com/directionally-local/installer/issues/690)) ([f2efb97](https://github.com/directionally-local/installer/commit/f2efb97856dde9c02a94886f93a33d4f0ca81830))
+* **status:** an admin can void a window of status rollups (ENG-386) ([#681](https://github.com/directionally-local/installer/issues/681)) ([9007816](https://github.com/directionally-local/installer/commit/9007816af81d2bb002cb1bd058cad4ed57b1057a))
+* **status:** per-minute per-model status probe and 90-day uptime rollups (ENG-386) ([#669](https://github.com/directionally-local/installer/issues/669)) ([f84f0b4](https://github.com/directionally-local/installer/commit/f84f0b41d470dac2a5cc7c89aa7ec860a44ae773))
+* **status:** the admin view names each row's latest probe error (ENG-386) ([#678](https://github.com/directionally-local/installer/issues/678)) ([017505f](https://github.com/directionally-local/installer/commit/017505f008eafd12b2d0b09fb6a5fb44e1e66db8))
+
+
+### Bug Fixes
+
+* **doctor:** render leftover setup once, with a single codex tail (ENG-267) ([#619](https://github.com/directionally-local/installer/issues/619)) ([004aac8](https://github.com/directionally-local/installer/commit/004aac8b672a753c4b7d773c4c2b571f2b91ca65))
+* **free:** 80% budget warning shows only the percentage used (ENG-334) ([#656](https://github.com/directionally-local/installer/issues/656)) ([da9b7ae](https://github.com/directionally-local/installer/commit/da9b7aeff37a6548d6256f4d5c220dfd1c658f66))
+* **free:** a cap-hit refusal names the model that hit its cap and what is still served (ENG-369) ([#664](https://github.com/directionally-local/installer/issues/664)) ([9e13f5b](https://github.com/directionally-local/installer/commit/9e13f5bf09205c995ad3fa75ac149cbef4468595))
+* **free:** a token grant is real tokens, stored as their counted room (ENG-436) ([#688](https://github.com/directionally-local/installer/issues/688)) ([3a94dd5](https://github.com/directionally-local/installer/commit/3a94dd5e8d1f3a27be2c6c828ac7d47775fadf4b))
+* **free:** allow upstream_timings.ok in the dashboard column allowlist (ENG-375) ([#668](https://github.com/directionally-local/installer/issues/668)) ([2b1727a](https://github.com/directionally-local/installer/commit/2b1727ab838e8610d4e40affa23fb0b6120a0957))
+* **free:** cut Luminal's first-byte wait to 12s, and measure its p99 (ENG-351) ([#659](https://github.com/directionally-local/installer/issues/659)) ([61fd28f](https://github.com/directionally-local/installer/commit/61fd28f011b8df159d72c9cc10a9f8f6fda3b68a))
+* **free:** default autoloops provider credit to zero (ENG-364) ([#672](https://github.com/directionally-local/installer/issues/672)) ([9803338](https://github.com/directionally-local/installer/commit/98033385cdc0d3befc170729d288b1120d323680))
+* **free:** export StatusObject from the Worker entry so the deploy bundles (ENG-386) ([#671](https://github.com/directionally-local/installer/issues/671)) ([459eeb0](https://github.com/directionally-local/installer/commit/459eeb00250b82647448ba824d1769387c2b5fe2))
+* **free:** include email/Google accounts in owner broadcasts (ENG-325) ([#667](https://github.com/directionally-local/installer/issues/667)) ([81037a1](https://github.com/directionally-local/installer/commit/81037a195e7c10a9ff17a0ce82372fbb4dcf4780))
+* **free:** name every upstream in slow-down alerts and report the real block (ENG-351) ([#660](https://github.com/directionally-local/installer/issues/660)) ([c23e312](https://github.com/directionally-local/installer/commit/c23e312c81f3963ee39a1033d46fce2ef4167df5))
+* **free:** order DeepSeek upstreams Open Relay -&gt; DeepInfra -&gt; Luminal (ENG-353) ([#666](https://github.com/directionally-local/installer/issues/666)) ([03c10bc](https://github.com/directionally-local/installer/commit/03c10bc66ed6fadc157292437637fcba88c8e11d))
+* **free:** reject non-boolean stream and bill unreadable replies (ENG-413) ([#692](https://github.com/directionally-local/installer/issues/692)) ([7619efd](https://github.com/directionally-local/installer/commit/7619efd03e92abe33ffd6b3adc6ae876265d7b2d))
+* **free:** the budget refusal explains the one shared budget (ENG-428) ([#689](https://github.com/directionally-local/installer/issues/689)) ([55c1df0](https://github.com/directionally-local/installer/commit/55c1df05768903d326193cf1a494b62157ea8d39))
+* **laptop:** pick dl's models in Codex ([#647](https://github.com/directionally-local/installer/issues/647)) ([1217322](https://github.com/directionally-local/installer/commit/12173228ab056d44be72bafb3f81898f0aa41e88))
+* **status:** a dead probe is visible, not silent (ENG-386) ([#676](https://github.com/directionally-local/installer/issues/676)) ([596b27a](https://github.com/directionally-local/installer/commit/596b27aff7561ab799acff60751f495bf10a24f3))
+* **status:** probe every upstream people get, name history rows, row for the Fast pilot (ENG-386) ([#674](https://github.com/directionally-local/installer/issues/674)) ([1962a20](https://github.com/directionally-local/installer/commit/1962a20d942e6d08ab3d33b222a8176f4ceb4f8e))
+* **status:** the probe alarm names the real error it saw (ENG-386) ([#677](https://github.com/directionally-local/installer/issues/677)) ([a488d1f](https://github.com/directionally-local/installer/commit/a488d1ff13aed6498ceae9050962bc325091394e))
+* **status:** the uptime views read the live routing, and history rows keep their names (ENG-386) ([#680](https://github.com/directionally-local/installer/issues/680)) ([c1bdd38](https://github.com/directionally-local/installer/commit/c1bdd3814cb279a5754e4d7f7e55682f4567b376))
+* **windows:** keep the window open and log failures on Windows 10 (ENG-403) ([#683](https://github.com/directionally-local/installer/issues/683)) ([cd6d28b](https://github.com/directionally-local/installer/commit/cd6d28b239e92e2a71a1d80bc9859320dc9c3d26))
+* **windows:** make the one-liner work on a Restricted policy and without Node (ENG-370) ([#663](https://github.com/directionally-local/installer/issues/663)) ([71e2ce8](https://github.com/directionally-local/installer/commit/71e2ce8d88b158a9ad78d69192d38f9f82a83563))
+* **zed:** hand Autopilot the dl key, so the editor picker lists the plan's models (ENG-320) ([#650](https://github.com/directionally-local/installer/issues/650)) ([34da202](https://github.com/directionally-local/installer/commit/34da2027e7a410dacf31088bf001dffdfb1d65a4))
+
 ## [0.74.0](https://github.com/directionally-local/installer/compare/v0.73.0...v0.74.0) (2026-12-06)
 
 
