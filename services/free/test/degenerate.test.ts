@@ -185,7 +185,7 @@ describe("degenerate output: the service", () => {
   it("bills a cut stream the usage it reported", async () => {
     const { service, token } = await member(FIRST);
     const chunks = [
-      ...Array.from({ length: 30 }, (_, index) => ({ choices: [{ index: 0, delta: { reasoning_content: `Step ${index}: read the next file. ` } }] })),
+      ...Array.from({ length: 30 }, (_, index) => ({ choices: [{ index: 0, delta: { content: `Step ${index}: read the next file. ` } }] })),
       { choices: [], usage: openRelayUsage(1_000, 500) },
       ...Array.from({ length: 2_000 }, () => ({ choices: [{ index: 0, delta: { reasoning_content: JUNK } }] })),
     ];
