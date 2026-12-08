@@ -12,7 +12,7 @@
  * CACHING_LABEL; what is enforced is counted tokens.
  */
 
-import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type PaidPlan, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudget, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
 
 /** The rate helpers live in plans.ts; re-exported so every copy surface imports them from here. */
 export { rateDisplay, rateText } from "./plans.js";
@@ -82,16 +82,17 @@ export function budgetWarning(
   config: PlanSettingsConfig & { cachedTokenWeight: number },
   drawn?: number,
   warnShare = 0.8,
+  extra?: PlanExtra,
 ): { text: string; values: { plan: PlanId; share: string; allowances: string } } | undefined {
   if (isFastPlan(plan)) return undefined;
-  const budget = planBudgetRealTokens(plan, config);
-  const limit = countedLimit(budget, config.cachedTokenWeight);
+  const budget = planBudget(plan, config, extra);
+  const limit = budget.countedUnits;
   const used = planBudgetUsed(plan, counted, config, drawn);
   if (limit <= 0 || used < limit * warnShare || used >= limit) return undefined;
   const share = String(Math.min(99, Math.max(Math.floor(warnShare * 100), Math.floor((used / limit) * 100))));
   return {
-    text: `Weekly budget: ${share}% used. ${planAllowanceText(plan, config)}. Resets Mon 00:00 UTC.`,
-    values: { plan, share, allowances: planAllowanceText(plan, config) },
+    text: `Weekly budget: ${share}% used. ${planAllowanceText(plan, config, extra)}. Resets Mon 00:00 UTC.`,
+    values: { plan, share, allowances: planAllowanceText(plan, config, extra) },
   };
 }
 
@@ -191,8 +192,8 @@ export function rateName(model: string): string {
  * GLM a week, plus 1.5M Kimi on top": the budget models in plan order, then the models outside
  * the budget (Kimi K3.1, ENG-310) on top.
  */
-export function planAllowanceText(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): string {
-  const limits = planLimits(plan, config);
+export function planAllowanceText(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): string {
+  const limits = planLimits(plan, config, extra);
   const menu = limits.filter((limit) => inBudget(limit.model)).map((limit) => `${allowanceTokens(limit.realTokens)} ${rateName(limit.model)}`).join(", or ");
   const own = limits.filter((limit) => !inBudget(limit.model)).map((limit) => `, plus ${allowanceTokens(limit.realTokens)} ${rateName(limit.model)} on top`).join("");
   return `${menu} a week${own}`;

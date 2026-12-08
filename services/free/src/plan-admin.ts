@@ -25,18 +25,18 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
   // account is on per-model caps instead of the shared budget until its moment).
   const until = config.planStackedUntil[String(githubId)];
   const stacked = until !== undefined && now < until;
-  const state = await accountObject.planState(now, PLAN_METER_MODELS);
+  const state = await accountObject.planState(now, PLAN_METER_MODELS, config);
   const meters = await accountObject.meters(now);
   const counted = state.counted;
   const plan = state.tier === "none" ? null : state.tier;
   const budgetOn = plan !== null && config.planBudgetOn !== false && !isFastPlan(plan) && !stacked;
-  const budget = plan === null || isFastPlan(plan) ? null : planBudget(plan, config);
+  const budget = plan === null || isFastPlan(plan) ? null : planBudget(plan, config, state.extra);
   const budgetUsed = plan === null ? 0 : planBudgetUsed(plan, counted, config, state.budgetDrawnUnits ?? undefined);
   const deepseek = modelById(DEEPSEEK_MODEL)!;
   const routed = plan === null || stacked
     ? null
     : await planRoute({ plan, state, requested: deepseek, agent: undefined, config, deepseekAvailable: modelAvailable(deepseek, config, gate), gate, grantBonus: (projection) => directory(c).gpt6BonusGrant(githubId, projection), now });
-  const limit = plan === null ? undefined : planLimits(plan, config).find((entry) => entry.model === DEEPSEEK_MODEL);
+  const limit = plan === null ? undefined : planLimits(plan, config, state.extra).find((entry) => entry.model === DEEPSEEK_MODEL);
   const reservation = limit === undefined
     ? null
     : {
@@ -45,7 +45,7 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
         countedLimit: limit.countedTokens,
         usedShare: limit.countedTokens > 0 ? Math.min(1, (counted[DEEPSEEK_MODEL] ?? 0) / limit.countedTokens) : null,
         // The meter the request path hands the reservation, budget included (or not).
-        meter: tokenMeter({ model: limit.model, name: limit.name, counted: counted[DEEPSEEK_MODEL] ?? 0, limit: limit.countedTokens, realLimit: limit.realTokens }, config.cachedTokenWeight, budgetOn ? planBudgetMeter(plan!, config) : undefined),
+        meter: tokenMeter({ model: limit.model, name: limit.name, counted: counted[DEEPSEEK_MODEL] ?? 0, limit: limit.countedTokens, realLimit: limit.realTokens }, config.cachedTokenWeight, budgetOn ? planBudgetMeter(plan!, config, state.extra) : undefined),
       };
   return json({
     githubId,
@@ -61,7 +61,7 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
       usedReal: budgetUsed / countedFactor(config.cachedTokenWeight),
       rates: budget.rates,
     },
-    models: plan === null ? [] : planLimits(plan, config).map((entry) => {
+    models: plan === null ? [] : planLimits(plan, config, state.extra).map((entry) => {
       const row = meters.models.find((meter) => meter.model === entry.model);
       const used = Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
       return {

@@ -164,6 +164,8 @@ export function pruneMeters(sql: MeterSql, now: number): void {
   sql.exec("DELETE FROM tool_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM budget_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM bonus_usage WHERE week_start < ?", weekCutoff);
+  // The week's pro-rata upgrade extra (ENG-416) is week-scoped too: old weeks are dropped.
+  sql.exec("DELETE FROM plan_extra WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM plan_notices WHERE week_start < ?", weekStart(now));
 }
 

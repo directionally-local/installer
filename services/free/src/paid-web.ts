@@ -73,6 +73,7 @@ import { DEFAULT_CLAIM_GRANT_MS } from "./personal-notice.js";
 
 const HOUR_MS = 3_600_000;
 import { METER_KEEP_DAYS } from "./plan-meter.js";
+import { planExtraView } from "./plan-usage.js";
 
 /** A dl.new web session lives this long (the old GitHub one: an hour). */
 export const PAID_WEB_SESSION_TTL_S = 7 * 86_400;
@@ -1235,6 +1236,9 @@ async function accountView(c: Ctx, accountNumber: number) {
     // The extra tokens still spendable past the week (admin grants and DeepSeek packs), in real
     // tokens, with the earliest expiry; null when there are none. No ids or per-row data.
     extraTokens,
+    // This week's pro-rata upgrade extra (ENG-416), or null: the bigger plan's share unlocked by
+    // an upgrade within the billing period, in real tokens.
+    planExtra: planExtraView(bars.state.extra),
     // The person's current personal notice (personal-notice.ts, ENG-97), or null: its text and
     // grant, for the usage card's claim button (the claim URL itself is never in an answer).
     notice: noticeRow ? { text: noticeRow.text, expiresAt: new Date(noticeRow.expires_at).toISOString(), grantTokens: noticeRow.grant_tokens } : null,
@@ -1446,7 +1450,7 @@ async function billingUpgrade(c: Ctx): Promise<Response> {
       { items: [{ id: itemId, price }], proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", metadata: { plan: body.plan } },
       `upgrade-${billing.subscriptionId}-${body.plan}-${Math.floor(c.now() / 60_000)}`,
     );
-    await person.setTier(body.plan);
+    await person.setTier(body.plan, c.now());
     const due = typeof updated.latest_invoice === "object" && updated.latest_invoice !== null && typeof updated.latest_invoice.amount_paid === "number" ? updated.latest_invoice.amount_paid / 100 : null;
     return json({ plan: body.plan, status: "upgraded", amountDueUsd: due });
   } catch (error) {
@@ -1510,12 +1514,13 @@ function withdrawalFrom(row: PaidCheckoutRow | undefined): number | null {
  * A free trial's tokens are left out, as the plan meter leaves them out (plan-meter.ts).
  */
 async function limitsReached(c: Ctx, accountNumber: number, plan: PlanId, config: PlanSettingsConfig & { cachedTokenWeight: number }): Promise<string[]> {
-  const meters = await account(c, accountNumber).meters(c.now());
+  const person = account(c, accountNumber);
+  const [meters, state] = await Promise.all([person.meters(c.now()), person.planState(c.now(), [], config)]);
   const planCounted = (model: string) => {
     const row = meters.models.find((entry) => entry.model === model);
     return Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
   };
-  return planLimits(plan, config)
+  return planLimits(plan, config, state.extra)
     .filter((limit) => limit.countedTokens > 0 && planCounted(limit.model) >= limit.countedTokens)
     .map((limit) => limit.name);
 }

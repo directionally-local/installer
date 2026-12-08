@@ -41,7 +41,8 @@ import {
   type TrialKind,
   type TrialMeter,
 } from "./trials.js";
-import { budgetRate, isPaidPlan, PLAN_CACHED_SHARE, type PlanTier } from "./plans.js";
+import { budgetRate, isPaidPlan, PLAN_CACHED_SHARE, type PlanExtra, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 
 /**
@@ -305,6 +306,11 @@ export interface PlanState {
    * per-model meters as before.
    */
   budgetDrawnUnits?: number;
+  /**
+   * This week's pro-rata upgrade extra (ENG-416), or undefined: the share of a bigger plan's extra
+   * allowance an upgrade within the billing period unlocked for the rest of the week.
+   */
+  extra?: PlanExtra;
 }
 
 export type ReserveResult =
@@ -524,6 +530,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     ctx.blockConcurrencyWhile(async () => {
       for (const statement of SCHEMA) this.ctx.storage.sql.exec(statement);
       for (const statement of METER_SCHEMA) this.ctx.storage.sql.exec(statement);
+      // The week's pro-rata upgrade extra (ENG-416): one row per week, reset with the plan budget.
+      for (const statement of PLAN_EXTRA_SCHEMA) this.ctx.storage.sql.exec(statement);
       migrateMeters(this.ctx.storage.sql);
       // Weeks recorded before budget_usage shipped read as planBudgetUsed computed them (ENG-428).
       backfillBudgetUsage(this.ctx.storage.sql);
@@ -806,8 +814,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
    * `setPlanTier` stored, else Starter (dl Pro from before the three plans, open question 4);
    * "none" when not paying. The fallback setting is meta `plan_fallback` (`settings()`).
    * The first call that sees the account paying records when (the bonus's wait counts from it).
+   * `config` (the live plan settings) lets the week's pro-rata upgrade extra (ENG-416) be
+   * computed; without it the state carries no extra (the tier alone is enough for callers that
+   * only need the plan).
    */
-  async planState(now: number, models: readonly string[] = []): Promise<PlanState> {
+  async planState(now: number, models: readonly string[] = [], config?: PlanSettingsConfig & { cachedTokenWeight: number }): Promise<PlanState> {
     const sql = this.ctx.storage.sql;
     this.#current(now);
     const paying = this.#row() !== undefined && this.#plan(now) === "pro";
@@ -823,7 +834,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const counted: Record<string, number> = {};
     for (const model of models) counted[model] = countedThisWeek(sql, model, now);
-    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now) };
+    const extra = config !== undefined && tier !== "none" ? planExtraFor(readPlanExtra(sql, now), tier, config) : undefined;
+    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now), ...(extra ? { extra } : {}) };
   }
 
   /**
@@ -1263,9 +1275,19 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return billing.tier !== null && this.#plan(now) === "pro" ? billing.tier : null;
   }
 
-  /** The plan's tier, set at once after an upgrade (the webhook that follows confirms it). */
-  async setTier(tier: PlanId): Promise<void> {
+  /**
+   * The plan's tier, set at once after an upgrade (the webhook that follows confirms it). The
+   * upgrade is recorded here too, so the week's pro-rata extra (ENG-416) is in place before the
+   * webhook arrives; the webhook's own record is idempotent.
+   */
+  async setTier(tier: PlanId, now: number): Promise<void> {
+    const current = this.#billing();
+    const wasPaying = current.proState === "active" || current.proState === "past_due";
+    const from = tierOf(wasPaying, current.tier ?? readMeta(this.ctx.storage.sql, META.tier));
     this.ctx.storage.sql.exec("INSERT INTO billing (k, tier) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET tier = excluded.tier", tier);
+    if (wasPaying && from !== tier) {
+      recordPlanUpgrade(this.ctx.storage.sql, { from, to: tier, now, periodEnd: current.periodEnd });
+    }
   }
 
   /** The subscription's first paid invoice, once: it starts the refund window. */
@@ -1329,6 +1351,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const current = this.#billing();
     if (input.eventAt < current.stateAt) return false;
     if (current.subscriptionId && current.subscriptionId !== input.subscriptionId && input.state !== "active" && current.proState === "active") return false;
+    // The plan before this event, for the week's pro-rata upgrade extra (ENG-416): a subscription
+    // that wasn't paying before is a new plan, not an upgrade, and gets the whole allowance. The
+    // tier may live in meta (setPlanTier) before the first webhook writes billing's.
+    const wasPaying = current.proState === "active" || current.proState === "past_due";
+    const from = tierOf(wasPaying, current.tier ?? readMeta(this.ctx.storage.sql, META.tier));
     this.ctx.storage.sql.exec(
       `INSERT INTO billing (k, customer_id, subscription_id, pro_state, period_end, cancel_at_period_end, state_at) VALUES (1, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(k) DO UPDATE SET customer_id = COALESCE(excluded.customer_id, customer_id), subscription_id = excluded.subscription_id,
@@ -1341,7 +1368,15 @@ export class AccountObject extends DurableObject<AccountEnv> {
       (input.cancelAtPeriodEnd ?? (current.subscriptionId === input.subscriptionId && current.cancelAtPeriodEnd)) ? 1 : 0,
       input.eventAt,
     );
-    if (input.tier !== undefined) this.ctx.storage.sql.exec("UPDATE billing SET tier = ? WHERE k = 1", input.tier);
+    if (input.tier !== undefined) {
+      this.ctx.storage.sql.exec("UPDATE billing SET tier = ? WHERE k = 1", input.tier);
+      // An upgrade within the billing period unlocks only its pro-rated share of the bigger
+      // plan's extra allowance for the rest of the week (ENG-416). The event's own time orders
+      // the week, so a delayed webhook still lands in the week it happened.
+      if (input.state === "active" && wasPaying && from !== undefined && from !== input.tier) {
+        recordPlanUpgrade(this.ctx.storage.sql, { from, to: input.tier, now: input.eventAt * 1000, periodEnd: input.periodEnd ?? current.periodEnd });
+      }
+    }
     if (input.paymentFailed !== undefined) this.ctx.storage.sql.exec("UPDATE billing SET payment_failed = ? WHERE k = 1", input.paymentFailed ? 1 : 0);
     if (input.trial !== undefined) this.ctx.storage.sql.exec("UPDATE billing SET trialing = ?, trial_end = ? WHERE k = 1", input.trial.trialing ? 1 : 0, input.trial.trialing ? input.trial.trialEnd : null);
     return true;
