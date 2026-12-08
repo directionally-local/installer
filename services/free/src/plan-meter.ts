@@ -270,6 +270,12 @@ export const META = {
   fallback: "plan_fallback",
   /** When the account started dl.new's Free plan (Unix ms; free-plan.ts). */
   freePlan: "free_plan_since",
+  /** The team the account holds a seat on (ENG-189); set by hand, never by billing. */
+  teamId: "team_id",
+  /** The team tier the seat is on (ENG-189): "team", "team_plus" or "team_max". */
+  teamTier: "team_tier",
+  /** When the seat ends (Unix ms; ENG-189): the tier holds until then, then the account is on Free. */
+  teamUntil: "team_until",
 } as const;
 
 export function readMeta(sql: MeterSql, key: string): string | undefined {

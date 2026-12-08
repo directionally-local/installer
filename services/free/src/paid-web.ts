@@ -1252,7 +1252,7 @@ async function accountView(c: Ctx, accountNumber: number) {
     // grant, for the usage card's claim button (the claim URL itself is never in an answer).
     notice: noticeRow ? { text: noticeRow.text, expiresAt: new Date(noticeRow.expires_at).toISOString(), grantTokens: noticeRow.grant_tokens } : null,
     // Upgrades stay on the account's own line (standard or Fast); no plan at all shows every plan.
-    upgrade: (tier === null ? PLAN_IDS.filter((id) => isPlanOnSale(id)) : plansAfter(tier)).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd })),
+    upgrade: (tier === null ? PLAN_IDS.filter((id) => isPlanOnSale(id)) : (plansAfter(tier) as readonly PlanId[])).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd })),
   };
 }
 

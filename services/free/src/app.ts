@@ -123,12 +123,13 @@ import { failedStream, responseAsStream, responseId, responsesError, streamFailu
 import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
 import { adminPersonPlan } from "./plan-admin.js";
+import { adminTeams } from "./team-admin.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { packById, packCounted, packEligibility, packFromSession, packRefusalMessage } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { budgetAsker, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
+import { budgetAsker, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -3968,7 +3969,7 @@ async function planModels(c: Ctx, config: FreeConfig, githubId: number, isAdmin:
   // The Free plan serves DeepSeek V4.1 Flash only (a request for another model is served by
   // DeepSeek with a notice, ENG-287): list only what it serves, as Kimi always is for them.
   if (state.tier === "none" && state.freePlan === true && config.freePlan === "on") return listed.filter((model) => model.id === DEEPSEEK_MODEL);
-  if (state.tier === "none" || !isPaidPlan(state.tier)) return listed;
+  if (state.tier === "none" || !isPlan(state.tier)) return listed;
   const tier = state.tier;
   return listed.filter((model) => planLimitFor(tier, model.id, config) !== undefined);
 }
@@ -6767,6 +6768,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   const { config, paused } = await runtime(c);
   const limits = limitsFor(config);
   const actor = { githubId: identity.githubId, login: identity.login, now };
+  // Team plans (ENG-189): the team object and the manual set-up path in /admin.
+  if (rest === "teams" || rest.startsWith("teams/")) return adminTeams(c, rest === "teams" ? "" : rest.slice("teams/".length), method, actor, config);
   // dl.new's paid plans: unclaimed payments, refunds (paid-web.ts).
   if (rest.startsWith("paid/")) return paidAdmin(c, rest.slice("paid/".length), method);
   // Personal in-tool notices with a claim page (personal-notice.ts, ENG-97).

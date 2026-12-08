@@ -20,6 +20,9 @@
 
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
 import type { Prices } from "./config.js";
+import { TEAM_TIERS, TEAM_TIER_DEFAULTS, isTeamTier, teamTierName, type TeamTier, type TeamTiersConfig } from "./team-plans.js";
+/** The team tier guard and type are re-exported here so callers read plans from one module (ENG-189). */
+export { isTeamTier, type TeamTier } from "./team-plans.js";
 
 /** The standard plans. */
 export const STANDARD_PLANS = ["starter", "plus", "max"] as const;
@@ -39,11 +42,18 @@ export const PAID_PLANS = [...STANDARD_PLANS, ...FAST_PLANS] as const;
 export type PaidPlan = (typeof PAID_PLANS)[number];
 export type StandardPlan = (typeof STANDARD_PLANS)[number];
 export type FastPlan = (typeof FAST_PLANS)[number];
-/** An account's plan: one of the paid plans, or "none" (not paying). */
-export type PlanTier = PaidPlan | "none";
+/** A plan with a weekly allowance: a billed plan, or one of the per-seat team tiers (ENG-189). */
+export type Plan = PaidPlan | TeamTier;
+/** An account's plan: one of the plans, or "none" (not paying). */
+export type PlanTier = Plan | "none";
 
 export function isPaidPlan(value: unknown): value is PaidPlan {
   return typeof value === "string" && (PAID_PLANS as readonly string[]).includes(value);
+}
+
+/** Whether a value names a plan with a weekly allowance: a paid plan or a team tier (ENG-189). */
+export function isPlan(value: unknown): value is Plan {
+  return isPaidPlan(value) || isTeamTier(value);
 }
 
 export function isFastPlan(value: unknown): value is FastPlan {
@@ -110,6 +120,13 @@ export type PlanSettingsConfig = {
 };
 
 /**
+ * The config every plan function that can now see a team tier reads (ENG-189): the plan settings,
+ * the live cached-token weight, and the team tiers. `teamTiers` is optional so pure unit tests
+ * that pass PLAN_DEFAULTS and a weight still typecheck; when absent the defaults are used.
+ */
+export type PlanLimitsConfig = PlanSettingsConfig & { cachedTokenWeight: number; teamTiers?: TeamTiersConfig };
+
+/**
  * The owner's numbers (25 Nov 2026), real tokens a week at the plan mix. A standard plan's ONE
  * weekly budget is its own planBudget setting (ENG-334, planBudget): DeepSeek, Hy4 and GLM draw
  * from it at their rates (BUDGET_MODELS), and each model's own cap stays as a safety net. Kimi
@@ -173,7 +190,7 @@ export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>
 };
 
 /** The models of each plan, in the order they're shown (the default model first). */
-const PLAN_MODELS: Readonly<Record<PaidPlan, readonly PlanModelKey[]>> = {
+const PLAN_MODELS: Readonly<Record<Plan, readonly PlanModelKey[]>> = {
   // ENG-287: every standard plan now carries the two launch models, each on its own cap.
   starter: ["deepseek", "hy4", "glm"],
   plus: ["deepseek", "kimi", "hy4", "glm"],
@@ -183,6 +200,10 @@ const PLAN_MODELS: Readonly<Record<PaidPlan, readonly PlanModelKey[]>> = {
   fast60: ["deepseek"],
   fast129: ["deepseek"],
   fast500: ["deepseek"],
+  // The team tiers carry the same four models as Plus and Max (ENG-189), DeepSeek first.
+  team: ["deepseek", "kimi", "hy4", "glm"],
+  team_plus: ["deepseek", "kimi", "hy4", "glm"],
+  team_max: ["deepseek", "kimi", "hy4", "glm"],
 };
 
 /** One model's weekly limit on a plan. */
@@ -219,8 +240,34 @@ export interface PlanExtra {
   modelRealTokens: Readonly<Record<string, number>>;
 }
 
+/**
+ * A team tier's per-model weekly limits (ENG-189): its own per-seat numbers, with Hy4 and GLM
+ * derived from the DeepSeek budget at the Standard plans' rates (Hy4 = budget / (2/3), GLM =
+ * budget / (10/3)), exactly as planBudget.plus gives 450M Hy4 and 90M GLM. Kimi is its own weekly
+ * allowance on top (ENG-310). A model set to 0 tokens is left out.
+ */
+export function teamPlanLimits(plan: TeamTier, config: PlanLimitsConfig): PlanModelLimit[] {
+  const tier = (config.teamTiers ?? TEAM_TIER_DEFAULTS)[plan];
+  const real: Readonly<Record<PlanModelKey, number>> = {
+    deepseek: tier.realDeepseekTokens,
+    kimi: tier.realKimiTokens,
+    hy4: Math.round(tier.realDeepseekTokens / PLAN_MODEL_RATES.hy4),
+    glm: Math.round(tier.realDeepseekTokens / PLAN_MODEL_RATES.glm),
+  };
+  return PLAN_MODELS[plan]
+    .map((key) => {
+      const model = modelById(PLAN_MODEL_KEYS[key])!;
+      const realTokens = real[key];
+      return { model: model.id, name: displayName(model), realTokens, countedTokens: countedLimit(realTokens, config.cachedTokenWeight) };
+    })
+    .filter((limit) => limit.realTokens > 0);
+}
+
 /** A plan's models and their limits, the default model first. A model set to 0 tokens is left out. */
-export function planLimits(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): PlanModelLimit[] {
+export function planLimits(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit[] {
+  // A team tier's allowance is its own per-seat numbers (ENG-189). A team tier change applies
+  // immediately, so there is no pro-rata extra to add: `extra` is ignored.
+  if (isTeamTier(plan)) return teamPlanLimits(plan, config);
   return PLAN_MODELS[plan]
     .map((key) => {
       const model = modelById(PLAN_MODEL_KEYS[key])!;
@@ -234,7 +281,7 @@ export function planLimits(plan: PaidPlan, config: PlanSettingsConfig & { cached
 }
 
 /** One model's limit on a plan, or undefined when the plan doesn't include it. */
-export function planLimitFor(plan: PaidPlan, modelId: string, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): PlanModelLimit | undefined {
+export function planLimitFor(plan: Plan, modelId: string, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit | undefined {
   return planLimits(plan, config, extra).find((limit) => limit.model === modelId);
 }
 
@@ -311,13 +358,16 @@ export function budgetAsker(askedModelId: string, servedModelId: string): string
  * DeepSeek, Hy4 and GLM spend from. A Fast plan has no budget setting: its DeepSeek allowance is
  * its whole weekly cap.
  */
-export function planBudgetRealTokens(plan: PaidPlan, config: PlanSettingsConfig): number {
+export function planBudgetRealTokens(plan: Plan, config: PlanLimitsConfig): number {
+  // A team tier's shared weekly budget is its real DeepSeek allowance (ENG-189); Kimi is its own
+  // allowance on top (ENG-310).
+  if (isTeamTier(plan)) return (config.teamTiers ?? TEAM_TIER_DEFAULTS)[plan].realDeepseekTokens;
   if (isFastPlan(plan)) return config[`planTokens.${plan}.deepseek` as keyof PlanSettingsConfig];
   return config[`planBudget.${plan}` as keyof PlanSettingsConfig];
 }
 
 /** A plan's weekly budget in budget units (counted, what is enforced) and the rates that spend it (budget models only). */
-export function planBudget(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } {
+export function planBudget(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } {
   // With an upgrade extra, the week's budget is the base plan's plus the pro-rated share of the
   // difference, never the target plan's whole budget (ENG-416).
   const realUnits = extra === undefined ? planBudgetRealTokens(plan, config) : extra.baseBudgetRealTokens + extra.budgetRealTokens;
@@ -330,7 +380,7 @@ export function planBudget(plan: PaidPlan, config: PlanSettingsConfig & { cached
  * per model at their rates (a week from before budget_usage shipped, or one with no draw yet).
  * Kimi never counts (ENG-310).
  */
-export function planBudgetUsed(plan: PaidPlan, counted: Readonly<Record<string, number>>, config: PlanSettingsConfig & { cachedTokenWeight: number }, drawn?: number): number {
+export function planBudgetUsed(plan: Plan, counted: Readonly<Record<string, number>>, config: PlanLimitsConfig, drawn?: number): number {
   if (drawn !== undefined) return drawn / BUDGET_UNITS;
   return BUDGET_MODELS.reduce((total, key) => total + (counted[PLAN_MODEL_KEYS[key]] ?? 0) * PLAN_MODEL_RATES[key], 0);
 }
@@ -340,7 +390,7 @@ export function planBudgetUsed(plan: PaidPlan, counted: Readonly<Record<string, 
  * and the rate each budget model on the plan spends (never Kimi, ENG-310). The per-model meters
  * stay as the safety net.
  */
-export function planBudgetMeter(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): { units: number; rates: Readonly<Record<string, number>> } {
+export function planBudgetMeter(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): { units: number; rates: Readonly<Record<string, number>> } {
   return {
     units: planBudget(plan, config, extra).countedUnits,
     rates: Object.fromEntries(PLAN_MODELS[plan].filter(isBudgetModelKey).map((key) => [PLAN_MODEL_KEYS[key], PLAN_MODEL_RATES[key]])),
@@ -348,12 +398,12 @@ export function planBudgetMeter(plan: PaidPlan, config: PlanSettingsConfig & { c
 }
 
 /** A plan's budget models and their rates, for model cards and the calculator ("DeepSeek 1x, Hy4 0.667x, GLM 3.33x"). Kimi is left out (ENG-310). */
-export function planModelRates(plan: PaidPlan): Array<{ model: string; rate: number }> {
+export function planModelRates(plan: Plan): Array<{ model: string; rate: number }> {
   return PLAN_MODELS[plan].filter(isBudgetModelKey).map((key) => ({ model: PLAN_MODEL_KEYS[key], rate: PLAN_MODEL_RATES[key] }));
 }
 
 /** The model a plan serves when a client names none of its models (Claude Code's own names): DeepSeek on every plan. */
-export function planDefaultModel(_plan: PaidPlan): string {
+export function planDefaultModel(_plan: Plan): string {
   return DEEPSEEK_MODEL;
 }
 
@@ -363,7 +413,7 @@ export function planDefaultModel(_plan: PaidPlan): string {
  * standard account is never told to upgrade to a Fast plan, and a Fast account only ever sees
  * the bigger Fast plans.
  */
-export function upgradeFor(plan: PaidPlan, modelId: string, config: PlanSettingsConfig & { cachedTokenWeight: number }): { plan: PaidPlan; limit: PlanModelLimit } | undefined {
+export function upgradeFor(plan: Plan, modelId: string, config: PlanLimitsConfig): { plan: Plan; limit: PlanModelLimit } | undefined {
   const mine = planLimitFor(plan, modelId, config)?.realTokens ?? 0;
   for (const next of upgradesAfter(plan)) {
     const limit = planLimitFor(next, modelId, config);
@@ -372,14 +422,18 @@ export function upgradeFor(plan: PaidPlan, modelId: string, config: PlanSettings
   return undefined;
 }
 
-/** The plans above `plan` on its own line (standard or Fast), in ascending order. */
-function upgradesAfter(plan: PaidPlan): readonly PaidPlan[] {
-  const line: readonly PaidPlan[] = isFastPlan(plan) ? FAST_PLANS : STANDARD_PLANS;
+/**
+ * The plans above `plan` on its own line, in ascending order. A team tier's line is the team
+ * tiers alone (ENG-189): team -> team_plus -> team_max -> nothing, never a Standard or Fast plan.
+ */
+function upgradesAfter(plan: Plan): readonly Plan[] {
+  if (isTeamTier(plan)) return TEAM_TIERS.slice(TEAM_TIERS.indexOf(plan) + 1);
+  const line: readonly Plan[] = isFastPlan(plan) ? FAST_PLANS : STANDARD_PLANS;
   return line.slice(line.indexOf(plan) + 1);
 }
 
 /** The plans above `plan` on its own line, for the account page's upgrade list. */
-export function plansAfter(plan: PaidPlan): readonly PaidPlan[] {
+export function plansAfter(plan: Plan): readonly Plan[] {
   return upgradesAfter(plan);
 }
 
@@ -393,8 +447,9 @@ export function displayName(model: Pick<FreeModel, "id" | "name">): string {
 /** The Fast plans' monthly prices, for their short name ("Fast $60"). */
 const FAST_PLAN_PRICES: Readonly<Record<FastPlan, number>> = { fast20: 20, fast60: 60, fast129: 129, fast500: 500 };
 
-/** "Starter", "Plus", "Max", "Fast $20", "Fast $60", "Fast $129", "Fast $500". */
-export function planName(plan: PaidPlan): string {
+/** "Starter", "Plus", "Max", "Fast $20", "Fast $60", "Fast $129", "Fast $500", "Team", "Team Plus", "Team Max". */
+export function planName(plan: Plan): string {
+  if (isTeamTier(plan)) return teamTierName(plan);
   if (plan === "starter") return "Starter";
   if (plan === "plus") return "Plus";
   if (plan === "max") return "Max";

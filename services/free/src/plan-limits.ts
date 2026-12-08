@@ -7,7 +7,7 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { allowanceTokens, approxTokens, budgetRate, countedFactor, isBudgetModel, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX_LABEL, type PaidPlan, type PlanExtra, type PlanSettingsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, budgetRate, countedFactor, isBudgetModel, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX_LABEL, type Plan, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
 import { weekEnd } from "./week.js";
 import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
@@ -82,7 +82,7 @@ export function warningNotice(name: string, usedReal: number, limitReal: number)
  * 00:00 UTC (in 4d 12h)." Either way, the upgrade line follows when a bigger plan has more. No
  * upgrade line on the top plan.
  */
-export function limitMessage(name: string, now: number, upgrade: { plan: PaidPlan; realTokens: number } | undefined, safetyCap = false, available?: string): string {
+export function limitMessage(name: string, now: number, upgrade: { plan: Plan; realTokens: number } | undefined, safetyCap = false, available?: string): string {
   const reset = `${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))})`;
   const base = safetyCap
     ? `${name} safety cap reached for this week (inside your one weekly budget). Resets ${reset}.`
@@ -92,7 +92,7 @@ export function limitMessage(name: string, now: number, upgrade: { plan: PaidPla
 }
 
 /** A model the plan doesn't include. */
-export function notInPlanMessage(name: string, plan: PaidPlan, included: readonly string[], upgrade: PaidPlan | undefined): string {
+export function notInPlanMessage(name: string, plan: Plan, included: readonly string[], upgrade: Plan | undefined): string {
   const list = included.join(" and ");
   const base = `${name} isn't in your ${planName(plan)} plan, which includes ${list}.`;
   return upgrade ? `${base} Upgrade to ${planName(upgrade)} to use it: ${UPGRADE_SHOWN}` : base;
@@ -126,7 +126,7 @@ export type PlanDecision =
     }
   | { kind: "refuse"; status: 402; code: "plan_limit" | "provider_limit"; message: string; details: Record<string, unknown> };
 
-export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: number; planBudgetOn?: boolean };
+export type PlanDecisionConfig = PlanLimitsConfig & { planBudgetOn?: boolean };
 
 /**
  * What the rest of the plan still has this week when `except` hit its cap, as one sentence the
@@ -137,7 +137,7 @@ export type PlanDecisionConfig = PlanSettingsConfig & { cachedTokenWeight: numbe
  * budget nearly spent never promises the model's whole cap. Undefined when nothing else has room:
  * the refusal then stands on its own, never claiming there is a way left when there isn't.
  */
-export function stillAvailableLine(plan: PaidPlan, counted: Readonly<Record<string, number>>, config: PlanDecisionConfig, except: string, drawn?: number, extra?: PlanExtra): string | undefined {
+export function stillAvailableLine(plan: Plan, counted: Readonly<Record<string, number>>, config: PlanDecisionConfig, except: string, drawn?: number, extra?: PlanExtra): string | undefined {
   const budgetOn = config.planBudgetOn !== false && !isFastPlan(plan);
   const budget = planBudget(plan, config, extra);
   const budgetLeft = budgetOn ? budget.countedUnits - planBudgetUsed(plan, counted, config, drawn) : 0;
@@ -161,7 +161,7 @@ export function stillAvailableLine(plan: PaidPlan, counted: Readonly<Record<stri
 }
 
 /** A model's meter on a plan, from this week's counted tokens; undefined when the plan doesn't include it. */
-export function meterFor(plan: PaidPlan, modelId: string, counted: number, config: PlanDecisionConfig, extra?: PlanExtra): ModelMeter | undefined {
+export function meterFor(plan: Plan, modelId: string, counted: number, config: PlanDecisionConfig, extra?: PlanExtra): ModelMeter | undefined {
   const limit = planLimitFor(plan, modelId, config, extra);
   if (!limit) return undefined;
   return { model: modelId, name: limit.name, counted, limit: limit.countedTokens, realLimit: limit.realTokens };
@@ -172,7 +172,7 @@ export function meterFor(plan: PaidPlan, modelId: string, counted: number, confi
  * by gpt6-bonus.ts before this). `counted` is this week's counted tokens per model.
  */
 export function decide(input: {
-  plan: PaidPlan;
+  plan: Plan;
   requested: string;
   counted: Readonly<Record<string, number>>;
   /** This week's budget units actually drawn (ENG-428); undefined: computed from `counted` (none drawn yet). */
@@ -238,7 +238,7 @@ export function decide(input: {
  * allowances come from planAllowanceText(plan, config) - the same words as dl.new/pricing and
  * every other surface - so the message names only the models this plan includes.
  */
-export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: PaidPlan, config: PlanDecisionConfig, upgrade?: { plan: PaidPlan; realTokens: number; model: string }, available?: string, extra?: PlanExtra): string {
+export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: Plan, config: PlanDecisionConfig, upgrade?: { plan: Plan; realTokens: number; model: string }, available?: string, extra?: PlanExtra): string {
   const share = limitReal > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / limitReal) * 100))) : 100;
   // The explanation comes before the terms so the numbers read first (ENG-428): the share, the
   // allowances, then why one model's bar can sit under 100% while this refuses.
@@ -248,7 +248,7 @@ export function budgetMessage(usedReal: number, limitReal: number, now: number, 
 }
 
 export function budgetRefusal(
-  plan: PaidPlan,
+  plan: Plan,
   meter: ModelMeter,
   usedUnits: number,
   budget: { realUnits: number; countedUnits: number; rates: Readonly<Record<string, number>> },
@@ -283,7 +283,7 @@ export function budgetRefusal(
 }
 
 /** The 100% refusal for a meter, with the upgrade line when a bigger plan has more of the model. */
-export function limitRefusal(plan: PaidPlan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true, counted?: Readonly<Record<string, number>>, drawn?: number, extra?: PlanExtra): Extract<PlanDecision, { kind: "refuse" }> {
+export function limitRefusal(plan: Plan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true, counted?: Readonly<Record<string, number>>, drawn?: number, extra?: PlanExtra): Extract<PlanDecision, { kind: "refuse" }> {
   const upgrade = upgradeFor(plan, meter.model, config);
   const resetsAt = new Date(weekEnd(now)).toISOString();
   // On a standard plan with the budget on, a budget model's cap is a safety net inside the budget,
@@ -309,7 +309,7 @@ export function limitRefusal(plan: PaidPlan, meter: ModelMeter, now: number, con
   };
 }
 
-function includedNames(plan: PaidPlan, config: PlanDecisionConfig): string[] {
+function includedNames(plan: Plan, config: PlanDecisionConfig): string[] {
   return Object.values(PLAN_MODEL_KEYS).map((id) => planLimitFor(plan, id, config)?.name).filter((name): name is string => name !== undefined);
 }
 

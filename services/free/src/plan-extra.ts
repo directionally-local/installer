@@ -14,7 +14,7 @@
  * reflected without a migration.
  */
 
-import { isFastPlan, isPaidPlan, planBudgetRealTokens, planLimitFor, planLimits, type PaidPlan, type PlanExtra, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { isFastPlan, isPaidPlan, planBudgetRealTokens, planLimitFor, planLimits, type PaidPlan, type Plan, type PlanExtra, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isUpgrade } from "./plan-prices.js";
 import { WEEK_MS, weekStart } from "./week.js";
 
@@ -83,7 +83,9 @@ export function recordPlanUpgrade(sql: PlanExtraSql, input: { from: PlanTier | u
  * in the same week: the account gets its current plan's own full allowance, not a share of a
  * bigger plan's).
  */
-export function planExtraFor(row: PlanExtraRow | undefined, plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): PlanExtra | undefined {
+export function planExtraFor(row: PlanExtraRow | undefined, plan: Plan, config: PlanSettingsConfig & { cachedTokenWeight: number }): PlanExtra | undefined {
+  // Only an individual plan upgrade gets an extra (ENG-416): a team tier never builds one (ENG-189).
+  if (!isPaidPlan(plan)) return undefined;
   if (!row) return undefined;
   const base = isPaidPlan(row.base_tier) ? row.base_tier : undefined;
   if (base === undefined || base === plan) return undefined;

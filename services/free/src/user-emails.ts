@@ -22,7 +22,7 @@
  * When each one goes out is in user-email-send.ts.
  */
 
-import { allowanceTokens, approxTokens, planLimits, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, planLimits, type Plan, type PlanSettingsConfig } from "./plans.js";
 import { CACHING_LABEL, planAllowanceText } from "./plan-prices.js";
 
 export type UserEmailKind =
@@ -500,7 +500,7 @@ export function shortTokens(tokens: number): string {
 }
 
 /** tips_d0's plan: the Free plan, or one of the paid plans. */
-export type TipsPlan = PaidPlan | "free";
+export type TipsPlan = Plan | "free";
 
 /** tips_d0's values (app.ts scheduledTips): its one plan line. */
 export interface TipsEmailValues {
@@ -535,7 +535,7 @@ export interface WeeklyResetValues {
  * writes them.
  */
 export interface PlanWarningValues {
-  plan: PaidPlan;
+  plan: Plan;
   share: string;
   allowances: string;
 }

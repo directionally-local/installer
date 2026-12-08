@@ -18,6 +18,7 @@ import { MAX_TRIAL_DAYS, TRIAL_DEFAULTS, type TrialSettingsConfig } from "./tria
 import { FREE_PLAN_DEFAULTS, FREE_PLAN_MODES, type FreePlanMode, type FreePlanSettingsConfig } from "./free-plan.js";
 import { BROADCAST_EMAIL_PROVIDERS, EMAIL_BUDGET_DEFAULTS, type BroadcastEmailProvider, type EmailBudgetSettingsConfig } from "./email-budget.js";
 import { isTopupPack, TOPUP_PACK_DEFAULTS, type TopupPack } from "./topup-pack.js";
+import { teamTiersFrom, type TeamTiersConfig } from "./team-plans.js";
 
 export class ConfigError extends Error {}
 
@@ -37,6 +38,8 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * change; an empty list turns the pack off.
    */
   topupPacks: readonly TopupPack[];
+  /** The team tiers' prices and per-seat weekly allowances (ENG-189), from TEAM_TIERS. */
+  teamTiers: TeamTiersConfig;
   /**
    * When free tokens end for non-paying accounts (FREE_ENDS_AT, default Tue 8 Dec 2026 00:00 UTC;
    * Unix ms here; also a runtime setting): after it their requests get 402 plan_required. Paying
@@ -845,6 +848,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     resendBulkDailyMax: whole(env.RESEND_BULK_DAILY_MAX, EMAIL_BUDGET_DEFAULTS.resendBulkDailyMax, "RESEND_BULK_DAILY_MAX"),
     paidPlans: flag(env.PAID_PLANS, false, "PAID_PLANS"),
     topupPacks: topupPackList(env.TOPUP_PACKS),
+    teamTiers: teamTiersFrom(env.TEAM_TIERS),
     refundWindowHours: whole(env.REFUND_WINDOW_HOURS, REFUND_WINDOW_HOURS, "REFUND_WINDOW_HOURS"),
     checkoutTermsConsent: flag(env.CHECKOUT_TERMS_CONSENT, true, "CHECKOUT_TERMS_CONSENT"),
     freeEndsAt: env.FREE_ENDS_AT === undefined ? FREE_ENDS_AT : instant(env.FREE_ENDS_AT, "FREE_ENDS_AT"),

@@ -9,7 +9,7 @@ import type { PlanState, ReserveMeter } from "./account-object.js";
 import { BONUS_MODEL, BONUS_NAME, bonusBlock, bonusRefusalMessage, measuredRunRate, type BonusProjectionInput, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
 import { budgetRefusal, decide, fallbackNotice, limitRefusal, meterFor, timeLeft, warningFor, type ModelMeter, type PlanDecisionConfig } from "./plan-limits.js";
-import { PLAN_MODEL_KEYS, displayName, planBudget, planBudgetMeter, planBudgetUsed, type PaidPlan } from "./plans.js";
+import { PLAN_MODEL_KEYS, displayName, planBudget, planBudgetMeter, planBudgetUsed, type Plan } from "./plans.js";
 import { weekEnd } from "./week.js";
 
 /** The models a paid plan's meters are read for on every request. */
@@ -60,7 +60,7 @@ export function tokenMeter(view: ModelMeter, cachedTokenWeight: number, budget?:
 }
 
 export async function planRoute(input: {
-  plan: PaidPlan;
+  plan: Plan;
   state: PlanState;
   requested: FreeModel;
   /** Another agent or a tool key; undefined for Autopilot. */
@@ -125,7 +125,7 @@ export async function planRoute(input: {
  * When the reservation found the meter full after all (requests in parallel): the next answer
  * for the same request with that meter counted as used up: DeepSeek in its place, or the refusal.
  */
-export function afterMeterFull(input: { plan: PaidPlan; state: PlanState; served: PlanServe; deepseekAvailable: boolean; config: PlanRouteConfig; now: number }): PlanServe | PlanRefuse {
+export function afterMeterFull(input: { plan: Plan; state: PlanState; served: PlanServe; deepseekAvailable: boolean; config: PlanRouteConfig; now: number }): PlanServe | PlanRefuse {
   const { plan, state, served, config, now } = input;
   if (served.bonus) {
     return { kind: "refuse", status: 402, code: "gpt_limit", message: bonusRefusalMessage("used_up", timeLeft(now, weekEnd(now))), details: { family: "gpt6", reason: "bonus_used_up", plan, alternative: DEEPSEEK_MODEL, resetsAt: new Date(weekEnd(now)).toISOString() } };

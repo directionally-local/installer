@@ -12,7 +12,8 @@
  * CACHING_LABEL; what is enforced is counted tokens.
  */
 
-import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudget, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudget, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type Plan, type PlanExtra, type PlanLimitsConfig, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { TEAM_TIERS, isTeamTier } from "./team-plans.js";
 
 /** The rate helpers live in plans.ts; re-exported so every copy surface imports them from here. */
 export { rateDisplay, rateText } from "./plans.js";
@@ -77,13 +78,13 @@ export function refundWindowText(hours: number): string {
  * one model's cap and never a token count.
  */
 export function budgetWarning(
-  plan: PlanId,
+  plan: Plan,
   counted: Readonly<Record<string, number>>,
   config: PlanSettingsConfig & { cachedTokenWeight: number },
   drawn?: number,
   warnShare = 0.8,
   extra?: PlanExtra,
-): { text: string; values: { plan: PlanId; share: string; allowances: string } } | undefined {
+): { text: string; values: { plan: Plan; share: string; allowances: string } } | undefined {
   if (isFastPlan(plan)) return undefined;
   const budget = planBudget(plan, config, extra);
   const limit = budget.countedUnits;
@@ -154,9 +155,14 @@ export function isPlanId(value: unknown): value is PlanId {
  * separate lines (ENG-274): moving between them isn't an "upgrade" and never shows in the
  * upgrade list; the bigger Fast plan is an upgrade of a smaller one.
  */
-export function isUpgrade(from: PlanId, to: PlanId): boolean {
+export function isUpgrade(from: Plan, to: Plan): boolean {
+  // A team tier's line is the team tiers alone (ENG-189): never a Standard or Fast plan.
+  if (isTeamTier(from) || isTeamTier(to)) {
+    if (!isTeamTier(from) || !isTeamTier(to)) return false;
+    return TEAM_TIERS.indexOf(to) > TEAM_TIERS.indexOf(from);
+  }
   if (isFastPlan(from) !== isFastPlan(to)) return false;
-  const line: readonly PlanId[] = isFastPlan(from) ? FAST_PLAN_IDS : STANDARD_PLAN_IDS;
+  const line: readonly Plan[] = isFastPlan(from) ? FAST_PLAN_IDS : STANDARD_PLAN_IDS;
   return line.indexOf(to) > line.indexOf(from);
 }
 
@@ -192,7 +198,7 @@ export function rateName(model: string): string {
  * GLM a week, plus 1.5M Kimi on top": the budget models in plan order, then the models outside
  * the budget (Kimi K3.1, ENG-310) on top.
  */
-export function planAllowanceText(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }, extra?: PlanExtra): string {
+export function planAllowanceText(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): string {
   const limits = planLimits(plan, config, extra);
   const menu = limits.filter((limit) => inBudget(limit.model)).map((limit) => `${allowanceTokens(limit.realTokens)} ${rateName(limit.model)}`).join(", or ");
   const own = limits.filter((limit) => !inBudget(limit.model)).map((limit) => `, plus ${allowanceTokens(limit.realTokens)} ${rateName(limit.model)} on top`).join("");
@@ -218,7 +224,7 @@ export function planDescription(limits: readonly Pick<PlanModelLimit, "model" | 
  * A plan's allowances as the welcome and trial emails list them: the same sentence dl.new/pricing
  * writes (planAllowanceText), with the caching label. The Fast line keeps its single figure.
  */
-export function planBudgetLines(plan: PlanId, config: PlanSettingsConfig & { cachedTokenWeight: number }): string {
+export function planBudgetLines(plan: Plan, config: PlanLimitsConfig): string {
   if (isFastPlan(plan)) {
     const only = planLimits(plan, config)[0];
     return only ? `- ${only.name} ${approxTokens(only.realTokens)}/week ${CACHING_LABEL}` : "";

@@ -6,7 +6,7 @@
  */
 
 import type { MeterSnapshot } from "./plan-meter.js";
-import { approxTokens, isBudgetModel, PLAN_MIX_LABEL, planLimits, planName, type PaidPlan, type PlanSettingsConfig } from "./plans.js";
+import { approxTokens, isBudgetModel, PLAN_MIX_LABEL, planLimits, planName, type Plan, type PlanSettingsConfig } from "./plans.js";
 import { shortTokens, type PlanResetValues } from "./user-emails.js";
 
 const count = (n: number) => Math.round(n).toLocaleString("en-US");
@@ -37,7 +37,7 @@ function modelLines(limit: { model: string; name: string; realTokens: number; co
  * plan_reset's values for one account: its plan, last week's meters (a snapshot of that week),
  * the live cachedTokenWeight and plan settings, and last week's sessions.
  */
-export function planResetValues(input: { plan: PaidPlan; lastWeek: MeterSnapshot; config: PlanSettingsConfig & { cachedTokenWeight: number }; sessions: number }): PlanResetValues {
+export function planResetValues(input: { plan: Plan; lastWeek: MeterSnapshot; config: PlanSettingsConfig & { cachedTokenWeight: number }; sessions: number }): PlanResetValues {
   const { plan, lastWeek, config } = input;
   const limits = planLimits(plan, config);
   const main = limits[0];
