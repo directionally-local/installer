@@ -37,6 +37,7 @@ export type UserEmailKind =
   | "week_80"
   | "trial_80"
   | "plan_80"
+  | "plan_cap"
   | "gone_quiet"
   | "weekly_reset"
   | "welcome_paid"
@@ -206,6 +207,25 @@ your plan: {allowances}. your deepseek, hy4 and glm models share that one budget
 
 need more room every week? https://dl.new/upgrade
 your usage: https://dl.new/usage
+
+sina`,
+  },
+
+  // 3a2. A paid plan's week used up at a DeepSeek cap (ENG-366; once a week, at the first refused
+  // request): the pack line's email. {used} the sentence naming what ran out (the week's budget,
+  // or the model's own cap), {pack} the top-up pack ("1B DeepSeek tokens for $20"), {checkoutUrl}
+  // where to buy it, {upgrade} the next plan's line or nothing.
+  plan_cap: {
+    subject: "your dl tokens for this week are used up",
+    body: `hey,
+
+{used} (95.5% caching applied).
+
+they come back {resets} 00:00 utc. if you don't want to wait:
+
+1. add {pack}: {checkoutUrl}{upgrade}
+
+reply here if anything looks off.
 
 sina`,
   },
@@ -540,6 +560,18 @@ export interface PlanWarningValues {
   allowances: string;
 }
 
+/**
+ * plan_cap's values (app.ts planRefusalResponse, ENG-366): the sentence naming what ran out (the
+ * week's budget, or the model's own cap), the pack on sale and where to buy it, and the next
+ * plan's line ("" on the top plan).
+ */
+export interface PlanCapValues {
+  used: string;
+  pack: string;
+  checkoutUrl: string;
+  upgrade: string;
+}
+
 /** welcome_paid's values (paid-web.ts welcomeValues). */
 export interface PlanWelcomeValues {
   plan: string;
@@ -583,7 +615,7 @@ const PRO_OR_TOPUP = /dl pro or a top up/g;
  */
 export function renderUserEmail(
   kind: UserEmailKind,
-  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues; tips?: TipsEmailValues },
+  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues; tips?: TipsEmailValues },
 ): UserEmailCopy {
   const reset = values.weeklyReset;
   const named: Record<string, string> = {
@@ -597,6 +629,7 @@ export function renderUserEmail(
         }
       : {}),
     ...(values.planWarning ?? {}),
+    ...(values.planCap ?? {}),
     ...(values.planWelcome ?? {}),
     ...(values.planReset ?? {}),
     ...(values.trial ?? {}),

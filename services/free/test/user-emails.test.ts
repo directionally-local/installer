@@ -68,8 +68,9 @@ describe("emails to users: the copy", () => {
       const subject = kind === "plan_reset" ? copy.subject.toLowerCase() : copy.subject;
       for (const text of [subject, copy.body, FOOTER].map((part) => part.replace("{unsubscribeUrl}", ""))) {
         // Links keep their case (an invite code is case-sensitive), and so does the install
-        // command's curl flags; the words around them don't.
-        const words = text.replace(/https?:\/\/\S+/g, "").replace("curl -fsSL", "");
+        // command's curl flags; the words around them don't. Placeholder names are not words
+        // (plan_cap's {checkoutUrl} is camelCase by its values interface).
+        const words = text.replace(/https?:\/\/\S+/g, "").replace("curl -fsSL", "").replace(/\{\w+\}/g, "");
         assert.equal(words, words.toLowerCase(), `${kind} isn't all lowercase`);
         assert.doesNotMatch(text, /[—–`]/, `${kind} has an em or en dash, or a backtick (plain text)`);
         // Only weekly_reset's invite link carries the login, inside the URL.
@@ -81,6 +82,7 @@ describe("emails to users: the copy", () => {
         unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
         weeklyReset: { tokens: 10_000_000, fullTokens: 50_000_000, login: "alice" },
         planWarning: { plan: "starter", share: "80", allowances: "62M DeepSeek, or 100M Hy4, or 20M GLM a week" },
+        planCap: { used: "you've used all ~300M DeepSeek V4.1 Flash tokens on your Plus plan", pack: "1B DeepSeek tokens for $20", checkoutUrl: "https://dl.new/usage?buy=ds-1b", upgrade: "\n2. or move up a plan: https://dl.new/billing" },
         planWelcome: { plan: "dl.new Starter", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", bonus: "", promo: " Your first month was 50% off. It renews at $7/mo." },
         planReset: { tokens: "~62M", plan: "dl.new Starter", models: "- DeepSeek V4.1 Flash", cachedpct: "2%", sessions: "3", failovers: "0" },
         trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" },

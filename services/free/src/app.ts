@@ -126,11 +126,11 @@ import { adminPersonPlan } from "./plan-admin.js";
 import { adminTeams } from "./team-admin.js";
 import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
-import { packById, packCounted, packEligibility, packFromSession, packRefusalMessage } from "./topup-pack.js";
+import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { budgetAsker, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudgetMeter, planLimitFor, planName as planTitle } from "./plans.js";
+import { approxTokens as planApproxTokens, budgetAsker, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudgetMeter, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -162,7 +162,7 @@ import {
   TIPS_AFTER_MS,
   TIPS_WINDOW_MS,
 } from "./user-email-send.js";
-import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -1740,7 +1740,7 @@ export async function userEmail(
   kind: UserEmailKind,
   githubId: number,
   period: string,
-  values: { planWarning?: PlanWarningValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues } = {},
+  values: { planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues } = {},
 ): Promise<"sent" | "failed" | "skipped"> {
   const routes = userEmailRoutesVia(c, config);
   if (!userEmailsOn(config, userEmailRoute(routes, kind).transport)) return "skipped";
@@ -1755,6 +1755,7 @@ export async function userEmail(
     period,
     now: c.now(),
     ...(values.planWarning ? { planWarning: values.planWarning } : {}),
+    ...(values.planCap ? { planCap: values.planCap } : {}),
     ...(values.planWelcome ? { planWelcome: values.planWelcome } : {}),
     ...(values.trial ? { trial: values.trial } : {}),
   });
@@ -4893,6 +4894,53 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       await headers(),
     );
   }
+  /**
+   * A paid plan's refusal, with the DeepSeek top-up pack's line when a pack can fix it (ENG-366):
+   * the 402's message gains "$20 of DeepSeek, 1B tokens (95.5% caching applied), good until 8 Mar:
+   * https://dl.new/usage?buy=ds-1b", its details gain `topup`, and the account gets the plan_cap
+   * email once a week. Only a paid plan (never a free plan or a trial), only with billing on and a
+   * pack on sale, and only for a refusal a DeepSeek pack can fix: the shared budget spent, or
+   * DeepSeek's own meter full. A Kimi, Hy4 or GLM cap with DeepSeek room is left as it was.
+   */
+  const planRefusalResponse = async (
+    refusal: { status: 402; code: string; message: string; details: Record<string, unknown> },
+    headers: Record<string, string>,
+  ): Promise<Response> => {
+    const fixable = refusal.details.reason === "budget" || refusal.details.model === DEEPSEEK_MODEL;
+    const pack =
+      paidPlan && planState && planState.trial?.active !== true && gate.config.stripe.secretKey !== undefined && gate.config.topupPacks.length > 0 && fixable
+        ? gate.config.topupPacks.reduce((best, next) => (next.realDeepseekTokens > best.realDeepseekTokens ? next : best))
+        : undefined;
+    if (!pack || !paidPlan || !planState) return apiError(refusal.status, refusal.code, refusal.message, refusal.details, headers);
+    const url = `${webOrigin(c)}/usage?buy=${pack.id}`;
+    const goodUntil = new Date(c.now() + pack.days * 86_400_000).toISOString();
+    const modelId = String(refusal.details.model);
+    const model = modelById(modelId);
+    const modelName = model ? planDisplayName(model) : modelId;
+    const limitReal =
+      planLimitFor(paidPlan, modelId, gate.config)?.realTokens ??
+      realFromCounted(Number(refusal.details.countedLimit ?? 0), gate.config.cachedTokenWeight);
+    const used =
+      refusal.details.reason === "budget"
+        ? `you've used this week's budget on your ${planTitle(paidPlan)} plan`
+        : `you've used all ${planApproxTokens(limitReal)} ${modelName} tokens on your ${planTitle(paidPlan)} plan`;
+    const values: PlanCapValues = {
+      used,
+      pack: `${packTokenLabel(pack.realDeepseekTokens)} DeepSeek tokens for $${pack.usd}`,
+      checkoutUrl: url,
+      upgrade: upgradeFor(paidPlan, modelId, gate.config) !== undefined ? "\n2. or move up a plan: https://dl.new/billing" : "",
+    };
+    const task = userEmail(c, gate.config, "plan_cap", identity.githubId, String(weekStart(c.now())), { planCap: values }).catch(() => "failed");
+    if (c.background) c.background(task);
+    else await task;
+    return apiError(
+      refusal.status,
+      refusal.code,
+      `${refusal.message} Need more now? ${packOfferLine(pack, c.now(), isFastPlan(paidPlan))}: ${url}`,
+      { ...refusal.details, topup: { url, pack: pack.id, usd: pack.usd, realTokens: pack.realDeepseekTokens, goodUntil } },
+      headers,
+    );
+  };
   // A paid plan (plans.ts, plan-route.ts): the model that serves and the meter it's held to, a
   // fallback to DeepSeek at a model's limit (with its notice), or the plan's refusal. The
   // provider's per-person caps (Pro's ration) don't apply: the plan's meter replaces them.
@@ -4969,7 +5017,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         };
       }
     }
-    if (served.kind === "refuse") return apiError(served.status, served.code, served.message, served.details, await headers());
+    if (served.kind === "refuse") return planRefusalResponse(served, await headers());
     planServe = served;
     requested = modelById(served.model)!;
   }
@@ -5193,7 +5241,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!view) return undefined;
     const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra);
     await countLimitHit(`plan_limit:${failed.meter.model}`);
-    return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quota);
+    return planRefusalResponse(refusal, quota);
   };
   let reservation = await reserveFor(pool, serving);
   // A Fast plan's request paid from a top-up (ENG-366: a DeepSeek pack, or an admin grant) goes
@@ -5221,7 +5269,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const next = afterMeterFull({ plan: paidPlan, state: planState, served: planServe, deepseekAvailable: deepseekAvailable(), config: gate.config, now: c.now() });
     if (next.kind === "refuse") {
       await countLimitHit(`plan_limit:${next.details.model ?? requested}`);
-      return apiError(next.status, next.code, next.message, next.details, quotaHeaders(reservation.allowance));
+      return planRefusalResponse(next, quotaHeaders(reservation.allowance));
     }
     const nextModel = modelById(next.model)!;
     const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, fastPlan);
@@ -5235,7 +5283,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!reservation.ok && reservation.code === "plan_limit") {
       const view = meterFor(paidPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config, planState.extra);
       const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra) : undefined;
-      if (refusal) return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quotaHeaders(reservation.allowance));
+      if (refusal) return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
     }
   }
   // Out of tokens on a limited allowance: the allocator is waited for (or its grace given) rather
