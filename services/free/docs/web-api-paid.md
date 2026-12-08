@@ -366,6 +366,12 @@ may use is the account's plan **[B]**. A bad or revoked key is 401 `invalid_key`
   the refund window and the weekly limits say, and `deadline` is the later of the two.
 - `dl.new/upgrade` (the link in limit errors) is a page: signed in, it calls `/web/billing/upgrade`
   with the next plan after a confirm; signed out, it goes to sign-in first.
+- **Top-up packs (ENG-366)**: a paid plan's 402 now carries the pack line in its `message`
+  ("Need more now? $20 of DeepSeek, 1B tokens (95.5% caching applied), good until 8 Mar:
+  https://dl.new/usage?buy=ds-1b"), `details.topup` (`{url, pack, usd, realTokens, goodUntil}`),
+  and sends the `plan_cap` email once a week (its copy is in user-emails.ts). Only a paid plan,
+  never a free plan or a trial, and only for a refusal a DeepSeek pack can fix: the shared budget
+  spent, or DeepSeek's own meter full. No prices changed.
 
 ## 6. cli-login (`dl claude` signs in with the browser)
 

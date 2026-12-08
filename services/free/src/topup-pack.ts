@@ -11,7 +11,7 @@
  */
 
 import { DEEPSEEK_MODEL } from "./models.js";
-import { countedLimit, isPlan, type PlanTier } from "./plans.js";
+import { countedLimit, isPlan, PLAN_MIX_LABEL, type PlanTier } from "./plans.js";
 
 /** One pack as config sells it. */
 export interface TopupPack {
@@ -79,6 +79,21 @@ export function packTokenLabel(realTokens: number): string {
 /** The line a pack's Stripe product and receipt name: "DeepSeek top-up: 1B tokens, 90 days". */
 export function packProductName(pack: TopupPack): string {
   return `DeepSeek top-up: ${packTokenLabel(pack.realDeepseekTokens)} tokens, ${pack.days} days`;
+}
+
+/** The month names the pack line's "good until" date uses. */
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * The pack line a paid plan's 402 carries (ENG-366): "$20 of DeepSeek, 1B tokens (95.5% caching
+ * applied), good until 8 Mar". Sina's wording, 8 Dec 04:12: the price, what it buys, the caching
+ * label, and the day it expires (UTC, `days` from `now`). A Fast plan adds "standard speed, not
+ * ultra-fast": a pack's request never goes over the Ultra-fast route (app.ts chat).
+ */
+export function packOfferLine(pack: TopupPack, now: number, fast: boolean): string {
+  const until = new Date(now + pack.days * 86_400_000);
+  const line = `$${pack.usd} of DeepSeek, ${packTokenLabel(pack.realDeepseekTokens)} tokens (${PLAN_MIX_LABEL}), good until ${until.getUTCDate()} ${MONTHS[until.getUTCMonth()]}`;
+  return fast ? `${line}, standard speed, not ultra-fast` : line;
 }
 
 /**

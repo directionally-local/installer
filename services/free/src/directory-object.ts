@@ -234,7 +234,7 @@ export interface PersonRow {
  * trial does next. tips_d0 too: the day-0 welcome (or paid welcome) goes the same day, and the
  * tips email comes an hour in whatever went before it.
  */
-const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "tips_d0"];
+const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "plan_cap", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "tips_d0"];
 
 export interface RequestRecord {
   githubId: number;
