@@ -1186,6 +1186,11 @@ function planView(billing: BillingState, config: PlanSettingsConfig & { cachedTo
   };
 }
 
+/** ENG-366: the DeepSeek top-up packs as the /usage page gets them, from config (read on deploy). */
+function packCatalog(packs: ReadonlyArray<{ id: string; usd: number; realDeepseekTokens: number; days: number }>): Array<{ id: string; usd: number; realTokens: number; days: number }> {
+  return packs.map((pack) => ({ id: pack.id, usd: pack.usd, realTokens: pack.realDeepseekTokens, days: pack.days }));
+}
+
 /** GET /web/account's body (also in every session response). */
 async function accountView(c: Ctx, accountNumber: number) {
   const person = account(c, accountNumber);
@@ -1236,10 +1241,10 @@ async function accountView(c: Ctx, accountNumber: number) {
     // The extra tokens still spendable past the week (admin grants and DeepSeek packs), in real
     // tokens, with the earliest expiry; null when there are none. No ids or per-row data.
     extraTokens,
-    // ENG-366: the DeepSeek top-up packs on sale. Sizes and prices come from config so the /usage
-    // page needs no hard-coded sizes. Every account gets the list; the page decides who may buy
+    // ENG-366: the DeepSeek top-up packs on sale (`packCatalog`, the service's own account view
+    // builds it from gate.config.topupPacks). Every account gets the list; the page decides who may buy
     // (paid, non-trial), and the backend still enforces eligibility at checkout.
-    topupPacks: gate.config.topupPacks.map((pack) => ({ id: pack.id, usd: pack.usd, realTokens: pack.realDeepseekTokens, days: pack.days })),
+    topupPacks: packCatalog(gate.config.topupPacks),
     // This week's pro-rata upgrade extra (ENG-416), or null: the bigger plan's share unlocked by
     // an upgrade within the billing period, in real tokens.
     planExtra: planExtraView(bars.state.extra),
