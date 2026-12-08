@@ -6153,7 +6153,7 @@ async function compatibleChat(
     return apiError(503, "upstream_degenerate", DEGENERATE_ERROR_MESSAGE, { retryAfter: 1, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": "1" });
   };
   if (stream && response.body && contentType.includes("text/event-stream")) {
-    // Junk that starts later is cut with an error event; what was sent isn't charged either.
+    // Junk that starts later is cut with an error event; the part that reached the client is billed.
     let cut: DegenerateInfo | undefined;
     const guarded = await guardStream(response.body, {
       onDegenerate: (info) => {
@@ -6173,7 +6173,16 @@ async function compatibleChat(
       target.toolNames ? restoreToolNamesInStream(head, target.toolNames) : head,
       async ({ usage, errored, upstreamFailed, firstContentAt, chargeUsd, outputTokens }) => {
         if (cut) {
-          await settle(undefined, "degenerate_stream", { chargeNothing: true, upstreamError: true, outcome: "error", ttfbMs, ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}) });
+          // A cut stream still bills what was sent and received: the usage it reported, or the
+          // no-usage estimate (the prompt plus the output that reached the client).
+          await settle(usage, "degenerate_stream", {
+            ttfbMs,
+            outputTokens,
+            upstreamError: true,
+            outcome: "error",
+            ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
+            ...(chargeUsd !== undefined ? { creditUsd: chargeUsd } : {}),
+          });
           return;
         }
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {

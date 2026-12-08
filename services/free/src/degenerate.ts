@@ -155,7 +155,7 @@ class SseText {
 }
 
 /** The SSE event a cut stream ends with: an OpenAI-style error, then `[DONE]`. */
-export const DEGENERATE_ERROR_MESSAGE = "The model started repeating junk instead of answering, so the response was stopped and not charged. Try again.";
+export const DEGENERATE_ERROR_MESSAGE = "The model started repeating junk instead of answering, so the response was stopped. Try again.";
 const cutEvent = (): Uint8Array =>
   new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: DEGENERATE_ERROR_MESSAGE, type: "upstream_error", code: "degenerate_stream" } })}\n\ndata: [DONE]\n\n`);
 
