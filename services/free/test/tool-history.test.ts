@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, createService, MODEL, servedRecently, type Service } from "./harness.js";
 import { repairToolHistory, STOPPED_TOOL_RESULT } from "../src/tool-history.js";
 import { GENERIC, REJECTED_AFTER_REPAIR } from "../src/upstream-errors.js";
 
@@ -93,6 +93,8 @@ async function member(vars: Record<string, string> = {}): Promise<{ service: Ser
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...FIRST, ...vars });
   await service.signIn({ id: ADMIN_ID, login: "owner" });
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+  // ENG-385: `FIRST` sets a 100% share, which routes as written once Open Relay has served in 24h.
+  servedRecently(service, "openrelay");
   return { service, token };
 }
 

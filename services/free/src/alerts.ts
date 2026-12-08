@@ -1,6 +1,7 @@
 import type { AlertKind, FreeConfig } from "./config.js";
 import { accountIdOf, isPaidAccountNumber } from "./accounts.js";
 import type { ProviderBlock } from "./providers.js";
+import type { AutoPauseDecision, PoorModelDecision } from "./routing-safety.js";
 
 /**
  * Alerts to the owner's chat: free spend crossing 50%, 80% and 100% of the weekly cap (once
@@ -254,6 +255,16 @@ export function moderationAlert(input: {
       ? "Sent for every automated block. The verdict is automated, from the flagged request (not stored) and the person's stored labels and account signals."
       : "Sent at most once per person per UTC day. The verdict is automated, from the flagged request (not stored) and the person's stored labels and account signals.",
   };
+}
+
+/** ENG-385: an upstream was auto-paused for one model (the decision's own subject and text). */
+export function autoPauseAlert(decision: AutoPauseDecision): Alert {
+  return { subject: decision.subject, text: decision.text };
+}
+
+/** ENG-385: a model's overall failure rate is poor (the decision's own subject and text). */
+export function poorModelAlert(decision: PoorModelDecision): Alert {
+  return { subject: decision.subject, text: decision.text };
 }
 
 export function pauseAlert(paused: boolean, login: string): Alert {

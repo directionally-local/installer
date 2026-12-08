@@ -212,6 +212,8 @@ export const RUNTIME_SETTINGS = {
    * everyone. 0 (the default): nobody goes to Open Relay first. Kimi's routing doesn't read it.
    */
   "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-385: force Open Relay's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.openrelay.deepseek-v4.1-flash-1017": { kind: "percentForce" },
   /** DeepInfra "on" or "paused" (the default: nobody is served by it until the owner turns it on). */
   "providerStatus.deepinfra": { kind: "providerStatus", env: "DEEPINFRA_STATUS" },
   /** Prepaid DeepInfra credit, USD ($1,000 of promo credit by default). At 80% one alert; at 100% the model's next upstream serves. */
@@ -236,8 +238,12 @@ export const RUNTIME_SETTINGS = {
    * DeepInfra first.
    */
   "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-385: force DeepInfra's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.deepinfra.deepseek-v4.1-flash-1017": { kind: "percentForce" },
   /** The share of people, a whole percent 0 to 100, served Kimi by DeepInfra first (after Open Relay, before Liquid). 0 (the default): nobody. */
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO" },
+  /** ENG-385: force DeepInfra's Kimi share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.deepinfra.kimi-k3.1-pro": { kind: "percentForce" },
   /** Fireworks "on" or "paused" (ENG-266): a per-person Ultra-fast pilot. On, but it serves only `providerAllowlist.fireworks`. */
   "providerStatus.fireworks": { kind: "providerStatus", env: "FIREWORKS_STATUS" },
   /** Prepaid Fireworks credit, USD (default $100,000: the pilot is billed monthly at cost, so the credit is only a stop). */
@@ -276,6 +282,8 @@ export const RUNTIME_SETTINGS = {
    * nobody goes to Autoloops first.
    */
   "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-385: force Autoloops' DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.autoloops.deepseek-v4.1-flash-1017": { kind: "percentForce" },
   /** The speed probes (probes.ts): one tiny request per model every 10 minutes; false stops them. */
   speedProbes: { kind: "flag", env: "SPEED_PROBES" },
   /** Emails to users (user-emails.ts) on or off; they also need the USER_EMAIL binding or RESEND_API_KEY. */
@@ -581,6 +589,10 @@ export function validateValue(kind: Kind, value: unknown): OverrideValue | "inva
       return typeof value === "string" && COUPON_ID.test(value) ? value : "invalid";
     case "firstChoicePercent":
       return isFirstChoicePercent(value) ? value : "invalid";
+    case "percentForce":
+      if (value === null || value === false || (typeof value === "string" && ["false", "off", "none", ""].includes(value.toLowerCase()))) return null;
+      if (value === true || (typeof value === "string" && value.toLowerCase() === "true")) return true;
+      return "invalid";
     case "percent":
       return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 100 ? value : "invalid";
     case "trialDays":
@@ -640,6 +652,7 @@ const RULES: Record<Kind, string> = {
   couponId: 'a Stripe coupon id (letters, digits, - and _), or "none" to turn the offer off',
   percent: 'a whole percent, 1 to 100',
   firstChoicePercent: "a whole percent, 0 to 100 (the share of people served by that provider first)",
+  percentForce: "true to force a share above the 10% canary cap, or null to clear the force",
   trialDays: `a whole number of days, 1 to ${MAX_TRIAL_DAYS}`,
   label: 'a line of text, 1 to 80 characters',
   instant: 'an ISO time with its zone, e.g. "2026-11-20T00:00:00Z", Unix ms, or "none" to turn it off',

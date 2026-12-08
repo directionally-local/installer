@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, createService, luminalUsage, MODEL, type Service } from "./harness.js";
 import { ConfigError, readFreeConfig } from "../src/config.js";
 import { modelById } from "../src/models.js";
-import { firstChoiceFor, firstChoicePercent, splitBucket, type ProviderSpend } from "../src/providers.js";
+import { firstChoiceFor, firstChoicePercent, splitBucket, type ProviderId, type ProviderSpend } from "../src/providers.js";
 import { applyOverrides, parseSettingsUpdate, readOverrides } from "../src/runtime-config.js";
 
 /**
@@ -18,6 +18,8 @@ import { applyOverrides, parseSettingsUpdate, readOverrides } from "../src/runti
 const { routeServing } = await import("../src/app.js");
 
 const KEY_NAME = "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017";
+// ENG-385: a share above the 10% canary cap routes as written only when forced.
+const FORCE_NAME = "percent.force.openrelay.deepseek-v4.1-flash-1017";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32), LUMINAL_API_KEY: "lum-test" };
 /** Open Relay on and DeepSeek listed on it: the split decides who gets it first. */
@@ -25,11 +27,15 @@ const ON = { OPENRELAY_API_KEY: "or_test_secret", OPENRELAY_STATUS: "on", OPENRE
 const NO_SPEND: ProviderSpend = { usedUsd: {}, weekUsd: {} };
 const deepseek = modelById(MODEL)!;
 
-const configWith = (percent: number | undefined, env: Record<string, string> = {}) =>
-  readFreeConfig({ ...BASE_ENV, ...ON, ...(percent !== undefined ? { OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: String(percent) } : {}), ...env });
+// ENG-385: a share above the 10% canary routes as written only when forced, and routing reads
+// percent.force through overrides (there is no env name for it).
+const configWith = (percent: number | undefined, env: Record<string, string> = {}) => {
+  const config = readFreeConfig({ ...BASE_ENV, ...ON, ...(percent !== undefined ? { OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: String(percent) } : {}), ...env });
+  return percent !== undefined && percent > 10 ? applyOverrides(config, { [FORCE_NAME]: true }) : config;
+};
 
-const route = (config: ReturnType<typeof readFreeConfig>, personId: number | undefined, providerSpend: ProviderSpend = NO_SPEND, model = deepseek) => {
-  const served = routeServing(model, { creditUsedUsd: 0, openaiCreditUsedUsd: 0, providerSpend }, config, personId);
+const route = (config: ReturnType<typeof readFreeConfig>, personId: number | undefined, providerSpend: ProviderSpend = NO_SPEND, model = deepseek, recentlyOk?: readonly ProviderId[]) => {
+  const served = routeServing(model, { creditUsedUsd: 0, openaiCreditUsedUsd: 0, providerSpend }, config, personId, false, recentlyOk);
   return served ? { provider: served.provider, backups: served.backups ?? [] } : undefined;
 };
 
@@ -129,6 +135,19 @@ describe("DeepSeek split: routing", () => {
     assert.deepEqual(route(config, inside(10)), { provider: "openrelay", backups: [] });
   });
 
+  it("a share above 10 is a canary until Open Relay has served in the last 24h or is forced", () => {
+    const unforced = readFreeConfig({ ...BASE_ENV, ...ON, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "25" });
+    const canary = ids(10_000).find((id) => {
+      const bucket = splitBucket(id, "openrelay", MODEL);
+      return bucket >= 10 && bucket < 25;
+    })!;
+    // 25% is stored as sent, but routes as the 10% canary until Open Relay has served or is forced.
+    assert.deepEqual(route(unforced, canary), { provider: "luminal", backups: ["openrelay"] });
+    assert.deepEqual(route(unforced, inside(10)), { provider: "openrelay", backups: ["luminal"] });
+    assert.deepEqual(route(unforced, canary, NO_SPEND, deepseek, ["openrelay"]), { provider: "openrelay", backups: ["luminal"] });
+    assert.deepEqual(route(applyOverrides(unforced, { [FORCE_NAME]: true }), canary), { provider: "openrelay", backups: ["luminal"] });
+  });
+
   it("leaves Kimi alone: Open Relay first, then Liquid, for everyone, at any DeepSeek share", () => {
     const liquid = { LIQUID_INFERENCE_API_KEY: "sk-architect-test-secret", LIQUID_STATUS: "on" };
     const kimi = modelById(KIMI)!;
@@ -155,6 +174,9 @@ function answer(): Response {
 describe("DeepSeek split: requests", () => {
   it("sends each person to their upstream every time, Luminal's people to Open Relay on a Luminal failure, and shows the split on /v1/admin/providers", async () => {
     const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...ON, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "50" });
+    const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    // ENG-385: 50% is above the canary cap, so it needs the explicit force.
+    assert.equal((await service.request("POST", "/admin/config", { token: owner, body: { [KEY_NAME]: 50, force: true } })).status, 200);
     service.setOpenRelay(() => answer());
     const onRelay = ids(10_000, 200).find((id) => splitBucket(id, "openrelay", MODEL) < 50)!;
     const onLuminal = ids(10_000, 200).find((id) => splitBucket(id, "openrelay", MODEL) >= 50)!;
@@ -178,7 +200,6 @@ describe("DeepSeek split: requests", () => {
     assert.equal(response.headers.get("x-dl-fallback"), null);
     assert.deepEqual(rows(service).slice(-2).map((row) => [row.upstream, row.status]), [["luminal", "upstream_error"], ["openrelay", "ok"]]);
 
-    const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     const view = (await (await service.request("GET", "/v1/admin/providers?days=7", { token: owner })).json()) as { providers: Array<{ id: string; models?: Array<Record<string, unknown>> }> };
     const models = view.providers.find((provider) => provider.id === "openrelay")!.models!;
     assert.equal(models.find((model) => model.id === MODEL)!.firstChoicePercent, 50);

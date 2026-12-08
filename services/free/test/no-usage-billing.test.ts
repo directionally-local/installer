@@ -112,12 +112,15 @@ describe("requests that end without usage", () => {
     service.setLuminal(() => upstream([], "error"));
     const response = await chat(service, token, agentBody());
     await assert.rejects(response.text());
-    // An error object in the stream instead of content: the same.
+    // An error object in the stream instead of content: charged nothing, though ENG-385 counts a
+    // 200 that carried no answer as an empty upstream rather than an abandoned request.
     service.setLuminal(() => upstream([`data: ${JSON.stringify({ error: { message: "overloaded" } })}\n\n`], "done"));
     await (await chat(service, token, agentBody())).text();
     const after = await week(service, token);
     assert.deepEqual([after.tokens - start.tokens, after.usd - start.usd], [0, 0]);
-    for (const row of allRows(service).slice(-2)) assert.deepEqual([row.status, row.charged_tokens, row.cost_usd, row.credit_usd], ["no_usage", 0, 0, 0]);
+    const rows = allRows(service).slice(-2);
+    assert.deepEqual([rows[0]!.status, rows[0]!.charged_tokens, rows[0]!.cost_usd, rows[0]!.credit_usd], ["no_usage", 0, 0, 0]);
+    assert.deepEqual([rows[1]!.status, rows[1]!.charged_tokens, rows[1]!.cost_usd, rows[1]!.credit_usd], ["upstream_empty", 0, 0, 0]);
   });
 
   it("charges nothing for a non-streamed answer that is an error without usage", async () => {

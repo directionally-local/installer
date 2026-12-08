@@ -1,0 +1,327 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { DatabaseSync } from "node:sqlite";
+import { ADMIN_ID, createService, MODEL, NOW, SIGNING_KEY, sse, type Service } from "./harness.js";
+import { readFreeConfig } from "../src/config.js";
+import { modelById } from "../src/models.js";
+import { isUpstreamFailure } from "../src/routing-safety.js";
+import { applyOverrides } from "../src/runtime-config.js";
+import { FIRST_CHOICE_CANARY_PERCENT, firstChoicePercent, firstChoicePercentCapped, splitBucket, type ProviderId } from "../src/providers.js";
+import { autoPauseDecisions, modelFailureCounts, upstreamFailureCounts, type UpstreamFailureRow } from "../src/routing-safety.js";
+
+/**
+ * ENG-385 routing safety: the canary cap on a first-choice upstream's share, empty 200s and
+ * broken streams counted as failures and retried on the next upstream, the 2-minute per-upstream
+ * auto-rollback ("auto: error rate") and the alerts for it and for a model failing 5% over
+ * 5 minutes. After the 7 Dec outage, one config change must not be able to take a model down.
+ */
+
+// After the harness, which stubs the cloudflare: modules app.ts imports.
+const { routeServing, runUpstreamSafety } = await import("../src/app.js");
+
+const PERCENT_KEY = "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017";
+const FORCE_KEY = "percent.force.openrelay.deepseek-v4.1-flash-1017";
+const deepseek = modelById(MODEL)!;
+const NO_SPEND = { usedUsd: {}, weekUsd: {} };
+const BASE_ENV = {
+  OPENROUTER_API_KEY: "k",
+  GITHUB_CLIENT_ID: "c",
+  GITHUB_CLIENT_SECRET: "s",
+  TOKEN_SIGNING_KEY: "x".repeat(32),
+  LUMINAL_API_KEY: "lum-test",
+  OPENRELAY_API_KEY: "or-test",
+  OPENRELAY_STATUS: "on",
+  OPENRELAY_MODELS: MODEL,
+};
+
+function db(service: Service): DatabaseSync {
+  service.directory();
+  return (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
+}
+
+function insertMinutes(service: Service, minute: number, upstream: string, model: string, requests: number, failures: number): void {
+  db(service).prepare("INSERT INTO upstream_failure_minutes (minute, upstream, model, requests, failures) VALUES (?, ?, ?, ?, ?)").run(minute, upstream, model, requests, failures);
+}
+
+/** A share set through the config, as an env value would. */
+const configWith = (percent: number) => readFreeConfig({ ...BASE_ENV, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: String(percent) });
+
+/** A person whose place in Open Relay's DeepSeek split is at or above `at` and under `under`. */
+const bucketBetween = (at: number, under: number): number =>
+  Array.from({ length: 100_000 }, (_, i) => i + 1).find((id) => splitBucket(id, "openrelay", MODEL) >= at && splitBucket(id, "openrelay", MODEL) < under)!;
+
+const routeProvider = (config: ReturnType<typeof readFreeConfig>, personId: number, recentlyOk?: readonly ProviderId[]) =>
+  routeServing(deepseek, { creditUsedUsd: 0, openaiCreditUsedUsd: 0, providerSpend: NO_SPEND }, config, personId, false, recentlyOk)?.provider as string | undefined;
+
+/** A service with Open Relay on and first for everyone (forced: 100% is above the canary cap). */
+async function relayFirst(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; owner: string }> {
+  const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", ...BASE_ENV, GITHUB_CLIENT_ID: "gh-client", GITHUB_CLIENT_SECRET: "gh-secret", TOKEN_SIGNING_KEY: SIGNING_KEY, ...vars });
+  const owner = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  // A fresh config sets at most 50: Open Relay first for its half of people, Luminal for the rest.
+  const set = await service.request("POST", "/admin/config", { token: owner, body: { [PERCENT_KEY]: 50, force: true } });
+  assert.equal(set.status, 200, await set.clone().text());
+  const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+  return { service, token, owner };
+}
+
+const chat = (service: Service, token: string, body: Record<string, unknown> = {}) =>
+  service.request("POST", "/v1/chat/completions", { token, body: { model: MODEL, messages: [{ role: "user", content: "hello" }], ...body } });
+
+function requestRows(service: Service): Array<{ upstream: string; status: string; upstream_error: number }> {
+  return db(service).prepare("SELECT upstream, status, upstream_error FROM requests ORDER BY id").all() as Array<{ upstream: string; status: string; upstream_error: number }>;
+}
+
+describe("ENG-385 canary: one change can't take a model down", () => {
+  it("counts a share above 10 as 10 until the upstream served in 24h, or is forced", () => {
+    assert.equal(FIRST_CHOICE_CANARY_PERCENT, 10);
+    const config = configWith(25);
+    assert.equal(firstChoicePercent(config, deepseek, "openrelay"), 25, "the setting itself is unchanged");
+    assert.equal(firstChoicePercentCapped(config, deepseek, "openrelay"), 10);
+    assert.equal(firstChoicePercentCapped(config, deepseek, "openrelay", "openrelay"), 25, "served in the last 24h");
+    assert.equal(firstChoicePercentCapped(config, deepseek, "openrelay", ["deepinfra", "openrelay"]), 25);
+    assert.equal(firstChoicePercentCapped(config, deepseek, "openrelay", ["deepinfra"]), 10, "another upstream's success doesn't count");
+    assert.equal(firstChoicePercentCapped(applyOverrides(config, { [FORCE_KEY]: true }), deepseek, "openrelay"), 25, "forced");
+    assert.equal(firstChoicePercentCapped(applyOverrides(config, { [FORCE_KEY]: false }), deepseek, "openrelay"), 10);
+    // A share at or under the canary is never capped: the default 0, and 10 set on purpose.
+    assert.equal(firstChoicePercentCapped(configWith(10), deepseek, "openrelay"), 10);
+    assert.equal(firstChoicePercentCapped(configWith(7), deepseek, "openrelay"), 7);
+    assert.equal(firstChoicePercentCapped(configWith(0), deepseek, "openrelay"), 0);
+    assert.equal(firstChoicePercentCapped(configWith(100), deepseek, "openrelay"), 10);
+    assert.equal(firstChoicePercentCapped(applyOverrides(configWith(100), { [FORCE_KEY]: true }), deepseek, "openrelay"), 100, "forced, as written at any value");
+  });
+
+  it("routes a person in buckets 10..24 to Open Relay only once it served or is forced", () => {
+    const person = bucketBetween(10, 25);
+    assert.ok(person !== undefined);
+    const config = configWith(25);
+    assert.equal(routeProvider(config, person), "luminal");
+    assert.equal(routeProvider(config, person, ["openrelay"]), "openrelay");
+    assert.equal(routeProvider(applyOverrides(config, { [FORCE_KEY]: true }), person), "openrelay");
+    // Someone under 10% always gets Open Relay first.
+    const under = Array.from({ length: 500 }, (_, i) => i + 1).find((id) => splitBucket(id, "openrelay", MODEL) < 10)!;
+    assert.equal(routeProvider(config, under), "openrelay");
+  });
+
+  it("routes a share at or under the canary as written: 10 is never capped", () => {
+    const people = Array.from({ length: 2_000 }, (_, i) => i + 1_000_000);
+    const share = people.filter((id) => routeProvider(configWith(10), id) === "openrelay").length / people.length;
+    assert.ok(Math.abs(share - 0.1) < 0.02, "10%: " + share);
+    assert.equal(people.filter((id) => routeProvider(configWith(0), id) === "openrelay").length, 0);
+  });
+
+  it("/admin/config stores a share as sent and says when it routes as a canary", async () => {
+    const { service, owner } = await relayFirst();
+    const post = (body: Record<string, unknown>) => service.request("POST", "/admin/config", { token: owner, body });
+    const view = async () => (await (await service.request("GET", "/admin/config", { token: owner })).json()) as { effective: Record<string, unknown>; log: Array<{ changedByLogin: string }> };
+    // Start from no force: relayFirst forced its 50% share.
+    assert.equal((await post({ [FORCE_KEY]: null })).status, 200);
+    // 60 without force: stored as sent, and the reply says it routes as a canary.
+    const capped = await post({ [PERCENT_KEY]: 60 });
+    assert.equal(capped.status, 200, await capped.clone().text());
+    assert.deepEqual(((await capped.json()) as { canaryCapped?: string[] }).canaryCapped, [PERCENT_KEY]);
+    assert.equal((await view()).effective[PERCENT_KEY], 60);
+    assert.equal((await view()).effective[FORCE_KEY] ?? undefined, undefined);
+    // 100 without force is stored as sent too: there is no ceiling.
+    assert.equal((await post({ [PERCENT_KEY]: 100 })).status, 200);
+    assert.equal((await view()).effective[PERCENT_KEY], 100);
+    // Forced: routes as written, so nothing is canary-capped, and the force is logged.
+    const forced = await post({ [PERCENT_KEY]: 60, force: true });
+    assert.equal(forced.status, 200, await forced.clone().text());
+    assert.equal(((await forced.json()) as { canaryCapped?: string[] }).canaryCapped, undefined);
+    assert.equal((await view()).effective[FORCE_KEY], true);
+    assert.ok((await view()).log.some((entry) => entry.changedByLogin === "auto: first-choice share forced"));
+  });
+});
+
+describe("ENG-385 empty 200s and broken streams", () => {
+  it("retries a non-stream 200 with no content, tool calls or reasoning", async () => {
+    const { service, token } = await relayFirst();
+    service.setOpenRelay(() => Response.json({ id: "or_1", object: "chat.completion", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "" } }] }));
+    const response = await chat(service, token);
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /hi/);
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.luminal.length, 1);
+    const rows = requestRows(service);
+    assert.deepEqual(rows.map((row) => [row.upstream, row.status]), [["openrelay", "upstream_empty"], ["luminal", "ok"]]);
+    assert.equal(rows[0]!.upstream_error, 1);
+  });
+
+  it("retries a stream that ends with [DONE] and no visible content", async () => {
+    const { service, token } = await relayFirst();
+    service.setOpenRelay(() => sse([JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant" } }] })]));
+    const response = await chat(service, token, { stream: true });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /hi/);
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.luminal.length, 1);
+    assert.deepEqual(requestRows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_empty"], ["luminal", "ok"]]);
+  });
+
+  it("retries a stream that ends with no [DONE] and no visible content", async () => {
+    const { service, token } = await relayFirst();
+    service.setOpenRelay(() => sse([JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant" } }] })]));
+    const response = await chat(service, token, { stream: true });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /hi/);
+    assert.equal(service.calls.luminal.length, 1);
+  });
+
+  it("a tool call with no text is an answer, not an empty one", async () => {
+    const { service, token } = await relayFirst();
+    service.setOpenRelay(() =>
+      Response.json({
+        id: "or_2",
+        object: "chat.completion",
+        choices: [{ index: 0, finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "ls", arguments: "{}" } }] } }],
+      }),
+    );
+    const response = await chat(service, token);
+    assert.equal(response.status, 200);
+    assert.equal(service.calls.luminal.length, 0, "not retried");
+    assert.deepEqual(requestRows(service).map((row) => row.upstream), ["openrelay"]);
+  });
+
+  it("does not retry an answer that has content", async () => {
+    const { service, token } = await relayFirst();
+    service.setOpenRelay(() => Response.json({ id: "or_1", object: "chat.completion", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "hi" } }] }));
+    const response = await chat(service, token);
+    assert.equal(response.status, 200);
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.luminal.length, 0);
+  });
+});
+
+describe("ENG-385 auto-pause decisions", () => {
+  it("pauses above 20% with at least 20 requests, strictly", () => {
+    const counts = (requests: number, failures: number) => new Map([["openrelay|m", { requests, failures }]]);
+    const decided = autoPauseDecisions(counts(20, 5), new Map());
+    assert.equal(decided.decisions.length, 1);
+    assert.equal(decided.decisions[0]!.subject, "dl free tier: auto-paused openrelay for m");
+    assert.equal(decided.decisions[0]!.text, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%). It is paused for that model now (auto: error rate); requests go to the model's other upstreams.");
+    assert.equal(decided.decisions[0]!.slack, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%).");
+    assert.equal(autoPauseDecisions(counts(19, 19), new Map()).decisions.length, 0, "under 20 requests");
+    assert.equal(autoPauseDecisions(counts(20, 4), new Map()).decisions.length, 0, "exactly 20%");
+  });
+
+  it("alerts on a poor model above 5%, with a provider-free Slack line", () => {
+    const poor = autoPauseDecisions(new Map(), new Map([["m", { requests: 20, failures: 2 }]]));
+    assert.equal(poor.poorModels.length, 1);
+    assert.equal(poor.poorModels[0]!.subject, "dl free tier: m failing (10%)");
+    assert.equal(poor.poorModels[0]!.text, "dl free tier: m failed 2 of 20 requests in the last 5 minutes (10%).");
+    assert.equal(poor.poorModels[0]!.slack, "dl free tier: m failing (10%) — 2 of 20 requests in the last 5 minutes");
+    assert.doesNotMatch(poor.poorModels[0]!.slack, /openrelay|luminal|deepinfra|openai|fireworks|liquid|autoloops/i);
+    assert.equal(autoPauseDecisions(new Map(), new Map([["m", { requests: 20, failures: 1 }]])).poorModels.length, 0, "exactly 5%");
+  });
+
+  it("counts a timeout, an error and a rate limit as a failure, not a clamped stream or an abandonment", () => {
+    assert.equal(isUpstreamFailure({ upstreamError: 0, upstreamOutcome: "timeout" }), true);
+    assert.equal(isUpstreamFailure({ upstreamError: 0, upstreamOutcome: "rate_limited" }), true);
+    assert.equal(isUpstreamFailure({ upstreamError: 0, upstreamOutcome: "error" }), true);
+    assert.equal(isUpstreamFailure({ upstreamError: 0, upstreamOutcome: "stream_error" }), false, "the content was clamped");
+    assert.equal(isUpstreamFailure({ upstreamError: 0, upstreamOutcome: "ok" }), false);
+  });
+
+  it("counts attributed rows once and legacy rows to every upstream, and respects the window", () => {
+    const rows: UpstreamFailureRow[] = [
+      { at: 1_000, upstream: "openrelay", model: MODEL, attribute: 1, upstreamError: 1, upstreamOutcome: "error", status: "upstream_error" },
+      { at: 1_000, upstream: "openrelay", model: MODEL, attribute: 1, upstreamError: 0, upstreamOutcome: "ok", status: "ok" },
+      { at: 1_000, upstream: "openrelay", model: MODEL, attribute: 1, upstreamError: 0, upstreamOutcome: "ok", status: "abandoned" },
+      { at: 1_000, upstream: "luminal", model: MODEL, attribute: 0, upstreamError: 1, upstreamOutcome: "timeout", status: "upstream_timeout" },
+    ];
+    const entries = upstreamFailureCounts(rows, 0);
+    assert.deepEqual(entries.get(`openrelay|${MODEL}`), { requests: 3, failures: 2 }, "two attributed + the legacy estimate");
+    assert.deepEqual(entries.get(`luminal|${MODEL}`), { requests: 1, failures: 1 });
+    assert.deepEqual(entries.get(`fireworks|${MODEL}`), { requests: 1, failures: 1 }, "the legacy row counts to every upstream");
+    assert.equal(upstreamFailureCounts(rows, 2_000).size, 0, "outside the window");
+    assert.deepEqual(modelFailureCounts(rows, 0).get(MODEL), { requests: 3, failures: 2 });
+    assert.equal(modelFailureCounts(rows, 2_000).size, 0);
+  });
+});
+
+describe("ENG-385 Directory auto-rollback", () => {
+  it("queues, applies and logs a pause, once", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV });
+    const minute = Math.floor(NOW / 60_000);
+    insertMinutes(service, minute, "openrelay", MODEL, 20, 5);
+    const result = await service.directory().checkUpstreamSafety(NOW);
+    assert.equal(result.decisions.length, 1);
+    assert.equal(result.decisions[0]!.upstream, "openrelay");
+    const queue = await service.directory().takeAutoPauseQueue(NOW);
+    assert.equal(queue.length, 1);
+    assert.equal(queue[0]!.upstream, "openrelay");
+    assert.equal(queue[0]!.model, MODEL);
+    assert.equal(await service.directory().applyAutoPause("openrelay", MODEL, queue[0]!.queueId, NOW), true);
+    const setting = db(service).prepare("SELECT value FROM settings WHERE key = 'override:providerStatus.openrelay'").get() as { value: string };
+    assert.equal(JSON.parse(setting.value), "paused");
+    assert.equal(await service.directory().applyAutoPause("openrelay", MODEL, queue[0]!.queueId, NOW), false, "the queue row is gone");
+    const log = db(service).prepare("SELECT changed_by_login FROM config_log WHERE key = 'providerStatus.openrelay'").all() as Array<{ changed_by_login: string }>;
+    assert.ok(log.some((row) => row.changed_by_login === "auto: error rate"));
+  });
+
+  it("records the minute counts and the last success from real requests", async () => {
+    const { service, token } = await relayFirst();
+    assert.equal((await chat(service, token)).status, 200);
+    const ok = db(service).prepare("SELECT at FROM upstream_last_ok WHERE upstream = 'openrelay' AND model = ?").get(MODEL) as { at: number } | undefined;
+    assert.ok(ok, "a served request is the last ok");
+    const counts = db(service).prepare("SELECT requests, failures FROM upstream_failure_minutes WHERE upstream = 'openrelay' AND model = ?").all(MODEL) as Array<{ requests: number; failures: number }>;
+    assert.equal(counts.length, 1);
+    assert.equal(counts[0]!.requests, 1);
+    assert.equal(counts[0]!.failures, 0);
+  });
+
+  it("reads only the window it is given", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV });
+    const minute = Math.floor(NOW / 60_000);
+    insertMinutes(service, minute - 5, "openrelay", MODEL, 20, 5);
+    assert.equal((await service.directory().checkUpstreamSafety(NOW)).decisions.length, 0, "outside the default 2-minute window");
+    assert.equal((await service.directory().checkUpstreamSafety(NOW, 10)).decisions.length, 1, "inside a pinned 10-minute window");
+  });
+
+  it("alerts a poor model once in five minutes", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV });
+    const minute = Math.floor(NOW / 60_000);
+    insertMinutes(service, minute, "openrelay", MODEL, 20, 2);
+    assert.equal((await service.directory().checkUpstreamSafety(NOW)).poorModels.length, 1);
+    assert.equal((await service.directory().checkUpstreamSafety(NOW + 60_000)).poorModels.length, 0, "deduped within 5 minutes");
+  });
+
+  it("a lift inside the incident holds; a new burst afterwards pauses again", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV });
+    const now = service.clock.now;
+    const minute = Math.floor(now / 60_000);
+    insertMinutes(service, minute - 1, "openrelay", MODEL, 10, 6);
+    insertMinutes(service, minute, "openrelay", MODEL, 10, 4);
+    assert.equal(await service.directory().liftAutoPause("openrelay", MODEL, now + 30_000), true, "lifted a moment after the burst");
+    assert.equal((await service.directory().checkUpstreamSafety(now)).decisions.length, 0, "the lift holds for this incident");
+    // A lift ten minutes ago doesn't cover this one: a new burst after it pauses it again.
+    db(service).prepare("UPDATE auto_pause_lift SET lifted_at = ? WHERE upstream = 'openrelay'").run(now - 10 * 60_000);
+    db(service).prepare("UPDATE upstream_failure_minutes SET requests = requests + 10 WHERE minute = ? AND upstream = 'openrelay'").run(minute);
+    assert.equal((await service.directory().checkUpstreamSafety(now)).decisions.length, 1);
+  });
+
+  it("posts the auto-pause and poor-model alerts to Slack", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV, SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/test" });
+    const minute = Math.floor(NOW / 60_000);
+    insertMinutes(service, minute, "openrelay", MODEL, 20, 5);
+    const posts: string[] = [];
+    const fetcher = async (url: string): Promise<Response> => {
+      posts.push(url);
+      return new Response("ok");
+    };
+    await runUpstreamSafety(service.env as never, fetcher as never, () => NOW);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(posts.some((url) => url.includes("hooks.slack.com")), "the Slack webhook was posted to");
+  });
+
+  it("records a lift, and an admin autoLift reports it", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV, GITHUB_CLIENT_ID: "gh-client", GITHUB_CLIENT_SECRET: "gh-secret", TOKEN_SIGNING_KEY: SIGNING_KEY });
+    assert.equal(await service.directory().liftAutoPause("openrelay", MODEL, NOW), true);
+    const row = db(service).prepare("SELECT lifted_at FROM auto_pause_lift WHERE upstream = 'openrelay' AND model = ?").get(MODEL) as { lifted_at: number };
+    assert.equal(row.lifted_at, NOW);
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const body = (await (await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.openrelay": "on", autoLift: true } })).json()) as { lifted?: string[] };
+    assert.ok(body.lifted && body.lifted.length > 0, "the other models the provider serves are lifted");
+    assert.ok(body.lifted!.every((entry) => entry.startsWith("openrelay|")));
+  });
+});

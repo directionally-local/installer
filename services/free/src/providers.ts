@@ -31,6 +31,7 @@
 import { openRelayRules, shapeOpenRelayRequest, type ShapedRequest } from "./openrelay-shape.js";
 import type { FreeConfig, Prices } from "./config.js";
 import { DEEPSEEK_MODEL, FREE_MODELS, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
+export function mKEY(m: FreeModel): string { return m.id.slice(m.id.lastIndexOf("/") + 1); }
 
 export type ProviderId = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "autoloops";
 export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks", "autoloops"];
@@ -264,6 +265,15 @@ export type RegistrySettingsConfig = {
    * Autoloops first.
    */
   "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": number;
+  /**
+   * ENG-385: the canary cap's explicit force, per first-choice upstream and model. `true` lets a
+   * `firstChoicePercent` above FIRST_CHOICE_CANARY_PERCENT route as written; null (the default)
+   * keeps the cap until the upstream has served a real request successfully in the last 24h.
+   */
+  "percent.force.openrelay.deepseek-v4.1-flash-1017": boolean | null;
+  "percent.force.deepinfra.deepseek-v4.1-flash-1017": boolean | null;
+  "percent.force.deepinfra.kimi-k3.1-pro": boolean | null;
+  "percent.force.autoloops.deepseek-v4.1-flash-1017": boolean | null;
 };
 
 /**
@@ -353,6 +363,11 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": undefined,
   // Nobody is sent to Autoloops first until a share is set.
   "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": 0,
+  // ENG-385: no first-choice share above the canary cap is forced until the owner says so.
+  "percent.force.openrelay.deepseek-v4.1-flash-1017": null,
+  "percent.force.deepinfra.deepseek-v4.1-flash-1017": null,
+  "percent.force.deepinfra.kimi-k3.1-pro": null,
+  "percent.force.autoloops.deepseek-v4.1-flash-1017": null,
 };
 
 function exchangeDefaults(upstreamModel: string): { allow: readonly string[]; maxPrices: Prices } {
@@ -585,6 +600,48 @@ export function isFirstChoicePercent(value: unknown): value is number {
 export function firstChoicePercent(config: Partial<RegistrySettingsConfig>, model: FreeModel, provider: ProviderId): number {
   const value = (config as Record<string, unknown>)[`firstChoicePercent.${provider}.${modelKey(model)}`];
   return typeof value === "number" && Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
+}
+
+/** A new first-choice upstream is canaried: a share above this counts as this (ENG-385). */
+export const FIRST_CHOICE_CANARY_PERCENT = 10;
+
+/**
+ * `firstChoicePercent(...)` as routing uses it (ENG-385). There is no ceiling: a forced share, or
+ * one whose upstream has served a real request successfully in the last 24h (`recentlyOk`),
+ * routes as written at any value 0-100. Otherwise a share above FIRST_CHOICE_CANARY_PERCENT counts
+ * as the canary; a share of the canary or under counts as written. The Fast plans' upstream
+ * (Fireworks) is never capped: its allowlist gates it and a standard account never reaches it.
+ */
+export function firstChoicePercentCapped(
+  config: Partial<RegistrySettingsConfig>,
+  model: FreeModel,
+  provider: ProviderId,
+  recentlyOk?: ProviderId | readonly ProviderId[],
+): number {
+  const raw = firstChoicePercent(config, model, provider);
+  const forced = (config as Record<string, unknown>)['percent.force.' + provider + '.' + modelKey(model)] === true;
+  const served = Array.isArray(recentlyOk) ? recentlyOk.indexOf(provider) !== -1 : recentlyOk === provider;
+  if (forced || served) return raw;
+  return raw > FIRST_CHOICE_CANARY_PERCENT ? FIRST_CHOICE_CANARY_PERCENT : raw;
+}
+
+/**
+ * The share a person gets, in the split: `firstChoiceFor` on the canary-capped share (ENG-385).
+ * A gated pilot (Fireworks) keeps `firstChoiceFor`'s allowlist rule, whatever the share says.
+ */
+export function firstChoiceServing(
+  config: Partial<RegistrySettingsConfig>,
+  model: FreeModel,
+  provider: ProviderId,
+  personId: string | number | undefined,
+  fast: boolean,
+  recentlyOk?: ProviderId | readonly ProviderId[],
+): boolean {
+  if (providerSpec(provider).allowlistedOnly === true) return firstChoiceFor(config, model, provider, personId, fast);
+  const percent = firstChoicePercentCapped(config, model, provider, recentlyOk);
+  if (percent >= 100) return true;
+  if (percent <= 0 || personId === undefined) return false;
+  return splitBucket(personId, provider, model.id) < percent;
 }
 
 /**

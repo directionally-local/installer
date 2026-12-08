@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { createService, luminalUsage, MODEL, openRelayUsage, sse, type Service } from "./harness.js";
+import { createService, luminalUsage, MODEL, openRelayUsage, servedRecently, sse, type Service } from "./harness.js";
 import { degenerate, DegenerateWatch, guardStream } from "../src/degenerate.js";
 
 /**
@@ -21,6 +21,8 @@ const ip = () => `10.21.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...vars });
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+  // ENG-385: a share above 10 routes as written only once the upstream has served in the last 24h.
+  if (Number(vars.OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH ?? NaN) > 10) servedRecently(service, "openrelay");
   return { service, token };
 }
 
@@ -37,6 +39,19 @@ function rows(service: Service): Array<Record<string, any>> {
 function reasoningStream(pieces: string[], tail: Array<Record<string, unknown>> = []): Response {
   const chunks = [
     ...pieces.map((piece) => ({ choices: [{ index: 0, delta: { reasoning_content: piece }, finish_reason: null }] })),
+    ...tail,
+    { choices: [], usage: openRelayUsage(1_000, 50_000) },
+  ];
+  return sse(chunks.map((chunk) => JSON.stringify(chunk)), { split: true });
+}
+
+/**
+ * The same stream with visible content (ENG-385: only text or tool calls stop the head; reasoning
+ * alone does not). A stream that turns to junk after visible output is cut, not retried.
+ */
+function contentStream(pieces: string[], tail: Array<Record<string, unknown>> = []): Response {
+  const chunks = [
+    ...pieces.map((piece) => ({ choices: [{ index: 0, delta: { content: piece }, finish_reason: null }] })),
     ...tail,
     { choices: [], usage: openRelayUsage(1_000, 50_000) },
   ];
@@ -142,7 +157,9 @@ describe("degenerate output: the service", () => {
   it("cuts a stream that turns to junk after good output with an error, and charges nothing", async () => {
     const { service, token } = await member(FIRST);
     const good = Array.from({ length: 30 }, (_, index) => `Step ${index}: read the next file and note what it does. `);
-    service.setOpenRelay(() => reasoningStream([...good, ...Array(2_000).fill(JUNK)], [{ choices: [{ index: 0, delta: { content: "never sent" }, finish_reason: "stop" }] }]));
+    // Visible content: once some has passed, junk cuts the stream (ENG-385 holds the head only
+    // until text or a tool call, so a reasoning-only answer can still be retried instead).
+    service.setOpenRelay(() => contentStream([...good, ...Array(2_000).fill(JUNK)], [{ choices: [{ index: 0, delta: { content: "never sent" }, finish_reason: "stop" }] }]));
     let body = "";
     const logged = await captureErrors(async () => {
       const response = await chat(service, token, { stream: true });

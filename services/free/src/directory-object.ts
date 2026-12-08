@@ -21,7 +21,8 @@ import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAler
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
 import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
-import { DEEPSEEK_MODEL, familyOf, FREE_MODELS, isFirstChoice, upstreamsOf, type Family } from "./models.js";
+import { DEEPSEEK_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
+import { autoPauseDecisions, isUpstreamFailure, POOR_MODEL_WINDOW_MS, ROUTING_SAFETY_SCHEMA, type AutoPauseDecision, type PoorModelDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
 import { applyOverrides, readOverrides, type Overrides, type SettingChange } from "./runtime-config.js";
@@ -405,6 +406,8 @@ export interface Gate {
   personProviderWeekUsd?: Partial<Record<string, number>>;
   /** Providers skipped for now after naming a wait (Open Relay's 429 "retry after Ns"); absent when none. */
   cooledDown?: string[];
+  /** Upstreams that served a model successfully in the last 24h (ENG-385's canary cap); absent when none. */
+  recentlyOk?: Array<{ upstream: string; model: string }>;
 }
 
 /** A registry provider's credit for GET /admin/providers: never shown publicly. */
@@ -1304,7 +1307,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -3328,7 +3331,14 @@ export class DirectoryObject extends DurableObject {
       providerSpend: { ...providerSpend(this.ctx.storage.sql, now, spend), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) },
       ...(githubId !== undefined ? { personProviderWeekUsd: personProviderWeek(this.ctx.storage.sql, githubId, now) } : {}),
       ...cooledDownProviders(this.ctx.storage.sql, now),
+      ...this.#recentlyOk(now),
     };
+  }
+
+  /** The upstreams that served a model successfully in the last 24h (ENG-385's canary cap). */
+  #recentlyOk(now: number): { recentlyOk?: Array<{ upstream: string; model: string }> } {
+    const rows = this.ctx.storage.sql.exec<{ upstream: string; model: string }>("SELECT upstream, model FROM upstream_last_ok WHERE at >= ?", now - DAY_MS).toArray();
+    return rows.length > 0 ? { recentlyOk: rows } : {};
   }
 
   /**
@@ -4129,6 +4139,30 @@ export class DirectoryObject extends DurableObject {
         completionTokens: record.completionTokens,
         creditUsd: credit + openaiCredit + registryCredit,
       });
+      // ENG-385: the auto-rollback's minute counts, and the last success per upstream and model
+      // (the canary cap's 24h exemption). An abandoned reservation never served anything.
+      if (record.status !== "abandoned") {
+        const minute = Math.floor(record.at / 60_000);
+        const failed = isUpstreamFailure({ upstreamError: record.upstreamError, upstreamOutcome: outcome, status: record.status }) ? 1 : 0;
+        this.ctx.storage.sql.exec(
+          `INSERT INTO upstream_failure_minutes (minute, upstream, model, requests, failures) VALUES (?, ?, ?, 1, ?)
+           ON CONFLICT (minute, upstream, model) DO UPDATE SET requests = requests + 1, failures = failures + excluded.failures`,
+          minute,
+          upstream,
+          record.model,
+          failed,
+        );
+        this.ctx.storage.sql.exec("DELETE FROM upstream_failure_minutes WHERE minute < ?", minute - 60);
+        if (failed === 0) {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO upstream_last_ok (upstream, model, at) VALUES (?, ?, ?)
+             ON CONFLICT (upstream, model) DO UPDATE SET at = MAX(upstream_last_ok.at, excluded.at)`,
+            upstream,
+            record.model,
+            record.at,
+          );
+        }
+      }
       if (!admin) {
         const day = Math.floor(record.at / DAY_MS);
         this.ctx.storage.sql.exec(
@@ -4195,6 +4229,113 @@ export class DirectoryObject extends DurableObject {
       if (policy && free) alerts.push(...this.#spendAlerts(record.at, policy));
     });
     return alerts;
+  }
+
+  // ─── Routing safety (ENG-385, routing-safety.ts) ─────────────────────────
+
+  /**
+   * The auto-rollback's check: the last 2 minutes' failure rate per upstream and model, and the
+   * last 5 minutes' per model. Decided upstreams are queued in `auto_pause` for the cron step to
+   * apply; a poor model is alerted at most once in five minutes. `recentlyOk` is the last 24h's
+   * successful upstreams, for the canary cap.
+   */
+  async checkUpstreamSafety(now: number, windowMinutes = 2): Promise<{ decisions: AutoPauseDecision[]; poorModels: PoorModelDecision[]; recentlyOk: Array<{ upstream: string; model: string }> }> {
+    // Read before the transaction: an instance lookup may return a promise.
+    const lifts = new Map((await this.liftRows()).map((row) => [`${row.upstream}|${row.model}`, row.lifted_at]));
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const minute = Math.floor(now / 60_000);
+      const entryRows = sql
+        .exec<{ upstream: string; model: string; requests: number; failures: number }>(
+          "SELECT upstream, model, SUM(requests) AS requests, SUM(failures) AS failures FROM upstream_failure_minutes WHERE minute > ? GROUP BY upstream, model",
+          minute - windowMinutes,
+        )
+        .toArray();
+      const entryCounts = new Map(entryRows.map((row) => [`${row.upstream}|${row.model}`, { requests: row.requests, failures: row.failures }]));
+      const modelRows = sql
+        .exec<{ model: string; requests: number; failures: number }>(
+          "SELECT model, SUM(requests) AS requests, SUM(failures) AS failures FROM upstream_failure_minutes WHERE minute > ? GROUP BY model",
+          minute - 5,
+        )
+        .toArray();
+      const modelCounts = new Map(modelRows.map((row) => [row.model, { requests: row.requests, failures: row.failures }]));
+      const { decisions, poorModels } = autoPauseDecisions(entryCounts, modelCounts);
+      const written: AutoPauseDecision[] = [];
+      for (const decision of decisions) {
+        // Only queue a pause while the failure is still true now (the window may have moved on).
+        const current = sql
+          .exec<{ failures: number }>("SELECT COALESCE(SUM(failures), 0) AS failures FROM upstream_failure_minutes WHERE upstream = ? AND model = ? AND minute > ?", decision.upstream, decision.model, minute - windowMinutes)
+          .toArray()[0];
+        if ((current?.failures ?? 0) <= 0) continue;
+        // A lift inside this very incident holds: an admin who turned it back on is not overruled
+        // by the same failure burst. A new burst after the lift pauses it again.
+        const liftKey = `${decision.upstream}|${decision.model}`;
+        const liftedAt = lifts.get(liftKey);
+        const sinceLift = liftedAt === undefined ? -1 : liftedAt - (minute - windowMinutes) * 60_000;
+        if (sinceLift >= 0) continue;
+        sql.exec(
+          `INSERT INTO auto_pause (upstream, model, at, queue_id) VALUES (?, ?, ?, ?)
+           ON CONFLICT (upstream, model) DO UPDATE SET at = excluded.at, queue_id = excluded.queue_id`,
+          decision.upstream,
+          decision.model,
+          now,
+          now,
+        );
+        written.push(decision);
+      }
+      const poor: PoorModelDecision[] = [];
+      for (const decision of poorModels) {
+        const existing = sql.exec<{ at: number }>("SELECT at FROM poor_model_alert WHERE model = ?", decision.model).toArray()[0];
+        if (existing && now - existing.at < POOR_MODEL_WINDOW_MS) continue;
+        sql.exec("INSERT INTO poor_model_alert (model, at) VALUES (?, ?) ON CONFLICT(model) DO UPDATE SET at = excluded.at", decision.model, now);
+        poor.push(decision);
+      }
+      const recentlyOk = sql
+        .exec<{ upstream: string; model: string }>("SELECT upstream, model FROM upstream_last_ok WHERE at >= ?", now - DAY_MS)
+        .toArray()
+        .filter((row) => (modelById(row.model)?.firstChoice ?? []).some((upstream) => upstream.provider === row.upstream));
+      return { decisions: written, poorModels: poor, recentlyOk };
+    });
+  }
+
+  /** The pauses waiting to be applied, oldest first. */
+  async takeAutoPauseQueue(now: number, limit = 4): Promise<Array<{ upstream: string; model: string; at: number; queueId: number }>> {
+    return this.ctx.storage.sql
+      .exec<{ upstream: string; model: string; at: number; queue_id: number }>("SELECT upstream, model, at, queue_id FROM auto_pause ORDER BY queue_id LIMIT ?", limit)
+      .toArray()
+      .map((row) => ({ upstream: row.upstream, model: row.model, at: row.at, queueId: row.queue_id }));
+  }
+
+  /**
+   * Applies one queued pause: removes the queue row (false when it is gone, so a retried step
+   * doesn't pause twice), then writes `providerStatus.<upstream>` = "paused" unless an override
+   * already says so. The change is logged as "auto: error rate".
+   */
+  async applyAutoPause(upstream: string, model: string, queueId: number, now: number): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const removed = sql.exec("DELETE FROM auto_pause WHERE upstream = ? AND model = ? AND queue_id = ? RETURNING upstream", upstream, model, queueId).toArray().length;
+      if (removed === 0) return false;
+      const key = `providerStatus.${upstream}` as keyof Overrides;
+      const before = this.#overrides()[key];
+      // An explicit "paused" override is already the state we want; a missing one (the env value
+      // isn't readable here) is written anyway, so a lifted auto-pause is raised again.
+      if (before === "paused") return false;
+      // Stored as JSON like updateOverrides does, so readOverrides reads it back.
+      sql.exec("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", `override:${key}`, JSON.stringify("paused"));
+      this.#log(key, before, "paused", { githubId: 0, login: "auto: error rate", now });
+      return true;
+    });
+  }
+
+  /** Every manual lift of an auto-pause, by upstream and model (read before the check's transaction). */
+  async liftRows(): Promise<Array<{ upstream: string; model: string; lifted_at: number }>> {
+    return this.ctx.storage.sql.exec<{ upstream: string; model: string; lifted_at: number }>("SELECT upstream, model, lifted_at FROM auto_pause_lift").toArray();
+  }
+
+  /** Records that an admin lifted an auto-pause for one upstream and model; true when it was new. */
+  async liftAutoPause(upstream: string, model: string, now: number): Promise<boolean> {
+    return this.ctx.storage.sql.exec("INSERT OR IGNORE INTO auto_pause_lift (upstream, model, lifted_at) VALUES (?, ?, ?) RETURNING upstream", upstream, model, now).toArray().length > 0;
   }
 
   /** Marks an alert key sent; false when it already was. */

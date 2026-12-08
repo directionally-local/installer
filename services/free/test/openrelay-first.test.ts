@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, createService, liquidCompletion, luminalUsage, MODEL, servedRecently, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { creditPrices, isFirstChoice, modelById, onUpstream, upstreamsOf } from "../src/models.js";
 import { contextTooLong, firstChoiceUpstreams, isRegistryModelList, providerSettings, registryRoute } from "../src/providers.js";
@@ -29,6 +29,8 @@ async function member(vars: Record<string, string> = {}): Promise<{ service: Ser
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...vars });
   const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+  // ENG-385: a share above 10 routes as written only once the upstream has served in the last 24h.
+  if (Number(vars.OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH ?? NaN) > 10) servedRecently(service, "openrelay");
   return { service, token, admin };
 }
 
@@ -109,7 +111,8 @@ describe("Open Relay first: settings", () => {
     const { service, token, admin } = await member({ OPENRELAY_API_KEY: KEY });
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.openrelay.length, 0);
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.openrelay": "on", "providerModels.openrelay": [MODEL, KIMI], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100 } });
+    // ENG-385: 100% is above the canary cap, so it needs the explicit force (it has not served yet).
+    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.openrelay": "on", "providerModels.openrelay": [MODEL, KIMI], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100, force: true } });
     assert.equal(set.status, 200, await set.clone().text());
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.openrelay.length, 1);

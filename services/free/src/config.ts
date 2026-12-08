@@ -1015,6 +1015,8 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": usd(env.OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017"]!, "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
     "modelWeeklyCredit.openrelay.kimi-k3.1-pro": usd(env.OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.openrelay.kimi-k3.1-pro"]!, "OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
     "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": share("OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.openrelay.deepseek-v4.1-flash-1017"]),
+    // ENG-385: the canary cap's force is a runtime setting only (no env name).
+    "percent.force.openrelay.deepseek-v4.1-flash-1017": d["percent.force.openrelay.deepseek-v4.1-flash-1017"],
     "providerStatus.deepinfra": status("DEEPINFRA_STATUS", d["providerStatus.deepinfra"]),
     "providerCredit.deepinfra": amount(env.DEEPINFRA_CREDIT_USD, d["providerCredit.deepinfra"], "DEEPINFRA_CREDIT_USD"),
     "providerWeeklyCredit.deepinfra": usd(env.DEEPINFRA_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.deepinfra"]!, "DEEPINFRA_WEEKLY_CREDIT_USD"),
@@ -1025,7 +1027,9 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": usd(env.DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017"]!, "DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
     "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": usd(env.DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.deepinfra.kimi-k3.1-pro"]!, "DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
     "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": share("DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017"]),
+    "percent.force.deepinfra.deepseek-v4.1-flash-1017": d["percent.force.deepinfra.deepseek-v4.1-flash-1017"],
     "firstChoicePercent.deepinfra.kimi-k3.1-pro": share("DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO", d["firstChoicePercent.deepinfra.kimi-k3.1-pro"]),
+    "percent.force.deepinfra.kimi-k3.1-pro": d["percent.force.deepinfra.kimi-k3.1-pro"],
     "providerStatus.fireworks": status("FIREWORKS_STATUS", d["providerStatus.fireworks"]),
     "providerCredit.fireworks": amount(env.FIREWORKS_CREDIT_USD, d["providerCredit.fireworks"], "FIREWORKS_CREDIT_USD"),
     "providerWeeklyCredit.fireworks": usd(env.FIREWORKS_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.fireworks"]!, "FIREWORKS_WEEKLY_CREDIT_USD"),
@@ -1043,6 +1047,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerModels.autoloops": list("AUTOLOOPS_MODELS", d["providerModels.autoloops"], isRegistryModelList, "a comma-separated list of Autoloops model ids"),
     "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": usd(env.AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017"]!, "AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
     "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": share("AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.autoloops.deepseek-v4.1-flash-1017"]),
+    "percent.force.autoloops.deepseek-v4.1-flash-1017": d["percent.force.autoloops.deepseek-v4.1-flash-1017"],
   };
 }
 

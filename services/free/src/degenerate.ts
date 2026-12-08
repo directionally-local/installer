@@ -171,11 +171,21 @@ export type GuardResult = { degenerate: DegenerateInfo } | { empty: true } | { s
  * visible assistant content, a finish_reason, `[DONE]`/end, or the byte cap — regardless of
  * HEAD_CHARS and without the one-shot HEAD_WAIT_MS deadline — so a stream that ends with
  * `finish_reason: "length"` and no visible content can be returned as `{ empty: true }`.
+ *
+ * `"no-visible"` (every upstream but OpenRouter, ENG-385) reads the same way, but also returns
+ * `{ empty: true }` for a stream that ended with no visible content once its head is in (the
+ * stream ended or sent `[DONE]`), and for one that sent no content and no finish reason at all —
+ * an empty 200 is a failure, not an answer. A stream that errors while its head is being read is
+ * not retried: the failure surfaces as the stream's own. It keeps the one-shot HEAD_WAIT_MS: a
+ * model that thinks silently for longer is passed through (its first byte reaches the client, and
+ * a client that cancels is handled) rather than held with no response at all.
  */
-export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyOnTruncated?: boolean }): Promise<GuardResult> {
+export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyOnTruncated?: boolean | "no-visible" }): Promise<GuardResult> {
   const headChars = options.headChars ?? HEAD_CHARS;
   const headWaitMs = options.headWaitMs ?? HEAD_WAIT_MS;
   const emptyOnTruncated = options.emptyOnTruncated ?? false;
+  // Both modes wait for visible content (or the stream's end) instead of HEAD_CHARS.
+  const waitForContent = emptyOnTruncated !== false;
   const reader = body.getReader();
   const watch = new DegenerateWatch();
   let caught: DegenerateInfo | undefined;
@@ -192,11 +202,15 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   });
   const guard = { sse, onCaught: () => caught, onDegenerate: options.onDegenerate };
   try {
-    while (!caught && !sse.finished && (emptyOnTruncated ? !sse.hasVisibleContent : watch.chars < headChars) && headBytes < HEAD_MAX_BYTES) {
+    while (!caught && !sse.finished && (waitForContent ? !sse.hasVisibleContent : watch.chars < headChars) && headBytes < HEAD_MAX_BYTES) {
       const pending = reader.read();
       let result: ReadableStreamReadResult<Uint8Array> | "wait";
       try {
-        result = await Promise.race(emptyOnTruncated ? [pending] : [pending, deadline]);
+        // Only Autoloops waits as long as it takes (`true`): every other mode puts the head wait
+        // first so a thinking model's first byte reaches the client and a cancel during the head
+        // is not a deadlock (a slow head is passed through, not judged).
+        const racing = emptyOnTruncated === true ? [pending] : [pending, deadline];
+        result = await Promise.race(racing);
       } catch (error) {
         // A failed read in the head: replay what came and let the failure surface as before.
         return { stream: replay(head, reader, undefined, { failure: error }) };
@@ -221,8 +235,14 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
     await reader.cancel("degenerate").catch(() => undefined);
     return { degenerate: caught };
   }
-  if (emptyOnTruncated && sse.finishReason === "length" && !sse.hasVisibleContent) {
+  if (emptyOnTruncated === true && sse.finishReason === "length" && !sse.hasVisibleContent) {
     await reader.cancel("empty").catch(() => undefined);
+    return { empty: true };
+  }
+  const noVisible = sse.hasVisibleContent === false;
+  if (emptyOnTruncated === "no-visible" && noVisible) {
+    // Nothing visible when the stream is over: retried before any byte went out.
+    await reader.cancel(ended ? "ended" : "empty").catch(() => undefined);
     return { empty: true };
   }
   if (ended) return { stream: replay(head, reader, undefined) };
