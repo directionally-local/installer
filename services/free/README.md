@@ -2122,7 +2122,7 @@ reservation. When it reports none, the reservation is **never** charged. Instead
 | Stream failed or sent an error before any output | nothing | nothing |
 | Client cancelled before any output arrived | nothing | the realistic prompt below, no output (OpenAI bills input on a cancelled stream; Luminal and Liquid don't say; Open Relay: nothing) |
 | Non-streamed answer that is an error body without usage | nothing | nothing |
-| Stream that sent output, then was cut off (client abort, reset, no last chunk) | a realistic prompt at the person's cached share, plus the output streamed, at the model's prices | the same estimate at the provider's prices (Open Relay: nothing; Liquid: its reported charge when it sent one) |
+| Stream that sent output, then was cut off (client abort, reset, no last chunk) | a realistic prompt, fully fresh (the cache split is unknown), plus the output streamed, at the model's prices | the same estimate at the provider's prices (Open Relay: nothing; Liquid: its reported charge when it sent one) |
 | Reservation the request never settled (the alarm sweeps it after 30 minutes) | nothing | the realistic prompt, no output |
 
 - **Realistic prompt**: the request body at 4 bytes a token (`REALISTIC_BYTES_PER_TOKEN`), half
@@ -2130,11 +2130,12 @@ reservation. When it reports none, the reservation is **never** charged. Instead
 - **Cached share**: the person's own share of cached prompt tokens over everything providers
   reported for them (`account.prompt_seen`, `cached_seen`), once at least 50,000 prompt tokens
   were; until then, the plan mix's share (`PLAN_CACHED_SHARE`, 95.5 / (95.5 + 3.8), about 96%),
-  the same default the plan meters use for requests in flight. Assuming an uncached prompt would
-  count a new account's cut-off agent turn at 20-50x what it really used. The tokens charged use
-  `cachedTokenWeight` as usual. The prompt recorded against a provider's credit alone (cancelled
-  before output, abandoned) stays uncached until the person's share is known: our own books
-  are better over than under.
+  the same default the plan meters use for requests in flight. A request whose usage never
+  arrived is billed a fully fresh prompt, though: its cache split is unknown, and assuming the
+  person's share would discount an aborted stream 17-30x against the fresh prompt we sent. The
+  tokens charged use `cachedTokenWeight` as usual. The prompt recorded against a provider's
+  credit alone (cancelled before output, abandoned) keeps the person's known share, uncached
+  until it is known: our own books are better over than under.
 - **Output streamed**: counted as the stream passes through, never kept: the content chunks
   (text, reasoning, tool calls) or the characters at 3 a token, whichever says more. So a client
   can't avoid the charge by aborting after a long answer. The stream reads from the upstream
@@ -2146,8 +2147,8 @@ reservation. When it reports none, the reservation is **never** charged. Instead
 
 Example, a typical DeepSeek agent turn (~400 KB request, ~100k prompt tokens, 96% cached) cut
 off after 400 output tokens: before, the whole reservation (~265k tokens, ~$0.27 at $1/M); now
-about 6,300 tokens and $0.0008, what the same turn costs with usage. Cancelled before output: before
-the same ~$0.27, now nothing.
+about 100,400 tokens and $0.0036, the prompt fully fresh since the cache split is unknown.
+Cancelled before output: before the same ~$0.27, now nothing.
 
 `GET /admin/metrics` has, per day in `daily`, `noUsageRequests`, `noUsagePeople`,
 `noUsageChargedTokens` and `noUsageCostUsd`: requests settled without usage (status `no_usage`

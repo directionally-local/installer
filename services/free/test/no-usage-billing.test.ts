@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, createInvite, createService, luminalUsage, MODEL, openaiResponse, openRelayCompletion, openRelayUsage, responsesUsage, type Service } from "./harness.js";
 import { modelById } from "../src/models.js";
-import { PLAN_CACHED_SHARE } from "../src/plans.js";
 import { chargedTokens, costAtPrices, costAtPricesOrFallback, DEEPSEEK_MAX_OUTPUT_TOKENS, estimatedUsage, FALLBACK_USD_PER_MILLION_TOKENS, realisticPromptTokens, streamedOutputTokens, type Usage } from "../src/quota.js";
 
 /**
@@ -11,8 +10,8 @@ import { chargedTokens, costAtPrices, costAtPricesOrFallback, DEEPSEEK_MAX_OUTPU
  * that fails, a stream cut off part way. Before, each was charged its whole reservation (the
  * prompt at ~2 bytes a token, uncached, plus up to 65,536 tokens of output room) at $1 per
  * million tokens: about 100 times a normal DeepSeek agent request. Now: nothing when no output
- * was streamed; otherwise a realistic prompt at the person's cached share plus the output that
- * was streamed, at the model's own prices.
+ * was streamed; otherwise a realistic prompt, fully fresh (the cache split is unknown), plus the
+ * output that was streamed, at the model's own prices.
  */
 
 const DEEPSEEK = modelById(MODEL)!;
@@ -127,7 +126,7 @@ describe("requests that end without usage", () => {
     assert.deepEqual(await week(service, token), { tokens: 0, usd: 0 });
   });
 
-  it("charges a stream cut off part way a realistic prompt at the person's cached share, plus the output streamed, at DeepSeek's prices", async () => {
+  it("charges a stream cut off part way a realistic prompt fully fresh, plus the output streamed, at DeepSeek's prices", async () => {
     const { service, token } = await member();
     await prime(service, token);
     const start = await week(service, token);
@@ -138,13 +137,13 @@ describe("requests that end without usage", () => {
     const after = await week(service, token);
 
     const promptTokens = realisticPromptTokens(Math.ceil(bytesOf(agentBody()) / 2));
-    const usage: Usage = { promptTokens, cachedTokens: Math.floor(promptTokens * 0.96), completionTokens: streamedOutputTokens(1200, 200), costUsd: undefined };
+    const usage: Usage = { promptTokens, cachedTokens: 0, completionTokens: streamedOutputTokens(1200, 200), costUsd: undefined };
     assert.equal(usage.completionTokens, 400);
     assert.equal(after.tokens - start.tokens, chargedTokens(usage, WEIGHT));
     assert.ok(Math.abs(after.usd - start.usd - costAtPrices(usage, DEEPSEEK.prices)) < 1e-6);
-    // Before: ~265k tokens and ~$0.27; now ~4.5k tokens and ~$0.0003 (a normal turn's cost).
+    // Before: ~265k tokens and ~$0.27; now ~100k tokens and ~$0.0036 (the prompt fully fresh).
     const old = before(agentBody());
-    assert.ok(old.usd / (after.usd - start.usd) > 100, `before $${old.usd}, now $${after.usd - start.usd}`);
+    assert.ok(old.usd / (after.usd - start.usd) > 50, `before $${old.usd}, now $${after.usd - start.usd}`);
     const row = lastRow(service);
     assert.deepEqual([row.status, row.prompt_tokens, row.completion_tokens, row.cached_tokens], ["no_usage", usage.promptTokens, 400, usage.cachedTokens]);
     assert.ok(Math.abs(row.credit_usd - costAtPrices(usage, DEEPSEEK.creditPrices!)) < 1e-9, "the credit records the same estimate at Luminal's prices");
@@ -168,20 +167,35 @@ describe("requests that end without usage", () => {
     assert.ok(after.usd - start.usd >= (1000 * DEEPSEEK.prices.output) / 1_000_000);
   });
 
-  it("uses the plan mix's cached share when the person's own isn't known yet, not an uncached prompt", async () => {
+  it("bills a prompt with no reported usage fully fresh, not at the plan mix's cached share", async () => {
     const { service, token } = await member();
     service.setLuminal(() => upstream([chunk("abc")], "error"));
     await assert.rejects((await chat(service, token, agentBody())).text());
     const promptTokens = realisticPromptTokens(Math.ceil(bytesOf(agentBody()) / 2));
-    const usage: Usage = { promptTokens, cachedTokens: Math.floor(promptTokens * PLAN_CACHED_SHARE), completionTokens: 1, costUsd: undefined };
+    const usage: Usage = { promptTokens, cachedTokens: 0, completionTokens: 1, costUsd: undefined };
     const after = await week(service, token);
     assert.equal(after.tokens, chargedTokens(usage, WEIGHT));
     assert.ok(Math.abs(after.usd - costAtPrices(usage, DEEPSEEK.prices)) < 1e-6, "DeepSeek's own prices, never the $1/M fallback");
-    // A new account's cut-off ~100k-token agent turn: before, ~100k counted (all fresh); now ~4%+ of that.
-    const uncached = chargedTokens({ ...usage, cachedTokens: 0 }, WEIGHT);
-    assert.ok(uncached / after.tokens > 15, `uncached ${uncached}, now ${after.tokens}`);
     const row = lastRow(service);
-    assert.equal(row.cached_tokens, usage.cachedTokens);
+    assert.equal(row.cached_tokens, 0);
+  });
+
+  it("bills an aborted stream's prompt fully fresh, never at the assumed cached share", async () => {
+    const { service, token } = await member();
+    await prime(service, token);
+    const start = await week(service, token);
+    // 300 chunks of 6 characters in one read, then the upstream keeps going; the client aborts.
+    service.setLuminal(() => upstream([Array.from({ length: 300 }, (_, index) => chunk(String(100_000 + index))).join("")], "hang"));
+    const response = await chat(service, token, agentBody());
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    const after = await week(service, token);
+    const row = lastRow(service);
+    assert.equal(row.cached_tokens, 0, "the person's 96% share is known, but this request's cache split isn't");
+    const usage: Usage = { promptTokens: realisticPromptTokens(Math.ceil(bytesOf(agentBody()) / 2)), cachedTokens: 0, completionTokens: row.completion_tokens, costUsd: undefined };
+    assert.equal(after.tokens - start.tokens, chargedTokens(usage, WEIGHT));
+    assert.ok(Math.abs(after.usd - start.usd - costAtPrices(usage, DEEPSEEK.prices)) < 1e-6);
   });
 
   it("charges the abandoned reservation the alarm sweeps nothing", async () => {
@@ -255,7 +269,7 @@ describe("the no-usage estimate", () => {
     const today = metrics.daily.at(-1)!;
     assert.equal(today.noUsageRequests, 2);
     assert.equal(today.noUsagePeople, 1);
-    assert.ok(today.noUsageChargedTokens! > 0 && today.noUsageChargedTokens! < 10_000);
+    assert.ok(today.noUsageChargedTokens! > 0 && today.noUsageChargedTokens! < 200_000);
     assert.ok(today.noUsageCostUsd! > 0 && today.noUsageCostUsd! < 0.01);
   });
 });
