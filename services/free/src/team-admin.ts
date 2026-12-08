@@ -162,6 +162,11 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
     const memberAccount = githubIdOf(body.account);
     if (memberAccount === undefined) return apiError(400, "invalid_request", "account must be a GitHub id.");
     if (!(await account(c, memberAccount).exists())) return apiError(404, "not_found", "No such account.");
+    // Forming a team moves the account off its own plan, so an admin must say so explicitly.
+    const own = await account(c, memberAccount).planState(now, []);
+    if (own.tier !== "none" && body.keepPlan !== true) {
+      return apiError(409, "member_has_plan", `That account is on ${own.tier} of its own; adding it to a team moves it to the team tier and ends its own plan early. Send keepPlan: true to confirm.`);
+    }
     const added = await dir.addTeamMember({ teamId: id, account: memberAccount, actor, now });
     if (!added.ok) {
       if (added.reason === "no_such_team") return apiError(404, "no_such_team", "No such team.");
@@ -209,6 +214,8 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
     if (!body) return apiError(400, "invalid_request", "Send {tier}.");
     const tier = body.tier;
     if (!isTeamTier(tier)) return apiError(400, "invalid_request", "tier must be team, team_plus or team_max.");
+    const before = await dir.team(id);
+    if (before === undefined) return apiError(404, "no_such_team", "No such team.");
     const set = await dir.setTeamTier({ teamId: id, tier, actor, now });
     if (!set.ok) return apiError(404, "no_such_team", "No such team.");
     // Every open member moves to the new tier's allowance.
@@ -217,5 +224,26 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
     return json({ team: await teamView(c, config, set.team, now) });
   }
 
-  return apiError(405, "method_not_allowed", "Use GET /admin/teams, POST /admin/teams, GET /admin/teams/:id, POST /admin/teams/:id/members, POST /admin/teams/:id/members/:account/remove, POST /admin/teams/:id/seats or POST /admin/teams/:id/tier.");
+  // Deleting a team hands every seat back at once (it was set by hand, so there is nothing paid
+  // to honour to period end), the owner included. A member still paying for an individual plan is
+  // refused, naming the one to cancel first: freeing it would drop them off that plan unseen.
+  if (action === "delete") {
+    if (method !== "POST") return apiError(405, "method_not_allowed", "Use POST /admin/teams/:id/delete.");
+    const found = await dir.team(id);
+    if (!found) return apiError(404, "no_such_team", "No such team.");
+    const paying = await mapLimited(found.members, TEAM_MEMBER_CONCURRENCY, async (member) => {
+      const billing = await account(c, member.account).billing();
+      return billing.subscriptionId === null ? undefined : { account: member.account, plan: billing.tier };
+    });
+    const still = paying.filter((one): one is { account: number; plan: string } => one !== undefined);
+    if (still.length > 0) {
+      return apiError(409, "member_still_paying", `Cancel the individual plan of ${still.map((one) => `${one.account} (${one.plan})`).join(", ")} first; deleting the team would end it early.`, { members: still });
+    }
+    for (const member of found.members) await account(c, member.account).endTeamSeat({ now, until: now });
+    const deleted = await dir.deleteTeam({ teamId: id, actor, now });
+    if (!deleted.ok) return apiError(404, "no_such_team", "No such team.");
+    return json({ deleted: { id, tier: found.team.tier, seats: found.team.seats, members: found.members.length } });
+  }
+
+  return apiError(405, "method_not_allowed", "Use GET /admin/teams, POST /admin/teams, GET /admin/teams/:id, POST /admin/teams/:id/members, POST /admin/teams/:id/members/:account/remove, POST /admin/teams/:id/seats, POST /admin/teams/:id/tier or POST /admin/teams/:id/delete.");
 }

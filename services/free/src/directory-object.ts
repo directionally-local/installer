@@ -6454,6 +6454,22 @@ export class DirectoryObject extends DurableObject {
       return { ok: true as const, team: { ...teamRow(team), tier: input.tier, updatedAt: input.now } };
     });
   }
+
+  /**
+   * Deletes a team, closing its open seats (ENG-189). The accounts' own seats are released by the
+   * caller first; the rows stay for the record, marked removed.
+   */
+  async deleteTeam(input: { teamId: string; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true } | { ok: false; reason: "no_such_team" | "has_open_seats" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      sql.exec("UPDATE team_members SET removed_at = ? WHERE team_id = ? AND removed_at IS NULL", input.now, input.teamId);
+      sql.exec("DELETE FROM teams WHERE id = ?", input.teamId);
+      this.#log(`team:${input.teamId}`, { owner: team.owner, tier: team.tier, seats: team.seats }, { deleted: true }, input.actor);
+      return { ok: true as const };
+    });
+  }
 }
 
 /** The tables GET /admin/metrics counts rows of: the raw log, its rollups and the other big ones. */

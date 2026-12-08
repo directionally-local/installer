@@ -100,7 +100,7 @@ describe("team plans: the manual set-up (ENG-189)", () => {
     const teamB = ((await (await teamAdmin(service, admin, "POST", "", { owner: 102, tier: "team", seats: 2 })).json()) as any).team;
 
     // 102 is on team B already.
-    const already = await teamAdmin(service, admin, "POST", `/${teamA.id}/members`, { account: 102 });
+    const already = await teamAdmin(service, admin, "POST", `/${teamA.id}/members`, { account: 102, keepPlan: true });
     assert.equal(already.status, 409);
     assert.equal((await errorOf(already)).code, "already_in_team");
 
@@ -200,5 +200,51 @@ describe("team plans: the manual set-up (ENG-189)", () => {
     assert.equal(body.teams[0].id, team.id);
     assert.equal(body.teams[0].members, 2);
     assert.equal(body.teams[0].mrrUsd, 300);
+  });
+
+  it("moves an account off its own plan only when the admin confirms it", async () => {
+    const { service, admin } = await world();
+    const team = ((await (await teamAdmin(service, admin, "POST", "", { owner: 100, tier: "team", seats: 2 })).json()) as any).team;
+    const until = new Date(service.clock.now + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    assert.equal((await service.request("POST", "/admin/people/101/plan", { headers: { cookie: admin }, body: { plan: "plus", until } })).status, 200);
+
+    const refused = await teamAdmin(service, admin, "POST", `/${team.id}/members`, { account: 101 });
+    assert.equal(refused.status, 409, await refused.clone().text());
+    assert.equal((await errorOf(refused)).code, "member_has_plan");
+    assert.equal((await service.account(101).planState(service.clock.now)).tier, "plus");
+
+    const confirmed = await teamAdmin(service, admin, "POST", `/${team.id}/members`, { account: 101, keepPlan: true });
+    assert.equal(confirmed.status, 200, await confirmed.clone().text());
+    assert.equal((await service.account(101).planState(service.clock.now)).tier, "team");
+  });
+
+  it("deletes a team, handing every seat, the owner's too, back to Free at once", async () => {
+    const { service, admin } = await world();
+    const team = ((await (await teamAdmin(service, admin, "POST", "", { owner: 100, tier: "team", seats: 2 })).json()) as any).team;
+    assert.equal((await teamAdmin(service, admin, "POST", `/${team.id}/members`, { account: 101 })).status, 200);
+
+    const deleted = await teamAdmin(service, admin, "POST", `/${team.id}/delete`);
+    assert.equal(deleted.status, 200, await deleted.clone().text());
+    assert.equal((await teamAdmin(service, admin, "GET", `/${team.id}`)).status, 404);
+    for (const id of [100, 101]) {
+      const state = await service.account(id).planState(service.clock.now);
+      assert.equal(state.tier, "none");
+      assert.equal(state.freePlan, true);
+    }
+  });
+
+  it("refuses to delete a team whose member still pays for an individual plan", async () => {
+    const { service, admin } = await world();
+    const team = ((await (await teamAdmin(service, admin, "POST", "", { owner: 100, tier: "team", seats: 2 })).json()) as any).team;
+    assert.equal((await teamAdmin(service, admin, "POST", `/${team.id}/members`, { account: 101 })).status, 200);
+    // Straight onto the account's webhooks: the member is on Plus of its own while also on the team.
+    await service.account(101).applySubscription({ subscriptionId: "sub_test_101", state: "active", periodEnd: service.clock.now + 30 * 86_400_000, tier: "plus", eventAt: service.clock.now });
+
+    const refused = await teamAdmin(service, admin, "POST", `/${team.id}/delete`);
+    assert.equal(refused.status, 409, await refused.clone().text());
+    const error = await errorOf(refused);
+    assert.equal(error.code, "member_still_paying");
+    assert.deepEqual(error.members, [{ account: 101, plan: "plus" }]);
+    assert.equal((await service.account(100).planState(service.clock.now)).tier, "team");
   });
 });
