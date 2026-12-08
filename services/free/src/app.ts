@@ -1341,6 +1341,8 @@ function providerCredit(provider: Upstream, config: FreeConfig): number {
  * provider as the backup; everyone else gets the usual provider first and those upstreams as backups.
  * `fast` (ENG-274): the account is on a Fast plan, so the gated Ultra-fast upstream serves it
  * first; a standard plan never sets it, and the upstream is never reachable client-side.
+ * `team` (ENG-189): the account holds a team seat, so DeepSeek is served by Luminal then
+ * Autoloops whatever the global split or the owner's `primaryUpstream` pin says.
  */
 function servingModel(
   requested: FreeModel,
@@ -1348,10 +1350,11 @@ function servingModel(
   config: FreeConfig,
   personId?: number,
   fast = false,
+  team = false,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
   const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk), gate.cooledDown ?? []);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team), gate.cooledDown ?? []);
 }
 
 /**
@@ -1376,7 +1379,25 @@ export function routeServing(
   personId?: number,
   fast = false,
   recentlyOk?: readonly ProviderId[],
+  team = false,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
+  // ENG-189: a team seat's DeepSeek is costed on Luminal and Autoloops, so its traffic must not
+  // ride the global split (or the owner's `primaryUpstream` pin) to Open Relay or DeepInfra.
+  // Luminal first, then Autoloops; the other first-choice upstreams stay real backups, never the
+  // first choice. Only the DeepSeek model (its own provider is Luminal): Kimi, GLM and Hy4 share
+  // the family but have their own providers. When neither can serve, today's routing stands.
+  if (team && !fast && requested.family === "deepseek" && requested.provider === "luminal") {
+    const spend = gate.providerSpend ?? { usedUsd: {}, weekUsd: {} };
+    const ready = firstChoiceUpstreams(config, requested, spend, personId, false);
+    const luminal: Upstream | undefined = providerReady("luminal", config, gate) ? "luminal" : undefined;
+    const autoloops: Upstream | undefined = ready.includes("autoloops") ? "autoloops" : undefined;
+    const primary = luminal ?? autoloops;
+    if (primary) {
+      const other = primary === "luminal" ? autoloops : luminal;
+      const backups: Upstream[] = [...(other ? [other] : []), ...ready.filter((provider) => provider !== primary && provider !== other)];
+      return { model: onUpstream(requested, primary), provider: primary, fallback: false, backups };
+    }
+  }
   if (!isRegistryProvider(requested.provider) && requested.firstChoice) {
     // The first-choice upstreams that can serve now (on, listed, inside their credit and weekly
     // budgets), split into the ones this person is sent to first and the rest. A Fast plan
@@ -5146,7 +5167,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (gate.paused) return pausedError(await headers());
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId, fastPlan);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, fastPlan, planState?.team !== undefined);
   if (!serving) {
     if (providerExhausted(requested.provider, gate.config, gate)) {
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
@@ -5248,7 +5269,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // over the Standard route, never the Ultra-fast upstream (ENG-274): that upstream is for the
   // plan's own week. The reservation keeps its topup source; only the upstream changes.
   if (reservation.ok && fastPlan && reservation.source === "topup") {
-    const standard = servingModel(effective, gate, gate.config, identity.githubId, false);
+    const standard = servingModel(effective, gate, gate.config, identity.githubId, false, planState?.team !== undefined);
     if (standard) serving = standard;
   }
   // The trial filled up between the read and the reservation (requests in parallel).
@@ -5272,7 +5293,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return planRefusalResponse(next, quotaHeaders(reservation.allowance));
     }
     const nextModel = modelById(next.model)!;
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, fastPlan);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, fastPlan, planState?.team !== undefined);
     if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     planServe = next;
     requested = nextModel;
