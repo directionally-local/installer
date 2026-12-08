@@ -49,7 +49,7 @@ import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
-import { countedLimit, isFastPlan, isPlanOnSale, planLimits, planName, plansAfter, type PlanSettingsConfig } from "./plans.js";
+import { countedFactor, countedLimit, isFastPlan, isPlanOnSale, planLimits, planName, plansAfter, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription, createCheckout } from "./stripe.js";
@@ -1188,7 +1188,7 @@ function planView(billing: BillingState, config: PlanSettingsConfig & { cachedTo
 /** GET /web/account's body (also in every session response). */
 async function accountView(c: Ctx, accountNumber: number) {
   const person = account(c, accountNumber);
-  const [stored, identities, billing, settings, plan, gate, bars, noticeRow] = await Promise.all([
+  const [stored, identities, billing, settings, plan, gate, bars, noticeRow, grants] = await Promise.all([
     directory(c).getPerson(accountNumber),
     directory(c).identities(accountNumber),
     person.billing(),
@@ -1197,10 +1197,21 @@ async function accountView(c: Ctx, accountNumber: number) {
     runtime(c),
     planAccountFor(c, accountNumber),
     directory(c).personalNoticeFor(accountNumber, c.now()),
+    person.tokenGrants(c.now()),
   ]);
   const trial = trialView(bars.state.trial, gate.config, c.now());
   const current = planView(billing, gate.config);
   const tier = current && current.status !== "canceled" ? billing.tier : null;
+  // Extra tokens (ENG-428): what admin grants and DeepSeek top-up packs still hold, in REAL tokens.
+  // The rows are counted room (grant room is stored counted), ordered expires_at, id, so the first
+  // qualifying row carries the earliest expiry. Legacy bare-id and dollar rows are not extra tokens.
+  const extra = grants.filter((row) => (row.id.startsWith("grant:") || row.id.startsWith("pack:")) && row.left > 0);
+  const extraLeft = extra.reduce((sum, row) => sum + row.left, 0);
+  const earliest = extra[0];
+  const extraTokens =
+    earliest === undefined || extraLeft <= 0
+      ? null
+      : { realTokensLeft: Math.round(extraLeft / countedFactor(gate.config.cachedTokenWeight)), expiresAt: new Date(earliest.expiresAt).toISOString() };
   return {
     accountId: accountIdOf(accountNumber),
     email: stored?.email ?? null,
@@ -1221,6 +1232,9 @@ async function accountView(c: Ctx, accountNumber: number) {
     trial,
     // The Free plan's week (free-plan.ts), or null for an account not on it (or with a paid plan).
     freePlan: tier === null && bars.state.freePlan ? freePlanView({ on: freePlanOn(gate.config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config: gate.config, now: c.now() }) : null,
+    // The extra tokens still spendable past the week (admin grants and DeepSeek packs), in real
+    // tokens, with the earliest expiry; null when there are none. No ids or per-row data.
+    extraTokens,
     // The person's current personal notice (personal-notice.ts, ENG-97), or null: its text and
     // grant, for the usage card's claim button (the claim URL itself is never in an answer).
     notice: noticeRow ? { text: noticeRow.text, expiresAt: new Date(noticeRow.expires_at).toISOString(), grantTokens: noticeRow.grant_tokens } : null,
