@@ -541,3 +541,57 @@ describe("an admin's one-time token grant: extra tokens on the account view (ENG
     assert.deepEqual(Object.keys(still), ["realTokensLeft", "expiresAt"]);
   });
 });
+
+describe("an admin's one-time token grant: extra tokens on the account view (ENG-428)", () => {
+  it("shows the real tokens left from grants and packs, with the earliest expiry, and never legacy rows", async () => {
+    const service = await world(SMALL);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
+    const { token, account } = await freeAccount(service, { id: 8890, login: "extratokens", email: "extratokens@example.com" });
+    const me = async () => ((await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as Record<string, any>);
+
+    // A fresh account has no extra tokens at all.
+    assert.equal((await me()).extraTokens, null);
+
+    // Two admin grants of 1,000,000 real tokens each: stored as 64,100 counted (x 0.0641).
+    const day = await grant(service, "", account, { id: "eng428-day", realTokens: 1_000_000, days: 1 });
+    assert.equal(day.status, 200);
+    assert.equal(day.body.grant.tokens, 64_100);
+    const month = await grant(service, "", account, { id: "eng428-month", realTokens: 1_000_000, days: 30 });
+    assert.equal(month.status, 200);
+    assert.equal(month.body.grant.tokens, 64_100);
+
+    const two = (await me()).extraTokens;
+    assert.equal(two.realTokensLeft, 2_000_000, "counted room is reported in real tokens");
+    assert.equal(two.expiresAt, day.body.grant.expiresAt, "the earliest expiry, the 1-day grant's");
+    assert.deepEqual(Object.keys(two), ["realTokensLeft", "expiresAt"], "no ids or per-row data");
+
+    // A DeepSeek top-up pack: 64,100 counted (1,000,000 real), expiring later than the 1-day grant.
+    const doAccount = service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as { grantTopup(input: unknown): Promise<unknown> };
+    await doAccount.grantTopup({ id: "pack:cs_test", tokens: 64_100, createdAt: service.clock.now, expiresAt: service.clock.now + 60 * 86_400_000, model: MODEL });
+    const three = (await me()).extraTokens;
+    assert.equal(three.realTokensLeft, 3_000_000);
+    assert.equal(three.expiresAt, day.body.grant.expiresAt, "the pack expires later, so the 1-day grant still leads");
+
+    // A legacy bare-id top-up with an earlier expiry: including it would change both the sum and the
+    // expiry, so the field staying put proves it is ignored.
+    await doAccount.grantTopup({ id: "12345", tokens: 64_100, createdAt: service.clock.now, expiresAt: service.clock.now + 3_600_000 });
+    const still = (await me()).extraTokens;
+    assert.equal(still.realTokensLeft, 3_000_000, "the legacy row is not extra tokens");
+    assert.equal(still.expiresAt, day.body.grant.expiresAt, "nor is its earlier expiry");
+    assert.deepEqual(Object.keys(still), ["realTokensLeft", "expiresAt"]);
+  });
+});
+
+describe("the account view's top-up pack catalog (ENG-366)", () => {
+  it("lists the packs on sale from config, for every account, with no other keys", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
+    const { token } = await freeAccount(service, { id: 8895, login: "packscatalog", email: "packscatalog@example.com" });
+    const body = (await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as Record<string, any>;
+
+    assert.ok(Array.isArray(body.topupPacks), "topupPacks is an array");
+    assert.deepEqual(body.topupPacks, [{ id: "ds-1b", usd: 20, realTokens: 1_000_000_000, days: 90 }]);
+    assert.deepEqual(Object.keys(body.topupPacks[0]!), ["id", "usd", "realTokens", "days"], "no other keys leak");
+  });
+});
