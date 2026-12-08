@@ -112,13 +112,23 @@ export function isTeamTiersSetting(value: unknown): boolean {
  */
 export const TEAM_SCHEMA: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS teams (
-     id         TEXT PRIMARY KEY,
-     owner      INTEGER NOT NULL,
-     tier       TEXT NOT NULL,
-     seats      INTEGER NOT NULL,
-     created_at INTEGER NOT NULL,
-     created_by INTEGER NOT NULL,
-     updated_at INTEGER NOT NULL
+     id                  TEXT PRIMARY KEY,
+     owner               INTEGER NOT NULL,
+     tier                TEXT NOT NULL,
+     seats               INTEGER NOT NULL,
+     subscription_id     TEXT,
+     customer_id         TEXT,
+     period_end          INTEGER,
+     cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
+     past_due            INTEGER NOT NULL DEFAULT 0,
+     pending_seats       INTEGER,
+     pending_seats_at    INTEGER,
+     tier_pending        TEXT,
+     tier_pending_at     INTEGER,
+     archived_at         INTEGER,
+     created_at          INTEGER NOT NULL,
+     created_by          INTEGER NOT NULL,
+     updated_at          INTEGER NOT NULL
    )`,
   `CREATE TABLE IF NOT EXISTS team_members (
      team_id    TEXT NOT NULL,
@@ -127,6 +137,7 @@ export const TEAM_SCHEMA: readonly string[] = [
      role       TEXT NOT NULL,
      added_at   INTEGER NOT NULL,
      removed_at INTEGER,
+     until      INTEGER,
      PRIMARY KEY (team_id, account)
    )`,
   // One open seat per account: a person is on at most one team at a time.
@@ -149,12 +160,26 @@ export const TEAM_SCHEMA: readonly string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS team_invites_token ON team_invites (token_hash)`,
 ];
 
-/** A team row (ENG-189): one owner, a tier and a seat count. */
+/**
+ * A team row (ENG-189): one owner, a tier and a seat count, plus the Stripe link a self-serve team
+ * has (manual teams have none). `pendingSeats`/`tierPending` are a scheduled decrease/downgrade,
+ * applied at `pendingSeatsAt`/`tierPendingAt` (the period end) by the next renewal.
+ */
 export interface TeamRow {
   id: string;
   owner: number;
   tier: TeamTier;
   seats: number;
+  subscriptionId: string | null;
+  customerId: string | null;
+  periodEnd: number | null;
+  cancelAtPeriodEnd: boolean;
+  pastDue: boolean;
+  pendingSeats: number | null;
+  pendingSeatsAt: number | null;
+  tierPending: TeamTier | null;
+  tierPendingAt: number | null;
+  archivedAt: number | null;
   createdAt: number;
   createdBy: number;
   updatedAt: number;
@@ -168,6 +193,8 @@ export interface TeamMemberRow {
   role: "owner" | "member";
   addedAt: number;
   removedAt: number | null;
+  /** A scheduled seat end (a seat decrease): the member keeps the seat until then. */
+  until: number | null;
 }
 
 /**

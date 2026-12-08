@@ -73,7 +73,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
-import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
+import { TEAM_SCHEMA, TEAM_TIERS, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
   endTrialRow,
   hadOtherCardTrial,
@@ -1278,6 +1278,21 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["paid_checkouts", "campaign", "TEXT"],
   // Error events per person per day (the metrics' errorEvents), so they outlive the raw events.
   ["daily_activity", "error_events", "INTEGER NOT NULL DEFAULT 0"],
+  // A team's Stripe link and lifecycle (ENG-189 slice 4): a self-serve team's subscription and
+  // customer, its period end, cancel-at-period-end and past-due flags, a scheduled seat decrease
+  // and tier downgrade (applied at the period end), and when it was archived.
+  ["teams", "subscription_id", "TEXT"],
+  ["teams", "customer_id", "TEXT"],
+  ["teams", "period_end", "INTEGER"],
+  ["teams", "cancel_at_period_end", "INTEGER NOT NULL DEFAULT 0"],
+  ["teams", "past_due", "INTEGER NOT NULL DEFAULT 0"],
+  ["teams", "pending_seats", "INTEGER"],
+  ["teams", "pending_seats_at", "INTEGER"],
+  ["teams", "tier_pending", "TEXT"],
+  ["teams", "tier_pending_at", "INTEGER"],
+  ["teams", "archived_at", "INTEGER"],
+  // A seat scheduled to end (a seat decrease): the member keeps it until then.
+  ["team_members", "until", "INTEGER"],
 ];
 
 /** Days of `daily_activity` whose DeepSeek cost is filled in from the request log when the column is added. */
@@ -1312,6 +1327,16 @@ interface TeamRowRaw {
   owner: number;
   tier: string;
   seats: number;
+  subscription_id: string | null;
+  customer_id: string | null;
+  period_end: number | null;
+  cancel_at_period_end: number;
+  past_due: number;
+  pending_seats: number | null;
+  pending_seats_at: number | null;
+  tier_pending: string | null;
+  tier_pending_at: number | null;
+  archived_at: number | null;
   created_at: number;
   created_by: number;
   updated_at: number;
@@ -1325,17 +1350,39 @@ interface TeamMemberRowRaw {
   role: string;
   added_at: number;
   removed_at: number | null;
+  until: number | null;
 }
+
+/** The teams columns every read selects, in one place (ENG-189 slice 4). */
+const TEAM_COLUMNS = "id, owner, tier, seats, subscription_id, customer_id, period_end, cancel_at_period_end, past_due, pending_seats, pending_seats_at, tier_pending, tier_pending_at, archived_at, created_at, created_by, updated_at";
 
 /** A stored team row as the camelCase TeamRow (ENG-189). */
 function teamRow(row: TeamRowRaw): TeamRow {
   // The tier is validated on the way in (team-admin.ts); a row that names no tier reads as Team.
-  return { id: row.id, owner: row.owner, tier: isTeamTier(row.tier) ? row.tier : "team", seats: row.seats, createdAt: row.created_at, createdBy: row.created_by, updatedAt: row.updated_at };
+  return {
+    id: row.id,
+    owner: row.owner,
+    tier: isTeamTier(row.tier) ? row.tier : "team",
+    seats: row.seats,
+    subscriptionId: row.subscription_id,
+    customerId: row.customer_id,
+    periodEnd: row.period_end,
+    cancelAtPeriodEnd: row.cancel_at_period_end === 1,
+    pastDue: row.past_due === 1,
+    pendingSeats: row.pending_seats,
+    pendingSeatsAt: row.pending_seats_at,
+    tierPending: isTeamTier(row.tier_pending) ? row.tier_pending : null,
+    tierPendingAt: row.tier_pending_at,
+    archivedAt: row.archived_at,
+    createdAt: row.created_at,
+    createdBy: row.created_by,
+    updatedAt: row.updated_at,
+  };
 }
 
 /** A stored team seat as the camelCase TeamMemberRow (ENG-189). */
 function teamMemberRow(row: TeamMemberRowRaw): TeamMemberRow {
-  return { teamId: row.team_id, account: row.account, seat: row.seat, role: row.role === "owner" ? "owner" : "member", addedAt: row.added_at, removedAt: row.removed_at };
+  return { teamId: row.team_id, account: row.account, seat: row.seat, role: row.role === "owner" ? "owner" : "member", addedAt: row.added_at, removedAt: row.removed_at, until: row.until };
 }
 
 /** A team invite as stored (team-plans.ts TEAM_SCHEMA). */
@@ -3894,7 +3941,7 @@ export class DirectoryObject extends DurableObject {
     });
   }
 
-  async recordPaidCheckout(input: { sessionId: string; plan: PlanId; customerId: string | null; subscriptionId: string | null; email: string | null; amountCents: number; paidAt: number; termsAcceptedAt?: number | null; promo?: CheckoutPromo | null; trial?: boolean; promoEligible?: string | null; campaign?: string | null }): Promise<PaidCheckoutRow> {
+  async recordPaidCheckout(input: { sessionId: string; plan: string; customerId: string | null; subscriptionId: string | null; email: string | null; amountCents: number; paidAt: number; termsAcceptedAt?: number | null; promo?: CheckoutPromo | null; trial?: boolean; promoEligible?: string | null; campaign?: string | null; seats?: number | null }): Promise<PaidCheckoutRow> {
     return recordPaidCheckout(this.ctx.storage.sql, input);
   }
 
@@ -6354,10 +6401,10 @@ export class DirectoryObject extends DurableObject {
   /** The team and its open members (removed_at IS NULL), seat order. */
   async team(id: string): Promise<{ team: TeamRow; members: TeamMemberRow[] } | undefined> {
     const sql = this.ctx.storage.sql;
-    const row = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", id).toArray()[0];
+    const row = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, id).toArray()[0];
     if (!row) return undefined;
     const members = sql
-      .exec<TeamMemberRowRaw>("SELECT team_id, account, seat, role, added_at, removed_at FROM team_members WHERE team_id = ? AND removed_at IS NULL ORDER BY seat", id)
+      .exec<TeamMemberRowRaw>("SELECT team_id, account, seat, role, added_at, removed_at, until FROM team_members WHERE team_id = ? AND removed_at IS NULL ORDER BY seat", id)
       .toArray()
       .map(teamMemberRow);
     return { team: teamRow(row), members };
@@ -6367,7 +6414,7 @@ export class DirectoryObject extends DurableObject {
   async teams(): Promise<Array<TeamRow & { members: number }>> {
     return this.ctx.storage.sql
       .exec<TeamRowRaw & { members: number }>(
-        `SELECT t.id, t.owner, t.tier, t.seats, t.created_at, t.created_by, t.updated_at,
+        `SELECT ${TEAM_COLUMNS.split(", ").map((column) => `t.${column}`).join(", ")},
                 (SELECT COUNT(*) FROM team_members m WHERE m.team_id = t.id AND m.removed_at IS NULL) AS members
            FROM teams t ORDER BY t.created_at DESC, t.id DESC`,
       )
@@ -6379,7 +6426,7 @@ export class DirectoryObject extends DurableObject {
   async teamOf(account: number): Promise<TeamRow | undefined> {
     const row = this.ctx.storage.sql
       .exec<TeamRowRaw>(
-        `SELECT t.id, t.owner, t.tier, t.seats, t.created_at, t.created_by, t.updated_at
+        `SELECT ${TEAM_COLUMNS.split(", ").map((column) => `t.${column}`).join(", ")}
            FROM teams t JOIN team_members m ON m.team_id = t.id
           WHERE m.account = ? AND m.removed_at IS NULL LIMIT 1`,
         account,
@@ -6388,17 +6435,56 @@ export class DirectoryObject extends DurableObject {
     return row ? teamRow(row) : undefined;
   }
 
-  /** Creates a team with its owner on seat 1 (ENG-189); an account already on a team is refused. */
-  async createTeam(input: { owner: number; tier: TeamTier; seats: number; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow } | { ok: false; reason: "already_in_team" }> {
+  /**
+   * Creates a team with its owner on seat 1 (ENG-189). An account already on a team anywhere, or
+   * one that already owns a team, is refused: one team per owner, one team per account. A
+   * self-serve team passes its Stripe subscription and customer (ENG-189 slice 4).
+   */
+  async createTeam(input: { owner: number; tier: TeamTier; seats: number; subscriptionId?: string | null; customerId?: string | null; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow } | { ok: false; reason: "already_in_team" | "owner_has_team" }> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
+      // One team per owner first (the owner's own seat would otherwise read as "already in a team").
+      const owned = sql.exec<{ id: string }>("SELECT id FROM teams WHERE owner = ? AND archived_at IS NULL LIMIT 1", input.owner).toArray()[0];
+      if (owned) return { ok: false as const, reason: "owner_has_team" as const };
       const open = sql.exec<{ account: number }>("SELECT account FROM team_members WHERE account = ? AND removed_at IS NULL LIMIT 1", input.owner).toArray()[0];
       if (open) return { ok: false as const, reason: "already_in_team" as const };
       const id = crypto.randomUUID();
-      sql.exec("INSERT INTO teams (id, owner, tier, seats, created_at, created_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, input.owner, input.tier, input.seats, input.now, input.actor.githubId, input.now);
+      sql.exec(
+        "INSERT INTO teams (id, owner, tier, seats, subscription_id, customer_id, created_at, created_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        id,
+        input.owner,
+        input.tier,
+        input.seats,
+        input.subscriptionId ?? null,
+        input.customerId ?? null,
+        input.now,
+        input.actor.githubId,
+        input.now,
+      );
       sql.exec("INSERT INTO team_members (team_id, account, seat, role, added_at, removed_at) VALUES (?, ?, 1, 'owner', ?, NULL)", id, input.owner, input.now);
-      this.#log(`team:${id}`, null, { owner: input.owner, tier: input.tier, seats: input.seats }, input.actor);
-      return { ok: true as const, team: { id, owner: input.owner, tier: input.tier, seats: input.seats, createdAt: input.now, createdBy: input.actor.githubId, updatedAt: input.now } };
+      this.#log(`team:${id}`, null, { owner: input.owner, tier: input.tier, seats: input.seats, subscriptionId: input.subscriptionId ?? null }, input.actor);
+      return {
+        ok: true as const,
+        team: {
+          id,
+          owner: input.owner,
+          tier: input.tier,
+          seats: input.seats,
+          subscriptionId: input.subscriptionId ?? null,
+          customerId: input.customerId ?? null,
+          periodEnd: null,
+          cancelAtPeriodEnd: false,
+          pastDue: false,
+          pendingSeats: null,
+          pendingSeatsAt: null,
+          tierPending: null,
+          tierPendingAt: null,
+          archivedAt: null,
+          createdAt: input.now,
+          createdBy: input.actor.githubId,
+          updatedAt: input.now,
+        },
+      };
     });
   }
 
@@ -6410,11 +6496,18 @@ export class DirectoryObject extends DurableObject {
   async addTeamMember(input: { teamId: string; account: number; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow; member: TeamMemberRow } | { ok: false; reason: "no_such_team" | "no_free_seat" | "already_in_team" }> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, input.teamId).toArray()[0];
       if (!team) return { ok: false as const, reason: "no_such_team" as const };
       const open = sql.exec<{ team_id: string }>("SELECT team_id FROM team_members WHERE account = ? AND removed_at IS NULL LIMIT 1", input.account).toArray()[0];
       if (open) return { ok: false as const, reason: "already_in_team" as const };
-      const taken = new Set(sql.exec<{ seat: number }>("SELECT seat FROM team_members WHERE team_id = ? AND removed_at IS NULL", input.teamId).toArray().map((row) => row.seat));
+      // A seat whose scheduled end has passed no longer holds it (a seat decrease applied lazily).
+      const taken = new Set(
+        sql
+          .exec<{ seat: number; until: number | null }>("SELECT seat, until FROM team_members WHERE team_id = ? AND removed_at IS NULL", input.teamId)
+          .toArray()
+          .filter((row) => row.until === null || row.until > input.now)
+          .map((row) => row.seat),
+      );
       let seat: number | undefined;
       for (let n = 1; n <= team.seats; n++) {
         if (!taken.has(n)) {
@@ -6424,11 +6517,11 @@ export class DirectoryObject extends DurableObject {
       }
       if (seat === undefined) return { ok: false as const, reason: "no_free_seat" as const };
       const previous = sql.exec<{ account: number }>("SELECT account FROM team_members WHERE team_id = ? AND account = ?", input.teamId, input.account).toArray()[0];
-      if (previous) sql.exec("UPDATE team_members SET seat = ?, role = 'member', added_at = ?, removed_at = NULL WHERE team_id = ? AND account = ?", seat, input.now, input.teamId, input.account);
-      else sql.exec("INSERT INTO team_members (team_id, account, seat, role, added_at, removed_at) VALUES (?, ?, ?, 'member', ?, NULL)", input.teamId, input.account, seat, input.now);
+      if (previous) sql.exec("UPDATE team_members SET seat = ?, role = 'member', added_at = ?, removed_at = NULL, until = NULL WHERE team_id = ? AND account = ?", seat, input.now, input.teamId, input.account);
+      else sql.exec("INSERT INTO team_members (team_id, account, seat, role, added_at, removed_at, until) VALUES (?, ?, ?, 'member', ?, NULL, NULL)", input.teamId, input.account, seat, input.now);
       sql.exec("UPDATE teams SET updated_at = ? WHERE id = ?", input.now, input.teamId);
       this.#log(`team_member:${input.teamId}:${input.account}`, null, { seat, role: "member" }, input.actor);
-      return { ok: true as const, team: { ...teamRow(team), updatedAt: input.now }, member: { teamId: input.teamId, account: input.account, seat, role: "member" as const, addedAt: input.now, removedAt: null } };
+      return { ok: true as const, team: { ...teamRow(team), updatedAt: input.now }, member: { teamId: input.teamId, account: input.account, seat, role: "member" as const, addedAt: input.now, removedAt: null, until: null } };
     });
   }
 
@@ -6436,9 +6529,9 @@ export class DirectoryObject extends DurableObject {
   async removeTeamMember(input: { teamId: string; account: number; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow; member: TeamMemberRow } | { ok: false; reason: "no_such_team" | "not_on_team" | "is_owner" }> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, input.teamId).toArray()[0];
       if (!team) return { ok: false as const, reason: "no_such_team" as const };
-      const member = sql.exec<TeamMemberRowRaw>("SELECT team_id, account, seat, role, added_at, removed_at FROM team_members WHERE team_id = ? AND account = ? AND removed_at IS NULL", input.teamId, input.account).toArray()[0];
+      const member = sql.exec<TeamMemberRowRaw>("SELECT team_id, account, seat, role, added_at, removed_at, until FROM team_members WHERE team_id = ? AND account = ? AND removed_at IS NULL", input.teamId, input.account).toArray()[0];
       if (!member) return { ok: false as const, reason: "not_on_team" as const };
       if (member.role === "owner" || team.owner === input.account) return { ok: false as const, reason: "is_owner" as const };
       sql.exec("UPDATE team_members SET removed_at = ? WHERE team_id = ? AND account = ?", input.now, input.teamId, input.account);
@@ -6448,29 +6541,53 @@ export class DirectoryObject extends DurableObject {
     });
   }
 
-  /** Sets a team's seat count (ENG-189); the open members must fit. */
+  /**
+   * Sets a team's seat count (ENG-189). A manual team (no subscription) changes at once, and the
+   * open members must fit. A self-serve team's increase is immediate (the caller has already told
+   * Stripe); a decrease is scheduled for the period end (`pendingSeats`), and the members in the
+   * last seats keep theirs until then (`until` on their rows).
+   */
   async setTeamSeats(input: { teamId: string; seats: number; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow } | { ok: false; reason: "no_such_team" | "seats_below_members" }> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, input.teamId).toArray()[0];
       if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      if (team.subscription_id !== null && input.seats < team.seats) {
+        // A decrease ends at the period end: record it, and mark the last seats' members.
+        const at = team.period_end ?? input.now;
+        sql.exec("UPDATE teams SET pending_seats = ?, pending_seats_at = ?, updated_at = ? WHERE id = ?", input.seats, at, input.now, input.teamId);
+        sql.exec("UPDATE team_members SET until = ? WHERE team_id = ? AND removed_at IS NULL AND seat > ?", at, input.teamId, input.seats);
+        this.#log(`team:${input.teamId}`, { seats: team.seats }, { pendingSeats: input.seats, pendingSeatsAt: at }, input.actor);
+        return { ok: true as const, team: { ...teamRow(team), pendingSeats: input.seats, pendingSeatsAt: at, updatedAt: input.now } };
+      }
       const open = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM team_members WHERE team_id = ? AND removed_at IS NULL", input.teamId).toArray()[0]?.n ?? 0;
       if (input.seats < open) return { ok: false as const, reason: "seats_below_members" as const };
-      sql.exec("UPDATE teams SET seats = ?, updated_at = ? WHERE id = ?", input.seats, input.now, input.teamId);
+      sql.exec("UPDATE teams SET seats = ?, pending_seats = NULL, pending_seats_at = NULL, updated_at = ? WHERE id = ?", input.seats, input.now, input.teamId);
       this.#log(`team:${input.teamId}`, { seats: team.seats }, { seats: input.seats }, input.actor);
-      return { ok: true as const, team: { ...teamRow(team), seats: input.seats, updatedAt: input.now } };
+      return { ok: true as const, team: { ...teamRow(team), seats: input.seats, pendingSeats: null, pendingSeatsAt: null, updatedAt: input.now } };
     });
   }
 
-  /** Sets a team's tier (ENG-189); the accounts' seats are moved by the caller. */
+  /**
+   * Sets a team's tier (ENG-189). A manual team changes at once. A self-serve team's upgrade is
+   * immediate (the caller has already told Stripe); a downgrade is scheduled for the period end
+   * (`tierPending`), applied by the next renewal. The accounts' seats are moved by the caller.
+   */
   async setTeamTier(input: { teamId: string; tier: TeamTier; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow } | { ok: false; reason: "no_such_team" }> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, input.teamId).toArray()[0];
       if (!team) return { ok: false as const, reason: "no_such_team" as const };
-      sql.exec("UPDATE teams SET tier = ?, updated_at = ? WHERE id = ?", input.tier, input.now, input.teamId);
-      this.#log(`team:${input.teamId}`, { tier: team.tier }, { tier: input.tier }, input.actor);
-      return { ok: true as const, team: { ...teamRow(team), tier: input.tier, updatedAt: input.now } };
+      const current = isTeamTier(team.tier) ? team.tier : "team";
+      if (team.subscription_id !== null && TEAM_TIERS.indexOf(input.tier) < TEAM_TIERS.indexOf(current)) {
+        const at = team.period_end ?? input.now;
+        sql.exec("UPDATE teams SET tier_pending = ?, tier_pending_at = ?, updated_at = ? WHERE id = ?", input.tier, at, input.now, input.teamId);
+        this.#log(`team:${input.teamId}`, { tier: current }, { tierPending: input.tier, tierPendingAt: at }, input.actor);
+        return { ok: true as const, team: { ...teamRow(team), tierPending: input.tier, tierPendingAt: at, updatedAt: input.now } };
+      }
+      sql.exec("UPDATE teams SET tier = ?, tier_pending = NULL, tier_pending_at = NULL, updated_at = ? WHERE id = ?", input.tier, input.now, input.teamId);
+      this.#log(`team:${input.teamId}`, { tier: current }, { tier: input.tier }, input.actor);
+      return { ok: true as const, team: { ...teamRow(team), tier: input.tier, tierPending: null, tierPendingAt: null, updatedAt: input.now } };
     });
   }
 
@@ -6481,7 +6598,7 @@ export class DirectoryObject extends DurableObject {
   async deleteTeam(input: { teamId: string; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true } | { ok: false; reason: "no_such_team" | "has_open_seats" }> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, input.teamId).toArray()[0];
       if (!team) return { ok: false as const, reason: "no_such_team" as const };
       sql.exec("UPDATE team_members SET removed_at = ? WHERE team_id = ? AND removed_at IS NULL", input.now, input.teamId);
       sql.exec("DELETE FROM teams WHERE id = ?", input.teamId);
@@ -6500,7 +6617,7 @@ export class DirectoryObject extends DurableObject {
   async createTeamInvite(input: { teamId: string; emailNorm: string; tokenHash: string; invitedBy: number; now: number; expiresAt: number }): Promise<{ ok: true; invite: TeamInviteRow } | { ok: false; reason: "no_such_team" | "seats_full" }> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, input.teamId).toArray()[0];
       if (!team) return { ok: false as const, reason: "no_such_team" as const };
       // The invite being refreshed already holds its seat, so it is not counted again.
       const existing = sql
@@ -6554,7 +6671,7 @@ export class DirectoryObject extends DurableObject {
       .exec<TeamInviteRowRaw>("SELECT id, team_id, email_norm, token_hash, invited_by, created_at, expires_at, accepted_at, accepted_account, revoked_at FROM team_invites WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?", tokenHash, now)
       .toArray()[0];
     if (!invite) return undefined;
-    const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", invite.team_id).toArray()[0];
+    const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, invite.team_id).toArray()[0];
     if (!team) return undefined;
     return { invite: teamInviteRow(invite), team: teamRow(team) };
   }
@@ -6571,11 +6688,17 @@ export class DirectoryObject extends DurableObject {
         .exec<TeamInviteRowRaw>("SELECT id, team_id, email_norm, token_hash, invited_by, created_at, expires_at, accepted_at, accepted_account, revoked_at FROM team_invites WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?", input.tokenHash, input.now)
         .toArray()[0];
       if (!invite) return { ok: false as const, reason: "invite_gone" as const };
-      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", invite.team_id).toArray()[0];
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, invite.team_id).toArray()[0];
       if (!team) return { ok: false as const, reason: "no_such_team" as const };
       const open = sql.exec<{ team_id: string }>("SELECT team_id FROM team_members WHERE account = ? AND removed_at IS NULL LIMIT 1", input.account).toArray()[0];
       if (open) return { ok: false as const, reason: "already_in_team" as const };
-      const taken = new Set(sql.exec<{ seat: number }>("SELECT seat FROM team_members WHERE team_id = ? AND removed_at IS NULL", team.id).toArray().map((row) => row.seat));
+      const taken = new Set(
+        sql
+          .exec<{ seat: number; until: number | null }>("SELECT seat, until FROM team_members WHERE team_id = ? AND removed_at IS NULL", team.id)
+          .toArray()
+          .filter((row) => row.until === null || row.until > input.now)
+          .map((row) => row.seat),
+      );
       let seat: number | undefined;
       for (let n = 1; n <= team.seats; n++) {
         if (!taken.has(n)) {
@@ -6585,13 +6708,165 @@ export class DirectoryObject extends DurableObject {
       }
       if (seat === undefined) return { ok: false as const, reason: "seats_full" as const };
       const previous = sql.exec<{ account: number }>("SELECT account FROM team_members WHERE team_id = ? AND account = ?", team.id, input.account).toArray()[0];
-      if (previous) sql.exec("UPDATE team_members SET seat = ?, role = 'member', added_at = ?, removed_at = NULL WHERE team_id = ? AND account = ?", seat, input.now, team.id, input.account);
-      else sql.exec("INSERT INTO team_members (team_id, account, seat, role, added_at, removed_at) VALUES (?, ?, ?, 'member', ?, NULL)", team.id, input.account, seat, input.now);
+      if (previous) sql.exec("UPDATE team_members SET seat = ?, role = 'member', added_at = ?, removed_at = NULL, until = NULL WHERE team_id = ? AND account = ?", seat, input.now, team.id, input.account);
+      else sql.exec("INSERT INTO team_members (team_id, account, seat, role, added_at, removed_at, until) VALUES (?, ?, ?, 'member', ?, NULL, NULL)", team.id, input.account, seat, input.now);
       sql.exec("UPDATE teams SET updated_at = ? WHERE id = ?", input.now, team.id);
       sql.exec("UPDATE team_invites SET accepted_at = ?, accepted_account = ? WHERE id = ?", input.now, input.account, invite.id);
       this.#log(`team_member:${team.id}:${input.account}`, null, { seat, role: "member" }, input.actor);
       this.#log(`team_invite:${invite.id}`, { open: true }, { acceptedAccount: input.account }, input.actor);
-      return { ok: true as const, team: { ...teamRow(team), updatedAt: input.now }, member: { teamId: team.id, account: input.account, seat, role: "member" as const, addedAt: input.now, removedAt: null }, invite: { ...teamInviteRow(invite), acceptedAt: input.now, acceptedAccount: input.account } };
+      return { ok: true as const, team: { ...teamRow(team), updatedAt: input.now }, member: { teamId: team.id, account: input.account, seat, role: "member" as const, addedAt: input.now, removedAt: null, until: null }, invite: { ...teamInviteRow(invite), acceptedAt: input.now, acceptedAccount: input.account } };
+    });
+  }
+
+  // ─── Team billing (ENG-189 slice 4): the Stripe link and its lifecycle ──────
+
+  /** The team a Stripe subscription belongs to (ENG-189 slice 4), or undefined. */
+  async teamBySubscription(subscriptionId: string): Promise<TeamRow | undefined> {
+    const row = this.ctx.storage.sql
+      .exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE subscription_id = ? ORDER BY created_at DESC LIMIT 1`, subscriptionId)
+      .toArray()[0];
+    return row ? teamRow(row) : undefined;
+  }
+
+  /**
+   * Claims a paid team Checkout onto its owner (ENG-189 slice 4): one transaction that creates the
+   * team with the subscription link and the owner on seat 1, and claims the paid checkout row.
+   * Idempotent: a second claim of the same session (or subscription) answers the same team.
+   */
+  async claimTeamSubscription(input: { sessionId: string; owner: number; tier: TeamTier; seats: number; subscriptionId: string; customerId: string | null; now: number; actor: { githubId: number; login: string; now: number } }): Promise<{ ok: true; team: TeamRow; created: boolean } | { ok: false; reason: "owner_has_team" | "already_in_team" | "claimed_by_other" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const row = paidCheckout(sql, input.sessionId);
+      if (row && row.claimed_by !== null && row.claimed_by !== input.owner) return { ok: false as const, reason: "claimed_by_other" as const };
+      const linked = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE subscription_id = ? ORDER BY created_at DESC LIMIT 1`, input.subscriptionId).toArray()[0];
+      if (linked) {
+        if (linked.owner !== input.owner) return { ok: false as const, reason: "claimed_by_other" as const };
+        if (row) sql.exec("UPDATE paid_checkouts SET claimed_by = ?, claimed_at = COALESCE(claimed_at, ?) WHERE session_id = ? AND (claimed_by IS NULL OR claimed_by = ?)", input.owner, input.now, input.sessionId, input.owner);
+        return { ok: true as const, team: teamRow(linked), created: false };
+      }
+      const owned = sql.exec<{ id: string }>("SELECT id FROM teams WHERE owner = ? AND archived_at IS NULL LIMIT 1", input.owner).toArray()[0];
+      if (owned) return { ok: false as const, reason: "owner_has_team" as const };
+      const open = sql.exec<{ team_id: string }>("SELECT team_id FROM team_members WHERE account = ? AND removed_at IS NULL LIMIT 1", input.owner).toArray()[0];
+      if (open) return { ok: false as const, reason: "already_in_team" as const };
+      const id = crypto.randomUUID();
+      sql.exec(
+        "INSERT INTO teams (id, owner, tier, seats, subscription_id, customer_id, created_at, created_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        id,
+        input.owner,
+        input.tier,
+        input.seats,
+        input.subscriptionId,
+        input.customerId,
+        input.now,
+        input.actor.githubId,
+        input.now,
+      );
+      sql.exec("INSERT INTO team_members (team_id, account, seat, role, added_at, removed_at) VALUES (?, ?, 1, 'owner', ?, NULL)", id, input.owner, input.now);
+      if (row) sql.exec("UPDATE paid_checkouts SET claimed_by = ?, claimed_at = ? WHERE session_id = ? AND claimed_by IS NULL", input.owner, input.now, input.sessionId);
+      this.#log(`team:${id}`, null, { owner: input.owner, tier: input.tier, seats: input.seats, subscriptionId: input.subscriptionId }, input.actor);
+      return {
+        ok: true as const,
+        team: {
+          id,
+          owner: input.owner,
+          tier: input.tier,
+          seats: input.seats,
+          subscriptionId: input.subscriptionId,
+          customerId: input.customerId,
+          periodEnd: null,
+          cancelAtPeriodEnd: false,
+          pastDue: false,
+          pendingSeats: null,
+          pendingSeatsAt: null,
+          tierPending: null,
+          tierPendingAt: null,
+          archivedAt: null,
+          createdAt: input.now,
+          createdBy: input.actor.githubId,
+          updatedAt: input.now,
+        },
+        created: true,
+      };
+    });
+  }
+
+  /** Updates a team's Stripe-derived fields (ENG-189 slice 4); an undefined field keeps its value. */
+  async setTeamBilling(input: { teamId: string; periodEnd?: number | null; cancelAtPeriodEnd?: boolean; pastDue?: boolean; now: number }): Promise<TeamRow | undefined> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, input.teamId).toArray()[0];
+      if (!team) return undefined;
+      const periodEnd = input.periodEnd === undefined ? team.period_end : input.periodEnd;
+      const cancel = input.cancelAtPeriodEnd === undefined ? team.cancel_at_period_end : input.cancelAtPeriodEnd ? 1 : 0;
+      const pastDue = input.pastDue === undefined ? team.past_due : input.pastDue ? 1 : 0;
+      sql.exec("UPDATE teams SET period_end = ?, cancel_at_period_end = ?, past_due = ?, updated_at = ? WHERE id = ?", periodEnd, cancel, pastDue, input.now, input.teamId);
+      return { ...teamRow(team), periodEnd, cancelAtPeriodEnd: cancel === 1, pastDue: pastDue === 1, updatedAt: input.now };
+    });
+  }
+
+  /**
+   * A renewal (invoice.paid) for a team's subscription (ENG-189 slice 4): applies a scheduled seat
+   * decrease (ending the last seats' members) and a scheduled tier downgrade, and refreshes the
+   * period end. Returns the team and the accounts whose seats ended.
+   */
+  async applyTeamRenewal(input: { subscriptionId: string; periodEnd: number | null; now: number; actor: { githubId: number; login: string; now: number } }): Promise<{ ok: true; team: TeamRow; ended: number[] } | { ok: false; reason: "no_such_team" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE subscription_id = ? ORDER BY created_at DESC LIMIT 1`, input.subscriptionId).toArray()[0];
+      if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      const ended: number[] = [];
+      let seats = team.seats;
+      if (team.pending_seats !== null && (team.pending_seats_at === null || input.now >= team.pending_seats_at)) {
+        seats = team.pending_seats;
+        const last = sql.exec<{ account: number }>("SELECT account FROM team_members WHERE team_id = ? AND removed_at IS NULL AND seat > ?", team.id, seats).toArray();
+        for (const member of last) {
+          sql.exec("UPDATE team_members SET removed_at = ?, until = COALESCE(until, ?) WHERE team_id = ? AND account = ?", input.now, input.now, team.id, member.account);
+          ended.push(member.account);
+        }
+        sql.exec("UPDATE teams SET seats = ?, pending_seats = NULL, pending_seats_at = NULL WHERE id = ?", seats, team.id);
+        this.#log(`team:${team.id}`, { seats: team.seats }, { seats, ended }, input.actor);
+      }
+      let tier = isTeamTier(team.tier) ? team.tier : "team";
+      if (isTeamTier(team.tier_pending) && (team.tier_pending_at === null || input.now >= team.tier_pending_at)) {
+        tier = team.tier_pending;
+        sql.exec("UPDATE teams SET tier = ?, tier_pending = NULL, tier_pending_at = NULL WHERE id = ?", tier, team.id);
+        this.#log(`team:${team.id}`, { tier: team.tier }, { tier }, input.actor);
+      }
+      sql.exec("UPDATE teams SET period_end = COALESCE(?, period_end), past_due = 0, updated_at = ? WHERE id = ?", input.periodEnd, input.now, team.id);
+      return {
+        ok: true as const,
+        team: {
+          ...teamRow(team),
+          seats,
+          tier,
+          periodEnd: input.periodEnd ?? team.period_end,
+          pastDue: false,
+          pendingSeats: null,
+          pendingSeatsAt: null,
+          tierPending: null,
+          tierPendingAt: null,
+          updatedAt: input.now,
+        },
+        ended,
+      };
+    });
+  }
+
+  /**
+   * Archives a team whose subscription ended (ENG-189 slice 4): every open seat ends now, the rows
+   * stay for the record, and the team is marked archived (not deleted, so its subscription id and
+   * history remain). Returns the accounts whose seats ended.
+   */
+  async archiveTeam(input: { teamId: string; now: number; actor: { githubId: number; login: string; now: number } }): Promise<{ ok: true; team: TeamRow; ended: number[] } | { ok: false; reason: "no_such_team" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const team = sql.exec<TeamRowRaw>(`SELECT ${TEAM_COLUMNS} FROM teams WHERE id = ?`, input.teamId).toArray()[0];
+      if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      const open = sql.exec<{ account: number }>("SELECT account FROM team_members WHERE team_id = ? AND removed_at IS NULL", team.id).toArray();
+      sql.exec("UPDATE team_members SET removed_at = ?, until = COALESCE(until, ?) WHERE team_id = ? AND removed_at IS NULL", input.now, input.now, team.id);
+      sql.exec("UPDATE teams SET archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?", input.now, input.now, team.id);
+      this.#log(`team:${team.id}`, { archived: false }, { archived: true, ended: open.map((member) => member.account) }, input.actor);
+      return { ok: true as const, team: { ...teamRow(team), archivedAt: team.archived_at ?? input.now, updatedAt: input.now }, ended: open.map((member) => member.account) };
     });
   }
 }

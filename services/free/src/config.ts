@@ -568,6 +568,11 @@ export interface StripeConfig {
    * STRIPE_PRICE_FAST20, STRIPE_PRICE_FAST60, STRIPE_PRICE_FAST129 (ENG-274), STRIPE_PRICE_FAST500 (ENG-346).
    */
   prices?: { starter?: string; plus?: string; max?: string; fast20?: string; fast60?: string; fast129?: string; fast500?: string };
+  /**
+   * The team tiers' monthly Prices (ENG-189), per seat: STRIPE_PRICE_TEAM, STRIPE_PRICE_TEAM_PLUS,
+   * STRIPE_PRICE_TEAM_MAX. Team billing is on only when the secret key and all three ids are set.
+   */
+  teamPrices?: { team?: string; team_plus?: string; team_max?: string };
   successUrl: string;
   cancelUrl: string;
   portalReturnUrl: string;
@@ -809,6 +814,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
       webhookSecret: text(env.STRIPE_WEBHOOK_SECRET),
       priceTopup: stripeId(env.STRIPE_PRICE_TOPUP, "price_", "STRIPE_PRICE_TOPUP"),
       prices: planPrices(env),
+      teamPrices: teamPrices(env),
       successUrl: httpsUrl(env.BILLING_SUCCESS_URL, "BILLING_SUCCESS_URL") ?? DEFAULTS.billingSuccessUrl,
       cancelUrl: httpsUrl(env.BILLING_CANCEL_URL, "BILLING_CANCEL_URL") ?? DEFAULTS.billingCancelUrl,
       portalReturnUrl: httpsUrl(env.BILLING_PORTAL_RETURN_URL, "BILLING_PORTAL_RETURN_URL") ?? DEFAULTS.billingPortalReturnUrl,
@@ -1260,6 +1266,20 @@ function planPrices(env: Record<string, unknown>): NonNullable<StripeConfig["pri
   ] as const) {
     const id = stripeId(env[name], "price_", name);
     if (id) prices[plan] = id;
+  }
+  return prices;
+}
+
+/** The team tiers' Stripe Price ids (ENG-189); a missing one leaves team billing off. */
+function teamPrices(env: Record<string, unknown>): NonNullable<StripeConfig["teamPrices"]> {
+  const prices: NonNullable<StripeConfig["teamPrices"]> = {};
+  for (const [tier, name] of [
+    ["team", "STRIPE_PRICE_TEAM"],
+    ["team_plus", "STRIPE_PRICE_TEAM_PLUS"],
+    ["team_max", "STRIPE_PRICE_TEAM_MAX"],
+  ] as const) {
+    const id = stripeId(env[name], "price_", name);
+    if (id) prices[tier] = id;
   }
   return prices;
 }

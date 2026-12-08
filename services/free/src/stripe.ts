@@ -340,7 +340,27 @@ export async function stripeRequest(
  * (trial-web.ts) puts it back if the subscription has no discount left by then.
  * `trial.offerText`: Checkout's line above the button (`custom_text.submit`) explaining when.
  */
-export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string } }): Record<string, unknown> {
+export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; team?: { tier: string } }): Record<string, unknown> {
+  // A team Checkout (ENG-189): one subscription, `quantity` seats at the tier's Price. Monthly only,
+  // so no coupon, no promotion-code field and no trial keys at all; the tier rides in the session's
+  // and the subscription's metadata so the webhook and the claim know it.
+  if (input.team) {
+    const quantity = input.quantity ?? 1;
+    const teamMetadata: Record<string, string> = { ...(input.attribution ?? {}), product: "team", team_tier: input.team.tier, team_seats: String(quantity) };
+    return {
+      mode: "subscription",
+      line_items: [{ price: input.price, quantity }],
+      success_url: input.successUrl,
+      cancel_url: input.cancelUrl,
+      automatic_tax: { enabled: true },
+      billing_address_collection: "auto",
+      metadata: teamMetadata,
+      subscription_data: { metadata: teamMetadata },
+      ...(input.termsConsent
+        ? { consent_collection: { terms_of_service: "required" }, custom_text: { terms_of_service_acceptance: { message: input.termsConsent } } }
+        : {}),
+    };
+  }
   // `attribution`: the link campaign's tags (web-signup.ts campaignMetadata), metadata only. It
   // goes first so it can never stand in for `product` or `plan`.
   const metadata: Record<string, string> = { ...(input.attribution ?? {}), product: "plan", plan: input.plan };
@@ -419,7 +439,7 @@ export function termsAccepted(session: Record<string, any>): boolean {
   return session.consent?.terms_of_service === "accepted";
 }
 
-export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; idempotencyKey: string }): Promise<{ id: string; url: string }> {
+export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; team?: { tier: string }; idempotencyKey: string }): Promise<{ id: string; url: string }> {
   const session = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/checkout/sessions", planCheckoutParams(input), input.idempotencyKey);
   if (typeof session.url !== "string" || typeof session.id !== "string") throw new StripeError("Stripe didn't return a Checkout URL.", 502);
   return { id: session.id, url: session.url };

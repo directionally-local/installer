@@ -16,7 +16,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, p
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice } from "./growth-payments.js";
-import { applyPlanEvent, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
+import { applyPlanEvent, applyTeamEvent, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
@@ -3834,6 +3834,10 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
   // dl.new's plans (paid-web.ts); everything else (dl Pro, top-ups) as before.
   const plan = await applyPlanEvent(c, event);
   if (plan !== undefined) return plan;
+  // Team subscriptions (ENG-189 slice 4): their own metadata and Prices, so the plan paths above
+  // never see them.
+  const team = await applyTeamEvent(c, event);
+  if (team !== undefined) return team;
   const object = event.data.object;
   const eventAt = event.created;
   const customerId = idOf(object.customer);

@@ -11,20 +11,19 @@
  * (team-admin.ts) share createAndSendTeamInvite and teamHasEmail.
  */
 import { randomToken, sha256Hex } from "../../shared/src/auth.js";
-import { account, directory, limited, mapLimited, rateLimited, readJson, runtime, userEmailVia, webOrigin, type Ctx } from "./app.js";
+import { account, directory, limited, rateLimited, readJson, runtime, userEmailVia, webOrigin, type Ctx } from "./app.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { apiError, json } from "./errors.js";
 import { planName } from "./plans.js";
 import { checkedEmail, paidCaller, type PaidRoute } from "./paid-web.js";
-import { TEAM_INVITE_TTL_MS, teamMrrUsd, teamTierName, type TeamInviteRow, type TeamRow, type TeamTier } from "./team-plans.js";
+import { TEAM_INVITE_TTL_MS, teamTierName, type TeamInviteRow, type TeamRow, type TeamTier } from "./team-plans.js";
+import { TEAM_PAST_DUE_NOTE, teamCheckoutRoute } from "./team-checkout.js";
 import { sendPlainEmail } from "./user-email-send.js";
 
 /** Invites one account may make an hour. */
 const INVITE_LIMIT = { capacity: 20, perHour: 20 };
 /** Joins one account may try an hour. */
 const JOIN_LIMIT = { capacity: 60, perHour: 60 };
-/** Account calls one team view keeps in flight at once. */
-const TEAM_MEMBER_CONCURRENCY = 5;
 
 /** The address as the invite page shows it: first character, ***, then @domain. */
 export function maskEmail(email: string): string {
@@ -103,34 +102,6 @@ async function ownerTeam(c: Ctx, caller: { account: number }): Promise<TeamRow |
   return team;
 }
 
-/** GET /web/team: the owner's team, its open members and its open invites. */
-async function webTeam(c: Ctx): Promise<Response> {
-  const caller = await paidCaller(c);
-  if (caller instanceof Response) return caller;
-  const team = await ownerTeam(c, caller);
-  if (team instanceof Response) return team;
-  const { config } = await runtime(c);
-  const found = await directory(c).team(team.id);
-  const members = await mapLimited(found?.members ?? [], TEAM_MEMBER_CONCURRENCY, async (member) => ({
-    account: member.account,
-    login: (await directory(c).getPerson(member.account))?.login ?? null,
-    role: member.role,
-    seat: member.seat,
-  }));
-  const invites = await directory(c).teamInvites(team.id, c.now());
-  return json({
-    team: {
-      id: team.id,
-      tier: team.tier,
-      tierName: teamTierName(team.tier),
-      seats: team.seats,
-      mrrUsd: teamMrrUsd(config.teamTiers, team.tier, team.seats),
-      members,
-      invites: invites.map(inviteView),
-    },
-  });
-}
-
 /** POST /web/team/invites {email}: the owner invites one address. */
 async function webTeamInvite(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);
@@ -163,7 +134,13 @@ async function webTeamInviteRevoke(c: Ctx, inviteId: string): Promise<Response> 
 async function webTeamInviteView(c: Ctx, token: string): Promise<Response> {
   const found = await directory(c).inviteByToken(await sha256Hex(token), c.now());
   if (!found) return apiError(404, "invite_gone", "This invite is gone. Ask for a new one.");
-  return json({ tier: found.team.tier, tierName: teamTierName(found.team.tier), email: maskEmail(found.invite.emailNorm) });
+  return json({
+    tier: found.team.tier,
+    tierName: teamTierName(found.team.tier),
+    email: maskEmail(found.invite.emailNorm),
+    // The join page shows a past-due team's note before the person joins (ENG-189 slice 4).
+    teamStatus: found.team.pastDue ? "past_due" : "active",
+  });
 }
 
 /** POST /web/team/join {token}: the signed-in account takes the invite's seat. */
@@ -188,8 +165,9 @@ async function webTeamJoin(c: Ctx): Promise<Response> {
     if (accepted.reason === "no_such_team") return apiError(404, "no_such_team", "No such team.");
     return apiError(404, "invite_gone", "This invite is gone. Ask for a new one.");
   }
-  // Directory first, then the account's tier: never leave a member on a tier with no seat.
-  await account(c, caller.account).setTeamSeat({ teamId: accepted.team.id, tier: accepted.team.tier });
+  // Directory first, then the account's tier: never leave a member on a tier with no seat. A
+  // past-due team's seat is not active yet: the membership holds, and the next paid invoice sets it.
+  if (!accepted.team.pastDue) await account(c, caller.account).setTeamSeat({ teamId: accepted.team.id, tier: accepted.team.tier });
   const billing = await account(c, caller.account).billing();
   const tierName = teamTierName(accepted.team.tier);
   const ownPlan = {
@@ -201,20 +179,29 @@ async function webTeamJoin(c: Ctx): Promise<Response> {
   };
   return json({
     joined: true,
-    team: { id: accepted.team.id, tier: accepted.team.tier, tierName, seats: accepted.team.seats },
+    team: {
+      id: accepted.team.id,
+      tier: accepted.team.tier,
+      tierName,
+      seats: accepted.team.seats,
+      status: accepted.team.pastDue ? "past_due" : "active",
+      note: accepted.team.pastDue ? TEAM_PAST_DUE_NOTE : null,
+    },
     member: { seat: accepted.member.seat },
     ownPlan,
   });
 }
 
 const ROUTES: Record<string, PaidRoute> = {
-  "/web/team": { GET: webTeam },
   "/web/team/invites": { POST: webTeamInvite },
   "/web/team/join": { POST: webTeamJoin },
 };
 
 /** A /web/team* route (ENG-189), or undefined (app.ts then answers 404). */
 export function teamWebRoute(path: string): PaidRoute | undefined {
+  // The owner's team page and the billing routes (team-checkout.ts) come first.
+  const billing = teamCheckoutRoute(path);
+  if (billing) return billing;
   const revoke = /^\/web\/team\/invites\/([A-Za-z0-9-]{1,64})\/revoke$/.exec(path);
   if (revoke) return { POST: (c) => webTeamInviteRevoke(c, revoke[1]!) };
   const invite = /^\/web\/team\/invite\/([A-Za-z0-9_-]{1,128})$/.exec(path);

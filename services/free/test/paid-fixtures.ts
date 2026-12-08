@@ -30,6 +30,17 @@ export const PAID_VARS = {
   STRIPE_PRICE_FAST129: PRICES.fast129,
   STRIPE_PRICE_FAST500: PRICES.fast500,
 };
+/** The team tiers' Prices (ENG-189 slice 4), per seat per month. */
+export const TEAM_PRICES = {
+  team: "price_team123",
+  team_plus: "price_teamplus123",
+  team_max: "price_teammax123",
+} as const;
+export const TEAM_VARS = {
+  STRIPE_PRICE_TEAM: TEAM_PRICES.team,
+  STRIPE_PRICE_TEAM_PLUS: TEAM_PRICES.team_plus,
+  STRIPE_PRICE_TEAM_MAX: TEAM_PRICES.team_max,
+};
 export const DL = { origin: "https://dl.new" };
 export const PAGE_STATE = "page-state-0123456789abcdef";
 
@@ -48,6 +59,8 @@ export interface FakeSession {
   form: URLSearchParams;
   /** The coupon Checkout applied (`discounts[0][coupon]`), or null. */
   coupon: string | null;
+  /** The line item's quantity (a team Checkout's seats; 1 otherwise). */
+  quantity: number;
 }
 
 export interface FakeSubscription {
@@ -66,6 +79,8 @@ export interface FakeSubscription {
   trial_end: number | null;
   /** Coupons on the subscription (the next invoice's discount). */
   discounts: string[];
+  /** The subscription item's quantity (a team's seats; 1 otherwise). */
+  quantity: number;
 }
 
 /** An invoice the fake keeps, for the admin subscriptions read-out's lists. */
@@ -131,7 +146,8 @@ export class FakeStripe {
         const match = /^metadata\[(\w+)\]$/.exec(key);
         if (match) metadata[match[1]!] = value;
       }
-      this.sessions.set(id, { id, mode: form.get("mode")!, status: "open", payment_status: "unpaid", metadata, price: form.get("line_items[0][price]")!, customer: null, subscription: null, email: null, amount_total: 0, created: this.now, form, coupon });
+      const quantity = Number(form.get("line_items[0][quantity]") ?? 1);
+      this.sessions.set(id, { id, mode: form.get("mode")!, status: "open", payment_status: "unpaid", metadata, price: form.get("line_items[0][price]")!, customer: null, subscription: null, email: null, amount_total: 0, created: this.now, form, coupon, quantity: Number.isSafeInteger(quantity) && quantity > 0 ? quantity : 1 });
       return Response.json({ id, url: `https://checkout.stripe.com/c/pay/${id}` });
     }
     if (method === "GET" && path === "/v1/subscriptions") {
@@ -230,6 +246,8 @@ export class FakeStripe {
           if (meta) subscription.metadata[meta[1]!] = value;
         }
         if (form.get("items[0][price]")) subscription.price = form.get("items[0][price]")!;
+        if (form.get("items[0][quantity]")) subscription.quantity = Number(form.get("items[0][quantity]"));
+        if (form.get("cancel_at_period_end") !== null) subscription.cancel_at_period_end = form.get("cancel_at_period_end") === "true";
         return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: { id: "in_upgrade", amount_paid: 1300 } });
       }
       if (method === "DELETE") {
@@ -274,7 +292,7 @@ export class FakeStripe {
     session.customer = `cus_${n}`;
     session.subscription = `sub_${n}`;
     session.email = email;
-    session.amount_total = Math.round(this.subtotal(session) * (1 - (session.coupon ? this.coupons.get(session.coupon)! : 0) / 100));
+    session.amount_total = Math.round(this.subtotal(session) * session.quantity * (1 - (session.coupon ? this.coupons.get(session.coupon)! : 0) / 100));
     const invoiceId = `in_first_${n}`;
     this.subscriptions.set(session.subscription, {
       id: session.subscription,
@@ -289,6 +307,7 @@ export class FakeStripe {
       created: this.now,
       trial_end: null,
       discounts: session.coupon ? [session.coupon] : [],
+      quantity: session.quantity,
     });
     this.invoices.set(invoiceId, {
       id: invoiceId,
@@ -329,6 +348,7 @@ export class FakeStripe {
       created: this.now,
       trial_end: this.now + days * 86_400,
       discounts: [],
+      quantity: 1,
     });
     this.invoices.set(invoiceId, {
       id: invoiceId,
@@ -354,7 +374,7 @@ export class FakeStripe {
 
   /** The session's price before any discount, in cents. */
   subtotal(session: FakeSession): number {
-    return session.price === PRICES.plus ? 2000 : session.price === PRICES.max ? 6000 : 700;
+    return this.priceAmount(session.price);
   }
 
   sessionObject(session: FakeSession, expand: boolean): Record<string, unknown> {
@@ -383,7 +403,25 @@ export class FakeStripe {
 
   /** A Price's amount in cents, from its id. */
   priceAmount(priceId: string): number {
-    return priceId === PRICES.plus ? 2000 : priceId === PRICES.max ? 6000 : priceId === PRICES.fast20 ? 2000 : priceId === PRICES.fast60 ? 6000 : priceId === PRICES.fast129 ? 12900 : priceId === PRICES.fast500 ? 50000 : 700;
+    return priceId === PRICES.plus
+      ? 2000
+      : priceId === PRICES.max
+        ? 6000
+        : priceId === PRICES.fast20
+          ? 2000
+          : priceId === PRICES.fast60
+            ? 6000
+            : priceId === PRICES.fast129
+              ? 12900
+              : priceId === PRICES.fast500
+                ? 50000
+                : priceId === TEAM_PRICES.team
+                  ? 10000
+                  : priceId === TEAM_PRICES.team_plus
+                    ? 25000
+                    : priceId === TEAM_PRICES.team_max
+                      ? 50000
+                      : 700;
   }
 
   priceObject(priceId: string): Record<string, unknown> {
@@ -403,7 +441,7 @@ export class FakeStripe {
       current_period_end: subscription.current_period_end,
       trial_end: subscription.trial_end,
       discounts: subscription.discounts,
-      items: { data: [{ id: subscription.item, quantity: 1, price: this.priceObject(subscription.price), current_period_end: subscription.current_period_end }] },
+      items: { data: [{ id: subscription.item, quantity: subscription.quantity, price: this.priceObject(subscription.price), current_period_end: subscription.current_period_end }] },
     };
   }
 }

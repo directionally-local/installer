@@ -39,7 +39,8 @@ export const PAID_SCHEMA = [
      promo_percent_off   INTEGER,
      trial               INTEGER NOT NULL DEFAULT 0,
      promo_eligible      TEXT,
-     campaign            TEXT
+     campaign            TEXT,
+     seats               INTEGER
    )`,
   `CREATE INDEX IF NOT EXISTS paid_checkouts_subscription ON paid_checkouts (subscription_id)`,
   `CREATE TABLE IF NOT EXISTS refund_requests (
@@ -85,6 +86,8 @@ export interface PaidCheckoutRow {
   promo_eligible: string | null;
   /** The link campaign the Checkout came from (web-signup.ts Campaign) as JSON, or null. Tags only. */
   campaign: string | null;
+  /** A team Checkout's seat count (ENG-189 slice 4), or null for an individual plan. */
+  seats: number | null;
 }
 
 /** The identity's subject as stored: a GitHub id as digits, an address normalized. */
@@ -188,14 +191,15 @@ export function emailIdentityTaken(sql: Sql, email: string, account: number): bo
 /** Stores (or refreshes) a paid plan Checkout from its webhook or a claim's read of it. Never unclaims. */
 export function recordPaidCheckout(
   sql: Sql,
-  input: { sessionId: string; plan: PlanId; customerId: string | null; subscriptionId: string | null; email: string | null; amountCents: number; paidAt: number; termsAcceptedAt?: number | null; promo?: CheckoutPromo | null; trial?: boolean; promoEligible?: string | null; campaign?: string | null },
+  input: { sessionId: string; plan: string; customerId: string | null; subscriptionId: string | null; email: string | null; amountCents: number; paidAt: number; termsAcceptedAt?: number | null; promo?: CheckoutPromo | null; trial?: boolean; promoEligible?: string | null; campaign?: string | null; seats?: number | null },
 ): PaidCheckoutRow {
   sql.exec(
-    `INSERT INTO paid_checkouts (session_id, plan, customer_id, subscription_id, email, amount_cents, paid_at, terms_accepted_at, promo_coupon, discount_cents, promo_percent_off, trial, promo_eligible, campaign) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO paid_checkouts (session_id, plan, customer_id, subscription_id, email, amount_cents, paid_at, terms_accepted_at, promo_coupon, discount_cents, promo_percent_off, trial, promo_eligible, campaign, seats) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(session_id) DO UPDATE SET customer_id = COALESCE(excluded.customer_id, customer_id), subscription_id = COALESCE(excluded.subscription_id, subscription_id),
        email = COALESCE(excluded.email, email), amount_cents = excluded.amount_cents, terms_accepted_at = COALESCE(terms_accepted_at, excluded.terms_accepted_at),
        promo_coupon = COALESCE(excluded.promo_coupon, promo_coupon), discount_cents = MAX(excluded.discount_cents, discount_cents), promo_percent_off = COALESCE(excluded.promo_percent_off, promo_percent_off),
-       trial = MAX(excluded.trial, trial), promo_eligible = COALESCE(excluded.promo_eligible, promo_eligible), campaign = COALESCE(campaign, excluded.campaign)`,
+       trial = MAX(excluded.trial, trial), promo_eligible = COALESCE(excluded.promo_eligible, promo_eligible), campaign = COALESCE(campaign, excluded.campaign),
+       seats = COALESCE(excluded.seats, seats)`,
     input.sessionId,
     input.plan,
     input.customerId,
@@ -210,6 +214,7 @@ export function recordPaidCheckout(
     input.trial ? 1 : 0,
     input.promoEligible ?? null,
     input.campaign ?? null,
+    input.seats ?? null,
   );
   return paidCheckout(sql, input.sessionId)!;
 }

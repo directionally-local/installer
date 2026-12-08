@@ -70,6 +70,7 @@ import { campaignFromMetadata, campaignMetadata, parseCampaign } from "./web-sig
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
 import { DAY_MS, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { DEFAULT_CLAIM_GRANT_MS } from "./personal-notice.js";
+import { TEAM_TIERS, isTeamTier, teamTierName } from "./team-plans.js";
 
 const HOUR_MS = 3_600_000;
 import { METER_KEEP_DAYS } from "./plan-meter.js";
@@ -232,6 +233,9 @@ async function webPlans(c: Ctx): Promise<Response> {
       promo: promoView(config, c.now()),
     }),
     trials: trialsOffer(config, budgets),
+    // The team tiers (ENG-189 slice 4): monthly, per seat, 1 to 100 seats. No trial and no coupon
+    // fields: a team Checkout has neither.
+    teams: TEAM_TIERS.map((tier) => ({ tier, name: teamTierName(tier), priceUsd: config.teamTiers[tier].priceUsd, seats: { min: 1, max: 100 } })),
     // dl.new's Free plan (free-plan.ts), only while its switch is on: the plan step's one no-card option.
     ...(freePlanOn(config) ? { freePlan: freePlanOffer(config, capacityFull((await directory(c).freePlanWeek(c.now())).usd, config)) } : {}),
     // Which optional sign-ins are on: the pages show "Continue with Google" only when `google` is true.
@@ -2309,6 +2313,112 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // A card trial over in Stripe (its plan started, or it was canceled) closes here (trials.ts).
       if (applied) await trialFromSubscription(c, owner, object, event.type === "customer.subscription.deleted");
       return applied ? `plan_${state}` : "stale";
+    }
+  }
+  return "ignored";
+}
+
+// ─── Team webhooks (ENG-189 slice 4) ────────────────────────────────────────
+
+/**
+ * Whether an event is about a team subscription: its metadata (`product: "team"`, `team_tier`),
+ * or, for invoice and subscription events, a subscription the Directory already links to a team.
+ */
+function isTeamEvent(event: StripeEvent): boolean {
+  const object = event.data.object;
+  if (event.type === "checkout.session.completed") return object.metadata?.product === "team";
+  if (event.type === "invoice.paid" || event.type === "invoice.payment_failed") {
+    const metadata = invoiceSubscription(object).metadata;
+    return metadata.product === "team" || isTeamTier(metadata.team_tier);
+  }
+  if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
+    return object.metadata?.product === "team" || isTeamTier(object.metadata?.team_tier);
+  }
+  return false;
+}
+
+/** Ends every seat of a team and archives it (a canceled or unpaid subscription). */
+async function endTeam(c: Ctx, teamId: string, outcome: string): Promise<string> {
+  const archived = await directory(c).archiveTeam({ teamId, now: c.now(), actor: { githubId: 0, login: "stripe: team ended", now: c.now() } });
+  if (!archived.ok) return "team_unclaimed";
+  for (const member of archived.ended) await account(c, member).endTeamSeat({ now: c.now(), until: c.now() });
+  return outcome;
+}
+
+/**
+ * A team event's handling (ENG-189 slice 4), or undefined for any other event. The individual
+ * plan paths (applyPlanEvent) never see these: a team's metadata and Prices are not a plan's.
+ *
+ * checkout.session.completed records the paid checkout row (the claim creates the team; this is
+ * the backstop). invoice.paid applies a scheduled seat decrease and tier downgrade and refreshes
+ * the period end; invoice.payment_failed marks the team past due and ends nothing;
+ * customer.subscription.updated follows status, period end and cancel-at-period-end; a canceled,
+ * unpaid or deleted subscription ends every seat and archives the team.
+ */
+export async function applyTeamEvent(c: Ctx, event: StripeEvent): Promise<string | undefined> {
+  const object = event.data.object;
+  const dir = directory(c);
+  const subscriptionId =
+    event.type === "invoice.paid" || event.type === "invoice.payment_failed"
+      ? invoiceSubscription(object).subscriptionId
+      : event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted"
+        ? typeof object.id === "string"
+          ? object.id
+          : undefined
+        : idOf(object.subscription);
+  const linked = subscriptionId ? await dir.teamBySubscription(subscriptionId) : undefined;
+  if (!isTeamEvent(event) && !linked) return undefined;
+  switch (event.type) {
+    case "checkout.session.completed": {
+      if (object.payment_status !== "paid") return "team_unpaid";
+      const tier = object.metadata?.team_tier;
+      if (!isTeamTier(tier) || typeof object.id !== "string") return "ignored";
+      const seatsRaw = Number(object.metadata?.team_seats);
+      const seats = Number.isSafeInteger(seatsRaw) && seatsRaw > 0 ? seatsRaw : null;
+      const row = await dir.recordPaidCheckout({
+        sessionId: object.id,
+        plan: tier,
+        customerId: idOf(object.customer) ?? null,
+        subscriptionId: idOf(object.subscription) ?? null,
+        email: typeof object.customer_details?.email === "string" ? object.customer_details.email : null,
+        amountCents: typeof object.amount_total === "number" ? object.amount_total : 0,
+        paidAt: event.created * 1000,
+        seats,
+      });
+      return row.claimed_by !== null ? "team_claimed" : "team_unclaimed";
+    }
+    case "invoice.paid": {
+      if (!subscriptionId) return "ignored";
+      if (!linked) return "team_unclaimed";
+      const renewal = await dir.applyTeamRenewal({ subscriptionId, periodEnd: invoicePeriodEnd(object), now: c.now(), actor: { githubId: 0, login: "stripe: team renewal", now: c.now() } });
+      if (!renewal.ok) return "team_unclaimed";
+      // The seats a scheduled decrease ended, then every remaining member on the team's tier.
+      for (const member of renewal.ended) await account(c, member).endTeamSeat({ now: c.now(), until: c.now() });
+      const after = await dir.team(renewal.team.id);
+      for (const member of after?.members ?? []) {
+        if (renewal.ended.includes(member.account)) continue;
+        await account(c, member.account).setTeamSeat({ teamId: renewal.team.id, tier: renewal.team.tier });
+      }
+      return "team_active";
+    }
+    case "invoice.payment_failed": {
+      if (!subscriptionId) return "ignored";
+      if (!linked) return "team_unclaimed";
+      await dir.setTeamBilling({ teamId: linked.id, pastDue: true, now: c.now() });
+      return "team_past_due";
+    }
+    case "customer.subscription.updated": {
+      if (!subscriptionId) return "ignored";
+      if (!linked) return "team_unclaimed";
+      const status = typeof object.status === "string" ? object.status : "";
+      if (status === "canceled" || status === "unpaid" || status === "incomplete_expired") return endTeam(c, linked.id, "team_canceled");
+      await dir.setTeamBilling({ teamId: linked.id, periodEnd: periodEnd(object), cancelAtPeriodEnd: object.cancel_at_period_end === true, pastDue: status === "past_due", now: c.now() });
+      return "team_active";
+    }
+    case "customer.subscription.deleted": {
+      if (!subscriptionId) return "ignored";
+      if (!linked) return "team_unclaimed";
+      return endTeam(c, linked.id, "team_canceled");
     }
   }
   return "ignored";

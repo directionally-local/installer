@@ -17,6 +17,7 @@ import { DEEPSEEK_MODEL } from "./models.js";
 import { isPlan, planLimits } from "./plans.js";
 import { PLAN_METER_MODELS } from "./plan-route.js";
 import { isTeamTier, teamMrrUsd, type TeamRow } from "./team-plans.js";
+import { teamSubscriptionView } from "./team-checkout.js";
 import { createAndSendTeamInvite, teamHasEmail } from "./team-invites.js";
 import { checkedEmail } from "./paid-web.js";
 import { weekEnd } from "./week.js";
@@ -92,12 +93,33 @@ async function teamView(c: Ctx, config: FreeConfig, team: TeamRow, now: number):
   const found = await directory(c).team(team.id);
   const members = await mapLimited(found?.members ?? [], TEAM_MEMBER_CONCURRENCY, (member) => memberView(c, config, member, now));
   const invites = await directory(c).teamInvites(team.id, now);
+  // A self-serve team's Stripe link, read live; a manual team has none. Where the Directory and
+  // Stripe disagree, the view reports it (paid seats vs open seats + open invites) and never
+  // reconciles (ENG-189 slice 4).
+  const subscription = await teamSubscriptionView(c, team);
+  const paidSeats = subscription?.paidSeats ?? team.seats;
+  // "Open seats + open invites" is the Directory's seat count (an invite reserves one of its
+  // seats), so this compares Stripe's paid quantity with the Directory's seats.
+  const openInvites = invites.length;
+  const openSeats = Math.max(0, team.seats - openInvites);
   return {
     id: team.id,
     owner: team.owner,
     tier: team.tier,
     seats: team.seats,
     mrrUsd: teamMrrUsd(config.teamTiers, team.tier, team.seats),
+    subscription: subscription
+      ? {
+          id: subscription.id,
+          customerId: subscription.customerId,
+          status: subscription.status,
+          periodEnd: subscription.periodEnd,
+          pastDue: subscription.pastDue,
+          cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
+          paidSeats: subscription.paidSeats,
+        }
+      : null,
+    seatMismatch: team.subscriptionId !== null && paidSeats !== openSeats + openInvites,
     createdAt: new Date(team.createdAt).toISOString(),
     updatedAt: new Date(team.updatedAt).toISOString(),
     members,
@@ -157,7 +179,10 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
         return apiError(409, "owner_has_plan", `That account is on ${own.tier} of its own; making it the team's owner moves it to the team tier and ends its own plan early. Send keepPlan: true to confirm.`);
       }
       const made = await dir.createTeam({ owner, tier, seats, actor, now });
-      if (!made.ok) return apiError(409, "already_in_team", "That account is already on a team.");
+      if (!made.ok) {
+        if (made.reason === "owner_has_team") return apiError(409, "owner_has_team", "That account already owns a team.");
+        return apiError(409, "already_in_team", "That account is already on a team.");
+      }
       // The Directory has the seat; now the account's own meters enforce the tier.
       await account(c, owner).setTeamSeat({ teamId: made.team.id, tier });
       return json({ team: await teamView(c, config, made.team, now) }, 201);
@@ -266,9 +291,12 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
     if (before === undefined) return apiError(404, "no_such_team", "No such team.");
     const set = await dir.setTeamTier({ teamId: id, tier, actor, now });
     if (!set.ok) return apiError(404, "no_such_team", "No such team.");
-    // Every open member moves to the new tier's allowance.
-    const found = await dir.team(id);
-    for (const member of found?.members ?? []) await account(c, member.account).setTeamSeat({ teamId: id, tier });
+    // Every open member moves to the new tier's allowance. A self-serve downgrade is scheduled for
+    // the period end, so its members stay on the current tier until the renewal applies it.
+    if (set.team.tier === tier) {
+      const found = await dir.team(id);
+      for (const member of found?.members ?? []) await account(c, member.account).setTeamSeat({ teamId: id, tier });
+    }
     return json({ team: await teamView(c, config, set.team, now) });
   }
 
