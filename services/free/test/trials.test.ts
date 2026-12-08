@@ -6,6 +6,7 @@ import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { cardTrialLine, noCardTrialLine, noCardUsedUpMessage, trialCountedLimit, trialWarningNotice, TRIAL_DEFAULTS } from "../src/trials.js";
 import { planCheckoutParams } from "../src/stripe.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * dl.new's free trials (trials.ts, trial-web.ts): a card trial on every plan (20M tokens at
@@ -197,7 +198,7 @@ describe("trials: the card trial's Checkout", () => {
     const { service, stripe } = await world();
     assert.equal((await startCheckout(service)).trial, true, "on by default");
     const owner = await admin(service);
-    assert.equal((await service.request("POST", "/admin/config", { token: owner, body: { freePlan: "on", cardTrial: false } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on", cardTrial: false } })).status, 200);
     const body = await plans(service);
     assert.equal(body.trials.card.available, false);
     assert.equal(body.promo.active, true);
@@ -231,7 +232,7 @@ describe("trials: a card trial in use", () => {
     assert.equal(welcome!.subject, "you're all set on dl.new");
     assert.match(welcome!.text, /your first 20M tokens are free \(95\.5% caching applied\)/);
     assert.match(welcome!.text, /your card is charged \$7\/mo \(first month 50% off\), when you've used the 20M or on 28 dec/);
-    const checkouts = (await (await service.request("GET", "/admin/paid/checkouts?status=all", { token: await admin(service) })).json()) as any;
+    const checkouts = (await (await service.request("GET", "/admin/paid/checkouts?status=all", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.deepEqual(checkouts.checkouts[0].trial, { promoEligible: "dlnew-bf-2026" });
     assert.equal(checkouts.checkouts[0].amountCents, 0);
   });
@@ -250,7 +251,7 @@ describe("trials: a card trial in use", () => {
     const week = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(week.trial.countedUsed, 286);
     assert.equal(week.totals.countedTokens, 286);
-    const budgets = (await (await service.request("GET", "/admin/paid/trials", { token: await admin(service) })).json()) as any;
+    const budgets = (await (await service.request("GET", "/admin/paid/trials", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(budgets.budgets.card.trials, 1);
     assert.equal(budgets.trials[0].counted, 286);
   });

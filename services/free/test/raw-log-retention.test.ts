@@ -1,11 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, errorCode, MODEL, NOW, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, errorCode, MODEL, NOW, type Service } from "./harness.js";
 import { PROBE_CRON } from "../src/probes.js";
 import { DL_ONLY_MIN_REQUESTS, outsideDl } from "../src/abuse.js";
 import { trustFacts } from "../src/gpt6-trust.js";
 import { readFreeConfig } from "../src/config.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 // After the harness: it resolves cloudflare:workers.
 const { DirectoryObject, PRUNE_BATCH_ROWS } = await import("../src/directory-object.js");
@@ -82,17 +85,17 @@ async function fixture(vars: Record<string, string> = {}) {
 
 /** Every admin view that reads the raw log or its rollups, without what is allowed to differ. */
 async function views(service: Service, adminToken: string) {
-  const metrics = (await (await service.request("GET", "/admin/metrics?from=2026-10-01&to=2027-01-03", { token: adminToken })).json()) as Record<string, unknown>;
+  const metrics = (await (await service.request("GET", "/admin/metrics?from=2026-10-01&to=2027-01-03", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, unknown>;
   const { storage, generatedAt, ...rest } = metrics;
   void generatedAt;
   const people: Record<number, unknown> = {};
   for (const id of [10, 11, 12, 13]) {
-    const detail = (await (await service.request("GET", `/admin/people/${id}`, { token: adminToken })).json()) as { events: { recent: unknown[] } };
+    const detail = (await (await service.request("GET", `/admin/people/${id}`, { headers: { cookie: await adminCookie(service) } })).json()) as { events: { recent: unknown[] } };
     // The latest 20 events are raw: only the kept ones are listed.
     people[id] = { ...detail, events: { ...detail.events, recent: undefined } };
   }
   // The admin page, without its per-response nonce.
-  const home = (await (await service.request("GET", "/admin", { token: adminToken })).text()).replace(/nonce="[^"]*"/g, 'nonce=""');
+  const home = (await (await service.request("GET", "/admin", { headers: { cookie: await adminCookie(service) } })).text()).replace(/nonce="[^"]*"/g, 'nonce=""');
   const candidates = await service.directory().userEmailCandidates(service.clock.now);
   return { metrics: rest, storage: storage as Record<string, any>, people, home, candidates };
 }
@@ -169,7 +172,7 @@ describe("raw log retention", () => {
     assert.equal(second.more, false);
 
     // Under 31 days is refused (the Health view and the allocator read 30); so are 0 and over 400: nothing keeps everything.
-    for (const bad of [10, 0, 401, 3650]) assert.equal(await errorCode(await service.request("POST", "/admin/config", { token: adminToken, body: { rawLogKeepDays: bad } })), "invalid_request", String(bad));
+    for (const bad of [10, 0, 401, 3650]) assert.equal(await errorCode(await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { rawLogKeepDays: bad } })), "invalid_request", String(bad));
     await record(11, OLD + 6 * DAY);
     // An override of 0 stored before the cap keeps the most, 400 days, not everything.
     db(service).prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('override:rawLogKeepDays', '0')").run();
@@ -177,8 +180,8 @@ describe("raw log retention", () => {
     // So does a 0 that reaches the Directory some other way.
     db(service).prepare("DELETE FROM settings WHERE key = 'override:rawLogKeepDays'").run();
     assert.equal((await service.directory().pruneRawLogs(TODAY, 0)).keepDays, 400);
-    assert.equal((await service.request("POST", "/admin/config", { token: adminToken, body: { rawLogKeepDays: 60 } })).status, 200);
-    const metrics = (await (await service.request("GET", "/admin/metrics", { token: adminToken })).json()) as { storage: { rawLogKeepDays: number } };
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { rawLogKeepDays: 60 } })).status, 200);
+    const metrics = (await (await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { storage: { rawLogKeepDays: number } };
     assert.equal(metrics.storage.rawLogKeepDays, 60);
     // 60 days back from today's start is OLD's day: the request 6 days after it is kept.
     assert.equal((await service.directory().pruneRawLogs(TODAY, 35)).requests, 0);

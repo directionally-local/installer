@@ -9,6 +9,7 @@ import { bonusBlock, canGrantOneMore, measuredRunRate, projectedSpend, weeksLeft
 import { SAFEGUARD_MODEL } from "../src/presend-guard.js";
 import { toAnthropicStream } from "../src/anthropic.js";
 import { bonusAccountView, planLimitsView } from "../src/plan-usage.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * dl.new's paid plans (plans.ts, plan-limits.ts, plan-route.ts): fixed weekly limits per model in
@@ -31,7 +32,7 @@ const ip = () => `10.7.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function world(vars: Record<string, string> = {}, options: { userEmail?: boolean } = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", ...KEYS, ...vars }, options);
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, admin, token };
 }
@@ -638,7 +639,7 @@ describe("ENG-331: planStackedUntil gives a listed account per-model caps", () =
   }
 
   async function setStacked(service: Service, admin: string, until: string): Promise<void> {
-    const response = await service.request("POST", "/admin/config", { token: admin, body: { planStackedUntil: { [ACCOUNT]: until } } });
+    const response = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { planStackedUntil: { [ACCOUNT]: until } } });
     assert.equal(response.status, 200, await response.clone().text());
   }
 

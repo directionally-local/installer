@@ -5,6 +5,7 @@ import { ADMIN_ID, createInvite, createService, MODEL, NOW, type Service } from 
 import { signupHowText, signupVia } from "../src/alerts.js";
 import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
+import { adminCookie } from "./admin-web.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
@@ -107,8 +108,8 @@ describe("first sign-up email", () => {
 
   it("says when the first user came with an invite", async () => {
     const service = await createService({ ALERT_WEBHOOK_URL: "https://alerts.test/hook" });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const invite = await createInvite(service, admin);
+    const admin = await adminCookie(service);
+    const invite = await createInvite(service);
     await service.signIn({ id: 601, login: "inv" }, { invite });
     assert.equal(texts(service).length, 1);
     assert.match(texts(service)[0]!, /^dl free tier: your first user, @inv\.\n/);

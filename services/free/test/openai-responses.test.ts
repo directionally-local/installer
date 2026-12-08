@@ -15,6 +15,7 @@ import {
   responsesUsage,
   type Service,
 } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * GPT-6 goes through OpenAI's Responses API (its chat completions API refuses function tools
@@ -52,7 +53,7 @@ const pools = async (service: Service, token: string) =>
   ((await (await service.request("GET", "/v1/me", { token })).json()) as { pools: Record<string, { usedThisWeek: number }> }).pools;
 
 const openaiCreditUsed = async (service: Service, adminToken: string) =>
-  ((await (await service.request("GET", "/admin/spend", { token: adminToken })).json()) as { openaiCredit: { usedUsd: number } }).openaiCredit.usedUsd;
+  ((await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { openaiCredit: { usedUsd: number } }).openaiCredit.usedUsd;
 
 const toolCallEvents = (callId: string, args: string[]) => {
   const item = functionCallItem(callId, "read_file", args.join(""));
@@ -231,7 +232,7 @@ describe("GPT-6 through OpenAI's Responses API", () => {
     const { service, token, adminToken } = await member();
     service.setOpenAI(() => openaiResponse(responsesUsage(1_000_000, 1_000_000, 500_000, 400_000)));
     assert.equal((await chat(service, token, { model: "gpt-6-luna" })).status, 200);
-    const csv = await (await service.request("GET", "/admin/dashboard/upstreams.csv", { token: adminToken })).text();
+    const csv = await (await service.request("GET", "/admin/dashboard/upstreams.csv", { headers: { cookie: await adminCookie(service) } })).text();
     const lines = csv.trim().split("\n").map((line) => line.split(","));
     const creditUsd = lines[0]!.indexOf("credit_usd");
     const today = lines.find((line) => line[0] === "today" && line[1] === "openai")!;

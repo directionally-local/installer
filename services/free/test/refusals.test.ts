@@ -1,15 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import {
-  ADMIN_ID,
-  createInvite,
-  createService,
-  MODEL,
-  NOW,
-  startBrowserFlow,
-  submitDetails,
-  type Service,
-} from "./harness.js";
+import { ADMIN_ID, adminSignIn, createInvite, createService, MODEL, NOW, startBrowserFlow, submitDetails, type Service } from "./harness.js";
 import {
   REFUSAL_REASONS,
   refusalsCard,
@@ -19,6 +10,9 @@ import {
 import { DAY_MS } from "../src/week.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Every refusal and gate counted per UTC day and reason (refusals.ts): counts and distinct
@@ -41,10 +35,9 @@ type Row = {
 async function counts(
   service: Service,
 ): Promise<Record<string, [number, number]>> {
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" }))
-    .access_token;
+  const admin = await adminCookie(service);
   const response = await service.request("GET", "/admin/metrics", {
-    token: admin,
+    headers: { cookie: await adminCookie(service) },
   });
   assert.equal(response.status, 200, await response.clone().text());
   const body = (await response.json()) as { refusals: Row[] };
@@ -71,12 +64,11 @@ async function member(
   vars: Record<string, string> = {},
 ): Promise<{ service: Service; token: string; admin: string }> {
   const service = await createService(vars);
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" }))
-    .access_token;
+  const admin = await adminCookie(service);
   const token = (
     await service.signIn(
       { id: 100, login: "alice" },
-      { invite: await createInvite(service, admin) },
+      { invite: await createInvite(service) },
     )
   ).access_token;
   return { service, token, admin };
@@ -99,11 +91,10 @@ const chat = (
 describe("refusal counts: sign-in", () => {
   it("counts device_taken, once per attempt, with distinct people", async () => {
     const service = await createService();
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" }))
-      .access_token;
+    const admin = await adminCookie(service);
     await service.signIn(
       { id: 100, login: "alice" },
-      { invite: await createInvite(service, admin), deviceId: "device-0001" },
+      { invite: await createInvite(service), deviceId: "device-0001" },
     );
     for (let i = 0; i < 2; i++)
       assert.equal(
@@ -312,7 +303,7 @@ describe("refusal counts: web sign-in", () => {
     });
     const day = "2026-11-02T00:00:00Z";
     const owner = await service.signIn({ id: ADMIN_ID, login: "owner" });
-    const invite = await createInvite(service, owner.access_token);
+    const invite = await createInvite(service);
     await service.signIn({ id: 9103, login: "peer", createdAt: day }, { invite });
     const response = await webGithub(service, {
       id: 9104,
@@ -429,12 +420,11 @@ describe("refusal counts: web sign-in", () => {
       "https://dl.new/signin",
     );
     assert.match(fragment, /^signin=/);
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" }))
-      .access_token;
+    const admin = await adminCookie(service);
     assert.equal(
       (
         await service.request("POST", "/admin/config", {
-          token: admin,
+          headers: { cookie: await adminCookie(service) },
           body: { freePlan: "on" },
         })
       ).status,
@@ -464,12 +454,11 @@ describe("refusal counts: web sign-in", () => {
     const account = parseAccountId(
       ((await first.json()) as any).account.accountId,
     )!;
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" }))
-      .access_token;
+    const admin = await adminCookie(service);
     assert.equal(
       (
         await service.request("POST", `/admin/people/${account}/block`, {
-          token: admin,
+          headers: { cookie: await adminCookie(service) },
         })
       ).status,
       200,
@@ -545,7 +534,7 @@ describe("refusal counts: requests", () => {
       OPENAI_API_KEY: "sk-openai-test",
     });
     await service.request("POST", "/admin/people/100/grant", {
-      token: admin,
+      headers: { cookie: await adminCookie(service) },
       body: { spentUsdThisWeek: 1000 },
     });
     const gpt = await chat(service, token, { model: "gpt-6-luna" });
@@ -555,7 +544,7 @@ describe("refusal counts: requests", () => {
       "gpt_limit",
     );
     await service.request("POST", "/admin/people/100/grant", {
-      token: admin,
+      headers: { cookie: await adminCookie(service) },
       body: { deepseekSpentUsdThisWeek: 1000 },
     });
     const used = await chat(service, token);
@@ -637,8 +626,7 @@ describe("refusal counts: every coding agent path, by client", () => {
     admin: string;
   }> {
     const service = await createService({ OPEN_ADMISSION: "true", ...LUMINAL });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" }))
-      .access_token;
+    const admin = await adminCookie(service);
     const token = (
       await service.signIn({ id: 100, login: "alice", createdAt: OLD })
     ).access_token;
@@ -660,7 +648,7 @@ describe("refusal counts: every coding agent path, by client", () => {
     assert.equal(
       (
         await service.request("POST", "/admin/config", {
-          token: admin,
+          headers: { cookie: await adminCookie(service) },
           body: { allowOtherHarnesses: false },
         })
       ).status,
@@ -745,10 +733,9 @@ describe("refusal counts: every coding agent path, by client", () => {
       (await chat(service, token, { model: "not-a-model" })).status,
       400,
     );
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" }))
-      .access_token;
+    const admin = await adminCookie(service);
     await service.request("POST", "/admin/people/100/grant", {
-      token: admin,
+      headers: { cookie: await adminCookie(service) },
       body: { spentUsdThisWeek: 1000 },
     });
     assert.equal(
@@ -840,12 +827,12 @@ describe("refusal counts: storage", () => {
     const { service, token, admin } = await member();
     await chat(service, token, { session_id: "9router-x" });
     const page = await (
-      await service.request("GET", "/admin", { token: admin })
+      await service.request("GET", "/admin", { headers: { cookie: await adminCookie(service) } })
     ).text();
     assert.match(page, /id="refusals"/);
     assert.match(page, /proxy_not_allowed/);
     const csv = await service.request("GET", "/admin/dashboard/refusals.csv", {
-      token: admin,
+      headers: { cookie: await adminCookie(service) },
     });
     assert.equal(csv.status, 200);
     const text = await csv.text();

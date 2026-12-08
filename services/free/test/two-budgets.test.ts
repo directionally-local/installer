@@ -1,9 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, MODEL, NOW, openaiResponse, responsesUsage, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, MODEL, NOW, openaiResponse, responsesUsage, usage, type Service } from "./harness.js";
 import { modelById, type Pool } from "../src/models.js";
 import { MAX_OUTPUT_TOKENS, estimateCostUsd } from "../src/quota.js";
 import type { Limits } from "../src/account-object.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Two weekly dollar budgets per person: GPT-6 (every GPT-6 model) and DeepSeek. Each request
@@ -22,7 +25,9 @@ const FULL: Limits = { weeklyTokens: 50_000_000, weeklyUsd: 2, deepseekWeeklyUsd
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  // The owner, the person weekly resets count, signed in; the session cookie is for /admin.
+  await service.signIn({ id: ADMIN_ID, login: "owner" });
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, token, admin };
 }
@@ -63,7 +68,7 @@ describe("two weekly budgets: accounting", () => {
 
   it("keeps the older /v1/me fields on the GPT-6 budget, with both budgets beside them and no level", async () => {
     const { service, token, admin } = await member();
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { spentUsdThisWeek: 0.5, deepseekSpentUsdThisWeek: 3 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 0.5, deepseekSpentUsdThisWeek: 3 } });
     const body = await me(service, token);
     assert.equal(body.allowance.usdPerWeek, 2, "older Autopilot reads the GPT-6 budget here");
     assert.equal(body.allowance.spentUsdThisWeek, 0.5);
@@ -103,7 +108,7 @@ describe("two weekly budgets: accounting", () => {
 
   it("spends a dollar top-up on either budget once that budget's week is used up", async () => {
     const { service, token, admin } = await member();
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { spentUsdThisWeek: 2 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 2 } });
     await (service.account(100) as any).grantCredit({ id: "cs_1", usd: 2.5, createdAt: NOW, expiresAt: NOW + 90 * 86_400_000 });
     service.setOpenAI(() => openaiResponse(responsesUsage(1000, 1000)));
     assert.equal((await chat(service, token, LUNA)).status, 200, "GPT-6 from the top-up, no gpt_limit");
@@ -140,7 +145,7 @@ describe("two weekly budgets: zero-budget regression coverage", () => {
 
   it("still reads a positive budget as used up once it is spent", async () => {
     const { service, token, admin } = await member();
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { spentUsdThisWeek: 2 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 2 } });
     const body = await me(service, token);
     assert.equal(body.budgets.gpt6.usdPerWeek, 2);
     assert.equal(body.allowance.remaining, 0, "a spent positive budget is still used up");
@@ -160,7 +165,7 @@ describe("two weekly budgets: zero-budget regression coverage", () => {
 describe("two weekly budgets: refusals", () => {
   it("answers gpt_limit when only GPT-6's week is used up, with DeepSeek as the alternative", async () => {
     const { service, token, admin } = await member();
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { spentUsdThisWeek: 2 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 2 } });
     for (const model of [LUNA, SOL, "gpt-6-astra"]) {
       const refused = await chat(service, token, model);
       assert.equal(refused.status, 402, model);
@@ -180,7 +185,7 @@ describe("two weekly budgets: refusals", () => {
 
   it("answers the usual quota_exceeded when both weeks are used up", async () => {
     const { service, token, admin } = await member();
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { spentUsdThisWeek: 2, deepseekSpentUsdThisWeek: 8 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 2, deepseekSpentUsdThisWeek: 8 } });
     for (const model of [LUNA, DEEPSEEK]) {
       const error = await errorOf(await chat(service, token, model));
       assert.equal(error.code, "quota_exceeded", model);
@@ -195,9 +200,9 @@ describe("two weekly budgets: refusals", () => {
     assert.equal((await service.directory().getPerson(200))?.level, "starter");
     const mine = await me(service, token);
     assert.deepEqual(mine.budgets, { gpt6: { usdPerWeek: 2, spentUsd: 0, tokensThisWeek: 0 }, deepseek: { usdPerWeek: 8, spentUsd: 0, tokensThisWeek: 0 } }, "the same budgets as Full by default");
-    await service.request("POST", "/admin/people/200/grant", { token: admin, body: { spentUsdThisWeek: 2 } });
+    await service.request("POST", "/admin/people/200/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 2 } });
     assert.equal((await errorOf(await chat(service, token, LUNA))).code, "gpt_limit");
-    await service.request("POST", "/admin/people/200/grant", { token: admin, body: { deepseekSpentUsdThisWeek: 8 } });
+    await service.request("POST", "/admin/people/200/grant", { headers: { cookie: await adminCookie(service) }, body: { deepseekSpentUsdThisWeek: 8 } });
     const error = await errorOf(await chat(service, token, LUNA));
     assert.equal(error.code, "starter_limit");
     assert.doesNotMatch(error.message, /basic|starter/i);
@@ -206,7 +211,7 @@ describe("two weekly budgets: refusals", () => {
 
   it("doesn't point at DeepSeek when nothing can serve it", async () => {
     const { service, token, admin } = await member({ OPENROUTER_API_KEY: "" });
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { spentUsdThisWeek: 2 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 2 } });
     assert.equal((await errorOf(await chat(service, token, LUNA))).code, "quota_exceeded");
   });
 });
@@ -219,7 +224,7 @@ describe("two weekly budgets: Pro, personal caps and creation batches", () => {
     const body = await me(service, token);
     assert.equal(body.plan, "pro");
     assert.deepEqual(body.budgets, { gpt6: { usdPerWeek: 2, spentUsd: 0, tokensThisWeek: 0 }, deepseek: { usdPerWeek: 32, spentUsd: 0, tokensThisWeek: 0 } });
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { spentUsdThisWeek: 6 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 6 } });
     const error = await errorOf(await chat(service, token, LUNA));
     assert.equal(error.code, "gpt_limit");
     assert.equal(error.message, "You've used this week's Pro GPT-6 allowance. DeepSeek V4.1 Flash still has usage this week: switch with /model.");
@@ -228,12 +233,12 @@ describe("two weekly budgets: Pro, personal caps and creation batches", () => {
 
   it("applies a personal cap to GPT-6, and gives DeepSeek the larger of it and the level's budget", async () => {
     const { service, token, admin } = await member();
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { usdPerWeek: 20 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { usdPerWeek: 20 } });
     assert.deepEqual((await me(service, token)).budgets, { gpt6: { usdPerWeek: 20, spentUsd: 0, tokensThisWeek: 0 }, deepseek: { usdPerWeek: 20, spentUsd: 0, tokensThisWeek: 0 } });
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { usdPerWeek: 5 } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { usdPerWeek: 5 } });
     assert.deepEqual((await me(service, token)).budgets, { gpt6: { usdPerWeek: 5, spentUsd: 0, tokensThisWeek: 0 }, deepseek: { usdPerWeek: 8, spentUsd: 0, tokensThisWeek: 0 } });
     // Back to the level's own.
-    await service.request("POST", "/admin/people/100/grant", { token: admin, body: { usdPerWeek: null } });
+    await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { usdPerWeek: null } });
     assert.deepEqual((await me(service, token)).budgets, { gpt6: { usdPerWeek: 2, spentUsd: 0, tokensThisWeek: 0 }, deepseek: { usdPerWeek: 8, spentUsd: 0, tokensThisWeek: 0 } });
   });
 
@@ -280,22 +285,22 @@ describe("POST /admin/reset-week", () => {
     const { service, token, admin } = await member();
     const bob = (await service.signIn({ id: 101, login: "bob" })).access_token;
     await service.signIn({ id: 102, login: "mallory" });
-    assert.equal((await service.request("POST", "/admin/people/102/block", { token: admin })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/102/block", { headers: { cookie: await adminCookie(service) } })).status, 200);
     service.setOpenRouter(() => completion(usage(1000, 100, 0, 0.5)));
     service.setOpenAI(() => openaiResponse(responsesUsage(1000, 1000)));
     for (const who of [token, bob]) {
       assert.equal((await chat(service, who, DEEPSEEK)).status, 200);
       assert.equal((await chat(service, who, LUNA)).status, 200);
     }
-    await service.request("POST", "/admin/people/101/grant", { token: admin, body: { spentUsdThisWeek: 2, deepseekSpentUsdThisWeek: 8 } });
-    await service.request("POST", "/admin/people/102/grant", { token: admin, body: { spentUsdThisWeek: 1.5 } });
+    await service.request("POST", "/admin/people/101/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 2, deepseekSpentUsdThisWeek: 8 } });
+    await service.request("POST", "/admin/people/102/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 1.5 } });
     assert.equal((await errorOf(await chat(service, bob, LUNA))).code, "quota_exceeded");
 
-    const counted = await service.request("POST", "/admin/reset-week", { token: admin, body: { dryRun: true } });
+    const counted = await service.request("POST", "/admin/reset-week", { headers: { cookie: await adminCookie(service) }, body: { dryRun: true } });
     assert.deepEqual(await counted.json(), { dryRun: true, people: 3, reset: 0, skippedBlocked: 1 });
     assert.equal((await me(service, bob)).budgets.deepseek.spentUsd, 8, "a dry run changes nothing");
 
-    const done = await service.request("POST", "/admin/reset-week", { token: admin, body: {} });
+    const done = await service.request("POST", "/admin/reset-week", { headers: { cookie: await adminCookie(service) }, body: {} });
     assert.deepEqual(await done.json(), { dryRun: false, people: 3, reset: 3, skippedBlocked: 1 });
     for (const who of [token, bob]) {
       const body = await me(service, who);
@@ -308,8 +313,8 @@ describe("POST /admin/reset-week", () => {
     const blocked = await (service.account(102) as any).allowance(service.clock.now, FULL);
     assert.equal(blocked.budgets.gpt6.spentUsd, 1.5);
 
-    assert.equal((await service.request("POST", "/admin/reset-week", { token: admin, body: { dryRun: "yes" } })).status, 400);
-    assert.equal((await service.request("POST", "/admin/reset-week", { token, body: {} })).status, 403, "admins only");
+    assert.equal((await service.request("POST", "/admin/reset-week", { headers: { cookie: await adminCookie(service) }, body: { dryRun: "yes" } })).status, 400);
+    assert.equal((await service.request("POST", "/admin/reset-week", { token, body: {} })).status, 401, "admins only (ENG-410: a device-flow token is never one)");
   });
 });
 

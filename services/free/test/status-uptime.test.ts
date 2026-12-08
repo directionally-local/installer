@@ -4,6 +4,7 @@ import { ADMIN_ID, NOW, createInvite, createService, type Service } from "./harn
 import { readFreeConfig } from "../src/config.js";
 import { modelById } from "../src/models.js";
 import type { StatusTarget } from "../src/status-probe.js";
+import { adminCookie } from "./admin-web.js";
 
 // After the harness: these load cloudflare:workers, which the harness resolves.
 const { STATUS_CRON, classifyContent, probeFailure, probeTarget, probeUnavailable, publicUptimeJson, servingProviders, statusTargets, uptimeJson } = await import("../src/status-probe.js");
@@ -280,7 +281,7 @@ describe("GET /admin/status/uptime", () => {
     service.setStatusProbe(() => new Response("nope", { status: 500 }));
     await scheduled(service, NOW + STATUS_SLOT_MS);
     const token = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const response = await service.request("GET", "/admin/status/uptime", { token });
+    const response = await service.request("GET", "/admin/status/uptime", { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
     const body = (await response.json()) as { days: Array<{ day: number; hours: Record<string, Array<{ hour: number; probes: number; ok: number }>> }>; targets: Array<{ id: string; probes: number; ok: number }> };
@@ -296,7 +297,7 @@ describe("GET /admin/status/uptime", () => {
   it("lists Ultra Fast when a Fast plan provider is configured", async () => {
     const service = await statusService({ FIREWORKS_API_KEY: "fw-test" });
     const token = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const response = await service.request("GET", "/v1/admin/status/uptime", { token });
+    const response = await service.request("GET", "/v1/admin/status/uptime", { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200);
     const body = (await response.json()) as { targets: Array<{ id: string; provider: string; fast: boolean }> };
     const ids = body.targets.map((entry) => entry.id);
@@ -310,7 +311,7 @@ describe("GET /admin/status/uptime", () => {
     const service = await statusService();
     await scheduled(service, NOW);
     const token = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const body = (await (await service.request("GET", "/admin/status/uptime?days=7", { token })).json()) as Record<string, unknown>;
+    const body = (await (await service.request("GET", "/admin/status/uptime?days=7", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, unknown>;
     assert.deepEqual(Object.keys(body).sort(), ["days", "fromDay", "now", "targets", "toDay"]);
     assert.equal(body.now, NOW);
     assert.equal(body.toDay, dayOf(NOW));
@@ -323,8 +324,8 @@ describe("GET /admin/status/uptime", () => {
   it("refuses days outside 1 to 90", async () => {
     const service = await statusService();
     const token = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("GET", "/admin/status/uptime?days=0", { token })).status, 400);
-    assert.equal((await service.request("GET", "/admin/status/uptime?days=91", { token })).status, 400);
+    assert.equal((await service.request("GET", "/admin/status/uptime?days=0", { headers: { cookie: await adminCookie(service) } })).status, 400);
+    assert.equal((await service.request("GET", "/admin/status/uptime?days=91", { headers: { cookie: await adminCookie(service) } })).status, 400);
   });
 });
 
@@ -339,8 +340,9 @@ describe("POST /admin/status/void", () => {
   /** A service whose probes run, with an admin token and a non-admin one (admin.test.ts's setup). */
   async function voidService(): Promise<{ service: Service; admin: string; member: string }> {
     const service = await statusService();
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const member = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) })).access_token;
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const admin = await adminCookie(service);
+    const member = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
     return { service, admin, member };
   }
 
@@ -351,8 +353,9 @@ describe("POST /admin/status/void", () => {
   async function seeded(moments: number[]): Promise<{ service: Service; admin: string; member: string }> {
     const service = await statusService();
     for (const at of moments) await scheduled(service, at);
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const member = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, admin) })).access_token;
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const admin = await adminCookie(service);
+    const member = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
     return { service, admin, member };
   }
 
@@ -365,12 +368,16 @@ describe("POST /admin/status/void", () => {
     };
   }
 
-  const voidRequest = (service: Service, token: string | undefined, body: unknown) => service.request("POST", "/admin/status/void", { ...(token ? { token } : {}), body });
+  /** POST /admin/status/void with the admin session cookie (or none). */
+  const voidRequest = (service: Service, cookie: string | undefined, body: unknown) => service.request("POST", "/admin/status/void", { headers: cookie ? { cookie } : {}, body });
 
-  it("needs an admin token", async () => {
-    const { service, member } = await voidService();
+  it("needs the admin session, never a device token", async () => {
+    const { service, admin, member } = await voidService();
     assert.equal((await voidRequest(service, undefined, { from: VOID_FROM, to: VOID_TO, reason: "test" })).status, 401);
-    assert.equal((await voidRequest(service, member, { from: VOID_FROM, to: VOID_TO, reason: "test" })).status, 403);
+    // A device-flow token is never an admin one, as a bearer or as the session cookie (ENG-410).
+    assert.equal((await service.request("POST", "/admin/status/void", { token: member, body: { from: VOID_FROM, to: VOID_TO, reason: "test" } })).status, 401);
+    assert.equal((await service.request("POST", "/admin/status/void", { headers: { cookie: `__Host-dl_admin=${member}` }, body: { from: VOID_FROM, to: VOID_TO, reason: "test" } })).status, 401);
+    assert.equal((await voidRequest(service, admin, { from: VOID_FROM, to: VOID_TO, reason: "test", dryRun: true })).status, 200);
   });
 
   it("drops the window's minutes, its hours and its day, and leaves the rest", async () => {
@@ -413,7 +420,7 @@ describe("POST /admin/status/void", () => {
 
   it("no longer reports the voided hours on GET /admin/status/uptime", async () => {
     const { service, admin } = await seeded([BEFORE, VOID_FROM, VOID_FROM + 30 * MINUTE, VOID_TO]);
-    const read = async () => (await (await service.request("GET", "/admin/status/uptime", { token: admin })).json()) as { days: Array<{ day: number; hours: Record<string, Array<{ hour: number; probes: number; ok: number }>> }>; targets: Array<{ id: string; probes: number }> };
+    const read = async () => (await (await service.request("GET", "/admin/status/uptime", { headers: { cookie: admin } })).json()) as { days: Array<{ day: number; hours: Record<string, Array<{ hour: number; probes: number; ok: number }>> }>; targets: Array<{ id: string; probes: number }> };
     const before = await read();
     const day = before.days.find((entry) => entry.day === dayOf(VOID_FROM))!;
     assert.ok(day.hours.deepseek!.some((entry) => entry.hour === 18) && day.hours.deepseek!.some((entry) => entry.hour === 19));
@@ -448,7 +455,7 @@ describe("POST /admin/status/void", () => {
     assert.equal(entries.length, 1);
     assert.deepEqual(entries[0]!.newValue, { from: VOID_FROM, to: VOID_TO, reason: "upstream outage", result: real.deleted });
     // And it shows on GET /admin/config's log.
-    const view = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { log: Array<{ key: string; changedByLogin: string }> };
+    const view = (await (await service.request("GET", "/admin/config", { headers: { cookie: admin } })).json()) as { log: Array<{ key: string; changedByLogin: string }> };
     assert.equal(view.log.find((row) => row.key === "status_void")!.changedByLogin, "owner");
   });
 
@@ -486,7 +493,7 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
   /** A service with an admin token and the probes' key/origin; the registry providers are all at their defaults. */
   async function adminService(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
     const service = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", ...vars });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(service);
     return { service, admin };
   }
 
@@ -504,7 +511,7 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     // The env defaults alone would leave every one of them paused: the override is what turns them on.
     assert.deepEqual((await liveTargets(service)).map((entry) => entry.id), ["deepseek"]);
     const set = await service.request("POST", "/admin/config", {
-      token: admin,
+      headers: { cookie: await adminCookie(service) },
       body: { "providerStatus.deepinfra": "on", "providerStatus.openrelay": "on", "providerStatus.liquid": "on", "providerModels.liquid": ["moonshotai/kimi-k3.1-pro"] },
     });
     assert.equal(set.status, 200, await set.clone().text());
@@ -528,7 +535,7 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     // while Luminal 200s. The 7 Dec outage: the upstream most people hit, not the one we call first.
     const { service, admin } = await adminService({ OPENRELAY_API_KEY: "or-test" });
     const set = await service.request("POST", "/admin/config", {
-      token: admin,
+      headers: { cookie: await adminCookie(service) },
       // ENG-385: 100% is above the canary cap, so it needs the explicit force.
       body: { "providerStatus.openrelay": "on", "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100, force: true },
     });
@@ -559,7 +566,7 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     const { service, admin } = await adminService({ OPENRELAY_API_KEY: "or-test" });
     // Open Relay on, but its list offers DeepSeek only: Kimi is not a route Open Relay gets.
     const set = await service.request("POST", "/admin/config", {
-      token: admin,
+      headers: { cookie: await adminCookie(service) },
       body: { "providerStatus.openrelay": "on", "providerModels.openrelay": ["deepseek/deepseek-v4.1-flash-1017"] },
     });
     assert.equal(set.status, 200, await set.clone().text());

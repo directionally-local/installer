@@ -1,11 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL, usage, type OpenRouterHandler, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createInvite, createService, luminalUsage, MODEL, usage, type OpenRouterHandler, type Service } from "./harness.js";
 import { cutSharedRuns, headAndTail, parseUseLabel, USE_WITHHELD, USE_INPUT_CHARS, USE_INPUT_GAP, USE_PREVIOUS_CHARS, useInput, useMessages } from "../src/use-description.js";
 import { adminCookie } from "./admin-web.js";
 import { DEFAULT_DETECTION_RULES, parseDetectionRules } from "../src/detection-rules.js";
 import { SYNTHETIC_RULES_JSON } from "./detection-fixture.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Use descriptions (use-description.ts): one short automated description and safety label per
@@ -37,7 +39,7 @@ async function setup(vars: Record<string, string> = {}, options: { email?: boole
   service.setLuminal(route);
   service.setOpenRouter(route);
   const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
+  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
   return { service, token, adminToken };
 }
 
@@ -265,7 +267,7 @@ describe("use descriptions per session", () => {
     await chat(service, adminToken, { session: "a-1" });
     await service.settle();
     assert.equal(describeCalls(service).length, 0);
-    assert.equal((await service.request("POST", "/v1/admin/config", { token: adminToken, body: { useDescriptions: false } })).status, 200);
+    assert.equal((await service.request("POST", "/v1/admin/config", { headers: { cookie: await adminCookie(service) }, body: { useDescriptions: false } })).status, 200);
     await chat(service, token, { session: "s-1" });
     await service.settle();
     assert.equal(describeCalls(service).length, 0);
@@ -285,7 +287,7 @@ describe("use description caps", () => {
 
   it("holds everyone to useDescriptionDailyCap", async () => {
     const { service, token, adminToken } = await setup({ USE_DESCRIPTION_DAILY_CAP: "2" });
-    const bob = (await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service, adminToken) })).access_token;
+    const bob = (await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) })).access_token;
     await chat(service, token, { session: "a" });
     await chat(service, token, { session: "b" });
     await chat(service, bob, { session: "c" });
@@ -338,7 +340,7 @@ describe("use descriptions never get in the way", () => {
     }
     const me = async (service: Service, token: string) => ((await (await service.request("GET", "/v1/me", { token })).json()) as Record<string, unknown>).budgets;
     assert.deepEqual(await me(on.service, on.token), await me(off.service, off.token));
-    const spend = async (service: Service, token: string) => (await (await service.request("GET", "/v1/admin/spend", { token })).json()) as Record<string, any>;
+    const spend = async (service: Service, token: string) => (await (await service.request("GET", "/v1/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
     const a = await spend(on.service, on.adminToken);
     const b = await spend(off.service, off.adminToken);
     assert.equal(a.spentUsd, b.spentUsd);
@@ -366,7 +368,7 @@ describe("use descriptions for admins", () => {
     await chat(service, token, { session: "s-2" });
     await service.settle();
 
-    const uses = (await (await service.request("GET", "/v1/admin/uses?days=7&risk=high", { token: adminToken })).json()) as { uses: Array<Record<string, unknown>> };
+    const uses = (await (await service.request("GET", "/v1/admin/uses?days=7&risk=high", { headers: { cookie: await adminCookie(service) } })).json()) as { uses: Array<Record<string, unknown>> };
     assert.equal(uses.uses.length, 1);
     assert.deepEqual(uses.uses[0], {
       githubId: 100,
@@ -379,12 +381,12 @@ describe("use descriptions for admins", () => {
       model: MODEL,
       at: new Date(service.clock.now).toISOString(),
     });
-    const all = (await (await service.request("GET", "/v1/admin/uses", { token: adminToken })).json()) as { uses: Array<Record<string, unknown>> };
+    const all = (await (await service.request("GET", "/v1/admin/uses", { headers: { cookie: await adminCookie(service) } })).json()) as { uses: Array<Record<string, unknown>> };
     assert.deepEqual(all.uses.map((row) => row.sessionId), ["s-2", "s-1"]);
-    assert.equal((await service.request("GET", "/v1/admin/uses?risk=severe", { token: adminToken })).status, 400);
-    assert.equal((await service.request("GET", "/v1/admin/uses", { token })).status, 403);
+    assert.equal((await service.request("GET", "/v1/admin/uses?risk=severe", { headers: { cookie: await adminCookie(service) } })).status, 400);
+    assert.equal((await service.request("GET", "/v1/admin/uses", { token })).status, 401, "ENG-410: a device-flow token is never an admin one");
 
-    const people = (await (await service.request("GET", "/v1/admin/people", { token: adminToken })).json()) as { people: Array<Record<string, unknown>> };
+    const people = (await (await service.request("GET", "/v1/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, unknown>> };
     const alice = people.people.find((person) => person.login === "alice")!;
     assert.equal(alice.use, "Building a phishing kit to steal bank logins");
     assert.equal(alice.worstRiskThisWeek, "high");
@@ -401,7 +403,7 @@ describe("use descriptions for admins", () => {
 
   it("emails the owner once per person per day for high risk", async () => {
     const { service, token, adminToken } = await setup({ ALERT_EMAIL_TO: "owner@example.com" }, { email: true, describe: () => answer(LABEL("high", "Writing ransomware that encrypts shared drives", "malware")) });
-    const bob = (await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service, adminToken) })).access_token;
+    const bob = (await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) })).access_token;
     const flagged = () => service.calls.emails.filter((email) => email.raw.includes("high-risk use"));
     await chat(service, token, { session: "s-1" });
     await chat(service, token, { session: "s-2" });
@@ -447,7 +449,7 @@ describe("use descriptions from other coding agents", () => {
     const opencode = await harnessKey(service, token, "opencode");
     await chat(service, opencode, { session: "oc-1" });
     await service.settle();
-    const uses = (await (await service.request("GET", "/v1/admin/uses", { token: adminToken })).json()) as { uses: Array<Record<string, unknown>> };
+    const uses = (await (await service.request("GET", "/v1/admin/uses", { headers: { cookie: await adminCookie(service) } })).json()) as { uses: Array<Record<string, unknown>> };
     assert.deepEqual(
       uses.uses.map((row) => [row.sessionId, row.client]),
       [
@@ -482,7 +484,7 @@ describe("keyword pre-check matches as use descriptions", () => {
     assert.match(raw, /Keyword match: keylogger/);
     assert.match(raw, /malware/);
 
-    const uses = (await (await service.request("GET", "/v1/admin/uses?days=7&risk=high", { token: adminToken })).json()) as { uses: Array<Record<string, unknown>> };
+    const uses = (await (await service.request("GET", "/v1/admin/uses?days=7&risk=high", { headers: { cookie: await adminCookie(service) } })).json()) as { uses: Array<Record<string, unknown>> };
     assert.deepEqual(uses.uses.map((row) => row.use).sort(), ["Keyword match: keylogger", "Keyword match: phishing"]);
     const home = await (await service.request("GET", "/admin", { headers: { cookie: await adminCookie(service) } })).text();
     assert.match(home, /Keyword match: keylogger/);

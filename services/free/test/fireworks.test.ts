@@ -6,6 +6,7 @@ import { DL, emailSignIn } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { modelById } from "../src/models.js";
 import { firstChoiceFor, firstChoiceUpstreams, providerAllowlist, providerSettings } from "../src/providers.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * Fireworks Ultra-fast (providers.ts, kind "registry", EN266): a per-person pilot of DeepSeek
@@ -25,7 +26,7 @@ const ip = () => `10.19.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, token, admin };
 }
@@ -127,7 +128,7 @@ describe("Fireworks pilot: routing", () => {
     const { service, token, admin } = await member({ FIREWORKS_API_KEY: KEY });
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.fireworks.length, 0);
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerAllowlist.fireworks": [100] } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerAllowlist.fireworks": [100] } });
     assert.equal(set.status, 200, await set.clone().text());
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.fireworks.length, 1);
@@ -139,11 +140,11 @@ describe("Fireworks pilot: routing", () => {
       { OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", FIREWORKS_API_KEY: KEY, FREE_PLAN: "on", PILOT_SIGNUP: "1", PILOT_EMAILS: "pilot@example.com" },
       { userEmail: true },
     );
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const admin = await adminCookie(service);
     const signed = await emailSignIn(service, "pilot@example.com");
     const account = Number.parseInt(signed.account.accountId.slice(5), 36);
     assert.ok(account >= 2 ** 50, "the pilot account is a dl.new account number");
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerAllowlist.fireworks": [account] } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerAllowlist.fireworks": [account] } });
     assert.equal(set.status, 200, await set.clone().text());
     const made = await service.request("POST", "/web/api-keys", { token: signed.token, body: { name: "pilot" }, headers: DL });
     assert.equal(made.status, 201, await made.clone().text());

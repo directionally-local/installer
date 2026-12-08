@@ -1,9 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, startBrowserFlow, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, startBrowserFlow, type GitHubUserFixture, type Service } from "./harness.js";
 import { adminCookie, tools } from "./admin-web.js";
 import { parseGrantUsd } from "../src/grant.js";
 import { USER_EMAILS } from "../src/user-emails.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * A grant (the Tools tab's "Give free tokens", POST /admin/grant, and granting a /request from
@@ -36,23 +38,23 @@ async function setup(vars: Record<string, string> = {}): Promise<{ s: Service; a
     const id = GITHUB[login.toLowerCase()];
     return id ? Response.json({ login: login.toLowerCase(), id, type: "User", email: null }) : Response.json({ message: "Not Found" }, { status: 404 });
   });
-  const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(s);
   return { s, admin };
 }
 
 const grant = async (s: Service, admin: string, body: Record<string, unknown>) => {
-  const response = await s.request("POST", "/v1/admin/grant", { token: admin, body });
+  const response = await s.request("POST", "/v1/admin/grant", { headers: { cookie: await adminCookie(s) }, body });
   return { status: response.status, body: (await response.json()) as Record<string, any> };
 };
 
 /** The admin's view of one person: their allowance and personal cap. */
-const person = async (s: Service, admin: string, id: number) => (await (await s.request("GET", `/admin/people/${id}`, { token: admin })).json()) as Record<string, any>;
+const person = async (s: Service, admin: string, id: number) => (await (await s.request("GET", `/admin/people/${id}`, { headers: { cookie: await adminCookie(s) } })).json()) as Record<string, any>;
 
 /** A Starter person with a pending /request; returns the request id. */
 async function requested(s: Service, admin: string, id = 100): Promise<number> {
   const { access_token: token } = await s.signIn(starter(id));
   assert.equal((await s.request("POST", "/v1/access-request", { token, body: { building: BUILDING } })).status, 201);
-  const { requests } = (await (await s.request("GET", "/v1/admin/access-requests", { token: admin })).json()) as { requests: Array<Record<string, any>> };
+  const { requests } = (await (await s.request("GET", "/v1/admin/access-requests", { headers: { cookie: await adminCookie(s) } })).json()) as { requests: Array<Record<string, any>> };
   return requests.find((request) => request.githubId === id)!.id as number;
 }
 
@@ -71,7 +73,7 @@ describe("a grant's weekly dollar cap", () => {
   it("gives already-Full people the cap too", async () => {
     const { s, admin } = await setup();
     await s.signIn({ id: 100, login: "alice" });
-    assert.equal((await s.request("POST", "/admin/people/100/level", { token: admin, body: { level: "full" } })).status, 200);
+    assert.equal((await s.request("POST", "/admin/people/100/level", { headers: { cookie: await adminCookie(s) }, body: { level: "full" } })).status, 200);
     // Full, with the level's own $1.
     assert.equal((await person(s, admin, 100)).allowance.usdPerWeek, 1);
     const { body } = await grant(s, admin, { logins: ["alice"] });
@@ -84,8 +86,8 @@ describe("a grant's weekly dollar cap", () => {
     const { s, admin } = await setup();
     await s.signIn({ id: 100, login: "alice" });
     await s.signIn({ id: 101, login: "bob" });
-    assert.equal((await s.request("POST", "/admin/people/100/grant", { token: admin, body: { usdPerWeek: 50 } })).status, 200);
-    assert.equal((await s.request("POST", "/admin/people/101/grant", { token: admin, body: { usdPerWeek: 5 } })).status, 200);
+    assert.equal((await s.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(s) }, body: { usdPerWeek: 50 } })).status, 200);
+    assert.equal((await s.request("POST", "/admin/people/101/grant", { headers: { cookie: await adminCookie(s) }, body: { usdPerWeek: 5 } })).status, 200);
     const { body } = await grant(s, admin, { logins: ["alice", "bob"] });
     assert.deepEqual(
       body.results.map((result: Record<string, unknown>) => [result.login, result.usdPerWeek]),
@@ -104,7 +106,7 @@ describe("a grant's weekly dollar cap", () => {
   it("with the setting at 0 (or none), a grant only sets Full, as before", async () => {
     for (const value of [0, "none"]) {
       const { s, admin } = await setup();
-      assert.equal((await s.request("POST", "/admin/config", { token: admin, body: { grantWeeklyUsdCap: value } })).status, 200);
+      assert.equal((await s.request("POST", "/admin/config", { headers: { cookie: await adminCookie(s) }, body: { grantWeeklyUsdCap: value } })).status, 200);
       await startBrowserFlow(s.request, { id: 100, login: "alice", createdAt: YOUNG });
       const { body } = await grant(s, admin, { logins: ["alice", "carol"] });
       assert.deepEqual(body.results, [
@@ -151,15 +153,15 @@ describe("a grant's weekly dollar cap", () => {
   it("grants an access request with the setting's cap, or the amount sent", async () => {
     const { s, admin } = await setup();
     const first = await requested(s, admin, 100);
-    const answer = await s.request("POST", `/v1/admin/access-requests/${first}/grant`, { token: admin, body: {} });
+    const answer = await s.request("POST", `/v1/admin/access-requests/${first}/grant`, { headers: { cookie: await adminCookie(s) }, body: {} });
     assert.equal(((await answer.json()) as Record<string, unknown>).usdPerWeek, 20);
     assert.equal((await person(s, admin, 100)).allowance.usdPerWeek, 20);
     const second = await requested(s, admin, 101);
-    const small = await s.request("POST", `/v1/admin/access-requests/${second}/grant`, { token: admin, body: { usdPerWeek: 3 } });
+    const small = await s.request("POST", `/v1/admin/access-requests/${second}/grant`, { headers: { cookie: await adminCookie(s) }, body: { usdPerWeek: 3 } });
     assert.equal(((await small.json()) as Record<string, unknown>).usdPerWeek, 3);
     assert.equal((await person(s, admin, 101)).allowance.usdPerWeek, 3);
     const third = await requested(s, admin, 102);
-    assert.equal((await s.request("POST", `/v1/admin/access-requests/${third}/grant`, { token: admin, body: { usdPerWeek: "lots" } })).status, 400);
+    assert.equal((await s.request("POST", `/v1/admin/access-requests/${third}/grant`, { headers: { cookie: await adminCookie(s) }, body: { usdPerWeek: "lots" } })).status, 400);
   });
 
   it("the Tools tab: an amount field on the grant form and on each request, and the cap shown", async () => {
@@ -178,7 +180,7 @@ describe("a grant's weekly dollar cap", () => {
     const listed = await (await s.request("GET", "/admin?view=tools", { headers: { cookie } })).text();
     assert.match(listed, /Weekly dollar cap for user101<\/span>\$<input type="number" name="usd"/);
     // A person with their own cap shows it on the request.
-    await s.request("POST", "/admin/people/101/grant", { token: admin, body: { usdPerWeek: 2.5 } });
+    await s.request("POST", "/admin/people/101/grant", { headers: { cookie: await adminCookie(s) }, body: { usdPerWeek: 2.5 } });
     assert.match(await (await s.request("GET", "/admin?view=tools", { headers: { cookie } })).text(), /dl sessions this week · own cap \$2\.50 a week/);
     const answered = await tools(s, cookie, { tool: "request", id: String(id), action: "grant", usd: "10" });
     assert.match(answered.html, /Granted: user101 is Full now with \$10 a week, and gets an email\./);
@@ -190,7 +192,7 @@ describe("a grant's weekly dollar cap", () => {
     await startBrowserFlow(s.request, { id: 100, login: "alice", createdAt: YOUNG });
     await startBrowserFlow(s.request, { id: 101, login: "bob", createdAt: YOUNG });
     await grant(s, admin, { logins: ["alice"], usdPerWeek: 6 });
-    const { people } = (await (await s.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> };
+    const { people } = (await (await s.request("GET", "/admin/people", { headers: { cookie: await adminCookie(s) } })).json()) as { people: Array<Record<string, any>> };
     assert.deepEqual(people.find((row) => row.githubId === 100)!.personalCap, { tokensPerWeek: null, usdPerWeek: 6 });
     assert.equal(people.find((row) => row.githubId === 101)!.personalCap, null);
   });

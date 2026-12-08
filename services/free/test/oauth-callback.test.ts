@@ -31,7 +31,7 @@ describe("the shared OAuth callback", () => {
   it("finishes an admin sign-in when the state is an admin one", async () => {
     const service = await createService();
     const { state, cookie } = await adminState(service);
-    const response = await service.request("GET", `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${state}`, { headers: { cookie } });
+    const response = await service.request("GET", `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${state}`, { headers: { cookie, origin: "null", "sec-fetch-site": "same-origin" } });
     assert.equal(response.status, 200);
     assert.ok(hasAdminSession(response));
     assert.match(await response.text(), /url=\/admin/);
@@ -40,11 +40,11 @@ describe("the shared OAuth callback", () => {
   it("still runs the device flow for a device state", async () => {
     const service = await createService();
     const { state, cookie } = await deviceState(service);
-    const response = await service.request("GET", `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${state}`, { headers: { cookie } });
+    const response = await service.request("GET", `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${state}`, { headers: { cookie, origin: "null", "sec-fetch-site": "same-origin" } });
     assert.equal(response.status, 200);
     assert.ok(!hasAdminSession(response));
-    // A first device sign-in stops at the details step (contact email) before it finishes.
-    assert.match(await response.text(), /action="\/device\/details"/);
+    // ENG-410: a device sign-in stops at the consent page (approve this terminal) before it finishes.
+    assert.match(await response.text(), /action="\/device\/consent"/);
   });
 
   it("won't finish a device sign-in with a device state presented as an admin one", async () => {
@@ -52,7 +52,7 @@ describe("the shared OAuth callback", () => {
     const device = await deviceState(service);
     // The device browser value in the admin cookie, at the old admin-only path.
     const asAdmin = await service.request("GET", `/device/callback/admin?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${device.state}`, {
-      headers: { cookie: `__Host-dl_admin_oauth=${device.browser}` },
+      headers: { cookie: `__Host-dl_admin_oauth=${device.browser}`, origin: "null", "sec-fetch-site": "same-origin" },
     });
     assert.equal(asAdmin.status, 400);
     assert.ok(!hasAdminSession(asAdmin));
@@ -68,12 +68,12 @@ describe("the shared OAuth callback", () => {
     assert.equal(await auth.claimOAuthState(admin.state, admin.browser, service.clock.now), undefined);
     // With only the device cookie, the callback still routes to the admin finish, which refuses it.
     const withDeviceCookie = await service.request("GET", `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${admin.state}`, {
-      headers: { cookie: `__Host-dl_oauth=${admin.browser}` },
+      headers: { cookie: `__Host-dl_oauth=${admin.browser}`, origin: "null", "sec-fetch-site": "same-origin" },
     });
     assert.equal(withDeviceCookie.status, 400);
     assert.ok(!hasAdminSession(withDeviceCookie));
     // Neither attempt spent the admin state.
-    const own = await service.request("GET", `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${admin.state}`, { headers: { cookie: admin.cookie } });
+    const own = await service.request("GET", `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${admin.state}`, { headers: { cookie: admin.cookie, origin: "null", "sec-fetch-site": "same-origin" } });
     assert.equal(own.status, 200);
     assert.ok(hasAdminSession(own));
   });
@@ -82,8 +82,8 @@ describe("the shared OAuth callback", () => {
     const service = await createService();
     const admin = await adminState(service);
     const adminPath = `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${admin.state}`;
-    assert.equal((await service.request("GET", adminPath, { headers: { cookie: admin.cookie } })).status, 200);
-    const adminReplay = await service.request("GET", adminPath, { headers: { cookie: admin.cookie } });
+    assert.equal((await service.request("GET", adminPath, { headers: { cookie: admin.cookie, origin: "null", "sec-fetch-site": "same-origin" } })).status, 200);
+    const adminReplay = await service.request("GET", adminPath, { headers: { cookie: admin.cookie, origin: "null", "sec-fetch-site": "same-origin" } });
     assert.equal(adminReplay.status, 400);
     assert.ok(!hasAdminSession(adminReplay));
 
@@ -98,7 +98,7 @@ describe("the shared OAuth callback", () => {
     assert.equal((await service.request("GET", `/device/callback?code=x&state=nope`)).status, 400);
     const admin = await adminState(service);
     service.clock.now += 11 * 60_000;
-    const late = await service.request("GET", `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${admin.state}`, { headers: { cookie: admin.cookie } });
+    const late = await service.request("GET", `/device/callback?code=${code({ id: ADMIN_ID, login: "owner" })}&state=${admin.state}`, { headers: { cookie: admin.cookie, origin: "null", "sec-fetch-site": "same-origin" } });
     assert.equal(late.status, 400);
     assert.ok(!hasAdminSession(late));
   });

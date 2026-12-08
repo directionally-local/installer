@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, MODEL, NOW, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, createService, finishGitHub, MODEL, NOW, type GitHubUserFixture, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * ENG-88, the storage half: per sign-up, when the first request happened (`people.first_request_at`)
@@ -12,7 +13,6 @@ const DAY = 86_400_000;
 const MON = Date.parse("2026-10-26T00:00:00.000Z");
 const PAGE = "https://dl.new/start";
 const STATE = "page-state-0123456789abcdef";
-const ghCode = (user: GitHubUserFixture) => encodeURIComponent(JSON.stringify(user));
 
 /** /web/signin (with the link's utm tags) → GitHub → the callback and the details step. */
 async function webSignIn(service: Service, user: GitHubUserFixture, query = ""): Promise<Response> {
@@ -20,9 +20,9 @@ async function webSignIn(service: Service, user: GitHubUserFixture, query = ""):
   assert.equal(start.status, 302, await start.clone().text());
   const location = new URL(start.headers.get("location")!);
   const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
-  const callback = await service.request("GET", `/device/callback?code=${ghCode(user)}&state=${location.searchParams.get("state")}`, { headers: { cookie } });
-  const page = await callback.clone().text();
-  if (!page.includes('action="/device/details"')) return callback;
+  const done = await finishGitHub(service.request, user, location.searchParams.get("state")!, cookie);
+  const page = done.page;
+  if (!page.includes('action="/device/details"')) return new Response(page, { status: done.status });
   const ticket = /name="ticket" value="([^"]+)"/.exec(page)![1]!;
   const prefilled = /name="email"[^>]*value="([^"]*)"/.exec(page)?.[1] || "someone@example.com";
   return service.request("POST", "/device/details", { form: { ticket, email: prefilled } });
@@ -35,7 +35,7 @@ const record = (service: Service, githubId: number, at: number, agent?: string) 
 
 async function metrics(service: Service, from: string, to: string): Promise<any> {
   const token = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const response = await service.request("GET", `/admin/metrics?from=${from}&to=${to}`, { token });
+  const response = await service.request("GET", `/admin/metrics?from=${from}&to=${to}`, { headers: { cookie: await adminCookie(service) } });
   assert.equal(response.status, 200, await response.clone().text());
   return response.json();
 }

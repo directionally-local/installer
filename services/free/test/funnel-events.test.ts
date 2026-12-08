@@ -4,6 +4,7 @@ import { ADMIN_ID, completion, createService, FakeState, luminalUsage, MODEL, ty
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelReport, recordFunnelEvent, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
 import { parseAccountId } from "../src/accounts.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * The funnel (funnel-events.ts): one idempotent row per step, allowlisted props only, and the
@@ -41,7 +42,7 @@ async function adminToken(service: Service): Promise<string> {
 }
 
 async function setConfig(service: Service, body: Record<string, unknown>): Promise<void> {
-  const response = await service.request("POST", "/admin/config", { token: await adminToken(service), body });
+  const response = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body });
   assert.equal(response.status, 200, await response.clone().text());
 }
 
@@ -54,13 +55,13 @@ async function github(service: Service, user: GithubUser, page = "/signin", extr
 }
 
 async function funnel(service: Service, query = ""): Promise<any> {
-  const response = await service.request("GET", `/admin/funnel${query}`, { token: await adminToken(service) });
+  const response = await service.request("GET", `/admin/funnel${query}`, { headers: { cookie: await adminCookie(service) } });
   assert.equal(response.status, 200, await response.clone().text());
   return response.json();
 }
 
 async function copies(service: Service, query = ""): Promise<any> {
-  const response = await service.request("GET", `/admin/funnel/copies${query}`, { token: await adminToken(service) });
+  const response = await service.request("GET", `/admin/funnel/copies${query}`, { headers: { cookie: await adminCookie(service) } });
   assert.equal(response.status, 200, await response.clone().text());
   return response.json();
 }
@@ -478,13 +479,13 @@ describe("funnel-events: through the Worker", () => {
     const user = await service.signIn({ id: 8040, login: "notadmin" });
     const token = await adminToken(service);
     const forbidden = await service.request("GET", "/admin/funnel", { token: user.access_token });
-    assert.equal(forbidden.status, 403);
-    const bad = await service.request("GET", "/admin/funnel?since=200&until=100", { token });
+    assert.equal(forbidden.status, 401, "ENG-410: a device-flow token is never an admin one");
+    const bad = await service.request("GET", "/admin/funnel?since=200&until=100", { headers: { cookie: await adminCookie(service) } });
     assert.equal(bad.status, 400);
 
     // Two device sign-ins (the member's, the admin's) wrote two rows for two accounts, and the two
     // admitted accounts are listed with the way they came in.
-    const response = await service.request("GET", "/admin/funnel", { token });
+    const response = await service.request("GET", "/admin/funnel", { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200);
     const report = (await response.json()) as any;
     assert.deepEqual(report.events.signin_finished, { count: 2, accounts: 2 });

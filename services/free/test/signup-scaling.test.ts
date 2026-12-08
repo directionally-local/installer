@@ -1,10 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, startBrowserFlow, submitDetails, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, startBrowserFlow, submitDetails, type GitHubUserFixture, type Service } from "./harness.js";
 import { batchThreshold, levelChecks, type SignalThresholds } from "../src/admission.js";
 import { normalizeEventCode } from "../src/event-codes.js";
 import { adminCookie, tools } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Sign-up rules that hold up on a busy day without turning real developers away: the
@@ -43,7 +45,7 @@ const established = (id: number, extra: Partial<GitHubUserFixture> = {}): GitHub
 
 async function open(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
   const service = await createService({ ...BAR, ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
@@ -64,7 +66,7 @@ const today = (service: Service) => Math.floor(service.clock.now / DAY);
 const isoOfDay = (day: number) => new Date(day * DAY).toISOString();
 
 async function person(service: Service, admin: string, githubId: number): Promise<Record<string, any>> {
-  const body = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<Record<string, any>> };
+  const body = (await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<Record<string, any>> };
   return body.people.find((row) => row.githubId === githubId)!;
 }
 
@@ -119,16 +121,16 @@ describe("the creation-batch threshold scales with sign-up volume", () => {
     assert.equal((await service.directory().getPerson(101))?.batch_flag, 1);
 
     // The old fixed rule, for comparison: the ordinary account is flagged too.
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { batchDensityFactor: 0 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { batchDensityFactor: 0 } })).status, 200);
     assert.equal((await person(service, admin, 100)).checks.creationBatch, true);
   });
 
   it("is a runtime setting that the admin config shows", async () => {
     const { service, admin } = await open({ BATCH_DENSITY_FACTOR: "5" });
-    const body = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { effective: Record<string, unknown> };
+    const body = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { effective: Record<string, unknown> };
     assert.equal(body.effective.batchDensityFactor, 5);
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { batchDensityFactor: 2 } })).status, 200);
-    const after = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { effective: Record<string, unknown> };
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { batchDensityFactor: 2 } })).status, 200);
+    const after = (await (await service.request("GET", "/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { effective: Record<string, unknown> };
     assert.equal(after.effective.batchDensityFactor, 2);
   });
 });
@@ -149,13 +151,13 @@ describe("the per-domain daily limit places new accounts at Starter", () => {
     assert.equal((await service.directory().getPerson(104))?.level, "full");
     // The blocklist is untouched.
     assert.match((await signUp(service, young(105), { email: "x@farm.example" })).page, /can.{0,6}t be used/);
-    const metrics = await (await service.request("GET", "/admin/metrics", { token: admin })).text();
+    const metrics = await (await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } })).text();
     assert.match(metrics, /domain_limit/);
   });
 
   it("refuses as before with domainLimitRefuse", async () => {
     const { service, admin } = await open({ DOMAIN_SIGNUPS_PER_DAY: "1" });
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { domainLimitRefuse: true } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { domainLimitRefuse: true } })).status, 200);
     const young = (id: number) => belowBar(id, new Date(service.clock.now - 30 * DAY).toISOString());
     assert.match((await signUp(service, young(101), { email: "a@company.example" })).page, DONE);
     assert.match((await signUp(service, young(102), { email: "b@company.example" })).page, /Too many new free accounts/);
@@ -164,7 +166,7 @@ describe("the per-domain daily limit places new accounts at Starter", () => {
 
 describe("event codes", () => {
   const make = async (service: Service, admin: string, body: Record<string, unknown>) => {
-    const response = await service.request("POST", "/admin/event-codes", { token: admin, body });
+    const response = await service.request("POST", "/admin/event-codes", { headers: { cookie: await adminCookie(service) }, body });
     return { status: response.status, body: (await response.json()) as Record<string, any> };
   };
 
@@ -197,7 +199,7 @@ describe("event codes", () => {
     assert.equal(late?.level_reason, "domain_limit", "the class's sign-ups count toward the domain's day");
     assert.equal(late?.batch_flag, 1);
     // Uses are counted, with who.
-    const list = (await (await service.request("GET", "/admin/event-codes", { token: admin })).json()) as { eventCodes: Array<Record<string, any>> };
+    const list = (await (await service.request("GET", "/admin/event-codes", { headers: { cookie: await adminCookie(service) } })).json()) as { eventCodes: Array<Record<string, any>> };
     assert.equal(list.eventCodes.length, 1);
     assert.equal(list.eventCodes[0]!.uses, 20);
     assert.equal(list.eventCodes[0]!.status, "open");
@@ -205,7 +207,7 @@ describe("event codes", () => {
     assert.equal(list.eventCodes[0]!.note, "Intro to agents, lab 2");
     assert.equal("code" in list.eventCodes[0]!, false, "the code is shown once, never listed");
     // The weekly re-check and the admin's re-check don't flag them as a batch later.
-    const recheck = (await (await service.request("POST", "/admin/recheck-below-bar", { token: admin, body: {} })).json()) as Record<string, number>;
+    const recheck = (await (await service.request("POST", "/admin/recheck-below-bar", { headers: { cookie: await adminCookie(service) }, body: {} })).json()) as Record<string, number>;
     assert.ok((recheck.checked ?? 0) >= 20);
     assert.equal((await service.directory().getPerson(205))?.batch_flag, 0);
     assert.equal((await person(service, admin, 205)).checks.creationBatch, false);
@@ -233,16 +235,16 @@ describe("event codes", () => {
     assert.equal(full.body.full, true);
     assert.match((await signUp(service, young(305), { code: full.body.code })).page, DONE);
     assert.equal((await service.directory().getPerson(305))?.level, "full");
-    assert.equal((await service.request("POST", `/admin/event-codes/${full.body.id}/end`, { token: admin })).status, 200);
+    assert.equal((await service.request("POST", `/admin/event-codes/${full.body.id}/end`, { headers: { cookie: await adminCookie(service) } })).status, 200);
     assert.match((await signUp(service, young(306), { code: full.body.code })).page, /used up or has expired/);
-    assert.equal((await service.request("POST", `/admin/event-codes/${full.body.id}/end`, { token: admin })).status, 404);
+    assert.equal((await service.request("POST", `/admin/event-codes/${full.body.id}/end`, { headers: { cookie: await adminCookie(service) } })).status, 404);
 
     // Wrong codes, bad input, and non-admins.
     assert.match((await signUp(service, young(307), { code: "EV-ZZZZ-ZZZZ" })).page, /isn.{0,6}t valid/);
     assert.equal((await make(service, admin, { maxUses: 0 })).status, 400);
     assert.equal((await make(service, admin, { maxUses: 5, days: 365 })).status, 400);
     const member = (await service.signIn(young(308))).access_token;
-    assert.equal((await service.request("POST", "/admin/event-codes", { token: member, body: { maxUses: 5 } })).status, 403);
+    assert.equal((await service.request("POST", "/admin/event-codes", { token: member, body: { maxUses: 5 } })).status, 401, "ENG-410: a device-flow token is never an admin one");
   });
 
   it("is for new accounts only", async () => {

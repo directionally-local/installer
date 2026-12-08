@@ -13,6 +13,7 @@ import {
   safeToolNames,
   strictComplete,
 } from "../src/openrelay-shape.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * Open Relay's request rules (openrelay-shape.ts), each tested with the payload that drew its
@@ -205,6 +206,7 @@ const ip = () => `10.14.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; admin: string }> {
   const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...FIRST, ...vars });
+  // `admin` is the owner's own token for /v1 (admin requests skip some checks).
   const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   // ENG-385: `FIRST` sets a 100% share, which routes as written once Open Relay has served in 24h.

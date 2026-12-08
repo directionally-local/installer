@@ -19,7 +19,7 @@ describe("account-pooling routers", () => {
     assert.equal(isProxyRouter("9router-ci-poll", null, rules), false, "the secret's list replaces the default");
     const service = await createService({ DETECTION_RULES: SYNTHETIC_RULES_JSON });
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const { access_token } = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) });
+    const { access_token } = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) });
     const response = await service.request("POST", "/v1/chat/completions", { token: access_token, body: { model: MODEL, session_id: "acme-pool-session", messages: [{ role: "user", content: "hello" }] } });
     assert.equal(response.status, 403);
     assert.equal(((await response.json()) as { error: { code: string } }).error.code, "proxy_not_allowed");
@@ -28,7 +28,7 @@ describe("account-pooling routers", () => {
   it("refuses a chat request from a 9router session", async () => {
     const service = await createService();
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    const { access_token } = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) });
+    const { access_token } = await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) });
     const response = await service.request("POST", "/v1/chat/completions", { token: access_token, body: { model: MODEL, session_id: "9router-test-session-123", messages: [{ role: "user", content: "hello" }] } });
     assert.equal(response.status, 403);
     assert.equal(((await response.json()) as { error: { code: string } }).error.code, "proxy_not_allowed");

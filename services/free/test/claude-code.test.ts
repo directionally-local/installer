@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, allowServerKeys, completion, createService, luminalUsage, MODEL, NOW, sse, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, allowServerKeys, completion, createService, luminalUsage, MODEL, NOW, sse, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Claude Code through `dl claude`: a short-lived harness key minted by a signed-in dl, and the
@@ -35,7 +38,7 @@ const LUMINAL = { LUMINAL_API_KEY: "lum-test" };
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", ...LUMINAL, ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const tokens = await service.signIn({ id: 100, login: "alice" });
   return { service, admin, token: tokens.access_token, refreshToken: tokens.refresh_token };
 }
@@ -87,7 +90,7 @@ describe("harness keys", () => {
     // Not from a harness key or a server key.
     assert.equal((await service.request("POST", "/v1/harness-keys", { token: minted.key, body: { harness: "claude-code" } })).status, 401);
     allowServerKeys(service, ADMIN_ID);
-    const serverKey = ((await (await service.request("POST", "/v1/keys", { token: admin, body: { name: "box" } })).json()) as { key: string }).key;
+    const serverKey = ((await (await service.request("POST", "/v1/keys", { headers: { cookie: await adminCookie(service) }, body: { name: "box" } })).json()) as { key: string }).key;
     assert.equal((await service.request("POST", "/v1/harness-keys", { token: serverKey, body: { harness: "claude-code" } })).status, 401);
   });
 
@@ -138,7 +141,7 @@ describe("harness keys", () => {
   it("are refused while the kill switch is off, and so are requests with a key minted before", async () => {
     const { service, admin, token } = await world();
     const { key } = await mint(service, token);
-    const off = await service.request("POST", "/admin/config", { token: admin, body: { allowOtherHarnesses: false } });
+    const off = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { allowOtherHarnesses: false } });
     assert.equal(off.status, 200, await off.clone().text());
     const refused = await messages(service, key);
     assert.equal(refused.status, 402);
@@ -332,8 +335,8 @@ describe("Claude Code's share of the allowance", () => {
 
   it("scales the trial too, and refuses with trial_ended (pointing at dl's /upgrade) once the whole trial is used", async () => {
     const service = await createService({ OPEN_ADMISSION: "true", OTHER_HARNESS_SHARE: "0.5", ...LUMINAL });
-    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { trialCutoff: new Date(NOW + MINUTE).toISOString() } })).status, 200);
+    const admin = await adminCookie(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { trialCutoff: new Date(NOW + MINUTE).toISOString() } })).status, 200);
     service.clock.now = NOW + 2 * MINUTE;
     const token = (await service.signIn({ id: 200, login: "bob" })).access_token;
     const { key } = await mint(service, token);
@@ -430,7 +433,7 @@ describe("Claude Code and the dl-only check", () => {
     service.setLuminal(() => completion(luminalUsage(100, 10)));
     await messages(service, key);
     await messages(service, key);
-    const people = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<{ githubId: number; otherHarnessThisWeek: { requests: number; tokens: number } }> };
+    const people = (await (await service.request("GET", "/admin/people", { headers: { cookie: await adminCookie(service) } })).json()) as { people: Array<{ githubId: number; otherHarnessThisWeek: { requests: number; tokens: number } }> };
     const alice = people.people.find((person) => person.githubId === 100)!;
     assert.deepEqual(alice.otherHarnessThisWeek, { requests: 2, tokens: 220 });
   });
@@ -441,7 +444,7 @@ describe("final refusals on /anthropic are 402 billing_error", () => {
     const { service, admin, token } = await world();
     const { key } = await mint(service, token);
     const opencode = await mint(service, token, "opencode");
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { allowOtherHarnesses: false } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { allowOtherHarnesses: false } })).status, 200);
     const refused = await messages(service, key);
     assert.equal(refused.status, 402);
     const error = await anthropicError(refused);
@@ -502,7 +505,7 @@ describe("final refusals on /anthropic are 402 billing_error", () => {
   it("blocked: an account an admin blocked", async () => {
     const { service, admin, token } = await world();
     const { key } = await mint(service, token);
-    assert.equal((await service.request("POST", "/admin/people/100/block", { token: admin })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/100/block", { headers: { cookie: await adminCookie(service) } })).status, 200);
     const refused = await messages(service, key);
     assert.equal(refused.status, 402);
     const error = await anthropicError(refused);

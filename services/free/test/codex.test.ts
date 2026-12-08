@@ -1,8 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ADMIN_ID, completion, createService, luminalUsage, MODEL, sse, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, luminalUsage, MODEL, sse, type Service } from "./harness.js";
 import { REASONING_PREFIX } from "../src/responses.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * Codex CLI through `dl codex` (or with a dl key by hand): POST /v1/responses, translated onto the
@@ -20,7 +23,7 @@ const SESSION = FIRST.headers["session-id"]!;
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", LUMINAL_API_KEY: "lum-test", ...vars });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const tokens = await service.signIn({ id: 100, login: "alice" });
   return { service, admin, token: tokens.access_token };
 }
@@ -209,7 +212,7 @@ describe("POST /v1/responses", () => {
     const body = (await plain.json()) as { error: Record<string, unknown> };
     assert.deepEqual([body.error.type, body.error.code], ["insufficient_quota", "harness_limit"]);
     // Counted under client codex.
-    const metrics = (await (await service.request("GET", "/admin/metrics", { token: admin })).json()) as { refusals: Array<{ reason: string; client: string; count: number }> };
+    const metrics = (await (await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as { refusals: Array<{ reason: string; client: string; count: number }> };
     assert.ok(metrics.refusals.some((row) => row.client === "codex" && row.count >= 2));
   });
 

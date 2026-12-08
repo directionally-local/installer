@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createInvite, createService, startBrowserFlow, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createInvite, createService, startBrowserFlow, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 const OLD = "2015-01-01T00:00:00Z";
 const NEW = "2026-10-20T00:00:00Z"; // 15 days before the harness clock
@@ -24,19 +27,20 @@ interface Outcome {
 
 async function service(mode: Mode): Promise<{ service: Service; admin: string }> {
   const service = await createService(mode === "env" ? { OPEN_ADMISSION: "true" } : {});
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  await service.signIn({ id: ADMIN_ID, login: "owner" });
+  const admin = await adminCookie(service);
   if (mode === "override") {
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { openAdmission: true } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: admin }, body: { openAdmission: true } });
     assert.equal(set.status, 200);
   }
   return { service, admin };
 }
 
-async function attempt(service: Service, admin: string, createdAt: string, invite: Invite, id = 100, publicRepos?: number): Promise<Outcome> {
-  const flow = await startBrowserFlow(service.request, { id, login: `user${id}`, createdAt, ...(publicRepos !== undefined ? { publicRepos } : {}) });
-  const poll = async () => service.request("POST", "/v1/device/token", { body: { device_code: flow.deviceCode } });
+async function attempt(svc: Service, admin: string, createdAt: string, invite: Invite, id = 100, publicRepos?: number): Promise<Outcome> {
+  const flow = await startBrowserFlow(svc.request, { id, login: `user${id}`, createdAt, ...(publicRepos !== undefined ? { publicRepos } : {}) });
+  const poll = async () => svc.request("POST", "/v1/device/token", { body: { device_code: flow.deviceCode } });
   const via = async () => {
-    const people = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<{ githubId: number; admittedVia: string; level: string }> };
+    const people = (await (await svc.request("GET", "/admin/people", { headers: { cookie: await adminCookie(svc) } })).json()) as { people: Array<{ githubId: number; admittedVia: string; level: string }> };
     const row = people.people.find((person) => person.githubId === id);
     return { via: row?.admittedVia, level: row?.level };
   };
@@ -48,12 +52,12 @@ async function attempt(service: Service, admin: string, createdAt: string, invit
   }
   const ticket = /name="ticket" value="([^"]+)"/.exec(flow.page)![1]!;
   if (invite === "none") {
-    await service.request("POST", "/device/no-invite", { form: { ticket } });
+    await svc.request("POST", "/device/no-invite", { form: { ticket } });
     const response = await poll();
     return { admitted: false, code: ((await response.json()) as { error: { code: string } }).error.code, askedForInvite };
   }
-  const code = invite === "valid" ? await createInvite(service, admin) : "DL-ZZZZ-ZZZZ";
-  const page = await (await service.request("POST", "/device/invite", { form: { ticket, invite_code: code } })).text();
+  const code = invite === "valid" ? await createInvite(svc) : "DL-ZZZZ-ZZZZ";
+  const page = await (await svc.request("POST", "/device/invite", { form: { ticket, invite_code: code } })).text();
   if (page.includes("signed in")) {
     assert.equal((await poll()).status, 200);
     return { admitted: true, ...(await via()), askedForInvite };
@@ -61,8 +65,8 @@ async function attempt(service: Service, admin: string, createdAt: string, invit
   return { admitted: false, askedForInvite, inviteError: /role="alert"><strong>([^<]+)</.exec(page)?.[1] };
 }
 
-async function level(service: Service, admin: string, githubId: number): Promise<{ level: string; reason: string | null } | undefined> {
-  const body = (await (await service.request("GET", "/admin/people", { token: admin })).json()) as { people: Array<{ githubId: number; level: string; levelReason: string | null }> };
+async function level(svc: Service, _admin: string, githubId: number): Promise<{ level: string; reason: string | null } | undefined> {
+  const body = (await (await svc.request("GET", "/admin/people", { headers: { cookie: await adminCookie(svc) } })).json()) as { people: Array<{ githubId: number; level: string; levelReason: string | null }> };
   const row = body.people.find((person) => person.githubId === githubId);
   return row ? { level: row.level, reason: row.levelReason } : undefined;
 }
@@ -106,23 +110,23 @@ describe("open admission", () => {
 
   it("has no cap on people while open: MAX_ACTIVE_USERS applies only while invite-only", async () => {
     const { service: svc, admin } = await service("env");
-    await svc.request("POST", "/admin/config", { token: admin, body: { maxActiveUsers: 1 } });
+    await svc.request("POST", "/admin/config", { headers: { cookie: admin }, body: { maxActiveUsers: 1 } });
     assert.equal((await attempt(svc, admin, OLD, "none", 100)).admitted, true);
     assert.equal((await attempt(svc, admin, OLD, "none", 101)).admitted, true, "open: past the cap");
     // A young account with an invite isn't capped either while admission is open.
     assert.equal((await attempt(svc, admin, NEW, "valid", 102)).admitted, true);
     // Back to invite-only: the cap holds again.
-    await svc.request("POST", "/admin/config", { token: admin, body: { openAdmission: false } });
+    await svc.request("POST", "/admin/config", { headers: { cookie: admin }, body: { openAdmission: false } });
     const full = await attempt(svc, admin, OLD, "valid", 103);
     assert.equal(full.admitted, false);
   });
 
   it("keeps one account per GitHub id: signing in again doesn't take another place", async () => {
     const { service: svc, admin } = await service("env");
-    await svc.request("POST", "/admin/config", { token: admin, body: { maxActiveUsers: 1 } });
+    await svc.request("POST", "/admin/config", { headers: { cookie: admin }, body: { maxActiveUsers: 1 } });
     assert.equal((await attempt(svc, admin, OLD, "none", 100)).admitted, true);
     assert.equal((await attempt(svc, admin, OLD, "none", 100)).admitted, true);
-    const people = (await (await svc.request("GET", "/admin/people", { token: admin })).json()) as { people: unknown[] };
+    const people = (await (await svc.request("GET", "/admin/people", { headers: { cookie: await adminCookie(svc) } })).json()) as { people: unknown[] };
     assert.equal(people.people.length, 2, "the owner and one person");
   });
 
@@ -158,14 +162,14 @@ describe("open admission", () => {
 
   it("goes back to the env value when the override is cleared", async () => {
     const { service: svc, admin } = await service("override");
-    await svc.request("POST", "/admin/config", { token: admin, body: { openAdmission: null } });
+    await svc.request("POST", "/admin/config", { headers: { cookie: admin }, body: { openAdmission: null } });
     const outcome = await attempt(svc, admin, OLD, "none");
     assert.deepEqual([outcome.admitted, outcome.code], [false, "invite_required"]);
   });
 
   it("can be switched off by override even when env turns it on", async () => {
     const { service: svc, admin } = await service("env");
-    await svc.request("POST", "/admin/config", { token: admin, body: { openAdmission: false } });
+    await svc.request("POST", "/admin/config", { headers: { cookie: admin }, body: { openAdmission: false } });
     assert.equal((await attempt(svc, admin, OLD, "none")).code, "invite_required");
   });
 });

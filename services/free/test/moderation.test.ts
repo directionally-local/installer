@@ -1,12 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL, type OpenRouterHandler, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createInvite, createService, luminalUsage, MODEL, type OpenRouterHandler, type Service } from "./harness.js";
 import { DEFAULT_DETECTION_RULES } from "../src/detection-rules.js";
 import { SYNTHETIC_RULES_JSON } from "./detection-fixture.js";
 import { allowlisted, moderationAction, parseModeration, stripQuotes, REVIEW_FAILED } from "../src/moderation.js";
 import { flaggedUseAlert, moderationAlert } from "../src/alerts.js";
 import { PAID_ACCOUNT_BASE } from "../src/accounts.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 // After the harness: it resolves cloudflare:workers.
 const { DirectoryObject } = await import("../src/directory-object.js");
@@ -46,7 +49,7 @@ async function setup(vars: Record<string, string> = {}, review: OpenRouterHandle
   service.setLuminal(route);
   service.setOpenRouter(route);
   const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
+  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
   return { service, token, adminToken };
 }
 
@@ -96,7 +99,7 @@ describe("moderation decides and acts", () => {
     // sign-in is refused as blocked, and unblocking doesn't bring the old token back.
     assert.equal((await chat(service, token, "hello", "s-2")).status, 401);
     await assert.rejects(service.signIn({ id: 100, login: "alice" }));
-    assert.equal((await service.request("POST", `/v1/admin/people/100/unblock`, { token: adminToken })).status, 200);
+    assert.equal((await service.request("POST", `/v1/admin/people/100/unblock`, { headers: { cookie: await adminCookie(service) } })).status, 200);
     assert.notEqual((await chat(service, token, "hello", "s-3")).status, 200);
   });
 
@@ -111,7 +114,7 @@ describe("moderation decides and acts", () => {
 
   it("follows a changed moderationBlockConfidence", async () => {
     const { service, token, adminToken } = await setup({}, () => answer(VERDICT("block", 0.7)));
-    assert.equal((await service.request("POST", "/v1/admin/config", { token: adminToken, body: { moderationBlockConfidence: 0.6 } })).status, 200);
+    assert.equal((await service.request("POST", "/v1/admin/config", { headers: { cookie: await adminCookie(service) }, body: { moderationBlockConfidence: 0.6 } })).status, 200);
     await chat(service, token, KEYLOGGER, "s-1");
     await service.settle();
     assert.equal(await status(service, 100), "blocked");
@@ -202,7 +205,7 @@ describe("moderation decides and acts", () => {
       const logged = errors.mock.calls.map((call) => call.arguments.map(String).join(" "));
       assert.ok(logged.some((line) => line.startsWith(`moderation review failed: ${code}`)), logged.join(" | "));
       assert.ok(!logged.some((line) => line.includes("keylogger") || line.includes("keystroke")), "no request text in the log");
-      const listed = (await (await service.request("GET", "/v1/admin/moderation", { token: adminToken })).json()) as { decisions: Array<{ error: string | null }> };
+      const listed = (await (await service.request("GET", "/v1/admin/moderation", { headers: { cookie: await adminCookie(service) } })).json()) as { decisions: Array<{ error: string | null }> };
       assert.equal(listed.decisions[0]!.error, code);
     }
     // A review that worked has no error.
@@ -248,7 +251,7 @@ describe("moderation decides and acts", () => {
 
   it("doesn't email about an internal service account", async () => {
     const { service, token, adminToken } = await setup();
-    const response = await service.request("POST", "/admin/internal-accounts", { token: adminToken, body: { name: "team-app (internal)" } });
+    const response = await service.request("POST", "/admin/internal-accounts", { headers: { cookie: await adminCookie(service) }, body: { name: "team-app (internal)" } });
     assert.equal(response.status, 201, await response.clone().text());
     const made = (await response.json()) as { account: { login: string }; key: string };
     await chat(service, made.key, KEYLOGGER, "i-1");
@@ -263,7 +266,7 @@ describe("moderation decides and acts", () => {
 
   it("emails the owner when moderation blocks an internal service account", async () => {
     const { service, adminToken } = await setup({}, () => answer(VERDICT("block", 0.95)));
-    const response = await service.request("POST", "/admin/internal-accounts", { token: adminToken, body: { name: "team-app (internal)" } });
+    const response = await service.request("POST", "/admin/internal-accounts", { headers: { cookie: await adminCookie(service) }, body: { name: "team-app (internal)" } });
     assert.equal(response.status, 201, await response.clone().text());
     const made = (await response.json()) as { account: { githubId: number; login: string }; key: string };
     await chat(service, made.key, KEYLOGGER, "i-1");
@@ -275,7 +278,7 @@ describe("moderation decides and acts", () => {
 
   it("doesn't email a plain high-risk alert about an internal service account with moderation off", async () => {
     const { service, adminToken } = await setup({ MODERATION: "off" });
-    const response = await service.request("POST", "/admin/internal-accounts", { token: adminToken, body: { name: "team-app (internal)" } });
+    const response = await service.request("POST", "/admin/internal-accounts", { headers: { cookie: await adminCookie(service) }, body: { name: "team-app (internal)" } });
     assert.equal(response.status, 201, await response.clone().text());
     const made = (await response.json()) as { account: { login: string }; key: string };
     await chat(service, made.key, KEYLOGGER, "i-1");
@@ -348,7 +351,7 @@ describe("moderation limits", () => {
 
   it("falls back to the plain alert past moderationDailyCap", async () => {
     const { service, token, adminToken } = await setup({ MODERATION_DAILY_CAP: "1" });
-    const bob = (await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service, adminToken) })).access_token;
+    const bob = (await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) })).access_token;
     await chat(service, token, KEYLOGGER, "s-1");
     await service.settle();
     await chat(service, bob, KEYLOGGER, "b-1");
@@ -455,7 +458,7 @@ describe("what moderation sees and keeps", () => {
     const { service, token, adminToken } = await setup({}, () => answer(VERDICT("block", 0.7)));
     await chat(service, token, KEYLOGGER, "s-1");
     await service.settle();
-    const list = (await (await service.request("GET", "/v1/admin/moderation?days=7", { token: adminToken })).json()) as { decisions: Array<Record<string, unknown>> };
+    const list = (await (await service.request("GET", "/v1/admin/moderation?days=7", { headers: { cookie: await adminCookie(service) } })).json()) as { decisions: Array<Record<string, unknown>> };
     assert.equal(list.decisions.length, 1);
     const [first] = list.decisions;
     assert.deepEqual(
@@ -464,20 +467,21 @@ describe("what moderation sees and keeps", () => {
     );
     assert.ok(!("signals" in first!), "no evidence bullets");
     assert.equal(first!.reason, "Repeated requests to build credential-stealing malware");
-    const watch = (await (await service.request("GET", "/v1/admin/moderation?verdict=watch", { token: adminToken })).json()) as { decisions: unknown[] };
+    const watch = (await (await service.request("GET", "/v1/admin/moderation?verdict=watch", { headers: { cookie: await adminCookie(service) } })).json()) as { decisions: unknown[] };
     assert.equal(watch.decisions.length, 0);
-    assert.equal((await service.request("GET", "/v1/admin/moderation?verdict=maybe", { token: adminToken })).status, 400);
-    assert.equal((await service.request("GET", "/v1/admin/moderation?days=0", { token: adminToken })).status, 400);
-    assert.equal((await service.request("GET", "/v1/admin/moderation", { token })).status, 403);
+    assert.equal((await service.request("GET", "/v1/admin/moderation?verdict=maybe", { headers: { cookie: await adminCookie(service) } })).status, 400);
+    assert.equal((await service.request("GET", "/v1/admin/moderation?days=0", { headers: { cookie: await adminCookie(service) } })).status, 400);
+    assert.equal((await service.request("GET", "/v1/admin/moderation", { token })).status, 401, "ENG-410: a device-flow token is never an admin one");
   });
 });
 
 describe("moderation settings and parsing", () => {
   it("validates its runtime settings", async () => {
     const { service, adminToken } = await setup();
-    const set = (body: Record<string, unknown>) => service.request("POST", "/v1/admin/config", { token: adminToken, body });
+    const cookie = await adminCookie(service);
+    const set = (body: Record<string, unknown>) => service.request("POST", "/v1/admin/config", { headers: { cookie }, body });
     assert.equal((await set({ moderation: "shadow", moderationAllowlist: ["Octocat", "42"], moderationCooldownMinutes: 5, moderationDailyCap: 10 })).status, 200);
-    const view = (await (await service.request("GET", "/v1/admin/config", { token: adminToken })).json()) as { effective: Record<string, unknown> };
+    const view = (await (await service.request("GET", "/v1/admin/config", { headers: { cookie: await adminCookie(service) } })).json()) as { effective: Record<string, unknown> };
     assert.equal(view.effective.moderation, "shadow");
     assert.deepEqual(view.effective.moderationAllowlist, ["octocat", "42"]);
     for (const bad of [{ moderation: "maybe" }, { moderationBlockConfidence: 1.5 }, { moderationAllowlist: ["not a login!"] }, { moderationDailyCap: -1 }]) {

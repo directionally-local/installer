@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, errorCode, luminalUsage, MODEL, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, errorCode, finishGitHub, luminalUsage, MODEL, type GitHubUserFixture, type Service } from "./harness.js";
 import { allowedReturn, webCors } from "../src/web-signup.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
  * api.dl.new: its key page signs in with dl.new's web sign-in (returning to api.dl.new itself),
@@ -16,7 +19,6 @@ const DL_ORIGIN = "https://dl.new";
 const STATE = "api-page-state-0123456789";
 const SECRET = "whsec_test_0123456789abcdef";
 const VARS = { OPEN_ADMISSION: "true", LUMINAL_API_KEY: "lum-test", STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: SECRET, STRIPE_PRICE_TOPUP: "price_topup123" };
-const ghCode = (user: GitHubUserFixture) => encodeURIComponent(JSON.stringify(user));
 const fromApi = { origin: API_ORIGIN };
 
 /** The web sign-in started from api.dl.new: the redirect back there with the one-time code. */
@@ -25,9 +27,9 @@ async function signInFromApiPage(service: Service, user: GitHubUserFixture): Pro
   assert.equal(start.status, 302, await start.clone().text());
   const location = new URL(start.headers.get("location")!);
   const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
-  const callback = await service.request("GET", `/device/callback?code=${ghCode(user)}&state=${location.searchParams.get("state")}`, { headers: { cookie } });
-  const page = await callback.clone().text();
-  if (!page.includes('action="/device/details"')) return callback;
+  const done = await finishGitHub(service.request, user, location.searchParams.get("state")!, cookie);
+  const page = done.page;
+  if (!page.includes('action="/device/details"')) return new Response(page, { status: done.status });
   const ticket = /name="ticket" value="([^"]+)"/.exec(page)![1]!;
   return service.request("POST", "/device/details", { form: { ticket, email: `${user.login}@example.com` } });
 }
@@ -45,7 +47,7 @@ async function webToken(service: Service, user: GitHubUserFixture): Promise<stri
 
 async function world() {
   const service = await createService(VARS);
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   const web = await webToken(service, { id: 100, login: "alice" });
   return { service, admin, web };
 }
@@ -167,7 +169,7 @@ describe("/web/keys", () => {
     const taken = await service.request("POST", "/web/keys", { token: web, body: { name: "a" }, headers: fromApi });
     assert.equal(await errorCode(taken), "key_limit_reached");
     // The toolKeys switch off: none made.
-    assert.equal((await service.request("POST", "/admin/config", { token: admin, body: { toolKeys: false, toolKeysMax: 5 } })).status, 200);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { toolKeys: false, toolKeysMax: 5 } })).status, 200);
     const off = await service.request("POST", "/web/keys", { token: web, body: { name: "e" }, headers: fromApi });
     assert.equal(off.status, 403);
     assert.equal(await errorCode(off), "tool_keys_off");
@@ -224,7 +226,7 @@ describe("/web/keys", () => {
 
   it("refuses a blocked account", async () => {
     const { service, admin, web } = await world();
-    assert.equal((await service.request("POST", "/admin/people/100/block", { token: admin })).status, 200);
+    assert.equal((await service.request("POST", "/admin/people/100/block", { headers: { cookie: await adminCookie(service) } })).status, 200);
     assert.equal((await service.request("GET", "/web/keys", { token: web, headers: fromApi })).status, 403);
     assert.equal((await service.request("POST", "/web/keys", { token: web, body: { name: "x" }, headers: fromApi })).status, 403);
   });

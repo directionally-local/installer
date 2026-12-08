@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, authorize, createService, errorCode, MODEL, type Service, type Tokens, submitDetails } from "./harness.js";
+import { ADMIN_ID, authorize, createService, errorCode, finishGitHub, MODEL, type Service, type Tokens, submitDetails } from "./harness.js";
 
 const OLD = "2015-01-01T00:00:00Z";
 const BLOCKED = "This account is blocked from the free tier. Contact contact@directionallylocal.com.";
@@ -10,9 +10,7 @@ async function signUp(service: Service, user: { id: number; login: string }, opt
   const request: Service["request"] = (method, path, more = {}) => service.request(method, path, { ...more, ip: options.ip });
   const issued = (await (await request("POST", "/v1/device/code", { body: options.deviceId ? { device_id: options.deviceId } : {} })).json()) as { device_code: string; user_code: string };
   const { state, cookie } = await authorize(request, issued.user_code);
-  const callback = await request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ createdAt: OLD, ...user }))}&state=${encodeURIComponent(state)}`, { headers: { cookie } });
-  let page = await callback.text();
-  let status = callback.status;
+  let { page, status } = await finishGitHub(request, { createdAt: OLD, ...user }, state, cookie);
   if (page.includes('action="/device/details"')) ({ page, status } = await submitDetails(request, page));
   return { page, status, poll: await request("POST", "/v1/device/token", { body: { device_code: issued.device_code } }) };
 }
@@ -27,8 +25,8 @@ async function adminCookie(service: Service): Promise<string> {
   const start = await service.request("GET", "/admin/signin");
   const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
   const oauth = start.headers.get("set-cookie")!.split(";")[0]!;
-  const done = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, { headers: { cookie: oauth } });
-  return done.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_admin="))!.split(";")[0]!;
+  const done = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`, { headers: { cookie: oauth, origin: "null", "sec-fetch-site": "same-origin" } });
+  return done.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_admin="))!;
 }
 
 /** The Tools page, where the forms (and their CSRF token) are. */
@@ -52,7 +50,7 @@ const refresh = (service: Service, token: string) => service.request("POST", "/v
 
 async function setup() {
   const service = await createService({ OPEN_ADMISSION: "true" });
-  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const admin = await adminCookie(service);
   return { service, admin };
 }
 
@@ -62,7 +60,7 @@ describe("blocking a person", () => {
     const alice = await tokensFor(service, { id: 100, login: "alice" }, { ip: "198.51.100.10" });
     assert.equal((await chat(service, alice.access_token)).status, 200);
 
-    const blocked = await service.request("POST", "/admin/people/100/block", { token: admin });
+    const blocked = await service.request("POST", "/admin/people/100/block", { headers: { cookie: admin } });
     assert.deepEqual(await blocked.json(), { githubId: 100, status: "blocked" });
 
     const refused = await chat(service, alice.access_token);
@@ -82,7 +80,7 @@ describe("blocking a person", () => {
     assert.equal(again.poll.status, 403);
     assert.equal(await errorCode(again.poll), "blocked");
 
-    assert.equal((await (await service.request("POST", "/admin/people/100/unblock", { token: admin })).json() as { status: string }).status, "active");
+    assert.equal((await (await service.request("POST", "/admin/people/100/unblock", { headers: { cookie: admin } })).json() as { status: string }).status, "active");
     assert.equal((await chat(service, alice.access_token)).status, 200);
     // The refresh token wasn't used while blocked, so it still works.
     assert.equal((await refresh(service, alice.refresh_token)).status, 200);
@@ -114,11 +112,12 @@ describe("blocking a person", () => {
     const { service, admin } = await setup();
     const alice = await tokensFor(service, { id: 100, login: "alice" }, { ip: "198.51.100.10" });
     await tokensFor(service, { id: 101, login: "bob" }, { ip: "198.51.100.20" });
+    // ENG-410: a person's device-flow token is never an admin credential.
     const member = await service.request("POST", "/admin/people/101/block", { token: alice.access_token });
-    assert.equal(member.status, 403);
-    assert.equal(await errorCode(member), "forbidden");
+    assert.equal(member.status, 401);
+    assert.equal(await errorCode(member), "invalid_token");
     assert.equal((await service.request("POST", "/admin/people/101/block")).status, 401);
-    assert.equal((await service.request("POST", "/admin/people/999/block", { token: admin })).status, 404);
+    assert.equal((await service.request("POST", "/admin/people/999/block", { headers: { cookie: admin } })).status, 404);
     assert.equal((await service.directory().getPerson(101)).status, "active");
   });
 
@@ -136,8 +135,9 @@ describe("blocking a person", () => {
     assert.equal((await post(service, cookie, "/admin/dashboard/people/101/block", { csrf: "0".repeat(64) })).status, 403);
     assert.equal((await post(service, cookie, "/admin/dashboard/people/101/block", { csrf }, "https://evil.test")).status, 403);
     assert.equal((await service.request("POST", "/admin/dashboard/people/101/block", { headers: { origin: "https://free.test" }, form: { csrf } })).status, 401);
-    // An admin's bearer token doesn't stand in for the session on the form route.
-    assert.equal((await service.request("POST", "/admin/dashboard/people/101/block", { token: admin, headers: { origin: "https://free.test" }, form: { csrf } })).status, 401);
+    // A person's device-flow token, as the session cookie, doesn't stand in for the admin session.
+    const bobToken = (await service.signIn({ id: 101, login: "bob" })).access_token;
+    assert.equal((await service.request("POST", "/admin/dashboard/people/101/block", { headers: { cookie: `__Host-dl_admin=${bobToken}`, origin: "https://free.test" }, form: { csrf } })).status, 401);
     // Another admin session's token doesn't fit this one.
     const otherCsrf = csrfOf(await dashboard(service, await adminCookie(service)));
     assert.notEqual(otherCsrf, csrf);
@@ -152,7 +152,7 @@ describe("blocking a person", () => {
 
     // Home shows the account as Blocked.
     assert.match(await dashboard(service, cookie, "/admin"), /<tr data-q="bob">\n<td data-v="bob">bob<\/td>\n<td class="l"><span class="badge blocked">Blocked<\/span><\/td>/);
-    const log = (await (await service.request("GET", "/admin/config", { token: admin })).json()) as { log: Array<{ key: string; oldValue: unknown; newValue: unknown; changedByLogin: string }> };
+    const log = (await (await service.request("GET", "/admin/config", { headers: { cookie: admin } })).json()) as { log: Array<{ key: string; oldValue: unknown; newValue: unknown; changedByLogin: string }> };
     assert.deepEqual(log.log[0], { ...log.log[0], key: "person_status:101:bob", oldValue: "active", newValue: "blocked", changedByLogin: "owner" });
 
     assert.equal((await post(service, cookie, "/admin/dashboard/people/101/unblock", { csrf })).status, 303);
@@ -162,6 +162,8 @@ describe("blocking a person", () => {
 
   it("blocks and unblocks by username from the Tools page, never an admin", async () => {
     const { service } = await setup();
+    // The Tools page names the workspace owner ("owner"), who must be in the directory.
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
     const bob = await tokensFor(service, { id: 101, login: "bob" }, { ip: "198.51.100.20" });
     const cookie = await adminCookie(service);
     const csrf = csrfOf(await dashboard(service, cookie));

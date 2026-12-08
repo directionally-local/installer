@@ -1,8 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createInvite, createService, MODEL, usage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createInvite, createService, MODEL, usage, type Service } from "./harness.js";
 import { hostOf, hostSlug, isNoHostError, providerPreferences } from "../src/routing.js";
 import { readFreeConfig } from "../src/config.js";
+import { adminCookie } from "./admin-web.js";
+
+/** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 const FILTERS = { sort: "price", allow_fallbacks: true, quantizations: ["fp8", "mxfp8", "fp16", "bf16", "fp32"], data_collection: "deny" };
 const MINUTE = 60_000;
@@ -10,7 +13,7 @@ const MINUTE = 60_000;
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; adminToken: string }> {
   const service = await createService(vars);
   const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
-  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service, adminToken) })).access_token;
+  const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
   return { service, token, adminToken };
 }
 
@@ -142,17 +145,17 @@ describe("steering around a failing host", () => {
     const { service, token, adminToken } = await member();
     service.setOpenRouter(() => hostError("Morph"));
     await chat(service, token);
-    const set = await service.request("POST", "/admin/config", { token: adminToken, body: { openRouterHostCooldownMinutes: 0 } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { openRouterHostCooldownMinutes: 0 } });
     assert.equal(set.status, 200);
     assert.equal(((await set.json()) as any).effective.openRouterHostCooldownMinutes, 0);
     service.setOpenRouter(() => served("Morph"));
     await chat(service, token);
     assert.equal(lastProvider(service).ignore, undefined, "turning it off applies at once");
-    await service.request("POST", "/admin/config", { token: adminToken, body: { openRouterHostCooldownMinutes: null } });
+    await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { openRouterHostCooldownMinutes: null } });
     await chat(service, token);
     assert.deepEqual(lastProvider(service).ignore, ["morph"], "back to the env value: the recent failure counts again");
 
-    const bad = await service.request("POST", "/admin/config", { token: adminToken, body: { openRouterHostCooldownMinutes: -1 } });
+    const bad = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { openRouterHostCooldownMinutes: -1 } });
     assert.equal(bad.status, 400);
     assert.throws(() => readFreeConfig({ OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_HOST_COOLDOWN_MINUTES: "soon" }), /OPENROUTER_HOST_COOLDOWN_MINUTES/);
   });
@@ -174,7 +177,7 @@ describe("steering around a failing host", () => {
     );
     assert.deepEqual(Object.keys(failures[0]).sort(), ["at", "host", "id", "kind", "upstream_status"], "no content is kept");
 
-    const metrics = (await (await service.request("GET", "/admin/metrics", { token: adminToken })).json()) as any;
+    const metrics = (await (await service.request("GET", "/admin/metrics", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.deepEqual(metrics.hosts, [
       { host: "deepinfra", requests: 2, failures: 0, failureRate: 0 },
       { host: "morph", requests: 2, failures: 2, failureRate: 1 },
