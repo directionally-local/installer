@@ -91,9 +91,9 @@ export async function planRoute(input: {
     const grant = await input.grantBonus(projection);
     if (!grant.granted) return gptRefusal("bonus_fully_claimed", bonusRefusalMessage("not_granted", ""));
     if (state.bonusUsd >= config.gpt6BonusWeeklyUsd) {
-      const deepseek = meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config);
+      const deepseek = meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config, state.extra);
       if (state.fallback && input.deepseekAvailable && deepseek && deepseek.counted < deepseek.limit) {
-        return { kind: "serve", model: DEEPSEEK_MODEL, meter: tokenMeter(deepseek, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config)), view: deepseek, notices: [fallbackNotice(BONUS_NAME, deepseek.name)], fellBack: true, bonus: false };
+        return { kind: "serve", model: DEEPSEEK_MODEL, meter: tokenMeter(deepseek, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)), view: deepseek, notices: [fallbackNotice(BONUS_NAME, deepseek.name)], fellBack: true, bonus: false };
       }
       return gptRefusal("bonus_used_up", bonusRefusalMessage("used_up", timeLeft(now, weekEnd(now))));
     }
@@ -108,12 +108,12 @@ export async function planRoute(input: {
       maxOutputTokens: config.gpt6BonusMaxOutputTokens,
     };
   }
-  const decision = decide({ plan, requested: requested.id, counted: state.counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, now });
+  const decision = decide({ plan, requested: requested.id, counted: state.counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, now });
   if (decision.kind === "refuse") return decision;
   return {
     kind: "serve",
     model: decision.model,
-    meter: tokenMeter(decision.meter, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config)),
+    meter: tokenMeter(decision.meter, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)),
     view: decision.meter,
     notices: decision.fallbackNotice ? [decision.fallbackNotice] : [],
     fellBack: decision.fellBack,
@@ -132,17 +132,17 @@ export function afterMeterFull(input: { plan: PaidPlan; state: PlanState; served
   }
   const counted = { ...state.counted, [served.model]: Number.MAX_SAFE_INTEGER };
   if (served.model !== DEEPSEEK_MODEL) {
-    const decision = decide({ plan, requested: served.model, counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, now });
-    if (decision.kind === "serve") return { kind: "serve", model: decision.model, meter: tokenMeter(decision.meter, config.cachedTokenWeight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config)), view: decision.meter, notices: decision.fallbackNotice ? [decision.fallbackNotice] : [], fellBack: true, bonus: false };
+    const decision = decide({ plan, requested: served.model, counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, now });
+    if (decision.kind === "serve") return { kind: "serve", model: decision.model, meter: tokenMeter(decision.meter, config.cachedTokenWeight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)), view: decision.meter, notices: decision.fallbackNotice ? [decision.fallbackNotice] : [], fellBack: true, bonus: false };
     return decision;
   }
-  const view = served.view ?? meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config)!;
+  const view = served.view ?? meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config, state.extra)!;
   // The shared budget was the thing that ran out (the per-model cap fills with it): say so.
-  const budget = planBudget(plan, config);
+  const budget = planBudget(plan, config, state.extra);
   if (config.planBudgetOn !== false && planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits) >= budget.countedUnits) {
-    return budgetRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits), budget, now, config, state.fallback, counted, state.budgetDrawnUnits);
+    return budgetRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits), budget, now, config, state.fallback, counted, state.budgetDrawnUnits, state.extra);
   }
-  return limitRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, now, config, state.fallback, counted, state.budgetDrawnUnits);
+  return limitRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, now, config, state.fallback, counted, state.budgetDrawnUnits, state.extra);
 }
 
 /** The 80% warning for the meter that serves, when it is due (whether it was shown this week is the caller's to claim). */

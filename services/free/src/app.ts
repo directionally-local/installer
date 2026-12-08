@@ -1910,7 +1910,7 @@ async function scheduledPlanReset(env: Env, envConfig: FreeConfig, fetcher: Fetc
     for (const githubId of page.people) {
       if (room <= 0) break;
       const person = env.ACCOUNT.getByName(accountObjectName(githubId));
-      const state = await person.planState(now, []);
+      const state = await person.planState(now, [], config);
       if (state.tier === "none") continue;
       const [lastWeek, sessions] = await Promise.all([person.meters(now, weekStart(now) - 1), store.sessionsBetween(githubId, lastWeekStart, weekStart(now))]);
       const outcome = await deliverUserEmail({
@@ -3245,7 +3245,7 @@ export async function planUsageFor(c: Ctx, githubId: number, at = c.now()) {
   const gate = await runtime(c);
   const person = account(c, githubId);
   const [state, meters, bonus, packs] = await Promise.all([
-    person.planState(c.now(), PLAN_METER_MODELS),
+    person.planState(c.now(), PLAN_METER_MODELS, gate.config),
     person.meters(c.now(), at),
     directory(c).gpt6BonusStatus(githubId, bonusProjection(gate.config, gate, c.now())),
     person.packsActive(at),
@@ -3260,7 +3260,7 @@ export async function planUsageFor(c: Ctx, githubId: number, at = c.now()) {
 export async function planAccountFor(c: Ctx, githubId: number, now = c.now()) {
   const gate = await runtime(c);
   const person = account(c, githubId);
-  const [state, meters] = await Promise.all([person.planState(now, PLAN_METER_MODELS), person.meters(now)]);
+  const [state, meters] = await Promise.all([person.planState(now, PLAN_METER_MODELS, gate.config), person.meters(now)]);
   const bonus = state.tier === "none" ? { granted: false, fullyClaimed: false } : await directory(c).gpt6BonusStatus(githubId, bonusProjection(gate.config, gate, now));
   return {
     state,
@@ -3555,7 +3555,7 @@ async function billingCheckout(c: Ctx): Promise<Response> {
   // The old dollar top-up sells below cost: a paid account never buys it (ENG-366). Paid plans
   // buy the DeepSeek top-up pack (POST /v1/topup/checkout) or move up a plan.
   if (product === "topup") {
-    const state = await account(c, identity.githubId).planState(c.now());
+    const state = await account(c, identity.githubId).planState(c.now(), [], c.config);
     if (state.tier !== "none") return apiError(403, "topup_not_for_plans", "The dollar top-up is for the free tier. Paid plans buy the DeepSeek top-up pack instead.");
   }
   // A top-up's quantity in $1 units (default the minimum); the buyer can still change it on Checkout, within the range.
@@ -3627,7 +3627,7 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   if (!allowance.exists) return apiError(403, "not_invited", "This GitHub account isn't on the free tier.");
   if (allowance.status === "blocked") return blockedError();
   if (allowance.status === "suspended") return apiError(403, "suspended", "This account is suspended from the free tier.");
-  const state = await person.planState(c.now());
+  const state = await person.planState(c.now(), [], config);
   const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack) });
   if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
   const unavailable = billingReady(c, "topup_pack");
@@ -3866,7 +3866,7 @@ async function modelsByBudget(c: Ctx, config: FreeConfig, githubId: number, pers
  */
 async function planModels(c: Ctx, config: FreeConfig, githubId: number, isAdmin: boolean, listed: readonly FreeModel[]): Promise<readonly FreeModel[]> {
   if (!config.paidPlans || isAdmin) return listed;
-  const state = await account(c, githubId).planState(c.now(), []);
+  const state = await account(c, githubId).planState(c.now(), [], config);
   if (state.trial?.active) return listed.filter((model) => model.id === DEEPSEEK_MODEL);
   // The Free plan serves DeepSeek V4.1 Flash only (a request for another model is served by
   // DeepSeek with a notice, ENG-287): list only what it serves, as Kimi always is for them.
@@ -4638,7 +4638,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // Paid plans (plans.ts): the tier, the fallback setting and this week's meters. Admins skip
   // plans; a non-paying account past `freeEndsAt` is refused (the end of free tokens), unless
   // it is on the `freeForever` list (its free allowance and level go on as before).
-  let planState: PlanState | undefined = unmetered ? undefined : await person.planState(c.now(), PLAN_METER_MODELS);
+  let planState: PlanState | undefined = unmetered ? undefined : await person.planState(c.now(), PLAN_METER_MODELS, gate.config);
   let paidPlan = gate.config.paidPlans && planState && planState.tier !== "none" ? planState.tier : undefined;
   // A free trial (trials.ts): DeepSeek only, held to the trial's counted tokens. A used no-card
   // trial is refused; a used card trial starts its plan in Stripe now (the first real charge).
@@ -4651,7 +4651,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const converted = await convertTrial(c, identity.githubId);
     if (converted === "declined") return apiError(402, "trial_payment_failed", TRIAL_PAYMENT_FAILED_MESSAGE, { reason: "trial_payment_failed", billingUrl: "https://dl.new/billing" }, await headers());
     if (converted !== "converted") return apiError(503, "trial_converting", TRIAL_CONVERTING_MESSAGE, { retryable: true }, { ...(await headers()), "retry-after": "30" });
-    planState = await person.planState(c.now(), PLAN_METER_MODELS);
+    planState = await person.planState(c.now(), PLAN_METER_MODELS, gate.config);
     paidPlan = gate.config.paidPlans && planState.tier !== "none" ? planState.tier : undefined;
     trialMeter = undefined;
   }
@@ -4857,12 +4857,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // A refused Kimi/Hy4/GLM request never serves from a DeepSeek top-up pack (ENG-366): packs are
     // DeepSeek requests' only. Admin grants still carry another model past its meter, on DeepSeek.
     if (served.kind === "refuse" && requested.family === "deepseek" && deepseekAvailable() && (await person.grantTokensLeft(c.now(), { packs: requested.id === DEEPSEEK_MODEL })) > 0) {
-      const view = meterFor(paidPlan, DEEPSEEK_MODEL, planState.counted[DEEPSEEK_MODEL] ?? 0, gate.config);
+      const view = meterFor(paidPlan, DEEPSEEK_MODEL, planState.counted[DEEPSEEK_MODEL] ?? 0, gate.config, planState.extra);
       if (view) {
         served = {
           kind: "serve",
           model: DEEPSEEK_MODEL,
-          meter: tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config)),
+          meter: tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra)),
           view,
           notices: requested.id === DEEPSEEK_MODEL ? [] : [planFallbackNotice(planDisplayName(requested), planDisplayName(modelById(DEEPSEEK_MODEL)!))],
           fellBack: requested.id !== DEEPSEEK_MODEL,
@@ -5059,8 +5059,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (planServe && freeMeter) return modelId === planServe.model ? planServe.meter : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
     if (!planServe || !paidPlan || !planState) return undefined;
     if (modelId === planServe.model) return planServe.meter;
-    const view = meterFor(paidPlan, modelId, planState.counted[modelId] ?? 0, gate.config);
-    return view ? tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config)) : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
+    const view = meterFor(paidPlan, modelId, planState.counted[modelId] ?? 0, gate.config, planState.extra);
+    return view ? tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra)) : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
   };
   const reserveFor = (pool: Pool, serves: { model: FreeModel; provider: Upstream }) => {
     const meter = meterOf(serves.model.id);
@@ -5090,9 +5090,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, quota);
     }
     if (!paidPlan || !planState || failed.meter.kind !== "tokens") return undefined;
-    const view = meterFor(paidPlan, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config);
+    const view = meterFor(paidPlan, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config, planState.extra);
     if (!view) return undefined;
-    const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted);
+    const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra);
     await countLimitHit(`plan_limit:${failed.meter.model}`);
     return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quota);
   };
@@ -5134,8 +5134,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     pool = nextModel.pool;
     reservation = await reserveFor(pool, nextServing);
     if (!reservation.ok && reservation.code === "plan_limit") {
-      const view = meterFor(paidPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config);
-      const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted) : undefined;
+      const view = meterFor(paidPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config, planState.extra);
+      const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra) : undefined;
       if (refusal) return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quotaHeaders(reservation.allowance));
     }
   }
@@ -5469,7 +5469,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
   if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
-    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config, planState.budgetDrawnUnits ?? undefined);
+    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config, planState.budgetDrawnUnits ?? undefined, 0.8, planState.extra);
   }
   const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
   const warning = budgetWarn ? budgetWarn.text : dueWarn;
@@ -5477,7 +5477,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
     // The Fast line keeps its own meter's share (DeepSeek only); plan_80 still needs the plan for its allowances.
-    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan, allowances: planAllowanceText(paidPlan, gate.config) } : undefined;
+    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan, allowances: planAllowanceText(paidPlan, gate.config, planState?.extra) } : undefined;
     if (values) {
       const period = budgetWarn !== undefined ? `${weekStart(c.now())}:budget` : `${weekStart(c.now())}:${planServe!.view!.model}`;
       const task = userEmail(c, gate.config, "plan_80", identity.githubId, period, { planWarning: values });
@@ -7086,8 +7086,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const at = atParam ? Date.parse(atParam) : c.now();
     if (!Number.isFinite(at)) return apiError(400, "invalid_request", "at must be an ISO date.");
     const person = account(c, githubId);
-    const [state, meters] = await Promise.all([person.planState(c.now(), PLAN_METER_MODELS), person.meters(c.now(), at)]);
     const gate = await runtime(c);
+    const [state, meters] = await Promise.all([person.planState(c.now(), PLAN_METER_MODELS, gate.config), person.meters(c.now(), at)]);
     return json({ githubId, state, meters, usage: planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, now: at }) });
   }
 
