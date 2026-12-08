@@ -4,7 +4,7 @@ import type { Fetch } from "../../shared/src/github.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
 import { applyOverrides, type Overrides } from "./runtime-config.js";
 import { DEEPSEEK_MODEL, modelById, onUpstream, type FreeModel } from "./models.js";
-import { exchangeRules, firstChoicePercent, isRegistryProvider, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
+import { exchangeRules, firstChoicePercentCapped, isRegistryProvider, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
 import { slotOf, type StatusObject, type UptimeReport } from "./status-object.js";
 
 /**
@@ -61,7 +61,7 @@ export interface StatusEnv {
 
 /** The Directory's gate as the status cron reads it (app.ts runProbes reads the same). */
 interface DirectoryGate {
-  gate(now: number): Promise<{ overrides: Overrides; providerSpend: ProviderSpend; paused: boolean; cooledDown?: readonly string[] }>;
+  gate(now: number): Promise<{ overrides: Overrides; providerSpend: ProviderSpend; paused: boolean; cooledDown?: readonly string[]; recentlyOk?: Array<{ upstream: string; model: string }> }>;
   /** True the first time this key is claimed (the probe alarm is sent at most once a day). */
   claimProbeAlarm(key: string): Promise<boolean>;
 }
@@ -71,12 +71,12 @@ interface DirectoryGate {
  * Directory's overrides, and `spend` when the cron has it): one row per model, over every upstream
  * we serve it on.
  */
-export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = [], all = false): StatusTarget[] {
+export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = [], all = false, recentlyOk: readonly { upstream: string; model: string }[] = []): StatusTarget[] {
   const out: StatusTarget[] = [];
   const add = (id: string, name: string, model: FreeModel | undefined, fast: boolean): void => {
     if (!model) return;
     // `all`: every row whatever its routing, for naming history. Only names are read from it.
-    const providers = servingProviders(config, model, spend, cooledDown);
+    const providers = servingProviders(config, model, spend, cooledDown, recentlyOk);
     if (!all && providers.length === 0) return;
     out.push({ id, name, modelId: model.id, fast, providers });
   };
@@ -127,7 +127,9 @@ export function providerServing(config: FreeConfig, provider: string, model: Fre
  * upstreams that serve everyone (`firstChoicePercent > 0`), then the backups app.ts would retry on.
  * The gated Fireworks pilot is left out: only Fast plans and its allowlist reach it.
  */
-export function servingProviders(config: FreeConfig, model: FreeModel, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = []): string[] {
+export function servingProviders(config: FreeConfig, model: FreeModel, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = [], recentlyOk: readonly { upstream: string; model: string }[] = []): string[] {
+  // ENG-385: only this model's own successes exempt an upstream from the canary cap.
+  const recentlyOkProviders = recentlyOk.filter((row) => row.model === model.id).map((row) => row.upstream as ProviderId);
   // A model whose own provider is gone (Kimi's Liquid, dropped 6 Dec) is still served on a registry
   // provider that lists it (openrelay/, deepinfra/ upstream ids, as /admin/config shows): that is a
   // route people get, so the row probes it. Pro-only providers serve dl Pro only and never reach here.
@@ -145,10 +147,12 @@ export function servingProviders(config: FreeConfig, model: FreeModel, spend: Pr
   const usual = usualServing(config, model, spend);
   // The firstChoice upstreams with a share (`firstChoicePercent > 0`) that can serve, less the
   // gated pilot (Fireworks: Fast plans and its allowlist only, never a person's standard route).
+  // ENG-385: the share is the canary-capped one, so a 25% canaried upstream still counts in the
+  // mix (at 10%) but the page never claims traffic a person can't get.
   const serving = (model.firstChoice ?? [])
     .map((upstream) => ({
       provider: upstream.provider as string,
-      share: firstChoicePercent(config, model, upstream.provider as ProviderId),
+      share: firstChoicePercentCapped(config, model, upstream.provider as ProviderId, recentlyOkProviders),
     }))
     .filter((entry) => entry.provider !== "fireworks" && entry.share > 0 && ready(entry.provider));
   // What everyone gets first: a firstChoice upstream at 100%, else the usual provider. Then every
@@ -265,7 +269,7 @@ export async function runStatusProbes(env: Record<string, unknown>, fetcher: Fet
   const config = applyOverrides(envConfig, gate.overrides);
   if (config.paused || gate.paused) return;
   const atMinute = slotOf(now());
-  const targets = statusTargets(config, gate.providerSpend, gate.cooledDown ?? []);
+  const targets = statusTargets(config, gate.providerSpend, gate.cooledDown ?? [], false, gate.recentlyOk ?? []);
   if (targets.length === 0) return;
   // Every serving upstream of every model, in parallel. A model's row fails if ANY of them fails: a
   // status row must fail when the upstream most people hit fails (the 7 Dec outage was Open Relay

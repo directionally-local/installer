@@ -2,10 +2,11 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, NOW, createInvite, createService, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
+import { modelById } from "../src/models.js";
 import type { StatusTarget } from "../src/status-probe.js";
 
 // After the harness: these load cloudflare:workers, which the harness resolves.
-const { STATUS_CRON, classifyContent, probeFailure, probeTarget, probeUnavailable, publicUptimeJson, statusTargets, uptimeJson } = await import("../src/status-probe.js");
+const { STATUS_CRON, classifyContent, probeFailure, probeTarget, probeUnavailable, publicUptimeJson, servingProviders, statusTargets, uptimeJson } = await import("../src/status-probe.js");
 
 const { STATUS_DAY_KEEP, STATUS_MINUTE_KEEP_MINUTES, dayOf, hourOf, slotOf, STATUS_SLOT_MS } = await import("../src/status-object.js");
 
@@ -115,6 +116,17 @@ describe("status targets", () => {
 
   it("skips a target whose provider has no key", () => {
     assert.deepEqual(statusTargets(config()), []);
+  });
+
+  it("counts an upstream as recently ok only for the model it served (ENG-385)", () => {
+    const cfg = config({ LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "or-test", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: "deepseek/deepseek-v4.1-flash-1017", OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" });
+    const deepseek = modelById("deepseek/deepseek-v4.1-flash-1017")!;
+    const spend = { usedUsd: {}, weekUsd: {} };
+    // A success on Kimi doesn't prove DeepSeek: its 100% share still routes as a 10% canary, so
+    // Luminal remains the first route.
+    assert.equal(servingProviders(cfg, deepseek, spend, [], [{ upstream: "openrelay", model: "moonshotai/kimi-k3.1-pro" }])[0], "luminal");
+    // Its own success does: Open Relay is first for everyone again, as the share says.
+    assert.equal(servingProviders(cfg, deepseek, spend, [], [{ upstream: "openrelay", model: deepseek.id }])[0], "openrelay");
   });
 
   it("probes Hy4 Flash on DeepInfra's wire id when DeepInfra serves it", async () => {
@@ -517,7 +529,8 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     const { service, admin } = await adminService({ OPENRELAY_API_KEY: "or-test" });
     const set = await service.request("POST", "/admin/config", {
       token: admin,
-      body: { "providerStatus.openrelay": "on", "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100 },
+      // ENG-385: 100% is above the canary cap, so it needs the explicit force.
+      body: { "providerStatus.openrelay": "on", "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100, force: true },
     });
     assert.equal(set.status, 200, await set.clone().text());
     const deepseek = (await liveTargets(service)).find((entry) => entry.id === "deepseek")!;

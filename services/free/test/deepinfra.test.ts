@@ -38,6 +38,12 @@ async function member(vars: Record<string, string> = {}): Promise<{ service: Ser
 const chat = (service: Service, token: string, model: string, body: Record<string, unknown> = {}) =>
   service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model, messages: [{ role: "user", content: "hello" }], ...body } });
 
+/** ENG-385: a share above the 10% canary routes as written only with an explicit force. */
+async function forceShares(service: Service, admin: string, shares: Record<string, number>): Promise<void> {
+  const set = await service.request("POST", "/admin/config", { token: admin, body: { ...shares, force: true } });
+  assert.equal(set.status, 200, await set.clone().text());
+}
+
 function db(service: Service): DatabaseSync {
   service.directory();
   return (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
@@ -110,7 +116,9 @@ describe("DeepInfra: routing", () => {
   });
 
   it("serves second: Open Relay fails, DeepInfra serves the same model under its wire id, its credit charged at its list prices", async () => {
-    const { service, token } = await member({ ...OPENRELAY_ON, ...FIRST });
+    const { service, token, admin } = await member({ ...OPENRELAY_ON, ...FIRST });
+    // ENG-385: both 100% shares are above the canary, so force them to route as written.
+    await forceShares(service, admin, { "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100, "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 100 });
     service.setOpenRelay(() => rateLimited());
     const response = await chat(service, token, MODEL);
     assert.equal(response.status, 200);
@@ -125,7 +133,9 @@ describe("DeepInfra: routing", () => {
   });
 
   it("is second for DeepSeek with no share set: Open Relay -> DeepInfra -> Luminal", async () => {
-    const { service, token } = await member({ ...OPENRELAY_ON, DEEPINFRA_API_KEY: KEY, DEEPINFRA_STATUS: "on" });
+    const { service, token, admin } = await member({ ...OPENRELAY_ON, DEEPINFRA_API_KEY: KEY, DEEPINFRA_STATUS: "on" });
+    // ENG-385: Open Relay's 100% share is above the canary, so force it to route as written.
+    await forceShares(service, admin, { "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100 });
     service.setOpenRelay(() => rateLimited());
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.deepinfra.length, 1);
@@ -138,7 +148,9 @@ describe("DeepInfra: routing", () => {
   });
 
   it("third: both Open Relay and DeepInfra fail before any bytes, Luminal serves", async () => {
-    const { service, token } = await member({ ...OPENRELAY_ON, ...FIRST });
+    const { service, token, admin } = await member({ ...OPENRELAY_ON, ...FIRST });
+    // ENG-385: both 100% shares are above the canary, so force them to route as written.
+    await forceShares(service, admin, { "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100, "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 100 });
     service.setOpenRelay(() => rateLimited());
     service.setDeepInfra(() => rateLimited());
     assert.equal((await chat(service, token, MODEL)).status, 200);
@@ -150,7 +162,7 @@ describe("DeepInfra: routing", () => {
     const { service, token, admin } = await member({ DEEPINFRA_API_KEY: KEY });
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.deepinfra.length, 0);
-    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.deepinfra": "on", "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 100 } });
+    const set = await service.request("POST", "/admin/config", { token: admin, body: { "providerStatus.deepinfra": "on", "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 100, force: true } });
     assert.equal(set.status, 200, await set.clone().text());
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.deepinfra.length, 1);

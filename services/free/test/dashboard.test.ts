@@ -526,6 +526,9 @@ describe("admin dashboard privacy", () => {
 
     assert.ok(statements.length > 0);
     for (const statement of statements) {
+      // ENG-385: the routing gate reads which upstreams served a model in the last 24h (the canary
+      // cap). No person data, no request rows: the model id names the upstream's traffic, not anyone.
+      if (/\bFROM\s+upstream_last_ok\b/i.test(statement)) continue;
       // The one status the dashboard reads: blocked accounts are left out of the daily cohorts
       // (people.status, held to DASHBOARD_COLUMNS by the authorizer below).
       const code = statement.replaceAll("p.status != 'blocked'", "").replace(/'[^']*'/g, "''").replace(/\/\*.*?\*\//g, "");

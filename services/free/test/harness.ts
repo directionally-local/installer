@@ -420,8 +420,18 @@ export function sse(chunks: string[], options: { split?: boolean } = {}): Respon
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
-export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean } = {}): Promise<Service> {
-  const [{ createHandler }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }] = await Promise.all([
+/**
+ * ENG-385: record that `upstream` has served `model` successfully in the last 24h, the exemption
+ * from the canary cap that reads a first-choice share as written. In production an upstream
+ * already carrying traffic has this row; a suite about routing — not the canary — starts with it.
+ */
+export function servedRecently(service: Service, upstream: string, model: string = MODEL, at: number = NOW): void {
+  service.directory();
+  const db = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
+  db.prepare("INSERT INTO upstream_last_ok (upstream, model, at) VALUES (?, ?, ?) ON CONFLICT(upstream, model) DO UPDATE SET at = MAX(upstream_last_ok.at, excluded.at)").run(upstream, model, at);
+}
+
+export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean } = {}): Promise<Service> {  const [{ createHandler }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }] = await Promise.all([
     import("../src/app.js"),
     import("../src/auth-object.js"),
     import("../src/directory-object.js"),

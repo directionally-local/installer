@@ -24,12 +24,12 @@ import { ConfigError, readFreeConfig, type FreeConfig, type Upstream } from "./c
 import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, SpendSummary, UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
-import { accessRequestAlert, deliverAlerts, isHeaderSafeAddress, pauseAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
+import { accessRequestAlert, autoPauseAlert, deliverAlerts, isHeaderSafeAddress, pauseAlert, poorModelAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { policyOf, waitText } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { networkOf, rateLimitNetwork } from "./network.js";
 import { feedbackEmail, MAX_FEEDBACK_BYTES, parseFeedback, publicGithubEmail, type Sender } from "./feedback.js";
-import { queueSlackFeedback } from "./slack-feedback.js";
+import { postSlackText, queueSlackFeedback } from "./slack-feedback.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
@@ -75,7 +75,7 @@ import {
 } from "./messages.js";
 import { codeAge, confirmPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
 import { chargedTokens, costAtPrices, costOf, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, streamedOutputTokens, type Usage } from "./quota.js";
-import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, type Family, type FreeModel, type Pool } from "./models.js";
+import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { normalizeEventCode, parseEventCodeInput, type EventCodeRow } from "./event-codes.js";
 import {
@@ -108,12 +108,12 @@ import { repairToolHistory } from "./tool-history.js";
 import { MAX_OPENRELAY_COOLDOWN_S, openRelayRetryAfterSeconds, restoreToolNamesInCompletion, restoreToolNamesInStream } from "./openrelay-shape.js";
 import { freeStatus, type FreeStatus } from "./status.js";
 import { HOSTS_OBJECT, hostOf, isNoHostError, providerPreferences } from "./routing.js";
-import { applyOverrides, parseSettingsUpdate, settingsView } from "./runtime-config.js";
+import { applyOverrides, parseSettingsUpdate, settingsView, type RuntimeKey } from "./runtime-config.js";
 import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClients, type ModelClient } from "./gpt6-clients.js";
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
-import type { RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, configuredUpstreams, contextTooLong, firstChoiceFor, firstChoiceUpstreams, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
+import { accessOf, approxTokens, configuredUpstreams, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
@@ -370,6 +370,8 @@ export interface Env {
   SLACK_FEEDBACK_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for #growth, posted on every real payment. Never logged. Unused when unset. */
   GROWTH_WEBHOOK_URL?: string;
+  /** A secret: a Slack Incoming Webhook for the routing-safety alerts (ENG-385). Never logged. Unused when unset. */
+  SLACK_ALERT_WEBHOOK_URL?: string;
   ALERT_TELEGRAM_CHAT_ID?: string;
   ALERT_EMAIL_TO?: string;
   ALERT_EMAIL_FROM?: string;
@@ -531,6 +533,12 @@ export function createHandler(options: HandlerOptions = {}): {
           await runRunway(env, fetcher, now);
         } catch (error) {
           console.error("runway alerts: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-385: the auto-rollback's check and the queued pauses.
+        try {
+          await runUpstreamSafety(env, fetcher, now);
+        } catch (error) {
+          console.error("upstream safety: run failed", error instanceof Error ? error.name : "error");
         }
         // The same 10-minute tick prunes the raw log in small steps.
         try {
@@ -1153,6 +1161,9 @@ function hosts(c: Ctx) {
   return c.env.RATE_LIMITER.getByName(HOSTS_OBJECT);
 }
 
+/** Upstreams that served a model successfully in the last 24h (ENG-385's canary cap). */
+export type ProvidersRecentlyOk = ReadonlyArray<{ upstream: string; model: string }>;
+
 /** The config with the admin's runtime overrides applied, the kill switch, and non-admin spend. */
 export interface Runtime {
   config: FreeConfig;
@@ -1175,6 +1186,8 @@ export interface Runtime {
   personProviderWeekUsd?: Partial<Record<string, number>>;
   /** Providers skipped for now after asking for a wait (Open Relay's 429 "retry after Ns"). */
   cooledDown?: string[];
+  /** Upstreams that served a model successfully in the last 24h (ENG-385's canary cap). */
+  recentlyOk?: ProvidersRecentlyOk;
 }
 
 /**
@@ -1206,6 +1219,7 @@ export function runtime(c: Ctx): Promise<Runtime> {
           providerSpend: gate.providerSpend,
           ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
           ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
+          ...(gate.recentlyOk ? { recentlyOk: gate.recentlyOk } : {}),
         };
       });
   }
@@ -1218,7 +1232,7 @@ export async function alert(c: Ctx, alerts: readonly Alert[]): Promise<void> {
 }
 
 /** What the provider checks read from the request's runtime view. */
-type ProviderGate = { creditUsedUsd: number; openaiCreditUsedUsd: number; providerSpend?: ProviderSpend; cooledDown?: readonly string[] };
+type ProviderGate = { creditUsedUsd: number; openaiCreditUsedUsd: number; providerSpend?: ProviderSpend; cooledDown?: readonly string[]; recentlyOk?: ProvidersRecentlyOk };
 
 /**
  * Open Relay asked for a wait (a 429 "retry after Ns"): requests skip it for that long (at most
@@ -1324,7 +1338,9 @@ function servingModel(
   personId?: number,
   fast = false,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast), gate.cooledDown ?? []);
+  // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
+  const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk), gate.cooledDown ?? []);
 }
 
 /**
@@ -1348,13 +1364,14 @@ export function routeServing(
   config: FreeConfig,
   personId?: number,
   fast = false,
+  recentlyOk?: readonly ProviderId[],
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   if (!isRegistryProvider(requested.provider) && requested.firstChoice) {
     // The first-choice upstreams that can serve now (on, listed, inside their credit and weekly
     // budgets), split into the ones this person is sent to first and the rest. A Fast plan
     // (`fast`) reaches the gated Ultra-fast upstream; a standard plan never does.
     const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId, fast);
-    const chosen = ready.filter((provider) => firstChoiceFor(config, requested, provider, personId, fast));
+    const chosen = ready.filter((provider) => firstChoiceServing(config, requested, provider, personId, fast, recentlyOk));
     const rest = ready.filter((provider) => !chosen.includes(provider));
     const usual = usualServing(requested, gate, config);
     // The usual provider is a backup only when it serves the same model (not the model's fallback),
@@ -3137,6 +3154,34 @@ async function runRunway(env: Env, fetcher: Fetch, now: () => number): Promise<v
   const config = readFreeConfig(env as unknown as Record<string, unknown>);
   const found = await env.DIRECTORY.getByName("directory").runwayAlerts(now(), policyOf(config));
   if (found) await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [found]);
+}
+
+/**
+ * ENG-385: the auto-rollback's cron step. Checks the last minutes' failure rates, applies the
+ * queued pauses (emailing the owner and posting to Slack), and alerts on a poor model. Never
+ * throws: the caller wraps it.
+ */
+export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => number): Promise<void> {
+  // The Slack webhook is optional: without it the emails still go out, and nothing throws.
+  const slack = env.SLACK_ALERT_WEBHOOK_URL;
+  if (!env.DIRECTORY) return;
+  const envConfig = readFreeConfig(env as unknown as Record<string, unknown>);
+  const at = now();
+  const directoryStub = env.DIRECTORY.getByName("directory");
+  const result = await directoryStub.checkUpstreamSafety(at);
+  const config = applyOverrides(envConfig, await directoryStub.overrides());
+  const target = { config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now };
+  for (const job of await directoryStub.takeAutoPauseQueue(at)) {
+    if (!(await directoryStub.applyAutoPause(job.upstream, job.model, job.queueId, at))) continue;
+    const decision = result.decisions.find((entry) => entry.upstream === job.upstream && entry.model === job.model);
+    if (!decision) continue;
+    await deliver(target, [autoPauseAlert(decision)]);
+    if (slack) void postSlackText(slack, decision.slack, fetcher, 5000, "upstream safety");
+  }
+  for (const decision of result.poorModels) {
+    await deliver(target, [poorModelAlert(decision)]);
+    if (slack) void postSlackText(slack, decision.slack, fetcher, 5000, "upstream safety");
+  }
 }
 
 /** The speed probes' cron run (probes.ts): one probe per model that can serve, recorded in the Directory. */
@@ -6241,7 +6286,10 @@ async function compatibleChat(
         cut = info;
         logDegenerate({ upstream: target.upstream, model, stage: "stream", info, retried: false });
       },
-      emptyOnTruncated: target.upstream === "autoloops",
+      // ENG-385: a stream that ends with no finish reason or [DONE], or (every upstream but
+      // OpenRouter, which has its own host retry) one that finishes with no visible content, is a
+      // failure and the turn goes to the next upstream; Autoloops keeps its length-only rule.
+      emptyOnTruncated: target.upstream === "autoloops" ? true : "no-visible",
     });
     if ("degenerate" in guarded) return degenerateHead(guarded.degenerate, "head");
     if ("empty" in guarded) {
@@ -6297,15 +6345,18 @@ async function compatibleChat(
   }
   const junk = degenerate(outputText(parsed));
   if (junk) return degenerateHead({ reason: junk, outputChars: outputChars(parsed) }, "response");
-  // Autoloops' hidden reasoning can consume the whole max_tokens, returning finish_reason
-  // "length" with no content: that is a failure, not an empty answer.
-  if (target.upstream === "autoloops") {
-    const choice = (parsed as { choices?: Array<{ finish_reason?: unknown; message?: { tool_calls?: unknown; content?: unknown } }> } | undefined)?.choices?.[0];
-    const toolCalls = choice?.message?.tool_calls;
-    const content = choice?.message?.content;
+  // ENG-385: a 200 chat completion that finished with no content, no tool calls and no reasoning
+  // is an empty answer, not a success (Autoloops' finish_reason "length" case is one of these).
+  // Only a body with `choices` is judged; an error body or other JSON keeps the logic below.
+  const emptyChoice = (parsed as { choices?: Array<{ finish_reason?: unknown; message?: Record<string, unknown> }> } | undefined)?.choices?.[0];
+  if (emptyChoice && emptyChoice.finish_reason !== undefined && emptyChoice.finish_reason !== null) {
+    const message = emptyChoice.message ?? {};
+    const toolCalls = message.tool_calls;
+    const content = message.content;
     const noToolCalls = toolCalls === undefined || (Array.isArray(toolCalls) && toolCalls.length === 0);
     const noContent = content === undefined || content === null || (typeof content === "string" && content.trim() === "");
-    if (choice?.finish_reason === "length" && noToolCalls && noContent) {
+    const reasoning = [message.reasoning, message.reasoning_content, message.reasoningContent].some((value) => value !== undefined && value !== null && (typeof value !== "string" || value.trim() !== ""));
+    if (noToolCalls && noContent && !reasoning) {
       const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", ttfbMs });
       if (input.retry) return input.retry();
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
@@ -6854,10 +6905,36 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if (method === "POST") {
       const body = await readJson(c);
       if (!body) return apiError(400, "invalid_request", "Send a JSON object of settings, e.g. {\"weeklyTokens\": 60000000}.");
-      const parsed = parseSettingsUpdate(body);
+      // ENG-385: `force` and `autoLift` are controls, not settings; keep them out of the parser.
+      const { force: forceRaw, autoLift: autoLiftRaw, ...settings } = body;
+      const parsed = parseSettingsUpdate(settings);
       if ("error" in parsed) return apiError(400, "invalid_request", parsed.error);
-      await directory(c).updateOverrides(parsed.changes, actor);
-      return adminConfigView(c);
+      // `force: true` is the explicit "route this share now, canary or not": it records the force
+      // routing reads (percent.force.<provider>.<key>) and is logged as an automatic change.
+      const forced = forceRaw === true;
+      // ENG-385: a share above the canary is stored as sent but routes at 10 until the upstream has served in the last 24h or is forced; say so in the reply.
+      const canaryCapped = forced ? [] : parsed.changes.filter((change) => change.key.startsWith("firstChoicePercent.") && typeof change.value === "number" && change.value > FIRST_CHOICE_CANARY_PERCENT).map((change) => change.key);
+      let changes = parsed.changes;
+      if (forced) {
+        changes = [
+          ...changes,
+          ...changes.filter((change) => change.key.startsWith("firstChoicePercent.")).map((change) => ({ key: `percent.force.${change.key.slice("firstChoicePercent.".length)}` as RuntimeKey, value: true })),
+        ];
+      }
+      await directory(c).updateOverrides(changes, forced ? { ...actor, login: "auto: first-choice share forced" } : actor);
+      // ENG-385: a manual "on" with autoLift clears the auto-pause for every model the provider serves.
+      const lifted: string[] = [];
+      if (autoLiftRaw === true) {
+        for (const change of changes) {
+          if (!change.key.startsWith("providerStatus.") || change.value !== "on") continue;
+          const upstream = change.key.slice("providerStatus.".length);
+          for (const model of FREE_MODELS) {
+            if (!upstreamsOf(model).some((entry) => entry.provider === upstream)) continue;
+            if (await directory(c).liftAutoPause(upstream, model.id, now)) lifted.push(`${upstream}|${model.id}`);
+          }
+        }
+      }
+      return adminConfigView(c, { ...(canaryCapped.length > 0 ? { canaryCapped } : {}), ...(lifted.length > 0 ? { lifted } : {}) });
     }
     if (method === "GET") return adminConfigView(c);
   }
@@ -7639,7 +7716,7 @@ function nullableAmount(value: unknown): number | null | undefined | "invalid" {
 }
 
 /** What GET/POST /admin/config return: effective values, env values, overrides and the change log. */
-async function adminConfigView(c: Ctx): Promise<Response> {
+async function adminConfigView(c: Ctx, extra: Record<string, unknown> = {}): Promise<Response> {
   const gate = await directory(c).gate(c.now());
   return json({
     effective: settingsView(applyOverrides(c.config, gate.overrides)),
@@ -7650,6 +7727,7 @@ async function adminConfigView(c: Ctx): Promise<Response> {
     // Whether the private DETECTION_RULES secret is loaded, and counts: never the rules.
     detectionRules: c.config.detectionStatus,
     log: await directory(c).configLog(),
+    ...extra,
   });
 }
 
