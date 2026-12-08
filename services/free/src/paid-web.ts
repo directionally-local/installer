@@ -1186,8 +1186,14 @@ function planView(billing: BillingState, config: PlanSettingsConfig & { cachedTo
   };
 }
 
+/** ENG-366: the DeepSeek top-up packs as the /usage page gets them, from the runtime config. */
+function packCatalog(packs: ReadonlyArray<{ id: string; usd: number; realDeepseekTokens: number; days: number }>): Array<{ id: string; usd: number; realTokens: number; days: number }> {
+  return packs.map((pack) => ({ id: pack.id, usd: pack.usd, realTokens: pack.realDeepseekTokens, days: pack.days }));
+}
+
 /** GET /web/account's body (also in every session response). */
 async function accountView(c: Ctx, accountNumber: number) {
+  const { config } = await runtime(c);
   const person = account(c, accountNumber);
   const [stored, identities, billing, settings, plan, gate, bars, noticeRow, grants] = await Promise.all([
     directory(c).getPerson(accountNumber),
@@ -1236,6 +1242,9 @@ async function accountView(c: Ctx, accountNumber: number) {
     // The extra tokens still spendable past the week (admin grants and DeepSeek packs), in real
     // tokens, with the earliest expiry; null when there are none. No ids or per-row data.
     extraTokens,
+    // ENG-366: the DeepSeek top-up packs on sale, from the runtime config. Every account gets the
+    // list; the page decides who may buy (paid, non-trial), and checkout enforces eligibility.
+    topupPacks: packCatalog(config.topupPacks),
     // This week's pro-rata upgrade extra (ENG-416), or null: the bigger plan's share unlocked by
     // an upgrade within the billing period, in real tokens.
     planExtra: planExtraView(bars.state.extra),
