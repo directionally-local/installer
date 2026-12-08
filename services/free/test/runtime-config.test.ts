@@ -24,6 +24,17 @@ describe("runtime settings (units)", () => {
     }
   });
 
+  it("takes the top-up packs as a JSON array, refusing bad packs and duplicate ids (ENG-366)", () => {
+    assert.deepEqual(parseSettingsUpdate({ topupPacks: [] }), { changes: [{ key: "topupPacks", value: [] }] });
+    const two = [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }, { id: "ds-500m", usd: 12, realDeepseekTokens: 500_000_000, days: 30 }];
+    assert.deepEqual(parseSettingsUpdate({ topupPacks: two }), { changes: [{ key: "topupPacks", value: two }] });
+    for (const bad of ["ds-1b", [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000 }], [{ id: "DS 1B", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }], [{ ...two[0]!, usd: 0 }], [...two, { ...two[1]! }]]) {
+      assert.ok("error" in parseSettingsUpdate({ topupPacks: bad }), JSON.stringify(bad));
+    }
+    const config = readFreeConfig(BASE_ENV);
+    assert.deepEqual(applyOverrides(config, { topupPacks: two }).topupPacks, two, "an override replaces the env list whole");
+  });
+
   it("applies overrides over env, with null USD caps meaning no cap", () => {
     const config = readFreeConfig(BASE_ENV);
     const next = applyOverrides(config, { weeklyTokens: 10, globalWeeklyUsdCap: null, perPersonWeeklyUsdCap: 2, openAdmission: true });
@@ -184,6 +195,7 @@ describe("runtime settings (units)", () => {
       paidPlans: false,
       refundWindowHours: 24,
       checkoutTermsConsent: true,
+      topupPacks: [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }],
       "planTokens.starter.deepseek": 62_000_000,
       "planTokens.starter.hy4": 100_000_000,
       "planTokens.starter.glm": 20_000_000,

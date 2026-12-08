@@ -6,6 +6,7 @@ import { MAX_TRIAL_DAYS } from "./trials.js";
 import { FREE_PLAN_MODES } from "./free-plan.js";
 import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES } from "./providers.js";
 import { isProviderSlugList, isQuantizationList } from "./routing.js";
+import { isTopupPack } from "./topup-pack.js";
 
 /**
  * Settings the owner can change while the service runs, without a release. Each one starts
@@ -371,6 +372,11 @@ export const RUNTIME_SETTINGS = {
    * public details); set it in the Stripe Dashboard, then back on with POST /admin/config.
    */
   checkoutTermsConsent: { kind: "flag", env: "CHECKOUT_TERMS_CONSENT" },
+  /**
+   * The DeepSeek top-up packs on sale (ENG-366): a JSON array of {id, usd, realDeepseekTokens,
+   * days}; [] sells none. Unset: the env/default pack (ds-1b, $20, 1B real, 90 days).
+   */
+  topupPacks: { kind: "packs" },
   /** Starter's DeepSeek V4.1 Flash a week (default 62M). */
   "planTokens.starter.deepseek": { kind: "tokens", env: "PLAN_TOKENS_STARTER_DEEPSEEK" },
   /** Starter's Hy4 Flash a week (default 100M, ENG-287). */
@@ -488,10 +494,11 @@ export const RUNTIME_SETTINGS = {
 } as const;
 
 export type RuntimeKey = keyof typeof RUNTIME_SETTINGS;
-type Kind = (typeof RUNTIME_SETTINGS)[RuntimeKey]["kind"];
+type Setting = (typeof RUNTIME_SETTINGS)[RuntimeKey];
+type Kind = Setting["kind"];
 
 /** A stored override: a number, a boolean, null for "no cap" (USD caps only), a list, a word or an object. */
-export type OverrideValue = number | boolean | null | string | string[] | number[] | Record<string, number>;
+export type OverrideValue = number | boolean | null | string | string[] | number[] | Record<string, number> | Array<Record<string, number | string>>;
 
 /**
  * Other names for settings: the generic provider names of OpenAI's and Luminal's credit settings.
@@ -520,8 +527,8 @@ export function isRuntimeKey(key: string): key is RuntimeKey {
 }
 
 /** The value for `kind`, or "invalid". Accepts what the admin API takes. */
-export function validateValue(kind: Kind, value: unknown): OverrideValue | "invalid" {
-  switch (kind) {
+export function validateValue(setting: Pick<Setting, "kind">, value: unknown): OverrideValue | "invalid" {
+  switch (setting.kind) {
     case "tokens":
       return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_TOKENS ? value : "invalid";
     case "count":
@@ -535,6 +542,8 @@ export function validateValue(kind: Kind, value: unknown): OverrideValue | "inva
       return typeof value === "boolean" ? value : "invalid";
     case "weight":
       return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : "invalid";
+    case "packs":
+      return Array.isArray(value) && value.every(isTopupPack) && new Set(value.map((pack) => (pack as { id: string }).id)).size === value.length ? (value as unknown as Array<Record<string, number | string>>) : "invalid";
     case "emails":
       return Array.isArray(value) && value.length <= 500 && value.every(isEmailBlocklistEntry) ? value.map((v) => v.trim().toLowerCase()) : "invalid";
     case "slugs":
@@ -625,6 +634,7 @@ const RULES: Record<Kind, string> = {
   keepDays: `a whole number of days, ${RAW_LOG_MIN_KEEP_DAYS} to ${RAW_LOG_MAX_KEEP_DAYS}`,
   usd: `a number of dollars, 0 to ${MAX_USD}, or "none" for no cap`,
   flag: "true or false",
+  packs: "a JSON array of {id, usd, realDeepseekTokens, days} with unique ids, or [] for none",
   weight: "a number from 0 to 1",
   emails: 'a list of up to 500 inboxes or domains, e.g. ["name@gmail.com", "@example.com"], or [] for none',
   slugs: 'a list of up to 10 OpenRouter provider slugs, e.g. ["deepinfra", "novita"], or [] for none',
@@ -675,7 +685,7 @@ export function parseSettingsUpdate(body: Record<string, unknown>): { changes: S
       continue;
     }
     const kind = RUNTIME_SETTINGS[key].kind;
-    const value = validateValue(kind, raw);
+    const value = validateValue(RUNTIME_SETTINGS[key], raw);
     if (value === "invalid") return { error: `${key} must be ${RULES[kind]} (or null to go back to the env value).` };
     changes.push({ key, value });
   }
@@ -695,7 +705,7 @@ export function readOverrides(stored: Array<{ key: string; value: string }>): Ov
     } catch {
       continue;
     }
-    const value = validateValue(RUNTIME_SETTINGS[key].kind, parsed);
+    const value = validateValue(RUNTIME_SETTINGS[key], parsed);
     if (value !== "invalid") out[key] = value;
     // A keep override stored before the cap (0, "keep everything", or over the most) keeps the most.
     else if (RUNTIME_SETTINGS[key].kind === "keepDays" && legacyKeepDays(parsed) !== undefined) out[key] = legacyKeepDays(parsed)!;
