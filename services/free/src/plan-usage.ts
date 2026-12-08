@@ -100,7 +100,7 @@ export function planUsageView(input: {
 }) {
   const { state, meters, config, now } = input;
   const plan: PlanTier = state.tier;
-  const limits = plan === "none" ? [] : planLimits(plan as PaidPlan, config, state.extra);
+  const limits = plan === "none" ? [] : planLimits(plan, config, state.extra);
   const rowOf = (model: string) => meters.models.find((row) => row.model === model);
   const modelView = (model: string, name: string, limit?: { realTokens: number; countedTokens: number }) => {
     const row = rowOf(model);

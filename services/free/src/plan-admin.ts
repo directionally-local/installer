@@ -14,7 +14,7 @@ import { account, directory, modelAvailable, type Ctx, type Runtime } from "./ap
 import type { FreeConfig } from "./config.js";
 import { apiError, json } from "./errors.js";
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planLimits, type PaidPlan } from "./plans.js";
+import { countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planLimits } from "./plans.js";
 import { PLAN_METER_MODELS, planRoute, tokenMeter } from "./plan-route.js";
 
 export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConfig, gate: Runtime, now: number): Promise<Response> {

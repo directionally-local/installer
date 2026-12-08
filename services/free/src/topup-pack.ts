@@ -11,7 +11,7 @@
  */
 
 import { DEEPSEEK_MODEL } from "./models.js";
-import { countedLimit, isPaidPlan, type PlanTier } from "./plans.js";
+import { countedLimit, isPlan, type PlanTier } from "./plans.js";
 
 /** One pack as config sells it. */
 export interface TopupPack {
@@ -58,7 +58,7 @@ export type PackEligibility = { available: true; pack: TopupPack } | { available
  * per-week ceiling: a buyer may buy again at any time.
  */
 export function packEligibility(input: { plan: PlanTier | undefined; trial: boolean; pack: TopupPack | undefined }): PackEligibility {
-  if (!isPaidPlan(input.plan) || input.trial) return { available: false, reason: "not_paid" };
+  if (!isPlan(input.plan) || input.trial) return { available: false, reason: "not_paid" };
   if (!input.pack) return { available: false, reason: "unknown_pack" };
   return { available: true, pack: input.pack };
 }

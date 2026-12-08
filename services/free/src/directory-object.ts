@@ -73,6 +73,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
+import { TEAM_SCHEMA, isTeamTier, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
   endTrialRow,
   hadOtherCardTrial,
@@ -599,6 +600,8 @@ const SCHEMA = [
   ...AGENT_PICK_SCHEMA,
   // Personal in-tool notices and their claim pages (personal-notice.ts, ENG-97).
   ...PERSONAL_NOTICE_SCHEMA,
+  // Team plans (ENG-189): teams and their seats.
+  ...TEAM_SCHEMA,
   `CREATE TABLE IF NOT EXISTS people (
      github_id    INTEGER PRIMARY KEY,
      login        TEXT NOT NULL,
@@ -1302,6 +1305,38 @@ export const PRUNE_BATCH_ROWS = 2000;
 
 /** What the sign-up GitHub activity check's contribution lookup found (app.ts). */
 export type GithubCheckOutcome = "contributions" | "none" | "error";
+
+/** A team row as stored (team-plans.ts TEAM_SCHEMA). */
+interface TeamRowRaw {
+  id: string;
+  owner: number;
+  tier: string;
+  seats: number;
+  created_at: number;
+  created_by: number;
+  updated_at: number;
+}
+
+/** A team seat as stored (team-plans.ts TEAM_SCHEMA). */
+interface TeamMemberRowRaw {
+  team_id: string;
+  account: number;
+  seat: number;
+  role: string;
+  added_at: number;
+  removed_at: number | null;
+}
+
+/** A stored team row as the camelCase TeamRow (ENG-189). */
+function teamRow(row: TeamRowRaw): TeamRow {
+  // The tier is validated on the way in (team-admin.ts); a row that names no tier reads as Team.
+  return { id: row.id, owner: row.owner, tier: isTeamTier(row.tier) ? row.tier : "team", seats: row.seats, createdAt: row.created_at, createdBy: row.created_by, updatedAt: row.updated_at };
+}
+
+/** A stored team seat as the camelCase TeamMemberRow (ENG-189). */
+function teamMemberRow(row: TeamMemberRowRaw): TeamMemberRow {
+  return { teamId: row.team_id, account: row.account, seat: row.seat, role: row.role === "owner" ? "owner" : "member", addedAt: row.added_at, removedAt: row.removed_at };
+}
 
 export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
@@ -6293,6 +6328,131 @@ export class DirectoryObject extends DurableObject {
       },
       events: { byType, recent },
     };
+  }
+
+  // ─── Team plans (ENG-189): teams and their seats ───────────────────────────
+
+  /** The team and its open members (removed_at IS NULL), seat order. */
+  async team(id: string): Promise<{ team: TeamRow; members: TeamMemberRow[] } | undefined> {
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", id).toArray()[0];
+    if (!row) return undefined;
+    const members = sql
+      .exec<TeamMemberRowRaw>("SELECT team_id, account, seat, role, added_at, removed_at FROM team_members WHERE team_id = ? AND removed_at IS NULL ORDER BY seat", id)
+      .toArray()
+      .map(teamMemberRow);
+    return { team: teamRow(row), members };
+  }
+
+  /** Every team, newest first, with its open-member count. */
+  async teams(): Promise<Array<TeamRow & { members: number }>> {
+    return this.ctx.storage.sql
+      .exec<TeamRowRaw & { members: number }>(
+        `SELECT t.id, t.owner, t.tier, t.seats, t.created_at, t.created_by, t.updated_at,
+                (SELECT COUNT(*) FROM team_members m WHERE m.team_id = t.id AND m.removed_at IS NULL) AS members
+           FROM teams t ORDER BY t.created_at DESC, t.id DESC`,
+      )
+      .toArray()
+      .map((row) => ({ ...teamRow(row), members: row.members }));
+  }
+
+  /** The team an account is on now (open membership), if any. */
+  async teamOf(account: number): Promise<TeamRow | undefined> {
+    const row = this.ctx.storage.sql
+      .exec<TeamRowRaw>(
+        `SELECT t.id, t.owner, t.tier, t.seats, t.created_at, t.created_by, t.updated_at
+           FROM teams t JOIN team_members m ON m.team_id = t.id
+          WHERE m.account = ? AND m.removed_at IS NULL LIMIT 1`,
+        account,
+      )
+      .toArray()[0];
+    return row ? teamRow(row) : undefined;
+  }
+
+  /** Creates a team with its owner on seat 1 (ENG-189); an account already on a team is refused. */
+  async createTeam(input: { owner: number; tier: TeamTier; seats: number; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow } | { ok: false; reason: "already_in_team" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const open = sql.exec<{ account: number }>("SELECT account FROM team_members WHERE account = ? AND removed_at IS NULL LIMIT 1", input.owner).toArray()[0];
+      if (open) return { ok: false as const, reason: "already_in_team" as const };
+      const id = crypto.randomUUID();
+      sql.exec("INSERT INTO teams (id, owner, tier, seats, created_at, created_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, input.owner, input.tier, input.seats, input.now, input.actor.githubId, input.now);
+      sql.exec("INSERT INTO team_members (team_id, account, seat, role, added_at, removed_at) VALUES (?, ?, 1, 'owner', ?, NULL)", id, input.owner, input.now);
+      this.#log(`team:${id}`, null, { owner: input.owner, tier: input.tier, seats: input.seats }, input.actor);
+      return { ok: true as const, team: { id, owner: input.owner, tier: input.tier, seats: input.seats, createdAt: input.now, createdBy: input.actor.githubId, updatedAt: input.now } };
+    });
+  }
+
+  /**
+   * Puts an account on a team's lowest free seat (ENG-189). An account with an open membership
+   * anywhere is refused (the partial unique index would refuse it too); a removed member of this
+   * team reuses their row.
+   */
+  async addTeamMember(input: { teamId: string; account: number; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow; member: TeamMemberRow } | { ok: false; reason: "no_such_team" | "no_free_seat" | "already_in_team" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      const open = sql.exec<{ team_id: string }>("SELECT team_id FROM team_members WHERE account = ? AND removed_at IS NULL LIMIT 1", input.account).toArray()[0];
+      if (open) return { ok: false as const, reason: "already_in_team" as const };
+      const taken = new Set(sql.exec<{ seat: number }>("SELECT seat FROM team_members WHERE team_id = ? AND removed_at IS NULL", input.teamId).toArray().map((row) => row.seat));
+      let seat: number | undefined;
+      for (let n = 1; n <= team.seats; n++) {
+        if (!taken.has(n)) {
+          seat = n;
+          break;
+        }
+      }
+      if (seat === undefined) return { ok: false as const, reason: "no_free_seat" as const };
+      const previous = sql.exec<{ account: number }>("SELECT account FROM team_members WHERE team_id = ? AND account = ?", input.teamId, input.account).toArray()[0];
+      if (previous) sql.exec("UPDATE team_members SET seat = ?, role = 'member', added_at = ?, removed_at = NULL WHERE team_id = ? AND account = ?", seat, input.now, input.teamId, input.account);
+      else sql.exec("INSERT INTO team_members (team_id, account, seat, role, added_at, removed_at) VALUES (?, ?, ?, 'member', ?, NULL)", input.teamId, input.account, seat, input.now);
+      sql.exec("UPDATE teams SET updated_at = ? WHERE id = ?", input.now, input.teamId);
+      this.#log(`team_member:${input.teamId}:${input.account}`, null, { seat, role: "member" }, input.actor);
+      return { ok: true as const, team: { ...teamRow(team), updatedAt: input.now }, member: { teamId: input.teamId, account: input.account, seat, role: "member" as const, addedAt: input.now, removedAt: null } };
+    });
+  }
+
+  /** Ends an account's seat now (ENG-189); the owner's row cannot be removed. */
+  async removeTeamMember(input: { teamId: string; account: number; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow; member: TeamMemberRow } | { ok: false; reason: "no_such_team" | "not_on_team" | "is_owner" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      const member = sql.exec<TeamMemberRowRaw>("SELECT team_id, account, seat, role, added_at, removed_at FROM team_members WHERE team_id = ? AND account = ? AND removed_at IS NULL", input.teamId, input.account).toArray()[0];
+      if (!member) return { ok: false as const, reason: "not_on_team" as const };
+      if (member.role === "owner" || team.owner === input.account) return { ok: false as const, reason: "is_owner" as const };
+      sql.exec("UPDATE team_members SET removed_at = ? WHERE team_id = ? AND account = ?", input.now, input.teamId, input.account);
+      sql.exec("UPDATE teams SET updated_at = ? WHERE id = ?", input.now, input.teamId);
+      this.#log(`team_member:${input.teamId}:${input.account}`, { seat: member.seat, role: member.role }, { removed: true }, input.actor);
+      return { ok: true as const, team: { ...teamRow(team), updatedAt: input.now }, member: { ...teamMemberRow(member), removedAt: input.now } };
+    });
+  }
+
+  /** Sets a team's seat count (ENG-189); the open members must fit. */
+  async setTeamSeats(input: { teamId: string; seats: number; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow } | { ok: false; reason: "no_such_team" | "seats_below_members" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      const open = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM team_members WHERE team_id = ? AND removed_at IS NULL", input.teamId).toArray()[0]?.n ?? 0;
+      if (input.seats < open) return { ok: false as const, reason: "seats_below_members" as const };
+      sql.exec("UPDATE teams SET seats = ?, updated_at = ? WHERE id = ?", input.seats, input.now, input.teamId);
+      this.#log(`team:${input.teamId}`, { seats: team.seats }, { seats: input.seats }, input.actor);
+      return { ok: true as const, team: { ...teamRow(team), seats: input.seats, updatedAt: input.now } };
+    });
+  }
+
+  /** Sets a team's tier (ENG-189); the accounts' seats are moved by the caller. */
+  async setTeamTier(input: { teamId: string; tier: TeamTier; actor: { githubId: number; login: string; now: number }; now: number }): Promise<{ ok: true; team: TeamRow } | { ok: false; reason: "no_such_team" }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const team = sql.exec<TeamRowRaw>("SELECT id, owner, tier, seats, created_at, created_by, updated_at FROM teams WHERE id = ?", input.teamId).toArray()[0];
+      if (!team) return { ok: false as const, reason: "no_such_team" as const };
+      sql.exec("UPDATE teams SET tier = ?, updated_at = ? WHERE id = ?", input.tier, input.now, input.teamId);
+      this.#log(`team:${input.teamId}`, { tier: team.tier }, { tier: input.tier }, input.actor);
+      return { ok: true as const, team: { ...teamRow(team), tier: input.tier, updatedAt: input.now } };
+    });
   }
 }
 

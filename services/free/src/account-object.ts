@@ -41,7 +41,7 @@ import {
   type TrialKind,
   type TrialMeter,
 } from "./trials.js";
-import { budgetRate, isPaidPlan, PLAN_CACHED_SHARE, type PlanExtra, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { budgetRate, isPaidPlan, isTeamTier, PLAN_CACHED_SHARE, type PlanExtra, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
 import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 
@@ -311,6 +311,8 @@ export interface PlanState {
    * allowance an upgrade within the billing period unlocked for the rest of the week.
    */
   extra?: PlanExtra;
+  /** The active team seat (ENG-189): the team, its tier and when the seat ends (undefined: no end while it holds). */
+  team?: { id: string; tier: TeamTier; until: number | null };
 }
 
 export type ReserveResult =
@@ -822,7 +824,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const sql = this.ctx.storage.sql;
     this.#current(now);
     const paying = this.#row() !== undefined && this.#plan(now) === "pro";
-    const tier = tierOf(paying, (await this.paidPlan(now)) ?? readMeta(sql, META.tier));
+    // A team seat (ENG-189) is set by hand, not by billing: while it holds, its tier is the plan.
+    const team = this.#teamSeat(now);
+    const tier = team !== undefined ? team.tier : tierOf(paying, (await this.paidPlan(now)) ?? readMeta(sql, META.tier));
     let paidSince: number | null = null;
     if (paying) {
       const stored = Number(readMeta(sql, META.paidSince));
@@ -835,7 +839,32 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const counted: Record<string, number> = {};
     for (const model of models) counted[model] = countedThisWeek(sql, model, now);
     const extra = config !== undefined && tier !== "none" ? planExtraFor(readPlanExtra(sql, now), tier, config) : undefined;
-    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now), ...(extra ? { extra } : {}) };
+    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now), ...(extra ? { extra } : {}), ...(team ? { team } : {}) };
+  }
+
+  /** Whether this account number has ever signed in (an empty object is not an account). */
+  async exists(): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM account LIMIT 1").toArray().length > 0;
+  }
+
+  /**
+   * The account's active team seat (ENG-189), or undefined: meta `team_tier` when it names a team
+   * tier. A `team_until` at or before `now` ends the seat (its meta is cleared) and the account
+   * falls back to its own plan. The id is "" when the seat has none.
+   */
+  #teamSeat(now: number): { id: string; tier: TeamTier; until: number | null } | undefined {
+    const sql = this.ctx.storage.sql;
+    const stored = readMeta(sql, META.teamTier);
+    if (!isTeamTier(stored)) return undefined;
+    const untilRaw = readMeta(sql, META.teamUntil);
+    const until = untilRaw !== undefined && Number.isSafeInteger(Number(untilRaw)) ? Number(untilRaw) : null;
+    if (until !== null && now >= until) {
+      writeMeta(sql, META.teamId, undefined);
+      writeMeta(sql, META.teamTier, undefined);
+      writeMeta(sql, META.teamUntil, undefined);
+      return undefined;
+    }
+    return { id: readMeta(sql, META.teamId) ?? "", tier: stored, until };
   }
 
   /**
@@ -889,9 +918,34 @@ export class AccountObject extends DurableObject<AccountEnv> {
 
   /** Puts the account on dl.new's Free plan (free-plan.ts); true when this call did. */
   async startFreePlan(now: number): Promise<boolean> {
+    return this.#startFreePlan(now);
+  }
+
+  /** The Free plan's one write, shared by startFreePlan and endTeamSeat (ENG-189). */
+  #startFreePlan(now: number): boolean {
     if (this.#onFreePlan()) return false;
     writeMeta(this.ctx.storage.sql, META.freePlan, String(now));
     return true;
+  }
+
+  /**
+   * Puts this account on a team tier (ENG-189, admin manual set-up): its own meters now enforce
+   * the team's per-seat limits. Clears any end date, so the seat holds until it is ended.
+   */
+  async setTeamSeat(input: { teamId: string; tier: TeamTier }): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    writeMeta(sql, META.teamId, input.teamId);
+    writeMeta(sql, META.teamTier, input.tier);
+    writeMeta(sql, META.teamUntil, undefined);
+  }
+
+  /**
+   * Ends the seat at `until` (the next weekly reset): the tier holds until then, then the account
+   * is on dl.new's Free plan (ENG-189). The Free plan's start is written now, as startFreePlan does.
+   */
+  async endTeamSeat(input: { now: number; until: number }): Promise<void> {
+    writeMeta(this.ctx.storage.sql, META.teamUntil, String(input.until));
+    this.#startFreePlan(input.now);
   }
 
   /** Whether the account is on the Free plan (whatever the switch says; chat checks the switch). */
