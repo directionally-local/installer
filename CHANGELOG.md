@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.76.0](https://github.com/directionally-local/installer/compare/v0.75.0...v0.76.0) (2026-12-08)
+
+
+### Features
+
+* **free:** canary a new first-choice share, retry empty answers, auto-pause a failing upstream (ENG-385) ([#696](https://github.com/directionally-local/installer/issues/696)) ([f06a8df](https://github.com/directionally-local/installer/commit/f06a8dfd16d0bbc3c2330d0629374b0a89e083c4))
+
+
+### Bug Fixes
+
+* **free:** bill missing-usage requests a fully fresh prompt (ENG-412) ([#693](https://github.com/directionally-local/installer/issues/693)) ([840413e](https://github.com/directionally-local/installer/commit/840413ecd058f08c29eedb8a12ec67ca3e51a570))
+* **free:** bill what a degenerate-cut stream delivered (ENG-411) ([#695](https://github.com/directionally-local/installer/issues/695)) ([9aa943a](https://github.com/directionally-local/installer/commit/9aa943a89a817113aa0eb305439bbac583b85252))
+
 ## [0.75.0](https://github.com/directionally-local/installer/compare/v0.74.0...v0.75.0) (2026-12-08)
 
 
