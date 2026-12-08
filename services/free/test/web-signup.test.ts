@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, authorize, createService, errorCode, finishGitHub, NOW, submitDetails, type GitHubUserFixture, type Service } from "./harness.js";
+import { ADMIN_ID, authorize, consentTicket, createService, errorCode, finishGitHub, ghCallbackQuery, NOW, submitDetails, type GitHubUserFixture, type Service } from "./harness.js";
 import { CAMPAIGN_KEYS_PER_DAY, campaignTotals, funnelTotals, parseCampaign, webFunnelCsv } from "../src/web-signup.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -69,6 +69,27 @@ describe("web sign-in", () => {
     // Another page's state can't use it, and it works once.
     assert.equal((await service.request("POST", "/web/session", { body: { code, state: "someone-elses-state-000" }, headers: fromPage() })).status, 400);
     assert.equal((await service.request("POST", "/web/session", { body: { code, state: STATE }, headers: fromPage() })).status, 400);
+  });
+
+  it("ENG-410: finishes a web sign-in without the terminal consent step", async () => {
+    const service = await createService(OPEN);
+    const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}`);
+    assert.equal(start.status, 302);
+    const location = new URL(start.headers.get("location")!);
+    const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
+    // The callback, raw (not through finishGitHub, whose auto-approve could hide a consent page).
+    const callback = await service.request("GET", `/device/callback?${ghCallbackQuery({ id: 519, login: "noconsent" }, location.searchParams.get("state")!)}`, { headers: { cookie } });
+    const page = await callback.text();
+    // The page started this sign-in itself: no terminal to approve, so no consent.
+    assert.equal(consentTicket(page), undefined, "a web sign-in never shows the terminal consent page");
+    assert.doesNotMatch(page, /\/device\/consent/);
+    assert.match(page, /action="\/device\/details"/, "it goes straight to the details step");
+    // The details step still finishes with the page's one-time hand-off code.
+    const ticket = /name="ticket" value="([^"]+)"/.exec(page)![1]!;
+    const done = await service.request("POST", "/device/details", { form: { ticket, email: "web.no-consent@example.com" } });
+    assert.equal(done.status, 303);
+    assert.match(done.headers.get("location")!, /#signin=/);
+    assert.equal((await service.directory().getPerson(519)).email, "web.no-consent@example.com");
   });
 
   it("exchanges the code once for a web session", async () => {

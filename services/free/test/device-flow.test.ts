@@ -439,4 +439,25 @@ describe("Free plan from the terminal (ENG-152)", () => {
     const token = await service.request("POST", "/v1/device/token", { body: { device_code: flow.deviceCode } });
     assert.notEqual(token.status, 200);
   });
+
+  it("ENG-410: with no verified GitHub email, the details step follows consent instead of an admission", async () => {
+    const service = await createService({ ...FREE_VARS, FREE_PLAN_DEVICE_SIGN_IN: "true" });
+    service.clock.now = Date.UTC(2026, 10, 26, 9);
+    const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string; device_code: string };
+    const { state, cookie } = await authorize(service.request, issued.user_code);
+    // A Free-eligible new account whose /user/emails reports no verified email: there is no
+    // inbox to put on the account, so it must take the details step, not be admitted silently.
+    const user = { id: 8104, login: "noemail", email: null, createdAt: "2026-05-01T00:00:00Z" };
+    const callback = await service.request("GET", `/device/callback?code=${encodeURIComponent(JSON.stringify(user))}&state=${state}`, { headers: { cookie } });
+    const page = await callback.text();
+    assert.ok(consentTicket(page), "the terminal still consents first");
+    const approved = await approveTerminal(service.request, page, "approve", cookie);
+    assert.match(approved.page, /action="\/device\/details"/, "the details step, not an admission");
+    assert.equal(await service.directory().getPerson(8104), undefined, "no account before an email is given");
+    assert.equal(await errorCode(await service.request("POST", "/v1/device/token", { body: { device_code: issued.device_code } })), "authorization_pending");
+    // The details form's own email finishes the sign-in.
+    const details = await submitDetails(service.request, approved.page, { email: "noemail.free@example.com" });
+    assert.match(details.page, /signed in/);
+    assert.equal((await service.directory().getPerson(8104)).email, "noemail.free@example.com");
+  });
 });

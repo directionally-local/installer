@@ -2426,8 +2426,11 @@ async function deviceCallback(c: Ctx): Promise<Response> {
   const { config: signInConfig } = await runtime(c);
   const freePlan = person === undefined && signInConfig.freePlanDeviceSignIn && freePlanOn(signInConfig) && !c.config.adminGithubIds.has(user.id);
   // The free-plan branch reads the email first; the details branch then applies after consent.
+  // `githubPrimaryEmail` is undefined when GitHub has no verified email, so `!freeEmail` must
+  // send that case to the details step: otherwise `context.detailsEmail` stays undefined and
+  // finishDeviceSignIn admits the account with no contact email and no email validation.
   const freeEmail = freePlan ? await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS) : null;
-  const details = freeEmail === null && person?.status !== "blocked" && (!person?.email || effectiveLevel(person, level) !== "full");
+  const details = !freeEmail && person?.status !== "blocked" && (!person?.email || effectiveLevel(person, level) !== "full");
   const context: SignInContext = { level };
   if (freeEmail) context.freePlan = { mail: freeEmail };
   if (details) {
@@ -2435,6 +2438,11 @@ async function deviceCallback(c: Ctx): Promise<Response> {
     context.detailsEmail = email ?? null;
     context.updates = person?.email_updates === 1;
   }
+  // A code /web/signin issued finished its sign-in here before ENG-410: the page started this
+  // round trip itself, so it goes straight through the steps above (free plan / details /
+  // invite / admission) with no terminal to confirm and no consent page. Only a
+  // terminal-issued code waits for the browser-bound consent below.
+  if (await auth(c).isWebSignIn(claimed.deviceRef)) return finishDeviceSignIn(c, claimed, identity, context);
   const ticket = await auth(c).issueConsent(claimed.deviceRef, browser, identity, JSON.stringify(context), c.now(), DEVICE_CONFIRM_TTL_MS);
   return consentPage(ticket, identity.login, claimed.userCode, claimed.clientDeviceId);
 }
