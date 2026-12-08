@@ -94,6 +94,8 @@ export function planUsageView(input: {
   meters: MeterSnapshot;
   config: Config;
   bonus: { granted: boolean; fullyClaimed: boolean };
+  /** The DeepSeek top-up packs still spendable (ENG-366), from AccountObject.packsActive. */
+  packs?: ReadonlyArray<{ tokens: number; used: number; left: number; expiresAt: number }>;
   now: number;
 }) {
   const { state, meters, config, now } = input;
@@ -173,6 +175,16 @@ export function planUsageView(input: {
     },
     days: meters.days.map((day) => ({ date: isoDay(day.day), counted: day.counted, real: day.real, byModel: day.byModel })),
     tools: meters.tools,
+    /**
+     * The DeepSeek top-up packs still spendable (ENG-366): each one's left in real tokens at the
+     * plan mix (what a person reads) and counted (what is enforced), and when it expires. Oldest
+     * expiry first, the order they are drawn in.
+     */
+    packs: (input.packs ?? []).map((pack) => ({
+      remainingCountedTokens: pack.left,
+      remainingRealTokens: Math.round(pack.left / countedFactor(config.cachedTokenWeight)),
+      expiresAt: new Date(pack.expiresAt).toISOString(),
+    })),
     bonus,
   };
 }

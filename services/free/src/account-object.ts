@@ -604,8 +604,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
    * flight hold. 0 when there is none (an admin's grant is a top-up too). One SELECT pair, for the
    * Free plan's limits to let a granted account through without a full allowance.
    */
-  async grantTokensLeft(now: number): Promise<number> {
-    return this.#topupRoom(DEEPSEEK_MODEL, now);
+  async grantTokensLeft(now: number, options: { packs?: boolean } = {}): Promise<number> {
+    return this.#topupRoom(DEEPSEEK_MODEL, now, options.packs !== false);
   }
 
   /**
@@ -1395,6 +1395,15 @@ export class AccountObject extends DurableObject<AccountEnv> {
   }
 
   /**
+   * Adds a DeepSeek top-up pack's tokens once per Checkout Session (ENG-366): a token top-up
+   * scoped to DeepSeek, id `pack:<session>`, so a retried or replayed webhook grants nothing new
+   * and answers with what was granted the first time. Each session is its own row, so packs stack.
+   */
+  async buyPack(input: { sessionId: string; tokens: number; createdAt: number; expiresAt: number }): Promise<{ created: boolean; tokens: number; used: number; expiresAt: number }> {
+    return this.grantTopup({ id: `pack:${input.sessionId}`, tokens: input.tokens, createdAt: input.createdAt, expiresAt: input.expiresAt, model: DEEPSEEK_MODEL });
+  }
+
+  /**
    * Removes one admin token grant by its full id (`grant:` + the id the grant route was given),
    * the admin's undo for a mistaken grant (ENG-141). Grants only: the id must start with `grant:`,
    * and the row must be one the grant route made (no dollars, tokens to spend), so a paid dollar
@@ -1429,6 +1438,17 @@ export class AccountObject extends DurableObject<AccountEnv> {
     );
   }
 
+  /** The DeepSeek top-up packs still spendable at `now` (ENG-366): each with its counted left and expiry, oldest first. */
+  async packsActive(now: number): Promise<Array<{ id: string; tokens: number; used: number; left: number; createdAt: number; expiresAt: number }>> {
+    return this.ctx.storage.sql
+      .exec<{ id: string; tokens: number; used: number; created_at: number; expires_at: number }>(
+        "SELECT id, tokens, used, created_at, expires_at FROM topups WHERE id LIKE 'pack:%' AND tokens > 0 AND expires_at > ? AND used < tokens ORDER BY expires_at, id",
+        now,
+      )
+      .toArray()
+      .map((row) => ({ id: row.id, tokens: row.tokens, used: row.used, left: Math.max(0, row.tokens - row.used), createdAt: row.created_at, expiresAt: row.expires_at }));
+  }
+
   /** The token top-ups (and grants) with tokens left, for the admin's view of one person. */
   async tokenGrants(now: number): Promise<Array<{ id: string; model: string | null; tokens: number; used: number; left: number; createdAt: number; expiresAt: number }>> {
     return this.ctx.storage.sql
@@ -1445,12 +1465,15 @@ export class AccountObject extends DurableObject<AccountEnv> {
    * that model, in-flight holds taken off. `model` null: just the old unscoped top-ups, for a
    * family whose budget is zero (off), which a grant never serves (ENG-52).
    */
-  #topupRoom(model: string | null, now: number): number {
+  #topupRoom(model: string | null, now: number, includePacks = true): number {
     const sql = this.ctx.storage.sql;
+    // DeepSeek top-up packs (ENG-366) are DeepSeek requests' only: `includePacks` false leaves
+    // them out, so a Kimi refusal is never served on DeepSeek from a pack (they are not grants).
+    const packFilter = includePacks ? "" : " AND id NOT LIKE 'pack:%'";
     const left = (
       model === null
-        ? sql.exec<{ left: number | null }>("SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND model IS NULL AND expires_at > ? AND used < tokens", now)
-        : sql.exec<{ left: number | null }>("SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND (model IS NULL OR model = ?) AND expires_at > ? AND used < tokens", model, now)
+        ? sql.exec<{ left: number | null }>(`SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND model IS NULL${packFilter} AND expires_at > ? AND used < tokens`, now)
+        : sql.exec<{ left: number | null }>(`SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND (model IS NULL OR model = ?)${packFilter} AND expires_at > ? AND used < tokens`, model, now)
     ).toArray()[0]?.left ?? 0;
     const reserved = (
       model === null
