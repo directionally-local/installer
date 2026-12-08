@@ -72,6 +72,20 @@ export const METER_SCHEMA = [
      key        TEXT NOT NULL,
      PRIMARY KEY (week_start, key)
    ) WITHOUT ROWID`,
+  // ENG-317: the week's real provider cost, every model and Kimi together, against the plan's ceiling.
+  `CREATE TABLE IF NOT EXISTS credit_usage (
+     week_start INTEGER PRIMARY KEY,
+     usd        REAL NOT NULL DEFAULT 0
+   )`,
+  // ENG-317: what the cost guard did this week, per plan: would-stops (observe) and stops (enforce).
+  `CREATE TABLE IF NOT EXISTS cost_guard (
+     week_start INTEGER NOT NULL,
+     plan       TEXT NOT NULL,
+     would_stop INTEGER NOT NULL DEFAULT 0,
+     stops      INTEGER NOT NULL DEFAULT 0,
+     last_at    INTEGER,
+     PRIMARY KEY (week_start, plan)
+   ) WITHOUT ROWID`,
 ];
 
 /** One settled request, as the meters record it. */
@@ -166,6 +180,8 @@ export function pruneMeters(sql: MeterSql, now: number): void {
   sql.exec("DELETE FROM bonus_usage WHERE week_start < ?", weekCutoff);
   // The week's pro-rata upgrade extra (ENG-416) is week-scoped too: old weeks are dropped.
   sql.exec("DELETE FROM plan_extra WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM credit_usage WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM cost_guard WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM plan_notices WHERE week_start < ?", weekStart(now));
 }
 
@@ -222,6 +238,43 @@ export function backfillBudgetUsage(sql: MeterSql): void {
 /** The bonus dollars spent this week. */
 export function bonusUsdThisWeek(sql: MeterSql, now: number): number {
   return sql.exec<{ usd: number }>("SELECT usd FROM bonus_usage WHERE week_start = ?", weekStart(now)).toArray()[0]?.usd ?? 0;
+}
+
+// ─── The weekly real-cost guard (ENG-317) ────────────────────────────────────
+
+/** Adds `usd` to this week's real provider cost, every model and Kimi together (ENG-317). */
+export function addCreditCost(sql: MeterSql, now: number, usd: number): void {
+  if (!(usd > 0)) return;
+  sql.exec("INSERT INTO credit_usage (week_start, usd) VALUES (?, ?) ON CONFLICT (week_start) DO UPDATE SET usd = usd + excluded.usd", weekStart(now), usd);
+}
+
+/** This week's real provider cost, every model and Kimi together (ENG-317). */
+export function creditCostThisWeek(sql: MeterSql, now: number): number {
+  return sql.exec<{ usd: number }>("SELECT usd FROM credit_usage WHERE week_start = ?", weekStart(now)).toArray()[0]?.usd ?? 0;
+}
+
+/**
+ * Records one cost-guard decision (ENG-317): `refused` true is a real stop (enforce), false a
+ * would-stop (observe). The week's counts are what the admin views read.
+ */
+export function recordCostGuard(sql: MeterSql, now: number, plan: string, refused: boolean): void {
+  sql.exec(
+    `INSERT INTO cost_guard (week_start, plan, would_stop, stops, last_at) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (week_start, plan) DO UPDATE SET would_stop = would_stop + excluded.would_stop, stops = stops + excluded.stops, last_at = excluded.last_at`,
+    weekStart(now),
+    plan,
+    refused ? 0 : 1,
+    refused ? 1 : 0,
+    now,
+  );
+}
+
+/** This week's cost-guard counts, per plan (ENG-317). */
+export function costGuardCounts(sql: MeterSql, now: number): Array<{ weekStart: number; plan: string; wouldStop: number; stops: number; lastAt: number | null }> {
+  return sql
+    .exec<{ week_start: number; plan: string; would_stop: number; stops: number; last_at: number | null }>("SELECT week_start, plan, would_stop, stops, last_at FROM cost_guard WHERE week_start = ? ORDER BY plan", weekStart(now))
+    .toArray()
+    .map((row) => ({ weekStart: row.week_start, plan: row.plan, wouldStop: row.would_stop, stops: row.stops, lastAt: row.last_at }));
 }
 
 /**

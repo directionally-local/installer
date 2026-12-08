@@ -6,16 +6,17 @@
  */
 
 import type { PlanState, ReserveMeter } from "./account-object.js";
+import type { CostGuardMode } from "./config.js";
 import { BONUS_MODEL, BONUS_NAME, bonusBlock, bonusRefusalMessage, measuredRunRate, type BonusProjectionInput, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
 import { budgetRefusal, decide, fallbackNotice, limitRefusal, meterFor, timeLeft, warningFor, type ModelMeter, type PlanDecisionConfig } from "./plan-limits.js";
-import { PLAN_MODEL_KEYS, displayName, planBudget, planBudgetMeter, planBudgetUsed, type PaidPlan } from "./plans.js";
+import { PLAN_MODEL_KEYS, displayName, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, type PaidPlan } from "./plans.js";
 import { weekEnd } from "./week.js";
 
 /** The models a paid plan's meters are read for on every request. */
 export const PLAN_METER_MODELS: readonly string[] = Object.values(PLAN_MODEL_KEYS);
 
-export type PlanRouteConfig = PlanDecisionConfig & Gpt6BonusSettingsConfig & { gpt6PresendGuard: string; openaiCreditUsd: number };
+export type PlanRouteConfig = PlanDecisionConfig & Gpt6BonusSettingsConfig & { gpt6PresendGuard: string; openaiCreditUsd: number; planCostGuard: CostGuardMode };
 
 export interface PlanServe {
   kind: "serve";
@@ -54,9 +55,9 @@ export function bonusProjection(config: PlanRouteConfig, gate: { openaiCreditUse
   };
 }
 
-/** The reservation meter for a plan meter. */
-export function tokenMeter(view: ModelMeter, cachedTokenWeight: number, budget?: ReserveMeter["budget"]): ReserveMeter {
-  return { kind: "tokens", model: view.model, limit: view.limit, cachedTokenWeight, ...(budget ? { budget } : {}) };
+/** The reservation meter for a plan meter, with the plan's shared budget and real-cost guard (ENG-317). */
+export function tokenMeter(view: ModelMeter, cachedTokenWeight: number, budget?: ReserveMeter["budget"], cost?: ReserveMeter["cost"]): ReserveMeter {
+  return { kind: "tokens", model: view.model, limit: view.limit, cachedTokenWeight, ...(budget ? { budget } : {}), ...(cost ? { cost } : {}) };
 }
 
 export async function planRoute(input: {
@@ -93,7 +94,7 @@ export async function planRoute(input: {
     if (state.bonusUsd >= config.gpt6BonusWeeklyUsd) {
       const deepseek = meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config, state.extra);
       if (state.fallback && input.deepseekAvailable && deepseek && deepseek.counted < deepseek.limit) {
-        return { kind: "serve", model: DEEPSEEK_MODEL, meter: tokenMeter(deepseek, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)), view: deepseek, notices: [fallbackNotice(BONUS_NAME, deepseek.name)], fellBack: true, bonus: false };
+        return { kind: "serve", model: DEEPSEEK_MODEL, meter: tokenMeter(deepseek, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra), planCostCeiling(plan, config)), view: deepseek, notices: [fallbackNotice(BONUS_NAME, deepseek.name)], fellBack: true, bonus: false };
       }
       return gptRefusal("bonus_used_up", bonusRefusalMessage("used_up", timeLeft(now, weekEnd(now))));
     }
@@ -113,7 +114,7 @@ export async function planRoute(input: {
   return {
     kind: "serve",
     model: decision.model,
-    meter: tokenMeter(decision.meter, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)),
+    meter: tokenMeter(decision.meter, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra), planCostCeiling(plan, config)),
     view: decision.meter,
     notices: decision.fallbackNotice ? [decision.fallbackNotice] : [],
     fellBack: decision.fellBack,
@@ -133,7 +134,7 @@ export function afterMeterFull(input: { plan: PaidPlan; state: PlanState; served
   const counted = { ...state.counted, [served.model]: Number.MAX_SAFE_INTEGER };
   if (served.model !== DEEPSEEK_MODEL) {
     const decision = decide({ plan, requested: served.model, counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, now });
-    if (decision.kind === "serve") return { kind: "serve", model: decision.model, meter: tokenMeter(decision.meter, config.cachedTokenWeight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)), view: decision.meter, notices: decision.fallbackNotice ? [decision.fallbackNotice] : [], fellBack: true, bonus: false };
+    if (decision.kind === "serve") return { kind: "serve", model: decision.model, meter: tokenMeter(decision.meter, config.cachedTokenWeight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra), planCostCeiling(plan, config)), view: decision.meter, notices: decision.fallbackNotice ? [decision.fallbackNotice] : [], fellBack: true, bonus: false };
     return decision;
   }
   const view = served.view ?? meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config, state.extra)!;

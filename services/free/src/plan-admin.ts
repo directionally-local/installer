@@ -14,7 +14,7 @@ import { account, directory, modelAvailable, type Ctx, type Runtime } from "./ap
 import type { FreeConfig } from "./config.js";
 import { apiError, json } from "./errors.js";
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planLimits, type PaidPlan } from "./plans.js";
+import { countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, planLimits, type PaidPlan } from "./plans.js";
 import { PLAN_METER_MODELS, planRoute, tokenMeter } from "./plan-route.js";
 
 export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConfig, gate: Runtime, now: number): Promise<Response> {
@@ -37,6 +37,9 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
     ? null
     : await planRoute({ plan, state, requested: deepseek, agent: undefined, config, deepseekAvailable: modelAvailable(deepseek, config, gate), gate, grantBonus: (projection) => directory(c).gpt6BonusGrant(githubId, projection), now });
   const limit = plan === null ? undefined : planLimits(plan, config, state.extra).find((entry) => entry.model === DEEPSEEK_MODEL);
+  const ceiling = plan === null ? undefined : planCostCeiling(plan, config);
+  const guard = plan === null ? [] : await accountObject.costGuard(now);
+  const mine = guard.find((row) => row.plan === plan);
   const reservation = limit === undefined
     ? null
     : {
@@ -44,8 +47,13 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
         countedUsed: counted[DEEPSEEK_MODEL] ?? 0,
         countedLimit: limit.countedTokens,
         usedShare: limit.countedTokens > 0 ? Math.min(1, (counted[DEEPSEEK_MODEL] ?? 0) / limit.countedTokens) : null,
-        // The meter the request path hands the reservation, budget included (or not).
-        meter: tokenMeter({ model: limit.model, name: limit.name, counted: counted[DEEPSEEK_MODEL] ?? 0, limit: limit.countedTokens, realLimit: limit.realTokens }, config.cachedTokenWeight, budgetOn ? planBudgetMeter(plan!, config, state.extra) : undefined),
+        // The meter the request path hands the reservation, budget and cost guard included (or not).
+        meter: tokenMeter(
+          { model: limit.model, name: limit.name, counted: counted[DEEPSEEK_MODEL] ?? 0, limit: limit.countedTokens, realLimit: limit.realTokens },
+          config.cachedTokenWeight,
+          budgetOn ? planBudgetMeter(plan!, config, state.extra) : undefined,
+          planCostCeiling(plan!, config),
+        ),
       };
   return json({
     githubId,
@@ -53,6 +61,16 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
     plan,
     stackedUntil: stacked ? new Date(until).toISOString() : null,
     budgetOn,
+    // ENG-317: the plan's weekly real-cost guard: its fixed ceiling, this week's real cost and
+    // what the guard did (observe's would-stops, enforce's stops).
+    cost: {
+      guardMode: config.planCostGuard,
+      ceilingUsdPerWeek: ceiling?.ceilingUsd ?? null,
+      usedUsd: state.creditUsedUsd,
+      usedShare: ceiling && ceiling.ceilingUsd > 0 ? Math.min(1, state.creditUsedUsd / ceiling.ceilingUsd) : null,
+      wouldStops: mine?.wouldStop ?? 0,
+      stops: mine?.stops ?? 0,
+    },
     budget: budget && {
       countedUsed: budgetUsed,
       countedLimit: budget.countedUnits,

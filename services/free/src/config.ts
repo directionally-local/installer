@@ -10,7 +10,7 @@ import { DEFAULT_WEB_API_URL, DEFAULT_WEB_SIGNUP_URL } from "./web-signup.js";
 import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
 import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type DataCollection, type Quantization } from "./routing.js";
 
-import { PLAN_DEFAULTS, PLAN_SETTING_ENV, type PlanSettingsConfig } from "./plans.js";
+import { PLAN_COST_DEFAULTS, PLAN_DEFAULTS, PLAN_SETTING_ENV, type PlanCostKey, type PlanSettingsConfig } from "./plans.js";
 import { GPT6_BONUS_DEFAULTS, type Gpt6BonusSettingsConfig } from "./gpt6-bonus.js";
 import { FREE_ENDS_AT } from "./plan-limits.js";
 import { PROMO_DEFAULTS, REFUND_WINDOW_HOURS, type PromoSettingsConfig } from "./plan-prices.js";
@@ -176,6 +176,12 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * allowances only (the ENG-287 launch behaviour) without a release.
    */
   planBudgetOn: boolean;
+  /**
+   * ENG-317: the weekly real-cost guard on the standard plans. "off" (no guard), "observe" (serve
+   * and count the requests it would have stopped; the default) or "enforce" (refuse them). The
+   * ceiling itself is planCost.<plan>, USD a week.
+   */
+  planCostGuard: CostGuardMode;
   /**
    * ENG-331: accounts (numeric id as a string) that get per-model weekly caps instead of the
    * shared budget until their moment (Unix ms). Set via /admin/config; empty by default.
@@ -519,9 +525,15 @@ export type AccessRequestAlerts = "each" | "daily" | "off";
 export type ModerationMode = "off" | "shadow" | "enforce";
 export type GuardMode = "off" | "enforce";
 export type Gpt6Clients = "autopilot" | "all";
+/**
+ * ENG-317: what the weekly real-cost guard does. "off": no guard at all; "observe": serve and
+ * count the requests it would have stopped; "enforce": refuse them.
+ */
+export type CostGuardMode = "off" | "observe" | "enforce";
 export const GPT6_CLIENTS: readonly Gpt6Clients[] = ["autopilot", "all"];
 export const GUARD_MODES: readonly GuardMode[] = ["off", "enforce"];
 export const MODERATION_MODES: readonly ModerationMode[] = ["off", "shadow", "enforce"];
+export const COST_GUARD_MODES: readonly CostGuardMode[] = ["off", "observe", "enforce"];
 
 /** A GitHub login or numeric id, as moderationAllowlist holds it (lowercased). */
 export function isAllowlistEntry(value: unknown): value is string {
@@ -615,6 +627,7 @@ export const DEFAULTS = {
   domainLimitRefuse: false,
   openAdmission: false,
   planBudgetOn: true,
+  planCostGuard: "observe" as CostGuardMode,
   planStackedUntil: {} as Record<string, number>,
   requireGithubActivity: true,
   dlOnly: false,
@@ -768,6 +781,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     domainLimitRefuse: flag(env.DOMAIN_LIMIT_REFUSE, DEFAULTS.domainLimitRefuse, "DOMAIN_LIMIT_REFUSE"),
     openAdmission: flag(env.OPEN_ADMISSION, DEFAULTS.openAdmission, "OPEN_ADMISSION"),
     planBudgetOn: flag(env.PLAN_BUDGET_ON, DEFAULTS.planBudgetOn, "PLAN_BUDGET_ON"),
+    planCostGuard: costGuardMode(env.PLAN_COST_GUARD),
     planStackedUntil: stackedUntil(env.PLAN_STACKED_UNTIL),
     requireGithubActivity: flag(env.REQUIRE_GITHUB_ACTIVITY, DEFAULTS.requireGithubActivity, "REQUIRE_GITHUB_ACTIVITY"),
     countCachedTokens: flag(env.COUNT_CACHED_TOKENS, DEFAULTS.countCachedTokens, "COUNT_CACHED_TOKENS"),
@@ -929,11 +943,16 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
 
 /** The paid plans' limits (plans.ts) and the GPT-6 launch bonus (gpt6-bonus.ts) from env, else their defaults. */
 function planSettings(env: Record<string, unknown>): PlanSettingsConfig & Gpt6BonusSettingsConfig {
-  const plans = {} as Record<keyof PlanSettingsConfig, number>;
-  for (const [key, name] of Object.entries(PLAN_SETTING_ENV) as Array<[keyof PlanSettingsConfig, string]>) plans[key] = whole(env[name], PLAN_DEFAULTS[key], name);
+  const plans = {} as Record<Exclude<keyof PlanSettingsConfig, PlanCostKey>, number>;
+  for (const [key, name] of Object.entries(PLAN_SETTING_ENV) as Array<[Exclude<keyof PlanSettingsConfig, PlanCostKey>, string]>) plans[key] = whole(env[name], PLAN_DEFAULTS[key], name);
   const b = GPT6_BONUS_DEFAULTS;
   return {
     ...plans,
+    // ENG-317: the weekly real-cost ceilings, parsed apart from the whole() loop (a runtime
+    // override may set one to "none"; the env value is a number of dollars).
+    "planCost.starter": amount(env.PLAN_COST_STARTER, PLAN_COST_DEFAULTS["planCost.starter"], "PLAN_COST_STARTER"),
+    "planCost.plus": amount(env.PLAN_COST_PLUS, PLAN_COST_DEFAULTS["planCost.plus"], "PLAN_COST_PLUS"),
+    "planCost.max": amount(env.PLAN_COST_MAX, PLAN_COST_DEFAULTS["planCost.max"], "PLAN_COST_MAX"),
     gpt6Bonus: flag(env.GPT6_BONUS, b.gpt6Bonus, "GPT6_BONUS"),
     gpt6BonusWeeklyUsd: amount(env.GPT6_BONUS_WEEKLY_USD, b.gpt6BonusWeeklyUsd, "GPT6_BONUS_WEEKLY_USD"),
     gpt6BonusEndsAt: env.GPT6_BONUS_ENDS_AT === undefined ? b.gpt6BonusEndsAt : instant(env.GPT6_BONUS_ENDS_AT, "GPT6_BONUS_ENDS_AT"),
@@ -1432,6 +1451,14 @@ function allocatorMode(value: unknown): AllocatorMode {
   if (raw === undefined) return DEFAULTS.allocator;
   if ((ALLOCATOR_MODES as readonly string[]).includes(raw)) return raw as AllocatorMode;
   throw new ConfigError(`ALLOCATOR must be "on" or "off" (got "${raw}").`);
+}
+
+/** ENG-317: the weekly real-cost guard's mode (PLAN_COST_GUARD), "observe" by default. */
+function costGuardMode(value: unknown): CostGuardMode {
+  const raw = text(value)?.toLowerCase();
+  if (raw === undefined) return DEFAULTS.planCostGuard;
+  if ((COST_GUARD_MODES as readonly string[]).includes(raw)) return raw as CostGuardMode;
+  throw new ConfigError(`PLAN_COST_GUARD must be "off", "observe" or "enforce" (got "${raw}").`);
 }
 
 /** Comma-separated GitHub logins or ids, trimmed and lowercased; throws a ConfigError naming `name` on a bad entry. */

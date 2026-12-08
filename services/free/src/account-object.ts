@@ -4,10 +4,11 @@ import type { DirectoryObject, RequestRecord } from "./directory-object.js";
 import type { Policy } from "./queue.js";
 import type { Alert, ServingContext } from "./alerts.js";
 import { DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
-import type { Upstream } from "./config.js";
+import type { CostGuardMode, Upstream } from "./config.js";
 import type { Level } from "./admission.js";
 import {
   DEEPSEEK_MAX_OUTPUT_TOKENS,
+  ESTIMATE_OUTPUT_TOKENS,
   FALLBACK_USD_PER_MILLION_TOKENS,
   MAX_OUTPUT_TOKENS,
   MIN_OUTPUT_TOKENS,
@@ -26,7 +27,7 @@ import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { InternalAccountError } from "./internal-accounts.js";
-import { META, METER_SCHEMA, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimNotice, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, pruneMeters, readMeta, recordMeter, tierOf, writeMeta, type MeterSnapshot } from "./plan-meter.js";
+import { META, METER_SCHEMA, addCreditCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimNotice, costGuardCounts, countedThisWeek, creditCostThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, pruneMeters, readMeta, recordCostGuard, recordMeter, tierOf, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
   addTrialUsage,
@@ -62,6 +63,48 @@ export interface NoUsageEstimate {
   usage: Usage | undefined;
   /** The realistic prompt with the person's cached share and no output: the provider credit's estimate for a request cancelled before output. */
   prompt: Usage;
+}
+
+/**
+ * What the provider's credit is charged for one settled request (ENG-142, ENG-317): the charge it
+ * reported, else the usage at its credit prices; nothing for a request that was free, on
+ * OpenRouter (billed elsewhere) or an unfinished Open Relay one. `usage` is what the provider
+ * reported; `estimate` is what a request without usage was charged as.
+ */
+function creditCostUsd(
+  input: { record?: SettleRecord; usage?: Usage; credit?: { reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices } },
+  usage: Usage | undefined,
+  estimate: NoUsageEstimate | undefined,
+): number {
+  const upstream = input.record?.upstream;
+  return input.credit === undefined
+    ? 0
+    : input.credit.chargeNothing || upstream === "openrouter"
+      ? 0
+      : input.credit.reportedUsd !== undefined
+        ? input.credit.reportedUsd
+        : usage
+          ? costAtPrices(usage, input.credit.prices)
+          : upstream === "openrelay"
+            ? 0
+            : estimate?.usage
+              ? costAtPrices(estimate.usage, input.credit.prices)
+              : !input.credit.upstreamError && estimate
+                ? costAtPrices(estimate.prompt, input.credit.prices)
+                : 0;
+}
+
+/**
+ * What a reservation's provider credit is expected to cost while it is in flight (ENG-317): the
+ * prompt's cached share at the cached price and the rest at the input price, plus the output it
+ * may write, counted up to ESTIMATE_OUTPUT_TOKENS, at the output price. `share` is the person's
+ * own cached share (or the plan mix's when unknown), clamped to [0, 1].
+ */
+export function estimateCreditCost(promptEstimate: number, maxTokens: number, prices: TokenPrices, share: number): number {
+  const cachedShare = Math.min(1, Math.max(0, Number.isFinite(share) ? share : 0));
+  const prompt = Math.max(0, promptEstimate);
+  const output = Math.min(Math.max(0, maxTokens), ESTIMATE_OUTPUT_TOKENS);
+  return (prompt * (1 - cachedShare) * prices.input + prompt * cachedShare * prices.cached + output * prices.output) / 1_000_000;
 }
 
 /** A top-up row as stored (the snake_case columns), the whole row a grant's revoke deletes and its restore puts back. */
@@ -280,6 +323,12 @@ export interface ReserveMeter {
    * Left out for a trial, the bonus, or the Fast line.
    */
   budget?: { units: number; rates: Readonly<Record<string, number>> };
+  /**
+   * ENG-317: the plan's weekly real-cost guard. The request is refused (enforce) or counted as a
+   * would-stop (observe) once the week's real provider cost reaches `ceilingUsd`. Only a token
+   * meter carries it: the Fast line, the Free plan and the bonus have no ceiling.
+   */
+  cost?: { ceilingUsd: number; mode: CostGuardMode; plan: string };
 }
 
 /** An account's plan state (plans.ts): its tier, since when it pays, and the fallback setting. */
@@ -311,12 +360,14 @@ export interface PlanState {
    * allowance an upgrade within the billing period unlocked for the rest of the week.
    */
   extra?: PlanExtra;
+  /** This week's real provider cost, every model and Kimi together (ENG-317): what the cost guard reads. */
+  creditUsedUsd: number;
 }
 
 export type ReserveResult =
   | { ok: true; reservationId: string; amount: number; maxTokens: number; source: Source; paid: boolean; allowance: Allowance; /** A personal notice is due (personal-notice.ts). */ noticeDue?: true }
   /** A paid plan's meter (ReserveMeter) has no room left for this request. */
-  | { ok: false; code: "plan_limit"; meter: ReserveMeter; used: number; allowance: Allowance }
+  | { ok: false; code: "plan_limit"; meter: ReserveMeter; used: number; allowance: Allowance; /** The plan's weekly real-cost ceiling stopped it (ENG-317). */ cost?: true }
   | { ok: false; code: "not_invited" | "suspended" | "blocked"; allowance: Allowance }
   /** A trial account on the free plan used its trial, with no top-up left: Pro or a top-up from here. */
   | { ok: false; code: "trial_ended"; allowance: Allowance; trial: TrialState }
@@ -551,6 +602,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // The reservation's estimated cost in USD, held against the dollar cap while it is in
       // flight. Null on reservations made before (they count as nothing).
       if (!columns.includes("cost_estimate")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN cost_estimate REAL");
+      // ENG-317: the reservation's estimated real provider cost, held against the plan's weekly
+      // cost ceiling while it is in flight. 0 on reservations made before (they count as nothing).
+      if (!columns.includes("credit_estimate")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN credit_estimate REAL NOT NULL DEFAULT 0");
       // Dollar top-ups: `usd` is the usage dollars bought (null on a token top-up), `used_usd` what is spent.
       const topupColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('topups')").toArray().map((column) => column.name);
       if (!topupColumns.includes("usd")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN usd REAL");
@@ -637,6 +691,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
     model?: string;
     /** A paid plan's meter: replaces the weekly pools, dollar budgets and top-ups for this request. */
     meter?: ReserveMeter;
+    /**
+     * ENG-317: the serving upstream's credit prices, for the cost guard's in-flight estimate. The
+     * model object's own prices would be the wrong upstream's (a backup serves at its own prices).
+     */
+    creditPrices?: TokenPrices;
   }): Promise<ReserveResult> {
     const result = await this.#reserve(input);
     // A personal notice due today (personal-notice.ts) rides on the reservation the request makes
@@ -731,7 +790,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     row: AccountRow,
     before: Allowance,
     pool: Pool,
-    input: { promptEstimate: number; requestedMaxTokens: number | undefined; now: number; provider?: Upstream; model?: string; meter: ReserveMeter; limits: Limits },
+    input: { promptEstimate: number; requestedMaxTokens: number | undefined; now: number; provider?: Upstream; model?: string; meter: ReserveMeter; limits: Limits; creditPrices?: TokenPrices },
   ): Promise<ReserveResult> {
     const { meter } = input;
     const sql = this.ctx.storage.sql;
@@ -754,7 +813,22 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const drawn = budget === undefined ? 0 : Object.entries(budget.rates).reduce((sum, [budgetModel, rate]) => sum + countedThisWeek(sql, budgetModel, input.now) * rate, 0);
     const ownDrawn = own * (budget?.rates[meter.model] ?? 1);
     const budgetFits = budget === undefined || (flight.count === 0 ? drawn < budget.units : drawn + ownDrawn <= budget.units);
-    const fits = used < meter.limit && (flight.count === 0 || used + inFlight + own <= meter.limit) && budgetFits;
+    // The plan's weekly real-cost guard (ENG-317): the week's settled real provider cost, plus
+    // every weekly reservation in flight and this request's own estimate, against the plan's fixed
+    // ceiling. Like the token cap, with nothing in flight a request goes through while any of the
+    // ceiling is left (one request's overshoot); else only when its own estimate still fits.
+    const creditUsed = creditCostThisWeek(sql, input.now);
+    const planFlight = sql.exec<{ n: number; usd: number }>("SELECT COUNT(*) AS n, COALESCE(SUM(credit_estimate),0) AS usd FROM reservations WHERE source = 'weekly'").toArray()[0]!;
+    const shareForCost = share ?? PLAN_CACHED_SHARE;
+    const ownCredit = input.creditPrices ? estimateCreditCost(input.promptEstimate, plan.maxTokens, input.creditPrices, shareForCost) : 0;
+    const guard = meter.kind === "tokens" ? meter.cost : undefined;
+    const costOver = guard !== undefined && (creditUsed >= guard.ceilingUsd || (planFlight.n > 0 && creditUsed + planFlight.usd + ownCredit > guard.ceilingUsd));
+    // Observe never refuses, so a would-stop is counted as soon as the week is over the ceiling.
+    // Enforce counts a stop only where it actually refuses (below), never for a request a grant
+    // or a top-up then serves.
+    if (costOver && guard?.mode === "observe") recordCostGuard(sql, input.now, guard.plan, false);
+    const costFits = !costOver || guard?.mode === "observe";
+    const fits = used < meter.limit && (flight.count === 0 || used + inFlight + own <= meter.limit) && budgetFits && costFits;
     const expiresAt = input.now + RESERVATION_TTL_MS;
     if (!fits) {
       // The plan's meter is full (the Free plan's week, a paid plan's model). An admin's token
@@ -767,13 +841,23 @@ export class AccountObject extends DurableObject<AccountEnv> {
       const serving = input.model ?? meter.model;
       const familyOff = before.budgets[family].usdPerWeek !== null && before.budgets[family].usdPerWeek <= 0;
       const topup = serving === DEEPSEEK_MODEL && !familyOff && meter.kind === "tokens" ? planReservation(input.promptEstimate, input.requestedMaxTokens, this.#topupRoom(DEEPSEEK_MODEL, input.now), outputCap) : undefined;
-      if (!topup) return { ok: false, code: "plan_limit", meter, used, allowance: before };
+      if (!topup) {
+        // The plan's week reached its real-cost ceiling (ENG-317): say so, so the caller refuses
+        // with the cost message instead of retrying or falling back. This is the only place
+        // enforce refuses for cost, so it is the only place a stop is counted.
+        if (costOver && guard !== undefined && guard.mode === "enforce") {
+          recordCostGuard(sql, input.now, guard.plan, true);
+          return { ok: false, code: "plan_limit", meter, used, allowance: before, cost: true };
+        }
+        return { ok: false, code: "plan_limit", meter, used, allowance: before };
+      }
       const topupId = crypto.randomUUID();
       // Its own estimate at the grant's smaller output cap (the row's cost_estimate is not read
-      // for top-ups, but the reservation should describe itself as it is).
+      // for top-ups, but the reservation should describe itself as it is). A top-up is not the
+      // plan's week, so it carries no credit estimate (ENG-317).
       const topupCost = model ? estimateCostUsd(input.promptEstimate, topup.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + topup.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
       sql.exec(
-        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?)",
+        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, credit_estimate) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?, 0)",
         topupId,
         topup.amount,
         input.now,
@@ -790,7 +874,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const reservationId = crypto.randomUUID();
     sql.exec(
-      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?)",
+      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, credit_estimate) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?)",
       reservationId,
       plan.amount,
       input.now,
@@ -799,7 +883,10 @@ export class AccountObject extends DurableObject<AccountEnv> {
       input.provider ?? null,
       input.model ?? meter.model,
       Math.max(0, Math.round(input.promptEstimate)),
+      // cost_estimate is the dollar cap's in-flight estimate (unchanged); credit_estimate is the
+      // real provider cost the weekly cost guard holds while this request is in flight (ENG-317).
       cost,
+      ownCredit,
     );
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > expiresAt) await this.ctx.storage.setAlarm(expiresAt);
@@ -835,7 +922,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const counted: Record<string, number> = {};
     for (const model of models) counted[model] = countedThisWeek(sql, model, now);
     const extra = config !== undefined && tier !== "none" ? planExtraFor(readPlanExtra(sql, now), tier, config) : undefined;
-    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now), ...(extra ? { extra } : {}) };
+    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now), creditUsedUsd: creditCostThisWeek(sql, now), ...(extra ? { extra } : {}) };
   }
 
   /**
@@ -949,6 +1036,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return meterSnapshot(this.ctx.storage.sql, Math.min(at, now));
   }
 
+  /** This week's cost-guard counts, per plan (ENG-317): what observe would have stopped and what enforce did. */
+  async costGuard(now: number): Promise<Array<{ weekStart: number; plan: string; wouldStop: number; stops: number; lastAt: number | null }>> {
+    return costGuardCounts(this.ctx.storage.sql, now);
+  }
+
   /**
    * Replaces a reservation with what was really used. `charged` undefined means the provider
    * reported no usage: the request is charged an estimate (`noUsage`), never the reservation.
@@ -1002,7 +1094,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     if (!reservation || !row) {
       // A reservation the alarm already settled: nothing more is charged, but the attempt is still
       // logged (the record is what the drift ticket is about, so it is written on every path).
-      const alerts = await this.#writeRecord(input, input.usage, 0, 0, false, undefined);
+      const alerts = await this.#writeRecord(input, input.usage, 0, 0, creditCostUsd(input, input.usage, undefined), false, undefined);
       return { charged: 0, costUsd: 0, paid: false, allowance: this.#allowance(row, input.now, input.limits), ...(alerts !== undefined ? { alerts } : {}) };
     }
     let charged = input.charged;
@@ -1019,6 +1111,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const finalCharged = charged;
     const finalCost = costUsd ?? 0;
     const finalRaw = rawTokens ?? finalCharged;
+    // ENG-317: the real provider cost this request settled at, kept weekly for the cost guard.
+    const creditUsd = creditCostUsd(input, input.usage, estimate);
     this.ctx.storage.transactionSync(() => {
       this.#charge(row.github_id, input.reservationId, reservation.source, reservation.pool, finalCharged, finalCost, input.now, reservation.model);
       this.#addTokens(reservation.pool, finalRaw, input.now);
@@ -1052,8 +1146,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
           row.github_id,
         );
       }
+      // The plan's week's real provider cost (ENG-317): every weekly request, whatever model or
+      // upstream served it. A grant's top-up is not the plan's week, so it is left out.
+      if (input.credit && reservation.source === "weekly" && creditUsd > 0) addCreditCost(this.ctx.storage.sql, input.now, creditUsd);
     });
-    const alerts = await this.#writeRecord(input, input.usage ?? estimate?.usage, finalCharged, finalCost, reservation.paid === 1, estimate);
+    const alerts = await this.#writeRecord(input, input.usage ?? estimate?.usage, finalCharged, finalCost, creditUsd, reservation.paid === 1, estimate);
     return {
       charged: finalCharged,
       costUsd: finalCost,
@@ -1077,27 +1174,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
     counted: Usage | undefined,
     chargedTokensNow: number,
     costUsdNow: number,
+    creditUsd: number,
     paid: boolean,
     estimate: NoUsageEstimate | undefined,
   ): Promise<Alert[] | undefined> {
     if (!input.record || !this.env.DIRECTORY) return undefined;
-    const upstream = input.record.upstream;
-    const creditUsd =
-      input.credit === undefined
-        ? 0
-        : input.credit.chargeNothing || upstream === "openrouter"
-          ? 0
-          : input.credit.reportedUsd !== undefined
-            ? input.credit.reportedUsd
-            : input.usage
-              ? costAtPrices(input.usage, input.credit.prices)
-              : upstream === "openrelay"
-                ? 0
-                : estimate?.usage
-                  ? costAtPrices(estimate.usage, input.credit.prices)
-                  : !input.credit.upstreamError && estimate
-                    ? costAtPrices(estimate.prompt, input.credit.prices)
-                    : 0;
     return this.env.DIRECTORY.getByName("directory").recordRequest(
       {
         ...input.record,
@@ -1202,6 +1283,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       this.ctx.storage.sql.exec("UPDATE account SET used = 0, cost_used = 0, cost_used_deepseek = 0 WHERE github_id = ?", row.github_id);
       this.ctx.storage.sql.exec("DELETE FROM pool_usage WHERE week_start = ?", start);
       this.ctx.storage.sql.exec("DELETE FROM family_tokens WHERE week_start = ?", start);
+      // ENG-317: the week's real provider cost and the cost guard's counts start over too.
+      this.ctx.storage.sql.exec("DELETE FROM credit_usage WHERE week_start = ?", start);
+      this.ctx.storage.sql.exec("DELETE FROM cost_guard WHERE week_start = ?", start);
     });
     return true;
   }
@@ -1934,6 +2018,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       this.ctx.storage.transactionSync(() => {
         if (row) this.#charge(row.github_id, reservation.id, reservation.source, reservation.pool, 0, 0, now, reservation.model);
         else this.ctx.storage.sql.exec("DELETE FROM reservations WHERE id = ?", reservation.id);
+        // The plan's week's real provider cost (ENG-317), like settle: an abandoned weekly request
+        // still read the prompt, so its credit is recorded. A top-up is not the plan's week.
+        if (reservation.source === "weekly" && creditUsd > 0) addCreditCost(this.ctx.storage.sql, now, creditUsd);
       });
       if (row && this.env.DIRECTORY) {
         await this.env.DIRECTORY.getByName("directory").recordRequest({

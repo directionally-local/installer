@@ -18,8 +18,9 @@
  * GPT-6 is in no plan. Paying accounts may get GPT-6.1 Sol as a launch bonus (gpt6-bonus.ts).
  */
 
-import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
-import type { Prices } from "./config.js";
+import { DEEPSEEK_MODEL, creditPrices, modelById, upstreamsOf, type FreeModel, type Provider } from "./models.js";
+import type { CostGuardMode, Prices } from "./config.js";
+import { timeLeft, weekEnd } from "./week.js";
 
 /** The standard plans. */
 export const STANDARD_PLANS = ["starter", "plus", "max"] as const;
@@ -102,11 +103,33 @@ export type PlanSettingsConfig = {
   "planBudget.starter": number;
   "planBudget.plus": number;
   "planBudget.max": number;
+  /**
+   * ENG-317: a standard plan's weekly real-cost ceiling, USD per account. Null: no ceiling. The
+   * guard stops the plan's requests only when the week's real provider cost reaches it.
+   */
+  "planCost.starter": number | null;
+  "planCost.plus": number | null;
+  "planCost.max": number | null;
   /** The Fast plans' weekly DeepSeek cap, real tokens: what is enforced (counted) follows the mix. */
   "planTokens.fast20.deepseek": number;
   "planTokens.fast60.deepseek": number;
   "planTokens.fast129.deepseek": number;
   "planTokens.fast500.deepseek": number;
+};
+
+/** The plan settings that are a real-cost ceiling (ENG-317), parsed apart from the whole() loop. */
+export type PlanCostKey = "planCost.starter" | "planCost.plus" | "planCost.max";
+
+/**
+ * ENG-317: the standard plans' weekly real-cost ceilings, USD per account. Each is the ceil-to-cent
+ * of planCostDerivation(plan).usdPerWeek at the owner's numbers (the dearest live route of every
+ * model, the shared budget filled with the dearest model first, plus Kimi's own allowance): a
+ * fully used plan costs us at most this, so the guard stops a pathological cache mix there.
+ */
+export const PLAN_COST_DEFAULTS: Readonly<Record<PlanCostKey, number>> = {
+  "planCost.starter": 1.14,
+  "planCost.plus": 5.72,
+  "planCost.max": 18.72,
 };
 
 /**
@@ -120,6 +143,7 @@ export type PlanSettingsConfig = {
  * $0.0379 per 1M real tokens against DeepSeek's $0.0122, which is where the rates come from.
  */
 export const PLAN_DEFAULTS: PlanSettingsConfig = {
+  ...PLAN_COST_DEFAULTS,
   "planTokens.starter.deepseek": 62_000_000,
   // ENG-287: 100M / 20M at the same blended cost as the 62M DeepSeek cap.
   "planTokens.starter.hy4": 100_000_000,
@@ -151,7 +175,7 @@ export const PLAN_DEFAULTS: PlanSettingsConfig = {
 };
 
 /** Every plan setting name, with its env var. */
-export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>> = {
+export const PLAN_SETTING_ENV: Readonly<Record<Exclude<keyof PlanSettingsConfig, PlanCostKey>, string>> = {
   "planTokens.starter.deepseek": "PLAN_TOKENS_STARTER_DEEPSEEK",
   "planTokens.starter.hy4": "PLAN_TOKENS_STARTER_HY4",
   "planTokens.starter.glm": "PLAN_TOKENS_STARTER_GLM",
@@ -224,7 +248,7 @@ export function planLimits(plan: PaidPlan, config: PlanSettingsConfig & { cached
   return PLAN_MODELS[plan]
     .map((key) => {
       const model = modelById(PLAN_MODEL_KEYS[key])!;
-      const baseReal = config[`planTokens.${plan}.${key}` as keyof PlanSettingsConfig];
+      const baseReal = config[`planTokens.${plan}.${key}` as keyof PlanSettingsConfig] as number;
       // With an upgrade extra, the week's allowance is the base plan's plus the pro-rated share of
       // the difference, never the target plan's whole allowance (ENG-416).
       const realTokens = extra === undefined ? baseReal : (extra.baseModelRealTokens[model.id] ?? 0) + (extra.modelRealTokens[model.id] ?? 0);
@@ -312,8 +336,8 @@ export function budgetAsker(askedModelId: string, servedModelId: string): string
  * its whole weekly cap.
  */
 export function planBudgetRealTokens(plan: PaidPlan, config: PlanSettingsConfig): number {
-  if (isFastPlan(plan)) return config[`planTokens.${plan}.deepseek` as keyof PlanSettingsConfig];
-  return config[`planBudget.${plan}` as keyof PlanSettingsConfig];
+  if (isFastPlan(plan)) return config[`planTokens.${plan}.deepseek` as keyof PlanSettingsConfig] as number;
+  return config[`planBudget.${plan}` as keyof PlanSettingsConfig] as number;
 }
 
 /** A plan's weekly budget in budget units (counted, what is enforced) and the rates that spend it (budget models only). */
@@ -463,4 +487,105 @@ export function planCost(plan: PaidPlan, config: PlanSettingsConfig & { cachedTo
   });
   const usdPerWeek = lines.reduce((sum, line) => sum + line.usdPerWeek, 0);
   return { lines, usdPerWeek, usdPerMonth: usdPerWeek * WEEKS_PER_MONTH };
+}
+
+// ─── The weekly real-cost guard (ENG-317) ────────────────────────────────────
+
+/**
+ * The upstreams each plan model is served by in production (ENG-317). The guard's ceiling is
+ * derived from the dearest of these, so a cheaper route can never make the ceiling too low.
+ */
+export const PLAN_LIVE_ROUTES: Readonly<Record<BudgetModelKey | "kimi", readonly Provider[]>> = {
+  deepseek: ["luminal", "openrelay", "deepinfra"],
+  hy4: ["deepinfra"],
+  glm: ["deepinfra"],
+  kimi: ["openrelay", "deepinfra"],
+};
+
+/**
+ * One plan model's dearest live upstream (ENG-317): its provider and USD per million real tokens
+ * at the plan mix. A model with no live route listed falls back to its own credit prices.
+ */
+export function worstLiveRoute(key: BudgetModelKey | "kimi", config: PlanSettingsConfig & { cachedTokenWeight: number }): { provider: Provider; usdPerMillionReal: number } {
+  const model = modelById(PLAN_MODEL_KEYS[key])!;
+  const routes = PLAN_LIVE_ROUTES[key];
+  let worst: { provider: Provider; usdPerMillionReal: number } | undefined;
+  for (const upstream of upstreamsOf(model)) {
+    if (!routes.includes(upstream.provider)) continue;
+    const usd = usdPerMillionReal(upstream.creditPrices ?? model.prices);
+    if (!worst || usd > worst.usdPerMillionReal) worst = { provider: upstream.provider, usdPerMillionReal: usd };
+  }
+  return worst ?? { provider: model.provider, usdPerMillionReal: usdPerMillionReal(creditPrices(model)) };
+}
+
+/** One line of a plan's worst-case weekly cost (ENG-317): a model's real tokens and what they cost. */
+export interface PlanCostDerivationLine {
+  model: string;
+  provider: Provider;
+  usdPerMillionReal: number;
+  realTokens: number;
+  usdPerWeek: number;
+}
+
+/**
+ * What a fully used plan costs us in the worst case (ENG-317), the number its ceiling is derived
+ * from: the shared budget is filled greedily with the dearest model per budget unit (each up to
+ * its planTokens cap), then Kimi's own allowance is added outside the budget (ENG-310). Every
+ * model is priced at its dearest live route (worstLiveRoute), so a cheaper route never lowers it.
+ */
+export function planCostDerivation(plan: PaidPlan, config: PlanSettingsConfig & { cachedTokenWeight: number }): { models: PlanCostDerivationLine[]; usdPerWeek: number } {
+  const factor = countedFactor(config.cachedTokenWeight);
+  const keys = PLAN_MODELS[plan];
+  const lines = new Map<string, PlanCostDerivationLine>();
+  // The budget models, dearest per budget unit first: the worst case spends the budget on them.
+  const budgetKeys = keys
+    .filter(isBudgetModelKey)
+    .map((key) => {
+      const route = worstLiveRoute(key, config);
+      const rate = PLAN_MODEL_RATES[key];
+      const unitsPerRealMillion = 1_000_000 * factor * rate;
+      return { key, route, rate, unitsPerRealMillion, costPerUnit: route.usdPerMillionReal / unitsPerRealMillion, cap: config[`planTokens.${plan}.${key}` as keyof PlanSettingsConfig] as number };
+    })
+    .sort((a, b) => b.costPerUnit - a.costPerUnit);
+  let left = planBudget(plan, config).countedUnits;
+  for (const entry of budgetKeys) {
+    const units = Math.max(0, Math.min(entry.cap * factor * entry.rate, left));
+    left -= units;
+    const realTokens = entry.unitsPerRealMillion > 0 ? (units / entry.unitsPerRealMillion) * 1_000_000 : 0;
+    lines.set(PLAN_MODEL_KEYS[entry.key], { model: PLAN_MODEL_KEYS[entry.key], provider: entry.route.provider, usdPerMillionReal: entry.route.usdPerMillionReal, realTokens, usdPerWeek: (realTokens / 1_000_000) * entry.route.usdPerMillionReal });
+  }
+  // Kimi is outside the budget (ENG-310): its own weekly allowance, at its dearest live route.
+  if (keys.includes("kimi")) {
+    const route = worstLiveRoute("kimi", config);
+    const realTokens = config[`planTokens.${plan}.kimi` as keyof PlanSettingsConfig] as number;
+    lines.set(PLAN_MODEL_KEYS.kimi, { model: PLAN_MODEL_KEYS.kimi, provider: route.provider, usdPerMillionReal: route.usdPerMillionReal, realTokens, usdPerWeek: (realTokens / 1_000_000) * route.usdPerMillionReal });
+  }
+  const models = keys.map((key) => lines.get(PLAN_MODEL_KEYS[key])).filter((line): line is PlanCostDerivationLine => line !== undefined);
+  return { models, usdPerWeek: models.reduce((sum, line) => sum + line.usdPerWeek, 0) };
+}
+
+/**
+ * The guard a standard plan's requests are held to (ENG-317): its fixed weekly ceiling and the
+ * mode. Undefined for the Fast line, the Free plan, a plan with no positive ceiling, or "off".
+ */
+export function planCostCeiling(plan: PaidPlan, config: PlanSettingsConfig & { planCostGuard: CostGuardMode }): { ceilingUsd: number; mode: CostGuardMode; plan: string } | undefined {
+  if (!(STANDARD_PLANS as readonly string[]).includes(plan)) return undefined;
+  const ceilingUsd = config[`planCost.${plan}` as PlanCostKey] as number | null | undefined;
+  if (ceilingUsd === null || ceilingUsd === undefined || ceilingUsd <= 0) return undefined;
+  if (config.planCostGuard === "off") return undefined;
+  return { ceilingUsd, mode: config.planCostGuard, plan };
+}
+
+/**
+ * The refusal for a plan whose week reached its real-cost ceiling (ENG-317). The token numbers are
+ * untouched: this is the plan's own week, not a model's allowance.
+ */
+export function costRefusal(plan: PaidPlan, _config: PlanSettingsConfig & { planCostGuard: CostGuardMode }, now: number): { status: 402; code: "plan_limit"; message: string; details: Record<string, unknown> } {
+  const resetsAt = new Date(weekEnd(now)).toISOString();
+  return {
+    status: 402,
+    code: "plan_limit",
+    message: `Weekly limit reached on your ${planName(plan)} plan. Resets Mon 00:00 UTC (in ${timeLeft(now, weekEnd(now))}).`,
+    details: { plan, reason: "cost", resetsAt, retryAfterSeconds: Math.max(1, Math.ceil((weekEnd(now) - now) / 1000)) },
+  };
 }
