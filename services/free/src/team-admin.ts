@@ -231,11 +231,11 @@ export async function adminTeams(c: Ctx, rest: string, method: string, actor: { 
     if (method !== "POST") return apiError(405, "method_not_allowed", "Use POST /admin/teams/:id/delete.");
     const found = await dir.team(id);
     if (!found) return apiError(404, "no_such_team", "No such team.");
-    const paying = await mapLimited(found.members, TEAM_MEMBER_CONCURRENCY, async (member) => {
+    const still: Array<{ account: number; plan: string | null }> = [];
+    for (const member of found.members) {
       const billing = await account(c, member.account).billing();
-      return billing.subscriptionId === null ? undefined : { account: member.account, plan: billing.tier };
-    });
-    const still = paying.filter((one): one is { account: number; plan: string } => one !== undefined);
+      if (billing.subscriptionId !== null) still.push({ account: member.account, plan: billing.tier });
+    }
     if (still.length > 0) {
       return apiError(409, "member_still_paying", `Cancel the individual plan of ${still.map((one) => `${one.account} (${one.plan})`).join(", ")} first; deleting the team would end it early.`, { members: still });
     }
