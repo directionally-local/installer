@@ -39,6 +39,9 @@ export const TEAM_TIER_DEFAULTS: TeamTiersConfig = {
   team_max: { priceUsd: 500, realDeepseekTokens: 10_000_000_000, realKimiTokens: 20_000_000 },
 };
 
+/** How long an invite link works: 7 days from when it was made (ENG-189). */
+export const TEAM_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** Whether a value names a team tier (ENG-189). */
 export function isTeamTier(value: unknown): value is TeamTier {
   return typeof value === "string" && (TEAM_TIERS as readonly string[]).includes(value);
@@ -128,6 +131,22 @@ export const TEAM_SCHEMA: readonly string[] = [
    )`,
   // One open seat per account: a person is on at most one team at a time.
   `CREATE UNIQUE INDEX IF NOT EXISTS team_members_one_open_team ON team_members (account) WHERE removed_at IS NULL`,
+  // An invite reserves one seat for one address; only the token's SHA-256 is stored.
+  `CREATE TABLE IF NOT EXISTS team_invites (
+     id               TEXT PRIMARY KEY,
+     team_id          TEXT NOT NULL,
+     email_norm       TEXT NOT NULL,
+     token_hash       TEXT NOT NULL,
+     invited_by       INTEGER NOT NULL,
+     created_at       INTEGER NOT NULL,
+     expires_at       INTEGER NOT NULL,
+     accepted_at      INTEGER,
+     accepted_account INTEGER,
+     revoked_at       INTEGER
+   )`,
+  // One open invite per address per team: a second invite refreshes the first.
+  `CREATE UNIQUE INDEX IF NOT EXISTS team_invites_one_open ON team_invites (team_id, email_norm) WHERE accepted_at IS NULL AND revoked_at IS NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS team_invites_token ON team_invites (token_hash)`,
 ];
 
 /** A team row (ENG-189): one owner, a tier and a seat count. */
@@ -149,4 +168,20 @@ export interface TeamMemberRow {
   role: "owner" | "member";
   addedAt: number;
   removedAt: number | null;
+}
+
+/**
+ * A team invite (ENG-189): one address, one reserved seat, and the SHA-256 of the token in the
+ * emailed link. An invite is open while it is neither accepted nor revoked and has not expired.
+ */
+export interface TeamInviteRow {
+  id: string;
+  teamId: string;
+  emailNorm: string;
+  invitedBy: number;
+  createdAt: number;
+  expiresAt: number;
+  acceptedAt: number | null;
+  acceptedAccount: number | null;
+  revokedAt: number | null;
 }

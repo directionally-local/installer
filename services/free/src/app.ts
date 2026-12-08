@@ -124,6 +124,7 @@ import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
 import { adminPersonPlan } from "./plan-admin.js";
 import { adminTeams } from "./team-admin.js";
+import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { packById, packCounted, packEligibility, packFromSession, packRefusalMessage } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
@@ -8599,7 +8600,7 @@ async function web(c: Ctx, path: string, method: string): Promise<Response> {
     if (method !== "GET") return apiError(405, "method_not_allowed", `GET ${path}.`);
     return path === GOOGLE_CALLBACK_PATH ? googleCallback(c) : googleStart(c);
   }
-  const route = webRoute(path) ?? paidWebRoute(path);
+  const route = webRoute(path) ?? paidWebRoute(path) ?? teamWebRoute(path);
   if (!route) return apiError(404, "not_found", `${method} ${c.url.pathname} isn't a route.`);
   const origin = c.request.headers.get("origin");
   const origins = webOrigins(c);
