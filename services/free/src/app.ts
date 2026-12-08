@@ -1274,6 +1274,18 @@ function providerReady(provider: Upstream, config: FreeConfig, gate: ProviderGat
   return config.openRouterApiKey !== undefined;
 }
 
+/**
+ * Whether Luminal can serve a team seat (ENG-189): its key and lifetime credit (providerReady),
+ * and its weekly budget when one is set. The weekly budget is part of what makes Luminal cheap
+ * enough for the team price, so a seat must not keep riding it once it is spent: the same rule
+ * upstreamBlock applies to a registry upstream's weekly credit.
+ */
+function luminalReadyForTeam(config: FreeConfig, gate: ProviderGate): boolean {
+  if (!providerReady("luminal", config, gate)) return false;
+  const weekly = config.luminalWeeklyCreditUsd;
+  return weekly === undefined || (gate.providerSpend?.weekUsd.luminal ?? 0) < weekly;
+}
+
 /** Whether a provider is out of credit, as opposed to having no key at all. */
 function providerExhausted(provider: Upstream, config: FreeConfig, gate: ProviderGate): boolean {
   if (provider === "openai") return config.openaiApiKey !== undefined && gate.openaiCreditUsedUsd >= config.openaiCreditUsd;
@@ -1389,7 +1401,7 @@ export function routeServing(
   if (team && !fast && requested.family === "deepseek" && requested.provider === "luminal") {
     const spend = gate.providerSpend ?? { usedUsd: {}, weekUsd: {} };
     const ready = firstChoiceUpstreams(config, requested, spend, personId, false);
-    const luminal: Upstream | undefined = providerReady("luminal", config, gate) ? "luminal" : undefined;
+    const luminal: Upstream | undefined = luminalReadyForTeam(config, gate) ? "luminal" : undefined;
     const autoloops: Upstream | undefined = ready.includes("autoloops") ? "autoloops" : undefined;
     const primary = luminal ?? autoloops;
     if (primary) {
