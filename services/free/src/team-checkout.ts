@@ -15,7 +15,7 @@
 import { account, directory, mapLimited, readJson, runtime, webOrigin, type Ctx } from "./app.js";
 import { apiError, json } from "./errors.js";
 import { paidCaller, type PaidRoute } from "./paid-web.js";
-import { CHECKOUT_SESSION_ID, StripeError, createPlanCheckout, idOf, periodEnd, stripeRequest } from "./stripe.js";
+import { CHECKOUT_SESSION_ID, StripeError, createPlanCheckout, idOf, periodEnd, scheduleTierDowngrade, stripeRequest } from "./stripe.js";
 import { TEAM_TIERS, isTeamTier, teamMrrUsd, teamTierName, type TeamRow, type TeamTier } from "./team-plans.js";
 
 /** The seats a team may have (ENG-189: no minimum, 1 to 100). */
@@ -112,6 +112,9 @@ async function teamView(c: Ctx, team: TeamRow): Promise<Record<string, unknown>>
       id: team.id,
       tier: team.tier,
       tierName: teamTierName(team.tier),
+      // A scheduled downgrade: the Directory's copy of what Stripe's schedule now holds ("Team from 9 Jan").
+      tierPending: team.tierPending,
+      tierPendingAt: team.tierPendingAt,
       seats: team.seats,
       mrrUsd: teamMrrUsd(config.teamTiers, team.tier, team.seats),
       subscription: subscriptionView(subscription),
@@ -277,6 +280,7 @@ async function webTeamTier(c: Ctx): Promise<Response> {
   const tier = body.tier;
   if (!isTeamTier(tier)) return apiError(400, "invalid_tier", "tier must be team, team_plus or team_max.");
   const up = TEAM_TIERS.indexOf(tier) > TEAM_TIERS.indexOf(team.tier);
+  const down = TEAM_TIERS.indexOf(tier) < TEAM_TIERS.indexOf(team.tier);
   if (up) {
     const price = c.config.stripe.teamPrices?.[tier];
     if (!price) return apiError(503, "billing_unavailable", "Paying for a team isn't open yet. Try again soon.");
@@ -290,6 +294,25 @@ async function webTeamTier(c: Ctx): Promise<Response> {
         `team-tier-${team.id}-${tier}-${Math.floor(c.now() / 60_000)}`,
       );
     } catch (error) {
+      if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}`);
+      throw error;
+    }
+  }
+  if (down) {
+    // A downgrade must change what Stripe charges at the renewal, not just the Directory: a
+    // subscription schedule holds the current price until the period end, then the lower tier's.
+    const price = c.config.stripe.teamPrices?.[tier];
+    if (!price) return apiError(503, "billing_unavailable", "Paying for a team isn't open yet. Try again soon.");
+    try {
+      await scheduleTierDowngrade(c.fetch, {
+        secretKey: c.config.stripe.secretKey!,
+        subscriptionId: team.subscriptionId,
+        price,
+        periodEndSeconds: Math.floor((team.periodEnd ?? c.now()) / 1000),
+        idempotencyKey: `team-downgrade-${team.id}-${tier}-${Math.floor(c.now() / 60_000)}`,
+      });
+    } catch (error) {
+      // Nothing in the Directory changed: a retry is safe (the idempotency key holds it within the minute).
       if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}`);
       throw error;
     }

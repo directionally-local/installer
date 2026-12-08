@@ -497,6 +497,63 @@ export async function cancelSubscription(fetcher: Fetch, secretKey: string, subs
   return { canceled: true, subscription: await stripeRequest(fetcher, secretKey, "DELETE", path) };
 }
 
+/**
+ * Schedules a team's tier downgrade in Stripe (ENG-189 slice 4): a subscription schedule with two
+ * phases, the current price and quantity until the current period end, then the lower tier's price
+ * at the same quantity from then on. `end_behavior: "release"` hands the subscription back to
+ * Stripe at the end, so the renewal bills the new price instead of the old one.
+ *
+ * The current item (price and quantity) is read from the subscription here, not passed in: it is
+ * what Stripe bills now, and the schedule's phase 0 must match it. The phase 0 end is Stripe's own
+ * `end_date`, never our stored period end; `periodEndSeconds` only picks the current phase when a
+ * schedule already has more than one (a second downgrade), and such a schedule is released first
+ * so the two phases below are the only ones.
+ */
+export async function scheduleTierDowngrade(
+  fetcher: Fetch,
+  input: { secretKey: string; subscriptionId: string; price: string; periodEndSeconds: number; idempotencyKey: string },
+): Promise<{ scheduleId: string }> {
+  const subscription = await stripeRequest(fetcher, input.secretKey, "GET", `/v1/subscriptions/${encodeURIComponent(input.subscriptionId)}`);
+  const item = subscription.items?.data?.[0];
+  const currentPrice = idOf(item?.price);
+  const currentQuantity = Number(item?.quantity);
+  if (!currentPrice || !Number.isSafeInteger(currentQuantity) || currentQuantity <= 0) throw new StripeError("Stripe didn't return the subscription's item.", 502);
+
+  let schedule = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/subscription_schedules", { from_subscription: input.subscriptionId }, input.idempotencyKey);
+  let phases = Array.isArray(schedule.phases) ? (schedule.phases as Array<Record<string, any>>) : [];
+  if (phases.length > 1) {
+    // A schedule from an earlier downgrade: release it and start over, so this one has one phase.
+    const existing = typeof schedule.id === "string" ? schedule.id : undefined;
+    if (!existing) throw new StripeError("Stripe didn't return a subscription schedule.", 502);
+    await stripeRequest(fetcher, input.secretKey, "POST", `/v1/subscription_schedules/${encodeURIComponent(existing)}/release`, {}, `${input.idempotencyKey}-release`);
+    schedule = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/subscription_schedules", { from_subscription: input.subscriptionId }, `${input.idempotencyKey}-restart`);
+    phases = Array.isArray(schedule.phases) ? (schedule.phases as Array<Record<string, any>>) : [];
+  }
+  const scheduleId = typeof schedule.id === "string" ? schedule.id : undefined;
+  if (!scheduleId) throw new StripeError("Stripe didn't return a subscription schedule.", 502);
+  // The phase the subscription is in now: the one whose dates hold periodEndSeconds, else the first.
+  const current =
+    phases.find((phase) => typeof phase.start_date === "number" && typeof phase.end_date === "number" && phase.start_date <= input.periodEndSeconds && input.periodEndSeconds < phase.end_date) ?? phases[0];
+  const endDate = Number(current?.end_date);
+  if (!Number.isSafeInteger(endDate) || endDate <= 0) throw new StripeError("Stripe didn't return the schedule's current phase end.", 502);
+
+  const updated = await stripeRequest(
+    fetcher,
+    input.secretKey,
+    "POST",
+    `/v1/subscription_schedules/${encodeURIComponent(scheduleId)}`,
+    {
+      end_behavior: "release",
+      phases: [
+        { items: [{ price: currentPrice, quantity: currentQuantity }], end_date: endDate, proration_behavior: "none" },
+        { items: [{ price: input.price, quantity: currentQuantity }] },
+      ],
+    },
+    `${input.idempotencyKey}-phases`,
+  );
+  return { scheduleId: typeof updated.id === "string" ? updated.id : scheduleId };
+}
+
 /** The payment behind an invoice, for a refund: its PaymentIntent or charge, across API versions. */
 export async function invoicePayment(fetcher: Fetch, secretKey: string, invoiceId: string): Promise<{ payment_intent: string } | { charge: string } | undefined> {
   const invoice = await stripeRequest(fetcher, secretKey, "GET", `/v1/invoices/${encodeURIComponent(invoiceId)}`);

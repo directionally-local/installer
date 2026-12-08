@@ -83,6 +83,16 @@ export interface FakeSubscription {
   quantity: number;
 }
 
+/** A subscription schedule the fake keeps (a team tier downgrade, ENG-189 slice 4). */
+export interface FakeSchedule {
+  id: string;
+  status: string;
+  subscription: string;
+  phases: Array<{ items: Array<{ price: string; quantity: number }>; start_date?: number; end_date?: number }>;
+  end_behavior: string;
+  released: boolean;
+}
+
 /** An invoice the fake keeps, for the admin subscriptions read-out's lists. */
 export interface FakeInvoice {
   id: string;
@@ -113,6 +123,12 @@ export class FakeStripe {
   failTrialEnd = false;
   /** Every subscription update's form, in order. */
   updates: Array<{ id: string; form: URLSearchParams }> = [];
+  /** Subscription schedules by id (a team tier downgrade). */
+  schedules = new Map<string, FakeSchedule>();
+  /** Every subscription-schedule write's form, in order (the create, the phases, a release). */
+  scheduleCalls: Array<{ id: string; form: URLSearchParams }> = [];
+  /** Set to make creating a subscription schedule fail as a Stripe error (a 500). */
+  failSchedule = false;
   /** Coupons Stripe knows, with their percent off (duration once); others are refused at Checkout as Stripe does. */
   coupons = new Map<string, number>([["dlnew-bf-2026", 50]]);
   #n = 0;
@@ -255,6 +271,49 @@ export class FakeStripe {
         return Response.json(this.subscriptionObject(subscription));
       }
       return Response.json(this.subscriptionObject(subscription));
+    }
+    if (method === "POST" && path === "/v1/subscription_schedules") {
+      if (this.failSchedule) return Response.json({ error: { type: "api_error", message: "An error occurred with our connection to Stripe." } }, { status: 500 });
+      const subscription = this.subscriptions.get(form.get("from_subscription") ?? "");
+      if (!subscription) return Response.json({ error: { message: "No such subscription" } }, { status: 404 });
+      const id = `sub_sched_${String(++this.#n).padStart(12, "a")}`;
+      const schedule: FakeSchedule = {
+        id,
+        status: "not_started",
+        subscription: subscription.id,
+        phases: [{ items: [{ price: subscription.price, quantity: subscription.quantity }], start_date: subscription.created, end_date: subscription.current_period_end }],
+        end_behavior: "release",
+        released: false,
+      };
+      this.schedules.set(id, schedule);
+      this.scheduleCalls.push({ id, form });
+      return Response.json(this.scheduleObject(schedule));
+    }
+    match = /^\/v1\/subscription_schedules\/(.+)\/release$/.exec(path);
+    if (method === "POST" && match) {
+      const schedule = this.schedules.get(match[1]!);
+      if (!schedule) return Response.json({ error: { message: "No such subscription schedule" } }, { status: 404 });
+      schedule.released = true;
+      schedule.status = "released";
+      this.scheduleCalls.push({ id: schedule.id, form });
+      return Response.json(this.scheduleObject(schedule));
+    }
+    match = /^\/v1\/subscription_schedules\/(.+)$/.exec(path);
+    if (method === "POST" && match) {
+      const schedule = this.schedules.get(match[1]!);
+      if (!schedule) return Response.json({ error: { message: "No such subscription schedule" } }, { status: 404 });
+      this.scheduleCalls.push({ id: schedule.id, form });
+      schedule.end_behavior = form.get("end_behavior") ?? schedule.end_behavior;
+      const phases: FakeSchedule["phases"] = [];
+      for (let index = 0; form.get(`phases[${index}][items][0][price]`) !== null; index++) {
+        const price = form.get(`phases[${index}][items][0][price]`)!;
+        const quantity = Number(form.get(`phases[${index}][items][0][quantity]`) ?? 1);
+        const end = form.get(`phases[${index}][end_date]`);
+        phases.push({ items: [{ price, quantity }], ...(end === null ? {} : { end_date: Number(end) }) });
+      }
+      schedule.phases = phases;
+      schedule.status = "active";
+      return Response.json(this.scheduleObject(schedule));
     }
     match = /^\/v1\/customers\/(.+)$/.exec(path);
     if (method === "POST" && match) {
@@ -426,6 +485,22 @@ export class FakeStripe {
 
   priceObject(priceId: string): Record<string, unknown> {
     return { id: priceId, object: "price", unit_amount: this.priceAmount(priceId), recurring: { interval: "month" }, nickname: null, lookup_key: null };
+  }
+
+  scheduleObject(schedule: FakeSchedule): Record<string, unknown> {
+    return {
+      id: schedule.id,
+      object: "subscription_schedule",
+      status: schedule.status,
+      subscription: schedule.subscription,
+      end_behavior: schedule.end_behavior,
+      released: schedule.released,
+      phases: schedule.phases.map((phase) => ({
+        items: phase.items.map((item) => ({ price: this.priceObject(item.price), quantity: item.quantity })),
+        ...(phase.start_date === undefined ? {} : { start_date: phase.start_date }),
+        ...(phase.end_date === undefined ? {} : { end_date: phase.end_date }),
+      })),
+    };
   }
 
   subscriptionObject(subscription: FakeSubscription): Record<string, unknown> {

@@ -151,6 +151,22 @@ describe("team checkout (ENG-189 slice 4)", () => {
     assert.equal((await service.directory().teams()).length, 1);
   });
 
+  it("answers the same team to two claim requests at once (a double click on the success page)", async () => {
+    const { service, stripe } = await world();
+    const owner = await emailSignIn(service, "owner@example.com");
+    const sessionId = await startTeamCheckout(service, owner.token, "team", 2);
+    stripe.pay(sessionId, "owner@example.com");
+    const [first, second] = await Promise.all([
+      web(service, owner.token, "POST", "/web/team/claim", { sessionId }),
+      web(service, owner.token, "POST", "/web/team/claim", { sessionId }),
+    ]);
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal(second.status, 200, await second.clone().text());
+    assert.equal(((await first.json()) as any).team.seats, 2);
+    assert.equal(((await second.json()) as any).team.seats, 2);
+    assert.equal((await service.directory().teams()).length, 1, "one team, not two");
+  });
+
   it("refuses an owner who already owns or is on a team, bad seat counts, and billing off", async () => {
     const { service, admin } = await world();
     const owner = await emailSignIn(service, "owner@example.com");
@@ -235,7 +251,7 @@ describe("team checkout (ENG-189 slice 4)", () => {
     assert.equal((await accountObject(service, account).planState(service.clock.now)).tier, "team");
   });
 
-  it("upgrades a tier prorated now and downgrades at the next renewal", async () => {
+  it("upgrades a tier prorated now, and a downgrade schedules the lower price at the renewal", async () => {
     const { service, stripe, admin } = await world();
     const owner = await emailSignIn(service, "owner@example.com");
     const account = accountNumber(owner);
@@ -251,21 +267,59 @@ describe("team checkout (ENG-189 slice 4)", () => {
     assert.equal(call.form.get("proration_behavior"), "always_invoice");
     for (const id of [account, 101]) assert.equal((await accountObject(service, id).planState(service.clock.now)).tier, "team_plus");
 
-    const subscriptionWrites = () => service.calls.stripe.filter((entry) => entry.method === "POST" && entry.path === `/v1/subscriptions/${team.subscriptionId}`).length;
-    const before = subscriptionWrites();
+    // A downgrade tells Stripe too: a schedule holds the plus price until the period end, then team.
+    const subscription = stripe.subscriptions.get(team.subscriptionId!)!;
     const down = await web(service, owner.token, "POST", "/web/team/tier", { tier: "team" });
     assert.equal(down.status, 200, await down.clone().text());
-    assert.equal(subscriptionWrites(), before, "no Stripe call for a downgrade now");
+    const created = service.calls.stripe.find((entry) => entry.method === "POST" && entry.path === "/v1/subscription_schedules")!;
+    assert.equal(created.form.get("from_subscription"), team.subscriptionId);
+    const scheduleId = [...stripe.schedules.keys()][0]!;
+    const phases = service.calls.stripe.find((entry) => entry.method === "POST" && entry.path === `/v1/subscription_schedules/${scheduleId}`)!;
+    assert.equal(phases.form.get("end_behavior"), "release");
+    assert.equal(phases.form.get("phases[0][items][0][price]"), TEAM_PRICES.team_plus, "phase 1 is the price billed now");
+    assert.equal(phases.form.get("phases[0][items][0][quantity]"), "2");
+    assert.equal(phases.form.get("phases[0][end_date]"), String(subscription.current_period_end), "Stripe's phase end, not ours");
+    assert.equal(phases.form.get("phases[0][proration_behavior]"), "none");
+    assert.equal(phases.form.get("phases[1][items][0][price]"), TEAM_PRICES.team, "phase 2 is the lower tier");
+    assert.equal(phases.form.get("phases[1][items][0][quantity]"), "2");
+    assert.equal(phases.form.get("phases[1][end_date]"), null);
+
+    // The Directory is a display copy of what Stripe now holds: the tier holds this period.
     const view = ((await down.json()) as any).team;
     assert.equal(view.tier, "team_plus", "the tier holds this period");
+    assert.equal(view.tierPending, "team");
+    assert.equal(view.tierPendingAt, subscription.current_period_end * 1000);
+    const stored = (await service.directory().team(team.id))!.team;
+    assert.equal(stored.tier, "team_plus");
+    assert.equal(stored.tierPending, "team");
     for (const id of [account, 101]) assert.equal((await accountObject(service, id).planState(service.clock.now)).tier, "team_plus");
 
-    const subscription = stripe.subscriptions.get(team.subscriptionId!)!;
+    // The renewal: Stripe bills the team price, and invoice.paid applies the downgrade.
     service.clock.now = subscription.current_period_end * 1000 + 1;
+    subscription.price = TEAM_PRICES.team;
     const invoice = invoiceFor(stripe, subscription, { periodEnd: subscription.current_period_end + 30 * 86_400 });
     assert.equal((await webhook(service, "invoice.paid", invoice)).body.outcome, "team_active");
-    assert.equal((await service.directory().team(team.id))!.team.tier, "team");
+    const after = (await service.directory().team(team.id))!.team;
+    assert.equal(after.tier, "team");
+    assert.equal(after.tierPending, null);
     for (const id of [account, 101]) assert.equal((await accountObject(service, id).planState(service.clock.now)).tier, "team");
+  });
+
+  it("answers 502 and changes nothing when Stripe refuses the downgrade schedule", async () => {
+    const { service, stripe } = await world();
+    const owner = await emailSignIn(service, "owner@example.com");
+    const account = accountNumber(owner);
+    await buyTeam(service, stripe, owner.token, "team_plus", 2);
+    const team = (await service.directory().teamOf(account))!;
+    stripe.failSchedule = true;
+    const down = await web(service, owner.token, "POST", "/web/team/tier", { tier: "team" });
+    assert.equal(down.status, 502);
+    assert.equal((await errorOf(down)).code, "billing_error");
+    // Nothing changed: no pending tier, the members stay on plus.
+    const after = (await service.directory().team(team.id))!.team;
+    assert.equal(after.tier, "team_plus");
+    assert.equal(after.tierPending, null);
+    assert.equal((await accountObject(service, account).planState(service.clock.now)).tier, "team_plus");
   });
 
   it("cancels at the period end, then a deleted subscription ends every seat and archives the team", async () => {
