@@ -551,8 +551,6 @@ export interface CacheShareFigures {
   promptTokens: number;
   cachedTokens: number;
   cachedShare: number | null;
-  /** The median of each person's cached share in the group (people with prompt tokens only); null with none. */
-  personShareMedian: number | null;
   people: number;
 }
 
@@ -562,7 +560,7 @@ export type CacheShare = {
   tools: ({ harness: string } & CacheShareFigures)[];
   models: ({ harness: string; model: string } & CacheShareFigures)[];
   upstreams: ({ harness: string; model: string; upstream: string } & CacheShareFigures)[];
-  people: ({ githubId: number; harness: string } & Omit<CacheShareFigures, "personShareMedian">)[];
+  people: ({ githubId: number; harness: string } & CacheShareFigures)[];
 };
 
 export interface ProviderReport {
@@ -3545,8 +3543,8 @@ export class DirectoryObject extends DurableObject {
         excluded,
       )
       .toArray();
-    type Group = { prompt: number; cached: number; requests: number; errors: number; people: Map<number, number>; perPerson: Map<number, { prompt: number; cached: number }> };
-    const blank = (): Group => ({ prompt: 0, cached: 0, requests: 0, errors: 0, people: new Map(), perPerson: new Map() });
+    type Group = { prompt: number; cached: number; requests: number; errors: number; people: Map<number, number> };
+    const blank = (): Group => ({ prompt: 0, cached: 0, requests: 0, errors: 0, people: new Map() });
     const byHarness = new Map<string, Group>();
     const byModel = new Map<string, Group>();
     const byUpstream = new Map<string, Group>();
@@ -3557,10 +3555,6 @@ export class DirectoryObject extends DurableObject {
       group.requests += 1;
       if (row.status !== "ok") group.errors += 1;
       group.people.set(row.github_id, (group.people.get(row.github_id) ?? 0) + row.prompt_tokens);
-      let person = group.perPerson.get(row.github_id);
-      if (!person) group.perPerson.set(row.github_id, (person = { prompt: 0, cached: 0 }));
-      person.prompt += row.prompt_tokens;
-      person.cached += row.cached_tokens;
     };
     const groupFor = <K>(map: Map<K, Group>, key: K): Group => {
       let group = map.get(key);
@@ -3587,9 +3581,9 @@ export class DirectoryObject extends DurableObject {
       cachedShare: share(group.cached, group.prompt),
       people: group.people.size,
     });
-    const table = <T>(map: Map<string, Group>, split: (key: string) => T): Array<T & CacheShareFigures> =>
+    const table = <T>(map: Map<string, Group>, split: (key: string) => T): Array<T & ReturnType<typeof figures>> =>
       [...map.entries()]
-        .map(([key, group]) => ({ ...split(key), ...figures(group), personShareMedian: medianShare(group.perPerson) }))
+        .map(([key, group]) => ({ ...split(key), ...figures(group) }))
         .sort((a, b) => b.promptTokens - a.promptTokens);
     const people = [...byPerson.entries()]
       .map(([githubId, person]) => ({ githubId, harness: person.harness, ...figures(person.group) }))
@@ -6764,22 +6758,6 @@ export function percentile(sorted: number[], p: number): number | null {
 /** Cached prompt tokens as a share of prompt tokens, 0..1; null when there were none. */
 export function share(cached: number, promptTokens: number): number | null {
   return promptTokens > 0 ? round(cached / promptTokens, 4) : null;
-}
-
-/**
- * The median of each person's cached share in a group (people with prompt tokens only), to 4
- * places: the middle value with an odd count, the average of the two middle values with an even
- * one. Null when the group has no people.
- */
-function medianShare(perPerson: Map<number, { prompt: number; cached: number }>): number | null {
-  const shares = [...perPerson.values()]
-    .filter((person) => person.prompt > 0)
-    .map((person) => person.cached / person.prompt)
-    .sort((a, b) => a - b);
-  if (shares.length === 0) return null;
-  const middle = Math.floor(shares.length / 2);
-  const median = shares.length % 2 === 1 ? shares[middle]! : (shares[middle - 1]! + shares[middle]!) / 2;
-  return round(median, 4);
 }
 
 function round(value: number, places = 6): number {
