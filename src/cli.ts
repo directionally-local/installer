@@ -21,7 +21,6 @@ import { piCommand } from "./laptop/pi.js";
 import { codexCommand } from "./laptop/codex.js";
 import { grokCommand } from "./laptop/grok.js";
 import { conductorCommand, proxyCommand } from "./laptop/proxy.js";
-import { t3Command } from "./laptop/t3.js";
 import { t3OpenCommand, t3RemoveCommand, t3SetupCommand } from "./laptop/t3-setup.js";
 import { acpCommand, zedCommand } from "./laptop/zed.js";
 import { apiKeyCommand, dlKeyFromFreeTier } from "./laptop/api-key.js";
@@ -121,18 +120,10 @@ On your laptop:
   dl api-key              your dl key and base URLs for any other tool (Cursor, Cline, Roo, Kilo,
                           Continue, Zed, Aider, OpenCode…): OpenAI-style https://api.dl.new/v1,
                           Anthropic-style https://api.dl.new/anthropic. More keys: dl.new/keys
-  dl t3                   the T3 Code app on dl: adds "dl claude" the first time (signs in,
-                          nothing to paste) and opens it, new threads on DeepSeek (macOS). Without
-                          the app it says so and how to install it; --browser uses T3 Code in your
-                          browser instead. Any other ARGS run your own T3 Code server (t3; dl t3
-                          serve for no browser) with its Claude Code and OpenCode on your dl plan
-                          while dl t3 runs; ARGS go to t3. On a server without the app, ARGS or
-                          none, it starts that server and asks before turning on OpenCode in T3
-                          Code's settings (~/.t3/userdata/settings.json; backs it up);
-                          --dl-enable-opencode turns it on without asking
-  dl t3 setup             add "dl claude" to T3 Code (DeepSeek, and Kimi on Plus and Max) and start
-                          new threads on it; signs in if needed, nothing to paste. Restarts the
-                          T3 Code app if it's open (macOS)
+  dl t3                   the T3 Code desktop app (macOS) on dl: adds "dl claude" the first time
+                          (signs in, nothing to paste), opens it, new threads on DeepSeek. Without
+                          the app it says so and how to install it; running it again brings an
+                          already set-up app to the front
   dl t3 remove            take dl claude out of T3 Code and put back the default model it replaced
   dl zed                  add dl to Zed as an agent (Autopilot over ACP, your own provider or the free
                           tier, signs in first if needed); edits Zed's settings.json after a backup,
@@ -308,8 +299,6 @@ export interface MainOptions {
   /** `dl usage`; the real one unless replaced. */
   usage?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl t3`; the real one unless replaced. */
-  t3?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
-  /** `dl t3` with no arguments; the real one unless replaced. */
   t3Open?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl t3 setup`; the real one unless replaced. */
   t3Setup?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
@@ -440,10 +429,8 @@ export async function main(
   // `dl t3 setup` / `dl t3 remove`: dl claude in T3 Code's settings, so T3 Code has dl with nothing pasted.
   if (argv[0] === "t3" && argv[1] === "setup") return await (options.t3Setup ?? t3SetupCommand)(argv.slice(2), io);
   if (argv[0] === "t3" && argv[1] === "remove") return await (options.t3Remove ?? t3RemoveCommand)(argv.slice(2), io);
-  // `dl t3`: the T3 Code app on dl claude, opened; without the app, or with --browser, today's server.
-  if (argv[0] === "t3" && (argv[1] === undefined || argv[1] === "--browser")) return (await used("t3"), await (options.t3Open ?? t3OpenCommand)(argv.slice(1), io));
-  // `dl t3 ARGS`: like `dl opencode`, for T3 Code's server, whose Claude Code and OpenCode get free tokens.
-  if (argv[0] === "t3") return (await used("t3"), await (options.t3 ?? t3Command)(argv.slice(1), io));
+  // `dl t3`: the T3 Code desktop app on dl claude, set up and opened; any args are refused.
+  if (argv[0] === "t3") return (await used("t3"), await (options.t3Open ?? t3OpenCommand)(argv.slice(1), io));
   // `dl acp ARGS`: Autopilot as an ACP agent on stdio (editors run it); stdout is the protocol's.
   if (argv[0] === "acp") return await (options.acp ?? acpCommand)(argv.slice(1), { out: io.err, err: io.err });
   // `dl zed [remove|--print]`: add dl to Zed's external agents.
@@ -1153,7 +1140,7 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
     pi: options.pi ?? piCommand,
     codex: options.codex ?? codexCommand,
     grok: options.grok ?? grokCommand,
-    t3: options.t3 ?? t3Command,
+    t3: t3OpenCommand,
   };
   const prompter = options.prompter ?? new TtyPrompter({ color: io.color === true });
   // Asked only with a person at both ends of the terminal, and never in CI or a background run.

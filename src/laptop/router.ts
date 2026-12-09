@@ -538,7 +538,7 @@ export function setupSteps(spec: AgentSpec, key: DlKey, models: readonly string[
     case "pi":
       return ["Install Pi (npm i -g @earendil-works/pi-coding-agent), then run dl pi."];
     case "t3":
-      return ["Install the T3 Code CLI (npm i -g t3), then run dl t3."];
+      return ["Install the T3 Code desktop app (macOS) from https://github.com/pingdotgg/t3code/releases, then run dl t3."];
     default:
       return [`In ${spec.name}'s settings, add an OpenAI-compatible provider with the base URL, key and ${others.length ? "models" : "model"} below.`, `(Tools that speak Anthropic's API use ${anthropic}.)`];
   }

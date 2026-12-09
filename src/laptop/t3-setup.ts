@@ -3,14 +3,13 @@ import { constants as fsConstants } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL } from "./claude.js";
+import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL, SAME_AS_OPUS_PREFIX } from "./claude.js";
 import { browserSignIn, dlKeyPath, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
 import { freeTierModels } from "./opencode.js";
-import { claudePlanRoles, planModelName, planOrder } from "./plan-models.js";
-import { t3Command } from "./t3.js";
+import { claudePlanRoles, planModelLabel, planModelName, planOrder } from "./plan-models.js";
 
 /**
- * `dl t3 setup` / `dl t3 remove`: a "dl claude" provider in T3 Code with nothing pasted.
+ * `dl t3` / `dl t3 setup` / `dl t3 remove`: a "dl claude" provider in T3 Code with nothing pasted.
  *
  * T3 Code reads its provider instances from ~/.t3/userdata/settings.json ($T3CODE_HOME/userdata
  * when set). dl writes one instance, "dl-claude": T3 Code's own Claude agent driver
@@ -108,10 +107,6 @@ export interface T3SetupDeps {
   sleep?: (ms: number) => Promise<void>;
   /** How long looking for T3 Code may take before dl says it can't tell; 20 s unless replaced. */
   detectTimeoutMs?: number;
-  /** `dl t3` (not `dl t3 setup`): restart a running T3 Code even when the settings already match. */
-  restartIfUnchanged?: boolean;
-  /** `dl t3` with args when the desktop app isn't installed; t3Command unless replaced. */
-  t3?: (args: string[], io: T3SetupIO) => Promise<number>;
   /** A pid's command line, for the restart command; /proc/PID/cmdline unless replaced. */
   commandLine?: (pid: number) => Promise<string | undefined>;
   /** Where to look for the app bundle; /Applications and ~/Applications unless replaced. */
@@ -130,9 +125,21 @@ export function t3SetupStatePath(env: Env): string {
 }
 
 /** The provider instance dl writes: T3 Code's Claude agent on dl's Anthropic endpoint. */
-export function dlClaudeInstance(input: { key: string; origin: string; models: readonly { id: string }[] }): Record<string, unknown> {
+export function dlClaudeInstance(input: { key: string; origin: string; models: readonly { id: string }[]; plan?: string | null }): Record<string, unknown> {
   const env = (name: string, value: string, sensitive = false) => ({ name, value, sensitive });
+  const plan = input.plan ?? null;
   const roles = claudePlanRoles(input.models);
+  // Free is a key whose rows are all DeepSeek (as claudeEnv treats it): one model, so the Opus
+  // row carries the name and the other rows say they are the same. A paid key, whose model list
+  // includes Kimi/Hy4/GLM, names each row for its model even when the saved plan is stale.
+  const allDeepSeek = roles.opus === CLAUDE_MODEL && roles.sonnet === CLAUDE_MODEL && roles.haiku === CLAUDE_MODEL && roles.fable === CLAUDE_MODEL;
+  const free = allDeepSeek && (!plan || plan.toLowerCase() === "free");
+  // The same labels `dl claude` shows its model rows (claudeEnv): T3 Code's picker reads them
+  // from here, so a Plus key shows "dl / Kimi K3.1 (Plus)" and "dl / DeepSeek … (Plus)", and a
+  // Free key names the Opus row and marks the other three as the same model.
+  const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
+  const rowName = (role: keyof typeof roles) =>
+    free ? (role === "opus" ? deepseek : `${SAME_AS_OPUS_PREFIX}${deepseek}`) : planModelLabel({ id: roles[role] }, plan);
   return {
     driver: "claudeAgent",
     displayName: DL_CLAUDE_DISPLAY_NAME,
@@ -147,9 +154,13 @@ export function dlClaudeInstance(input: { key: string; origin: string; models: r
       env("ANTHROPIC_API_KEY", ""),
       env("ANTHROPIC_MODEL", CLAUDE_MODEL),
       env("ANTHROPIC_DEFAULT_OPUS_MODEL", roles.opus),
-      env("ANTHROPIC_DEFAULT_SONNET_MODEL", CLAUDE_MODEL),
+      env("ANTHROPIC_DEFAULT_OPUS_MODEL_NAME", rowName("opus")),
+      env("ANTHROPIC_DEFAULT_SONNET_MODEL", roles.sonnet),
+      env("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME", rowName("sonnet")),
       env("ANTHROPIC_DEFAULT_HAIKU_MODEL", roles.haiku),
+      env("ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME", rowName("haiku")),
       env("ANTHROPIC_DEFAULT_FABLE_MODEL", roles.fable),
+      env("ANTHROPIC_DEFAULT_FABLE_MODEL_NAME", rowName("fable")),
       env("ANTHROPIC_SMALL_FAST_MODEL", CLAUDE_MODEL),
       env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(CLAUDE_CONTEXT_WINDOW)),
     ],
@@ -563,16 +574,10 @@ export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3Setu
     if (!key) return 1;
   }
   const models = await (deps.models ?? defaultModels)(key);
-  const input = { instance: dlClaudeInstance({ key: key.key, origin: key.baseUrl, models }), preferences: dlClaudePreferences(models), path: r.path };
+  const input = { instance: dlClaudeInstance({ key: key.key, origin: key.baseUrl, models, plan: key.plan ?? null }), preferences: dlClaudePreferences(models), path: r.path };
 
   if (!applySetup(first.settings, input).changed) {
-    // `dl t3` means "T3 Code on dl, now": the app holds its settings in memory, so one that was
-    // already running still has the old file. Restart it (nothing to write). `dl t3 setup` only
-    // reports, and leaves a running app alone.
-    if (deps.restartIfUnchanged === true) {
-      const restarted = await withT3Stopped(io, r, "dl t3", async () => 0);
-      if (restarted !== 0) return restarted;
-    }
+    // Already set up: write nothing and leave a running app alone. `dl t3` then just focuses it.
     io.out(`dl claude is already set up in T3 Code (${r.path}).\n`);
     return 0;
   }
@@ -664,7 +669,7 @@ async function isDirectory(path: string): Promise<boolean> {
  * The app bundle in `folder` (macOS): "T3 Code.app", else a channel build named with a suffix.
  * T3 Code ships Stable, Beta and Nightly; its desktop package.json names the default
  * "T3 Code (Beta)", so on a beta machine the bundle is "T3 Code (Beta).app" and LaunchServices'
- * exact-name lookup misses it. The person still wants the app, not the browser.
+ * exact-name lookup misses it. The person still wants the app.
  */
 async function bundleIn(folder: string): Promise<AppBundle | undefined> {
   const exact = join(folder, `${T3_APP}.app`);
@@ -696,8 +701,8 @@ export interface AppLookup {
  * probe: `open -Ra` by name, then any "T3 Code*.app" (channel builds) in the two Applications
  * folders, then Spotlight by display-name prefix (an app kept elsewhere, e.g. launched from the
  * DMG), then a copy that is already running. It returns the bundle path, so opening does not need
- * LaunchServices to know the name. One exact-name probe made `dl t3` fall back to the browser
- * silently on a machine whose app is "T3 Code (Beta).app" (6 Dec).
+ * LaunchServices to know the name. One exact-name probe made `dl t3` miss the app on a machine
+ * whose app is "T3 Code (Beta).app" (6 Dec).
  */
 async function findApp(r: Resolved, folders: readonly string[]): Promise<AppLookup> {
   const probe = `open -Ra "${T3_APP}"`;
@@ -732,33 +737,30 @@ async function findApp(r: Resolved, folders: readonly string[]): Promise<AppLook
 }
 
 export const OPEN_DONE_LINE = "T3 Code is open. New threads start on dl claude.";
-/** `dl t3 --browser`: T3 Code's server in the browser, chosen, not a fallback. */
-export const BROWSER_ARG = "--browser";
-export const BROWSER_LINE = `Using T3 Code's server in your browser instead (${BROWSER_ARG}).`;
+export const T3_MACOS_ONLY_LINE = "The T3 Code desktop app is a macOS app. dl t3 only sets up and opens that app now, so it can't run here. On a Mac, install it from https://github.com/pingdotgg/t3code/releases, then run dl t3.";
+export const T3_BROWSER_GONE_LINE = "dl t3 --browser is gone: dl t3 only sets up and opens the T3 Code desktop app (macOS) now. Install it from https://github.com/pingdotgg/t3code/releases, then run dl t3.";
+export const T3_NO_ARGS_LINE = "dl t3 doesn't take arguments anymore: it only sets up and opens the T3 Code desktop app (macOS). Use dl t3 setup or dl t3 remove.";
 
 /**
- * `dl t3` with no arguments: on a Mac with the T3 Code app, makes sure dl claude is in it (signing
- * in on the first run, which also starts the app again) and opens it. Without the app it says why,
- * how to install it and `dl t3 --browser`, and stops; it never falls back to the browser silently.
- * `dl t3 --browser` is the server path by choice. Anywhere but macOS it is today's `dl t3`: T3
- * Code's server through dl, with ARGS passed on to t3.
+ * `dl t3`: on a Mac with the T3 Code app, makes sure dl claude is in it (signing in on the first
+ * run, which also starts the app again) and opens it. Without the app it says why and how to
+ * install it, and stops. Anywhere but macOS it says the app is macOS-only and stops.
  */
 export async function t3OpenCommand(args: string[], io: T3SetupIO, deps: T3SetupDeps = {}): Promise<number> {
+  if (args.length > 0) {
+    io.err(`${args.includes("--browser") ? T3_BROWSER_GONE_LINE : T3_NO_ARGS_LINE}\n`);
+    return 2;
+  }
   const r = resolve(deps);
-  if (args.includes(BROWSER_ARG)) {
-    io.out(`${BROWSER_LINE}\n`);
-    return await (deps.t3 ?? t3Command)(
-      args.filter((arg) => arg !== BROWSER_ARG),
-      io,
-    );
+  if (r.platform !== "darwin") {
+    io.err(`${T3_MACOS_ONLY_LINE}\n`);
+    return 1;
   }
   io.out("Checking T3 Code…\n");
-  // The desktop app is a macOS app; elsewhere `dl t3` is the server, as it always was.
-  if (r.platform !== "darwin") return await (deps.t3 ?? t3Command)(args, io);
 
   const found = await withTimeout(findApp(r, deps.appFolders ?? appFolders(r.env.HOME?.trim() || homedir())), r.detectTimeoutMs);
   if (found === "timeout") {
-    io.err(`Couldn't find the T3 Code app (looking took over ${r.detectTimeoutMs / 1000}s). Run dl t3 ${BROWSER_ARG} to use T3 Code in your browser.\n`);
+    io.err(`Couldn't find the T3 Code app (looking took over ${r.detectTimeoutMs / 1000}s). Install it from https://github.com/pingdotgg/t3code/releases, then run dl t3 again.\n`);
     return 1;
   }
   if (!found.app) {
@@ -766,13 +768,12 @@ export async function t3OpenCommand(args: string[], io: T3SetupIO, deps: T3Setup
       `T3 Code's desktop app wasn't found (T3 Code, T3 Code (Beta), T3 Code (Nightly)), so dl didn't open it ` +
         `(${found.looked[0]}: exit ${found.launchServicesCode ?? "?"}).\n` +
         `Looked in ${found.looked.slice(1).join(", ")} and among running apps.\n` +
-        `Install it from https://github.com/pingdotgg/t3code/releases, then run dl t3 again.\n` +
-        `Or use T3 Code in your browser: dl t3 ${BROWSER_ARG}.\n`,
+        `Install it from https://github.com/pingdotgg/t3code/releases, then run dl t3 again.\n`,
     );
     return 1;
   }
 
-  const code = await t3SetupCommand(args, io, { ...deps, restartIfUnchanged: true });
+  const code = await t3SetupCommand([], io, deps);
   if (code !== 0) return code;
   const target = found.app.path ?? found.app.name;
   const opened = await withTimeout(r.run("open", ["-a", target]), r.detectTimeoutMs);

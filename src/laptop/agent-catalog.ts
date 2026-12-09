@@ -14,7 +14,8 @@ import { delimiter, join } from "node:path";
  * the agent's own config folder isn't there to say so.
  *
  * What dl does with each, once picked (router.ts):
- *  - `dl`: a CLI dl starts itself on the person's dl key (dl claude, dl opencode, dl pi, dl codex, dl grok, dl t3).
+ *  - `dl`: a CLI dl starts itself on the person's dl key (dl claude, dl opencode, dl pi, dl codex, dl grok),
+ *    or the T3 Code desktop app it sets up and opens (dl t3).
  *  - `steps`: anything else that takes a custom OpenAI- or Anthropic-style endpoint: dl prints
  *    exactly where to put the key and base URL.
  *  - `noCustomModels`: agents that only use their own vendor's models (so far): dl can't route

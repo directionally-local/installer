@@ -83,7 +83,7 @@ describe("dl <agent> counts as a pick", () => {
     await main(["claude"], io, { claude: async () => 0, reportPick, recordAgentUse });
     await main(["opencode"], io, { opencode: async () => 0, reportPick, recordAgentUse });
     await main(["pi"], io, { pi: async () => 0, reportPick, recordAgentUse });
-    await main(["t3"], io, { t3: async () => 0, reportPick, recordAgentUse });
+    await main(["t3"], io, { t3Open: async () => 0, reportPick, recordAgentUse });
     assert.deepEqual(picks.map((p) => [p.agent, "found" in p]), [["claude-code", false], ["opencode", false], ["pi", false], ["t3", false]]);
     assert.ok(picks.every((p) => /^\d+\.\d+\.\d+/.test(p.dlVersion)));
   });
