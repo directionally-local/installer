@@ -461,6 +461,8 @@ export const RUNTIME_SETTINGS = {
   pilotSignup: { kind: "flag", env: "PILOT_SIGNUP" },
   /** The addresses the pilot sign-up lets in (comma-separated; an entry starting with "@" matches that domain); [] for none. */
   pilotEmails: { kind: "emails", env: "PILOT_EMAILS" },
+  /** End-to-end tests only (ENG-480): the addresses /admin/e2e/* answers for; [] for none, and then those routes 404. */
+  e2eAllowlist: { kind: "emails", env: "E2E_ALLOWLIST" },
   /** An automatic top-up when a Free account hits its week's cap, once per account, ever (default off). */
   autoTopupOn: { kind: "flag", env: "AUTO_TOPUP" },
   /** Real tokens (95.5% caching applied) the automatic top-up gives, once per account (default 50M; enforced as counted). */

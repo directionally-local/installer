@@ -219,6 +219,7 @@ describe("runtime settings (units)", () => {
       freePlanDeviceSignIn: false,
       pilotSignup: false,
       pilotEmails: [],
+      e2eAllowlist: [],
       freePlanWeeklyRealTokens: 10_000_000,
       "freePlanTokens.hy4": 16_000_000,
       "freePlanTokens.glm": 3_000_000,
