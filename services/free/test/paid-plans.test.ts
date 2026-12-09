@@ -9,7 +9,7 @@ import { bonusBlock, canGrantOneMore, measuredRunRate, projectedSpend, weeksLeft
 import { SAFEGUARD_MODEL } from "../src/presend-guard.js";
 import { toAnthropicStream } from "../src/anthropic.js";
 import { bonusAccountView, planLimitsView } from "../src/plan-usage.js";
-import { weekStart } from "../src/week.js";
+import { weekEnd, weekStart } from "../src/week.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
@@ -843,8 +843,8 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
   }
 
   /** This week's meter for a model, as if it were already spent. */
-  function spendMeter(service: Service, model: string, counted: number): void {
-    accountDb(service).prepare("INSERT OR REPLACE INTO model_usage (week_start, model, counted) VALUES (?, ?, ?)").run(weekStart(NOW), model, counted);
+  function spendMeter(service: Service, model: string, counted: number, now = NOW): void {
+    accountDb(service).prepare("INSERT OR REPLACE INTO model_usage (week_start, model, counted) VALUES (?, ?, ?)").run(weekStart(now), model, counted);
   }
 
   it("every standard plan's model, at its cap, names exactly that model and DeepSeek", () => {
@@ -923,5 +923,22 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     service.clock.now += DAY;
     const next = (await service.signIn({ id: 100, login: "alice" })).access_token;
     assert.equal((await chat(service, next, KIMI)).headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+  });
+
+  it("says it again once the week rolls over (the claim is week-scoped)", async () => {
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
+    await subscribe(service, "plus");
+    spendMeter(service, KIMI, countedLimit(100_000, 0.02));
+    const first = await chat(service, token, KIMI, {}, { "x-session-id": "long-run" });
+    assert.equal(first.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal((await chat(service, token, KIMI, {}, { "x-session-id": "long-run" })).headers.get("x-dl-notice"), null);
+    // Monday 00:00 UTC: a new plan week, a new meter and a new claim, even for the same session.
+    const nextWeek = weekEnd(NOW);
+    service.clock.now = nextWeek;
+    spendMeter(service, KIMI, countedLimit(100_000, 0.02), nextWeek);
+    const next = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const again = await chat(service, next, KIMI, {}, { "x-session-id": "long-run" });
+    assert.equal(again.status, 200, await again.clone().text());
+    assert.equal(again.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
   });
 });

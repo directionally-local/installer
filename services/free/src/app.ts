@@ -121,7 +121,7 @@ import { measureKey } from "./provider-store.js";
 import { isResponse, toChatCompletion, toChatStream, toResponsesRequest } from "./openai-responses.js";
 import { anthropicError, errorStatus, estimateInputTokens, toAnthropicMessage, toAnthropicStream, toChatRequest } from "./anthropic.js";
 import { failedStream, responseAsStream, responseId, responsesError, streamFailure, toChatRequest as responsesToChat, toResponse, toResponsesStream } from "./responses.js";
-import { DAY_MS, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
+import { DAY_MS, dayStart, isoDay, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { planResetValues } from "./plan-reset.js";
 import { adminPersonPlan } from "./plan-admin.js";
 import { adminTeams } from "./team-admin.js";
@@ -5668,7 +5668,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // so the same line repeated before each of them is what a user complained about (ENG-504).
   // Clients that send no session id get it once a UTC day per model.
   if (planServe?.serveNotice !== undefined && answered.status === 200) {
-    const session = sessionKey ?? `day:${Math.floor(c.now() / DAY_MS)}`;
+    const session = sessionKey ?? `day:${dayStart(c.now())}`;
     if (await person.claimPlanNotice(`serve:${asked.id}:${session}`, c.now())) notices.push(planServe.serveNotice);
   }
   const budgetOn = gate.config.planBudgetOn !== false;
