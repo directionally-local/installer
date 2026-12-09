@@ -27,6 +27,13 @@ export interface PlanServe {
   view: ModelMeter | undefined;
   /** Shown at the start of the answer (and in x-dl-notice). */
   notices: string[];
+  /**
+   * The notice that the plan serves DeepSeek in place of the model asked for. It rides at the
+   * start of the answer like `notices`, but the caller shows it once per session and model
+   * instead of on every request: an agent's tool calls send one request each, and the same line
+   * before every answer is noise (ENG-504).
+   */
+  serveNotice?: string;
   /** A fallback model serves in place of the requested one. */
   fellBack: boolean;
   /** Paid from the GPT-6 launch bonus. */
@@ -93,7 +100,7 @@ export async function planRoute(input: {
     if (state.bonusUsd >= config.gpt6BonusWeeklyUsd) {
       const deepseek = meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config, state.extra);
       if (state.fallback && input.deepseekAvailable && deepseek && deepseek.counted < deepseek.limit) {
-        return { kind: "serve", model: DEEPSEEK_MODEL, meter: tokenMeter(deepseek, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)), view: deepseek, notices: [fallbackNotice(BONUS_NAME, deepseek.name)], fellBack: true, bonus: false };
+        return { kind: "serve", model: DEEPSEEK_MODEL, meter: tokenMeter(deepseek, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)), view: deepseek, notices: [], serveNotice: fallbackNotice(BONUS_NAME, deepseek.name), fellBack: true, bonus: false };
       }
       return gptRefusal("bonus_used_up", bonusRefusalMessage("used_up", timeLeft(now, weekEnd(now))));
     }
@@ -115,7 +122,8 @@ export async function planRoute(input: {
     model: decision.model,
     meter: tokenMeter(decision.meter, weight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)),
     view: decision.meter,
-    notices: decision.fallbackNotice ? [decision.fallbackNotice] : [],
+    notices: [],
+    ...(decision.fallbackNotice ? { serveNotice: decision.fallbackNotice } : {}),
     fellBack: decision.fellBack,
     bonus: false,
   };
@@ -133,7 +141,7 @@ export function afterMeterFull(input: { plan: Plan; state: PlanState; served: Pl
   const counted = { ...state.counted, [served.model]: Number.MAX_SAFE_INTEGER };
   if (served.model !== DEEPSEEK_MODEL) {
     const decision = decide({ plan, requested: served.model, counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, now });
-    if (decision.kind === "serve") return { kind: "serve", model: decision.model, meter: tokenMeter(decision.meter, config.cachedTokenWeight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)), view: decision.meter, notices: decision.fallbackNotice ? [decision.fallbackNotice] : [], fellBack: true, bonus: false };
+    if (decision.kind === "serve") return { kind: "serve", model: decision.model, meter: tokenMeter(decision.meter, config.cachedTokenWeight, config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra)), view: decision.meter, notices: [], ...(decision.fallbackNotice ? { serveNotice: decision.fallbackNotice } : {}), fellBack: true, bonus: false };
     return decision;
   }
   const view = served.view ?? meterFor(plan, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config, state.extra)!;
