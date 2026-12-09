@@ -1192,8 +1192,9 @@ function packCatalog(packs: ReadonlyArray<{ id: string; usd: number; realDeepsee
 }
 
 /** GET /web/account's body (also in every session response). */
-async function accountView(c: Ctx, accountNumber: number) {
+export async function accountView(c: Ctx, accountNumber: number) {
   const { config } = await runtime(c);
+
   const person = account(c, accountNumber);
   const [stored, identities, billing, settings, plan, gate, bars, noticeRow, grants] = await Promise.all([
     directory(c).getPerson(accountNumber),

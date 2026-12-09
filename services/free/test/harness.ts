@@ -431,8 +431,9 @@ export function servedRecently(service: Service, upstream: string, model: string
   db.prepare("INSERT INTO upstream_last_ok (upstream, model, at) VALUES (?, ?, ?) ON CONFLICT(upstream, model) DO UPDATE SET at = MAX(upstream_last_ok.at, excluded.at)").run(upstream, model, at);
 }
 
-export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean } = {}): Promise<Service> {  const [{ createHandler }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }] = await Promise.all([
+export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }] = await Promise.all([
     import("../src/app.js"),
+    import("../src/accounts.js"),
     import("../src/auth-object.js"),
     import("../src/directory-object.js"),
     import("../src/account-object.js"),
@@ -730,7 +731,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     request,
     signIn,
     directory: () => namespaces.DIRECTORY.getByName("directory"),
-    account: (githubId) => namespaces.ACCOUNT.getByName(`gh:${githubId}`),
+    account: (githubId) => namespaces.ACCOUNT.getByName(accountObjectName(githubId)),
     namespaces: namespaces as never,
   };
   requestsOf.set(request, service);

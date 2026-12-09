@@ -59,6 +59,12 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   pilotSignup: boolean;
   /** The addresses the pilot sign-up lets in (PILOT_EMAILS, comma-separated; an entry starting with "@" matches that domain). */
   pilotEmails: string[];
+  /**
+   * End-to-end tests' addresses (E2E_ALLOWLIST, comma-separated): `POST /admin/e2e/login-code` and
+   * `/admin/e2e/plan` answer for these only, and 404 for everything while the list is empty. An
+   * entry starting with "@" matches that domain, like PILOT_EMAILS.
+   */
+  e2eAllowlist: string[];
   /** Optional: without it the service never calls OpenRouter (Luminal serves, or nothing does). */
   openRouterApiKey: string | undefined;
   githubClientId: string;
@@ -614,6 +620,7 @@ export const DEFAULTS = {
   blockedEmails: [],
   pilotSignup: false,
   pilotEmails: [] as string[],
+  e2eAllowlist: [] as string[],
   domainSignupsPerDay: 10,
   domainLimitRefuse: false,
   openAdmission: false,
@@ -878,6 +885,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     freePlanDeviceSignIn: flag(env.FREE_PLAN_DEVICE_SIGN_IN, FREE_PLAN_DEFAULTS.freePlanDeviceSignIn, "FREE_PLAN_DEVICE_SIGN_IN"),
     pilotSignup: flag(env.PILOT_SIGNUP, DEFAULTS.pilotSignup, "PILOT_SIGNUP"),
     pilotEmails: pilotEmails(env.PILOT_EMAILS),
+    e2eAllowlist: pilotEmails(env.E2E_ALLOWLIST),
     autoTopupOn: flag(env.AUTO_TOPUP, FREE_PLAN_DEFAULTS.autoTopupOn, "AUTO_TOPUP"),
     autoTopupRealTokens: whole(env.AUTO_TOPUP_REAL_TOKENS, FREE_PLAN_DEFAULTS.autoTopupRealTokens, "AUTO_TOPUP_REAL_TOKENS"),
     referralRewardRealTokens: whole(env.REFERRAL_REWARD_REAL_TOKENS, FREE_PLAN_DEFAULTS.referralRewardRealTokens, "REFERRAL_REWARD_REAL_TOKENS"),
