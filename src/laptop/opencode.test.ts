@@ -258,6 +258,11 @@ describe("OpenCode's config for a run", () => {
     assert.equal(config.$schema, "https://opencode.ai/config.json");
     assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1017");
     assert.equal(config.small_model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    assert.deepEqual(config.agent, {
+      title: { model: "dl/deepseek/deepseek-v4.1-flash-1017" },
+      summary: { model: "dl/deepseek/deepseek-v4.1-flash-1017" },
+      compaction: { model: "dl/deepseek/deepseek-v4.1-flash-1017" },
+    });
     const provider = (config.provider as Record<string, any>).dl;
     assert.equal(provider.name, PROVIDER_NAME);
     assert.equal(provider.name.trim(), "dl", "the heading reads dl");
@@ -285,7 +290,7 @@ describe("OpenCode's config for a run", () => {
     assert.equal(provider.models[FREE_TIER_MODELS[0]!.id].name, "dl / DeepSeek V4.1 Flash (Plus)");
     assert.equal(provider.models["gpt-6-luna"].name, "dl / GPT-6 Luna (Plus)");
     // Only dl's provider and top-level default/small model are set; no enabled/disabled lists.
-    assert.deepEqual(Object.keys(config), ["$schema", "model", "small_model", "provider"]);
+    assert.deepEqual(Object.keys(config), ["$schema", "model", "small_model", "agent", "provider"]);
     assert.doesNotMatch(JSON.stringify(config), /disabled_providers|enabled_providers/);
   });
 
@@ -302,10 +307,25 @@ describe("OpenCode's config for a run", () => {
     assert.equal((opencodeConfig({ origin: ORIGIN, models: FREE_TIER_MODELS }).provider as Record<string, any>).dl.name, PROVIDER_NAME);
   });
 
-  it("falls back to the first model when DeepSeek isn't listed", () => {
-    const config = opencodeConfig({ origin: ORIGIN, models: [LUNA] });
+  it("never makes a non-DeepSeek plan model the small model on a paid plan", () => {
+    // A Plus key's /v1/models: Kimi first, as the service lists it. A naive "first model" pick
+    // would make OpenCode run titles, summaries and compaction on Kimi (ENG-504).
+    const KIMI = { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1", contextWindow: 262_144, maxOutputTokens: 32_768, vision: false };
+    const config = opencodeConfig({ origin: ORIGIN, models: [KIMI, ...FREE_TIER_MODELS], plan: "plus" });
+    assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(config.small_model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    const agent = config.agent as Record<string, { model: string }>;
+    assert.deepEqual(Object.keys(agent).sort(), ["compaction", "summary", "title"]);
+    for (const entry of Object.values(agent)) assert.equal(entry.model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    assert.doesNotMatch(JSON.stringify({ small_model: config.small_model, agent }), /kimi|moonshot|glm/i);
+  });
+
+  it("leaves the small model unset rather than pick a non-DeepSeek plan model", () => {
+    const KIMI = { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1", contextWindow: 262_144, maxOutputTokens: 32_768, vision: false };
+    const config = opencodeConfig({ origin: ORIGIN, models: [LUNA, KIMI] });
     assert.equal(config.model, "dl/gpt-6-luna");
-    assert.equal(config.small_model, "dl/gpt-6-luna");
+    assert.equal("small_model" in config, false);
+    assert.equal("agent" in config, false);
   });
 
   it("keeps the built-in list in step with the service's models other agents get (no GPT-6: Autopilot only)", async () => {
