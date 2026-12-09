@@ -5287,8 +5287,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const planLimitError = async (failed: Extract<Awaited<ReturnType<typeof reserveFor>>, { code: "plan_limit" }>): Promise<Response | undefined> => {
     const quota = quotaHeaders(failed.allowance);
     // ENG-317: the plan's week reached its real-token cap. No retry and no fallback: every model
-    // draws on the same plan week, so the cost refusal is the answer.
-    if (failed.cost && paidPlan) {
+    // draws on the same plan week, so the cost refusal is the answer. The guard is on the standard
+    // plans only (planCostCeiling), never a team tier: a team's caps are its own per-model meters.
+    if (failed.cost && paidPlan && isPaidPlan(paidPlan)) {
       const refusal = costRefusal(paidPlan, gate.config, c.now());
       await countLimitHit("plan_limit:cost");
       return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quota);
@@ -5326,8 +5327,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // The Free plan's week filled up between the read and the reservation (requests in parallel).
   if (!reservation.ok && reservation.code === "plan_limit" && freeMeter) return freeRefusal(quotaHeaders(reservation.allowance), freeMeter.counted, freeMeter.limit);
   // ENG-317: the plan's week reached its real-token cap between the read and the reservation.
-  // Every model draws on the same plan week, so there is no fallback to try.
-  if (!reservation.ok && reservation.code === "plan_limit" && reservation.cost && paidPlan) {
+  // Every model draws on the same plan week, so there is no fallback to try. Standard plans only:
+  // a team tier's caps are its own per-model meters, not this guard.
+  if (!reservation.ok && reservation.code === "plan_limit" && reservation.cost && paidPlan && isPaidPlan(paidPlan)) {
     const refusal = costRefusal(paidPlan, gate.config, c.now());
     await countLimitHit("plan_limit:cost");
     return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quotaHeaders(reservation.allowance));
@@ -5350,7 +5352,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     pool = nextModel.pool;
     reservation = await reserveFor(pool, nextServing);
     if (!reservation.ok && reservation.code === "plan_limit") {
-      if (reservation.cost) {
+      // Standard plans only (ENG-317): a team tier never carries the cost guard.
+      if (reservation.cost && isPaidPlan(paidPlan)) {
         const refusal = costRefusal(paidPlan, gate.config, c.now());
         await countLimitHit("plan_limit:cost");
         return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quotaHeaders(reservation.allowance));

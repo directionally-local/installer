@@ -110,9 +110,14 @@ describe("ENG-317: the weekly real-token guard's numbers", () => {
     assert.equal(planCostCeiling("max", cfg)!.mode, "enforce");
   });
 
-  it("has no ceiling for the Fast line, the Free plan, a zero cap or mode off", () => {
+  it("has no ceiling for the Fast line, the team tiers, the Free plan, a zero cap or mode off", () => {
     const cfg = config();
     assert.equal(planCostCeiling("fast60", cfg), undefined);
+    // A team tier is a Plan like a standard one, but its caps are its own per-model meters: the
+    // cost guard's config has no team entries, so a team account must never be refused by it.
+    assert.equal(planCostCeiling("team", cfg), undefined);
+    assert.equal(planCostCeiling("team_plus", cfg), undefined);
+    assert.equal(planCostCeiling("team_max", cfg), undefined);
     assert.equal(planCostCeiling("free" as unknown as Plan, cfg), undefined);
     assert.equal(planCostCeiling("max", config({ PLAN_COST_GUARD: "off" })), undefined);
     assert.equal(planCostCeiling("max", config({ PLAN_COST_MAX: "0" })), undefined);
