@@ -16,7 +16,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, p
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice } from "./growth-payments.js";
-import { applyPlanEvent, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
+import { accountView, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
@@ -77,6 +77,7 @@ import { codeAge, confirmPage, consentPage, detailsPage, donePage, emailStopPage
 import { chargedTokens, costAtPrices, costOf, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, streamedOutputTokens, type Usage } from "./quota.js";
 import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
+import { EMAIL_CODE_TTL_MS } from "./paid-auth.js";
 import { normalizeEventCode, parseEventCodeInput, type EventCodeRow } from "./event-codes.js";
 import {
   ACCESS_REQUEST_PATH,
@@ -133,7 +134,7 @@ import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotic
 import { approxTokens as planApproxTokens, budgetAsker, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudgetMeter, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { budgetWarning, isPlanId, planAllowanceText, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -6854,6 +6855,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (rest === "teams" || rest.startsWith("teams/")) return adminTeams(c, rest === "teams" ? "" : rest.slice("teams/".length), method, actor, config);
   // dl.new's paid plans: unclaimed payments, refunds (paid-web.ts).
   if (rest.startsWith("paid/")) return paidAdmin(c, rest.slice("paid/".length), method);
+  // End-to-end tests only (E2E_ALLOWLIST): a sign-in code without the inbox, and a plan without the card.
+  if (rest === "e2e/login-code" || rest === "e2e/plan") return adminE2E(c, rest.slice("e2e/".length), method, config, now);
   // Personal in-tool notices with a claim page (personal-notice.ts, ENG-97).
   if (rest === "notice" || rest === "notices" || rest.startsWith("notice/")) return adminNotice(c, rest, method, actor);
 
@@ -8444,6 +8447,42 @@ async function adminSessionExchange(c: Ctx): Promise<Response> {
     await signingKey(c.config),
   );
   return json({ access_token: accessToken, token_type: "Bearer", expires_in: ADMIN_SESSION_TTL_S });
+}
+
+/**
+ * POST /admin/e2e/login-code {email} and POST /admin/e2e/plan {email, plan}: what an end-to-end test
+ * (e2e/, ENG-480) needs to walk dl.new's sign-up without an inbox or a card. Throwaway addresses
+ * only: an address not in E2E_ALLOWLIST (E2E_ALLOWLIST, read in config.ts) is 404 like any unknown
+ * route, and with the list empty every address is. The admin bearer or dashboard is checked before
+ * the address, as for every /admin route.
+ */
+async function adminE2E(c: Ctx, rest: string, method: string, config: FreeConfig, now: number): Promise<Response> {
+  if (method !== "POST") return apiError(404, "not_found", `GET /admin/e2e/${rest} isn't a route.`);
+  const body = (await readJson(c)) ?? {};
+  const checked = await checkedEmail(c, body.email);
+  if (checked instanceof Response) return checked;
+  if (!emailBlocked(checked.norm, config.e2eAllowlist)) return apiError(404, "not_found", `${method} /admin/e2e/${rest} isn't a route.`);
+  if (rest === "login-code") {
+    // The live sign-in code, as /web/auth/email/start would have mailed it (replacing an older one).
+    await auth(c).dropEmailCode(checked.norm, "signin");
+    const issued = await auth(c).issueEmailCode({ emailNorm: checked.norm, purpose: "signin", now });
+    if (!issued.ok) return apiError(429, "resend_too_soon", `Wait ${issued.retryAfter} seconds before asking for another code.`, { retryAfter: issued.retryAfter });
+    return json({ code: issued.code, expiresIn: EMAIL_CODE_TTL_MS / 1000 });
+  }
+  const plan = body.plan;
+  if (typeof plan !== "string" || !isPlanId(plan)) return apiError(400, "invalid_request", `Send {plan}: ${PLAN_IDS.join(", ")}.`);
+  const accountNumber = await directory(c).resolveIdentity("email", checked.norm, now);
+  if (accountNumber === undefined) return apiError(404, "no_account", "No account for this address yet. Sign in with the code first.");
+  const person = account(c, accountNumber);
+  if ((await directory(c).getPerson(accountNumber))?.is_admin === 1) return apiError(403, "forbidden", "Test plans are never written to an admin's account.");
+  // A paid Checkout completes as an active subscription on its plan (applyPlanEvent, paid-web.ts):
+  // the same state, with no customer or subscription id, so nothing ever bills it.
+  const subscriptionId = `e2e-${accountNumber}-${plan}`;
+  const eventAt = Math.floor(now / 1000);
+  const applied = await person.applySubscription({ subscriptionId, state: "active", periodEnd: null, eventAt, tier: plan, paymentFailed: false });
+  // The directory's mirror too, as a completed Checkout writes it: /web/account reads its plan from there.
+  if (applied) await directory(c).mirrorSubscription({ githubId: accountNumber, state: "active", periodEnd: null, eventAt });
+  return json({ account: await accountView(c, accountNumber) });
 }
 
 async function adminSignIn(c: Ctx): Promise<Response> {
