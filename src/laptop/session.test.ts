@@ -912,7 +912,7 @@ describe("dl the first time on a laptop", () => {
   it("dl claude, opencode, pi and t3 become the last used agent", async () => {
     const used: string[] = [];
     const run = async () => 0;
-    const options = laptop(undefined, { recordAgentUse: async (id) => void used.push(id), claude: run, opencode: run, pi: run, t3: run, t3Open: run });
+    const options = laptop(undefined, { recordAgentUse: async (id) => void used.push(id), claude: run, opencode: run, pi: run, t3Open: run });
     for (const name of ["claude", "opencode", "pi", "t3"]) assert.equal(await main([name], capture(), options), 0);
     assert.deepEqual(used, ["claude-code", "opencode", "pi", "t3"]);
   });

@@ -145,7 +145,7 @@ The "fits ~N agents" figure is a conservative estimate: memory left after the ho
 | `dl proxy start` / `stop` / `status` | A local proxy on `127.0.0.1:4789` that desktop apps use for the free tier, with a local token as their API key. `dl proxy run` runs it in the terminal; `dl proxy install` / `uninstall` start it at login (macOS LaunchAgent, Linux systemd user service). |
 | `dl zed` | Add dl (Autopilot) to [Zed](https://zed.dev) as an external agent: signs in to the free tier first if Autopilot has no provider, backs up Zed's `settings.json` and adds one `agent_servers` entry, changing nothing else. `dl zed remove` takes it out; `dl zed --print` shows the entry. See [Editors: dl zed and dl acp](#editors-dl-zed-and-dl-acp). |
 | `dl acp [ARGS]` | Autopilot as an ACP (Agent Client Protocol) agent on stdio: the command an editor runs (Zed, T3 Code's "Local ACP command", JetBrains). |
-| `dl t3 [ARGS]` | The T3 Code app on macOS: dl adds "dl claude" to it (your plan's models) and opens it. `dl t3 --browser`, or any other ARGS, run your own [T3 Code](https://github.com/pingdotgg/t3code) server (web and phone clients) with its Claude Code and OpenCode agents on dl's free tokens while `dl t3` runs. See [T3 Code with free tokens: dl t3](#t3-code-with-free-tokens-dl-t3). |
+| `dl t3` | The T3 Code desktop app on macOS: dl adds "dl claude" to it (your plan's models), signs in the first time and opens it; running it again brings an already set-up app to the front. dl never installs the app: install it from [the releases page](https://github.com/pingdotgg/t3code/releases). See [T3 Code with free tokens: dl t3](#t3-code-with-free-tokens-dl-t3). |
 | `dl claude-code hook install` / `remove` | Opt in to a Claude Code hook that, when Claude Code stops on a usage or rate limit, shows `Claude Code hit its limit. Continue in dl: dl --from-claude-code` as a terminal notification and window title. Shows the entry and asks before adding it to `~/.claude/settings.json`, backs the file up first, and merges into it; `remove` takes out only dl's entry. |
 | `dl setup` | Set up or repair where background tasks run. Safe to re-run. `--identity FILE` names the SSH key to use. |
 | `dl new` | The same as bare `dl`: a new session here. Kept as an alias for a release. |
@@ -430,53 +430,23 @@ unchanged (`dl grok -p "fix the test"`), and its exit code is dl's.
 
 ### T3 Code with free tokens: dl t3
 
-`dl t3` starts the [T3 Code](https://github.com/pingdotgg/t3code) server you already have (the
-`t3` command) with its Claude Code and OpenCode agents on the free tier, the same way `dl claude`
-and `dl opencode` set them up. Every argument after `t3` goes to it unchanged (except dl's own
-`--dl-enable-opencode`, below), and its exit code is
-dl's: `dl t3 --browser` opens the web app in your browser, `dl t3 serve` runs it without a browser
-(for a server or tmux), `dl t3 ./my-project` starts in that folder. On macOS, `dl t3` with no
-arguments is the desktop app instead: dl adds "dl claude" to it (your plan's models, signing in
-the first time) and opens it. Without the app, `dl t3` says so, how to install it and that
-`dl t3 --browser` is the way in; it never switches to the browser silently.
+`dl t3` sets up and opens the [T3 Code](https://github.com/pingdotgg/t3code) desktop app on macOS
+on your dl plan. The first time it adds "dl claude" to the app (your plan's models: DeepSeek V4.1
+Flash, plus Kimi K3.1, Hy4 Flash and GLM 5.3 Flash when your plan lists them), signs in if needed
+(nothing to paste), and opens it; new threads start on DeepSeek. Running it again brings an
+already set-up app to the front.
 
-- **T3 Code itself:** dl never installs it. Without `t3` on your PATH it prints the official
-  install command (`curl -fsSL https://t3.codes/install.sh | sh`, or `npm install -g t3`) and
-  stops. Claude Code and OpenCode must be installed too, as T3 Code needs them.
-- **Both agents, each counted as itself:** dl gets two short-lived keys, one for Claude Code and
-  one for OpenCode, refreshed while `dl t3` runs and ended when it stops, so each agent's requests
-  count as that agent's, on the same full weekly allowance as `dl claude` and
-  `dl opencode`. Free tokens stop working in T3 Code when `dl t3` stops.
-- **Picking the model:** for OpenCode, pick a `dl/…` model in T3 Code's model picker
-  (`dl/deepseek/deepseek-v4.1-flash-1017`). T3 Code's Claude picker names its rows
-  `dl / <Model> (<Plan>)` too (`dl / DeepSeek V4.1 Flash (Free)`, or `dl / Kimi K3.1 (Plus)` for
-  Opus on Plus and Max); whichever row you pick, the free tier serves it with that model.
-- **Models from another provider:** while `dl t3` runs, T3 Code's Claude Code and OpenCode agents
-  talk to dl, so a model picked from another provider (or left behind by a tool that pointed T3
-  Code at dl) can't be served. The request is refused by name, with the way out: `This key serves
-  … only, and it can't serve "claude-opus-5-5". Your client is pointed at dl: start it without
-  dl, or pick a model dl serves.` Start T3 Code without `dl t3` to use those models, and remove a
-  provider entry you didn't mean to keep in `~/.t3/userdata/settings.json`.
-- **OpenCode is off in new T3 Code installs:** at a terminal, `dl t3` asks before turning it on in
-  `~/.t3/userdata/settings.json` (the first change keeps a `.dl-backup`). Without a terminal it
-  leaves the file alone unless you pass `--dl-enable-opencode` (dl takes that flag out; `t3` never
-  sees it). Or turn it on yourself in **Settings → Providers**. Leave its **Server URL** empty, so
-  T3 Code starts OpenCode itself with dl's settings. T3 Code's picker lists its own Claude names
-  and does not read the `ANTHROPIC_DEFAULT_*_MODEL_NAME` variables, so dl renames the catalog
-  models through `providerInstances.claudeAgent.config.customModels` **for the run only**, without
-  asking (nothing permanent): it puts the person's `customModels` back when `dl t3` stops, and
-  removes names a crashed run left. Only turning OpenCode on is asked about.
-- **Your settings stay yours:** apart from those settings, no T3 Code, Claude Code or OpenCode
-  file is changed. T3 Code gets the environment variables `dl claude` and `dl opencode` give those
-  agents, for this run only. Environment variables you set on a provider instance in T3 Code's settings win over
-  dl's for that instance.
-- **The app and the server are separate:** `dl t3` on macOS sets up and opens the desktop app on
-  your plan; the server (`dl t3 --browser`, `dl t3 serve`, any ARGS) is separate and uses
-  free-tier keys while it runs. T3 Code's background service (`t3 service`, `t3 up`) runs without
-  dl, so dl refuses those commands; `dl proxy` (above) is how desktop apps reach the free tier.
-  If T3 Code says a server is already running (often the desktop app or the service), quit it
-  first, or start `dl t3 --base-dir DIR` for a separate one. Commands that talk to a running
-  server (`t3 thread`, `t3 pair`, `t3 project`) work as usual: run them as `t3 …`.
+- **T3 Code itself:** dl never installs the app. Without it, `dl t3` says so and how to install it:
+  download it from https://github.com/pingdotgg/t3code/releases, then run `dl t3` again.
+- **Picking the model:** T3 Code's Claude picker names its rows `dl / <Model> (<Plan>)`
+  (`dl / DeepSeek V4.1 Flash (Free)`, or `dl / Kimi K3.1 (Plus)` for Opus on Plus and Max);
+  whichever row you pick, the free tier serves it with that model.
+- **Your settings stay yours:** dl writes one provider instance, "dl-claude", to
+  `~/.t3/userdata/settings.json` and makes it the model new threads start on. Every other key is
+  kept, and the first change keeps a backup (`settings.json.bak`). If the app is open it is
+  restarted so it loads the change (macOS).
+- **Undoing it:** `dl t3 remove` takes dl claude out again and puts back the default model it
+  replaced.
 
 ### Editors: dl zed and dl acp
 
