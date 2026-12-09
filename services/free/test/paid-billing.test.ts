@@ -584,3 +584,19 @@ describe("usage", () => {
     assert.equal(last.models.find((model: any) => model.model === MODEL)?.limit ?? null, null);
   });
 });
+
+describe("top-up pack checkout (ENG-471)", () => {
+  it("refuses a second pack in the same week from the account page, with no Stripe session", async () => {
+    const { service, stripe } = await world();
+    const { account, token } = await paidAccount(service, stripe, "plus");
+    const DAY = 86_400_000;
+    await service.account(account).buyPack({ sessionId: "cs_web_this_week", tokens: 1_000_000, createdAt: service.clock.now - DAY, expiresAt: service.clock.now + 90 * DAY });
+    const before = service.calls.stripe.length;
+    const refused = await service.request("POST", "/web/topup/checkout", { token, body: { pack: "ds-1b" }, headers: DL });
+    assert.equal(refused.status, 402, await refused.clone().text());
+    const error = ((await refused.json()) as any).error;
+    assert.equal(error.code, "topup_limit");
+    assert.equal(error.reason, "pack_week");
+    assert.equal(service.calls.stripe.length, before, "no Checkout Session is made");
+  });
+});

@@ -124,6 +124,26 @@ describe("the cap-hit pack line: a paid plan's 402", () => {
     assert.equal(capEmails(service).length, 0);
   });
 
+  it("with this week's pack already bought, says when the next opens and carries no details.topup", async () => {
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_DEEPSEEK: "1000" });
+    await subscribe(service, "plus");
+    // Without a pack this week, the offer is unchanged.
+    const first = (await capped(service, token)).error;
+    assert.match(String(first.message), /Need more now\?/);
+    // A pack bought this week, already expired (days 0) so it cannot serve the request: it still
+    // counts toward the week's ceiling.
+    const createdAt = service.clock.now - DAY;
+    await service.account(100).buyPack({ sessionId: "cs_cap_week", tokens: 1_000_000, createdAt, expiresAt: createdAt });
+    const refused = await chat(service, token, MODEL);
+    assert.equal(refused.status, 402, await refused.clone().text());
+    await service.settle();
+    const error = ((await refused.json()) as Record<string, any>).error;
+    assert.equal(error.code, "plan_limit");
+    assert.match(String(error.message), /used this week's DeepSeek pack/);
+    assert.doesNotMatch(String(error.message), /Need more now\?/);
+    assert.equal(error.topup, undefined);
+  });
+
   it("a Fast plan's line says standard speed, not ultra-fast", async () => {
     const { service, token } = await world({ PLAN_TOKENS_FAST20_DEEPSEEK: "1000" });
     await subscribe(service, "fast20");

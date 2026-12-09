@@ -636,7 +636,7 @@ const RULES: Record<Kind, string> = {
   keepDays: `a whole number of days, ${RAW_LOG_MIN_KEEP_DAYS} to ${RAW_LOG_MAX_KEEP_DAYS}`,
   usd: `a number of dollars, 0 to ${MAX_USD}, or "none" for no cap`,
   flag: "true or false",
-  packs: "a JSON array of {id, usd, realDeepseekTokens, days} with unique ids, or [] for none",
+  packs: "a JSON array of {id, usd, realDeepseekTokens, days, perWeek?} with unique ids (perWeek optional, default 1), or [] for none",
   weight: "a number from 0 to 1",
   emails: 'a list of up to 500 inboxes or domains, e.g. ["name@gmail.com", "@example.com"], or [] for none',
   slugs: 'a list of up to 10 OpenRouter provider slugs, e.g. ["deepinfra", "novita"], or [] for none',

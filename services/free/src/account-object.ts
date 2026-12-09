@@ -1528,6 +1528,14 @@ export class AccountObject extends DurableObject<AccountEnv> {
       .map((row) => ({ id: row.id, tokens: row.tokens, used: row.used, left: Math.max(0, row.tokens - row.used), createdAt: row.created_at, expiresAt: row.expires_at }));
   }
 
+  /**
+   * How many DeepSeek top-up packs this account bought since `since` (ENG-471): pack rows only,
+   * never a grant's, so the per-week ceiling counts purchases and nothing else.
+   */
+  async packsBoughtSince(since: number): Promise<number> {
+    return this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM topups WHERE id LIKE 'pack:%' AND created_at >= ?", since).toArray()[0]?.n ?? 0;
+  }
+
   /** The token top-ups (and grants) with tokens left, for the admin's view of one person. */
   async tokenGrants(now: number): Promise<Array<{ id: string; model: string | null; tokens: number; used: number; left: number; createdAt: number; expiresAt: number }>> {
     return this.ctx.storage.sql

@@ -34,8 +34,9 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   checkoutTermsConsent: boolean;
   /**
    * The DeepSeek top-up packs on sale (TOPUP_PACKS, a JSON array; ENG-366): each {id, usd,
-   * realDeepseekTokens, days}. The default is the $20 ds-1b pack. Adding the $5 pack is a config
-   * change; an empty list turns the pack off.
+   * realDeepseekTokens, days, perWeek?}. `perWeek` (optional, default 1) is how many of the pack
+   * one account may buy per week (ENG-471). The default is the $20 ds-1b pack. Adding the $5 pack
+   * is a config change; an empty list turns the pack off.
    */
   topupPacks: readonly TopupPack[];
   /** The team tiers' prices and per-seat weekly allowances (ENG-189), from TEAM_TIERS. */
@@ -1464,7 +1465,8 @@ function freePlanAllowlist(value: unknown): readonly string[] {
 
 /**
  * The DeepSeek top-up packs (ENG-366), from TOPUP_PACKS: a JSON array of {id, usd,
- * realDeepseekTokens, days}. Unset: the default ds-1b pack. An empty array sells none.
+ * realDeepseekTokens, days, perWeek?}. `perWeek` is optional and defaults to 1 (ENG-471).
+ * Unset: the default ds-1b pack. An empty array sells none.
  */
 function topupPackList(value: unknown): readonly TopupPack[] {
   const raw = text(value);
@@ -1475,7 +1477,7 @@ function topupPackList(value: unknown): readonly TopupPack[] {
   } catch {
     throw new ConfigError("TOPUP_PACKS isn't valid JSON.");
   }
-  if (!Array.isArray(parsed) || !parsed.every(isTopupPack)) throw new ConfigError("TOPUP_PACKS must be a JSON array of {id, usd, realDeepseekTokens, days}, all whole and positive.");
+  if (!Array.isArray(parsed) || !parsed.every(isTopupPack)) throw new ConfigError("TOPUP_PACKS must be a JSON array of {id, usd, realDeepseekTokens, days, perWeek?}, all whole and positive (perWeek optional, default 1).");
   if (new Set(parsed.map((pack: TopupPack) => pack.id)).size !== parsed.length) throw new ConfigError("TOPUP_PACKS has duplicate ids.");
   return parsed;
 }

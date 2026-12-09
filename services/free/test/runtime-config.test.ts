@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFreeConfig } from "../src/config.js";
 import { applyOverrides, parseSettingsUpdate, readOverrides, settingsView } from "../src/runtime-config.js";
+import { packPerWeek } from "../src/topup-pack.js";
 import { ADMIN_ID, adminSignIn, completion, createInvite, createService, errorCode, MODEL, usage, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -33,6 +34,15 @@ describe("runtime settings (units)", () => {
     }
     const config = readFreeConfig(BASE_ENV);
     assert.deepEqual(applyOverrides(config, { topupPacks: two }).topupPacks, two, "an override replaces the env list whole");
+    // ENG-471: perWeek is optional; when present it is a whole number of at least 1.
+    const withPerWeek = [{ ...two[0]!, perWeek: 2 }];
+    assert.deepEqual(parseSettingsUpdate({ topupPacks: withPerWeek }), { changes: [{ key: "topupPacks", value: withPerWeek }] });
+    for (const bad of [{ ...two[0]!, perWeek: 0 }, { ...two[0]!, perWeek: 1.5 }, { ...two[0]!, perWeek: "2" }]) {
+      assert.ok("error" in parseSettingsUpdate({ topupPacks: [bad] }), JSON.stringify(bad));
+    }
+    // Omitted means 1, both in the default and in a TOPUP_PACKS list without it.
+    assert.equal(packPerWeek(config.topupPacks[0]!), 1);
+    assert.equal(packPerWeek(readFreeConfig({ ...BASE_ENV, TOPUP_PACKS: JSON.stringify([two[0]]) }).topupPacks[0]!), 1);
   });
 
   it("applies overrides over env, with null USD caps meaning no cap", () => {
@@ -195,7 +205,7 @@ describe("runtime settings (units)", () => {
       paidPlans: false,
       refundWindowHours: 24,
       checkoutTermsConsent: true,
-      topupPacks: [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }],
+      topupPacks: [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90, perWeek: 1 }],
       "planTokens.starter.deepseek": 62_000_000,
       "planTokens.starter.hy4": 100_000_000,
       "planTokens.starter.glm": 20_000_000,

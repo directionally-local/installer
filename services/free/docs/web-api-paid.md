@@ -372,6 +372,15 @@ may use is the account's plan **[B]**. A bad or revoked key is 401 `invalid_key`
   and sends the `plan_cap` email once a week (its copy is in user-emails.ts). Only a paid plan,
   never a free plan or a trial, and only for a refusal a DeepSeek pack can fix: the shared budget
   spent, or DeepSeek's own meter full. No prices changed.
+- **One pack per account per week (ENG-471)**: each pack has an optional `perWeek` (default 1),
+  how many of it one account may buy per week (Monday 00:00 UTC to the next Monday). Once this
+  week's count is reached, **POST /v1/topup/checkout** and **POST /web/topup/checkout** answer
+  `402 {"error": {"code": "topup_limit", "reason": "pack_week", "opensAt": "<next Monday, Unix ms>", "message": "You've used this week's DeepSeek pack. The next one opens 15 Dec 00:00 UTC."}}`
+  and no Checkout Session is made. A cap-hit 402 from a paid plan whose week's pack is already
+  bought carries that same sentence in place of the "Need more now?" offer and omits
+  `details.topup` (there is nothing to buy until the week turns). `GET /web/account`'s
+  `topupPacks` entries are `{id, usd, realTokens, days, perWeek, available}`: `available` is
+  false once this week's `perWeek` is bought. A `TOPUP_PACKS` entry without `perWeek` means 1.
 
 ## 6. cli-login (`dl claude` signs in with the browser)
 

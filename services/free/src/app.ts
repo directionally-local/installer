@@ -127,7 +127,7 @@ import { adminPersonPlan } from "./plan-admin.js";
 import { adminTeams } from "./team-admin.js";
 import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
-import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel } from "./topup-pack.js";
+import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packPerWeek, packRefusalMessage, packTokenLabel, packWeekLimitMessage } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
@@ -3747,7 +3747,8 @@ async function checkoutFor(c: Ctx, identity: Identity, product: Product, quantit
  * POST /v1/topup/checkout {pack} → {url}: the DeepSeek top-up pack's Checkout (ENG-366), for a
  * paying account. Same auth as /v1/billing/checkout. The pack is priced inline from config, so no
  * Stripe Price has to exist. 403 pack_not_available when the account isn't on a paid plan, is on
- * a trial, or names no pack on sale. Packs stack: there is no per-week ceiling.
+ * a trial, or names no pack on sale. 402 topup_limit (reason pack_week) once this week's
+ * `perWeek` of the pack is bought: no Checkout Session is made then.
  */
 async function topupPackCheckout(c: Ctx): Promise<Response> {
   const identity = await authenticate(c);
@@ -3764,6 +3765,9 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   const state = await person.planState(c.now(), [], config);
   const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack) });
   if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
+  // ENG-471: one pack per account per week (config's perWeek), checked before any Stripe session.
+  const bought = await person.packsBoughtSince(weekStart(c.now()));
+  if (bought >= packPerWeek(eligibility.pack)) return apiError(402, "topup_limit", packWeekLimitMessage(c.now()), { reason: "pack_week", opensAt: weekEnd(c.now()) });
   const unavailable = billingReady(c, "topup_pack");
   if (unavailable) return unavailable;
   const billing = await person.billing();
@@ -4946,6 +4950,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         ? gate.config.topupPacks.reduce((best, next) => (next.realDeepseekTokens > best.realDeepseekTokens ? next : best))
         : undefined;
     if (!pack || !paidPlan || !planState) return apiError(refusal.status, refusal.code, refusal.message, refusal.details, headers);
+    // ENG-471: this week's pack is already bought, so the offer would 402. Say when the next opens
+    // instead, and leave details.topup off (there is nothing to buy now).
+    const bought = await person.packsBoughtSince(weekStart(c.now()));
+    if (bought >= packPerWeek(pack)) return apiError(refusal.status, refusal.code, `${refusal.message} ${packWeekLimitMessage(c.now())}`, refusal.details, headers);
     const url = `${webOrigin(c)}/usage?buy=${pack.id}`;
     const goodUntil = new Date(c.now() + pack.days * 86_400_000).toISOString();
     const modelId = String(refusal.details.model);

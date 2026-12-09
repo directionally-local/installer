@@ -1,10 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { checkoutParams, signatureHeader } from "../src/stripe.js";
 import { countedFactor, countedLimit } from "../src/plans.js";
-import { isTopupPack, packById, packCounted, packEligibility, TOPUP_PACK_DEFAULTS } from "../src/topup-pack.js";
+import { isTopupPack, packById, packCounted, packEligibility, packPerWeek, TOPUP_PACK_DEFAULTS } from "../src/topup-pack.js";
 
 /**
  * The DeepSeek top-up pack (ENG-366): $20 for 1B real tokens at the 95.5% mix, 90 days from the
@@ -62,7 +62,8 @@ async function usageOf(service: Service, token: string): Promise<Record<string, 
 
 describe("the DeepSeek top-up pack: config and copy", () => {
   it("ships one pack, the $20 ds-1b: 1B real DeepSeek tokens, 90 days", () => {
-    assert.deepEqual(TOPUP_PACK_DEFAULTS, [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }]);
+    assert.deepEqual(TOPUP_PACK_DEFAULTS, [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90, perWeek: 1 }]);
+    assert.equal(packPerWeek(TOPUP_PACK_DEFAULTS[0]!), 1);
     assert.equal(config().topupPacks.length, 1);
     assert.equal(packById(config().topupPacks, "ds-1b")?.usd, 20);
   });
@@ -122,6 +123,38 @@ describe("the DeepSeek top-up pack: Checkout", () => {
     const unknown = await service.request("POST", "/v1/topup/checkout", { token, ip: ip(), body: { pack: "nope" } });
     assert.equal(unknown.status, 403);
     assert.equal(((await unknown.json()) as any).error.reason, "unknown_pack");
+  });
+
+  it("refuses a second pack in the same week with 402 topup_limit, and makes no Stripe session", async () => {
+    const { service, token } = await world();
+    await subscribe(service, "plus");
+    await buyPack(service, "cs_this_week", { createdAt: service.clock.now - DAY });
+    const before = service.calls.stripe.length;
+    const refused = await service.request("POST", "/v1/topup/checkout", { token, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(refused.status, 402, await refused.clone().text());
+    const error = ((await refused.json()) as any).error;
+    assert.equal(error.code, "topup_limit");
+    assert.equal(error.reason, "pack_week");
+    assert.match(String(error.message), /You've used this week's DeepSeek pack\. The next one opens \d{1,2} [A-Z][a-z]{2} 00:00 UTC\./);
+    assert.equal(service.calls.stripe.length, before, "no Checkout Session is made");
+  });
+
+  it("does not count a pack bought last week: checkout still opens", async () => {
+    const { service, token } = await world();
+    await subscribe(service, "plus");
+    await buyPack(service, "cs_last_week", { createdAt: service.clock.now - 7 * DAY });
+    const made = await service.request("POST", "/v1/topup/checkout", { token, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(made.status, 200, await made.clone().text());
+  });
+
+  it("holds an admin account to the same per-week rule", async () => {
+    const { service } = await world();
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    await subscribe(service, "plus", ADMIN_ID);
+    await buyPack(service, "cs_admin_week", { createdAt: service.clock.now - DAY, githubId: ADMIN_ID });
+    const refused = await service.request("POST", "/v1/topup/checkout", { token: admin, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(refused.status, 402, await refused.clone().text());
+    assert.equal(((await refused.json()) as any).error.code, "topup_limit");
   });
 
   it("sells a pack to a Fast plan too (it is a paid plan)", async () => {
