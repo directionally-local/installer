@@ -1,0 +1,151 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { MODEL, NOW, createService, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
+
+/**
+ * GET /admin/requests (ENG-489): rows of the raw request log, newest first, for one person,
+ * harness, session or any combination of them, over an explicit window. Counts and routing only,
+ * no content: they let a single run be isolated (upstream, failover, in/cached/out tokens).
+ */
+
+interface RequestRow {
+  at: string;
+  model: string;
+  upstream: string;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  failover: boolean;
+  status: string;
+  harness: string | null;
+  sessionKey: string | null;
+}
+
+interface RequestsLog {
+  since: string;
+  until: string;
+  requests: RequestRow[];
+}
+
+interface SeedRow {
+  githubId: number;
+  at: number;
+  harness?: string | null;
+  sessionKey?: string | null;
+  upstream?: string;
+  failover?: number;
+  status?: string;
+  promptTokens?: number;
+  cachedTokens?: number;
+  completionTokens?: number;
+}
+
+const iso = (at: number) => new Date(at).toISOString();
+
+function seed(service: Service, rows: SeedRow[]): void {
+  for (const row of rows) {
+    service.directory().ctx.storage.sql.exec(
+      `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, status, upstream, failover, harness, session_key)
+       VALUES (?, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
+      row.githubId,
+      row.at,
+      MODEL,
+      row.promptTokens ?? 1_000,
+      row.cachedTokens ?? 0,
+      row.completionTokens ?? 100,
+      row.status ?? "ok",
+      row.upstream ?? "luminal",
+      row.failover ?? 0,
+      row.harness ?? null,
+      row.sessionKey ?? null,
+    );
+  }
+}
+
+async function world() {
+  const service = await createService({ OPEN_ADMISSION: "true" });
+  const admin = { headers: { cookie: await adminCookie(service) } };
+  return { service, admin };
+}
+
+describe("GET /admin/requests", () => {
+  it("returns a run's rows newest first with routing and token counts", async () => {
+    const { service, admin } = await world();
+    const at = NOW - 60_000;
+    seed(service, [{ githubId: 100, at, harness: "opencode", sessionKey: "ses_1", upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706 }]);
+    seed(service, [{ githubId: 100, at: at + 1_000, harness: "opencode", sessionKey: "ses_1", upstream: "openrelay", failover: 1, promptTokens: 500, cachedTokens: 400, completionTokens: 42 }]);
+    const response = await service.request("GET", `/admin/requests?githubId=100&since=${NOW - 3_600_000}&until=${NOW}`, admin);
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as RequestsLog;
+    assert.equal(body.since, iso(NOW - 3_600_000));
+    assert.equal(body.until, iso(NOW));
+    assert.deepEqual(body.requests, [
+      { at: iso(at + 1_000), model: MODEL, upstream: "openrelay", promptTokens: 500, cachedTokens: 400, completionTokens: 42, failover: true, status: "ok", harness: "opencode", sessionKey: "ses_1" },
+      { at: iso(at), model: MODEL, upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, failover: false, status: "ok", harness: "opencode", sessionKey: "ses_1" },
+    ]);
+  });
+
+  it("defaults to the last hour and keeps only the window's rows", async () => {
+    const { service, admin } = await world();
+    seed(service, [{ githubId: 100, at: NOW - 60_000, sessionKey: "recent" }, { githubId: 100, at: NOW - 2 * 3_600_000, sessionKey: "old" }]);
+    const response = await service.request("GET", "/admin/requests", admin);
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as RequestsLog;
+    assert.equal(body.until, iso(NOW));
+    assert.equal(body.since, iso(NOW - 3_600_000));
+    assert.deepEqual(body.requests.map((row) => row.sessionKey), ["recent"]);
+  });
+
+  it("filters by harness and session key, and caps rows with ?limit=", async () => {
+    const { service, admin } = await world();
+    seed(service, [
+      { githubId: 100, at: NOW - 10_000, harness: "opencode", sessionKey: "ses_1" },
+      { githubId: 100, at: NOW - 20_000, harness: "opencode", sessionKey: "ses_2" },
+      { githubId: 100, at: NOW - 30_000, harness: "claude-code", sessionKey: "ses_1" },
+      { githubId: 101, at: NOW - 40_000, harness: "opencode", sessionKey: "ses_1" },
+    ]);
+    const opencode = (await (await service.request("GET", "/admin/requests?harness=opencode", admin)).json()) as RequestsLog;
+    assert.deepEqual(opencode.requests.map((row) => row.harness), ["opencode", "opencode", "opencode"]);
+    const session = (await (await service.request("GET", "/admin/requests?sessionKey=ses_1&githubId=100", admin)).json()) as RequestsLog;
+    assert.deepEqual(session.requests.map((row) => row.at), [iso(NOW - 10_000), iso(NOW - 30_000)]);
+    const two = (await (await service.request("GET", "/admin/requests?limit=2", admin)).json()) as RequestsLog;
+    assert.deepEqual(two.requests.map((row) => row.at), [iso(NOW - 10_000), iso(NOW - 20_000)]);
+  });
+
+  it("selects Autopilot's NULL harness with harness=autopilot", async () => {
+    const { service, admin } = await world();
+    seed(service, [{ githubId: 100, at: NOW - 10_000, harness: null }, { githubId: 100, at: NOW - 20_000, harness: "opencode" }]);
+    const response = await service.request("GET", "/admin/requests?harness=autopilot", admin);
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as RequestsLog;
+    assert.equal(body.requests.length, 1);
+    assert.equal(body.requests[0]!.harness, null);
+  });
+
+  it("refuses a bad window, limit, githubId or empty filter", async () => {
+    const { service, admin } = await world();
+    const bad = [
+      `since=${NOW}&until=${NOW}`,
+      `since=${NOW - 32 * 86_400_000}&until=${NOW}`,
+      "limit=0",
+      "limit=1001",
+      "githubId=0",
+      "githubId=-1",
+      "harness=",
+      "sessionKey=",
+      "since=abc",
+    ];
+    for (const query of bad) {
+      const response = await service.request("GET", `/admin/requests?${query}`, admin);
+      assert.equal(response.status, 400, query);
+    }
+  });
+
+  it("is admins only", async () => {
+    const { service } = await world();
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    assert.equal((await service.request("GET", "/admin/requests", { token })).status, 401);
+    assert.equal((await service.request("GET", "/admin/requests")).status, 401);
+  });
+});

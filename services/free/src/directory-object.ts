@@ -563,6 +563,20 @@ export type CacheShare = {
   people: ({ githubId: number; harness: string } & CacheShareFigures)[];
 };
 
+/** One row of the raw request log (GET /admin/requests): counts and routing only, no content. */
+export interface RequestLogRow {
+  at: string;
+  model: string;
+  upstream: string;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  failover: boolean;
+  status: string;
+  harness: string | null;
+  sessionKey: string | null;
+}
+
 export interface ProviderReport {
   weeks: string[];
   providers: {
@@ -3603,6 +3617,55 @@ export class DirectoryObject extends DurableObject {
       }),
       people,
     };
+  }
+
+  /**
+   * GET /admin/requests: rows of the raw request log, newest first, for one person, harness,
+   * session or any combination of them, over an explicit window. Counts and routing only, no
+   * content. A row's harness is NULL for Autopilot, so `harness: "autopilot"` selects those rows
+   * (the same mapping every report uses).
+   */
+  async requestsLog(input: { githubId?: number; since: number; until: number; harness?: string; sessionKey?: string; limit: number }): Promise<RequestLogRow[]> {
+    const conditions: string[] = ["at >= ?", "at < ?"];
+    const values: Array<number | string> = [input.since, input.until];
+    if (input.githubId !== undefined) {
+      conditions.push("github_id = ?");
+      values.push(input.githubId);
+    }
+    if (input.harness !== undefined) {
+      if (input.harness === "autopilot") conditions.push("harness IS NULL");
+      else {
+        conditions.push("harness = ?");
+        values.push(input.harness);
+      }
+    }
+    if (input.sessionKey !== undefined) {
+      conditions.push("session_key = ?");
+      values.push(input.sessionKey);
+    }
+    const rows = this.ctx.storage.sql
+      .exec<{ at: number; model: string; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null }>(
+        `SELECT at, model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key
+           FROM requests
+          WHERE ${conditions.join(" AND ")}
+          ORDER BY at DESC, id DESC
+          LIMIT ?`,
+        ...values,
+        input.limit,
+      )
+      .toArray();
+    return rows.map((row) => ({
+      at: new Date(row.at).toISOString(),
+      model: row.model,
+      upstream: row.upstream,
+      promptTokens: row.prompt_tokens,
+      cachedTokens: row.cached_tokens,
+      completionTokens: row.completion_tokens,
+      failover: row.failover === 1,
+      status: row.status,
+      harness: row.harness,
+      sessionKey: row.session_key,
+    }));
   }
 
   /**
