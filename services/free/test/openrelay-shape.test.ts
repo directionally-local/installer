@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, createService, MODEL, liquidCompletion, luminalUsage, openRelayUsage, servedRecently, sse, type Service } from "./harness.js";
 import { modelById, onUpstream } from "../src/models.js";
-import { openRelayRequest } from "../src/providers.js";
+import { cacheKeyOf, openRelayRequest } from "../src/providers.js";
 import {
   clampedMaxTokens,
   OPENRELAY_MAX_OUTPUT_TOKENS,
@@ -185,6 +185,42 @@ describe("Open Relay: max_tokens and unsupported fields", () => {
     assert.equal("top_logprobs" in payload, false);
     assert.equal("logprobs" in payload, false);
     assert.equal("max_completion_tokens" in payload, false);
+  });
+});
+
+describe("Open Relay: prompt cache key", () => {
+  it("prefers the client's prompt_cache_key, else the session key, and never invents one", () => {
+    assert.equal(cacheKeyOf({ prompt_cache_key: "client-key" }, "sess-123"), "client-key");
+    assert.equal(cacheKeyOf({}, "sess-123"), "sess-123");
+    assert.equal(cacheKeyOf({}, null), undefined);
+    assert.equal(cacheKeyOf({}, undefined), undefined);
+    // A blank client key falls through to the session key; a non-string one is ignored.
+    assert.equal(cacheKeyOf({ prompt_cache_key: "   " }, "sess-123"), "sess-123");
+    assert.equal(cacheKeyOf({ prompt_cache_key: 42 }, "sess-123"), "sess-123");
+    assert.equal(cacheKeyOf({}, "  "), undefined);
+    // Trimmed and cut to 128 characters.
+    assert.equal(cacheKeyOf({ prompt_cache_key: "x".repeat(200) }, "sess"), "x".repeat(128));
+    assert.equal(cacheKeyOf({}, "y".repeat(200)), "y".repeat(128));
+  });
+
+  it("sends the cache key it is given, and none without one", () => {
+    const body = { messages: OK, prompt_cache_key: "client-key" };
+    // Not in OPENRELAY_FIELDS: the client's field alone sends nothing.
+    assert.equal("prompt_cache_key" in shape(deepseek, body).payload, false);
+    const client = openRelayRequest(body, { model: deepseek, maxTokens: 16, stream: false, cacheKey: cacheKeyOf(body, "sess-123") });
+    assert.equal(client.payload.prompt_cache_key, "client-key");
+    const session = openRelayRequest({ messages: OK }, { model: deepseek, maxTokens: 16, stream: false, cacheKey: cacheKeyOf({ messages: OK }, "sess-123") });
+    assert.equal(session.payload.prompt_cache_key, "sess-123");
+    const none = openRelayRequest({ messages: OK }, { model: deepseek, maxTokens: 16, stream: false, cacheKey: cacheKeyOf({ messages: OK }, null) });
+    assert.equal("prompt_cache_key" in none.payload, false);
+  });
+
+  it("keeps the field through shaping (renamed tools, clamped max_tokens)", () => {
+    const body = { messages: OK, tools: [tool("fs.read")] };
+    const { payload, toolNames } = openRelayRequest(body, { model: deepseek, maxTokens: 393_216, stream: false, cacheKey: "sess-123" });
+    assert.equal(payload.prompt_cache_key, "sess-123");
+    assert.equal(toolNames?.get("fs__read"), "fs.read");
+    assert.equal(payload.max_tokens, OPENRELAY_MAX_OUTPUT_TOKENS);
   });
 });
 

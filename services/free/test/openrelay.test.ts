@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, adminSignIn, createService, luminalUsage, MODEL, openRelayCompletion, openRelayStream, openRelayUsage, sse, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, luminalUsage, MODEL, openRelayCompletion, openRelayStream, openRelayUsage, servedRecently, sse, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { modelById, upstreamsOf } from "../src/models.js";
 import { PROBE_CRON, PROBE_MAX_TOKENS, PROBE_PROMPT } from "../src/probes.js";
@@ -21,6 +21,7 @@ import { adminCookie } from "./admin-web.js";
  */
 
 const GLM_FLASH = "z-ai/glm-5.3-flash";
+const KIMI = "moonshotai/kimi-k3.1-pro";
 const KEY = "or_test_secret";
 const HOOK = "https://alerts.test/hook";
 const ON = { OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on" };
@@ -355,5 +356,43 @@ describe("Open Relay: speed probes", () => {
     const { service } = await member({ OPENRELAY_API_KEY: KEY });
     await scheduled(service, PROBE_CRON, Date.parse("2026-11-04T13:10:00.000Z"));
     assert.equal(service.calls.openrelay.length, 0);
+  });
+});
+
+/** Open Relay first for DeepSeek and Kimi, as openrelay-first.test.ts sets it up. */
+const FIRST = { OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on", OPENRELAY_MODELS: `${MODEL},${KIMI}`, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" };
+
+async function firstMember(): Promise<{ service: Service; token: string; admin: string }> {
+  const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...FIRST });
+  const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+  const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+  // ENG-385: a 100% share routes as written once Open Relay has served in the last 24h.
+  servedRecently(service, "openrelay");
+  return { service, token, admin };
+}
+
+describe("Open Relay: prompt cache key", () => {
+  it("sends the session id as prompt_cache_key on DeepSeek", async () => {
+    const { service, token } = await firstMember();
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
+    assert.equal((await chat(service, token, MODEL, {}, { "x-session-id": "sess-123" })).status, 200);
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.openrelay[0]!.body.prompt_cache_key, "sess-123");
+  });
+
+  it("sends the client's own prompt_cache_key when it sends one", async () => {
+    const { service, token } = await firstMember();
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
+    assert.equal((await chat(service, token, MODEL, { prompt_cache_key: "client-key" }, { "x-session-id": "sess-123" })).status, 200);
+    assert.equal(service.calls.openrelay[0]!.body.prompt_cache_key, "client-key");
+  });
+
+  it("sends no synthesized key on Kimi", async () => {
+    // Kimi is a paid-plan model; the owner's own token skips the plan check.
+    const { service, admin } = await firstMember();
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
+    assert.equal((await chat(service, admin, KIMI, {}, { "x-session-id": "sess-123" })).status, 200);
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal("prompt_cache_key" in service.calls.openrelay[0]!.body, false);
   });
 });

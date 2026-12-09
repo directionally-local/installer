@@ -12,6 +12,7 @@ import {
   toAnthropicStream,
   toChatRequest,
 } from "../src/anthropic.js";
+import { createService, openRelayCompletion, openRelayUsage, servedRecently } from "./harness.js";
 
 /**
  * Anthropic Messages ⇄ Chat Completions (anthropic.ts), with no service around it: requests
@@ -382,5 +383,32 @@ describe("system messages inside messages", () => {
   it("still refuses an unknown role", () => {
     const out = toChatRequest({ messages: [{ role: "tool", content: "x" }] }, { model: "m", vision: false });
     assert.equal(out.ok, false);
+  });
+});
+
+describe("/anthropic → Open Relay: prompt cache key", () => {
+  it("sends the metadata.user_id session as prompt_cache_key on DeepSeek", async () => {
+    const service = await createService({
+      OPEN_ADMISSION: "true",
+      OPENRELAY_API_KEY: "or_test_secret",
+      OPENRELAY_STATUS: "on",
+      OPENRELAY_MODELS: MODEL,
+      OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100",
+    });
+    const { access_token } = await service.signIn({ id: 100, login: "alice" });
+    const minted = await service.request("POST", "/v1/harness-keys", { token: access_token, body: { harness: "claude-code" } });
+    assert.equal(minted.status, 201, await minted.clone().text());
+    const { key } = (await minted.json()) as { key: string };
+    // ENG-385: a 100% share routes as written once Open Relay has served in the last 24h.
+    servedRecently(service, "openrelay");
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
+    const response = await service.request("POST", "/anthropic/v1/messages?beta=true", {
+      token: key,
+      headers: { "anthropic-version": "2023-06-01" },
+      body: { model: "claude-sonnet-4-5", max_tokens: 256, messages: [{ role: "user", content: "hello" }], metadata: { user_id: "user_1_account_2_session_abcdef12-3456" } },
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.openrelay[0]!.body.prompt_cache_key, "abcdef12-3456");
   });
 });

@@ -114,7 +114,7 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, configuredUpstreams, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, configuredUpstreams, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
@@ -5588,7 +5588,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return openaiChat(c, { model, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, timeoutSeconds: gate.config.openaiFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "openrelay") {
-      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.openrelayFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      // DeepSeek takes a prompt cache key: the client's own, else this conversation's session key.
+      // Kimi and every other provider get none (OPENRELAY_FIELDS leaves the field out).
+      const cacheKey = model.id.startsWith("deepseek/") ? cacheKeyOf(body, sessionKey) : undefined;
+      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.openrelayFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(cacheKey ? { cacheKey } : {}), ...(retry ? { retry } : {}) });
     }
     if (provider === "deepinfra") {
       return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
@@ -6273,10 +6276,11 @@ async function openRelayChat(
     settle: Settle;
     timeoutSeconds: number;
     reservedAllowance: Allowance;
+    cacheKey?: string;
     retry?: () => Promise<Response>;
   },
 ): Promise<Response> {
-  const { payload, toolNames } = openRelayRequest(input.body, { model: input.model, maxTokens: input.maxTokens, stream: input.stream, user: input.user });
+  const { payload, toolNames } = openRelayRequest(input.body, { model: input.model, maxTokens: input.maxTokens, stream: input.stream, user: input.user, ...(input.cacheKey ? { cacheKey: input.cacheKey } : {}) });
   return compatibleChat(c, { upstream: "openrelay", url: OPENRELAY_URL, key: c.config.openrelayApiKey, payload, ...(toolNames ? { toolNames } : {}) }, input);
 }
 
