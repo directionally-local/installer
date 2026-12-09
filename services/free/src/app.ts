@@ -8474,7 +8474,7 @@ async function adminE2E(c: Ctx, rest: string, method: string, config: FreeConfig
   const accountNumber = await directory(c).resolveIdentity("email", checked.norm, now);
   if (accountNumber === undefined) return apiError(404, "no_account", "No account for this address yet. Sign in with the code first.");
   const person = account(c, accountNumber);
-  if ((await directory(c).getPerson(accountNumber))?.is_admin === 1) return apiError(403, "forbidden", "Test plans are never written to an admin's account.");
+  if (config.adminGithubIds.has(accountNumber)) return apiError(403, "forbidden", "Test plans are never written to an admin account.");
   // A paid Checkout completes as an active subscription on its plan (applyPlanEvent, paid-web.ts):
   // the same state, with no customer or subscription id, so nothing ever bills it.
   const subscriptionId = `e2e-${accountNumber}-${plan}`;
