@@ -534,7 +534,8 @@ describe("admin dashboard privacy", () => {
     assert.ok(statements.length > 0);
     for (const statement of statements) {
       // ENG-385: the routing gate reads which upstreams served a model in the last 24h (the canary
-      // cap). No person data, no request rows: the model id names the upstream's traffic, not anyone.
+      // cap). No person data, no request rows: the model id names the upstream's traffic, not
+      // anyone. Both its columns are listed below, so the authorizer holds it to them too.
       if (/\bFROM\s+upstream_last_ok\b/i.test(statement)) continue;
       // The one status the dashboard reads: blocked accounts are left out of the daily cohorts
       // (people.status, held to DASHBOARD_COLUMNS by the authorizer below).
@@ -550,7 +551,8 @@ describe("admin dashboard privacy", () => {
       assert.ok(reads.length > 0);
       const allowedIn = (columns: Readonly<Record<string, readonly string[]>>) =>
         new Set(Object.entries({ ...columns, json_each: ["value"] }).flatMap(([table, list]) => [...list, ""].map((column) => `${table}.${column}`)));
-      const allowed = allowedIn(DASHBOARD_COLUMNS);
+      // The gate's table is read too, so its columns are held to a list: upstream, model and at.
+      const allowed = allowedIn({ ...DASHBOARD_COLUMNS, upstream_last_ok: ["upstream", "model", "at"] });
       for (const read of new Set(reads)) {
         const [table] = read.split(".");
         if (table === "null" || table === "undefined") continue; // subquery and CTE columns
