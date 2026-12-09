@@ -9,6 +9,7 @@ import { bonusBlock, canGrantOneMore, measuredRunRate, projectedSpend, weeksLeft
 import { SAFEGUARD_MODEL } from "../src/presend-guard.js";
 import { toAnthropicStream } from "../src/anthropic.js";
 import { bonusAccountView, planLimitsView } from "../src/plan-usage.js";
+import { weekStart } from "../src/week.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
@@ -831,5 +832,96 @@ describe("the dashboard's plan data (CONTRACT.md part B)", () => {
     assert.equal(bonusAccountView({ state, meters, config: config(), granted: true, now: NOW }), null);
     const view = bonusAccountView({ state, meters, config: config({ GPT6_BONUS: "true" }), granted: true, now: NOW })!;
     assert.deepEqual([view.usdPerWeek, view.usedUsd, view.leftUsd, view.until, view.label], [2, 0.8, 1.2, "2027-01-31", "launch bonus, through 31 Jan 2027"]);
+  });
+});
+
+describe("ENG-504: a serve notice names the model asked for and the model that served", () => {
+  /** The account's own SQLite database (the harness's FakeState). */
+  function accountDb(service: Service, githubId = 100): { prepare: (sql: string) => { run: (...args: unknown[]) => unknown } } {
+    service.account(githubId);
+    return (service.namespaces.ACCOUNT!.instances.get(`gh:${githubId}`)!.state as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => unknown } } }).db;
+  }
+
+  /** This week's meter for a model, as if it were already spent. */
+  function spendMeter(service: Service, model: string, counted: number): void {
+    accountDb(service).prepare("INSERT OR REPLACE INTO model_usage (week_start, model, counted) VALUES (?, ?, ?)").run(weekStart(NOW), model, counted);
+  }
+
+  it("every standard plan's model, at its cap, names exactly that model and DeepSeek", () => {
+    for (const plan of ["starter", "plus", "max"] as const) {
+      // The budget off, so each model's own cap is what is exercised (the budget's refusal is separate).
+      const cfg = { ...config(), planBudgetOn: false };
+      const limits = planLimits(plan, cfg);
+      for (const limit of limits) {
+        if (limit.model === MODEL) continue;
+        const fell = decide({ plan, requested: limit.model, counted: { [limit.model]: limit.countedTokens }, fallback: true, deepseekAvailable: true, config: cfg, now: NOW });
+        assert.equal(fell.kind, "serve", `${plan} ${limit.model} should fall back to DeepSeek`);
+        if (fell.kind !== "serve") continue;
+        assert.equal(fell.model, MODEL);
+        assert.equal(fell.fellBack, true);
+        assert.equal(fell.fallbackNotice, `${limit.name} used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.`);
+        for (const other of limits) {
+          if (other.model === limit.model || other.model === MODEL) continue;
+          assert.ok(!fell.fallbackNotice!.includes(other.name), `${plan} ${limit.model}: the notice names ${other.name}: ${fell.fallbackNotice}`);
+        }
+      }
+    }
+  });
+
+  it("Plus: Kimi used up does not touch a GLM request (the reported symptom)", async () => {
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000", DEEPINFRA_API_KEY: "di-test", DEEPINFRA_STATUS: "on", DEEPINFRA_CREDIT_USD: "1000" });
+    await subscribe(service, "plus");
+    spendMeter(service, KIMI, countedLimit(100_000, 0.02));
+    service.setDeepInfra(() => completion(luminalUsage(1_000, 10)));
+    const response = await chat(service, token, GLM, {}, { "x-session-id": "glm-session" });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(service.calls.deepinfra.length, 1, "GLM was served by its own provider");
+    assert.equal(service.calls.luminal.length, 0, "DeepSeek was not asked to serve it");
+    assert.equal(response.headers.get("x-dl-notice"), null, "no fallback notice for a model that served");
+    assert.equal(response.headers.get("x-dl-fallback"), null);
+    assert.equal(await contentOf(response), "hi");
+  });
+
+  it("names GLM, not another model, when GLM is the model at its cap", async () => {
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_GLM: "100000", PLAN_BUDGET_ON: "false" });
+    await subscribe(service, "plus");
+    spendMeter(service, GLM, countedLimit(100_000, 0.02));
+    const response = await chat(service, token, GLM);
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(response.headers.get("x-dl-notice"), "GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(response.headers.get("x-dl-fallback"), MODEL, "DeepSeek answered, so it is named as the one that serves");
+    assert.equal(await contentOf(response), "[dl.new] GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.\n\nhi");
+  });
+
+  it("shows the serve notice once per session, then again in a new session", async () => {
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
+    await subscribe(service, "plus");
+    spendMeter(service, KIMI, countedLimit(100_000, 0.02));
+    const first = await chat(service, token, KIMI, {}, { "x-session-id": "session-1" });
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal(first.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(first.headers.get("x-dl-fallback"), MODEL);
+    // The next tool call in the same session: the model is still DeepSeek, but the line is not repeated.
+    const second = await chat(service, token, KIMI, {}, { "x-session-id": "session-1" });
+    assert.equal(second.status, 200);
+    assert.equal(second.headers.get("x-dl-notice"), null, "not printed before every tool call's answer");
+    assert.equal(second.headers.get("x-dl-fallback"), MODEL, "the client still learns which model answered");
+    // A new session says it again.
+    const fresh = await chat(service, token, KIMI, {}, { "x-session-id": "session-2" });
+    assert.equal(fresh.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+  });
+
+  it("without a session id, shows it once a day per model", async () => {
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
+    await subscribe(service, "plus");
+    spendMeter(service, KIMI, countedLimit(100_000, 0.02));
+    const first = await chat(service, token, KIMI);
+    assert.equal(first.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    const second = await chat(service, token, KIMI);
+    assert.equal(second.headers.get("x-dl-notice"), null);
+    // Tomorrow it is said again (a new run, the fact still true).
+    service.clock.now += DAY;
+    const next = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    assert.equal((await chat(service, next, KIMI)).headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
   });
 });

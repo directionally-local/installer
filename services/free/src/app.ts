@@ -5000,19 +5000,21 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const deepseekAvailable = () => modelAvailable(modelById(DEEPSEEK_MODEL)!, gate.config, gate);
   if (trialMeter) {
     // The trial serves DeepSeek V4.1 Flash only: any other model falls back to it with a notice
-    // ("Kimi K3.1 starts when your plan starts."), whatever the fallback setting says.
-    const notices: string[] = [];
+    // ("Kimi K3.1 starts when your plan starts."), whatever the fallback setting says. It is the
+    // serve notice, shown once per session (ENG-504), not before every tool call's answer.
+    let serveNotice: string | undefined;
     if (requested.id !== DEEPSEEK_MODEL) {
       const trialPlan = trialMeter.kind === "card" && isPaidPlan(trialMeter.plan) ? trialMeter.plan : undefined;
       const inPlan = trialPlan !== undefined && (planLimitFor(trialPlan, requested.id, gate.config) !== undefined || requested.id === BONUS_MODEL);
-      notices.push(inPlan ? startsWithPlanNotice(requested.id === BONUS_MODEL ? "The GPT-6 launch bonus" : planDisplayName(requested)) : notInTrialNotice(planDisplayName(requested)));
+      serveNotice = inPlan ? startsWithPlanNotice(requested.id === BONUS_MODEL ? "The GPT-6 launch bonus" : planDisplayName(requested)) : notInTrialNotice(planDisplayName(requested));
     }
     planServe = {
       kind: "serve",
       model: DEEPSEEK_MODEL,
       meter: { kind: "trial", model: DEEPSEEK_MODEL, limit: trialMeter.limit, cachedTokenWeight: gate.config.cachedTokenWeight },
       view: undefined,
-      notices,
+      notices: [],
+      ...(serveNotice !== undefined ? { serveNotice } : {}),
       fellBack: requested.id !== DEEPSEEK_MODEL,
       bonus: false,
     };
@@ -5026,10 +5028,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       model: DEEPSEEK_MODEL,
       meter: { kind: "tokens", model: DEEPSEEK_MODEL, limit: freeMeter.limit, cachedTokenWeight: gate.config.cachedTokenWeight },
       view: undefined,
-      notices: [
-        ...(freeAutoTopupNotice ? [freeAutoTopupNotice] : []),
-        ...(requested.id !== DEEPSEEK_MODEL ? [notOnFreeNotice(planDisplayName(requested))] : []),
-      ],
+      notices: [...(freeAutoTopupNotice ? [freeAutoTopupNotice] : [])],
+      ...(requested.id !== DEEPSEEK_MODEL ? { serveNotice: notOnFreeNotice(planDisplayName(requested)) } : {}),
       fellBack: requested.id !== DEEPSEEK_MODEL,
       bonus: false,
     };
@@ -5061,7 +5061,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
           model: DEEPSEEK_MODEL,
           meter: tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra)),
           view,
-          notices: requested.id === DEEPSEEK_MODEL ? [] : [planFallbackNotice(planDisplayName(requested), planDisplayName(modelById(DEEPSEEK_MODEL)!))],
+          notices: [],
+          ...(requested.id !== DEEPSEEK_MODEL ? { serveNotice: planFallbackNotice(planDisplayName(requested), planDisplayName(modelById(DEEPSEEK_MODEL)!)) } : {}),
           fellBack: requested.id !== DEEPSEEK_MODEL,
           bonus: false,
         };
@@ -5662,6 +5663,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // ENG-334), so a per-model warning would report a cap as if it were the budget. The Fast line,
   // DeepSeek only, keeps its own meter's warning.
   const notices = [...(planServe?.notices ?? [])];
+  // The plan serves DeepSeek in place of the model asked (a limit, the Free plan, a trial): say
+  // so once per session and model, not before every answer. An agent's tool call is one request,
+  // so the same line repeated before each of them is what a user complained about (ENG-504).
+  // Clients that send no session id get it once a UTC day per model.
+  if (planServe?.serveNotice !== undefined && answered.status === 200) {
+    const session = sessionKey ?? `day:${Math.floor(c.now() / DAY_MS)}`;
+    if (await person.claimPlanNotice(`serve:${asked.id}:${session}`, c.now())) notices.push(planServe.serveNotice);
+  }
   const budgetOn = gate.config.planBudgetOn !== false;
   const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
