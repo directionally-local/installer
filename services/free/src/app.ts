@@ -6941,6 +6941,16 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if (!Number.isInteger(days) || days < 1 || days > 30) return apiError(400, "invalid_request", "Use ?days=1 to 30.");
     return json({ days, tools: await directory(c).toolUsage(now - days * DAY_MS) });
   }
+  if (method === "GET" && rest === "cache-share") {
+    // Cached prompt tokens as a share of prompt tokens per coding agent, model, upstream and person,
+    // from the request log: ?days= (1 to 30, default 7). Counts only, no content.
+    const raw = c.url.searchParams.get("days");
+    const days = raw === null ? 7 : Number(raw);
+    if (!Number.isInteger(days) || days < 1 || days > 30) return apiError(400, "invalid_request", "Use ?days=1 to 30.");
+    const since = now - days * DAY_MS;
+    const report = await directory(c).cacheShare({ since, until: now, extraExcludedGithubIds: [...c.config.adminGithubIds] });
+    return json({ days, ...report });
+  }
   if (method === "GET" && rest === "prompt-sizes") {
     // How big requests are per coding agent (harness), from the request log: ?days= (1 to 30, default 7),
     // so one call never loads the whole log (same cap as /admin/tool-usage). Prompt token counts only:
