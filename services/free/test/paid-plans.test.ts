@@ -893,6 +893,23 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     assert.equal(await contentOf(response), "[dl.new] GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.\n\nhi");
   });
 
+  it("one model's shown notice does not silence another's: Kimi then GLM in one session", async () => {
+    // The claim is per model and session, so Kimi's line must not stand in for GLM's (the
+    // reported symptom would be exactly that: Kimi named where GLM is the model at its cap).
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000", PLAN_TOKENS_PLUS_GLM: "100000", PLAN_BUDGET_ON: "false" });
+    await subscribe(service, "plus");
+    spendMeter(service, KIMI, countedLimit(100_000, 0.02));
+    spendMeter(service, GLM, countedLimit(100_000, 0.02));
+    const headers = { "x-session-id": "mixed" };
+    assert.equal((await chat(service, token, KIMI, {}, headers)).headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    const glm = await chat(service, token, GLM, {}, headers);
+    assert.equal(glm.status, 200, await glm.clone().text());
+    assert.equal(glm.headers.get("x-dl-notice"), "GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    // And each is still shown only once.
+    assert.equal((await chat(service, token, KIMI, {}, headers)).headers.get("x-dl-notice"), null);
+    assert.equal((await chat(service, token, GLM, {}, headers)).headers.get("x-dl-notice"), null);
+  });
+
   it("shows the serve notice once per session, then again in a new session", async () => {
     const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
     await subscribe(service, "plus");
