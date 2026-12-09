@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.77.1](https://github.com/directionally-local/installer/compare/v0.77.0...v0.77.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **status:** headline uptime over the last day, not 90 (ENG-386) ([#682](https://github.com/directionally-local/installer/issues/682)) ([4290004](https://github.com/directionally-local/installer/commit/4290004f762f57232b15b389099469f45255b310))
+
 ## [0.77.0](https://github.com/directionally-local/installer/compare/v0.76.0...v0.77.0) (2026-12-09)
 
 
