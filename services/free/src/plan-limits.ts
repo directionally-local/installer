@@ -62,6 +62,11 @@ export function fallbackNotice(fromName: string, toName: string): string {
   return `${fromName} used up until ${RESET_LABEL}, now using ${toName}.`;
 }
 
+/** The once-a-week claim key for a plan's fallback notice: one per requested→served model pair. */
+export function fallbackNoticeKey(fromModelId: string, toModelId: string): string {
+  return `fallback:${fromModelId}:${toModelId}`;
+}
+
 /** How a refusal points at a model that still has room, for any agent: "switch your model to <id>". */
 export function switchHint(modelId: string): string {
   return `switch your model to ${modelId}`;

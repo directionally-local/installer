@@ -126,7 +126,7 @@ import { planResetValues } from "./plan-reset.js";
 import { adminPersonPlan } from "./plan-admin.js";
 import { adminTeams } from "./team-admin.js";
 import { teamWebRoute } from "./team-invites.js";
-import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
+import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, fallbackNoticeKey, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
@@ -5661,7 +5661,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // nets inside the budget (Plus Hy4 450M and GLM 90M each spend it exactly at their cap,
   // ENG-334), so a per-model warning would report a cap as if it were the budget. The Fast line,
   // DeepSeek only, keeps its own meter's warning.
-  const notices = [...(planServe?.notices ?? [])];
+  // A plan fallback's notice ("Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1
+  // Flash.") names a standing condition, not this request: claim it once a week per
+  // requested→served pair so a client that sends a request per tool call (OpenCode) sees it once,
+  // not on every answer. Trial and Free notices are not a plan fallback and stay unclaimed, and a
+  // refused answer never burns the claim.
+  let notices = [...(planServe?.notices ?? [])];
+  if (planServe?.fellBack && !trialMeter && !freeMeter && paidPlan !== undefined && notices.length > 0) {
+    const first = answered.status === 200 && (await person.claimPlanNotice(fallbackNoticeKey(asked.id, planServe.model), c.now()));
+    if (!first) notices = [];
+  }
   const budgetOn = gate.config.planBudgetOn !== false;
   const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
