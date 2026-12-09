@@ -6979,6 +6979,45 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const report = await directory(c).cacheShare({ since, until: now, extraExcludedGithubIds: [...c.config.adminGithubIds] });
     return json({ days, ...report });
   }
+  if (method === "GET" && rest === "requests") {
+    // Rows of the raw request log (ENG-489): ?githubId=, ?since=&until= (epoch ms, default the last
+    // hour, at most 31 days apart), ?harness= ("autopilot" selects the NULL-harness rows),
+    // ?sessionKey= and ?limit= (1 to 1000, default 200). Newest first. Counts and routing only.
+    const params = c.url.searchParams;
+    const untilRaw = params.get("until");
+    const sinceRaw = params.get("since");
+    const until = untilRaw === null ? now : Number(untilRaw);
+    const since = sinceRaw === null ? until - 3_600_000 : Number(sinceRaw);
+    const limitRaw = params.get("limit");
+    const limit = limitRaw === null ? 200 : Number(limitRaw);
+    const githubIdRaw = params.get("githubId");
+    const githubId = githubIdRaw === null ? undefined : Number(githubIdRaw);
+    const harness = params.get("harness") ?? undefined;
+    const sessionKey = params.get("sessionKey") ?? undefined;
+    if (
+      !Number.isSafeInteger(until) ||
+      !Number.isSafeInteger(since) ||
+      since >= until ||
+      until - since > 31 * DAY_MS ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 1000 ||
+      (githubId !== undefined && (!Number.isSafeInteger(githubId) || githubId <= 0)) ||
+      harness === "" ||
+      sessionKey === ""
+    ) {
+      return apiError(400, "invalid_request", "Use ?since=&until= epoch milliseconds (since < until, at most 31 days apart), ?githubId=, ?harness=, ?sessionKey= and ?limit=1 to 1000.");
+    }
+    const rows = await directory(c).requestsLog({
+      ...(githubId !== undefined ? { githubId } : {}),
+      since,
+      until,
+      ...(harness !== undefined ? { harness } : {}),
+      ...(sessionKey !== undefined ? { sessionKey } : {}),
+      limit,
+    });
+    return json({ since: new Date(since).toISOString(), until: new Date(until).toISOString(), requests: rows });
+  }
   if (method === "GET" && rest === "prompt-sizes") {
     // How big requests are per coding agent (harness), from the request log: ?days= (1 to 30, default 7),
     // so one call never loads the whole log (same cap as /admin/tool-usage). Prompt token counts only:
