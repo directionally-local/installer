@@ -87,8 +87,10 @@ export const FREE_TIER_MODELS: readonly FreeTierModel[] = [
 ];
 /** OpenCode's default model under "dl": DeepSeek V4.1 Flash. */
 export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017";
-/** The cheap model OpenCode uses for session titles. */
+/** The cheap model OpenCode uses for session titles, summaries and compaction. */
 export const SMALL_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+/** The hidden OpenCode agents that run the small model: session titles, summaries and context compaction. */
+export const SMALL_MODEL_AGENTS = ["title", "summary", "compaction"] as const;
 /**
  * The context limit dl gives OpenCode for a model, whatever the service advertises. OpenCode only
  * auto-compacts near a model's context limit, and DeepSeek's window is 1M, so a long session
@@ -102,18 +104,27 @@ type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 /**
  * OpenCode's inline config for this run (the OpenCode 1 shape, which OpenCode 2 reads too).
- * Model display names are dl's full labels ("dl / DeepSeek V4.1 Flash (Free)"); `model` and
- * `small_model` are dl's own default (DeepSeek, or the first model the key may use), never one
- * of the person's providers.
+ * Model display names are dl's full labels ("dl / DeepSeek V4.1 Flash (Free)"); `model` is dl's
+ * default (DeepSeek, or the first model the key may use), never one of the person's providers.
+ * The small model is always DeepSeek: `small_model` for OpenCode 1 and the `agent` entries for
+ * OpenCode 2, where titles, summaries and compaction run as hidden agents (ENG-504).
  */
 export function opencodeConfig(input: { origin: string; models: readonly FreeTierModel[]; plan?: string | null }): Record<string, unknown> {
   const ids = input.models.map((model) => model.id);
   const main = ids.includes(DEFAULT_MODEL) ? DEFAULT_MODEL : ids[0]!;
-  const small = ids.includes(SMALL_MODEL) ? SMALL_MODEL : main;
+  // Never let a non-DeepSeek plan model (Kimi, GLM) become the small model: OpenCode runs titles,
+  // summaries and compaction on it every turn, and one cold call can use up a week's allowance.
+  // No DeepSeek in the list, no small model: leave it unset rather than pick another plan model.
+  const small = ids.includes(SMALL_MODEL) ? SMALL_MODEL : undefined;
   return {
     $schema: "https://opencode.ai/config.json",
     model: `${PROVIDER_ID}/${main}`,
-    small_model: `${PROVIDER_ID}/${small}`,
+    ...(small
+      ? {
+          small_model: `${PROVIDER_ID}/${small}`,
+          agent: Object.fromEntries(SMALL_MODEL_AGENTS.map((agent) => [agent, { model: `${PROVIDER_ID}/${small}` }])),
+        }
+      : {}),
     provider: {
       [PROVIDER_ID]: {
         name: providerName(input.plan),
