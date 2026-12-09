@@ -76,6 +76,13 @@ describe("usage", () => {
     assert.equal(parseUsage(null), undefined);
   });
 
+  it("parses Open Relay's usage: cached prompt tokens, reasoning tokens ignored", () => {
+    assert.deepEqual(
+      parseUsage({ completion_tokens: 8, completion_tokens_details: { reasoning_tokens: 9 }, prompt_tokens: 1303, prompt_tokens_details: { cached_tokens: 1024 }, total_tokens: 1311 }),
+      { promptTokens: 1303, completionTokens: 8, cachedTokens: 1024, costUsd: undefined },
+    );
+  });
+
   it("charges cached tokens at their weight, rounding up", () => {
     const usage = { promptTokens: 100, completionTokens: 5, cachedTokens: 90, costUsd: undefined };
     assert.equal(chargedTokens(usage, 1), 105);
