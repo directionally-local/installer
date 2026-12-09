@@ -2,7 +2,8 @@
  * The DeepSeek top-up pack (ENG-366): a paying account whose DeepSeek meter is full this week
  * buys DeepSeek tokens for cash, one Stripe payment each, granted as a DeepSeek-scoped token
  * top-up (AccountObject.buyPack) so it serves past the plan's meter without touching the plan's
- * week. Packs stack and can be bought again at any time; each lasts its own `days` from purchase.
+ * week. Each lasts its own `days` from purchase, and an account may buy one pack a week (Monday
+ * 00:00 UTC, `perWeek` in config): the next pack opens when the week does.
  *
  * Sizes live in config (`topupPacks`, readFreeConfig): adding the $5 pack later is a config
  * change, not code. The pack is for paid dl.new plans only: never a free plan, a trial, or the
@@ -12,6 +13,7 @@
 
 import { DEEPSEEK_MODEL } from "./models.js";
 import { countedLimit, isPlan, PLAN_MIX_LABEL, type PlanTier } from "./plans.js";
+import { WEEK_MS, weekStart } from "./week.js";
 
 /** One pack as config sells it. */
 export interface TopupPack {
@@ -23,17 +25,44 @@ export interface TopupPack {
   realDeepseekTokens: number;
   /** How long the tokens last, from the purchase. */
   days: number;
+  /** How many packs one account may buy in a week (Monday 00:00 UTC). Unset: one (packsPerWeek). */
+  perWeek?: number;
 }
 
 /** The packs on sale unless config says otherwise: the $20 DeepSeek pack Sina priced on 7 Dec. */
 export const TOPUP_PACK_DEFAULTS: readonly TopupPack[] = [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }];
 
-/** A pack as config may state it: every field present, whole and positive; the id short and safe. */
+/**
+ * A pack as config may state it: every field present, whole and positive; the id short and safe.
+ * `perWeek` is optional, and when stated it is a positive whole number too.
+ */
 export function isTopupPack(value: unknown): value is TopupPack {
   if (!value || typeof value !== "object") return false;
   const pack = value as Record<string, unknown>;
   const whole = (field: unknown): field is number => typeof field === "number" && Number.isSafeInteger(field) && field > 0;
-  return typeof pack.id === "string" && pack.id.length > 0 && pack.id.length <= 40 && /^[a-z0-9-]+$/.test(pack.id) && whole(pack.usd) && whole(pack.realDeepseekTokens) && whole(pack.days);
+  const perWeek = pack.perWeek === undefined || whole(pack.perWeek);
+  return typeof pack.id === "string" && pack.id.length > 0 && pack.id.length <= 40 && /^[a-z0-9-]+$/.test(pack.id) && whole(pack.usd) && whole(pack.realDeepseekTokens) && whole(pack.days) && perWeek;
+}
+
+/** How many packs one account may buy in a week: the pack's `perWeek`, or one when config leaves it unset. */
+export function packsPerWeek(pack: TopupPack): number {
+  return pack.perWeek ?? 1;
+}
+
+/** When the next pack opens: the next Monday 00:00 UTC after `now` (the week's end). */
+export function packWeekOpensAt(now: number): number {
+  return weekStart(now) + WEEK_MS;
+}
+
+/** The line a refused pack carries: "You've used this week's pack. Your next pack opens Mon 16 Nov 00:00 UTC." */
+export function packWeekLimitMessage(now: number): string {
+  return `You've used this week's pack. Your next pack opens ${packWeekOpensText(packWeekOpensAt(now))}.`;
+}
+
+/** "Mon 16 Nov 00:00 UTC": the week's opening, in UTC. */
+function packWeekOpensText(ms: number): string {
+  const date = new Date(ms);
+  return `${WEEKDAYS[date.getUTCDay()]} ${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]} 00:00 UTC`;
 }
 
 /** The pack a checkout names, or undefined when there is no such pack on sale. */
@@ -54,8 +83,8 @@ export type PackEligibility = { available: true; pack: TopupPack } | { available
 
 /**
  * Whether this account may buy a pack now: a paid dl.new plan (Starter, Plus, Max, every Fast
- * plan), never a free plan or a trial, and a pack config still sells. Packs stack, so there is no
- * per-week ceiling: a buyer may buy again at any time.
+ * plan), never a free plan or a trial, and a pack config still sells. The week's ceiling is
+ * separate (packsPerWeek, counted by the checkout routes): this answers only who may buy at all.
  */
 export function packEligibility(input: { plan: PlanTier | undefined; trial: boolean; pack: TopupPack | undefined }): PackEligibility {
   if (!isPlan(input.plan) || input.trial) return { available: false, reason: "not_paid" };
@@ -83,6 +112,9 @@ export function packProductName(pack: TopupPack): string {
 
 /** The month names the pack line's "good until" date uses. */
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The weekday names the week's opening uses ("Mon 16 Nov 00:00 UTC"). */
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 /**
  * The pack line a paid plan's 402 carries (ENG-366): "$20 of DeepSeek, 1B tokens (95.5% caching

@@ -1476,7 +1476,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /**
    * Adds a DeepSeek top-up pack's tokens once per Checkout Session (ENG-366): a token top-up
    * scoped to DeepSeek, id `pack:<session>`, so a retried or replayed webhook grants nothing new
-   * and answers with what was granted the first time. Each session is its own row, so packs stack.
+   * and answers with what was granted the first time. Each session is its own row; the checkout
+   * routes cap how many an account may buy in a week (packsPerWeek, ENG-471).
    */
   async buyPack(input: { sessionId: string; tokens: number; createdAt: number; expiresAt: number }): Promise<{ created: boolean; tokens: number; used: number; expiresAt: number }> {
     return this.grantTopup({ id: `pack:${input.sessionId}`, tokens: input.tokens, createdAt: input.createdAt, expiresAt: input.expiresAt, model: DEEPSEEK_MODEL });
@@ -1526,6 +1527,14 @@ export class AccountObject extends DurableObject<AccountEnv> {
       )
       .toArray()
       .map((row) => ({ id: row.id, tokens: row.tokens, used: row.used, left: Math.max(0, row.tokens - row.used), createdAt: row.created_at, expiresAt: row.expires_at }));
+  }
+
+  /**
+   * How many DeepSeek top-up packs this account was granted at or after `since` (ENG-471): the
+   * week's ceiling counts pack rows by their `created_at`, which buyPack/grantTopup write.
+   */
+  async packsGrantedSince(since: number): Promise<number> {
+    return this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM topups WHERE id LIKE 'pack:%' AND created_at >= ?", since).toArray()[0]?.n ?? 0;
   }
 
   /** The token top-ups (and grants) with tokens left, for the admin's view of one person. */

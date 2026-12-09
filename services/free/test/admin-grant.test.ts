@@ -583,7 +583,7 @@ describe("an admin's one-time token grant: extra tokens on the account view (ENG
 });
 
 describe("the account view's top-up pack catalog (ENG-366)", () => {
-  it("lists the packs on sale from config, for every account, with no other keys", async () => {
+  it("lists the packs on sale from config, for every account, with the week's ceiling and no other keys", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
@@ -591,8 +591,9 @@ describe("the account view's top-up pack catalog (ENG-366)", () => {
     const body = (await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as Record<string, any>;
 
     assert.ok(Array.isArray(body.topupPacks), "topupPacks is an array");
-    assert.deepEqual(body.topupPacks, [{ id: "ds-1b", usd: 20, realTokens: 1_000_000_000, days: 90 }]);
-    assert.deepEqual(Object.keys(body.topupPacks[0]!), ["id", "usd", "realTokens", "days"], "no other keys leak");
+    // ENG-471: each pack also says its week's ceiling and whether this week's is used.
+    assert.deepEqual(body.topupPacks, [{ id: "ds-1b", usd: 20, realTokens: 1_000_000_000, days: 90, perWeek: 1, usedThisWeek: false, nextAvailableAt: null, message: null }]);
+    assert.deepEqual(Object.keys(body.topupPacks[0]!), ["id", "usd", "realTokens", "days", "perWeek", "usedThisWeek", "nextAvailableAt", "message"], "no other keys leak");
   });
 });
 
@@ -602,10 +603,18 @@ describe("the usage page's top-up packs come from the runtime config (ENG-366)",
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const { token } = await freeAccount(service, { id: 8896, login: "packssetting", email: "packssetting@example.com" });
     const packs = async () => ((await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as Record<string, any>).topupPacks;
-    assert.deepEqual(await packs(), [{ id: "ds-1b", usd: 20, realTokens: 1_000_000_000, days: 90 }], "the default pack");
+    const unused = { perWeek: 1, usedThisWeek: false, nextAvailableAt: null, message: null };
+    assert.deepEqual(await packs(), [{ id: "ds-1b", usd: 20, realTokens: 1_000_000_000, days: 90, ...unused }], "the default pack");
     const two = [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }, { id: "ds-500m", usd: 12, realDeepseekTokens: 500_000_000, days: 30 }];
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { topupPacks: two } })).status, 200);
-    assert.deepEqual(await packs(), [{ id: "ds-1b", usd: 20, realTokens: 1_000_000_000, days: 90 }, { id: "ds-500m", usd: 12, realTokens: 500_000_000, days: 30 }], "the override, in real tokens");
+    assert.deepEqual(
+      await packs(),
+      [
+        { id: "ds-1b", usd: 20, realTokens: 1_000_000_000, days: 90, ...unused },
+        { id: "ds-500m", usd: 12, realTokens: 500_000_000, days: 30, ...unused },
+      ],
+      "the override, in real tokens",
+    );
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { topupPacks: [] } })).status, 200);
     assert.deepEqual(await packs(), [], "an empty override sells none");
   });

@@ -53,7 +53,7 @@ import { countedFactor, countedLimit, isFastPlan, isPlanOnSale, planLimits, plan
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription, createCheckout } from "./stripe.js";
-import { packById, packEligibility, packRefusalMessage } from "./topup-pack.js";
+import { packById, packEligibility, packRefusalMessage, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { claimable, type CheckoutPromo, type PaidCheckoutRow, type UsageRow } from "./paid-store.js";
 import { RECONCILE_SINCE_MS, reconcilePayments, stripePaidCheckout, type StripePaidCheckout } from "./paid-reconcile.js";
 import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from "./paid-auth.js";
@@ -1186,9 +1186,31 @@ function planView(billing: BillingState, config: PlanSettingsConfig & { cachedTo
   };
 }
 
-/** ENG-366: the DeepSeek top-up packs as the /usage page gets them, from the runtime config. */
-function packCatalog(packs: ReadonlyArray<{ id: string; usd: number; realDeepseekTokens: number; days: number }>): Array<{ id: string; usd: number; realTokens: number; days: number }> {
-  return packs.map((pack) => ({ id: pack.id, usd: pack.usd, realTokens: pack.realDeepseekTokens, days: pack.days }));
+/**
+ * ENG-366: the DeepSeek top-up packs as the /usage page gets them, from the runtime config.
+ * ENG-471: each carries its week's ceiling (`perWeek`), whether this week's is used
+ * (`usedThisWeek`), when the next one opens (`nextAvailableAt`, ISO, when used) and the line to
+ * show (`message`, when used). The card's markup lives in another repo; this is its data.
+ */
+function packCatalog(
+  packs: ReadonlyArray<{ id: string; usd: number; realDeepseekTokens: number; days: number; perWeek?: number }>,
+  grantedThisWeek: number,
+  now: number,
+): Array<{ id: string; usd: number; realTokens: number; days: number; perWeek: number; usedThisWeek: boolean; nextAvailableAt: string | null; message: string | null }> {
+  return packs.map((pack) => {
+    const perWeek = packsPerWeek(pack);
+    const usedThisWeek = grantedThisWeek >= perWeek;
+    return {
+      id: pack.id,
+      usd: pack.usd,
+      realTokens: pack.realDeepseekTokens,
+      days: pack.days,
+      perWeek,
+      usedThisWeek,
+      nextAvailableAt: usedThisWeek ? new Date(packWeekOpensAt(now)).toISOString() : null,
+      message: usedThisWeek ? packWeekLimitMessage(now) : null,
+    };
+  });
 }
 
 /** GET /web/account's body (also in every session response). */
@@ -1196,7 +1218,7 @@ export async function accountView(c: Ctx, accountNumber: number) {
   const { config } = await runtime(c);
 
   const person = account(c, accountNumber);
-  const [stored, identities, billing, settings, plan, gate, bars, noticeRow, grants] = await Promise.all([
+  const [stored, identities, billing, settings, plan, gate, bars, noticeRow, grants, packsThisWeek] = await Promise.all([
     directory(c).getPerson(accountNumber),
     directory(c).identities(accountNumber),
     person.billing(),
@@ -1206,6 +1228,8 @@ export async function accountView(c: Ctx, accountNumber: number) {
     planAccountFor(c, accountNumber),
     directory(c).personalNoticeFor(accountNumber, c.now()),
     person.tokenGrants(c.now()),
+    // ENG-471: the packs granted this week (Monday 00:00 UTC), for the /usage card's ceiling.
+    person.packsGrantedSince(weekStart(c.now())),
   ]);
   const trial = trialView(bars.state.trial, gate.config, c.now());
   const current = planView(billing, gate.config);
@@ -1245,7 +1269,8 @@ export async function accountView(c: Ctx, accountNumber: number) {
     extraTokens,
     // ENG-366: the DeepSeek top-up packs on sale, from the runtime config. Every account gets the
     // list; the page decides who may buy (paid, non-trial), and checkout enforces eligibility.
-    topupPacks: packCatalog(config.topupPacks),
+    // ENG-471: each says whether this week's pack is used, and when the next one opens.
+    topupPacks: packCatalog(config.topupPacks, packsThisWeek, c.now()),
     // This week's pro-rata upgrade extra (ENG-416), or null: the bigger plan's share unlocked by
     // an upgrade within the billing period, in real tokens.
     planExtra: planExtraView(bars.state.extra),
@@ -1387,8 +1412,9 @@ async function revokeApiKey(c: Ctx, id: string): Promise<Response> {
 
 /**
  * POST /web/topup/checkout {pack} → {url}: the DeepSeek top-up pack's Checkout (ENG-366) from
- * the signed-in account page, for a paid plan (never a free plan or a trial). Packs stack, so a
- * buyer may buy again at any time. 403 pack_not_available when the plan or pack doesn't fit.
+ * the signed-in account page, for a paid plan (never a free plan or a trial). 403
+ * pack_not_available when the plan or pack doesn't fit; 402 topup_limit when this week's pack is
+ * already bought (packsPerWeek, Monday 00:00 UTC), before any Stripe session is made.
  */
 async function topupPackCheckout(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);
@@ -1400,6 +1426,14 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   const state = await person.planState(c.now());
   const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack) });
   if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
+  // ENG-471: one pack a week (Monday 00:00 UTC), counted before any Stripe session is made.
+  if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(eligibility.pack)) {
+    return apiError(402, "topup_limit", packWeekLimitMessage(c.now()), {
+      reason: "pack_week",
+      nextAvailableAt: new Date(packWeekOpensAt(c.now())).toISOString(),
+      pack: eligibility.pack.id,
+    });
+  }
   const billing = await person.billing();
   try {
     const session = await createCheckout(c.fetch, {

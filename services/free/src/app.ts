@@ -127,7 +127,7 @@ import { adminPersonPlan } from "./plan-admin.js";
 import { adminTeams } from "./team-admin.js";
 import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
-import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel } from "./topup-pack.js";
+import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
@@ -3747,7 +3747,8 @@ async function checkoutFor(c: Ctx, identity: Identity, product: Product, quantit
  * POST /v1/topup/checkout {pack} → {url}: the DeepSeek top-up pack's Checkout (ENG-366), for a
  * paying account. Same auth as /v1/billing/checkout. The pack is priced inline from config, so no
  * Stripe Price has to exist. 403 pack_not_available when the account isn't on a paid plan, is on
- * a trial, or names no pack on sale. Packs stack: there is no per-week ceiling.
+ * a trial, or names no pack on sale. 402 topup_limit when the account has already bought this
+ * week's pack (packsPerWeek, Monday 00:00 UTC): the next pack opens when the week does.
  */
 async function topupPackCheckout(c: Ctx): Promise<Response> {
   const identity = await authenticate(c);
@@ -3764,6 +3765,14 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   const state = await person.planState(c.now(), [], config);
   const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack) });
   if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
+  // ENG-471: one pack a week (Monday 00:00 UTC), counted before any Stripe session is made.
+  if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(eligibility.pack)) {
+    return apiError(402, "topup_limit", packWeekLimitMessage(c.now()), {
+      reason: "pack_week",
+      nextAvailableAt: new Date(packWeekOpensAt(c.now())).toISOString(),
+      pack: eligibility.pack.id,
+    });
+  }
   const unavailable = billingReady(c, "topup_pack");
   if (unavailable) return unavailable;
   const billing = await person.billing();
@@ -4935,6 +4944,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
    * email once a week. Only a paid plan (never a free plan or a trial), only with billing on and a
    * pack on sale, and only for a refusal a DeepSeek pack can fix: the shared budget spent, or
    * DeepSeek's own meter full. A Kimi, Hy4 or GLM cap with DeepSeek room is left as it was.
+   * ENG-471: an account that already bought this week's pack gets no offer and no plan_cap email;
+   * the same refusal carries when the next pack opens instead.
    */
   const planRefusalResponse = async (
     refusal: { status: 402; code: string; message: string; details: Record<string, unknown> },
@@ -4946,6 +4957,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         ? gate.config.topupPacks.reduce((best, next) => (next.realDeepseekTokens > best.realDeepseekTokens ? next : best))
         : undefined;
     if (!pack || !paidPlan || !planState) return apiError(refusal.status, refusal.code, refusal.message, refusal.details, headers);
+    // ENG-471: this week's pack is already bought: no offer, no email, just when the next one opens.
+    if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(pack)) {
+      // No details.topup: there is nothing to buy until the week turns (docs/web-api-paid.md).
+      return apiError(refusal.status, refusal.code, `${refusal.message} ${packWeekLimitMessage(c.now())}`, refusal.details, headers);
+    }
     const url = `${webOrigin(c)}/usage?buy=${pack.id}`;
     const goodUntil = new Date(c.now() + pack.days * 86_400_000).toISOString();
     const modelId = String(refusal.details.model);
