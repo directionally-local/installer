@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
 import { renderUserEmail, USER_EMAILS } from "../src/user-emails.js";
-import { packWeekLimitMessage, packWeekOpensAt } from "../src/topup-pack.js";
+import { packWeekLimitMessage } from "../src/topup-pack.js";
 
 /**
  * ENG-366, the cap-hit pack line: a paid plan's 402 carries the DeepSeek top-up pack's offer
@@ -135,7 +135,8 @@ describe("the cap-hit pack line: a paid plan's 402", () => {
     assert.ok(String(error.message).endsWith(packWeekLimitMessage(service.clock.now)), String(error.message));
     assert.match(String(error.message), /You've used this week's pack\. Your next pack opens Mon 9 Nov 00:00 UTC\.$/);
     assert.doesNotMatch(String(error.message), /Need more now\?/);
-    assert.deepEqual(error.topup, { pack: "ds-1b", limited: true, reason: "pack_week", nextAvailableAt: new Date(packWeekOpensAt(service.clock.now)).toISOString() });
+    // Nothing to buy until the week turns, so no details.topup and no usage?buy link (ENG-471).
+    assert.equal(error.topup, undefined);
     assert.equal(capEmails(service).length, 0, "no plan_cap email when this week's pack is used");
   });
 

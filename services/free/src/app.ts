@@ -4959,10 +4959,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!pack || !paidPlan || !planState) return apiError(refusal.status, refusal.code, refusal.message, refusal.details, headers);
     // ENG-471: this week's pack is already bought: no offer, no email, just when the next one opens.
     if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(pack)) {
-      return apiError(refusal.status, refusal.code, `${refusal.message} ${packWeekLimitMessage(c.now())}`, {
-        ...refusal.details,
-        topup: { pack: pack.id, limited: true, reason: "pack_week", nextAvailableAt: new Date(packWeekOpensAt(c.now())).toISOString() },
-      }, headers);
+      // No details.topup: there is nothing to buy until the week turns (docs/web-api-paid.md).
+      return apiError(refusal.status, refusal.code, `${refusal.message} ${packWeekLimitMessage(c.now())}`, refusal.details, headers);
     }
     const url = `${webOrigin(c)}/usage?buy=${pack.id}`;
     const goodUntil = new Date(c.now() + pack.days * 86_400_000).toISOString();
