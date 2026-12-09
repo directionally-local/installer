@@ -377,6 +377,8 @@ describe("Open Relay: prompt cache key", () => {
     service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
     assert.equal((await chat(service, token, MODEL, {}, { "x-session-id": "sess-123" })).status, 200);
     assert.equal(service.calls.openrelay.length, 1);
+    // The client sent the chat id; Open Relay got its wire id. The key still rides along.
+    assert.equal(service.calls.openrelay[0]!.body.model, "openrelay/deepseek-v4.1-flash");
     assert.equal(service.calls.openrelay[0]!.body.prompt_cache_key, "sess-123");
   });
 
@@ -384,6 +386,7 @@ describe("Open Relay: prompt cache key", () => {
     const { service, token } = await firstMember();
     service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
     assert.equal((await chat(service, token, MODEL, { prompt_cache_key: "client-key" }, { "x-session-id": "sess-123" })).status, 200);
+    assert.equal(service.calls.openrelay[0]!.body.model, "openrelay/deepseek-v4.1-flash");
     assert.equal(service.calls.openrelay[0]!.body.prompt_cache_key, "client-key");
   });
 
@@ -393,6 +396,7 @@ describe("Open Relay: prompt cache key", () => {
     service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
     assert.equal((await chat(service, admin, KIMI, {}, { "x-session-id": "sess-123" })).status, 200);
     assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.openrelay[0]!.body.model, "openrelay/kimi-k3.1-pro");
     assert.equal("prompt_cache_key" in service.calls.openrelay[0]!.body, false);
   });
 });

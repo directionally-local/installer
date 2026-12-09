@@ -114,7 +114,7 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, configuredUpstreams, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, configuredUpstreams, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
@@ -5589,8 +5589,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
     if (provider === "openrelay") {
       // DeepSeek takes a prompt cache key: the client's own, else this conversation's session key.
-      // Kimi and every other provider get none (OPENRELAY_FIELDS leaves the field out).
-      const cacheKey = model.id.startsWith("deepseek/") ? cacheKeyOf(body, sessionKey) : undefined;
+      // Kimi and the other models get none (OPENRELAY_FIELDS leaves the field out). Keyed on the
+      // model's line, not its id: the Open Relay wire id is `openrelay/…`, which no id test matches.
+      const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey) : undefined;
       return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.openrelayFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(cacheKey ? { cacheKey } : {}), ...(retry ? { retry } : {}) });
     }
     if (provider === "deepinfra") {

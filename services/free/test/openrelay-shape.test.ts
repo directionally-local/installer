@@ -2,8 +2,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, createService, MODEL, liquidCompletion, luminalUsage, openRelayUsage, servedRecently, sse, type Service } from "./harness.js";
-import { modelById, onUpstream } from "../src/models.js";
-import { cacheKeyOf, openRelayRequest } from "../src/providers.js";
+import { FREE_MODELS, modelById, onUpstream } from "../src/models.js";
+import { cacheKeyOf, openRelayRequest, takesPromptCacheKey } from "../src/providers.js";
 import {
   clampedMaxTokens,
   OPENRELAY_MAX_OUTPUT_TOKENS,
@@ -189,6 +189,26 @@ describe("Open Relay: max_tokens and unsupported fields", () => {
 });
 
 describe("Open Relay: prompt cache key", () => {
+  it("takes a key only for the real DeepSeek chat model, and not Kimi or the other open models", () => {
+    const deepseek = onUpstream(modelById(MODEL)!, "openrelay");
+    const kimi = onUpstream(modelById(KIMI)!, "openrelay");
+    // The client sends MODEL/KIMI; Open Relay is sent these aliases. The gate must read the model,
+    // not the wire id, so it cannot be keyed on either id string.
+    assert.equal(deepseek.upstreamModel, "openrelay/deepseek-v4.1-flash");
+    assert.equal(kimi.upstreamModel, "openrelay/kimi-k3.1-pro");
+    // Every real model id in the catalog: DeepSeek alone takes the key (GLM and Hy4 stay keyless).
+    const keyed = FREE_MODELS.filter((model) => takesPromptCacheKey(onUpstream(model, "openrelay"))).map((model) => model.id);
+    assert.deepEqual(keyed, ["deepseek/deepseek-v4.1-flash-1017"]);
+  });
+
+  it("keys on the model's line, so a DeepSeek model whose id loses the deepseek/ prefix still takes a key", () => {
+    // The review of #729 read `model.id.startsWith("deepseek/")` as if the id were the Open Relay
+    // alias. It matched today's id, but a renamed id would have silently stopped sending the key.
+    const renamed = { ...modelById(MODEL)!, id: "deepseek-v4.1-flash" };
+    assert.equal(takesPromptCacheKey(renamed), true);
+    assert.equal(takesPromptCacheKey(onUpstream(modelById(KIMI)!, "openrelay")), false);
+  });
+
   it("prefers the client's prompt_cache_key, else the session key, and never invents one", () => {
     assert.equal(cacheKeyOf({ prompt_cache_key: "client-key" }, "sess-123"), "client-key");
     assert.equal(cacheKeyOf({}, "sess-123"), "sess-123");
