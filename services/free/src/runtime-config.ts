@@ -1,5 +1,5 @@
 import { ALLOCATOR_MODES } from "./allocator.js";
-import { ACCESS_REQUEST_ALERT_MODES, COUPON_ID, GPT6_CLIENTS, GUARD_MODES, isAllowlistEntry, MAX_FIRST_BYTE_TIMEOUT_SECONDS, isKeepDays, legacyKeepDays, MAX_HOST_COOLDOWN_MINUTES, MODERATION_MODES, RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, PRO_MULTIPLIER_MAX, PRO_MULTIPLIER_MIN, UPSTREAMS, parseInstant, type FreeConfig } from "./config.js";
+import { ACCESS_REQUEST_ALERT_MODES, COST_GUARD_MODES, COUPON_ID, GPT6_CLIENTS, GUARD_MODES, isAllowlistEntry, MAX_FIRST_BYTE_TIMEOUT_SECONDS, isKeepDays, legacyKeepDays, MAX_HOST_COOLDOWN_MINUTES, MODERATION_MODES, RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, PRO_MULTIPLIER_MAX, PRO_MULTIPLIER_MIN, UPSTREAMS, parseInstant, type FreeConfig } from "./config.js";
 import { isEmailBlocklistEntry } from "./email-guard.js";
 import { BROADCAST_EMAIL_PROVIDERS } from "./email-budget.js";
 import { MAX_TRIAL_DAYS } from "./trials.js";
@@ -52,6 +52,14 @@ export const RUNTIME_SETTINGS = {
   "planBudget.plus": { kind: "tokens", env: "PLAN_BUDGET_PLUS" },
   /** Max's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 1B). */
   "planBudget.max": { kind: "tokens", env: "PLAN_BUDGET_MAX" },
+  /** ENG-317: Starter's weekly DeepSeek cap in REAL tokens (default 120M); 0 for no cap. */
+  "planCost.starter": { kind: "tokens", env: "PLAN_COST_STARTER" },
+  /** ENG-317: Plus's weekly DeepSeek cap in REAL tokens (default 343M); 0 for no cap. */
+  "planCost.plus": { kind: "tokens", env: "PLAN_COST_PLUS" },
+  /** ENG-317: Max's weekly DeepSeek cap in REAL tokens (default 1.03B); 0 for no cap. */
+  "planCost.max": { kind: "tokens", env: "PLAN_COST_MAX" },
+  /** ENG-317: the weekly real-token guard: "off", "observe" (serve and count would-stops; the default) or "enforce" (refuse). */
+  planCostGuard: { kind: "costGuardMode", env: "PLAN_COST_GUARD" },
   /**
    * ENG-331: accounts (numeric id as a string) that get per-model weekly caps instead of the
    * shared budget until their moment (Unix ms). Set here, not from env.
@@ -579,6 +587,8 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       return typeof value === "string" && (FREE_PLAN_MODES as readonly string[]).includes(value) ? value : "invalid";
     case "allocatorMode":
       return typeof value === "string" && (ALLOCATOR_MODES as readonly string[]).includes(value) ? value : "invalid";
+    case "costGuardMode":
+      return typeof value === "string" && (COST_GUARD_MODES as readonly string[]).includes(value) ? value : "invalid";
     case "people":
       return Array.isArray(value) && value.length <= 500 && value.every(isAllowlistEntry) ? value.map((v) => v.trim().toLowerCase()) : "invalid";
     case "providerStatus":
@@ -653,6 +663,7 @@ const RULES: Record<Kind, string> = {
   gpt6Clients: '"autopilot" (GPT-6 in Autopilot only) or "all" (every coding agent)',
   moderationMode: '"enforce", "shadow" or "off"',
   allocatorMode: '"on" or "off"',
+  costGuardMode: '"off", "observe" or "enforce"',
   freePlanMode: '"on" or "off"',
   emailProvider: '"resend" or "cloudflare"',
   people: 'a list of up to 500 GitHub logins or numeric ids, e.g. ["octocat", "12345"], or [] for none',

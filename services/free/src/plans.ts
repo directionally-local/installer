@@ -18,8 +18,9 @@
  * GPT-6 is in no plan. Paying accounts may get GPT-6.1 Sol as a launch bonus (gpt6-bonus.ts).
  */
 
-import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
-import type { Prices } from "./config.js";
+import { DEEPSEEK_MODEL, creditPrices, modelById, upstreamsOf, type FreeModel, type Provider } from "./models.js";
+import type { CostGuardMode, Prices } from "./config.js";
+import { timeLeft, weekEnd } from "./week.js";
 import { TEAM_TIERS, TEAM_TIER_DEFAULTS, isTeamTier, teamTierName, type TeamTier, type TeamTiersConfig } from "./team-plans.js";
 /** The team tier guard and type are re-exported here so callers read plans from one module (ENG-189). */
 export { isTeamTier, type TeamTier } from "./team-plans.js";
@@ -112,11 +113,34 @@ export type PlanSettingsConfig = {
   "planBudget.starter": number;
   "planBudget.plus": number;
   "planBudget.max": number;
+  /**
+   * ENG-317: a standard plan's weekly cap on DeepSeek in REAL tokens (prompt + completion), NOT
+   * dollars: the cost guard refuses the plan's DeepSeek requests once the week's settled real
+   * tokens reach it. The same count for every cache profile and every upstream.
+   */
+  "planCost.starter": number;
+  "planCost.plus": number;
+  "planCost.max": number;
   /** The Fast plans' weekly DeepSeek cap, real tokens: what is enforced (counted) follows the mix. */
   "planTokens.fast20.deepseek": number;
   "planTokens.fast60.deepseek": number;
   "planTokens.fast129.deepseek": number;
   "planTokens.fast500.deepseek": number;
+};
+
+/** The plan settings that are a weekly real-token cap (ENG-317), parsed apart from the whole() loop. */
+export type PlanCostKey = "planCost.starter" | "planCost.plus" | "planCost.max";
+
+/**
+ * ENG-317: the standard plans' weekly real-token caps on DeepSeek, real tokens a week. The guard
+ * stops a plan's DeepSeek requests at the same real-token count whatever the cache mix or the
+ * upstream: Starter 120M, Plus 343M, Max 1.03B. A 95.5%-cache user's counted cap (62M/300M/1B
+ * real) binds first, so their experience is unchanged.
+ */
+export const PLAN_COST_DEFAULTS: Readonly<Record<PlanCostKey, number>> = {
+  "planCost.starter": 120_000_000,
+  "planCost.plus": 343_000_000,
+  "planCost.max": 1_030_000_000,
 };
 
 /**
@@ -137,6 +161,7 @@ export type PlanLimitsConfig = PlanSettingsConfig & { cachedTokenWeight: number;
  * $0.0379 per 1M real tokens against DeepSeek's $0.0122, which is where the rates come from.
  */
 export const PLAN_DEFAULTS: PlanSettingsConfig = {
+  ...PLAN_COST_DEFAULTS,
   "planTokens.starter.deepseek": 62_000_000,
   // ENG-287: 100M / 20M at the same blended cost as the 62M DeepSeek cap.
   "planTokens.starter.hy4": 100_000_000,
@@ -168,7 +193,7 @@ export const PLAN_DEFAULTS: PlanSettingsConfig = {
 };
 
 /** Every plan setting name, with its env var. */
-export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>> = {
+export const PLAN_SETTING_ENV: Readonly<Record<Exclude<keyof PlanSettingsConfig, PlanCostKey>, string>> = {
   "planTokens.starter.deepseek": "PLAN_TOKENS_STARTER_DEEPSEEK",
   "planTokens.starter.hy4": "PLAN_TOKENS_STARTER_HY4",
   "planTokens.starter.glm": "PLAN_TOKENS_STARTER_GLM",
@@ -187,6 +212,13 @@ export const PLAN_SETTING_ENV: Readonly<Record<keyof PlanSettingsConfig, string>
   "planTokens.fast60.deepseek": "PLAN_TOKENS_FAST60_DEEPSEEK",
   "planTokens.fast129.deepseek": "PLAN_TOKENS_FAST129_DEEPSEEK",
   "planTokens.fast500.deepseek": "PLAN_TOKENS_FAST500_DEEPSEEK",
+};
+
+/** The weekly real-token caps' env vars (ENG-317), parsed apart from the whole() loop. */
+export const PLAN_COST_ENV: Readonly<Record<PlanCostKey, string>> = {
+  "planCost.starter": "PLAN_COST_STARTER",
+  "planCost.plus": "PLAN_COST_PLUS",
+  "planCost.max": "PLAN_COST_MAX",
 };
 
 /** The models of each plan, in the order they're shown (the default model first). */
@@ -518,4 +550,76 @@ export function planCost(plan: PaidPlan, config: PlanSettingsConfig & { cachedTo
   });
   const usdPerWeek = lines.reduce((sum, line) => sum + line.usdPerWeek, 0);
   return { lines, usdPerWeek, usdPerMonth: usdPerWeek * WEEKS_PER_MONTH };
+}
+
+// ─── The weekly real-token guard (ENG-317) ───────────────────────────────────
+
+/**
+ * The upstreams each plan model is served by in production (ENG-317). The admin margin view
+ * prices a plan's DeepSeek cap at the dearest of these, so a cheaper route never makes the
+ * reported cost too low.
+ */
+export const PLAN_LIVE_ROUTES: Readonly<Record<BudgetModelKey | "kimi", readonly Provider[]>> = {
+  deepseek: ["luminal", "openrelay", "deepinfra"],
+  hy4: ["deepinfra"],
+  glm: ["deepinfra"],
+  kimi: ["openrelay", "deepinfra"],
+};
+
+/**
+ * One plan model's dearest live upstream (ENG-317): its provider and USD per million real tokens
+ * at the plan mix. A model with no live route listed falls back to its own credit prices.
+ */
+export function worstLiveRoute(key: BudgetModelKey | "kimi", config: PlanSettingsConfig & { cachedTokenWeight: number }): { provider: Provider; usdPerMillionReal: number } {
+  const model = modelById(PLAN_MODEL_KEYS[key])!;
+  const routes = PLAN_LIVE_ROUTES[key];
+  let worst: { provider: Provider; usdPerMillionReal: number } | undefined;
+  for (const upstream of upstreamsOf(model)) {
+    if (!routes.includes(upstream.provider)) continue;
+    const usd = usdPerMillionReal(upstream.creditPrices ?? model.prices);
+    if (!worst || usd > worst.usdPerMillionReal) worst = { provider: upstream.provider, usdPerMillionReal: usd };
+  }
+  return worst ?? { provider: model.provider, usdPerMillionReal: usdPerMillionReal(creditPrices(model)) };
+}
+
+/**
+ * The guard a standard plan's requests are held to (ENG-317): its fixed weekly real-token cap and
+ * the mode. Undefined for the Fast line, the Free plan, a plan with no positive cap, or "off".
+ * The cap is a real-token count, so it is the same for every cache profile and upstream.
+ */
+export function planCostCeiling(plan: Plan, config: PlanSettingsConfig & { planCostGuard: CostGuardMode }): { limitRealTokens: number; mode: CostGuardMode; plan: string } | undefined {
+  if (!(STANDARD_PLANS as readonly string[]).includes(plan)) return undefined;
+  const limitRealTokens = config[`planCost.${plan}` as PlanCostKey] as number | undefined;
+  if (limitRealTokens === undefined || limitRealTokens <= 0) return undefined;
+  if (config.planCostGuard === "off") return undefined;
+  return { limitRealTokens, mode: config.planCostGuard, plan };
+}
+
+/**
+ * The refusal for a plan whose week reached its real-token cap (ENG-317). The token numbers are
+ * untouched: this is the plan's own week, not a model's allowance.
+ */
+export function costRefusal(plan: PaidPlan, _config: PlanSettingsConfig & { planCostGuard: CostGuardMode }, now: number): { status: 402; code: "plan_limit"; message: string; details: Record<string, unknown> } {
+  const resetsAt = new Date(weekEnd(now)).toISOString();
+  return {
+    status: 402,
+    code: "plan_limit",
+    message: `Weekly limit reached on your ${planName(plan)} plan. Resets Mon 00:00 UTC (in ${timeLeft(now, weekEnd(now))}).`,
+    details: { plan, reason: "cost", resetsAt, retryAfterSeconds: Math.max(1, Math.ceil((weekEnd(now) - now) / 1000)) },
+  };
+}
+
+/**
+ * What a plan's DeepSeek cap costs us a week at the dearest live route (ENG-317), for the admin
+ * margin view only: the cap in real tokens at the plan mix's USD per million real tokens. Never
+ * the gate: the gate counts real tokens.
+ */
+export function planCostAtWorstRoute(
+  plan: PaidPlan,
+  config: PlanSettingsConfig & { cachedTokenWeight: number },
+): { capRealTokens: number; provider: Provider; usdPerMillionReal: number; usdPerWeek: number; usdPerMonth: number } {
+  const capRealTokens = (config[`planCost.${plan}` as PlanCostKey] as number | undefined) ?? 0;
+  const route = worstLiveRoute("deepseek", config);
+  const usdPerWeek = (capRealTokens / 1_000_000) * route.usdPerMillionReal;
+  return { capRealTokens, provider: route.provider, usdPerMillionReal: route.usdPerMillionReal, usdPerWeek, usdPerMonth: usdPerWeek * WEEKS_PER_MONTH };
 }

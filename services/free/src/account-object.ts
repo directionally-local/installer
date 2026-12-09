@@ -4,10 +4,11 @@ import type { DirectoryObject, RequestRecord } from "./directory-object.js";
 import type { Policy } from "./queue.js";
 import type { Alert, ServingContext } from "./alerts.js";
 import { DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
-import type { Upstream } from "./config.js";
+import type { CostGuardMode, Upstream } from "./config.js";
 import type { Level } from "./admission.js";
 import {
   DEEPSEEK_MAX_OUTPUT_TOKENS,
+  ESTIMATE_OUTPUT_TOKENS,
   FALLBACK_USD_PER_MILLION_TOKENS,
   MAX_OUTPUT_TOKENS,
   MIN_OUTPUT_TOKENS,
@@ -26,7 +27,7 @@ import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { InternalAccountError } from "./internal-accounts.js";
-import { META, METER_SCHEMA, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimNotice, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, pruneMeters, readMeta, recordMeter, tierOf, writeMeta, type MeterSnapshot } from "./plan-meter.js";
+import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, tierOf, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
   addTrialUsage,
@@ -41,7 +42,7 @@ import {
   type TrialKind,
   type TrialMeter,
 } from "./trials.js";
-import { budgetRate, isPaidPlan, isTeamTier, PLAN_CACHED_SHARE, type PlanExtra, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
+import { budgetRate, isPaidPlan, isTeamTier, PLAN_CACHED_SHARE, usdPerMillionReal, type PlanExtra, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
 import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 
@@ -280,6 +281,13 @@ export interface ReserveMeter {
    * Left out for a trial, the bonus, or the Fast line.
    */
   budget?: { units: number; rates: Readonly<Record<string, number>> };
+  /**
+   * ENG-317: the plan's weekly real-token guard on DeepSeek. The request is refused (enforce) or
+   * counted as a would-stop (observe) once the week's settled real DeepSeek tokens reach
+   * `limitRealTokens`. Only a token meter on the DeepSeek model carries it: Kimi, Hy4 and GLM are
+   * gated by their own meters and the shared budget.
+   */
+  cost?: { limitRealTokens: number; mode: CostGuardMode; plan: string };
 }
 
 /** An account's plan state (plans.ts): its tier, since when it pays, and the fallback setting. */
@@ -313,12 +321,16 @@ export interface PlanState {
   extra?: PlanExtra;
   /** The active team seat (ENG-189): the team, its tier and when the seat ends (undefined: no end while it holds). */
   team?: { id: string; tier: TeamTier; until: number | null };
+  /** This week's settled real DeepSeek tokens (ENG-317): what the real-token guard reads. */
+  costTokensUsed: number;
+  /** This week's plan-mix dollar cost of those tokens (ENG-317): the admin margin view only. */
+  costUsdUsed: number;
 }
 
 export type ReserveResult =
   | { ok: true; reservationId: string; amount: number; maxTokens: number; source: Source; paid: boolean; allowance: Allowance; /** A personal notice is due (personal-notice.ts). */ noticeDue?: true }
   /** A paid plan's meter (ReserveMeter) has no room left for this request. */
-  | { ok: false; code: "plan_limit"; meter: ReserveMeter; used: number; allowance: Allowance }
+  | { ok: false; code: "plan_limit"; meter: ReserveMeter; used: number; allowance: Allowance; /** The plan's weekly real-token cap stopped it (ENG-317). */ cost?: true }
   | { ok: false; code: "not_invited" | "suspended" | "blocked"; allowance: Allowance }
   /** A trial account on the free plan used its trial, with no top-up left: Pro or a top-up from here. */
   | { ok: false; code: "trial_ended"; allowance: Allowance; trial: TrialState }
@@ -553,6 +565,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // The reservation's estimated cost in USD, held against the dollar cap while it is in
       // flight. Null on reservations made before (they count as nothing).
       if (!columns.includes("cost_estimate")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN cost_estimate REAL");
+      // ENG-317: the reservation's real DeepSeek tokens, held against the plan's weekly cap while
+      // it is in flight. 0 on reservations made before (they count as nothing).
+      if (!columns.includes("cost_tokens")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN cost_tokens REAL NOT NULL DEFAULT 0");
       // Dollar top-ups: `usd` is the usage dollars bought (null on a token top-up), `used_usd` what is spent.
       const topupColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('topups')").toArray().map((column) => column.name);
       if (!topupColumns.includes("usd")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN usd REAL");
@@ -639,6 +654,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
     model?: string;
     /** A paid plan's meter: replaces the weekly pools, dollar budgets and top-ups for this request. */
     meter?: ReserveMeter;
+    /**
+     * ENG-317: the serving upstream's credit prices, for the plan-mix USD record the admin margin
+     * view reads. The model object's own prices would be the wrong upstream's.
+     */
+    creditPrices?: TokenPrices;
   }): Promise<ReserveResult> {
     const result = await this.#reserve(input);
     // A personal notice due today (personal-notice.ts) rides on the reservation the request makes
@@ -756,7 +776,28 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const drawn = budget === undefined ? 0 : Object.entries(budget.rates).reduce((sum, [budgetModel, rate]) => sum + countedThisWeek(sql, budgetModel, input.now) * rate, 0);
     const ownDrawn = own * (budget?.rates[meter.model] ?? 1);
     const budgetFits = budget === undefined || (flight.count === 0 ? drawn < budget.units : drawn + ownDrawn <= budget.units);
-    const fits = used < meter.limit && (flight.count === 0 || used + inFlight + own <= meter.limit) && budgetFits;
+    // The plan's weekly real-token guard (ENG-317): the week's settled real DeepSeek tokens, plus
+    // every weekly reservation in flight and this request's own estimate, against the plan's fixed
+    // cap. It applies only to the served model: a reservation whose served model is DeepSeek counts
+    // and can be refused; Kimi, Hy4 and GLM are gated by their own meters and the shared budget.
+    const servingModel = input.model ?? meter.model;
+    const costGuard = meter.kind === "tokens" && servingModel === DEEPSEEK_MODEL ? meter.cost : undefined;
+    const usedCostTokens = planCostThisWeek(sql, input.now).realTokens;
+    const planFlight = sql.exec<{ n: number; tokens: number }>("SELECT COUNT(*) AS n, COALESCE(SUM(cost_tokens),0) AS tokens FROM reservations WHERE source = 'weekly'").toArray()[0]!;
+    const ownCostTokens = costGuard === undefined ? 0 : Math.max(0, input.promptEstimate) + Math.min(Math.max(0, plan.maxTokens), ESTIMATE_OUTPUT_TOKENS);
+    const costOver = costGuard !== undefined && (usedCostTokens >= costGuard.limitRealTokens || (planFlight.n > 0 && usedCostTokens + planFlight.tokens + ownCostTokens > costGuard.limitRealTokens));
+    // The counted meter and the shared budget are the lower guards: a request they refuse is
+    // refused by them, whatever the real-token guard would also say. Only a request they would
+    // admit can be refused for cost, so the cost guard is never the reason for a refusal the
+    // counted/budget guard already makes.
+    const meterFits = used < meter.limit && (flight.count === 0 || used + inFlight + own <= meter.limit) && budgetFits;
+    // Observe never refuses, so a would-stop is counted as soon as the week is over the cap, but
+    // only where the cost guard is the binding reason: a request the counted meter already refuses
+    // is not a would-stop. Enforce counts a stop only where it actually refuses (below), never for
+    // a request a grant or a top-up then serves.
+    if (costOver && costGuard?.mode === "observe" && meterFits) recordCostGuard(sql, input.now, costGuard.plan, false);
+    const costFits = !costOver || costGuard?.mode === "observe";
+    const fits = meterFits && costFits;
     const expiresAt = input.now + RESERVATION_TTL_MS;
     if (!fits) {
       // The plan's meter is full (the Free plan's week, a paid plan's model). An admin's token
@@ -769,13 +810,22 @@ export class AccountObject extends DurableObject<AccountEnv> {
       const serving = input.model ?? meter.model;
       const familyOff = before.budgets[family].usdPerWeek !== null && before.budgets[family].usdPerWeek <= 0;
       const topup = serving === DEEPSEEK_MODEL && !familyOff && meter.kind === "tokens" ? planReservation(input.promptEstimate, input.requestedMaxTokens, this.#topupRoom(DEEPSEEK_MODEL, input.now), outputCap) : undefined;
-      if (!topup) return { ok: false, code: "plan_limit", meter, used, allowance: before };
+      if (!topup) {
+        // The plan's week reached its real-token cap (ENG-317): say so, so the caller refuses with
+        // the cost message instead of retrying or falling back. This is the only place enforce
+        // refuses for cost, so it is the only place a stop is counted.
+        if (costOver && meterFits && costGuard !== undefined && costGuard.mode === "enforce") {
+          recordCostGuard(sql, input.now, costGuard.plan, true);
+          return { ok: false, code: "plan_limit", meter, used, allowance: before, cost: true };
+        }
+        return { ok: false, code: "plan_limit", meter, used, allowance: before };
+      }
       const topupId = crypto.randomUUID();
       // Its own estimate at the grant's smaller output cap (the row's cost_estimate is not read
       // for top-ups, but the reservation should describe itself as it is).
       const topupCost = model ? estimateCostUsd(input.promptEstimate, topup.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + topup.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
       sql.exec(
-        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?)",
+        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?, 0)",
         topupId,
         topup.amount,
         input.now,
@@ -792,7 +842,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const reservationId = crypto.randomUUID();
     sql.exec(
-      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?)",
+      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?)",
       reservationId,
       plan.amount,
       input.now,
@@ -802,6 +852,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       input.model ?? meter.model,
       Math.max(0, Math.round(input.promptEstimate)),
       cost,
+      // cost_estimate is the dollar cap's in-flight estimate (unchanged); cost_tokens is the real
+      // DeepSeek tokens the weekly real-token guard holds while this request is in flight (ENG-317).
+      ownCostTokens,
     );
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > expiresAt) await this.ctx.storage.setAlarm(expiresAt);
@@ -839,7 +892,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const counted: Record<string, number> = {};
     for (const model of models) counted[model] = countedThisWeek(sql, model, now);
     const extra = config !== undefined && tier !== "none" ? planExtraFor(readPlanExtra(sql, now), tier, config) : undefined;
-    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now), ...(extra ? { extra } : {}), ...(team ? { team } : {}) };
+    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, costUsdUsed: planCostThisWeek(sql, now).usd, ...(extra ? { extra } : {}), ...(team ? { team } : {}) };
   }
 
   /** Whether this account number has ever signed in (an empty object is not an account). */
@@ -1003,6 +1056,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return meterSnapshot(this.ctx.storage.sql, Math.min(at, now));
   }
 
+  /** This week's real-token guard counts, per plan (ENG-317): what observe would have stopped and what enforce did. */
+  async costGuard(now: number): Promise<Array<{ weekStart: number; plan: string; wouldStop: number; stops: number; lastAt: number | null }>> {
+    return costGuardCounts(this.ctx.storage.sql, now);
+  }
+
   /**
    * Replaces a reservation with what was really used. `charged` undefined means the provider
    * reported no usage: the request is charged an estimate (`noUsage`), never the reservation.
@@ -1073,6 +1131,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const finalCharged = charged;
     const finalCost = costUsd ?? 0;
     const finalRaw = rawTokens ?? finalCharged;
+    // ENG-317: the real tokens this request settled at, and their plan-mix dollar cost (the admin
+    // margin view only; the gate counts the tokens). Priced at the 95.5% plan mix whatever the
+    // request's real cache, at the serving upstream's credit prices.
+    const realTokens = input.usage ? input.usage.promptTokens + input.usage.completionTokens : estimate?.usage ? estimate.usage.promptTokens + estimate.usage.completionTokens : estimate?.prompt ? estimate.prompt.promptTokens + estimate.prompt.completionTokens : 0;
+    const planUsd = input.credit ? (usdPerMillionReal(input.credit.prices) * realTokens) / 1_000_000 : 0;
     this.ctx.storage.transactionSync(() => {
       this.#charge(row.github_id, input.reservationId, reservation.source, reservation.pool, finalCharged, finalCost, input.now, reservation.model);
       this.#addTokens(reservation.pool, finalRaw, input.now);
@@ -1098,6 +1161,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
         const usage = input.usage ?? estimate?.usage;
         addTrialUsage(this.ctx.storage.sql, { counted: finalCharged, prompt: usage?.promptTokens ?? 0, cached: usage?.cachedTokens ?? 0, output: usage?.completionTokens ?? 0, costUsd: finalCost });
       }
+      // The plan's week's real DeepSeek tokens (ENG-317): the gate's accumulator, and the plan-mix
+      // dollar cost the admin margin view reads. A grant's top-up is not the plan's week.
+      if (input.credit && reservation.source === "weekly" && reservation.model === DEEPSEEK_MODEL && (realTokens > 0 || planUsd > 0)) addPlanCost(this.ctx.storage.sql, input.now, realTokens, planUsd);
       if (input.usage && input.usage.promptTokens > 0) {
         this.ctx.storage.sql.exec(
           "UPDATE account SET prompt_seen = prompt_seen + ?, cached_seen = cached_seen + ? WHERE github_id = ?",
@@ -1256,6 +1322,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       this.ctx.storage.sql.exec("UPDATE account SET used = 0, cost_used = 0, cost_used_deepseek = 0 WHERE github_id = ?", row.github_id);
       this.ctx.storage.sql.exec("DELETE FROM pool_usage WHERE week_start = ?", start);
       this.ctx.storage.sql.exec("DELETE FROM family_tokens WHERE week_start = ?", start);
+      // ENG-317: the week's real DeepSeek tokens and the guard's counts start over too.
+      this.ctx.storage.sql.exec("DELETE FROM plan_cost_usage WHERE week_start = ?", start);
+      this.ctx.storage.sql.exec("DELETE FROM cost_guard WHERE week_start = ?", start);
     });
     return true;
   }
@@ -1997,6 +2066,14 @@ export class AccountObject extends DurableObject<AccountEnv> {
       this.ctx.storage.transactionSync(() => {
         if (row) this.#charge(row.github_id, reservation.id, reservation.source, reservation.pool, 0, 0, now, reservation.model);
         else this.ctx.storage.sql.exec("DELETE FROM reservations WHERE id = ?", reservation.id);
+        // The plan's week's real DeepSeek tokens (ENG-317), like settle: an abandoned weekly request
+        // still read the prompt, so its real tokens and plan-mix cost are recorded. A top-up is not
+        // the plan's week.
+        if (reservation.source === "weekly" && reservation.model === DEEPSEEK_MODEL) {
+          const real = Math.max(0, reservation.prompt_estimate ?? 0);
+          const usd = model ? (usdPerMillionReal(creditPrices(model)) * real) / 1_000_000 : 0;
+          if (real > 0 || usd > 0) addPlanCost(this.ctx.storage.sql, now, real, usd);
+        }
       });
       if (row && this.env.DIRECTORY) {
         await this.env.DIRECTORY.getByName("directory").recordRequest({
