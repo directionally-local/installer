@@ -369,7 +369,8 @@ export interface PublicUptimeView {
  * hours per target. No provider, model id or error: the page shows models, not our vendors.
  */
 export function publicUptimeJson(report: UptimeReport, config: FreeConfig): PublicUptimeView {
-  const totals = new Map(report.targets.map((target) => [target.id, target]));
+  // The headline counts the summary window (1 day), the history stays 90: see STATUS_SUMMARY_DAYS.
+  const totals = new Map((report.summaryTargets ?? report.targets).map((target) => [target.id, target]));
   const targets = statusTargets(config).map((target) => {
     const total = totals.get(target.id);
     return { id: target.id, name: target.name, probes: total?.probes ?? 0, ok: total?.ok ?? 0 };

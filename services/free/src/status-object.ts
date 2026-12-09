@@ -18,6 +18,12 @@ import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 export const STATUS_MINUTE_KEEP_MINUTES = 7 * 1440;
 /** Days kept in the daily rollup: 90. */
 export const STATUS_DAY_KEEP = 90;
+/**
+ * The page's headline: uptime over this window, not 90 days. Uptime began at a known moment (7 Dec,
+ * when probes first ran), and across an unprobed history the ratio read ~68% and looked like an outage
+ * to a buyer (Sina, 8 Dec). The 90 days are still collected; this only chooses the window shown.
+ */
+export const STATUS_SUMMARY_DAYS = 1;
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -79,6 +85,8 @@ export interface UptimeReport {
   toDay: number;
   days: UptimeDay[];
   targets: UptimeTarget[];
+  /** Totals over the summary window (STATUS_SUMMARY_DAYS), what the page headlines. */
+  summaryTargets?: UptimeTarget[];
   /** Each target's latest failed minute's error, admin only (never the public page). */
   lastErrors?: Array<{ id: string; error: string }>;
 }
@@ -275,6 +283,7 @@ export class StatusObject extends DurableObject {
       toDay,
       days: [...byDay.entries()].sort((a, b) => a[0] - b[0]).map(([day, hours]) => ({ day, hours })),
       targets: targets.map((row) => ({ id: row.target_id, probes: row.probes, ok: row.ok })),
+      summaryTargets: this.ctx.storage.sql.exec<TargetRow>("SELECT target_id, SUM(probes) AS probes, SUM(ok) AS ok FROM status_day WHERE day >= ? AND day <= ? GROUP BY target_id ORDER BY target_id", toDay - (STATUS_SUMMARY_DAYS - 1), toDay).toArray().map((row) => ({ id: row.target_id, probes: row.probes, ok: row.ok })),
       // The latest slot that wrote any failed minute: what each failed target said, for the admin view.
       lastErrors: this.ctx.storage.sql.exec<{ id: string; error: string }>("SELECT target_id AS id, error FROM status_minute WHERE ok = 0 AND error IS NOT NULL AND at_minute = (SELECT MAX(at_minute) FROM status_minute WHERE ok = 0) GROUP BY target_id ORDER BY target_id").toArray(),
     };
