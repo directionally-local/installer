@@ -1031,7 +1031,7 @@ export const OPENRELAY_FIELDS = ["messages", "tools", "tool_choice", "parallel_t
  * the person's hashed id as `user` (never the GitHub id). OpenRouter's `reasoning: {effort}`
  * becomes `reasoning_effort`.
  */
-export function openRelayPayload(body: Record<string, unknown>, input: { model: FreeModel; maxTokens: number; stream: boolean; user?: string }): Record<string, unknown> {
+export function openRelayPayload(body: Record<string, unknown>, input: { model: FreeModel; maxTokens: number; stream: boolean; user?: string; cacheKey?: string }): Record<string, unknown> {
   return openRelayRequest(body, input).payload;
 }
 
@@ -1040,13 +1040,41 @@ export function openRelayPayload(body: Record<string, unknown>, input: { model: 
  * names, no loose `strict`, `max_tokens` inside the window), with the tool names to give back
  * to the client in the answer when any were renamed.
  */
-export function openRelayRequest(body: Record<string, unknown>, input: { model: FreeModel; maxTokens: number; stream: boolean; user?: string }): ShapedRequest {
+export function openRelayRequest(body: Record<string, unknown>, input: { model: FreeModel; maxTokens: number; stream: boolean; user?: string; cacheKey?: string }): ShapedRequest {
   return shapeOpenRelayRequest(plainOpenRelayPayload(body, input), openRelayRules(input.model.upstreamModel, input.model.contextWindow));
 }
 
-function plainOpenRelayPayload(body: Record<string, unknown>, input: { model: FreeModel; maxTokens: number; stream: boolean; user?: string }): Record<string, unknown> {
+/** At most this many characters of a prompt cache key are sent upstream. */
+const CACHE_KEY_CHARS = 128;
+
+/**
+ * The prompt cache key to send upstream: the client's own `prompt_cache_key` when it sent a
+ * non-empty one, else the conversation's session key. Never invented: undefined when neither is
+ * set. Trimmed and cut to 128 characters, as the field takes.
+ */
+export function cacheKeyOf(body: Record<string, unknown>, sessionKey?: string | null): string | undefined {
+  const client = typeof body.prompt_cache_key === "string" ? body.prompt_cache_key.trim().slice(0, CACHE_KEY_CHARS) : "";
+  if (client) return client;
+  const session = sessionKey?.trim().slice(0, CACHE_KEY_CHARS);
+  return session ? session : undefined;
+}
+
+/**
+ * Whether WE add a `prompt_cache_key` for a model served by Open Relay: only DeepSeek. This says
+ * nothing about a client's own field: `prompt_cache_key` is not in OPENRELAY_FIELDS, so one the
+ * client sends is dropped downstream, and Kimi, GLM and Hy4 are sent none. Keyed on the model's
+ * `line`, never on a string id: the client-facing id (`deepseek/deepseek-v4.1-flash-1017`) and the
+ * Open Relay wire id (`openrelay/deepseek-v4.1-flash`) differ, so an id-prefix test silently stops
+ * matching if an id is ever renamed.
+ */
+export function takesPromptCacheKey(model: FreeModel): boolean {
+  return model.line === "deepseek";
+}
+
+function plainOpenRelayPayload(body: Record<string, unknown>, input: { model: FreeModel; maxTokens: number; stream: boolean; user?: string; cacheKey?: string }): Record<string, unknown> {
   const payload: Record<string, unknown> = { model: input.model.upstreamModel };
   for (const field of OPENRELAY_FIELDS) if (body[field] !== undefined) payload[field] = body[field];
+  if (input.cacheKey) payload.prompt_cache_key = input.cacheKey;
   const effort = (body.reasoning as { effort?: unknown } | null | undefined)?.effort;
   if (typeof effort === "string" && payload.reasoning_effort === undefined) payload.reasoning_effort = effort;
   payload.max_tokens = input.maxTokens;
