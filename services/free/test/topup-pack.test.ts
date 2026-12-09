@@ -1,17 +1,19 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { DL, githubRoundTrip, PAGE_STATE } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { checkoutParams, signatureHeader } from "../src/stripe.js";
 import { countedFactor, countedLimit } from "../src/plans.js";
-import { isTopupPack, packById, packCounted, packEligibility, TOPUP_PACK_DEFAULTS } from "../src/topup-pack.js";
+import { isTopupPack, packById, packCounted, packEligibility, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, TOPUP_PACK_DEFAULTS } from "../src/topup-pack.js";
+import { weekStart } from "../src/week.js";
 
 /**
  * The DeepSeek top-up pack (ENG-366): $20 for 1B real tokens at the 95.5% mix, 90 days from the
- * purchase, for a paying account. Packs stack and can be bought again; each is its own
- * DeepSeek-scoped token top-up, drawn only after the plan's week is spent, oldest expiry first,
- * and only for DeepSeek requests. A Fast plan's request paid from a pack goes over the Standard
- * route. Sizes live in config (TOPUP_PACKS); the default is the $20 ds-1b pack.
+ * purchase, for a paying account. Each is its own DeepSeek-scoped token top-up, drawn only after
+ * the plan's week is spent, oldest expiry first, and only for DeepSeek requests. A Fast plan's
+ * request paid from a pack goes over the Standard route. Sizes live in config (TOPUP_PACKS); the
+ * default is the $20 ds-1b pack. ENG-471: one pack a week (Monday 00:00 UTC, `perWeek` in config).
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
@@ -54,6 +56,32 @@ const big = () => completion(luminalUsage(2000, 10));
 
 const activePacks = (service: Service, now = service.clock.now) => service.account(100).packsActive(now);
 
+/** The next Monday 00:00 UTC after `now`, as the refusal's nextAvailableAt writes it. */
+const nextMonday = (now: number) => new Date(packWeekOpensAt(now)).toISOString();
+
+/** Moves the clock to the Monday 00:00 UTC after `now`, plus `after` ms: a new week. */
+function nextWeek(service: Service, after = 0): void {
+  service.clock.now = packWeekOpensAt(service.clock.now) + after;
+}
+
+/** The 402 a second pack in the same week gets: topup_limit / pack_week, with when the next opens. */
+function assertPackWeekRefusal(body: Record<string, any>, now: number): void {
+  assert.equal(body.error.code, "topup_limit");
+  assert.equal(body.error.message, packWeekLimitMessage(now));
+  assert.equal(body.error.reason, "pack_week");
+  assert.equal(body.error.nextAvailableAt, nextMonday(now));
+  assert.equal(body.error.pack, "ds-1b");
+}
+
+/** A dl.new web session for `user` (the /web/topup/checkout route's caller). */
+async function webSession(service: Service, user: { id: number; login: string; email?: string }): Promise<string> {
+  const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
+  assert.match(fragment, /^signin=/);
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  assert.equal(response.status, 200, await response.clone().text());
+  return ((await response.json()) as { token: string }).token;
+}
+
 async function usageOf(service: Service, token: string): Promise<Record<string, any>> {
   const response = await service.request("GET", "/v1/usage", { token, ip: ip() });
   assert.equal(response.status, 200, await response.clone().text());
@@ -75,6 +103,26 @@ describe("the DeepSeek top-up pack: config and copy", () => {
     assert.throws(() => config({ TOPUP_PACKS: JSON.stringify([{ id: "ds-1b", usd: 1.5, realDeepseekTokens: 1, days: 1 }]) }), /whole and positive/);
     assert.throws(() => config({ TOPUP_PACKS: JSON.stringify([TOPUP_PACK_DEFAULTS[0], TOPUP_PACK_DEFAULTS[0]]) }), /duplicate ids/);
     assert.equal(isTopupPack({ id: "Bad Id", usd: 5, realDeepseekTokens: 1, days: 1 }), false);
+  });
+
+  it("takes an optional perWeek (a positive whole), and one pack a week when it is unset", () => {
+    assert.equal(packsPerWeek(PACK), 1, "unset: one a week");
+    assert.equal(packsPerWeek({ ...PACK, perWeek: 2 }), 2);
+    assert.equal(isTopupPack({ ...PACK, perWeek: 2 }), true);
+    assert.equal(isTopupPack({ ...PACK, perWeek: undefined }), true);
+    for (const perWeek of [0, -1, 1.5, "2", null]) assert.equal(isTopupPack({ ...PACK, perWeek }), false, String(perWeek));
+    const packs = config({ TOPUP_PACKS: JSON.stringify([{ ...PACK, perWeek: 2 }]) }).topupPacks;
+    assert.equal(packsPerWeek(packs[0]!), 2);
+    assert.throws(() => config({ TOPUP_PACKS: JSON.stringify([{ ...PACK, perWeek: 0 }]) }), /perWeek/);
+  });
+
+  it("opens the next pack at the next Monday 00:00 UTC, and says so", () => {
+    // NOW is a Wednesday: the week opened Monday 2 Nov, the next opens Monday 9 Nov.
+    const now = Date.parse("2026-11-04T12:00:00.000Z");
+    assert.equal(packWeekOpensAt(now), Date.parse("2026-11-09T00:00:00.000Z"));
+    assert.equal(packWeekOpensAt(Date.parse("2026-11-09T00:00:00.000Z")), Date.parse("2026-11-16T00:00:00.000Z"), "a Monday opens the next");
+    assert.equal(packWeekLimitMessage(now), "You've used this week's pack. Your next pack opens Mon 9 Nov 00:00 UTC.");
+    assert.equal(packWeekLimitMessage(Date.parse("2026-12-31T23:59:59.000Z")), "You've used this week's pack. Your next pack opens Mon 4 Jan 00:00 UTC.");
   });
 
   it("counts 1B real as 64.1M counted at the plan mix, and only for a paid plan (never a trial)", () => {
@@ -124,6 +172,89 @@ describe("the DeepSeek top-up pack: Checkout", () => {
     assert.equal(((await unknown.json()) as any).error.reason, "unknown_pack");
   });
 
+  it("refuses a second pack in the same week (402 topup_limit / pack_week) without making a Stripe session", async () => {
+    const { service, token } = await world();
+    await subscribe(service, "plus");
+    const first = await service.request("POST", "/v1/topup/checkout", { token, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(first.status, 200, await first.clone().text());
+    const sessions = service.calls.stripe.length;
+    await buyPack(service, "cs_week_1");
+    const refused = await service.request("POST", "/v1/topup/checkout", { token, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(refused.status, 402, await refused.clone().text());
+    assertPackWeekRefusal((await refused.json()) as Record<string, any>, service.clock.now);
+    assert.equal(service.calls.stripe.length, sessions, "no Stripe session for a refused pack");
+  });
+
+  it("allows the first pack of a new week (the clock moved past Monday 00:00 UTC)", async () => {
+    const { service, token } = await world();
+    await subscribe(service, "plus");
+    await buyPack(service, "cs_week_1");
+    const sameWeek = await service.request("POST", "/v1/topup/checkout", { token, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(sameWeek.status, 402);
+    nextWeek(service);
+    // The access token lasts an hour: a new week needs a new sign-in.
+    const fresh = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const sessions = service.calls.stripe.length;
+    const made = await service.request("POST", "/v1/topup/checkout", { token: fresh, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(made.status, 200, await made.clone().text());
+    assert.match(((await made.json()) as { url: string }).url, /^https:\/\/checkout\.stripe\.com\//);
+    assert.equal(service.calls.stripe.length, sessions + 1, "the new week's pack makes its session");
+  });
+
+  it("refuses an admin and a complimentary-plan account the same way", async () => {
+    // An admin (ADMIN_GITHUB_IDS) on a paid plan: the week's ceiling still applies.
+    const admin = await world({ ADMIN_GITHUB_IDS: String(ADMIN_ID) });
+    await subscribe(admin.service, "plus", ADMIN_ID);
+    await buyPack(admin.service, "cs_admin_1", { githubId: ADMIN_ID });
+    const adminToken = (await admin.service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const adminRefused = await admin.service.request("POST", "/v1/topup/checkout", { token: adminToken, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(adminRefused.status, 402, await adminRefused.clone().text());
+    assertPackWeekRefusal((await adminRefused.json()) as Record<string, any>, admin.service.clock.now);
+    // A complimentary plan (POST /admin/people/:id/plan's subscriptionId) is a paid plan too.
+    const { service, token } = await world();
+    await service.account(100).applySubscription({ subscriptionId: "complimentary_100", state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1, tier: "plus", trial: { trialing: false, trialEnd: null } });
+    await buyPack(service, "cs_comp_1");
+    const compRefused = await service.request("POST", "/v1/topup/checkout", { token, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(compRefused.status, 402, await compRefused.clone().text());
+    assertPackWeekRefusal((await compRefused.json()) as Record<string, any>, service.clock.now);
+  });
+
+  it("refuses a second pack from the web checkout too, and the /usage account view says when the next opens", async () => {
+    const { service } = await world();
+    await subscribe(service, "plus");
+    const web = await webSession(service, { id: 100, login: "alice", email: "alice@example.com" });
+    const first = await service.request("POST", "/web/topup/checkout", { token: web, body: { pack: "ds-1b" }, headers: DL });
+    assert.equal(first.status, 200, await first.clone().text());
+    await buyPack(service, "cs_web_1");
+    const sessions = service.calls.stripe.length;
+    const refused = await service.request("POST", "/web/topup/checkout", { token: web, body: { pack: "ds-1b" }, headers: DL });
+    assert.equal(refused.status, 402, await refused.clone().text());
+    assertPackWeekRefusal((await refused.json()) as Record<string, any>, service.clock.now);
+    assert.equal(service.calls.stripe.length, sessions, "no Stripe session for a refused pack");
+    // The /usage card's data (the markup lives in another repo): used this week, with the line.
+    const account = await service.request("GET", "/web/account", { token: web, headers: DL });
+    assert.equal(account.status, 200, await account.clone().text());
+    const view = (await account.json()) as Record<string, any>;
+    assert.deepEqual(view.topupPacks, [
+      {
+        id: "ds-1b",
+        usd: 20,
+        realTokens: 1_000_000_000,
+        days: 90,
+        perWeek: 1,
+        usedThisWeek: true,
+        nextAvailableAt: nextMonday(service.clock.now),
+        message: packWeekLimitMessage(service.clock.now),
+      },
+    ]);
+    // A new week: the card offers the pack again.
+    nextWeek(service);
+    const fresh = (await (await service.request("GET", "/web/account", { token: web, headers: DL })).json()) as Record<string, any>;
+    assert.equal(fresh.topupPacks[0].usedThisWeek, false);
+    assert.equal(fresh.topupPacks[0].nextAvailableAt, null);
+    assert.equal(fresh.topupPacks[0].message, null);
+  });
+
   it("sells a pack to a Fast plan too (it is a paid plan)", async () => {
     const { service, token } = await world();
     await subscribe(service, "fast20");
@@ -170,10 +301,31 @@ describe("the DeepSeek top-up pack: the webhook's grant", () => {
     await signed(service, "checkout.session.completed", session("cs_pack_1"), "evt_pack_2");
     packs = await activePacks(service);
     assert.equal(packs.length, 1);
-    // Packs stack: a second session is a second grant.
-    await signed(service, "checkout.session.completed", session("cs_pack_2"), "evt_pack_3");
-    packs = await activePacks(service);
-    assert.deepEqual(packs.map((pack: { id: string }) => pack.id), ["pack:cs_pack_1", "pack:cs_pack_2"]);
+    // ENG-471: a second pack in the same week is refused at checkout, before any Stripe session.
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const sessions = service.calls.stripe.length;
+    const refused = await service.request("POST", "/v1/topup/checkout", { token, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(refused.status, 402, await refused.clone().text());
+    assertPackWeekRefusal((await refused.json()) as Record<string, any>, service.clock.now);
+    assert.equal(service.calls.stripe.length, sessions, "no Stripe session for a refused pack");
+    assert.equal((await activePacks(service)).length, 1);
+  });
+
+  it("grants two packs in different weeks", async () => {
+    const { service } = await world();
+    await subscribe(service, "starter");
+    const first = await signed(service, "checkout.session.completed", session("cs_week_a"), "evt_week_a");
+    assert.equal(((await first.json()) as { outcome: string }).outcome, "topup_pack_granted");
+    // The next week: the checkout sells the second pack, and its session grants it.
+    nextWeek(service);
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const made = await service.request("POST", "/v1/topup/checkout", { token, ip: ip(), body: { pack: "ds-1b" } });
+    assert.equal(made.status, 200, await made.clone().text());
+    const second = await signed(service, "checkout.session.completed", session("cs_week_b"), "evt_week_b");
+    assert.equal(((await second.json()) as { outcome: string }).outcome, "topup_pack_granted");
+    const packs = await activePacks(service);
+    assert.deepEqual(packs.map((pack: { id: string }) => pack.id), ["pack:cs_week_a", "pack:cs_week_b"]);
+    assert.equal(await service.account(100).packsGrantedSince(weekStart(service.clock.now)), 1, "this week's count is the new pack");
   });
 
   it("grants nothing for an unpaid session", async () => {

@@ -1464,7 +1464,8 @@ function freePlanAllowlist(value: unknown): readonly string[] {
 
 /**
  * The DeepSeek top-up packs (ENG-366), from TOPUP_PACKS: a JSON array of {id, usd,
- * realDeepseekTokens, days}. Unset: the default ds-1b pack. An empty array sells none.
+ * realDeepseekTokens, days, perWeek?}. Unset: the default ds-1b pack. An empty array sells none.
+ * `perWeek` is optional (one pack a week when unset); isTopupPack validates it.
  */
 function topupPackList(value: unknown): readonly TopupPack[] {
   const raw = text(value);
@@ -1475,7 +1476,7 @@ function topupPackList(value: unknown): readonly TopupPack[] {
   } catch {
     throw new ConfigError("TOPUP_PACKS isn't valid JSON.");
   }
-  if (!Array.isArray(parsed) || !parsed.every(isTopupPack)) throw new ConfigError("TOPUP_PACKS must be a JSON array of {id, usd, realDeepseekTokens, days}, all whole and positive.");
+  if (!Array.isArray(parsed) || !parsed.every(isTopupPack)) throw new ConfigError("TOPUP_PACKS must be a JSON array of {id, usd, realDeepseekTokens, days, perWeek?}, all whole and positive.");
   if (new Set(parsed.map((pack: TopupPack) => pack.id)).size !== parsed.length) throw new ConfigError("TOPUP_PACKS has duplicate ids.");
   return parsed;
 }

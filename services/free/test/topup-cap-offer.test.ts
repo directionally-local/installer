@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
 import { renderUserEmail, USER_EMAILS } from "../src/user-emails.js";
+import { packWeekLimitMessage, packWeekOpensAt } from "../src/topup-pack.js";
 
 /**
  * ENG-366, the cap-hit pack line: a paid plan's 402 carries the DeepSeek top-up pack's offer
@@ -122,6 +123,20 @@ describe("the cap-hit pack line: a paid plan's 402", () => {
     assert.doesNotMatch(String(error.message), /Need more now\?/);
     assert.equal(error.topup, undefined);
     assert.equal(capEmails(service).length, 0);
+  });
+
+  it("an account that already bought this week's pack gets when the next opens, not the offer, and no email", async () => {
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_DEEPSEEK: "1000" });
+    await subscribe(service, "plus");
+    // A pack bought this week with nothing left: the week's pack is used, so there is no offer.
+    await service.account(100).buyPack({ sessionId: "cs_used", tokens: 0, createdAt: service.clock.now, expiresAt: service.clock.now + 90 * DAY });
+    const error = (await capped(service, token)).error;
+    assert.equal(error.code, "plan_limit");
+    assert.ok(String(error.message).endsWith(packWeekLimitMessage(service.clock.now)), String(error.message));
+    assert.match(String(error.message), /You've used this week's pack\. Your next pack opens Mon 9 Nov 00:00 UTC\.$/);
+    assert.doesNotMatch(String(error.message), /Need more now\?/);
+    assert.deepEqual(error.topup, { pack: "ds-1b", limited: true, reason: "pack_week", nextAvailableAt: new Date(packWeekOpensAt(service.clock.now)).toISOString() });
+    assert.equal(capEmails(service).length, 0, "no plan_cap email when this week's pack is used");
   });
 
   it("a Fast plan's line says standard speed, not ultra-fast", async () => {

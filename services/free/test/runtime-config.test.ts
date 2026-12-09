@@ -35,6 +35,14 @@ describe("runtime settings (units)", () => {
     assert.deepEqual(applyOverrides(config, { topupPacks: two }).topupPacks, two, "an override replaces the env list whole");
   });
 
+  it("takes the packs' perWeek (ENG-471), refusing it unless it is a positive whole", () => {
+    const two = { id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90, perWeek: 2 };
+    assert.deepEqual(parseSettingsUpdate({ topupPacks: [two] }), { changes: [{ key: "topupPacks", value: [two] }] });
+    for (const perWeek of [0, -1, 1.5]) assert.ok("error" in parseSettingsUpdate({ topupPacks: [{ ...two, perWeek }] }), String(perWeek));
+    const config = readFreeConfig(BASE_ENV);
+    assert.equal(applyOverrides(config, { topupPacks: [two] }).topupPacks[0]!.perWeek, 2);
+  });
+
   it("applies overrides over env, with null USD caps meaning no cap", () => {
     const config = readFreeConfig(BASE_ENV);
     const next = applyOverrides(config, { weeklyTokens: 10, globalWeeklyUsdCap: null, perPersonWeeklyUsdCap: 2, openAdmission: true });

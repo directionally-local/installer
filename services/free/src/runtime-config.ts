@@ -374,7 +374,8 @@ export const RUNTIME_SETTINGS = {
   checkoutTermsConsent: { kind: "flag", env: "CHECKOUT_TERMS_CONSENT" },
   /**
    * The DeepSeek top-up packs on sale (ENG-366): a JSON array of {id, usd, realDeepseekTokens,
-   * days}; [] sells none. Unset: the env/default pack (ds-1b, $20, 1B real, 90 days).
+   * days, perWeek?}; [] sells none. Unset: the env/default pack (ds-1b, $20, 1B real, 90 days).
+   * ENG-471: `perWeek` caps how many packs an account may buy a week; absent means one.
    */
   topupPacks: { kind: "packs" },
   /** Starter's DeepSeek V4.1 Flash a week (default 62M). */
