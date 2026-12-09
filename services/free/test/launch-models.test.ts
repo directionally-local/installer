@@ -187,3 +187,15 @@ describe("ENG-287: a spent cap falls back to DeepSeek, never overage", () => {
     });
   }
 });
+
+describe("ENG-504: a spent Kimi meter leaves another model's request alone", () => {
+  it("serves GLM on Plus with Kimi at its full limit, with no fallback notice", () => {
+    const cfg = config();
+    const kimi = planLimitFor("plus", KIMI, cfg)!;
+    const decision = decide({ plan: "plus", requested: GLM, counted: { [KIMI]: kimi.countedTokens }, fallback: true, deepseekAvailable: true, config: cfg, now: NOW });
+    assert.equal(decision.kind, "serve");
+    assert.equal(decision.kind === "serve" && decision.model, GLM);
+    assert.equal(decision.kind === "serve" && decision.fellBack, false);
+    assert.equal(decision.kind === "serve" && decision.fallbackNotice, undefined);
+  });
+});

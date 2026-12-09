@@ -344,6 +344,40 @@ describe("paid plans: through the API", () => {
     assert.deepEqual(row.map((r: any) => [r.model, r.failover]), [[KIMI, 0], [MODEL, 1]]);
   });
 
+  it("shows the fallback notice once per session, then keeps serving DeepSeek without it", async () => {
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
+    await subscribe(service, "plus");
+    // 120,000 fresh tokens: more than the 100,000 counted Kimi tokens this test gives the plan.
+    service.setLiquid(() => liquidCompletion(luminalUsage(120_000, 10), 0.3));
+    assert.equal((await chat(service, token, KIMI, {}, { "x-session-id": "s1" })).status, 200);
+    service.setLuminal(() => completion(luminalUsage(100, 10)));
+    const first = await chat(service, token, KIMI, {}, { "x-session-id": "s1" });
+    assert.equal(first.status, 200);
+    assert.match(first.headers.get("x-dl-notice") ?? "", /Kimi K3\.1 used up/);
+    assert.equal(first.headers.get("x-dl-fallback"), MODEL);
+    const second = await chat(service, token, KIMI, {}, { "x-session-id": "s1" });
+    assert.equal(second.status, 200);
+    assert.equal(second.headers.get("x-dl-fallback"), MODEL, "still served by DeepSeek");
+    assert.equal(second.headers.get("x-dl-notice"), null, "the notice is shown once per session");
+    assert.equal(service.calls.liquid.length, 1, "Kimi served once");
+    assert.equal(service.calls.luminal.length, 2, "DeepSeek served both fallbacks");
+  });
+
+  it("serves GLM with no notice while Kimi's meter is full", async () => {
+    // DeepInfra lists GLM only, so Kimi stays on Liquid (its own provider) and its meter fills there.
+    const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000", DEEPINFRA_API_KEY: "di_test", DEEPINFRA_STATUS: "on", DEEPINFRA_MODELS: GLM });
+    await subscribe(service, "plus");
+    service.setLiquid(() => liquidCompletion(luminalUsage(120_000, 10), 0.3));
+    assert.equal((await chat(service, token, KIMI)).status, 200);
+    assert.equal(service.calls.liquid.length, 1, "Kimi served by Liquid");
+    service.setDeepInfra(() => completion(luminalUsage(100, 10)));
+    const glm = await chat(service, token, GLM);
+    assert.equal(glm.status, 200);
+    assert.equal(glm.headers.get("x-dl-fallback"), null, "GLM itself answered");
+    assert.equal(glm.headers.get("x-dl-notice"), null, "no fallback notice for another model");
+    assert.equal(service.calls.deepinfra.length, 1);
+  });
+
   it("refuses at Kimi's limit when the person turned the fallback off", async () => {
     const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
     await subscribe(service, "plus");

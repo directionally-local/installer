@@ -5661,7 +5661,15 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // nets inside the budget (Plus Hy4 450M and GLM 90M each spend it exactly at their cap,
   // ENG-334), so a per-model warning would report a cap as if it were the budget. The Fast line,
   // DeepSeek only, keeps its own meter's warning.
-  const notices = [...(planServe?.notices ?? [])];
+  // A paid plan's fallback notice (Kimi used up → DeepSeek) is shown once per session, not on
+  // every request: the person has seen it, and the fallback keeps serving (x-dl-fallback stays).
+  // The claim is weekly-scoped (claimPlanNotice), keyed by the session so a new one sees it again.
+  let planNotices: readonly string[] = planServe?.notices ?? [];
+  if (planServe?.fellBack === true && answered.status === 200 && paidPlan !== undefined && !trialMeter && !freeMeter && planNotices.length > 0) {
+    const key = sessionKey ? `fallback:${asked.id}:${sessionKey}` : `fallback:${asked.id}`;
+    if (!(await person.claimPlanNotice(key, c.now()))) planNotices = [];
+  }
+  const notices = [...planNotices];
   const budgetOn = gate.config.planBudgetOn !== false;
   const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
