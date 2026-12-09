@@ -131,7 +131,7 @@ import { packById, packCounted, packEligibility, packFromSession, packOfferLine,
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { approxTokens as planApproxTokens, budgetAsker, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudgetMeter, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
+import { STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudgetMeter, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -5059,7 +5059,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         served = {
           kind: "serve",
           model: DEEPSEEK_MODEL,
-          meter: tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra)),
+          meter: tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra), planCostCeiling(paidPlan, gate.config)),
           view,
           notices: [],
           ...(requested.id !== DEEPSEEK_MODEL ? { serveNotice: planFallbackNotice(planDisplayName(requested), planDisplayName(modelById(DEEPSEEK_MODEL)!)) } : {}),
@@ -5258,7 +5258,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!planServe || !paidPlan || !planState) return undefined;
     if (modelId === planServe.model) return planServe.meter;
     const view = meterFor(paidPlan, modelId, planState.counted[modelId] ?? 0, gate.config, planState.extra);
-    return view ? tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra)) : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
+    return view
+      ? tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra), planCostCeiling(paidPlan, gate.config))
+      : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
   };
   const reserveFor = (pool: Pool, serves: { model: FreeModel; provider: Upstream }) => {
     const meter = meterOf(serves.model.id);
@@ -5270,6 +5272,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       now: c.now(),
       provider: serves.provider,
       model: serves.model.id,
+      // ENG-317: the serving upstream's credit prices, for the plan-mix USD record.
+      creditPrices: creditPrices(serves.model),
       ...(meter ? { meter } : {}),
     });
   };
@@ -5282,6 +5286,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
    */
   const planLimitError = async (failed: Extract<Awaited<ReturnType<typeof reserveFor>>, { code: "plan_limit" }>): Promise<Response | undefined> => {
     const quota = quotaHeaders(failed.allowance);
+    // ENG-317: the plan's week reached its real-token cap. No retry and no fallback: every model
+    // draws on the same plan week, so the cost refusal is the answer. The guard is on the standard
+    // plans only (planCostCeiling), never a team tier: a team's caps are its own per-model meters.
+    if (failed.cost && paidPlan && isPaidPlan(paidPlan)) {
+      const refusal = costRefusal(paidPlan, gate.config, c.now());
+      await countLimitHit("plan_limit:cost");
+      return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quota);
+    }
     if (freeMeter) return freeRefusal(quota, freeMeter.counted, freeMeter.limit);
     if (trialMeter?.kind === "nocard") {
       await countLimitHit("trial_used_up");
@@ -5314,6 +5326,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // The Free plan's week filled up between the read and the reservation (requests in parallel).
   if (!reservation.ok && reservation.code === "plan_limit" && freeMeter) return freeRefusal(quotaHeaders(reservation.allowance), freeMeter.counted, freeMeter.limit);
+  // ENG-317: the plan's week reached its real-token cap between the read and the reservation.
+  // Every model draws on the same plan week, so there is no fallback to try. Standard plans only:
+  // a team tier's caps are its own per-model meters, not this guard.
+  if (!reservation.ok && reservation.code === "plan_limit" && reservation.cost && paidPlan && isPaidPlan(paidPlan)) {
+    const refusal = costRefusal(paidPlan, gate.config, c.now());
+    await countLimitHit("plan_limit:cost");
+    return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quotaHeaders(reservation.allowance));
+  }
   // The meter filled up between the plan's read and the reservation (requests in parallel):
   // DeepSeek in its place when allowed, else the plan's refusal.
   if (!reservation.ok && reservation.code === "plan_limit" && planServe && paidPlan && planState) {
@@ -5332,6 +5352,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     pool = nextModel.pool;
     reservation = await reserveFor(pool, nextServing);
     if (!reservation.ok && reservation.code === "plan_limit") {
+      // Standard plans only (ENG-317): a team tier never carries the cost guard.
+      if (reservation.cost && isPaidPlan(paidPlan)) {
+        const refusal = costRefusal(paidPlan, gate.config, c.now());
+        await countLimitHit("plan_limit:cost");
+        return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quotaHeaders(reservation.allowance));
+      }
       const view = meterFor(paidPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config, planState.extra);
       const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra) : undefined;
       if (refusal) return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
@@ -7161,6 +7187,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         deepseekWeeklyUsd: config.deepseekWeeklyUsdCap ?? null,
         weeklyTokens: config.weeklyTokens,
       },
+      // ENG-317: the weekly real-token guard and each standard plan's DeepSeek cap, with the
+      // plan-mix cost it is checked against (a price change that moves it shows here first).
+      costGuard: config.planCostGuard,
+      plans: STANDARD_PLANS.map((plan) => ({ plan, priceUsdPerMonth: PLANS[plan].priceUsd, ...planCostAtWorstRoute(plan, config) })),
       paused,
       pausedByEnv: c.config.paused,
     });

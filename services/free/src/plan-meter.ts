@@ -72,6 +72,22 @@ export const METER_SCHEMA = [
      key        TEXT NOT NULL,
      PRIMARY KEY (week_start, key)
    ) WITHOUT ROWID`,
+  // ENG-317: the week's settled real DeepSeek tokens (the gate) and the plan-mix dollar cost of
+  // them (the admin margin view only).
+  `CREATE TABLE IF NOT EXISTS plan_cost_usage (
+     week_start  INTEGER PRIMARY KEY,
+     real_tokens REAL NOT NULL DEFAULT 0,
+     usd         REAL NOT NULL DEFAULT 0
+   )`,
+  // ENG-317: what the real-token guard did this week, per plan: would-stops (observe) and stops (enforce).
+  `CREATE TABLE IF NOT EXISTS cost_guard (
+     week_start INTEGER NOT NULL,
+     plan       TEXT NOT NULL,
+     would_stop INTEGER NOT NULL DEFAULT 0,
+     stops      INTEGER NOT NULL DEFAULT 0,
+     last_at    INTEGER,
+     PRIMARY KEY (week_start, plan)
+   ) WITHOUT ROWID`,
 ];
 
 /** One settled request, as the meters record it. */
@@ -166,6 +182,8 @@ export function pruneMeters(sql: MeterSql, now: number): void {
   sql.exec("DELETE FROM bonus_usage WHERE week_start < ?", weekCutoff);
   // The week's pro-rata upgrade extra (ENG-416) is week-scoped too: old weeks are dropped.
   sql.exec("DELETE FROM plan_extra WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM plan_cost_usage WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM cost_guard WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM plan_notices WHERE week_start < ?", weekStart(now));
 }
 
@@ -222,6 +240,52 @@ export function backfillBudgetUsage(sql: MeterSql): void {
 /** The bonus dollars spent this week. */
 export function bonusUsdThisWeek(sql: MeterSql, now: number): number {
   return sql.exec<{ usd: number }>("SELECT usd FROM bonus_usage WHERE week_start = ?", weekStart(now)).toArray()[0]?.usd ?? 0;
+}
+
+// ─── The weekly real-token guard (ENG-317) ───────────────────────────────────
+
+/**
+ * Adds one settled DeepSeek request to this week's real-token count (the gate) and its plan-mix
+ * dollar cost (the admin margin view only). Both are skipped when there is nothing to add.
+ */
+export function addPlanCost(sql: MeterSql, now: number, realTokens: number, usd: number): void {
+  if (!(realTokens > 0) && !(usd > 0)) return;
+  sql.exec(
+    "INSERT INTO plan_cost_usage (week_start, real_tokens, usd) VALUES (?, ?, ?) ON CONFLICT (week_start) DO UPDATE SET real_tokens = real_tokens + excluded.real_tokens, usd = usd + excluded.usd",
+    weekStart(now),
+    Math.max(0, realTokens),
+    Math.max(0, usd),
+  );
+}
+
+/** This week's settled real DeepSeek tokens (the gate) and their plan-mix dollar cost (ENG-317). */
+export function planCostThisWeek(sql: MeterSql, now: number): { realTokens: number; usd: number } {
+  const row = sql.exec<{ real_tokens: number; usd: number }>("SELECT real_tokens, usd FROM plan_cost_usage WHERE week_start = ?", weekStart(now)).toArray()[0];
+  return { realTokens: row?.real_tokens ?? 0, usd: row?.usd ?? 0 };
+}
+
+/**
+ * Records one real-token guard decision (ENG-317): `refused` true is a real stop (enforce), false
+ * a would-stop (observe). The week's counts are what the admin views read.
+ */
+export function recordCostGuard(sql: MeterSql, now: number, plan: string, refused: boolean): void {
+  sql.exec(
+    `INSERT INTO cost_guard (week_start, plan, would_stop, stops, last_at) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (week_start, plan) DO UPDATE SET would_stop = would_stop + excluded.would_stop, stops = stops + excluded.stops, last_at = excluded.last_at`,
+    weekStart(now),
+    plan,
+    refused ? 0 : 1,
+    refused ? 1 : 0,
+    now,
+  );
+}
+
+/** This week's real-token guard counts, per plan (ENG-317). */
+export function costGuardCounts(sql: MeterSql, now: number): Array<{ weekStart: number; plan: string; wouldStop: number; stops: number; lastAt: number | null }> {
+  return sql
+    .exec<{ week_start: number; plan: string; would_stop: number; stops: number; last_at: number | null }>("SELECT week_start, plan, would_stop, stops, last_at FROM cost_guard WHERE week_start = ? ORDER BY plan", weekStart(now))
+    .toArray()
+    .map((row) => ({ weekStart: row.week_start, plan: row.plan, wouldStop: row.would_stop, stops: row.stops, lastAt: row.last_at }));
 }
 
 /**
