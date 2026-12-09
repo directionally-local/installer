@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.77.0](https://github.com/directionally-local/installer/compare/v0.76.0...v0.77.0) (2026-12-09)
+
+
+### Features
+
+* **free:** e2e-only admin shortcuts for the sign-up walkthrough (ENG-480) ([#722](https://github.com/directionally-local/installer/issues/722)) ([984d5fa](https://github.com/directionally-local/installer/commit/984d5fabdbf3c01b88731da21d6604fead4500fb))
+* **free:** e2eAllowlist is a runtime setting (ENG-480) ([#724](https://github.com/directionally-local/installer/issues/724)) ([0b9a7dc](https://github.com/directionally-local/installer/commit/0b9a7dcd19e1f67885645a402281c6da1e1a7727))
+* **free:** GET /admin/cache-share, cached share per coding agent, model and upstream (ENG-486) ([#723](https://github.com/directionally-local/installer/issues/723)) ([89b90ea](https://github.com/directionally-local/installer/commit/89b90ea217fc831dd26aac7d2d17c57ac0e64e57))
+* **free:** pro-rata mid-period upgrade allowance (ENG-416) ([#706](https://github.com/directionally-local/installer/issues/706)) ([635a450](https://github.com/directionally-local/installer/commit/635a450bbe8979ce4966726a9677b641ced1492a))
+* **free:** team DeepSeek routes to Luminal then Autoloops (ENG-189) ([#716](https://github.com/directionally-local/installer/issues/716)) ([515f917](https://github.com/directionally-local/installer/commit/515f917bffbddb9eacc99bc97ef7c728b4ee5ea7))
+* **free:** team invites by email (ENG-189) ([#714](https://github.com/directionally-local/installer/issues/714)) ([f065454](https://github.com/directionally-local/installer/commit/f06545491a6f3cc137a72c3cb49a42dee8e03c6a))
+* **free:** the account view lists the DeepSeek top-up packs (ENG-366) ([#707](https://github.com/directionally-local/installer/issues/707)) ([6a7a0a6](https://github.com/directionally-local/installer/commit/6a7a0a6601bf06ce551e2f724d4899fca762aace))
+* **free:** the account view says how many extra tokens are left (ENG-428) ([#699](https://github.com/directionally-local/installer/issues/699)) ([7f436b8](https://github.com/directionally-local/installer/commit/7f436b82fd8057dad8970625adffa054114546a8))
+* **free:** the cap-hit 402 offers the DeepSeek pack, and the cap-hit email (ENG-366) ([#715](https://github.com/directionally-local/installer/issues/715)) ([0682d75](https://github.com/directionally-local/installer/commit/0682d75145f954d37eec9618c7a9859fce22f8bc))
+* **free:** topupPacks is a runtime setting, so the pack sizes and prices are changeable live (ENG-366) ([#710](https://github.com/directionally-local/installer/issues/710)) ([2eb31eb](https://github.com/directionally-local/installer/commit/2eb31ebdef6bef3d9da61a10690bc050474c0ed2))
+* **t3:** make dl t3 open the desktop app only, drop the localhost flow (ENG-198) ([#721](https://github.com/directionally-local/installer/issues/721)) ([d1d27a4](https://github.com/directionally-local/installer/commit/d1d27a48db97f939762af39f9d96517e8ca4cba9))
+
+
+### Bug Fixes
+
+* **free:** a team delete ignores stale subscriptions, and create confirms a paying owner (ENG-462) ([#717](https://github.com/directionally-local/installer/issues/717)) ([9cf2e50](https://github.com/directionally-local/installer/commit/9cf2e50084d62bed41199b4708f5a2f07a3aaabd))
+* **free:** ENG-410 device sign-in confirm + consent, admin session-only (rebased) ([#698](https://github.com/directionally-local/installer/issues/698)) ([9bd084d](https://github.com/directionally-local/installer/commit/9bd084d229ce5868a85b6156f05f27901d50e0ce))
+* **free:** team slice 1 review: confirm moving a paying account, delete a team (ENG-189) ([#713](https://github.com/directionally-local/installer/issues/713)) ([9d42831](https://github.com/directionally-local/installer/commit/9d42831e42517c168a1945cee7c99fee045a4956))
+* **free:** the account view lists the packs from the runtime config (ENG-366) ([#709](https://github.com/directionally-local/installer/issues/709)) ([b8da795](https://github.com/directionally-local/installer/commit/b8da795260757aeb4f9d75274a29a053ed361d62))
+* **prompt:** keep the typing caret visible on the selected inline row (ENG-239) ([#720](https://github.com/directionally-local/installer/issues/720)) ([f9cee5e](https://github.com/directionally-local/installer/commit/f9cee5e73a3d2253cf13d4d9631d4c278497e3af))
+
 ## [0.76.0](https://github.com/directionally-local/installer/compare/v0.75.0...v0.76.0) (2026-12-08)
 
 
