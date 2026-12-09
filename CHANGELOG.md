@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.78.0](https://github.com/directionally-local/installer/compare/v0.77.1...v0.78.0) (2026-12-09)
+
+
+### Features
+
+* **free:** a stable DeepSeek prompt cache key on Open Relay (ENG-488) ([#736](https://github.com/directionally-local/installer/issues/736)) ([8849a9f](https://github.com/directionally-local/installer/commit/8849a9f9b23bbc4b8ce16e77f699e96770e2dfa6))
+* **free:** a weekly real-token guard on the standard plans (ENG-317) ([#728](https://github.com/directionally-local/installer/issues/728)) ([22d15f4](https://github.com/directionally-local/installer/commit/22d15f49740f937c15967f4f401811b91670cce2))
+* **free:** one top-up pack per account per week (ENG-471) ([#726](https://github.com/directionally-local/installer/issues/726)) ([805403b](https://github.com/directionally-local/installer/commit/805403b507b6e7607a26665e408193947d861e04))
+* **free:** read-only GET /admin/requests for per-request rows (ENG-489) ([#735](https://github.com/directionally-local/installer/issues/735)) ([b6831aa](https://github.com/directionally-local/installer/commit/b6831aad82145f46bc29eceb4b71bb3e154d58bd))
+
+
+### Bug Fixes
+
+* **free:** a serve notice names the model asked for and shows once per session (ENG-504) ([#731](https://github.com/directionally-local/installer/issues/731)) ([72a6832](https://github.com/directionally-local/installer/commit/72a6832b9c2f6cc654564bb292472166ce6e2437))
+* **laptop:** pin autopilot-ai 3.37.5 so the ACP SDK fix reaches users (ENG-476) ([#738](https://github.com/directionally-local/installer/issues/738)) ([456eafa](https://github.com/directionally-local/installer/commit/456eafa81372e812e7eb20a9eb3d6685a1f616cd))
+* **laptop:** pin OpenCode's small model to DeepSeek for every hidden agent (ENG-504) ([#734](https://github.com/directionally-local/installer/issues/734)) ([a1930a6](https://github.com/directionally-local/installer/commit/a1930a6a5ae393cb9f5cb7b63282fa13f241615d))
+
 ## [0.77.1](https://github.com/directionally-local/installer/compare/v0.77.0...v0.77.1) (2026-12-09)
 
 
