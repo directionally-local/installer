@@ -544,6 +544,25 @@ function nearestRankPercentile(sorted: number[], share: number): number | null {
   return sorted[rank - 1] ?? null;
 }
 
+/** GET /admin/cache-share: cache share per coding agent, model, upstream, and per person. */
+export interface CacheShareFigures {
+  requests: number;
+  errors: number;
+  promptTokens: number;
+  cachedTokens: number;
+  cachedShare: number | null;
+  people: number;
+}
+
+export type CacheShare = {
+  since: string;
+  until: string;
+  tools: ({ harness: string } & CacheShareFigures)[];
+  models: ({ harness: string; model: string } & CacheShareFigures)[];
+  upstreams: ({ harness: string; model: string; upstream: string } & CacheShareFigures)[];
+  people: ({ githubId: number; harness: string } & CacheShareFigures)[];
+};
+
 export interface ProviderReport {
   weeks: string[];
   providers: {
@@ -3501,6 +3520,89 @@ export class DirectoryObject extends DurableObject {
         };
       })
       .sort((a, b) => b.requests - a.requests);
+  }
+
+  /**
+   * GET /admin/cache-share: cached prompt tokens as a share of prompt tokens, per coding agent (the
+   * request row's `harness`; NULL is Autopilot), model and upstream, from the request log. Totals
+   * only: no content, and a per-person table capped at 100 (by prompt tokens) so one person cannot
+   * dominate a tool's figure unseen. Admins, internal accounts and extra-excluded ids are out.
+   */
+  async cacheShare(input: { since: number; until: number; extraExcludedGithubIds: number[] }): Promise<CacheShare> {
+    const sql = this.ctx.storage.sql;
+    const excluded = JSON.stringify(input.extraExcludedGithubIds);
+    const rows = sql
+      .exec<{ harness: string | null; model: string; upstream: string; github_id: number; prompt_tokens: number; cached_tokens: number; status: string }>(
+        `SELECT harness, model, upstream, github_id, prompt_tokens, cached_tokens, status
+           FROM requests
+          WHERE at >= ? AND at < ? AND is_admin = 0 AND prompt_tokens > 0
+            AND github_id NOT IN (SELECT account FROM internal_accounts)
+            AND github_id NOT IN (SELECT value FROM json_each(?))`,
+        input.since,
+        input.until,
+        excluded,
+      )
+      .toArray();
+    type Group = { prompt: number; cached: number; requests: number; errors: number; people: Map<number, number> };
+    const blank = (): Group => ({ prompt: 0, cached: 0, requests: 0, errors: 0, people: new Map() });
+    const byHarness = new Map<string, Group>();
+    const byModel = new Map<string, Group>();
+    const byUpstream = new Map<string, Group>();
+    const byPerson = new Map<number, { harness: string; group: Group }>();
+    const add = (group: Group, row: (typeof rows)[number]) => {
+      group.prompt += row.prompt_tokens;
+      group.cached += row.cached_tokens;
+      group.requests += 1;
+      if (row.status !== "ok") group.errors += 1;
+      group.people.set(row.github_id, (group.people.get(row.github_id) ?? 0) + row.prompt_tokens);
+    };
+    const groupFor = <K>(map: Map<K, Group>, key: K): Group => {
+      let group = map.get(key);
+      if (!group) map.set(key, (group = blank()));
+      return group;
+    };
+    for (const row of rows) {
+      const harness = row.harness ?? "autopilot";
+      add(groupFor(byHarness, harness), row);
+      add(groupFor(byModel, `${harness}\u0000${row.model}`), row);
+      add(groupFor(byUpstream, `${harness}\u0000${row.model}\u0000${row.upstream}`), row);
+      let person = byPerson.get(row.github_id);
+      if (!person) byPerson.set(row.github_id, (person = { harness, group: blank() }));
+      person.group.prompt += row.prompt_tokens;
+      person.group.cached += row.cached_tokens;
+      person.group.requests += 1;
+      if (row.status !== "ok") person.group.errors += 1;
+    }
+    const figures = (group: Group) => ({
+      requests: group.requests,
+      errors: group.errors,
+      promptTokens: group.prompt,
+      cachedTokens: group.cached,
+      cachedShare: share(group.cached, group.prompt),
+      people: group.people.size,
+    });
+    const table = <T>(map: Map<string, Group>, split: (key: string) => T): Array<T & ReturnType<typeof figures>> =>
+      [...map.entries()]
+        .map(([key, group]) => ({ ...split(key), ...figures(group) }))
+        .sort((a, b) => b.promptTokens - a.promptTokens);
+    const people = [...byPerson.entries()]
+      .map(([githubId, person]) => ({ githubId, harness: person.harness, ...figures(person.group) }))
+      .sort((a, b) => b.promptTokens - a.promptTokens)
+      .slice(0, 100);
+    return {
+      since: new Date(input.since).toISOString(),
+      until: new Date(input.until).toISOString(),
+      tools: table(byHarness, (key) => ({ harness: key })),
+      models: table(byModel, (key) => {
+        const [harness, model] = key.split("\u0000");
+        return { harness: harness!, model: model! };
+      }),
+      upstreams: table(byUpstream, (key) => {
+        const [harness, model, upstream] = key.split("\u0000");
+        return { harness: harness!, model: model!, upstream: upstream! };
+      }),
+      people,
+    };
   }
 
   /**
