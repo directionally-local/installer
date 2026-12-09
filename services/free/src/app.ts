@@ -5588,9 +5588,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return openaiChat(c, { model, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, timeoutSeconds: gate.config.openaiFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "openrelay") {
-      // DeepSeek takes a prompt cache key: the client's own, else this conversation's session key.
-      // Kimi and the other models get none (OPENRELAY_FIELDS leaves the field out). Keyed on the
-      // model's line, not its id: the Open Relay wire id is `openrelay/…`, which no id test matches.
+      // On Open Relay, DeepSeek takes a prompt cache key — the client's own if it sent one, else this
+      // conversation's session key. Every other model gets none: we never add one, and the client's own
+      // field is not forwarded (not in OPENRELAY_FIELDS); keyed on the model's line, not its wire id.
       const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey) : undefined;
       return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.openrelayFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(cacheKey ? { cacheKey } : {}), ...(retry ? { retry } : {}) });
     }

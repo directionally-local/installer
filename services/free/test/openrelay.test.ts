@@ -399,4 +399,21 @@ describe("Open Relay: prompt cache key", () => {
     assert.equal(service.calls.openrelay[0]!.body.model, "openrelay/kimi-k3.1-pro");
     assert.equal("prompt_cache_key" in service.calls.openrelay[0]!.body, false);
   });
+
+  it("drops a client-sent prompt_cache_key on Kimi, while DeepSeek forwards the client's own", async () => {
+    // Kimi: the client's field is not one we forward (OPENRELAY_FIELDS), so a client-sent key never
+    // reaches Open Relay — not merely that we add none.
+    const kimi = await firstMember();
+    kimi.service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
+    assert.equal((await chat(kimi.service, kimi.admin, KIMI, { prompt_cache_key: "client-key" }, { "x-session-id": "sess-123" })).status, 200);
+    assert.equal(kimi.service.calls.openrelay.length, 1);
+    assert.equal(kimi.service.calls.openrelay[0]!.body.model, "openrelay/kimi-k3.1-pro");
+    assert.equal("prompt_cache_key" in kimi.service.calls.openrelay[0]!.body, false);
+    // DeepSeek: the client's key wins over the session key, and is forwarded exactly as sent.
+    const deepseek = await firstMember();
+    deepseek.service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
+    assert.equal((await chat(deepseek.service, deepseek.token, MODEL, { prompt_cache_key: "client-key" }, { "x-session-id": "sess-123" })).status, 200);
+    assert.equal(deepseek.service.calls.openrelay[0]!.body.model, "openrelay/deepseek-v4.1-flash");
+    assert.equal(deepseek.service.calls.openrelay[0]!.body.prompt_cache_key, "client-key");
+  });
 });

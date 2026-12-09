@@ -1060,11 +1060,12 @@ export function cacheKeyOf(body: Record<string, unknown>, sessionKey?: string | 
 }
 
 /**
- * Whether a model served by Open Relay takes a `prompt_cache_key`: DeepSeek, and not Kimi or the
- * other open models. Keyed on the model's `line`, never on a string id: the client-facing id
- * (`deepseek/deepseek-v4.1-flash-1017`) and the Open Relay wire id (`openrelay/deepseek-v4.1-flash`)
- * differ, so an id-prefix test silently stops matching if an id is ever renamed. Kimi's line is
- * "kimi"; GLM and Hy4's are "glm" and "hy4", so they stay keyless too.
+ * Whether WE add a `prompt_cache_key` for a model served by Open Relay: only DeepSeek. This says
+ * nothing about a client's own field: `prompt_cache_key` is not in OPENRELAY_FIELDS, so one the
+ * client sends is dropped downstream, and Kimi, GLM and Hy4 are sent none. Keyed on the model's
+ * `line`, never on a string id: the client-facing id (`deepseek/deepseek-v4.1-flash-1017`) and the
+ * Open Relay wire id (`openrelay/deepseek-v4.1-flash`) differ, so an id-prefix test silently stops
+ * matching if an id is ever renamed.
  */
 export function takesPromptCacheKey(model: FreeModel): boolean {
   return model.line === "deepseek";
