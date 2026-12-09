@@ -441,4 +441,34 @@ describe("select: the current row is obvious", () => {
     tty.type("\r");
     assert.deepEqual(await picked, { value: "a" });
   });
+
+  const INLINE: SelectOption[] = [
+    { value: "box", label: "box" },
+    { value: "another", label: "Another server", input: { prompt: "  Server address\n  › ", placeholder: "user@host", inline: true } },
+  ];
+
+  it("an inline input row keeps the caret outside the inverse bar", async () => {
+    const tty = fakeTerminal(true, true);
+    const picked = tty.prompter.select("  Server\n  › ", INLINE, 1);
+    await tick();
+    // The inverse bar covers only the marker; the caret (an inverse space) starts right after it.
+    assert.match(tty.out(), /\x1b\[7m  \x1b\[36m›\x1b\[39m \x1b\[27m\x1b\[7m \x1b\[27m/);
+    // The placeholder follows the caret, outside the bar too.
+    assert.match(tty.out(), /\x1b\[27m\x1b\[7m \x1b\[27m\x1b\[2muser@host/);
+    tty.type("\x1b");
+    await assert.rejects(picked, PromptCancelled);
+  });
+
+  it("typing in an inline input row shows the text and caret outside the bar, and Enter answers", async () => {
+    const tty = fakeTerminal(true, true);
+    const picked = tty.prompter.select("  Server\n  › ", INLINE, 1);
+    await tick();
+    const before = tty.out().length;
+    tty.type("x");
+    await tick();
+    const next = tty.out().slice(before);
+    assert.match(next, /\x1b\[7m  \x1b\[36m›\x1b\[39m \x1b\[27mx\x1b\[7m \x1b\[27m/);
+    tty.type("\r");
+    assert.deepEqual(await picked, { value: "another", text: "x" });
+  });
 });

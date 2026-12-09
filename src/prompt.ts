@@ -452,8 +452,11 @@ class ArrowSelect {
     if (option.input?.inline) {
       // The field itself: what's typed so far, or the dim placeholder.
       const shown = this.text ? (selected ? `${this.text}${this.caret}` : this.text) : selected ? `${this.caret}${this.c.dim(option.input.placeholder)}` : this.c.dim(option.label);
-      const line = `  ${selected ? this.c.cyan("›") : " "} ${shown}`;
-      return [selected ? this.highlight(line) : line];
+      const marker = `  ${selected ? this.c.cyan("›") : " "} `;
+      if (!selected) return [`${marker}${shown}`];
+      // The cue is the inverse marker only: a full-width bar would hide the caret (an inverse
+      // space on an inverse background) and paint over the text being typed.
+      return [this.color ? `\x1b[7m${marker}\x1b[27m${shown}` : `${marker}${shown}`];
     }
     const label = selected ? this.c.bold(option.label) : option.quiet ? this.c.dim(option.label) : option.label;
     const accent = option.accent ? ` ${this.c.accent(option.accent)}` : "";
