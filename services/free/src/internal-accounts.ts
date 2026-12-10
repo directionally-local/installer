@@ -64,7 +64,7 @@ export class InternalAccountError extends Error {
 export function internalAmong(sql: Sql, accounts: readonly number[]): number[] {
   if (accounts.length === 0) return [];
   return sql
-    .exec<{ account: number }>(`SELECT account FROM internal_accounts WHERE account IN (${accounts.map(() => "?").join(", ")})`, ...accounts)
+    .exec<{ account: number }>("SELECT account FROM internal_accounts WHERE account IN (SELECT value FROM json_each(?))", JSON.stringify(accounts))
     .toArray()
     .map((row) => row.account);
 }

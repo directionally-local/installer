@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
 import { PAID_VARS } from "./paid-fixtures.js";
 import { accountObjectName, API_KEY_PREFIX, isPaidAccountNumber, parseApiKey } from "../src/accounts.js";
-import { InternalAccountError } from "../src/internal-accounts.js";
+import { InternalAccountError, internalAmong } from "../src/internal-accounts.js";
+import type { Sql } from "../src/dashboard-data.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
@@ -50,6 +51,8 @@ const anthropic = (service: Service, key: string) =>
 /** The Account object by account number (the harness's `account()` is for GitHub-numbered ones). */
 const accountOf = (service: Service, account: number): any => service.namespaces.ACCOUNT!.getByName(accountObjectName(account));
 const db = (service: Service): Db => (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: Db } }).state.db;
+/** The Directory's SQL, as internalAmong takes it. */
+const directorySql = (service: Service): Sql => (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { storage: { sql: Sql } } }).state.storage.sql;
 
 describe("POST /admin/internal-accounts", () => {
   it("is for admins only, and needs a name", async () => {
@@ -191,6 +194,18 @@ describe("an internal account's rate limit", () => {
     assert.equal((await chat(service, key)).status, 200);
     assert.equal((await chat(service, key)).status, 200);
     assert.equal((await chat(service, key)).status, 429);
+  });
+});
+
+describe("internalAmong", () => {
+  it("binds the whole id list as one JSON parameter, so 150 ids work", async () => {
+    const { service } = await world();
+    const sql = directorySql(service);
+    const internal = 2 ** 50 + 777;
+    sql.exec("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (?, ?, ?, ?)", internal, "many ids", service.clock.now, ADMIN_ID);
+    const ids = Array.from({ length: 150 }, (_, i) => 2 ** 50 + 1000 + i);
+    ids[73] = internal;
+    assert.deepEqual(internalAmong(sql, ids), [internal]);
   });
 });
 
