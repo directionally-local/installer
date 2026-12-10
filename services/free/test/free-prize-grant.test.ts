@@ -178,7 +178,7 @@ describe("ENG-546: a cancelled plan past its end is Free again, and its prize se
     assert.equal(await service.account(id).startFreePlan(service.clock.now), true);
     // Stripe's owner for the plan webhooks (the Directory's customer map); the Starter price and the
     // plan product make the events the plan's (paid-web.ts isPlanEvent), not dl Pro's.
-    await service.env.DIRECTORY.getByName("directory").mapCustomer(`cus_${id}`, id);
+    await (service.env.DIRECTORY as any).getByName("directory").mapCustomer(`cus_${id}`, id);
     const session: Session = await service.signIn({ id, login: "cancelled" });
     const periodEnd = NOW + 30 * DAY;
     await service.account(id).applySubscription({ subscriptionId: `sub_${id}`, state: "active", periodEnd, eventAt: 1 });
@@ -186,7 +186,6 @@ describe("ENG-546: a cancelled plan past its end is Free again, and its prize se
     const paying = (await service.request("GET", `/admin/people/${id}`, { headers: { cookie: await adminCookie(service) } })).json() as Promise<any>;
     assert.equal((await paying).allowance.budgets.deepseek.usdPerWeek, STARTER_USD, "paying: Starter's own cap");
 
-    const billingRow = await (service.env.ACCOUNT.getByName("gh:9721") as any).ctx.storage.sql.exec("SELECT pro_state, period_end, tier FROM billing").toArray();
     // The plan cancels at its end, and the prize is granted once it is Free again.
     // Stripe: cancel at the period end (updated), the period ends, the subscription is deleted.
     const sub = (status: string, cancelAtPeriodEnd: boolean) => ({ id: `sub_${id}`, object: "subscription", customer: `cus_${id}`, status, current_period_end: Math.floor(periodEnd / 1000), cancel_at_period_end: cancelAtPeriodEnd, metadata: { github_id: String(id), product: "plan" }, items: { data: [{ price: { id: PRICE_STARTER } }] } });
