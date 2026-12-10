@@ -1057,16 +1057,29 @@ async function githubSession(c: Ctx): Promise<Response> {
   if (typeof body.code !== "string" || !HANDOFF_CODE.test(body.code) || typeof body.state !== "string" || !PAGE_STATE.test(body.state)) return invalid();
   const handoff = await auth(c).claimAccountHandoff({ code: body.code, state: body.state, now: c.now() });
   if (!handoff) return invalid();
+  // ENG-477: the sign-up link's first-touch tags, sent by the page with the handoff. Plain tags
+  // only; a missing or malformed campaign is simply no campaign.
+  const campaign = parseCampaign(body.campaign);
   // The Free plan (free-plan.ts), while it is on: a GitHub sign-in with no account and no payment
   // makes a Free account instead of the pending "pick a plan" sign-in (and instead of the no-card
   // trial on dl.new/trial: one no-card option). Refused there, dl.new/trial says why; the other
   // pages hold the sign-in for a plan as before.
   if (!body.sessionId && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
-    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined };
+    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}) };
     const started = await freePlanSignIn(c, identity);
     if (started instanceof Response) {
       if (body.trial === true) return started;
       return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId);
+    }
+    if (campaign) {
+      // The campaign's own counters (web-signup.ts): a sign-in, and a new account. Best effort.
+      try {
+        const day = Math.floor(c.now() / DAY_MS);
+        await directory(c).countCampaignStep(campaign, "signed_in", day);
+        if (started.created) await directory(c).countCampaignStep(campaign, "signed_up", day);
+      } catch (error) {
+        console.error("campaigns: count failed", error instanceof Error ? error.name : "error");
+      }
     }
     const person = await directory(c).getPerson(started.account);
     if (!person) return apiError(403, "no_account", NO_ACCOUNT_MESSAGE);
