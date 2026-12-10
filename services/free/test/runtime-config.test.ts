@@ -238,6 +238,7 @@ describe("runtime settings (units)", () => {
       "freePlanTokens.hy4": 16_000_000,
       "freePlanTokens.glm": 3_000_000,
       freePlanWeeklyUsdCap: 150,
+      freeGrantWeeklyUsdCap: 20,
       autoTopupOn: false,
       autoTopupRealTokens: 50_000_000,
       referralRewardRealTokens: 0,

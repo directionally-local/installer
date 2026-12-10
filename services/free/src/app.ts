@@ -13,7 +13,7 @@ import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLimitMessage, toolName } from "./tool-keys.js";
 import type { AuthObject, Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
-import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, parseApiKey, parseAutopilotKey } from "./accounts.js";
+import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, isPaidAccountNumber, parseApiKey, parseAutopilotKey } from "./accounts.js";
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice } from "./growth-payments.js";
@@ -7741,6 +7741,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         const grant = await account(c, githubId).grantTopup({ id: `grant:${parsed.id}`, tokens: parsed.realTokens, createdAt: now, expiresAt: now + parsed.days * DAY_MS, model: DEEPSEEK_MODEL, real: { countedPerReal } });
         if (grant.created) {
           await directory(c).logTokenGrant(githubId, { id: parsed.id, realTokens: parsed.realTokens, tokens: grant.tokens, days: parsed.days, expiresAt: new Date(grant.expiresAt).toISOString() }, actor);
+          // ENG-546: a Free winner's personal DeepSeek weekly cap rises to the prize cap (see freePrizeCap).
+          if (config.freeGrantWeeklyUsdCap > 0) await freePrizeCap(c, config, githubId, now, config.freeGrantWeeklyUsdCap);
         }
         return json({
           githubId,
@@ -7964,6 +7966,24 @@ async function grantLogins(c: Ctx, config: FreeConfig, text: string, actor: { gi
 function grantUsd(config: FreeConfig, requested: number | undefined): number | undefined {
   const usd = requested ?? config.grantWeeklyUsdCap;
   return usd !== undefined && usd > 0 ? usd : undefined;
+}
+
+/**
+ * ENG-546: a token grant raises a Free person's personal DeepSeek weekly cap to `usd` when they
+ * have no paid plan and DeepSeek isn't off; never lowers a higher one. "Paying" is a live
+ * subscription in its period or grace, or a team seat; a cancelled plan past its end is Free.
+ * A budget of exactly zero means off (ENG-52), except on an account metering its own Free week.
+ */
+async function freePrizeCap(c: Ctx, config: FreeConfig, githubId: number, now: number, usd: number): Promise<number | undefined> {
+  const person = account(c, githubId);
+  if ((await person.plan(now)) === "pro") return undefined;
+  if ((await person.planState(now, [], config)).team !== undefined) return undefined;
+  if (!config.paidPlans && isPaidAccountNumber(githubId)) return undefined;
+  if ((await person.freePlan()) !== true) {
+    const level = (await personLimits(c, config, githubId, now)).limits.deepseekWeeklyUsd;
+    if (level === null || level === undefined || level === 0) return undefined;
+  }
+  return raiseGrantCap(c, githubId, usd);
 }
 
 /**
