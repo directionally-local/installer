@@ -669,6 +669,7 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "POST" && path === "/v1/chat/completions") return chatCompletions(c);
   if (path === "/v1/responses" || path.startsWith("/v1/responses/")) return responses(c, path, method);
   if (method === "POST" && path === "/v1/events") return events(c);
+  if (method === "POST" && path === "/v1/invite/shown") return inviteShown(c);
   if (path === "/v1/autopilot-keys" || path.startsWith("/v1/autopilot-keys/")) return autopilotKeys(c, path.slice("/v1/autopilot-keys".length).replace(/^\//, ""), method);
   if (path === "/v1/harness-keys" || path.startsWith("/v1/harness-keys/")) return harnessKeys(c, path.slice("/v1/harness-keys".length).replace(/^\//, ""), method);
   if (path.startsWith("/anthropic/")) return anthropic(c, path.slice("/anthropic".length), method);
@@ -4229,6 +4230,35 @@ async function events(c: Ctx): Promise<Response> {
   const cleaned = identity.harness ? batch.map((event) => ({ ...event, props: { ...event.props, harness: identity.harness } })) : batch;
   const accepted = await directory(c).recordEvents(identity.githubId, cleaned, c.now());
   return json({ accepted }, 202);
+}
+
+const INVITE_WEEKLY_MS = 7 * DAY_MS;
+const INVITE_REQUEST_WINDOW_MS = DAY_MS;
+/**
+ * POST /v1/invite/shown (ENG-479): the CLI asks, once at the end of a session, whether to show its
+ * invite line. {show:true, line, link} at most once per account in 7 days, and only when the reward
+ * is on, the account has a code and it made a request since the last day began (the session that
+ * just ended did work). Answering true writes the invite_shown funnel row (surface "cli").
+ * {show:false} otherwise; never a 4xx for a quiet no.
+ *
+ * A harness key is allowed: `dl claude` and the other agents run on one, and this answer is the
+ * owner's own link; nothing else is charged or exposed.
+ */
+async function inviteShown(c: Ctx): Promise<Response> {
+  const identity = await authenticate(c, { keys: true, toolKeys: true, autopilotKeys: true, harness: true });
+  if (identity instanceof Response) return identity;
+  const guarded = await apiGuard(c, identity);
+  if (guarded) return guarded;
+  c.callerId = identity.githubId;
+  const { config, person } = await runtime(c);
+  if (!referralRewardOn(config) || !person?.referral) return json({ show: false });
+  const now = c.now();
+  if (!(await directory(c).requestedSince(identity.githubId, now - INVITE_REQUEST_WINDOW_MS))) return json({ show: false });
+  if (await directory(c).inviteShownSince(identity.githubId, now - INVITE_WEEKLY_MS, "cli")) return json({ show: false });
+  const link = referralLink(config.referralLinkBase, person.referral.code);
+  const line = referralInviteLine(link, config.referralRewardRealTokens);
+  await recordFunnel(c, { id: `invite:cli:${identity.githubId}:${now}`, at: now, event: "invite_shown", account: identity.githubId, props: { surface: "cli" } });
+  return json({ show: true, line, link });
 }
 
 // ─── Autopilot launched by dl ───────────────────────────────────────────────

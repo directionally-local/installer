@@ -58,9 +58,9 @@ import { claimable, type CheckoutPromo, type PaidCheckoutRow, type UsageRow } fr
 import { RECONCILE_SINCE_MS, reconcilePayments, stripePaidCheckout, type StripePaidCheckout } from "./paid-reconcile.js";
 import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from "./paid-auth.js";
 import { normalizeUserCode } from "./codes.js";
-import { normalizeReferralCode } from "./referrals.js";
+import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { DEEPSEEK_MODEL } from "./models.js";
-import { capacityFull, freePlanOffer, freePlanOn, freePlanView } from "./free-plan.js";
+import { capacityFull, freePlanOffer, freePlanOn, freePlanView, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, checkoutPromo, createPlanCheckout, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
@@ -184,6 +184,7 @@ const ROUTES: Record<string, PaidRoute> = {
   "/web/billing/refund-request": { POST: refundRequest },
   "/web/usage": { GET: usage },
   "/web/usage/live": { GET: usageLive },
+  "/web/invite/shown": { POST: inviteShownEvent },
 };
 
 /** A /web/* route of the paid launch, or undefined (app.ts then tries its own). */
@@ -1247,6 +1248,10 @@ export async function accountView(c: Ctx, accountNumber: number) {
     // ENG-471: the packs granted this week (Monday 00:00 UTC), for the /usage card's ceiling.
     person.packsGrantedSince(weekStart(c.now())),
   ]);
+  // ENG-479: the /usage page's invite line, for any account with a code while the reward is on.
+  const referralCode = await directory(c).referralCode(accountNumber);
+  const referralUrl = referralCode && referralRewardOn(gate.config) ? referralLink(gate.config.referralLinkBase, referralCode) : null;
+  const referralLine = referralUrl ? { link: referralUrl, line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens) } : null;
   const trial = trialView(bars.state.trial, gate.config, c.now());
   const current = planView(billing, gate.config);
   const tier = current && current.status !== "canceled" ? billing.tier : null;
@@ -1295,6 +1300,8 @@ export async function accountView(c: Ctx, accountNumber: number) {
     notice: noticeRow ? { text: noticeRow.text, expiresAt: new Date(noticeRow.expires_at).toISOString(), grantTokens: noticeRow.grant_tokens } : null,
     // Upgrades stay on the account's own line (standard or Fast); no plan at all shows every plan.
     upgrade: (tier === null ? PLAN_IDS.filter((id) => isPlanOnSale(id)) : (plansAfter(tier) as readonly PlanId[])).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd })),
+    // ENG-479: the /usage page's invite line, or null (no code, or the reward is off).
+    referral: referralLine,
   };
 }
 
@@ -1814,6 +1821,18 @@ async function usageLive(c: Ctx): Promise<Response> {
     line = `${index !== undefined && index > 0 ? `The ${ordinal(index)} request` : "A request"} reused cached context, so ${cached.toLocaleString("en-US")} tokens counted as ${Math.round(cached * weight).toLocaleString("en-US")}.`;
   }
   return json({ connected: first !== undefined, firstRequestAt: first ? new Date(first.at).toISOString() : null, cursor: rows[0]?.id ?? after, requests, line });
+}
+
+/** POST /web/invite/shown (ENG-479): the /usage page says it showed the invite line. Logged, never fails the page. */
+async function inviteShownEvent(c: Ctx): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  try {
+    await directory(c).funnelEvent({ id: `invite:usage:${caller.account}:${crypto.randomUUID()}`, at: c.now(), event: "invite_shown", account: caller.account, props: { surface: "usage" } });
+  } catch {
+    // Best effort: a lost row never stops the page.
+  }
+  return json({ ok: true });
 }
 
 // ─── Admin ──────────────────────────────────────────────────────────────────
