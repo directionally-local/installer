@@ -1924,6 +1924,11 @@ export class DirectoryObject extends DurableObject {
     return label && label.trim() !== "" ? label : login;
   }
 
+  /** The person's referral code, when they have one (ENG-479: the /usage page's invite line). */
+  async referralCode(githubId: number): Promise<string | undefined> {
+    return this.ctx.storage.sql.exec<{ code: string }>("SELECT code FROM referral_codes WHERE github_id = ?", githubId).toArray()[0]?.code;
+  }
+
   #recordReferral(githubId: number, login: string, code: string, now: number): void {
     const sql = this.ctx.storage.sql;
     const owner = sql.exec<{ github_id: number }>("SELECT github_id FROM referral_codes WHERE code = ?", code).toArray()[0]?.github_id;
@@ -4236,6 +4241,19 @@ export class DirectoryObject extends DurableObject {
   /** One funnel row (funnel-events.ts), written in the same step as the action; idempotent by id. */
   async funnelEvent(input: FunnelEventInput): Promise<boolean> {
     return recordFunnelEvent(this.ctx.storage.sql, input);
+  }
+
+  /** Whether an invite line was shown to this account on `surface` at or after `since` (Unix ms); the CLI's weekly throttle (ENG-479). */
+  async inviteShownSince(githubId: number, since: number, surface: "cli" | "usage"): Promise<boolean> {
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM funnel_events WHERE event = 'invite_shown' AND account = ? AND at >= ? AND json_extract(props, '$.surface') = ? LIMIT 1",
+      githubId, since, surface,
+    ).toArray().length > 0;
+  }
+
+  /** Whether the person made any request at or after `since` (Unix ms): the invite line follows a session that did work. */
+  async requestedSince(githubId: number, since: number): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM requests WHERE github_id = ? AND at >= ? LIMIT 1", githubId, since).toArray().length > 0;
   }
 
   /**

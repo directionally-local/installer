@@ -27,6 +27,7 @@ import type { ChatSetupResult } from "../chat-first-run.js";
 import type { ModelUpResult } from "../model-first-run.js";
 import { forgetSession, latestSession, rememberSession, sessionsFor, sessionsPath, type SessionKey } from "./session-store.js";
 import { openRemoteForSession, withConnections, type RemoteOpener } from "./tunnel.js";
+import { offerInvite } from "./invite.js";
 
 export { autopilotOnPath, bundledAutopilot, findAutopilot, supportsAttachRemote, type AutopilotCommand } from "./autopilot.js";
 
@@ -111,6 +112,8 @@ export interface SessionInput {
   installedAgents?: () => Promise<Record<AgentId, boolean>>;
   /** Opens another agent on the box's model; the real launcher unless replaced (tests). */
   launchAgent?: (agent: OtherAgent, model: LocalModel, options: { continue?: boolean; args?: readonly string[] }, io: LaptopIO) => Promise<number>;
+  /** ENG-479: the key and origin for the invite line after a clean session; absent, no line is asked for. */
+  invite?: { origin: string; key: string };
 }
 
 const realSpawn: SessionSpawner = (command, args, env, options = {}) => spawnAgent(command, args, { stdio: "inherit", env, ...(options.cwd ? { cwd: options.cwd } : {}) });
@@ -284,7 +287,10 @@ async function runPlainAutopilot(input: SessionInput, io: LaptopIO): Promise<num
       }
       const request = handoff && round < MAX_HANDOFFS ? await takeHandoff(handoff.path) : undefined;
       if (!request) {
-        if (outcome.code !== null) return outcome.code;
+        if (outcome.code !== null) {
+          if (input.invite) await offerInvite({ ...input.invite, io, env: process.env, args, terminal: process.stderr.isTTY === true, exitCode: outcome.code });
+          return outcome.code;
+        }
         return outcome.signal === "SIGINT" ? 130 : outcome.signal === "SIGHUP" ? 129 : outcome.signal === "SIGTERM" ? 143 : 1;
       }
       child = undefined;

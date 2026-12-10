@@ -1232,7 +1232,7 @@ export async function autopilotOnKey(
     const line = await deps.weekStatus(key).catch(() => undefined);
     if (line) io.err(`  ${line}\n`);
   }
-  const start = () => (deps.start ?? startHere)({ ...(input.autopilot ? {} : { autopilot: () => ensureAutopilot(io) }), ...input }, io);
+  const start = () => (deps.start ?? startHere)({ ...(input.autopilot ? {} : { autopilot: () => ensureAutopilot(io) }), ...(key ? { invite: { origin: key.baseUrl, key: key.key } } : {}), ...input }, io);
   if (!key) return await start();
   Object.assign(process.env, autopilotKeyEnv(key, await (deps.provider ?? autopilotProvider)(autopilotConfigFile())));
   // An Autopilot-only key in place of the dl key, refreshed while Autopilot runs (autopilot-key.ts):

@@ -9,6 +9,7 @@ import { browserSignIn, dlKeyPlan, readDlKey, type DlKey } from "./dl-key.js";
 import { palette } from "../ui.js";
 import { oneLine } from "./printable.js";
 import { telemetryOff } from "./telemetry.js";
+import { offerInvite } from "./invite.js";
 
 /**
  * Another coding agent on the free tier, launched by dl (`dl claude`, `dl opencode`, `dl pi`, `dl codex`, `dl t3`). The flow is
@@ -394,8 +395,12 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   stop(heartbeat);
   await prepared.cleanup?.().catch(() => undefined);
 
-  // Session end and the key's end, both best effort and bounded.
-  await cleanup(Promise.allSettled([sendEvents("session.end", { durationMs: Math.max(0, now() - started), exitReason: outcome.reason }), revokeAll()]));
+  // Session end, the invite line and the key's end, all best effort and bounded.
+  await cleanup(Promise.allSettled([
+    sendEvents("session.end", { durationMs: Math.max(0, now() - started), exitReason: outcome.reason }),
+    offerInvite({ origin, key, io, env, args, terminal: atTerminal, exitCode: outcome.code, ...(deps.fetch ? { fetch: deps.fetch } : {}) }),
+    revokeAll(),
+  ]));
   return outcome.code;
 }
 
