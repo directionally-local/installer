@@ -7426,6 +7426,22 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ people: rows, nextCursor, total: ordered.length });
   }
 
+  if (method === "GET" && rest === "people/plan-week") {
+    // ENG-477: every account's plan, this week's real tokens and whether it reached a weekly cap,
+    // for the stats feed. One account call per person, counts only, no emails.
+    const raw = c.url.searchParams.get("limit");
+    // Everyone by default (1,130 accounts today): a cap below that would silently drop the oldest.
+    const limit = raw === null ? 5000 : Number(raw);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 5000) return apiError(400, "invalid_request", "Use ?limit=1 to 5000.");
+    const people = (await directory(c).listPeople()).sort((a, b) => a.admitted_at - b.admitted_at || a.github_id - b.github_id);
+    const slice = people.slice(0, limit);
+    const rows = await mapLimited(slice, ADMIN_PEOPLE_CONCURRENCY, async (person) => {
+      const usage = await account(c, person.github_id).weekUsageSummary(now, config);
+      return { githubId: person.github_id, login: person.login, isAdmin: c.config.adminGithubIds.has(person.github_id), ...usage };
+    });
+    return json({ people: rows, total: people.length });
+  }
+
   // GET /admin/people/:id/meters (read-only): one account's own plan meter this week, as its
   // dashboard reads it: the plan, each model's counted tokens against its limit (and the
   // trial-counted share), and the per-model rows the meter keeps. `?at=<ISO>` reads an earlier

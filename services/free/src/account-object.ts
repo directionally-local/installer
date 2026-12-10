@@ -4,7 +4,7 @@ import type { DirectoryObject, RequestRecord } from "./directory-object.js";
 import type { Policy } from "./queue.js";
 import type { Alert, ServingContext } from "./alerts.js";
 import { DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
-import type { CostGuardMode, Upstream } from "./config.js";
+import type { CostGuardMode, FreeConfig, Upstream } from "./config.js";
 import type { Level } from "./admission.js";
 import {
   DEEPSEEK_MAX_OUTPUT_TOKENS,
@@ -45,6 +45,8 @@ import {
 import { budgetRate, isPaidPlan, isTeamTier, PLAN_CACHED_SHARE, usdPerMillionReal, type PlanExtra, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
 import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
+import { planUsageView } from "./plan-usage.js";
+import { freePlanCountedLimit } from "./free-plan.js";
 
 /**
  * One person's allowance: `getByName("gh:<githubId>")`. The single serialization point for
@@ -1865,6 +1867,21 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /** The allowance and the key counts in one call, for the admin people list (one RPC per person, not two). */
   async adminSummary(now: number, limits: Limits): Promise<{ allowance: Allowance; serverKeys: number; toolKeys: number }> {
     return { allowance: this.#allowance(this.#current(now), now, limits), serverKeys: await this.keyCount("server"), toolKeys: await this.keyCount("tool") };
+  }
+
+  /**
+   * ENG-477: one person's plan and this week's use, for the stats feed: the plan id ("free" for
+   * dl.new's Free plan, else the paid/team tier, "none" when there is none), the real tokens
+   * (prompt + output) the meter settled this week, its request count, and whether they reached a
+   * weekly cap (Free: DeepSeek's own weekly cap; a plan: any model at its limit).
+   */
+  async weekUsageSummary(now: number, config: FreeConfig): Promise<{ plan: string; realTokens: number; requests: number; capped: boolean }> {
+    const state = await this.planState(now);
+    const meters = await this.meters(now);
+    const view = planUsageView({ state, meters, config, bonus: { granted: false, fullyClaimed: false }, now });
+    const deepseek = view.models.find((row) => row.model === DEEPSEEK_MODEL);
+    const capped = state.freePlan ? (deepseek?.countedUsed ?? 0) >= freePlanCountedLimit(config) : view.models.some((row) => row.usedShare !== null && row.usedShare !== undefined && row.usedShare >= 1);
+    return { plan: state.freePlan ? "free" : state.tier, realTokens: view.totals.realTokens, requests: view.totals.requests, capped };
   }
 
   /** How many keys of one kind (server keys unless said) the account has. */

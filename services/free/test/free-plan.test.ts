@@ -466,6 +466,26 @@ describe("the Free plan: switched on", () => {
   });
 });
 
+  it("gives every account's plan and this week's real tokens for the stats feed (ENG-477)", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    // A Free account is made on dl.new (no GitHub number): its login is its account id.
+    const created = await freeAccount(service, { id: 8060, login: "statsfree", email: "statsfree@example.com" });
+    const login = created.body.account.accountId as string;
+    const cookie = await adminCookie(service);
+    const response = await service.request("GET", "/admin/people/plan-week", { headers: { cookie } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { people: Array<{ githubId: number; login: string; plan: string; realTokens: number; requests: number; capped: boolean }>; total: number };
+    const row = body.people.find((person) => person.login === login);
+    assert.ok(row, JSON.stringify(body.people));
+    assert.equal(row!.plan, "free");
+    assert.equal(row!.realTokens, 0);
+    assert.equal(row!.capped, false);
+    assert.equal(row!.login, login);
+    // Admins only: no session cookie, no read.
+    assert.equal((await service.request("GET", "/admin/people/plan-week")).status, 401);
+  });
+
 describe("the Free plan: the old free tier's accounts at freeEndsAt", () => {
   const ENDS = Date.UTC(2026, 11, 4);
   const legacy = { FREE_ENDS_AT: new Date(ENDS).toISOString() };
