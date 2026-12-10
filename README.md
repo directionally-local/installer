@@ -197,7 +197,11 @@ account. Every argument after `claude` goes to it unchanged (`dl claude -p "fix 
   `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`,
   `ANTHROPIC_DEFAULT_FABLE_MODEL` (each with its `_NAME` and `_DESCRIPTION`),
   `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`,
-  and `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`.
+  `DISABLE_AUTOUPDATER=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`
+  and `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`. `dl claude` deliberately does not set
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`: Claude Code's `/status` names it as the reason
+  `/advisor`, `/import`, `/skill-doctor` and `/design-*` are unavailable. The three switches above
+  cover what it did without switching those features off.
   Every `/model` row is named `dl / <Model> (<Plan>)` (for example
   `dl / DeepSeek V4.1 Flash (Free)`); on Free all four family rows are the same DeepSeek model,
   and each description says which role it is and that they are the same model (Claude Code keys
