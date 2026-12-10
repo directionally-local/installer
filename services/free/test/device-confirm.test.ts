@@ -135,3 +135,34 @@ describe("ENG-410: a link opened in someone else's browser", () => {
     assert.equal((await service.request("POST", "/v1/device/token", { body: { device_code: a.device_code } })).status, 200);
   });
 })
+
+describe("ENG-555: a webview that sends no origin information", () => {
+  // Slack's in-app browser on iOS: `Origin: null` (the page's no-referrer policy) and no Fetch
+  // Metadata. The SameSite=Lax confirm cookie is the proof the form came from our own page.
+  const webview = (cookie?: string) => ({ origin: "null", ...(cookie ? { cookie } : {}) });
+
+  it("the confirm page's own form goes through to GitHub", async () => {
+    const service = await createService();
+    const a = await issue(service);
+    const page = await service.request("GET", `/device?user_code=${a.user_code}`);
+    const confirm = page.headers.getSetCookie().find((v) => v.startsWith("__Host-dl_confirm="))!.split(";")[0]!;
+    const post = await service.request("POST", "/device/authorize", { form: { user_code: a.user_code }, headers: webview(confirm) });
+    assert.equal(post.status, 302);
+    assert.match(post.headers.get("location") ?? "", /github\.com\/login\/oauth\/authorize/);
+  });
+
+  it("still refuses without the cookie, or with any cross-site signal", async () => {
+    const service = await createService();
+    const a = await issue(service);
+    const page = await service.request("GET", `/device?user_code=${a.user_code}`);
+    const confirm = page.headers.getSetCookie().find((v) => v.startsWith("__Host-dl_confirm="))!.split(";")[0]!;
+    assert.equal((await service.request("POST", "/device/authorize", { form: { user_code: a.user_code }, headers: webview() })).status, 403);
+    assert.equal((await service.request("POST", "/device/authorize", { form: { user_code: a.user_code }, headers: { cookie: confirm } })).status, 302, "no Origin header at all, cookie present");
+    const b = await issue(service);
+    const pageB = await service.request("GET", `/device?user_code=${b.user_code}`);
+    const confirmB = pageB.headers.getSetCookie().find((v) => v.startsWith("__Host-dl_confirm="))!.split(";")[0]!;
+    assert.equal((await service.request("POST", "/device/authorize", { form: { user_code: b.user_code }, headers: { ...webview(confirmB), "sec-fetch-site": "cross-site" } })).status, 403);
+    assert.equal((await service.request("POST", "/device/authorize", { form: { user_code: b.user_code }, headers: { origin: "https://evil.example", cookie: confirmB } })).status, 403);
+    assert.equal(await poll(service, b.device_code), "authorization_pending");
+  });
+});

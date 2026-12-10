@@ -2444,7 +2444,7 @@ async function devicePageLimited(c: Ctx): Promise<Response | undefined> {
  * grant against it). Without either, nothing signs in.
  */
 async function deviceAuthorize(c: Ctx): Promise<Response> {
-  if (!sameOrigin(c)) return donePage("Not confirmed", "Start sign-in from the confirm page your terminal opened.", 403);
+  if (!sameSiteForm(c, CONFIRM_COOKIE)) return donePage("Not confirmed", "Start sign-in from the confirm page your terminal opened.", 403);
   const throttled = await devicePageLimited(c);
   if (throttled) return throttled;
   const form = await readForm(c);
@@ -2622,7 +2622,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
  * leaves it pending, waiting for its terminal to expire. Only an approval finishes the sign-in.
  */
 async function deviceConsent(c: Ctx): Promise<Response> {
-  if (!sameOrigin(c)) return donePage("Not approved", "Approve the terminal from the page itself.", 403);
+  if (!sameSiteForm(c, OAUTH_COOKIE)) return donePage("Not approved", "Approve the terminal from the page itself.", 403);
   const throttled = await devicePageLimited(c);
   if (throttled) return throttled;
   const form = await readForm(c);
@@ -8340,6 +8340,21 @@ async function adminSession(c: Ctx): Promise<AdminSession | undefined> {
 }
 
 /** Whether a state-changing browser request came from this site's own page. */
+/**
+ * ENG-555: `sameOrigin`, or a browser that sent no origin information at all but carries the
+ * page's own SameSite=Lax binding cookie. Some in-app webviews (Slack's on iOS, 10 Dec) send
+ * `Origin: null` (our `no-referrer` policy) and no Fetch Metadata, so `sameOrigin` alone 403s
+ * a real tap. A Lax cookie is never sent on a cross-site POST, so its presence proves the form
+ * was posted from our own page; any explicit cross-site signal still refuses.
+ */
+function sameSiteForm(c: Ctx, bindingCookie: string): boolean {
+  if (sameOrigin(c)) return true;
+  const origin = c.request.headers.get("origin");
+  if (origin !== null && origin !== "null") return false;
+  if (c.request.headers.get("sec-fetch-site") !== null) return false;
+  return !!readCookie(c.request, bindingCookie);
+}
+
 function sameOrigin(c: Ctx): boolean {
   const origin = c.request.headers.get("origin");
   // `Origin: null` is what a browser sends when the page's referrer policy hides it (the
