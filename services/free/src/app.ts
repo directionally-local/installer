@@ -131,8 +131,8 @@ import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fal
 import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
-import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudgetMeter, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
+import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
+import { PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -3539,6 +3539,10 @@ async function me(c: Ctx): Promise<Response> {
   // A Pro subscriber isn't waiting for anything; their place is kept if Pro ends.
   const queue = allowance.plan === "pro" ? null : (person?.queue ?? null);
   const view = allowanceView(allowance);
+  // Experiment R1's marker: only a client that can render the line sends it (dl's week-status.ts
+  // sends `r1=1`). An old client's plain `?week=1` must not be assigned, or the experiment is
+  // diluted by accounts that never see the line (ENG-478).
+  const r1 = c.url.searchParams.get("r1");
   return json({
     login: identity.login,
     githubId: identity.githubId,
@@ -3638,8 +3642,17 @@ async function me(c: Ctx): Promise<Response> {
       if (prompt && c.url.searchParams.get("prompt") === "shown") await countPro(c, "seen", identity.githubId);
       return prompt?.view ?? null;
     })(),
-    /** Only with `?week=1` (dl's first-tokens line): the plan's week of DeepSeek, see planWeek. */
-    ...(c.url.searchParams.get("week") === "1" ? { week: await planWeek(c, identity.githubId), r1: await r1View(c, identity.githubId, person) } : {}),
+    /**
+     * Only with `?week=1` (dl's first-tokens line): the plan's week of DeepSeek, see planWeek.
+     * `r1` is present only when the client sent its marker, so an old client's `?week=1` gets no
+     * arm and writes no funnel row (ENG-478).
+     */
+    ...(c.url.searchParams.get("week") === "1"
+      ? {
+          week: await planWeek(c, identity.githubId),
+          ...(r1 ? { r1: await r1View(c, identity.githubId, person, r1) } : {}),
+        }
+      : {}),
   });
 }
 
@@ -3650,6 +3663,11 @@ async function me(c: Ctx): Promise<Response> {
  * kimiLeftAtMix}`, or null without one. `packLeftAtMix` is the real-token balance of the
  * account's unexpired top-up packs (0 when there are none); `kimiLeftAtMix` is the paid plan's
  * Kimi week left in real tokens, or null when the plan has no Kimi row (always null on Free).
+ * A live trial's own meter is what is enforced, so it is what is reported (`trial: true`, and no
+ * `resetsAt`: a trial has no weekly reset), never the plan's or the Free plan's week (ENG-478).
+ * On a paid plan DeepSeek, Hy4 and GLM share one weekly budget (plans.ts PLAN_MODEL_RATES), so
+ * `tokensPerWeek` is the plan's DeepSeek-equivalent budget and Hy4 or GLM use reduces
+ * `leftAtMix` too, the same rule as plan-limits.ts stillAvailableLine (ENG-478).
  * A paid plan with no DeepSeek limit (ENG-514/U1's no-weekly-cap state) gets `{uncapped: true}`
  * instead of a week: there is no finite number to report.
  */
@@ -3657,20 +3675,54 @@ async function planWeek(c: Ctx, githubId: number) {
   const [{ config }, bars, packs] = await Promise.all([runtime(c), planAccountFor(c, githubId), account(c, githubId).packsActive(c.now())]);
   // Counted pack tokens are what is enforced; a person only ever reads the real-token balance.
   const packLeftAtMix = packs.reduce((total, pack) => total + Math.round(pack.left / countedFactor(config.cachedTokenWeight)), 0);
-  const paid = bars.limits?.find((limit) => limit.model === DEEPSEEK_MODEL);
-  if (paid) {
-    const kimi = bars.limits?.find((limit) => limit.model === PLAN_MODEL_KEYS.kimi);
+  // A live trial's own meter is what is enforced, so it is what the line reports: a card trial
+  // (tier set) must not show the plan's full week, and a no-card trial must not show the Free
+  // plan's week (ENG-478). A trial has no weekly reset, so there is no `resetsAt`.
+  const trial = bars.state.trial;
+  if (trial?.active) {
+    const usedReal = realShare(trial.counted, trial.limit, trial.realLimit);
     return {
-      tokensPerWeek: paid.tokensPerWeek,
-      usedAtMix: paid.usedAtPlanMix,
-      leftAtMix: Math.max(0, paid.tokensPerWeek - paid.usedAtPlanMix),
+      trial: true,
+      tokensPerWeek: trial.realLimit,
+      usedAtMix: usedReal,
+      leftAtMix: Math.max(0, trial.realLimit - usedReal),
+      label: PLAN_MIX_LABEL,
+      packLeftAtMix,
+      kimiLeftAtMix: null,
+    };
+  }
+  const paid = bars.limits?.find((limit) => limit.model === DEEPSEEK_MODEL);
+  const plan = bars.state.tier;
+  if (paid && plan !== "none") {
+    const kimi = bars.limits?.find((limit) => limit.model === PLAN_MODEL_KEYS.kimi);
+    // DeepSeek, Hy4 and GLM share one weekly budget, so Hy4 or GLM use must reduce the reported
+    // DeepSeek-equivalent number: the same rule as plan-limits.ts stillAvailableLine (ENG-478).
+    const budget = planBudget(plan, config, bars.state.extra);
+    const budgetLeft = config.planBudgetOn !== false && !isFastPlan(plan)
+      ? budget.countedUnits - planBudgetUsed(plan, bars.state.counted, config, bars.state.budgetDrawnUnits)
+      : Infinity;
+    // The DeepSeek row's own cap is a safety net inside the budget; whichever is smaller binds.
+    const dsLeft = paid.countedTokensPerWeek - paid.countedUsed;
+    const leftCounted = Math.max(0, Math.min(dsLeft, budgetLeft));
+    const leftAtMix = Math.round(leftCounted / countedFactor(config.cachedTokenWeight));
+    // The plan's DeepSeek-equivalent weekly budget, the same number dl.new/pricing prints, but
+    // never more than DeepSeek's own row: Starter's 62M cap sits under its 66.7M budget, and
+    // reporting the budget there would claim use on an untouched account.
+    const tokensPerWeek = Math.round(Math.min(paid.tokensPerWeek, budget.realUnits));
+    return {
+      tokensPerWeek,
+      usedAtMix: Math.max(0, tokensPerWeek - leftAtMix),
+      leftAtMix,
       label: PLAN_MIX_LABEL,
       resetsAt: paid.resetsAt,
       packLeftAtMix,
       kimiLeftAtMix: kimi ? Math.max(0, kimi.tokensPerWeek - kimi.usedAtPlanMix) : null,
     };
   }
-  if (bars.state.tier === "none" && bars.state.freePlan) {
+  // A paused Free plan (state off) refuses requests, so it has no week to report: printing the
+  // plan's full 10M would claim tokens that can't be used (ENG-478). Same guard as the request
+  // path (`onFree` below), so the line shows exactly when requests would be served.
+  if (bars.state.tier === "none" && bars.state.freePlan && freePlanOn(config)) {
     const free = freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, now: c.now() });
     return { tokensPerWeek: free.tokensPerWeek, usedAtMix: free.usedAtMix, leftAtMix: free.leftAtMix, label: PLAN_MIX_LABEL, resetsAt: free.resetsAt, packLeftAtMix, kimiLeftAtMix: null };
   }
@@ -3681,16 +3733,22 @@ async function planWeek(c: Ctx, githubId: number) {
 }
 
 /**
- * /v1/me `r1` (with `?week=1`): experiment R1's arm for this account, and its funnel rows.
- * `r1_assigned` is written once per account ever (both arms); `r1_shown` when the client says
- * the line was rendered (`?r1=shown`), treatment only. Admins and internal accounts get null.
+ * /v1/me `r1` (with `?week=1&r1=...`): experiment R1's arm for this account, and its funnel rows.
+ * Only a client that can render the line sends `r1` (dl's week-status.ts sends `r1=1`; the shown
+ * beacon sends `r1=shown`), so an old client's plain `?week=1` is never assigned: assigning it
+ * would dilute the experiment with accounts that never see the line (ENG-478). `r1_assigned` is
+ * written once per account ever (both arms) only when the marker is present; `r1_shown` when the
+ * client says the line was rendered (`r1=shown`), treatment only. Admins and internal accounts
+ * get null.
  */
-async function r1View(c: Ctx, githubId: number, person: PersonState | undefined) {
+async function r1View(c: Ctx, githubId: number, person: PersonState | undefined, marker: string) {
   const arm = await r1Arm(githubId, { isAdmin: c.config.adminGithubIds.has(githubId), internal: person?.internal === true });
   if (arm === null) return { arm };
-  await funnelEventOnce(c, { id: `r1_assigned:${githubId}`, at: c.now(), event: "r1_assigned", account: githubId, props: { arm } });
-  if (arm === "treatment" && c.url.searchParams.get("r1") === "shown") {
-    await recordFunnel(c, { id: `r1_shown:${githubId}:${c.now()}`, at: c.now(), event: "r1_shown", account: githubId, props: { arm } });
+  if (marker) {
+    await funnelEventOnce(c, { id: `r1_assigned:${githubId}`, at: c.now(), event: "r1_assigned", account: githubId, props: { arm } });
+    if (arm === "treatment" && marker === "shown") {
+      await recordFunnel(c, { id: `r1_shown:${githubId}:${c.now()}`, at: c.now(), event: "r1_shown", account: githubId, props: { arm } });
+    }
   }
   return { arm };
 }
