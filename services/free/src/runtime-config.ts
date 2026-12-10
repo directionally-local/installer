@@ -301,6 +301,10 @@ export const RUNTIME_SETTINGS = {
   weeklyResetEmail: { kind: "flag", env: "WEEKLY_RESET_EMAIL" },
   /** Nicole's day-0 tips email to new dl.new accounts an hour in (tips_d0); off until switched on. userEmails off stops it too. */
   onboardingTips: { kind: "flag", env: "ONBOARDING_TIPS" },
+  /** Experiment A1: the +30 minute "no first request" nudge email (nudge_30); off until switched on. userEmails off stops it too. */
+  onboardingNudge: { kind: "flag", env: "ONBOARDING_NUDGE" },
+  /** Experiment A1: when the nudge experiment started (Unix ms); accounts admitted before it are never nudged. 0 (the default): never started. */
+  nudgeExperimentStartsAt: { kind: "instant", env: "NUDGE_EXPERIMENT_STARTS_AT" },
   /** Emails to users a UTC day at most, every kind but codes (email-budget.ts; default 300). */
   userEmailsDailyMax: { kind: "count", env: "USER_EMAILS_DAILY_MAX" },
   /** Of userEmailsDailyMax, kept for transactional mail (claim, paid welcome, plan_80): bulk and lifecycle mail stop short of it (default 100). */

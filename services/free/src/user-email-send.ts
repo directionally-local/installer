@@ -37,6 +37,9 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
  *                person, from Nicole (USER_EMAIL_SENDERS) and through Resend when it is set,
  *                with the plan line of the plan the account is on at send time (app.ts
  *                scheduledTips); not held by the one-a-day rule
+ *   nudge_30     experiment A1: every 10-minute tick, dl.new accounts 30 to 40 minutes old with
+ *                no first request, treatment arm only (app.ts scheduledNudge); not held by the
+ *                one-a-day rule
  *
  * Only to people with an email who haven't pressed stop, never to admins (unless
  * USER_EMAILS_TO_ADMINS, for testing), at most one a day per person, each kind once per person

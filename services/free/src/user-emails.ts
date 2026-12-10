@@ -49,7 +49,8 @@ export type UserEmailKind =
   | "welcome_free"
   | "free_80"
   | "free_100"
-  | "tips_d0";
+  | "tips_d0"
+  | "nudge_30";
 
 /** The welcome kinds: held back while the person waits in line for free tokens. */
 export const WELCOME_KINDS: readonly UserEmailKind[] = ["welcome", "welcome_basic", "welcome_starter", "welcome_starter_small", "welcome_trial"];
@@ -427,6 +428,19 @@ a few things that help in your first week:
 if anything gets stuck during install or your first session, you can reply to this email directly and i'll help.
 
 nicole / customer success at dl`,
+  },
+
+  // 3l. Experiment A1: the +30 minute "no first request" nudge (app.ts scheduledNudge), a 50/50
+  // account holdout. Sina's copy, verbatim; no placeholders of its own.
+  nudge_30: {
+    subject: "did something get in the way?",
+    body: `hey,
+you signed up for dl.new but haven't run anything yet. if something got in the way, i'd like to know.
+the 2 things that trip people up most:
+- dl isn't found after the install: open a new terminal, then run dl claude (or dl opencode, dl codex)
+- on windows: irm https://dl.new/install.ps1 | iex (beta)
+or just reply with what happened. one line helps a lot.
+sina`,
   },
 
   // 5b. dl.new: every Monday, to paying accounts only, once free tokens have ended (freeEndsAt)

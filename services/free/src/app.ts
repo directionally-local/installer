@@ -164,6 +164,7 @@ import {
   TIPS_WINDOW_MS,
 } from "./user-email-send.js";
 import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -574,6 +575,13 @@ export function createHandler(options: HandlerOptions = {}): {
           await scheduledTips(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
         } catch (error) {
           console.error("user emails (tips_d0): run failed", error instanceof Error ? error.name : "error");
+        }
+        // Experiment A1: the +30 minute "no first request" nudge email, a 50/50 account holdout
+        // (off by default; nothing goes until nudgeExperimentStartsAt is set).
+        try {
+          await scheduledNudge(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
+        } catch (error) {
+          console.error("user emails (nudge_30): run failed", error instanceof Error ? error.name : "error");
         }
         return;
       }
@@ -2032,6 +2040,62 @@ async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, no
     if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
   }
   logUserEmails("tips_d0", outcomes);
+}
+
+/**
+ * Experiment A1: the +30 minute "no first request" nudge email (nudge_30, user-emails.ts), a
+ * 50/50 account holdout. Every 10-minute tick, dl.new accounts made 30 to 40 minutes ago with no
+ * first request (nudgeCandidates; admins and internal service accounts are left out, so they never
+ * enter the experiment) are assigned an arm from their account number (nudge.ts) and
+ * the assignment is recorded as a1_assigned. The treatment re-reads first_request_at just before
+ * claiming (a1_skipped, reason "activated", when it is now set), then sends through
+ * deliverUserEmail and records a1_sent only when the provider accepted it; the control gets no
+ * email and no user_emails row. Needs `userEmails` and `onboardingNudge` on, and
+ * nudgeExperimentStartsAt > 0. Never throws for one bad account.
+ */
+async function scheduledNudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
+  const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
+  if (!transport) return;
+  const store = env.DIRECTORY.getByName("directory");
+  const config = applyOverrides(envConfig, await store.overrides());
+  if (!userEmailsOn(config, transport) || !config.onboardingNudge) return;
+  const startsAt = config.nudgeExperimentStartsAt ?? 0;
+  if (!(startsAt > 0)) return;
+  const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
+  const candidates = await store.nudgeCandidates({ from: now - NUDGE_AFTER_MS - NUDGE_WINDOW_MS, to: now - NUDGE_AFTER_MS, startsAt, adminIds: [...config.adminGithubIds], includeAdmins: config.userEmailsToAdmins });
+  if (candidates.length === 0) return;
+  const key = await unsubscribeKey(config);
+  const outcomes: Array<"sent" | "failed" | "skipped"> = [];
+  for (const candidate of candidates.slice(0, config.userEmailsDailyMax)) {
+    try {
+      const variant = await nudgeVariant(candidate.githubId);
+      await store.funnelEvent({ id: `a1_assigned:${candidate.githubId}`, at: now, event: "a1_assigned", account: candidate.githubId, props: { variant } });
+      if (variant === "control") continue;
+      // Treatment: the account may have activated since the candidate query.
+      if ((await store.firstRequestAt(candidate.githubId)) !== null) {
+        await store.funnelEvent({ id: `a1_skipped:${candidate.githubId}`, at: now, event: "a1_skipped", account: candidate.githubId, props: { variant: "treatment", reason: "activated" } });
+        continue;
+      }
+      const outcome = await deliverUserEmail({
+        store: store as unknown as UserEmailStore,
+        routes,
+        config,
+        unsubscribeKey: key,
+        base: config.publicUrl ?? EMAIL_STOP_BASE,
+        kind: "nudge_30",
+        githubId: candidate.githubId,
+        period: "",
+        now,
+        ...(candidate.retry ? { retry: true } : {}),
+      });
+      outcomes.push(outcome);
+      if (outcome === "sent") await store.funnelEvent({ id: `a1_sent:${candidate.githubId}`, at: now, event: "a1_sent", account: candidate.githubId, props: { variant: "treatment" } });
+      if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
+    } catch (error) {
+      console.error("user emails (nudge_30): candidate failed", error instanceof Error ? error.name : "error");
+    }
+  }
+  logUserEmails("nudge_30", outcomes);
 }
 
 /**

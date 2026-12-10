@@ -38,6 +38,12 @@ export const FUNNEL_EVENTS = [
   "refunded",
   "free_refused",
   "selftest",
+  // Experiment A1 (the +30 minute nudge email): the arm every candidate is assigned to, the
+  // treatment's send, and a treatment skipped because the account activated first. Branch events,
+  // not path steps.
+  "a1_assigned",
+  "a1_sent",
+  "a1_skipped",
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
