@@ -6921,6 +6921,25 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
 
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
+  if (method === "GET" && rest === "referrals") {
+    // ENG-477: referrals per UTC week in ?from=&to= (ISO dates, default the last 28 days), and the
+    // latest rows for a hand check. Logins only. An 'ok' row is a sign-up that arrived on another
+    // person's invite link or code.
+    const parse = (name: string) => {
+      const raw = c.url.searchParams.get(name);
+      if (!raw) return undefined;
+      const parsed = Date.parse(raw);
+      return Number.isFinite(parsed) ? parsed : Number.NaN;
+    };
+    const to = parse("to") ?? now;
+    const from = parse("from") ?? to - 28 * DAY_MS;
+    const limitRaw = c.url.searchParams.get("limit");
+    const limit = limitRaw === null ? 20 : Number(limitRaw);
+    if (Number.isNaN(to) || Number.isNaN(from) || from >= to || to - from > 366 * DAY_MS || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return apiError(400, "invalid_request", "Use ?from=&to= ISO dates with from < to (at most 366 days), and ?limit=1 to 100.");
+    }
+    return json({ from: new Date(from).toISOString(), to: new Date(to).toISOString(), ...(await directory(c).referralsReport({ from, to, recentLimit: limit })) });
+  }
   if (method === "GET" && rest === "status/uptime") {
     // The status page's uptime (status-probe.ts): each target's probes and how many worked, per
     // hour and day, over ?days= (1 to 90, default 90). Counts only.
