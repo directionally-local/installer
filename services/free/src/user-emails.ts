@@ -499,14 +499,19 @@ export function emailCampaign(kind: UserEmailKind): string {
   return EMAIL_CAMPAIGNS[kind] ?? kind;
 }
 
+/** A line that runs a command whose argument must survive the & unquoted's meaning: curl, or irm. */
+const SHELL_COMMAND = /(^|\s)(curl|irm)\s/;
+
 /** A dl.new link: not api.dl.new, not the stop link (another host). */
 const DL_LINK = /https?:\/\/dl\.new(?=[/?#\s.,;:)!\]}]|$)[^\s]*/g;
 
 /**
  * Adds `utm_source=email&utm_medium=email&utm_campaign=<campaign>` to every dl.new link in `text`,
  * so the site's funnel counts the click per email. A link that already has a utm_campaign keeps
- * it, and a link inside a curl command is wrapped in double quotes so the & does not split the
- * command. The stop link (another host) and api.dl.new are left alone.
+ * it, and a link inside a shell command (curl, or PowerShell's irm on the install.ps1 line) is
+ * wrapped in double quotes, so the & neither splits the command (bash) nor is pasted as an
+ * error (PowerShell reads a bare & as call/reserved). The stop link (another host) and
+ * api.dl.new are left alone.
  */
 export function trackEmailLinks(text: string, kind: UserEmailKind): string {
   const campaign = emailCampaign(kind);
@@ -519,7 +524,7 @@ export function trackEmailLinks(text: string, kind: UserEmailKind): string {
         const bare = trailing ? url.slice(0, -trailing.length) : url;
         const base = bare === "https://dl.new" || bare === "http://dl.new" ? `${bare}/` : bare;
         const tracked = /[?&]utm_campaign=/.test(base) ? base : `${base}${base.includes("?") ? "&" : "?"}utm_source=email&utm_medium=email&utm_campaign=${campaign}`;
-        return `${/(^|\s)curl\s/.test(line) ? `"${tracked}"` : tracked}${trailing}`;
+        return `${SHELL_COMMAND.test(line) ? `"${tracked}"` : tracked}${trailing}`;
       }),
     )
     .join("\n");

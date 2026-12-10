@@ -409,6 +409,14 @@ describe("emails to users: link tracking", () => {
     assert.match(text, /https:\/\/free\.directionallylocal\.com\/email\/stop\?u=1&t=x/);
   });
 
+  it("quotes the install.ps1 link on a PowerShell irm line, so a bare & never breaks the paste", () => {
+    // ENG-343: PowerShell reads a bare & as reserved, so the untracked line would fail when pasted.
+    assert.equal(
+      trackEmailLinks("- on windows: irm https://dl.new/install.ps1 | iex (beta)", "nudge_30"),
+      '- on windows: irm "https://dl.new/install.ps1?utm_source=email&utm_medium=email&utm_campaign=nudge_30" | iex (beta)',
+    );
+  });
+
   it("tags plain links and leaves api.dl.new alone", () => {
     assert.equal(
       trackEmailLinks("usage: https://dl.new/usage\nbase: https://api.dl.new/v1 and https://dl.new.", "free_80"),
