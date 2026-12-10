@@ -29,8 +29,11 @@ the 2 things that trip people up most:
 or just reply with what happened. one line helps a lot.
 sina`;
 
-/** The same copy as it goes out: dl.new links carry the email's utm tags (trackEmailLinks). */
-const TRACKED = COPY.replace("https://dl.new/install.ps1", "https://dl.new/install.ps1?utm_source=email&utm_medium=email&utm_campaign=nudge_30");
+/**
+ * The same copy as it goes out: dl.new links carry the email's utm tags (trackEmailLinks), and
+ * the install.ps1 one is quoted because a bare & breaks the irm paste in PowerShell (ENG-343).
+ */
+const TRACKED = COPY.replace("https://dl.new/install.ps1", '\"https://dl.new/install.ps1?utm_source=email&utm_medium=email&utm_campaign=nudge_30\"');
 
 async function world(vars: Record<string, string> = {}): Promise<Service> {
   const service = await createService({ ...VARS, ...vars }, { userEmail: true });
