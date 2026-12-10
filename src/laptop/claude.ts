@@ -182,8 +182,10 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     // Claude Code's documented way to set an unrecognized model's window; without it, it warns
     // "doesn't recognize the model … assumes a context window of …" on every start.
     CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(CLAUDE_CONTEXT_WINDOW),
-    // No telemetry, error reports or update checks to Anthropic; no pre-release request fields.
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    // Deliberately no CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: Claude Code already turns analytics
+    // off on a third-party provider, and that flag is the same switch that disables claude.ai
+    // connectors (Claude Code then warns "connectors are disabled because ANTHROPIC_API_KEY or
+    // another auth source is set" on every session). Leave it out.
     CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
   });
   return { env, removed };
