@@ -33,6 +33,7 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
   ["aider", /aider/i],
   ["opencode", /opencode/i],
   ["claude-code", /claude-cli|claude-code|claude code/i],
+  ["claude", /^claude\//i],
   ["codex", /codex/i],
   ["grok", /grok/i],
   ["goose", /goose/i],
