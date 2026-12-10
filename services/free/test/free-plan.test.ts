@@ -463,6 +463,15 @@ describe("the Free plan: switched on", () => {
     // A malformed campaign never fails the sign-in.
     const junk = await github(service, { id: 8052, login: "junk", email: "junk@example.com" }, "/signin", { campaign: "Not A Tag!" });
     assert.equal(junk.status, 200, await junk.clone().text());
+    // A sign-up with no utm tags still gets a plain first-touch source.
+    const plain = await github(service, { id: 8053, login: "plain", email: "plain@example.com" }, "/signin", { source: "direct" });
+    assert.equal(plain.status, 200, await plain.clone().text());
+    assert.equal(((await plain.json()) as any).created, true);
+    const third = await metrics(service, week, "2026-11-29");
+    assert.ok(third.signupFirst[0].source.some((row: any) => row.source === "direct" && row.people === 1));
+    // A source that isn't a plain tag is simply no source, and never fails the sign-in.
+    const badSource = await github(service, { id: 8054, login: "badsource", email: "badsource@example.com" }, "/signin", { source: "Not A Tag!" });
+    assert.equal(badSource.status, 200, await badSource.clone().text());
   });
 });
 
