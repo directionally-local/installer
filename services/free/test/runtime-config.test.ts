@@ -173,6 +173,8 @@ describe("runtime settings (units)", () => {
       userEmails: true,
       weeklyResetEmail: true,
       onboardingTips: false,
+      onboardingNudge: false,
+      nudgeExperimentStartsAt: 0,
       dlOnly: false,
       allowOtherHarnesses: true,
       otherHarnessShare: 1,

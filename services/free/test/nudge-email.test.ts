@@ -117,8 +117,8 @@ describe("nudge_30: who gets it and when", () => {
     const call = nudgeSent(s)[0]!;
     assert.match(String((call.body.to as string[])[0]), /^nudge1\d+@example\.com$/);
     assert.equal(call.body.subject, "did something get in the way?");
-    assert.equal(call.body.from, "sina <sina@directionallylocal.com>");
-    assert.equal(call.body.reply_to, "contact@directionallylocal.com");
+    assert.equal(call.body.from, "Sina <sina.m@directionallylocal.com>");
+    assert.equal(call.body.reply_to, "sina.m@directionallylocal.com");
     assert.equal((call.headers["idempotency-key"] as string).startsWith("dl-user-email-nudge_30-"), true);
     const text = String(call.body.text);
     assert.ok(text.startsWith(`${TRACKED}\n\n`), text);
@@ -235,17 +235,17 @@ describe("nudge_30: who gets it and when", () => {
     assert.deepEqual(funnelProps(fresh, `a1_assigned:${account}`), { variant: expected });
   });
 
-  it("records a1_skipped with reason activated when the account activates between assignment and send", async () => {
+  it("records a1_skipped with reason activated when the account activates between candidacy and the claim", async () => {
     const s = await world();
     const account = await accountWithVariant(s, "treatment", 2100, NOW);
     const dir = s.directory();
     const db = s.namespaces.DIRECTORY!.instances.get("directory")!.state.db;
-    const original = dir.nudgeCandidates.bind(dir);
-    // The account is a candidate (no first request at query time), then activates before the send.
-    dir.nudgeCandidates = async (input: { from: number; to: number; startsAt: number; adminIds: number[]; includeAdmins: boolean }) => {
-      const rows = await original(input);
+    const original = dir.claimUserEmail.bind(dir);
+    // The account is a candidate (no first request at query time), then activates just before the
+    // claim: the claim's own transaction sees the request and refuses it.
+    dir.claimUserEmail = async (input: Parameters<typeof dir.claimUserEmail>[0]) => {
       db.prepare("UPDATE people SET first_request_at = ? WHERE github_id = ?").run(NOW + 1, account);
-      return rows;
+      return original(input);
     };
 
     await tick(s, NOW + 30 * MIN);

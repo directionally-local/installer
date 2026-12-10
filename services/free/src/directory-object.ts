@@ -2332,19 +2332,24 @@ export class DirectoryObject extends DurableObject {
    * Reserves one email to a person, or undefined when it mustn't go: no such active person, no
    * email, stop pressed, an admin (unless `includeAdmins`), this kind and period already sent or
    * being sent, one already sent or being sent today, or (with `retry` only) a failed attempt
-   * that may be tried once more. Atomic, so two runs can't both claim it.
+   * that may be tried once more. With `noFirstRequest` (experiment A1's nudge), also refuses when
+   * the person has made a first request, re-read here so a request that lands between the
+   * candidate query and the claim can't be nudged. Atomic, so two runs can't both claim it.
    */
-  async claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass }): Promise<UserEmailClaim | undefined> {
+  async claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean }): Promise<UserEmailClaim | undefined> {
     const sql = this.ctx.storage.sql;
     const day = Math.floor(input.now / DAY_MS);
     return this.ctx.storage.transactionSync((): UserEmailClaim | undefined => {
       const person = sql
-        .exec<{ email: string | null; email_stop: number; status: string; admitted_via: string }>(
-          "SELECT email, email_stop, status, admitted_via FROM people WHERE github_id = ?",
+        .exec<{ email: string | null; email_stop: number; status: string; admitted_via: string; first_request_at: number | null }>(
+          "SELECT email, email_stop, status, admitted_via, first_request_at FROM people WHERE github_id = ?",
           input.githubId,
         )
         .toArray()[0];
       if (!person || person.status !== "active" || !person.email || person.email_stop === 1) return undefined;
+      // Experiment A1's nudge: the account must still have no first request, checked in the same
+      // transaction as the claim.
+      if (input.noFirstRequest && person.first_request_at !== null) return undefined;
       if (!input.includeAdmins && (person.admitted_via === "admin" || input.adminIds.includes(input.githubId))) return undefined;
       // The free tier's lifecycle emails don't apply to accounts made on dl.new (paid sign-up);
       // the plan's own emails (welcome_paid, plan_80, plan_reset) are theirs.
@@ -2428,7 +2433,7 @@ export class DirectoryObject extends DurableObject {
   async nudgeCandidates(input: { from: number; to: number; startsAt: number; adminIds: number[]; includeAdmins: boolean }): Promise<Array<{ githubId: number; retry: boolean }>> {
     return this.ctx.storage.sql
       .exec<{ github_id: number; email_status: string | null; admitted_via: string }>(
-        `SELECT p.github_id, p.admitted_via, e.status AS email_status
+        `SELECT p.github_id, p.admitted_via, MAX(e.status) AS email_status
            FROM people p
            LEFT JOIN user_emails e ON e.github_id = p.github_id AND e.kind = 'nudge_30' AND e.period = ''
           WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
@@ -2438,6 +2443,7 @@ export class DirectoryObject extends DurableObject {
             AND p.first_request_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
             AND (e.status IS NULL OR (e.status = 'failed' AND e.attempts < 2))
+          GROUP BY p.github_id
           ORDER BY p.github_id`,
         PAID_ACCOUNT_BASE,
         input.from,

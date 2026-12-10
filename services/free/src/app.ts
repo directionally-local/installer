@@ -2043,14 +2043,16 @@ async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, no
 }
 
 /**
- * Experiment A1: the +30 minute "no first request" nudge email (nudge_30, user-emails.ts), a
+ * Experiment A1: the +30 minute "no first request" nudge, nudge_30 (user-emails.ts), a
  * 50/50 account holdout. Every 10-minute tick, dl.new accounts made 30 to 40 minutes ago with no
  * first request (nudgeCandidates; admins and internal service accounts are left out, so they never
  * enter the experiment) are assigned an arm from their account number (nudge.ts) and
- * the assignment is recorded as a1_assigned. The treatment re-reads first_request_at just before
- * claiming (a1_skipped, reason "activated", when it is now set), then sends through
- * deliverUserEmail and records a1_sent only when the provider accepted it; the control gets no
- * email and no user_emails row. Needs `userEmails` and `onboardingNudge` on, and
+ * the assignment is recorded as a1_assigned. The treatment's claim re-reads first_request_at
+ * inside its transaction (noFirstRequest), so a request that lands between the candidate query
+ * and the claim is never nudged; when the claim is refused and the account has now activated,
+ * a1_skipped records reason "activated". It sends through deliverUserEmail and records a1_sent
+ * only when the provider accepted it; the control gets no email and no user_emails row. Needs
+ * `userEmails` and `onboardingNudge` on, and
  * nudgeExperimentStartsAt > 0. Never throws for one bad account.
  */
 async function scheduledNudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
@@ -2071,11 +2073,8 @@ async function scheduledNudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, n
       const variant = await nudgeVariant(candidate.githubId);
       await store.funnelEvent({ id: `a1_assigned:${candidate.githubId}`, at: now, event: "a1_assigned", account: candidate.githubId, props: { variant } });
       if (variant === "control") continue;
-      // Treatment: the account may have activated since the candidate query.
-      if ((await store.firstRequestAt(candidate.githubId)) !== null) {
-        await store.funnelEvent({ id: `a1_skipped:${candidate.githubId}`, at: now, event: "a1_skipped", account: candidate.githubId, props: { variant: "treatment", reason: "activated" } });
-        continue;
-      }
+      // Treatment: the claim re-reads first_request_at in its own transaction, so a request that
+      // lands between the candidate query and the claim is never nudged.
       const outcome = await deliverUserEmail({
         store: store as unknown as UserEmailStore,
         routes,
@@ -2087,9 +2086,15 @@ async function scheduledNudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, n
         period: "",
         now,
         ...(candidate.retry ? { retry: true } : {}),
+        noFirstRequest: true,
       });
       outcomes.push(outcome);
       if (outcome === "sent") await store.funnelEvent({ id: `a1_sent:${candidate.githubId}`, at: now, event: "a1_sent", account: candidate.githubId, props: { variant: "treatment" } });
+      // A refused claim is either the account having activated (record it) or an existing rule
+      // (admin, stop, budget, one a day): nothing more is logged for those.
+      else if (outcome === "skipped" && (await store.firstRequestAt(candidate.githubId)) !== null) {
+        await store.funnelEvent({ id: `a1_skipped:${candidate.githubId}`, at: now, event: "a1_skipped", account: candidate.githubId, props: { variant: "treatment", reason: "activated" } });
+      }
       if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
     } catch (error) {
       console.error("user emails (nudge_30): candidate failed", error instanceof Error ? error.name : "error");
