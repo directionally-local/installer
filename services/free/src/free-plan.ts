@@ -176,9 +176,16 @@ export function referralRewardCounted(config: Pick<FreePlanSettingsConfig, "refe
   return countedLimit(config.referralRewardRealTokens, config.cachedTokenWeight);
 }
 
-/** The line a Free limit message adds: "invite a friend: <link>. you both get 100M tokens." */
-export function referralInviteLine(link: string, realTokens: number): string {
-  return `invite a friend: ${link}. you both get ${exact(realTokens)} tokens.`;
+/** A referral reward's expiry, in days (ENG-99): both sides' tokens are granted for this long. */
+export const REFERRAL_REWARD_DAYS = 30;
+
+/**
+ * The invite line: "invite a friend: <link>. you both get 100M tokens." With `days`, the reward's
+ * expiry is named too: "… you both get 100M tokens, valid for 30 days." (ENG-479's CLI and /usage
+ * lines say it; the Free limit message keeps the shorter form.)
+ */
+export function referralInviteLine(link: string, realTokens: number, days?: number): string {
+  return `invite a friend: ${link}. you both get ${exact(realTokens)} tokens${days === undefined ? "" : `, valid for ${days} days`}.`;
 }
 
 /** Counted tokens used as real tokens at the plan mix, scaled to the week's real cap. */

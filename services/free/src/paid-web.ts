@@ -60,7 +60,7 @@ import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from ".
 import { normalizeUserCode } from "./codes.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { DEEPSEEK_MODEL } from "./models.js";
-import { capacityFull, freePlanOffer, freePlanOn, freePlanView, referralInviteLine, referralRewardOn } from "./free-plan.js";
+import { capacityFull, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, checkoutPromo, createPlanCheckout, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
@@ -1251,7 +1251,7 @@ export async function accountView(c: Ctx, accountNumber: number) {
   // ENG-479: the /usage page's invite line, for any account with a code while the reward is on.
   const referralCode = await directory(c).referralCode(accountNumber);
   const referralUrl = referralCode && referralRewardOn(gate.config) ? referralLink(gate.config.referralLinkBase, referralCode) : null;
-  const referralLine = referralUrl ? { link: referralUrl, line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens) } : null;
+  const referralLine = referralUrl ? { link: referralUrl, line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS) } : null;
   const trial = trialView(bars.state.trial, gate.config, c.now());
   const current = planView(billing, gate.config);
   const tier = current && current.status !== "canceled" ? billing.tier : null;

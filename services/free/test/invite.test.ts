@@ -71,8 +71,10 @@ describe("ENG-479: the invite line at the end of a session", () => {
     const body = (await response.json()) as { show: boolean; line?: string; link?: string };
     assert.equal(body.show, true);
     assert.match(body.line!, /https:\/\/dl\.new\/r\//);
-    assert.equal(body.line, referralInviteLine(body.link!, REWARD));
+    assert.equal(body.line, referralInviteLine(body.link!, REWARD, 30));
     assert.match(body.line!, /100M tokens/);
+    // ENG-479's line names the reward's expiry; the amount and expiry both come from config/code.
+    assert.match(body.line!, /valid for 30 days/);
     assert.equal(body.link, "https://dl.new/r/invitee");
   });
 
