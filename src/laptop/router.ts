@@ -189,6 +189,12 @@ export interface RouterDeps {
   /** The model ids the key may use (its GET /v1/models), for the by-hand steps; DeepSeek only when not given or unreadable. Never throws. */
   models?: (key: DlKey) => Promise<readonly string[]>;
   /**
+   * Experiment R1's one line before the agent starts (week-status.ts), for treatment accounts
+   * only: "~240M DeepSeek tokens left this week · resets Mon 00:00 UTC". Never throws; a failure
+   * prints nothing and never blocks the launch.
+   */
+  weekStatus?: (key: DlKey) => Promise<string | undefined>;
+  /**
    * The first run's setup check (selftest.ts), after the sign-in and before anything else: the key,
    * a model, one token and a temp file, one line each. It prints its own lines; `ok: false` stops
    * dl (1) before any agent opens. Run once per computer (agents.json selfTestDone), never for
@@ -214,6 +220,12 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
   const before = await readAgentHistory(deps.historyPath);
   const key = await deps.signIn();
   if (!key) return 1;
+  // Experiment R1 (ENG-478): one line for treatment accounts, before anything else. Silent on
+  // failure, and never waited on past its own timeout.
+  if (deps.weekStatus) {
+    const line = await deps.weekStatus(key).catch(() => undefined);
+    if (line) io.out(`  ${c.dim(line)}\n`);
+  }
   // The first run here proves the setup before any agent opens (ENG-166): the key, a model, one
   // token and a temp file. A failure names the step and its fix and stops dl; a pass is marked, so
   // later runs go straight to the picker.

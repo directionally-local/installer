@@ -1,5 +1,6 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, type CopyMethodCounts, type FunnelEventInput } from "./funnel-events.js";
+import { r1Arm } from "./experiments.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, saveAgentPick, type AgentPick, type AgentsReport } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
 import { SLACK_FEEDBACK_SCHEMA, takeSlackPost as takeSlackPostRow } from "./slack-feedback.js";
@@ -4186,6 +4187,19 @@ export class DirectoryObject extends DurableObject {
     return recordFunnelEvent(this.ctx.storage.sql, input);
   }
 
+  /**
+   * One funnel row per event and account, ever (ENG-478): writes only when no row for that event
+   * and account exists yet. For a step that is a fact about the person, not a count of actions.
+   */
+  async funnelEventOnce(input: FunnelEventInput): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    if (input.account !== undefined) {
+      const seen = sql.exec("SELECT 1 FROM funnel_events WHERE event = ? AND account = ? LIMIT 1", input.event, input.account).toArray().length > 0;
+      if (seen) return false;
+    }
+    return recordFunnelEvent(sql, input);
+  }
+
   /** GET /admin/funnel: per-event counts and the accounts created in the window. */
   async funnelReport(since: number, until: number): Promise<ReturnType<typeof readFunnelReport>> {
     return readFunnelReport(this.ctx.storage.sql, { since, until });
@@ -6407,6 +6421,16 @@ export class DirectoryObject extends DurableObject {
           costUsd: round(row.cost),
           requests: row.requests,
         }));
+    // ENG-478: each per-person row carries the account's R1 arm, so week-1 activity can be split
+    // by arm. Null for admins and internal service accounts (never in the experiment).
+    const topTokens = byPerson("tokens", top);
+    const topCost = byPerson("cost", top);
+    const cacheRows = byPerson("tokens", 1000);
+    const armIds = [...new Set([...topTokens, ...topCost, ...cacheRows].map((row) => row.githubId))];
+    const internalIds = new Set(internalAmong(sql, armIds));
+    const withArm = <T extends { githubId: number; isAdmin: boolean }>(rows: T[]) =>
+      Promise.all(rows.map(async (row) => ({ ...row, arm: await r1Arm(row.githubId, { isAdmin: row.isAdmin, internal: internalIds.has(row.githubId) }) })));
+    const [topTokensArms, topCostArms, cacheArms] = await Promise.all([withArm(topTokens), withArm(topCost), withArm(cacheRows)]);
     const totals = sql
       .exec<{ requests: number; tokens_in: number | null; cached: number | null; tokens_out: number | null; cost: number | null; admin_cost: number | null }>(
         `SELECT COALESCE(SUM(requests), 0) AS requests, SUM(prompt_tokens) AS tokens_in, SUM(cached_tokens) AS cached, SUM(completion_tokens) AS tokens_out,
@@ -6468,10 +6492,11 @@ export class DirectoryObject extends DurableObject {
       },
       funnel,
       funnelNotBlocked,
-      top: { byTokens: byPerson("tokens", top), byCost: byPerson("cost", top) },
+      top: { byTokens: topTokensArms, byCost: topCostArms },
       // ENG-350: keep the real-token total, the request count and the admin flag. The stats
       // feed needs them to report the same figures /admin/people shows and to leave admins out.
-      cacheByPerson: byPerson("tokens", 1000).map(({ githubId, login, isAdmin, tokens, tokensIn, tokensCached, cachedShare, costUsd, requests }) => ({
+      // ENG-478: and the R1 arm, so week-1 active can be split by arm.
+      cacheByPerson: cacheArms.map(({ githubId, login, isAdmin, tokens, tokensIn, tokensCached, cachedShare, costUsd, requests, arm }) => ({
         githubId,
         login,
         isAdmin,
@@ -6481,6 +6506,7 @@ export class DirectoryObject extends DurableObject {
         cachedShare,
         costUsd,
         requests,
+        arm,
       })),
       // The Directory's own storage: size, big tables' rows, and the raw log's retention.
       storage: this.#storage(input.rawLogKeepDays),

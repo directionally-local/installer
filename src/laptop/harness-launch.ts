@@ -118,6 +118,12 @@ export interface LaunchDeps {
   stdoutIsTerminal?: boolean;
   /** The folder the agent starts in (its project settings); process.cwd() unless replaced. */
   cwd?: string;
+  /**
+   * Experiment R1's one line before the agent starts (week-status.ts), for treatment accounts
+   * only. Printed to stderr, so `dl claude -p` keeps stdout clean. Never throws; a failure
+   * prints nothing and never blocks the launch.
+   */
+  weekStatus?: (key: DlKey) => Promise<string | undefined>;
 }
 
 /** How long dl waits, once the agent has exited, for the rest of its piped stdout (a process it left behind may hold it). */
@@ -247,6 +253,12 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   }
   const origin = dlKey ? dlKey.baseUrl : (token as Extract<FreeTierToken, { ok: true }>).origin;
 
+  // Experiment R1 (ENG-478): one line for treatment accounts, on stderr so a script's stdout is
+  // only the agent's answer. Read now, alongside the agent's own setup (prepare), so it costs the
+  // launch nothing; printed below once prepare has succeeded, before the agent starts. Silent on
+  // failure, and never waited on past its own timeout.
+  const weekLine = deps.weekStatus && dlKey ? deps.weekStatus(dlKey).catch(() => undefined) : undefined;
+
   // dl's own key names its plan in every picker, read fresh from /v1/me so an upgrade is followed;
   // the saved plan is the fallback, and an older Autopilot free tier sign-in is Free. Asked for only
   // by the agents that label models (prepare calls it next to its model fetch), at most once.
@@ -283,6 +295,12 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
     io.err(`  ${prepared.error}\n`);
     await cleanup(revokeAll());
     return 1;
+  }
+  // The R1 line, now that the setup is known to have succeeded and before the agent starts: the
+  // read began above, so its own timeout has usually passed already.
+  if (weekLine) {
+    const line = await weekLine;
+    if (line) io.err(`  ${palette(!env.NO_COLOR && env.TERM !== "dumb").dim(line)}\n`);
   }
 
   const started = now();

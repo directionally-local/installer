@@ -42,6 +42,7 @@ import { AUTOPILOT_ID, detectAgents, type DetectedAgent } from "./laptop/agent-c
 import { ensureAutopilot } from "./laptop/autopilot-install.js";
 import { browserSignIn, dlKeyOrSignIn, forgetDlKey, maskKey, planName, readDlKey, reportAgentRequest, type AgentRequest, type DlKey } from "./laptop/dl-key.js";
 import { firstTokens } from "./laptop/onboarding.js";
+import { weekStatus } from "./laptop/week-status.js";
 import { runSelfTest } from "./laptop/selftest.js";
 import { plainStartLines, startLines, startLinesText } from "./laptop/start-lines.js";
 import { notePick, sendAgentPick, type AgentPickReport } from "./laptop/agent-pick.js";
@@ -66,6 +67,13 @@ import { previewCommand, previewsCommand } from "./preview.js";
 import { needs, parseAccessMode, parseProvidedAnswers, up } from "./up.js";
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * The launch deps every agent command gets from dl: experiment R1's one line (week-status.ts),
+ * printed to stderr before the agent starts. The router prints its own, so its launches don't
+ * get this (no double line).
+ */
+const launchDeps = { weekStatus: (key: DlKey) => weekStatus(key) };
 
 const HELP = () => `Directionally Local: dl gives your coding agent open models (DeepSeek, Kimi) on one
 flat plan. It finds the coding agents on this computer and opens the one you pick on your plan.
@@ -378,21 +386,21 @@ export async function main(
     // Only once signed in, as the router asks it after the sign-in: a first dl claude signs in
     // and opens Claude Code; the question comes on a later one.
     if (!options.claude) await offerClaudeCodeLimitNote(io, options).catch(() => undefined);
-    return await (options.claude ?? claudeCommand)(argv.slice(1), io);
+    return await (options.claude ?? ((args, commandIO) => claudeCommand(args, commandIO, launchDeps)))(argv.slice(1), io);
   }
   // `dl opencode ARGS`: the same for OpenCode.
-  if (argv[0] === "opencode") return (await used("opencode"), await (options.opencode ?? opencodeCommand)(argv.slice(1), io));
+  if (argv[0] === "opencode") return (await used("opencode"), await (options.opencode ?? ((args, commandIO) => opencodeCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
   // `dl pi ARGS`: the same for Pi.
-  if (argv[0] === "pi") return (await used("pi"), await (options.pi ?? piCommand)(argv.slice(1), io));
+  if (argv[0] === "pi") return (await used("pi"), await (options.pi ?? ((args, commandIO) => piCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
   // `dl codex ARGS`: the same for Codex CLI.
-  if (argv[0] === "codex") return (await used("codex"), await (options.codex ?? codexCommand)(argv.slice(1), io));
+  if (argv[0] === "codex") return (await used("codex"), await (options.codex ?? ((args, commandIO) => codexCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
   // `dl grok ARGS`: the same for Grok Build.
-  if (argv[0] === "grok") return (await used("grok"), await (options.grok ?? grokCommand)(argv.slice(1), io));
+  if (argv[0] === "grok") return (await used("grok"), await (options.grok ?? ((args, commandIO) => grokCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
   // `dl autopilot ARGS`: dl's own agent, downloaded the first time; ARGS go to autopilot.
   if (argv[0] === "autopilot") {
     await used(AUTOPILOT_ID);
     const color = (options.terminal ?? process.stdout.isTTY === true) && !process.env.NO_COLOR && process.env.TERM !== "dumb";
-    return await autopilotOnKey({ cwd: process.cwd(), ...(argv.length > 1 ? { args: argv.slice(1) } : {}), forceAutopilot: true, ...options.session }, { out: io.out, err: io.err, color });
+    return await autopilotOnKey({ cwd: process.cwd(), ...(argv.length > 1 ? { args: argv.slice(1) } : {}), forceAutopilot: true, ...options.session }, { out: io.out, err: io.err, color }, { weekStatus });
   }
   // `dl agents`: how to start each coding agent found here on dl (`dl claude`, …); --plain is
   // for the install script, which ends with these lines instead of starting dl.
@@ -565,7 +573,7 @@ export async function main(
         io.err("  dl --from-claude-code needs a terminal.\n");
         return 2;
       }
-      return await autopilotOnKey({ ...sessionInput(values, ["--from-claude-code", ...passthrough], { continue: false }), forceAutopilot: true }, laptopIO);
+      return await autopilotOnKey({ ...sessionInput(values, ["--from-claude-code", ...passthrough], { continue: false }), forceAutopilot: true }, laptopIO, { weekStatus });
     }
     switch (command) {
       case "agent": {
@@ -660,7 +668,7 @@ export async function main(
               }
               // The GPU first run, as before; one line on where the agent picker is once it's done.
               if (gpu === "first-run") io.err(`  ${colors.dim(GPU_FIRST_RUN_HINT)}\n`);
-              return await autopilotOnKey(input, laptopIO);
+              return await autopilotOnKey(input, laptopIO, { weekStatus });
             }
           }
           // A laptop connected to places gets its own overview (`dl status` shows it from anywhere);
@@ -1170,6 +1178,7 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
     // The scan's beat only at a terminal with colour; tests and pipes get it all at once.
     ...(io.color === true ? { sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) } : {}),
     firstTokens: options.firstTokens ?? ((key) => firstTokens(key)),
+    weekStatus: (key) => weekStatus(key),
     // The first run's setup check: with the agents found replaced (tests), nothing goes out.
     selfTest: options.selfTest ?? (options.detectAgents ? () => Promise.resolve({ ok: true }) : (key) => runSelfTest(key, { color: io.color === true })),
     models: options.agentModels ?? (async (key) => (await freeTierModels((url, init) => fetch(url, init), key.baseUrl, key.key)).map((model) => model.id)),
@@ -1200,6 +1209,8 @@ export interface AutopilotOnKeyDeps {
   provider?: (file: string) => Promise<string | undefined>;
   start?: typeof startHere;
   withKey?: typeof withAutopilotKey;
+  /** Experiment R1's one line (week-status.ts), printed to stderr before the agent starts. */
+  weekStatus?: (key: DlKey) => Promise<string | undefined>;
 }
 
 /**
@@ -1215,6 +1226,12 @@ export async function autopilotOnKey(
   deps: AutopilotOnKeyDeps = {},
 ): Promise<number> {
   const key = await (deps.readKey ?? (() => readDlKey()))().catch(() => undefined);
+  // Experiment R1 (ENG-478): one line for treatment accounts, on stderr so a script's stdout is
+  // only the agent's answer. Silent on failure, and never waited on past its own timeout.
+  if (key && deps.weekStatus) {
+    const line = await deps.weekStatus(key).catch(() => undefined);
+    if (line) io.err(`  ${line}\n`);
+  }
   const start = () => (deps.start ?? startHere)({ ...(input.autopilot ? {} : { autopilot: () => ensureAutopilot(io) }), ...input }, io);
   if (!key) return await start();
   Object.assign(process.env, autopilotKeyEnv(key, await (deps.provider ?? autopilotProvider)(autopilotConfigFile())));

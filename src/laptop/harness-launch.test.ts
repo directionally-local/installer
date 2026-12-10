@@ -25,6 +25,92 @@ const SPEC: HarnessLaunch = {
 
 const DL_KEY = { key: "dl_sk_test", baseUrl: "https://api.example", anthropicBaseUrl: "https://api.example/anthropic", savedAt: "" };
 
+/** Runs the shared flow on a fake agent, recording stdout and stderr. */
+async function run(weekStatus: ((key: typeof DL_KEY) => Promise<string | undefined>) | undefined, args: string[] = []) {
+  let out = "";
+  let err = "";
+  const code = await launchHarness(SPEC, args, { out: (text) => { out += text; }, err: (text) => { err += text; } }, {
+    env: { PATH: "/x" },
+    platform: "linux",
+    find: async () => "/bin/stub",
+    dlKey: async () => DL_KEY,
+    spawn: () => fakeChild(0),
+    onSignal: () => () => {},
+    setInterval: () => ({ unref: () => {} }),
+    clearInterval: () => {},
+    terminal: false,
+    stdoutIsTerminal: false,
+    ...(weekStatus ? { weekStatus } : {}),
+  });
+  return { code, out, err };
+}
+
+describe("launchHarness: experiment R1's line (ENG-478)", () => {
+  const LINE = "~240M DeepSeek tokens left this week · resets Mon 00:00 UTC";
+
+  it("prints the line to stderr, never stdout", async () => {
+    const { code, out, err } = await run(async () => LINE);
+    assert.equal(code, 0);
+    assert.match(err, /~240M DeepSeek tokens left this week · resets Mon 00:00 UTC/);
+    assert.doesNotMatch(out, /DeepSeek tokens left/, "stdout stays clean for dl claude -p");
+  });
+
+  it("prints nothing for control", async () => {
+    const { code, out, err } = await run(async () => undefined);
+    assert.equal(code, 0);
+    assert.doesNotMatch(err, /DeepSeek tokens left/);
+    assert.doesNotMatch(out, /DeepSeek tokens left/);
+  });
+
+  it("a weekStatus that throws still launches the agent and keeps the exit code", async () => {
+    const { code, out, err } = await run(async () => {
+      throw new Error("boom");
+    });
+    assert.equal(code, 0);
+    assert.doesNotMatch(err, /DeepSeek tokens left/);
+    assert.doesNotMatch(out, /DeepSeek tokens left/);
+  });
+
+  it("reads the week alongside the agent's setup, never before it, and prints before the agent starts", async () => {
+    // A read that takes a tick: if the launch waited on it first, prepare would run after it.
+    // Concurrent with prepare, prepare runs first and the line is still printed before spawn.
+    const seen: string[] = [];
+    let err = "";
+    let errAtSpawn = "";
+    const spec: HarnessLaunch = {
+      ...SPEC,
+      prepare: async () => {
+        seen.push("prepare");
+        return { env: { PATH: "/x" }, args: ["--flag"], removed: [] };
+      },
+    };
+    const code = await launchHarness(spec, [], { out: () => {}, err: (text) => { err += text; } }, {
+      env: { PATH: "/x" },
+      platform: "linux",
+      find: async () => "/bin/stub",
+      dlKey: async () => DL_KEY,
+      weekStatus: async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        seen.push("week");
+        return LINE;
+      },
+      spawn: () => {
+        seen.push("spawn");
+        errAtSpawn = err;
+        return fakeChild(0);
+      },
+      onSignal: () => () => {},
+      setInterval: () => ({ unref: () => {} }),
+      clearInterval: () => {},
+      terminal: false,
+      stdoutIsTerminal: false,
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(seen, ["prepare", "week", "spawn"], "the read overlaps prepare and the agent starts last");
+    assert.match(errAtSpawn, /~240M DeepSeek tokens left this week/, "the line is printed before the agent starts");
+  });
+});
+
 describe("launchHarness on win32", () => {
   it("runs a .cmd shim through cmd.exe and registers only SIGINT", async () => {
     const calls: Array<{ command: string; args: string[]; options: { windowsVerbatimArguments?: boolean } }> = [];

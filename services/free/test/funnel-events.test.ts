@@ -163,6 +163,8 @@ describe("funnel-events: the rows", () => {
       refunded: null,
       free_refused: null,
       selftest: null, // a branch event (ENG-166): its own count is what's read
+      r1_assigned: null, // a branch event (ENG-478): its own count is what's read
+      r1_shown: null, // a branch event (ENG-478): its own count is what's read
     });
   });
 });

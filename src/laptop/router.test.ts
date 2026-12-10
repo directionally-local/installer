@@ -32,7 +32,7 @@ class Recording implements Prompter {
   }
 }
 
-async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"]; claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"]; selfTest?: RouterDeps["selfTest"] } = {}) {
+async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"]; claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"]; selfTest?: RouterDeps["selfTest"]; weekStatus?: RouterDeps["weekStatus"] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "dl-router-"));
   let out = "";
   const launched: Array<[string, string[]]> = [];
@@ -57,6 +57,7 @@ async function world(found: DetectedAgent[], answers: Record<string, string>, op
     ...(options.firstTokens ? { firstTokens: options.firstTokens } : {}),
     ...(options.claudeCodeLimitNote ? { claudeCodeLimitNote: options.claudeCodeLimitNote } : {}),
     ...(options.selfTest ? { selfTest: options.selfTest } : {}),
+    ...(options.weekStatus ? { weekStatus: options.weekStatus } : {}),
   };
   return { deps, prompter, launched, autopilot, reports, picks, text: () => out, path: deps.historyPath! };
 }
@@ -462,5 +463,42 @@ describe("bare dl: the first run's setup check (ENG-166)", () => {
     assert.equal(await routerHome(signedOut.deps), 1);
     const bare = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code" });
     assert.equal(await routerHome(bare.deps), 0);
+  });
+});
+
+describe("bare dl: experiment R1's line (ENG-478)", () => {
+  const LINE = "~240M DeepSeek tokens left this week · resets Mon 00:00 UTC";
+
+  it("prints once, after the sign-in and before the agent, for treatment", async () => {
+    let asked = 0;
+    let atLaunch = "";
+    const w = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code" }, {
+      weekStatus: async (key) => (asked++, assert.equal(key.key, KEY.key), LINE),
+    });
+    const launch = w.deps.launch;
+    w.deps.launch = async (command, args) => ((atLaunch = w.text()), launch(command, args));
+    assert.equal(await routerHome(w.deps), 0);
+    assert.equal(asked, 1);
+    assert.match(atLaunch, /~240M DeepSeek tokens left this week · resets Mon 00:00 UTC/, "printed before the agent starts");
+    assert.deepEqual(w.launched, [["claude", []]]);
+  });
+
+  it("prints nothing for control", async () => {
+    const w = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code" }, { weekStatus: async () => undefined });
+    assert.equal(await routerHome(w.deps), 0);
+    assert.doesNotMatch(w.text(), /DeepSeek tokens left/);
+    assert.deepEqual(w.launched, [["claude", []]]);
+  });
+
+  it("a weekStatus that throws still launches the agent and keeps the exit code", async () => {
+    const w = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code" }, {
+      launchCode: 7,
+      weekStatus: async () => {
+        throw new Error("boom");
+      },
+    });
+    assert.equal(await routerHome(w.deps), 7);
+    assert.deepEqual(w.launched, [["claude", []]]);
+    assert.doesNotMatch(w.text(), /DeepSeek tokens left/);
   });
 });
