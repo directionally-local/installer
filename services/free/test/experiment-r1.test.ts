@@ -1,10 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createService, type Service } from "./harness.js";
+import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 import { r1Arm } from "../src/experiments.js";
 import { readFreeConfig } from "../src/config.js";
-import { countedLimit, planLimits } from "../src/plans.js";
+import { BUDGET_UNITS, countedFactor, countedLimit, planBudgetRealTokens, planLimits } from "../src/plans.js";
+import { realShare } from "../src/trials.js";
 
 /**
  * Experiment R1 (ENG-478): a deterministic 50/50 split with no storage, admins and internal
@@ -13,8 +14,17 @@ import { countedLimit, planLimits } from "../src/plans.js";
 
 type Db = { prepare(sql: string): { all(...args: unknown[]): Array<Record<string, unknown>>; get(...args: unknown[]): Record<string, unknown> | undefined } };
 const directoryDb = (service: Service): Db => (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: Db } }).state.db;
+const accountDb = (service: Service, githubId = 100): Db => {
+  service.account(githubId);
+  return (service.namespaces.ACCOUNT!.instances.get(`gh:${githubId}`) as { state: { db: Db } }).state.db;
+};
+/** This week's shared-budget draws, as budget-requested-rate.test.ts reads them. */
+function budgetRows(service: Service, githubId = 100): Array<{ model: string; units: number }> {
+  return accountDb(service, githubId).prepare("SELECT model, units FROM budget_usage ORDER BY model").all() as Array<{ model: string; units: number }>;
+}
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
+const HY4 = "tencent/hy4-flash";
 const DAY = 86_400_000;
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
 const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, ...vars });
@@ -35,7 +45,7 @@ async function buyPack(service: Service, sessionId: string, githubId = 100): Pro
   await service.account(githubId).buyPack({ sessionId, tokens: counted, createdAt: service.clock.now, expiresAt: service.clock.now + 90 * DAY });
 }
 
-async function me(service: Service, token: string, query = "?week=1"): Promise<any> {
+async function me(service: Service, token: string, query = "?week=1&r1=1"): Promise<any> {
   const response = await service.request("GET", `/v1/me${query}`, { token });
   assert.equal(response.status, 200, await response.clone().text());
   return response.json();
@@ -117,6 +127,19 @@ describe("/v1/me?week=1: the arm and its funnel rows", () => {
     assert.equal(funnelRows(service, "r1_assigned", control).length, 1, "control is still assigned");
   });
 
+  it("does not assign an old client that asks only for ?week=1", async () => {
+    // Old dl versions ask for ?week=1 for their first-tokens line but never show the R1 line.
+    // Assigning them would dilute the experiment, so only a client that sends its marker is in it.
+    const service = await world();
+    const { treatment } = await idsByArm();
+    const token = (await service.signIn({ id: treatment, login: `old-${treatment}` })).access_token;
+    const body = await me(service, token, "?week=1");
+    assert.equal("r1" in body, false, "no arm without the marker");
+    assert.equal("week" in body, true, "the week is still returned");
+    assert.equal(funnelRows(service, "r1_assigned", treatment).length, 0);
+    assert.equal(funnelRows(service, "r1_shown", treatment).length, 0);
+  });
+
   it("gives admins and internal accounts a null arm and no rows", async () => {
     const service = await world();
     const adminToken = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
@@ -192,5 +215,88 @@ describe("/v1/me?week=1: real-token balances (ENG-478)", () => {
     assert.ok(week, "a free account has a week");
     assert.equal(week.packLeftAtMix, 0);
     assert.equal(week.kimiLeftAtMix, null);
+  });
+
+  it("reports no week while the Free plan is paused", async () => {
+    // Paused (FREE_PLAN off): requests are refused, so there is no week to claim. The line must
+    // print nothing rather than the plan's full 10M (ENG-478).
+    const service = await world({ FREE_PLAN: "off" });
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    await service.account(100).startFreePlan(service.clock.now);
+    const body = await me(service, token);
+    assert.equal(body.week, null);
+  });
+
+  it("reports a live no-card trial's own meter, not the Free plan's week", async () => {
+    const service = await world({ FREE_PLAN: "on", DL_ONLY: "false" });
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    // The Free plan is on too, so the trial must win: its meter is what is enforced.
+    await service.account(100).startFreePlan(service.clock.now);
+    const realLimit = 10_000_000;
+    const limit = countedLimit(realLimit, config().cachedTokenWeight);
+    await service.account(100).startTrial({ kind: "nocard", limit, realLimit, startedAt: service.clock.now, endsAt: null });
+    service.setLuminal(() => completion(luminalUsage(30_000, 0)));
+    const spent = await service.request("POST", "/v1/chat/completions", { token, ip: "10.4.0.1", body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } });
+    assert.equal(spent.status, 200, await spent.clone().text());
+    const trial = await service.account(100).trial(service.clock.now);
+    assert.ok(trial, "the trial is live");
+    const usedReal = realShare(trial.counted, trial.limit, trial.realLimit);
+    assert.ok(usedReal > 0, "the request used some of the trial");
+    const week = (await me(service, token)).week;
+    assert.equal(week.trial, true);
+    assert.equal(week.tokensPerWeek, realLimit);
+    assert.equal(week.usedAtMix, usedReal);
+    assert.equal(week.leftAtMix, realLimit - usedReal);
+    assert.equal(week.resetsAt, undefined, "a trial has no weekly reset");
+    assert.equal(week.kimiLeftAtMix, null);
+  });
+
+  it("reports a card trial's 20M meter, not the plan's week, with no Kimi before the plan starts", async () => {
+    const service = await world({ PAID_PLANS: "true" });
+    // A Plus subscription still trialing, its card trial recorded as trials.ts does at Checkout.
+    await service.account(100).applySubscription({ subscriptionId: "sub_card", state: "active", periodEnd: service.clock.now + 30 * DAY, eventAt: 1, trial: { trialing: true, trialEnd: service.clock.now + 30 * DAY } });
+    assert.equal(await service.account(100).setPlanTier("plus"), true);
+    const realLimit = 20_000_000;
+    const limit = countedLimit(realLimit, config().cachedTokenWeight);
+    await service.account(100).startTrial({ kind: "card", limit, realLimit, startedAt: service.clock.now, endsAt: service.clock.now + 30 * DAY, plan: "plus", subscriptionId: "sub_card" });
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const week = (await me(service, token)).week;
+    // The plan's 300M week and its Kimi row must not show while the trial's 20M is what is enforced.
+    assert.equal(week.trial, true);
+    assert.equal(week.tokensPerWeek, realLimit);
+    assert.equal(week.leftAtMix, realLimit);
+    assert.equal(week.kimiLeftAtMix, null);
+    assert.equal(week.resetsAt, undefined);
+  });
+
+  it("reports no use on an untouched Starter, whose 62M cap sits under its 66.7M budget", async () => {
+    // tokensPerWeek is the smaller of the plan's budget and DeepSeek's own row: reporting the
+    // 66.7M budget would claim 4.7M used on an account that has spent nothing.
+    const service = await world({ PAID_PLANS: "true" });
+    await subscribe(service, "starter");
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const week = (await me(service, token)).week;
+    const deepseek = planLimits("starter", config()).find((limit) => limit.model === MODEL)!;
+    assert.equal(week.tokensPerWeek, deepseek.realTokens);
+    assert.equal(week.usedAtMix, 0);
+    assert.equal(week.leftAtMix, deepseek.realTokens);
+  });
+
+  it("reduces DeepSeek's leftAtMix when Hy4 draws the shared budget", async () => {
+    const service = await world({ PAID_PLANS: "true", DL_ONLY: "false", DEEPINFRA_API_KEY: "d", DEEPINFRA_STATUS: "on" });
+    await subscribe(service, "plus");
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const before = (await me(service, token)).week;
+    assert.equal(before.tokensPerWeek, planBudgetRealTokens("plus", config()));
+    service.setDeepInfra(() => completion(luminalUsage(30_000, 0)));
+    const spent = await service.request("POST", "/v1/chat/completions", { token, ip: "10.4.1.1", body: { model: HY4, messages: [{ role: "user", content: "hello" }] } });
+    assert.equal(spent.status, 200, await spent.clone().text());
+    const drawn = budgetRows(service).find((row) => row.model === HY4)?.units;
+    assert.ok(drawn !== undefined && drawn > 0, "the Hy4 request drew the shared budget");
+    const after = (await me(service, token)).week;
+    // Hy4 draws 2/3 of a DeepSeek unit per counted token, so the DeepSeek-equivalent left drops
+    // by the draw at the plan mix, even though the DeepSeek meter itself never moved.
+    const drop = Math.round(drawn / BUDGET_UNITS / countedFactor(config().cachedTokenWeight));
+    assert.equal(before.leftAtMix - after.leftAtMix, drop);
   });
 });

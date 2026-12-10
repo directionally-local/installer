@@ -6,6 +6,10 @@ import type { DlKey } from "./dl-key.js";
  * real tokens at the plan mix (the same unit as dl.new/pricing), never counted tokens. Control
  * accounts, admins and internal accounts see nothing; a failed read prints nothing and never
  * delays the agent by more than the 1.5 s timeout.
+ *
+ * The first request carries `r1=1` because only a client that can render the line may be
+ * assigned: old dl versions also ask for `?week=1` for their first-tokens line but never show
+ * this one, and assigning them would dilute the experiment (ENG-478).
  */
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -16,7 +20,7 @@ const RESETS = "resets Mon 00:00 UTC";
 /** The parsed /v1/me body (only the fields this line reads). */
 export interface WeekStatusInput {
   r1?: { arm?: unknown } | null;
-  week?: { leftAtMix?: unknown; uncapped?: unknown; packLeftAtMix?: unknown; kimiLeftAtMix?: unknown } | null;
+  week?: { leftAtMix?: unknown; uncapped?: unknown; packLeftAtMix?: unknown; kimiLeftAtMix?: unknown; trial?: unknown } | null;
 }
 
 /**
@@ -45,6 +49,14 @@ export function formatWeekStatus(input: WeekStatusInput): string | undefined {
   if (input.r1?.arm !== "treatment") return undefined;
   const week = input.week;
   if (!week || typeof week !== "object") return undefined;
+  // A live trial's own meter is what is enforced (ENG-478): its line never mentions the plan's
+  // week, top-up packs or Kimi, and a trial has no weekly reset.
+  if (week.trial === true) {
+    const trialLeft = number(week.leftAtMix);
+    if (trialLeft === undefined) return undefined;
+    if (trialLeft === 0) return "free trial tokens used up";
+    return `~${formatTwoSig(trialLeft)} free trial tokens left · doesn't reset`;
+  }
   // ENG-514/U1: a future week with no DeepSeek cap says so, with no number.
   if (week.uncapped === true) return "no weekly DeepSeek cap during the current test";
   const left = number(week.leftAtMix);
@@ -68,9 +80,11 @@ export interface WeekStatusDeps {
 export const WEEK_STATUS_TIMEOUT_MS = 1_500;
 
 /**
- * GET /v1/me?week=1 on the dl key and the line for it, or undefined: not in the treatment arm,
- * no week, a failed read, a non-200, a timeout or a parse failure. Never throws. After a line is
- * rendered, a fire-and-forget GET with `r1=shown` records the impression; its errors are dropped.
+ * GET /v1/me?week=1&r1=1 on the dl key and the line for it, or undefined: not in the treatment
+ * arm, no week, a failed read, a non-200, a timeout or a parse failure. Never throws. `r1=1` is
+ * the marker that says this client can render the line, so only such clients are assigned
+ * (ENG-478). After a line is rendered, a fire-and-forget GET with `r1=shown` records the
+ * impression; its errors are dropped.
  */
 export async function weekStatus(key: Pick<DlKey, "key" | "baseUrl">, deps: WeekStatusDeps = {}): Promise<string | undefined> {
   try {
@@ -78,7 +92,7 @@ export async function weekStatus(key: Pick<DlKey, "key" | "baseUrl">, deps: Week
     const call = deps.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
     const timeoutMs = deps.timeoutMs ?? WEEK_STATUS_TIMEOUT_MS;
     const headers = { accept: "application/json", authorization: `Bearer ${key.key}` };
-    const response = await call(`${base}/v1/me?week=1`, { headers, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+    const response = await call(`${base}/v1/me?week=1&r1=1`, { headers, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
     if (!response.ok) return undefined;
     const body = (await response.json().catch(() => undefined)) as WeekStatusInput | undefined;
     if (!body) return undefined;

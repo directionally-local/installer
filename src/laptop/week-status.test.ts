@@ -91,6 +91,21 @@ describe("formatWeekStatus: the line", () => {
     }
   });
 
+  it("prints a live trial's own meter, with no reset, packs or Kimi", () => {
+    assert.equal(
+      formatWeekStatus(treatment({ week: { trial: true, leftAtMix: 9_500_000 } })),
+      "~9.5M free trial tokens left · doesn't reset",
+    );
+    // A trial has no weekly reset and never draws on packs or Kimi, even if the backend sent them.
+    const line = formatWeekStatus(treatment({ week: { trial: true, leftAtMix: 9_500_000, packLeftAtMix: 5_000_000, kimiLeftAtMix: 1_200_000 } }));
+    assert.equal(line, "~9.5M free trial tokens left · doesn't reset");
+    assert.doesNotMatch(line!, /top-up packs|Kimi|resets/);
+  });
+
+  it("says a trial is used up", () => {
+    assert.equal(formatWeekStatus(treatment({ week: { trial: true, leftAtMix: 0 } })), "free trial tokens used up");
+  });
+
   it("prints the uncapped line for a future week with no DeepSeek cap", () => {
     assert.equal(
       formatWeekStatus(treatment({ week: { leftAtMix: 240_000_000, uncapped: true } })),
@@ -105,10 +120,11 @@ describe("formatWeekStatus: the line", () => {
 });
 
 describe("weekStatus: the fetch", () => {
-  it("reads /v1/me?week=1 and renders the line", async () => {
+  it("reads /v1/me?week=1&r1=1 and renders the line", async () => {
     const { fetch, urls } = fakeFetch(treatment());
     assert.equal(await weekStatus(KEY, { fetch }), "~240M DeepSeek tokens left this week · resets Mon 00:00 UTC");
-    assert.equal(urls[0], "https://api.example/v1/me?week=1");
+    // The marker says this client can render the line, so only it may be assigned (ENG-478).
+    assert.equal(urls[0], "https://api.example/v1/me?week=1&r1=1");
   });
 
   it("sends the shown beacon only after a rendered line", async () => {
