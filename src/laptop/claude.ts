@@ -182,10 +182,13 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     // Claude Code's documented way to set an unrecognized model's window; without it, it warns
     // "doesn't recognize the model … assumes a context window of …" on every start.
     CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(CLAUDE_CONTEXT_WINDOW),
-    // Deliberately no CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: Claude Code already turns analytics
-    // off on a third-party provider, and that flag is the same switch that disables claude.ai
-    // connectors (Claude Code then warns "connectors are disabled because ANTHROPIC_API_KEY or
-    // another auth source is set" on every session). Leave it out.
+    // No CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: /status on 2.1.341 lists it as the reason several
+    // features are unavailable in the session (/advisor, /import, /skill-doctor, /design-*), and on a
+    // third-party provider Claude Code already sends no analytics. What that bundle flag also covered
+    // is set one switch at a time below, so nothing that matters is silently off again.
+    DISABLE_AUTOUPDATER: "1",
+    DISABLE_TELEMETRY: "1",
+    DISABLE_ERROR_REPORTING: "1",
     CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
   });
   return { env, removed };

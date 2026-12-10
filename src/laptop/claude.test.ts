@@ -154,7 +154,7 @@ describe("dl claude", () => {
     assert.deepEqual(run!.options.stdio, ["inherit", "pipe", "inherit"], "print mode: stdout goes through dl, for Claude Code's diagnostic line");
     const env = run!.options.env as Record<string, string>;
     assert.deepEqual(
-      Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith("ANTHROPIC_") || name.startsWith("CLAUDE_CODE_"))),
+      Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith("ANTHROPIC_") || name.startsWith("CLAUDE_CODE_") || name.startsWith("DISABLE_"))),
       {
         ANTHROPIC_BASE_URL: `${ORIGIN}/anthropic`,
         ANTHROPIC_AUTH_TOKEN: KEY,
@@ -175,6 +175,9 @@ describe("dl claude", () => {
         ANTHROPIC_SMALL_FAST_MODEL: CLAUDE_MODEL,
         CLAUDE_CODE_SUBAGENT_MODEL: CLAUDE_MODEL,
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1048576",
+        DISABLE_AUTOUPDATER: "1",
+        DISABLE_TELEMETRY: "1",
+        DISABLE_ERROR_REPORTING: "1",
         CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
       },
     );
