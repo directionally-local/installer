@@ -8,6 +8,7 @@ import { hmacKey, signJwt, verifyJwt } from "../../shared/src/jwt.js";
 import { hmacHex, subkey } from "../../shared/src/keys.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
 import type { FunnelEventInput } from "./funnel-events.js";
+import { r1Arm } from "./experiments.js";
 import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLimitMessage, toolName } from "./tool-keys.js";
 import type { AuthObject, Identity } from "./auth-object.js";
@@ -131,7 +132,7 @@ import { packById, packCounted, packEligibility, packFromSession, packOfferLine,
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudgetMeter, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
+import { PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudgetMeter, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -3569,26 +3570,55 @@ async function me(c: Ctx): Promise<Response> {
       return prompt?.view ?? null;
     })(),
     /** Only with `?week=1` (dl's first-tokens line): the plan's week of DeepSeek, see planWeek. */
-    ...(c.url.searchParams.get("week") === "1" ? { week: await planWeek(c, identity.githubId) } : {}),
+    ...(c.url.searchParams.get("week") === "1" ? { week: await planWeek(c, identity.githubId), r1: await r1View(c, identity.githubId, person) } : {}),
   });
 }
 
 /**
  * /v1/me `week` (asked for with `?week=1`): this week of the default model on the account's plan
  * (a paid plan's DeepSeek limit, or dl.new's Free plan) in real tokens at the plan mix (95.5%
- * caching applied): `{tokensPerWeek, usedAtMix, leftAtMix, label, resetsAt}`, or null without one.
+ * caching applied): `{tokensPerWeek, usedAtMix, leftAtMix, label, resetsAt, packLeftAtMix,
+ * kimiLeftAtMix}`, or null without one. `packLeftAtMix` is the real-token balance of the
+ * account's unexpired top-up packs (0 when there are none); `kimiLeftAtMix` is the paid plan's
+ * Kimi week left in real tokens, or null when the plan has no Kimi row (always null on Free).
  */
 async function planWeek(c: Ctx, githubId: number) {
-  const [{ config }, bars] = await Promise.all([runtime(c), planAccountFor(c, githubId)]);
+  const [{ config }, bars, packs] = await Promise.all([runtime(c), planAccountFor(c, githubId), account(c, githubId).packsActive(c.now())]);
+  // Counted pack tokens are what is enforced; a person only ever reads the real-token balance.
+  const packLeftAtMix = packs.reduce((total, pack) => total + Math.round(pack.left / countedFactor(config.cachedTokenWeight)), 0);
   const paid = bars.limits?.find((limit) => limit.model === DEEPSEEK_MODEL);
   if (paid) {
-    return { tokensPerWeek: paid.tokensPerWeek, usedAtMix: paid.usedAtPlanMix, leftAtMix: Math.max(0, paid.tokensPerWeek - paid.usedAtPlanMix), label: PLAN_MIX_LABEL, resetsAt: paid.resetsAt };
+    const kimi = bars.limits?.find((limit) => limit.model === PLAN_MODEL_KEYS.kimi);
+    return {
+      tokensPerWeek: paid.tokensPerWeek,
+      usedAtMix: paid.usedAtPlanMix,
+      leftAtMix: Math.max(0, paid.tokensPerWeek - paid.usedAtPlanMix),
+      label: PLAN_MIX_LABEL,
+      resetsAt: paid.resetsAt,
+      packLeftAtMix,
+      kimiLeftAtMix: kimi ? Math.max(0, kimi.tokensPerWeek - kimi.usedAtPlanMix) : null,
+    };
   }
   if (bars.state.tier === "none" && bars.state.freePlan) {
     const free = freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, now: c.now() });
-    return { tokensPerWeek: free.tokensPerWeek, usedAtMix: free.usedAtMix, leftAtMix: free.leftAtMix, label: PLAN_MIX_LABEL, resetsAt: free.resetsAt };
+    return { tokensPerWeek: free.tokensPerWeek, usedAtMix: free.usedAtMix, leftAtMix: free.leftAtMix, label: PLAN_MIX_LABEL, resetsAt: free.resetsAt, packLeftAtMix, kimiLeftAtMix: null };
   }
   return null;
+}
+
+/**
+ * /v1/me `r1` (with `?week=1`): experiment R1's arm for this account, and its funnel rows.
+ * `r1_assigned` is written once per account ever (both arms); `r1_shown` when the client says
+ * the line was rendered (`?r1=shown`), treatment only. Admins and internal accounts get null.
+ */
+async function r1View(c: Ctx, githubId: number, person: PersonState | undefined) {
+  const arm = await r1Arm(githubId, { isAdmin: c.config.adminGithubIds.has(githubId), internal: person?.internal === true });
+  if (arm === null) return { arm };
+  await funnelEventOnce(c, { id: `r1_assigned:${githubId}`, at: c.now(), event: "r1_assigned", account: githubId, props: { arm } });
+  if (arm === "treatment" && c.url.searchParams.get("r1") === "shown") {
+    await recordFunnel(c, { id: `r1_shown:${githubId}:${c.now()}`, at: c.now(), event: "r1_shown", account: githubId, props: { arm } });
+  }
+  return { arm };
 }
 
 /** /v1/me `proModels`: every offered Pro-only model, with this person's ration. */
@@ -8682,6 +8712,15 @@ async function countCampaignStep(c: Ctx, campaign: Campaign, step: CampaignStep)
 async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
   try {
     await directory(c).funnelEvent(input);
+  } catch (error) {
+    console.error("funnel: write failed", error instanceof Error ? error.name : "error");
+  }
+}
+
+/** Writes one funnel row per event and account, ever (ENG-478); never fails the request. */
+async function funnelEventOnce(c: Ctx, input: FunnelEventInput): Promise<void> {
+  try {
+    await directory(c).funnelEventOnce(input);
   } catch (error) {
     console.error("funnel: write failed", error instanceof Error ? error.name : "error");
   }

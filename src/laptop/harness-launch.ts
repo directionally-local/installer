@@ -118,6 +118,12 @@ export interface LaunchDeps {
   stdoutIsTerminal?: boolean;
   /** The folder the agent starts in (its project settings); process.cwd() unless replaced. */
   cwd?: string;
+  /**
+   * Experiment R1's one line before the agent starts (week-status.ts), for treatment accounts
+   * only. Printed to stderr, so `dl claude -p` keeps stdout clean. Never throws; a failure
+   * prints nothing and never blocks the launch.
+   */
+  weekStatus?: (key: DlKey) => Promise<string | undefined>;
 }
 
 /** How long dl waits, once the agent has exited, for the rest of its piped stdout (a process it left behind may hold it). */
@@ -246,6 +252,13 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
     }
   }
   const origin = dlKey ? dlKey.baseUrl : (token as Extract<FreeTierToken, { ok: true }>).origin;
+
+  // Experiment R1 (ENG-478): one line for treatment accounts, on stderr so a script's stdout is
+  // only the agent's answer. Silent on failure, and never waited on past its own timeout.
+  if (deps.weekStatus && dlKey) {
+    const line = await deps.weekStatus(dlKey).catch(() => undefined);
+    if (line) io.err(`  ${palette(!env.NO_COLOR && env.TERM !== "dumb").dim(line)}\n`);
+  }
 
   // dl's own key names its plan in every picker, read fresh from /v1/me so an upgrade is followed;
   // the saved plan is the fallback, and an older Autopilot free tier sign-in is Free. Asked for only

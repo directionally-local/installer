@@ -292,7 +292,7 @@ describe("the Free plan: switched on", () => {
     const plain = (await (await service.request("GET", "/v1/me", { token: got.key })).json()) as any;
     assert.equal("week" in plain, false);
     const me = (await (await service.request("GET", "/v1/me?week=1", { token: got.key })).json()) as any;
-    assert.deepEqual(me.week, { tokensPerWeek: 10_000_000, usedAtMix: 4462, leftAtMix: 9_995_538, label: "95.5% caching applied", resetsAt: "2026-11-30T00:00:00.000Z" });
+    assert.deepEqual(me.week, { tokensPerWeek: 10_000_000, usedAtMix: 4462, leftAtMix: 9_995_538, label: "95.5% caching applied", resetsAt: "2026-11-30T00:00:00.000Z", packLeftAtMix: 0, kimiLeftAtMix: null });
   });
 
   it("signs an existing account in as usual, and keeps Google and email sign-ins on pick a plan", async () => {
