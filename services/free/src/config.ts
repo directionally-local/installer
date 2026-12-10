@@ -933,6 +933,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     "freePlanTokens.hy4": whole(env.FREE_PLAN_TOKENS_HY4, FREE_PLAN_DEFAULTS["freePlanTokens.hy4"], "FREE_PLAN_TOKENS_HY4"),
     "freePlanTokens.glm": whole(env.FREE_PLAN_TOKENS_GLM, FREE_PLAN_DEFAULTS["freePlanTokens.glm"], "FREE_PLAN_TOKENS_GLM"),
     freePlanWeeklyUsdCap: amount(env.FREE_PLAN_WEEKLY_USD_CAP, FREE_PLAN_DEFAULTS.freePlanWeeklyUsdCap, "FREE_PLAN_WEEKLY_USD_CAP"),
+    freeGrantWeeklyUsdCap: amount(env.FREE_GRANT_WEEKLY_USD_CAP, FREE_PLAN_DEFAULTS.freeGrantWeeklyUsdCap, "FREE_GRANT_WEEKLY_USD_CAP"),
     freePlanMinAccountAgeDays: whole(env.FREE_PLAN_MIN_ACCOUNT_AGE_DAYS, FREE_PLAN_DEFAULTS.freePlanMinAccountAgeDays, "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS"),
     freePlanAllowlist: freePlanAllowlist(env.FREE_PLAN_ALLOWLIST),
     freePlanDeviceSignIn: flag(env.FREE_PLAN_DEVICE_SIGN_IN, FREE_PLAN_DEFAULTS.freePlanDeviceSignIn, "FREE_PLAN_DEVICE_SIGN_IN"),

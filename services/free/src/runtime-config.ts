@@ -464,6 +464,8 @@ export const RUNTIME_SETTINGS = {
   "freePlanTokens.glm": { kind: "tokens", env: "FREE_PLAN_TOKENS_GLM" },
   /** What every Free account together may cost a week, USD (default 150); past it new Free requests are refused. */
   freePlanWeeklyUsdCap: { kind: "amount", env: "FREE_PLAN_WEEKLY_USD_CAP" },
+  /** The personal weekly spend cap a token grant raises a Free winner to, USD (default 20): a 1B prize on Free is spendable in days, not weeks (ENG-546). */
+  freeGrantWeeklyUsdCap: { kind: "amount", env: "FREE_GRANT_WEEKLY_USD_CAP" },
   /** A GitHub account at least this many days old gets the Free plan (default 90). */
   freePlanMinAccountAgeDays: { kind: "count", env: "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS" },
   /** GitHub logins or ids that skip the Free plan's level/age check (the batch, network, email and domain checks still apply; ENG-132). */

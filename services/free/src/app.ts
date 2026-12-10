@@ -7741,6 +7741,15 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         const grant = await account(c, githubId).grantTopup({ id: `grant:${parsed.id}`, tokens: parsed.realTokens, createdAt: now, expiresAt: now + parsed.days * DAY_MS, model: DEEPSEEK_MODEL, real: { countedPerReal } });
         if (grant.created) {
           await directory(c).logTokenGrant(githubId, { id: parsed.id, realTokens: parsed.realTokens, tokens: grant.tokens, days: parsed.days, expiresAt: new Date(grant.expiresAt).toISOString() }, actor);
+          // ENG-546: a prize's tokens must be spendable on Free, so a Free winner's personal weekly
+          // spend cap is raised to the prize cap (never lowered). A paid plan keeps its own cap.
+          // A DeepSeek budget of exactly zero means "off" (ENG-52): a prize never turns it on.
+          const prizeCap = config.freeGrantWeeklyUsdCap;
+          const deepseekOff = config.deepseekWeeklyUsdCap !== undefined && config.deepseekWeeklyUsdCap <= 0;
+          if (prizeCap > 0 && !deepseekOff && (await account(c, githubId).paidPlan(now)) === null) {
+            const own = await personLimits(c, config, githubId, now);
+            if (own.limits.deepseekWeeklyUsd !== 0) await raiseGrantCap(c, githubId, prizeCap);
+          }
         }
         return json({
           githubId,

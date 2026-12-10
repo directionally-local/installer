@@ -44,6 +44,8 @@ export type FreePlanSettingsConfig = {
   "freePlanTokens.glm": number;
   /** What every Free account together may cost a week, USD (default 150). */
   freePlanWeeklyUsdCap: number;
+  /** The personal weekly spend cap a token grant raises a Free winner to, USD (default 20): a 1B prize on Free is spendable in days, not weeks (ENG-546). */
+  freeGrantWeeklyUsdCap: number;
   /** A GitHub account at least this many days old gets the Free plan (default 90). */
   freePlanMinAccountAgeDays: number;
   /** GitHub logins or ids let onto Free without the level/age check (ENG-132); the batch, network, email and domain checks still apply. */
@@ -77,6 +79,7 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   "freePlanTokens.hy4": 16_000_000,
   "freePlanTokens.glm": 3_000_000,
   freePlanWeeklyUsdCap: 150,
+  freeGrantWeeklyUsdCap: 20,
   freePlanMinAccountAgeDays: 90,
   freePlanAllowlist: [] as string[],
   freePlanDeviceSignIn: false,
@@ -92,6 +95,7 @@ export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig
   "freePlanTokens.hy4": "FREE_PLAN_TOKENS_HY4",
   "freePlanTokens.glm": "FREE_PLAN_TOKENS_GLM",
   freePlanWeeklyUsdCap: "FREE_PLAN_WEEKLY_USD_CAP",
+  freeGrantWeeklyUsdCap: "FREE_GRANT_WEEKLY_USD_CAP",
   freePlanMinAccountAgeDays: "FREE_PLAN_MIN_ACCOUNT_AGE_DAYS",
   freePlanAllowlist: "FREE_PLAN_ALLOWLIST",
   freePlanDeviceSignIn: "FREE_PLAN_DEVICE_SIGN_IN",
