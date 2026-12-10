@@ -183,7 +183,12 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     // "doesn't recognize the model … assumes a context window of …" on every start.
     CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(CLAUDE_CONTEXT_WINDOW),
     // No telemetry, error reports or update checks to Anthropic; no pre-release request fields.
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    // Not the bundle flag CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: /status on 2.1.341 names it as
+    // the reason /advisor, /import, /skill-doctor and /design-* are unavailable in the session.
+    // These three are the same protections set explicitly instead.
+    DISABLE_AUTOUPDATER: "1",
+    DISABLE_TELEMETRY: "1",
+    DISABLE_ERROR_REPORTING: "1",
     CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
   });
   return { env, removed };
