@@ -1,7 +1,7 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, type CopyMethodCounts, type FunnelEventInput } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
-import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, saveAgentPick, type AgentPick, type AgentsReport } from "./agent-picks.js";
+import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
 import { SLACK_FEEDBACK_SCHEMA, takeSlackPost as takeSlackPostRow } from "./slack-feedback.js";
 import { listProviderInquiries, PROVIDER_INQUIRY_SCHEMA, saveProviderInquiry, type ProviderInquiry, type ProviderInquiryInput } from "./provider-inquiry.js";
@@ -6352,9 +6352,7 @@ export class DirectoryObject extends DurableObject {
     for (const row of sql.exec<{ github_id: number; first_agent: string }>("SELECT github_id, first_agent FROM agent_pick_people").toArray()) firstPicks.set(row.github_id, row.first_agent);
     const topCounts = (counts: Map<string, number>, name: string) => {
       const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-      const kept = sorted.slice(0, 5).map(([key, people]) => ({ [name]: key, people }));
-      const rest = sorted.slice(5).reduce((sum, [, n]) => sum + n, 0);
-      return rest > 0 ? [...kept, { [name]: "other", people: rest }] : kept;
+      return foldTopCounts(sorted, name);
     };
     const median = (values: number[]): number | null => {
       if (values.length === 0) return null;

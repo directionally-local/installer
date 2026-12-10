@@ -65,9 +65,13 @@ export function requestAgent(input: { harness?: string | undefined; tool: boolea
   if (hint !== undefined) return hint;
   if (!input.tool) return "autopilot";
   const seen = [input.headers.get("x-title"), input.headers.get("user-agent")].filter((value): value is string => Boolean(value)).map((value) => value.slice(0, 300));
+  if (seen.some((value) => /^autopilot\/\d/i.test(value))) return "autopilot";
   if (seen.some((value) => /autopilot/i.test(value))) return "autopilot";
   if (seen.some((value) => /t3[ -]?code|^t3\//i.test(value))) return "t3";
+  if (seen.some((value) => /^zcode\b/i.test(value))) return "zcode";
   const name = toolName(input.headers);
+  // A `claude/x.y` User-Agent is the Claude Code family, not a separate agent.
+  if (name === "claude") return "claude-code";
   return NOT_AN_AGENT.has(name) ? "other" : name;
 }
 
@@ -178,6 +182,69 @@ export interface AgentCohort {
   eligible: number;
   /** Of those, made a request on days 7 to 13 after signing up. */
   retained: number;
+}
+
+/**
+ * Folds a per-sign-up agent table: a library or "nothing" (NOT_AN_AGENT) counts as "other",
+ * every real agent keeps its name, and only a genuine top-5 fold adds "other" for the rest.
+ */
+export function foldCohorts(cohorts: Iterable<AgentCohort>, limit = 5): AgentCohort[] {
+  const folded = new Map<string, AgentCohort>();
+  for (const cohort of cohorts) {
+    const agent = NOT_AN_AGENT.has(cohort.agent) ? "other" : cohort.agent;
+    const key = `${cohort.week}\u0000${agent}`;
+    const target = folded.get(key);
+    if (target) {
+      target.signups += cohort.signups;
+      target.eligible += cohort.eligible;
+      target.retained += cohort.retained;
+    } else {
+      folded.set(key, { week: cohort.week, agent, signups: cohort.signups, eligible: cohort.eligible, retained: cohort.retained });
+    }
+  }
+  const byWeek = new Map<string, AgentCohort[]>();
+  for (const cohort of folded.values()) {
+    const list = byWeek.get(cohort.week) ?? [];
+    list.push(cohort);
+    byWeek.set(cohort.week, list);
+  }
+  const out: AgentCohort[] = [];
+  for (const [week, list] of byWeek) {
+    list.sort((a, b) => b.signups - a.signups || a.agent.localeCompare(b.agent));
+    const kept = list.slice(0, limit);
+    const rest = list.slice(limit);
+    if (rest.length > 0) {
+      const other = kept.find((cohort) => cohort.agent === "other") ?? { week, agent: "other", signups: 0, eligible: 0, retained: 0 };
+      for (const cohort of rest) {
+        other.signups += cohort.signups;
+        other.eligible += cohort.eligible;
+        other.retained += cohort.retained;
+      }
+      if (!kept.includes(other)) kept.push(other);
+    }
+    out.push(...kept);
+  }
+  // "other" is the fold row: keep it last within its week, as the per-agent tables do.
+  return out.sort((a, b) => b.week.localeCompare(a.week) || (a.agent === "other" ? 1 : 0) - (b.agent === "other" ? 1 : 0) || b.signups - a.signups || a.agent.localeCompare(b.agent));
+}
+
+/**
+ * ENG-477: the top five rows of one count, the rest folded into a row named "other", for the
+ * sign-up week's source, campaign and agent tables. A key already named "other" keeps its count:
+ * the fold adds to that row instead of writing a second "other" beside it (what made sources
+ * read unknown + other in the feed).
+ */
+export function foldTopCounts(sorted: ReadonlyArray<readonly [key: string, people: number]>, name: string): Array<Record<string, string | number>> {
+  const named = sorted.find(([key]) => key === "other")?.[1] ?? 0;
+  const top = [...sorted.filter(([key]) => key !== "other")];
+  // The fold adds to the count already named "other" (usually the source the sign-up carried none
+  // of), so the table has one "other" row, never two.
+  const unplaced = named + top.slice(5).reduce((sum, [, n]) => sum + n, 0);
+  if (unplaced === 0) return top.slice(0, 5).map(([key, people]) => ({ [name]: key, people }));
+  const kept = top.slice(0, 5).map(([key, people]) => ({ [name]: key, people }));
+  const other = kept.find((row) => row[name] === "other");
+  if (other) return kept.map((row) => (row === other ? { [name]: "other", people: unplaced } : row));
+  return [...kept, { [name]: "other", people: unplaced }];
 }
 
 export interface AgentsReport {
@@ -336,7 +403,7 @@ export function agentsReport(sql: Sql, input: { now: number; days: number; admin
     days: input.days,
     from: isoDay(from),
     agents,
-    cohorts: [...cohorts.values()].sort((a, b) => b.week.localeCompare(a.week) || b.signups - a.signups || a.agent.localeCompare(b.agent)),
+    cohorts: foldCohorts(cohorts.values()),
     paying: { total: payingIds.length, noUsage },
     found: { reported, agents: [...foundCounts].map(([agent, people]) => ({ agent, people })).sort((a, b) => b.people - a.people || a.agent.localeCompare(b.agent)) },
   };
