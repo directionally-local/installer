@@ -196,6 +196,30 @@ describe("the referral reward: first request", () => {
     const self = body.recent.find((row: any) => row.outcome === "self");
     assert.equal(self.referred, "carol");
   });
+
+  it("records a sign-up whose code is the account's own stored login as self, not a referral (ENG-477)", async () => {
+    const { service, admin } = await openService();
+    // Account A signs in the direct way: its people row login is its GitHub login, and its code is
+    // that login.
+    await service.signIn({ id: 9101, login: "owner9101" });
+    // A new dl.new account number signs up the web way. Its people row keeps the owner's login,
+    // while the sign-in carries the account number as the login and the owner's login as the code:
+    // the code is the account's own stored login, not the signing-in label.
+    const account = 2 ** 50 + 9102;
+    await service.directory().admit({ githubId: account, login: "owner9101", isAdmin: false, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, inviteOnly: false, maxActive: 100, now: service.clock.now });
+    await service.directory().recordFreePlanSignup({ githubId: account, login: `acct_${account.toString(36)}`, code: "owner9101", now: service.clock.now });
+    // The default window ends at "now", and the rows are stamped at exactly now: step past it.
+    service.clock.now += 1;
+
+    const response = await service.request("GET", "/admin/referrals", { headers: { cookie: admin } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as any;
+    const row = body.recent.find((recent: any) => recent.code === "owner9101");
+    assert.ok(row, JSON.stringify(body.recent));
+    assert.equal(row.outcome, "self");
+    // The assertion that matters: no "ok" row is the same person on both sides.
+    for (const recent of body.recent.filter((entry: any) => entry.outcome === "ok")) assert.notEqual(recent.referrer, recent.referred);
+  });
 });
 
 // ─── The Free plan: the invite line in the limit refusal ───────────────────────

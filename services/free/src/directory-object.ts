@@ -1927,8 +1927,12 @@ export class DirectoryObject extends DurableObject {
   #recordReferral(githubId: number, login: string, code: string, now: number): void {
     const sql = this.ctx.storage.sql;
     const owner = sql.exec<{ github_id: number }>("SELECT github_id FROM referral_codes WHERE code = ?", code).toArray()[0]?.github_id;
+    // ENG-477: the signing-in login can differ from the account's stored login (a dl.new account
+    // number signs in as `acct_…` while its people row keeps the GitHub login), so the code can be
+    // the account's own login without matching the signing-in label. Compare both.
+    const ownLogin = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", githubId).toArray()[0]?.login;
     let outcome: ReferralOutcome = "ok";
-    if (owner === githubId || code === login.toLowerCase()) outcome = "self";
+    if (owner === githubId || code === login.toLowerCase() || code === ownLogin?.toLowerCase()) outcome = "self";
     else if (owner === undefined) outcome = "unknown_code";
     sql.exec(
       "INSERT OR IGNORE INTO referrals (referred_id, referrer_id, code, at, outcome) VALUES (?, ?, ?, ?, ?)",
