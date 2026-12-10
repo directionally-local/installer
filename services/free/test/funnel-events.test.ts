@@ -163,6 +163,10 @@ describe("funnel-events: the rows", () => {
       refunded: null,
       free_refused: null,
       selftest: null, // a branch event (ENG-166): its own count is what's read
+      // Experiment A1's branch events: their own counts are what's read.
+      a1_assigned: null,
+      a1_sent: null,
+      a1_skipped: null,
       r1_assigned: null, // a branch event (ENG-478): its own count is what's read
       r1_shown: null, // a branch event (ENG-478): its own count is what's read
     });

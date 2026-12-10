@@ -37,6 +37,9 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
  *                person, from Nicole (USER_EMAIL_SENDERS) and through Resend when it is set,
  *                with the plan line of the plan the account is on at send time (app.ts
  *                scheduledTips); not held by the one-a-day rule
+ *   nudge_30     experiment A1: every 10-minute tick, dl.new accounts 30 to 40 minutes old with
+ *                no first request, treatment arm only (app.ts scheduledNudge); not held by the
+ *                one-a-day rule
  *
  * Only to people with an email who haven't pressed stop, never to admins (unless
  * USER_EMAILS_TO_ADMINS, for testing), at most one a day per person, each kind once per person
@@ -64,8 +67,9 @@ export const TIPS_WINDOW_MS = 4 * 60 * 60_000;
  * Per-kind sender overrides, beside config.emailFrom/emailReplyTo: tips_d0 comes from Nicole (its
  * copy signs her name) and its replies go to her inbox. directionallylocal.com is verified on
  * Resend, which is where tips_d0 goes whenever it is set (userEmailRoute). The two welcome emails
- * come from Sina (its copy signs his name), replies to him. All three are the same domain the
- * service already sends transactional mail from (config.emailFrom), so the binding carries them.
+ * and experiment A1's nudge come from Sina (their copy signs his name), replies to him. All of
+ * them are the same domain the service already sends transactional mail from (config.emailFrom),
+ * so the binding carries them.
  */
 const SINA_SENDER = { from: "Sina <sina.m@directionallylocal.com>", replyTo: "sina.m@directionallylocal.com" };
 
@@ -73,6 +77,7 @@ export const USER_EMAIL_SENDERS: Partial<Record<UserEmailKind, { from: string; r
   tips_d0: { from: "Nicole <nicole.l@directionallylocal.com>", replyTo: "nicole.l@directionallylocal.com" },
   welcome_paid: SINA_SENDER,
   welcome_free: SINA_SENDER,
+  nudge_30: SINA_SENDER,
 };
 
 /** The sender for one kind: its own override, else the service's (config.emailFrom/emailReplyTo). */
@@ -95,7 +100,7 @@ export type BroadcastClaim = Omit<UserEmailClaim, "kind"> & { kind: "broadcast" 
 
 /** The Directory's side (directory-object.ts). */
 export interface UserEmailStore {
-  claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass }): Promise<UserEmailClaim | undefined>;
+  claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean }): Promise<UserEmailClaim | undefined>;
   finishUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; ok: boolean; now: number }): Promise<void>;
 }
 
@@ -349,6 +354,8 @@ export async function deliverUserEmail(input: {
   tips?: TipsEmailValues;
   /** Claim only while fewer than this many emails to users were claimed today (every kind). */
   dailyLimit?: number;
+  /** Refuse the claim when the person has made a first request (experiment A1's nudge). */
+  noFirstRequest?: boolean;
 }): Promise<"sent" | "failed" | "skipped"> {
   const { config } = input;
   const { transport, budgetClass } = userEmailRoute(input.routes, input.kind);
@@ -364,6 +371,7 @@ export async function deliverUserEmail(input: {
       includeAdmins: config.userEmailsToAdmins,
       ...(input.retry ? { retry: true } : {}),
       ...(input.dailyLimit !== undefined ? { dailyLimit: input.dailyLimit } : {}),
+      ...(input.noFirstRequest ? { noFirstRequest: true } : {}),
       budget: emailBudgetOf(config),
       budgetClass,
     });

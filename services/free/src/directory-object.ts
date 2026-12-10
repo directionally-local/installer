@@ -235,7 +235,7 @@ export interface PersonRow {
  * trial does next. tips_d0 too: the day-0 welcome (or paid welcome) goes the same day, and the
  * tips email comes an hour in whatever went before it.
  */
-const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "plan_cap", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "tips_d0"];
+const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "plan_cap", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "tips_d0", "nudge_30"];
 
 export interface RequestRecord {
   githubId: number;
@@ -2333,19 +2333,24 @@ export class DirectoryObject extends DurableObject {
    * Reserves one email to a person, or undefined when it mustn't go: no such active person, no
    * email, stop pressed, an admin (unless `includeAdmins`), this kind and period already sent or
    * being sent, one already sent or being sent today, or (with `retry` only) a failed attempt
-   * that may be tried once more. Atomic, so two runs can't both claim it.
+   * that may be tried once more. With `noFirstRequest` (experiment A1's nudge), also refuses when
+   * the person has made a first request, re-read here so a request that lands between the
+   * candidate query and the claim can't be nudged. Atomic, so two runs can't both claim it.
    */
-  async claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass }): Promise<UserEmailClaim | undefined> {
+  async claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean }): Promise<UserEmailClaim | undefined> {
     const sql = this.ctx.storage.sql;
     const day = Math.floor(input.now / DAY_MS);
     return this.ctx.storage.transactionSync((): UserEmailClaim | undefined => {
       const person = sql
-        .exec<{ email: string | null; email_stop: number; status: string; admitted_via: string }>(
-          "SELECT email, email_stop, status, admitted_via FROM people WHERE github_id = ?",
+        .exec<{ email: string | null; email_stop: number; status: string; admitted_via: string; first_request_at: number | null }>(
+          "SELECT email, email_stop, status, admitted_via, first_request_at FROM people WHERE github_id = ?",
           input.githubId,
         )
         .toArray()[0];
       if (!person || person.status !== "active" || !person.email || person.email_stop === 1) return undefined;
+      // Experiment A1's nudge: the account must still have no first request, checked in the same
+      // transaction as the claim.
+      if (input.noFirstRequest && person.first_request_at !== null) return undefined;
       if (!input.includeAdmins && (person.admitted_via === "admin" || input.adminIds.includes(input.githubId))) return undefined;
       // The free tier's lifecycle emails don't apply to accounts made on dl.new (paid sign-up);
       // the plan's own emails (welcome_paid, plan_80, plan_reset) are theirs.
@@ -2419,6 +2424,44 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * Experiment A1's candidates: dl.new accounts (account numbers from PAID_ACCOUNT_BASE) made
+   * between 30 and 40 minutes ago (people.admitted_at), active, with an email, not stopped, not an
+   * admin (unless `includeAdmins`) or internal service account, admitted at or after the
+   * experiment's start, with no first request yet, and with no nudge_30 row yet or one failed
+   * attempt left (`retry`). Admins are left out here, not only at the claim, so they never enter
+   * the experiment's denominator (a1_assigned). claimUserEmail checks the rest (the budget).
+   */
+  async nudgeCandidates(input: { from: number; to: number; startsAt: number; adminIds: number[]; includeAdmins: boolean }): Promise<Array<{ githubId: number; retry: boolean }>> {
+    return this.ctx.storage.sql
+      .exec<{ github_id: number; email_status: string | null; admitted_via: string }>(
+        `SELECT p.github_id, p.admitted_via, MAX(e.status) AS email_status
+           FROM people p
+           LEFT JOIN user_emails e ON e.github_id = p.github_id AND e.kind = 'nudge_30' AND e.period = ''
+          WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
+            AND p.github_id >= ?
+            AND p.admitted_at > ? AND p.admitted_at <= ?
+            AND p.admitted_at >= ?
+            AND p.first_request_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+            AND (e.status IS NULL OR (e.status = 'failed' AND e.attempts < 2))
+          GROUP BY p.github_id
+          ORDER BY p.github_id`,
+        PAID_ACCOUNT_BASE,
+        input.from,
+        input.to,
+        input.startsAt,
+      )
+      .toArray()
+      .filter((row) => input.includeAdmins || (row.admitted_via !== "admin" && !input.adminIds.includes(row.github_id)))
+      .map((row) => ({ githubId: row.github_id, retry: row.email_status === "failed" }));
+  }
+
+  /** The account's first served request (people.first_request_at), or null when it hasn't made one. */
+  async firstRequestAt(githubId: number): Promise<number | null> {
+    return this.ctx.storage.sql.exec<{ first_request_at: number | null }>("SELECT first_request_at FROM people WHERE github_id = ?", githubId).toArray()[0]?.first_request_at ?? null;
+  }
+
+  /**
    * Who the daily run may email: failed sends to try once more (week_80 only within its week),
    * people admitted 24 to 72 hours ago with no request (not still waiting in the queue: they
    * can't use free tokens yet), and people with requests on 2 or more UTC days and none in the
@@ -2438,7 +2481,8 @@ export class DirectoryObject extends DurableObject {
         // Broadcasts are retried only by the owner calling the endpoint again.
         // The weekly ones (week_80, weekly_reset) only within their own week; plan_80 never (its numbers were the request's).
         // tips_d0 retries inside its own window in the 10-minute tick (tipsCandidates), where its plan line is rebuilt.
-        "SELECT github_id, kind, period FROM user_emails WHERE status = 'failed' AND attempts < 2 AND kind NOT IN ('broadcast', 'plan_80', 'welcome_trial_card', 'welcome_trial_nocard', 'trial_card_80', 'trial_converted', 'tips_d0') AND (kind NOT IN ('week_80', 'weekly_reset') OR period = ?) ORDER BY claimed_at",
+        // nudge_30 too: its window is the 10-minute tick (nudgeCandidates), never the daily run.
+        "SELECT github_id, kind, period FROM user_emails WHERE status = 'failed' AND attempts < 2 AND kind NOT IN ('broadcast', 'plan_80', 'welcome_trial_card', 'welcome_trial_nocard', 'trial_card_80', 'trial_converted', 'tips_d0', 'nudge_30') AND (kind NOT IN ('week_80', 'weekly_reset') OR period = ?) ORDER BY claimed_at",
         week,
       )
       .toArray()

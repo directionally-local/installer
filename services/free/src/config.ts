@@ -385,6 +385,16 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   onboardingTips: boolean;
   /**
+   * Experiment A1: the +30 minute "no first request" nudge email (nudge_30, user-email-send.ts) on
+   * or off (ONBOARDING_NUDGE, default off); also a runtime setting. `userEmails` off stops it too.
+   */
+  onboardingNudge: boolean;
+  /**
+   * Experiment A1: when the nudge experiment started (NUDGE_EXPERIMENT_STARTS_AT, Unix ms); 0 means
+   * never started, so nothing is sent. Accounts admitted before it are never nudged.
+   */
+  nudgeExperimentStartsAt: number;
+  /**
    * Whether a trusted proxy in front sets `x-forwarded-for` (TRUST_X_FORWARDED_FOR, default off).
    * Off, only `cf-connecting-ip` names the client; on, without it, the header's last address (the
    * one the proxy saw) does. Without such a proxy the client writes the header itself, so every
@@ -945,6 +955,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     userEmailsToAdmins: flag(env.USER_EMAILS_TO_ADMINS, false, "USER_EMAILS_TO_ADMINS"),
     weeklyResetEmail: flag(env.WEEKLY_RESET_EMAIL, true, "WEEKLY_RESET_EMAIL"),
     onboardingTips: flag(env.ONBOARDING_TIPS, false, "ONBOARDING_TIPS"),
+    onboardingNudge: flag(env.ONBOARDING_NUDGE, false, "ONBOARDING_NUDGE"),
+    nudgeExperimentStartsAt: env.NUDGE_EXPERIMENT_STARTS_AT === undefined ? 0 : instant(env.NUDGE_EXPERIMENT_STARTS_AT, "NUDGE_EXPERIMENT_STARTS_AT") ?? 0,
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),
     dlOnly: flag(env.DL_ONLY, DEFAULTS.dlOnly, "DL_ONLY"),
     allowOtherHarnesses: flag(env.ALLOW_OTHER_HARNESSES, DEFAULTS.allowOtherHarnesses, "ALLOW_OTHER_HARNESSES"),
