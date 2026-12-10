@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.79.0](https://github.com/directionally-local/installer/compare/v0.78.0...v0.79.0) (2026-12-10)
+
+
+### Features
+
+* **cli:** show the real-token weekly meter in experiment R1 (ENG-478) ([#742](https://github.com/directionally-local/installer/issues/742)) ([5c1fe39](https://github.com/directionally-local/installer/commit/5c1fe39f9a9b465cce87b2164043da665bb5269e))
+* **free:** admin referrals per week and recent rows for hand checks (ENG-477) ([#745](https://github.com/directionally-local/installer/issues/745)) ([0281157](https://github.com/directionally-local/installer/commit/0281157704fe9eadeda22672267046085db4ec54))
+
+
+### Bug Fixes
+
+* **free:** keep the sign-up link's campaign on a Free web sign-up (ENG-477) ([#741](https://github.com/directionally-local/installer/issues/741)) ([f57c710](https://github.com/directionally-local/installer/commit/f57c7107a74dd5f739c0aaae94e0249d5341ea9e))
+* **free:** Luminal's first-byte wait grows with the prompt (ENG-511) ([#743](https://github.com/directionally-local/installer/issues/743)) ([560a62e](https://github.com/directionally-local/installer/commit/560a62e287a72f2db50b34f8561db2504230acaa))
+
 ## [0.78.0](https://github.com/directionally-local/installer/compare/v0.77.1...v0.78.0) (2026-12-09)
 
 

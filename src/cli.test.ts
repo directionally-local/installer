@@ -65,3 +65,49 @@ describe("dl's own Autopilot launch on the saved dl key", () => {
     assert.equal(process.env.AUTOPILOT_PROVIDER, undefined);
   });
 });
+
+describe("experiment R1's line before Autopilot (ENG-478)", () => {
+  const LINE = "~240M DeepSeek tokens left this week · resets Mon 00:00 UTC";
+
+  it("prints the line to stderr before the agent starts, for treatment", async () => {
+    let err = "";
+    let atStart = "";
+    const code = await autopilotOnKey({ cwd: "/tmp", autopilot: NO_AUTOPILOT }, { out: () => undefined, err: (text) => { err += text; } }, {
+      withKey: PASS_THROUGH,
+      readKey: async () => KEY,
+      provider: async () => undefined,
+      start: async () => ((atStart = err), 0),
+      weekStatus: async (key) => (assert.equal(key.key, KEY.key), LINE),
+    });
+    assert.equal(code, 0);
+    assert.match(atStart, /~240M DeepSeek tokens left this week · resets Mon 00:00 UTC/, "printed before the agent starts");
+  });
+
+  it("prints nothing for control", async () => {
+    let err = "";
+    const code = await autopilotOnKey({ cwd: "/tmp", autopilot: NO_AUTOPILOT }, { out: () => undefined, err: (text) => { err += text; } }, {
+      withKey: PASS_THROUGH,
+      readKey: async () => KEY,
+      provider: async () => undefined,
+      start: async () => 0,
+      weekStatus: async () => undefined,
+    });
+    assert.equal(code, 0);
+    assert.doesNotMatch(err, /DeepSeek tokens left/);
+  });
+
+  it("a weekStatus that throws still starts the agent and keeps the exit code", async () => {
+    let started = false;
+    const code = await autopilotOnKey({ cwd: "/tmp", autopilot: NO_AUTOPILOT }, { out: () => undefined, err: () => undefined }, {
+      withKey: PASS_THROUGH,
+      readKey: async () => KEY,
+      provider: async () => undefined,
+      start: async () => ((started = true), 7),
+      weekStatus: async () => {
+        throw new Error("boom");
+      },
+    });
+    assert.equal(code, 7);
+    assert.equal(started, true);
+  });
+});

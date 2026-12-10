@@ -7,6 +7,7 @@ import { FREE_PLAN_DEFAULTS, freePlanLimitMessage, referralInviteLine, referralR
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
+import { isoDay, weekStart } from "../src/week.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -165,6 +166,35 @@ describe("the referral reward: first request", () => {
     assert.equal((await chat(service, pal.token)).status, 200);
     assert.equal((await grants(service, 9031)).length, 0);
     assert.equal((await grants(service, 9032)).length, 0);
+  });
+
+  it("reports referrals per UTC week and the latest rows for a hand check (ENG-477)", async () => {
+    const { service, admin } = await openService();
+    await signUp(service, { id: 7201, login: "alice" });
+    await signUp(service, { id: 7202, login: "bob", referral: "alice" });
+    await signUp(service, { id: 7203, login: "carol", referral: "carol" });
+    // The default window ends at "now", and the rows are stamped at exactly now: step past it.
+    service.clock.now += 1;
+
+    const unauth = await service.request("GET", "/admin/referrals");
+    assert.equal(unauth.status, 401);
+
+    const response = await service.request("GET", "/admin/referrals", { headers: { cookie: admin } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as any;
+    assert.equal(body.totals.ok, 1);
+    assert.equal(body.totals.linksUsed, 2);
+    assert.equal(body.totals.blocked, 1);
+    const week = body.weeks.find((row: any) => row.weekStart === isoDay(weekStart(service.clock.now)));
+    assert.ok(week, JSON.stringify(body.weeks));
+    assert.equal(week.ok, 1);
+    assert.equal(week.self, 1);
+    assert.equal(body.recent.length, 2);
+    assert.equal(body.recent[0].outcome, "ok");
+    assert.equal(body.recent[0].referred, "bob");
+    assert.equal(body.recent[0].referrer, "alice");
+    const self = body.recent.find((row: any) => row.outcome === "self");
+    assert.equal(self.referred, "carol");
   });
 });
 

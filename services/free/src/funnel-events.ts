@@ -44,6 +44,9 @@ export const FUNNEL_EVENTS = [
   "a1_assigned",
   "a1_sent",
   "a1_skipped",
+  // Experiment R1's branch events (ENG-478): their own counts are what's read.
+  "r1_assigned",
+  "r1_shown",
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
@@ -53,7 +56,7 @@ export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
  * referring host, the hero variant (?v=a|b|c|d) and the install method the copy button used
  * (curl or npm), never anything about the person.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 

@@ -731,6 +731,9 @@ export const DEFAULTS = {
   // rule "Luminal p99 time-to-first-byte on successful requests + 3 s, kept between 12 and 15":
   // the live value is raised to p99+3 (12–15) via LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS once the
   // p99 in the upstreams health CSV says so. Other providers keep their own timeouts.
+  // ENG-511: that rule was written when Luminal served everything. It is now the last upstream,
+  // so it only sees the prompts nothing else takes, and its prefill on those is 10-40 s:
+  // luminalFirstByteTimeoutForPrompt extends this floor for them.
   luminalFirstByteTimeoutSeconds: 12,
   /** https://luminal.com/pricing, 2026-11-04. */
   luminalPrices: { input: 0.1425, cached: 0.0029, output: 0.57 } as Prices,
@@ -747,6 +750,32 @@ export const DEFAULTS = {
   emailFrom: "sina <sina@directionallylocal.com>",
   emailReplyTo: "contact@directionallylocal.com",
 } as const;
+
+/**
+ * ENG-511: how long to wait for Luminal's first byte on a prompt this big, on top of the base
+ * timeout. Luminal's prefill is the cost, and it is now the upstream of last resort, so it only
+ * receives the biggest prompts: measured against it on 10 Dec 2026, the first token came at 3.2 s
+ * for 10k real prompt tokens, 10.3 s at 50k, 28.3 s at 200k and 39.4 s at 400k, against a 12 s
+ * timeout that then failed 55 of 56 real requests. That is about 1 s per 8k prompt tokens above a
+ * small prompt, so this asks for that much and the result is capped. The margin over the measured
+ * times is deliberate: a timeout is a hard failure for a request no other upstream takes, and a
+ * slow success still serves the person.
+ *
+ * `promptEstimate` is quota.ts estimatePromptTokens: bytes / 2, roughly twice the real token
+ * count, so it is halved here before the rate applies.
+ */
+export function luminalFirstByteTimeoutForPrompt(baseSeconds: number, promptEstimate: number): number {
+  const realTokens = Math.max(0, promptEstimate) / 2;
+  const above = Math.max(0, realTokens - SMALL_PROMPT_TOKENS) / TOKENS_PER_EXTRA_SECOND;
+  return Math.min(LUMINAL_TIMEOUT_MAX_SECONDS, Math.max(baseSeconds, baseSeconds + above));
+}
+
+/** A prompt this big or smaller waits only the base timeout (ENG-511). */
+export const SMALL_PROMPT_TOKENS = 8_000;
+/** Prompt tokens per extra second of wait (ENG-511, from Luminal's measured prefill). */
+export const TOKENS_PER_EXTRA_SECOND = 8_000;
+/** The longest Luminal wait any prompt gets, so a stuck Luminal still gives up inside a minute (ENG-511). */
+export const LUMINAL_TIMEOUT_MAX_SECONDS = 60;
 
 /** The longest first-byte wait for Luminal, in seconds. */
 export const MAX_FIRST_BYTE_TIMEOUT_SECONDS = 300;

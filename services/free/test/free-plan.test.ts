@@ -49,6 +49,12 @@ async function plans(service: Service): Promise<Record<string, any>> {
   return (await response.json()) as Record<string, any>;
 }
 
+async function metrics(service: Service, from: string, to: string): Promise<any> {
+  const response = await service.request("GET", `/admin/metrics?from=${from}&to=${to}`, { headers: { cookie: await adminCookie(service) } });
+  assert.equal(response.status, 200, await response.clone().text());
+  return response.json();
+}
+
 type GithubUser = { id: number; login: string; email?: string; createdAt?: string; publicRepos?: number };
 
 async function github(service: Service, user: GithubUser, page = "/signin", extra: Record<string, unknown> = {}) {
@@ -292,7 +298,7 @@ describe("the Free plan: switched on", () => {
     const plain = (await (await service.request("GET", "/v1/me", { token: got.key })).json()) as any;
     assert.equal("week" in plain, false);
     const me = (await (await service.request("GET", "/v1/me?week=1", { token: got.key })).json()) as any;
-    assert.deepEqual(me.week, { tokensPerWeek: 10_000_000, usedAtMix: 4462, leftAtMix: 9_995_538, label: "95.5% caching applied", resetsAt: "2026-11-30T00:00:00.000Z" });
+    assert.deepEqual(me.week, { tokensPerWeek: 10_000_000, usedAtMix: 4462, leftAtMix: 9_995_538, label: "95.5% caching applied", resetsAt: "2026-11-30T00:00:00.000Z", packLeftAtMix: 0, kimiLeftAtMix: null });
   });
 
   it("signs an existing account in as usual, and keeps Google and email sign-ins on pick a plan", async () => {
@@ -425,6 +431,38 @@ describe("the Free plan: switched on", () => {
     // A new week opens it again.
     service.clock.now = NOW + WEEK;
     assert.equal((await chat(service, key)).status, 200);
+  });
+
+  it("keeps a sign-up link's campaign on a Free account and counts its steps (ENG-477)", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    const campaign = { source: "blog", medium: "post", campaign: "claude-code-deepseek-setup", ref: "" };
+    const tagged = await github(service, { id: 8050, login: "tagged", email: "tagged@example.com" }, "/signin", { campaign });
+    assert.equal(tagged.status, 200, await tagged.clone().text());
+    assert.equal(((await tagged.json()) as any).created, true);
+    // The sign-up week's top source is the link's, not unknown (the admin sign-in the read needs is
+    // the week's one other person).
+    const week = "2026-11-23"; // the Monday of NOW
+    const first = await metrics(service, week, "2026-11-29");
+    assert.equal(first.signupFirst.length, 1);
+    assert.equal(first.signupFirst[0].signupWeek, week);
+    assert.deepEqual(first.signupFirst[0].source[0], { source: "blog", people: 1 });
+    assert.deepEqual(first.signupFirst[0].campaign[0], { campaign: "claude-code-deepseek-setup", people: 1 });
+    // The campaign's own counters: a sign-in and a new account.
+    const rows = await service.directory().campaignRows();
+    const counted = (step: string) => rows.filter((row: any) => row.campaign === "claude-code-deepseek-setup" && row.step === step).reduce((n: number, row: any) => n + row.n, 0);
+    assert.equal(counted("signed_in"), 1);
+    assert.equal(counted("signed_up"), 1);
+    // A second account with no campaign still signs in and stays unknown.
+    const direct = await github(service, { id: 8051, login: "direct", email: "direct@example.com" });
+    assert.equal(direct.status, 200, await direct.clone().text());
+    assert.equal(((await direct.json()) as any).created, true);
+    const second = await metrics(service, week, "2026-11-29");
+    assert.equal(second.signupFirst[0].signedUp, 2);
+    assert.deepEqual(second.signupFirst[0].source, [{ source: "blog", people: 1 }, { source: "unknown", people: 1 }]);
+    // A malformed campaign never fails the sign-in.
+    const junk = await github(service, { id: 8052, login: "junk", email: "junk@example.com" }, "/signin", { campaign: "Not A Tag!" });
+    assert.equal(junk.status, 200, await junk.clone().text());
   });
 });
 
