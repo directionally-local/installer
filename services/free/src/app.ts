@@ -20,7 +20,7 @@ import { accountView, applyPlanEvent, checkedEmail, githubCallback, githubStart,
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
-import { ConfigError, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
+import { ConfigError, luminalFirstByteTimeoutForPrompt, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
 import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, SpendSummary, UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
@@ -5654,7 +5654,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return liquidChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId: sessionId ?? sessionKey ?? undefined, started, settle: settleFor, timeoutSeconds: gate.config.liquidFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "luminal") {
-      return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.luminalFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      // ENG-511: the last upstream takes the biggest prompts, so its wait grows with the prompt.
+      return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(gate.config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance: res.allowance, failingHosts });
   };
