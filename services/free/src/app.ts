@@ -7318,6 +7318,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return "code" in result ? failed(result) : json(result);
   }
   if (method === "POST" && rest === "emails/test") return adminTestEmail(c, identity.githubId);
+  // ENG-485: prove the owner-alert transport without a payment. Admin-only; one message to
+  // the configured owner inbox through the same binding and sender as the plan alerts.
+  if (method === "POST" && rest === "owner-alerts/test") return adminOwnerAlertTest(c);
   if (method === "GET" && rest === "emails/weekly-reset") return adminWeeklyResetPreview(c, config, identity.githubId);
   if (method === "POST" && rest === "emails/broadcast") return adminBroadcast(c, config);
   if (method === "POST" && rest === "grant") {
@@ -7813,6 +7816,33 @@ async function adminTestEmail(c: Ctx, adminId: number): Promise<Response> {
   return "status" in result ? failed(result) : json(result);
 }
 
+/**
+ * POST /admin/owner-alerts/test: one plain-text message through the owner-alert transport
+ * (ALERT_EMAIL to ALERT_EMAIL_TO, from ALERT_EMAIL_FROM), so inbox delivery can be proven
+ * without a payment. No Stripe event, no customer data, nothing recorded. Admin-only.
+ */
+async function adminOwnerAlertTest(c: Ctx): Promise<Response> {
+  const binding = c.env.ALERT_EMAIL;
+  const to = c.config.alertEmailTo;
+  if (!binding || !to) return apiError(503, "owner_alerts_unconfigured", "The owner-alert path needs the ALERT_EMAIL binding and ALERT_EMAIL_TO.");
+  const at = new Date(c.now()).toISOString();
+  const subject = "dl.new: owner alert test";
+  try {
+    await sendEmail(binding, {
+      from: c.config.alertEmailFrom,
+      to,
+      fromName: "dl.new",
+      subject,
+      body: `This is a test of dl.new's owner-alert path (ENG-485).\n\nIt went through the same binding, sender and recipient as the plan payment and cancellation alerts. Nothing was charged and no customer data is in this message.\n\nSent by POST /admin/owner-alerts/test at ${at}.\n`,
+      now: c.now(),
+    });
+  } catch (error) {
+    console.error("owner alert test failed", error instanceof Error ? error.name : "error");
+    return apiError(502, "email_failed", `The ALERT_EMAIL binding refused it (${error instanceof Error ? error.name : "error"}).`);
+  }
+  return json({ sent: true, to, subject, at });
+}
+
 async function sendTestEmail(c: Ctx, adminId: number, body: Record<string, unknown>): Promise<{ sent: true; provider: string; kind: string; to: string; messageId: string | null } | AdminFailure> {
   const kinds = Object.keys(USER_EMAILS) as UserEmailKind[];
   const typed = body.subject !== undefined || body.text !== undefined;
@@ -8222,6 +8252,13 @@ async function adminConfigView(c: Ctx, extra: Record<string, unknown> = {}): Pro
     pausedByEnv: c.config.paused,
     // Whether the private DETECTION_RULES secret is loaded, and counts: never the rules.
     detectionRules: c.config.detectionStatus,
+    // The owner-alert path (ENG-485): where alert mail goes and whether the binding is there,
+    // so a deploy that loses either fails a check instead of going quiet.
+    ownerAlerts: {
+      emailTo: c.config.alertEmailTo ?? null,
+      emailFrom: c.config.alertEmailFrom,
+      emailBinding: c.env.ALERT_EMAIL !== undefined,
+    },
     log: await directory(c).configLog(),
     ...extra,
   });
