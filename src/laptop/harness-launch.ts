@@ -254,11 +254,10 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   const origin = dlKey ? dlKey.baseUrl : (token as Extract<FreeTierToken, { ok: true }>).origin;
 
   // Experiment R1 (ENG-478): one line for treatment accounts, on stderr so a script's stdout is
-  // only the agent's answer. Silent on failure, and never waited on past its own timeout.
-  if (deps.weekStatus && dlKey) {
-    const line = await deps.weekStatus(dlKey).catch(() => undefined);
-    if (line) io.err(`  ${palette(!env.NO_COLOR && env.TERM !== "dumb").dim(line)}\n`);
-  }
+  // only the agent's answer. Read now, alongside the agent's own setup (prepare), so it costs the
+  // launch nothing; printed below once prepare has succeeded, before the agent starts. Silent on
+  // failure, and never waited on past its own timeout.
+  const weekLine = deps.weekStatus && dlKey ? deps.weekStatus(dlKey).catch(() => undefined) : undefined;
 
   // dl's own key names its plan in every picker, read fresh from /v1/me so an upgrade is followed;
   // the saved plan is the fallback, and an older Autopilot free tier sign-in is Free. Asked for only
@@ -296,6 +295,12 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
     io.err(`  ${prepared.error}\n`);
     await cleanup(revokeAll());
     return 1;
+  }
+  // The R1 line, now that the setup is known to have succeeded and before the agent starts: the
+  // read began above, so its own timeout has usually passed already.
+  if (weekLine) {
+    const line = await weekLine;
+    if (line) io.err(`  ${palette(!env.NO_COLOR && env.TERM !== "dumb").dim(line)}\n`);
   }
 
   const started = now();

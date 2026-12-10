@@ -3581,6 +3581,8 @@ async function me(c: Ctx): Promise<Response> {
  * kimiLeftAtMix}`, or null without one. `packLeftAtMix` is the real-token balance of the
  * account's unexpired top-up packs (0 when there are none); `kimiLeftAtMix` is the paid plan's
  * Kimi week left in real tokens, or null when the plan has no Kimi row (always null on Free).
+ * A paid plan with no DeepSeek limit (ENG-514/U1's no-weekly-cap state) gets `{uncapped: true}`
+ * instead of a week: there is no finite number to report.
  */
 async function planWeek(c: Ctx, githubId: number) {
   const [{ config }, bars, packs] = await Promise.all([runtime(c), planAccountFor(c, githubId), account(c, githubId).packsActive(c.now())]);
@@ -3603,6 +3605,9 @@ async function planWeek(c: Ctx, githubId: number) {
     const free = freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, now: c.now() });
     return { tokensPerWeek: free.tokensPerWeek, usedAtMix: free.usedAtMix, leftAtMix: free.leftAtMix, label: PLAN_MIX_LABEL, resetsAt: free.resetsAt, packLeftAtMix, kimiLeftAtMix: null };
   }
+  // A paid plan with no DeepSeek limit: the no-weekly-cap state ENG-514 (U1) would create. There
+  // is no finite number to report, so the client is told that rather than shown nothing.
+  if (bars.state.tier !== "none") return { uncapped: true, label: PLAN_MIX_LABEL, packLeftAtMix, kimiLeftAtMix: null };
   return null;
 }
 

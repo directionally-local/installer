@@ -171,6 +171,19 @@ describe("/v1/me?week=1: real-token balances (ENG-478)", () => {
     assert.equal(week.kimiLeftAtMix, planLimits("plus", config()).find((limit) => limit.model === KIMI)!.realTokens);
   });
 
+  it("says uncapped on a paid plan with no DeepSeek limit (ENG-514's no-weekly-cap state)", async () => {
+    // U1 takes the weekly DeepSeek cap off a paid plan, leaving no DeepSeek row to report. The
+    // week must say so rather than show a finite number (or nothing) for an effectively uncapped week.
+    const service = await world({ PAID_PLANS: "true", PLAN_TOKENS_PLUS_DEEPSEEK: "0" });
+    await subscribe(service, "plus");
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const week = (await me(service, token)).week;
+    assert.ok(week, "an uncapped paid account still gets a week object");
+    assert.equal(week.uncapped, true);
+    assert.equal(week.leftAtMix, undefined, "no finite number for an uncapped week");
+    assert.equal(week.label, "95.5% caching applied");
+  });
+
   it("gives a free account with no packs packLeftAtMix 0", async () => {
     const service = await world({ FREE_PLAN: "on" });
     const token = (await service.signIn({ id: 100, login: "alice" })).access_token;

@@ -70,6 +70,45 @@ describe("launchHarness: experiment R1's line (ENG-478)", () => {
     assert.doesNotMatch(err, /DeepSeek tokens left/);
     assert.doesNotMatch(out, /DeepSeek tokens left/);
   });
+
+  it("reads the week alongside the agent's setup, never before it, and prints before the agent starts", async () => {
+    // A read that takes a tick: if the launch waited on it first, prepare would run after it.
+    // Concurrent with prepare, prepare runs first and the line is still printed before spawn.
+    const seen: string[] = [];
+    let err = "";
+    let errAtSpawn = "";
+    const spec: HarnessLaunch = {
+      ...SPEC,
+      prepare: async () => {
+        seen.push("prepare");
+        return { env: { PATH: "/x" }, args: ["--flag"], removed: [] };
+      },
+    };
+    const code = await launchHarness(spec, [], { out: () => {}, err: (text) => { err += text; } }, {
+      env: { PATH: "/x" },
+      platform: "linux",
+      find: async () => "/bin/stub",
+      dlKey: async () => DL_KEY,
+      weekStatus: async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        seen.push("week");
+        return LINE;
+      },
+      spawn: () => {
+        seen.push("spawn");
+        errAtSpawn = err;
+        return fakeChild(0);
+      },
+      onSignal: () => () => {},
+      setInterval: () => ({ unref: () => {} }),
+      clearInterval: () => {},
+      terminal: false,
+      stdoutIsTerminal: false,
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(seen, ["prepare", "week", "spawn"], "the read overlaps prepare and the agent starts last");
+    assert.match(errAtSpawn, /~240M DeepSeek tokens left this week/, "the line is printed before the agent starts");
+  });
 });
 
 describe("launchHarness on win32", () => {
