@@ -5596,6 +5596,50 @@ export class DirectoryObject extends DurableObject {
       .toArray();
   }
 
+  /**
+   * ENG-477: referrals per UTC (Monday) week over [from, to), for the stats feed and the growth
+   * scorecard, plus the latest rows for a hand check. Logins only, never emails or names.
+   */
+  async referralsReport(input: { from: number; to: number; recentLimit?: number }): Promise<{
+    weeks: Array<{ weekStart: string; linksUsed: number; ok: number; self: number; unknownCode: number; sameNetwork: number }>;
+    recent: Array<{ at: string; code: string; outcome: string; referred: string | null; referrer: string | null }>;
+    totals: { linksUsed: number; ok: number; blocked: number };
+  }> {
+    const sql = this.ctx.storage.sql;
+    const rows = sql.exec<{ at: number; outcome: string }>("SELECT at, outcome FROM referrals WHERE at >= ? AND at < ?", input.from, input.to).toArray();
+    const weeks = new Map<number, { linksUsed: number; ok: number; self: number; unknownCode: number; sameNetwork: number }>();
+    for (let week = weekStart(input.from); week < input.to; week += WEEK_MS) weeks.set(week, { linksUsed: 0, ok: 0, self: 0, unknownCode: 0, sameNetwork: 0 });
+    for (const row of rows) {
+      const week = weeks.get(weekStart(row.at));
+      if (!week) continue;
+      week.linksUsed++;
+      if (row.outcome === "ok") week.ok++;
+      else if (row.outcome === "self") week.self++;
+      else if (row.outcome === "unknown_code") week.unknownCode++;
+      else if (row.outcome === "same_network") week.sameNetwork++;
+    }
+    const recent = sql
+      .exec<{ at: number; code: string; outcome: string; referred: string | null; referrer: string | null }>(
+        `SELECT r.at, r.code, r.outcome, p.login AS referred, q.login AS referrer
+           FROM referrals r
+           LEFT JOIN people p ON p.github_id = r.referred_id
+           LEFT JOIN people q ON q.github_id = r.referrer_id
+          WHERE r.at >= ? AND r.at < ?
+          ORDER BY r.at DESC LIMIT ?`,
+        input.from,
+        input.to,
+        Math.min(Math.max(input.recentLimit ?? 20, 1), 100),
+      )
+      .toArray();
+    const totals = { linksUsed: rows.length, ok: rows.filter((row) => row.outcome === "ok").length, blocked: 0 };
+    totals.blocked = totals.linksUsed - totals.ok;
+    return {
+      weeks: [...weeks.entries()].map(([week, counts]) => ({ weekStart: isoDay(week), ...counts })),
+      recent: recent.map((row) => ({ ...row, at: new Date(row.at).toISOString() })),
+      totals,
+    };
+  }
+
   /** Once a UTC day: yesterday's hashes and salt go, and counts older than REFUSALS_KEEP_DAYS. */
   #pruneRefusals(day: number): void {
     const sql = this.ctx.storage.sql;
