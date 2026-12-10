@@ -3341,19 +3341,22 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for a GitHub sign-in with none, in one step with its
    * record; the existing account when the identity already has one (a race).
    */
-  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; now: number }): Promise<{ account: number; created: boolean }> {
+  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
       insertFreePlan(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, now: input.now });
-      // ENG-477: the dl.new sign-up link's first-touch tags, kept once like the device path does.
-      if (input.signupCampaign) {
+      // ENG-477: where the sign-up came from, kept once like the device path does: the link's
+      // first-touch tags when it had them, else the page's first-touch source ("direct", or a
+      // referring host).
+      const signupSource = input.signupCampaign?.source ?? input.signupSource;
+      if (signupSource) {
         sql.exec(
           "UPDATE people SET signup_source = ?, signup_campaign = ? WHERE github_id = ? AND signup_source IS NULL",
-          input.signupCampaign.source,
-          input.signupCampaign.campaign,
+          signupSource,
+          input.signupCampaign?.campaign ?? null,
           account,
         );
       }

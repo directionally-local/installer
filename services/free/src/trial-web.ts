@@ -397,7 +397,7 @@ export function freePlanSignalReason(check: TrialCheck | undefined, config: Pick
  * free_plan_unavailable with `reason` and `plansUrl`). Moderation and blocks apply to its requests
  * as to everyone's.
  */
-export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: string; email: string; check: TrialCheck | undefined; referralCode?: string; signupCampaign?: Campaign }): Promise<{ account: number; created: boolean } | Response> {
+export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: string; email: string; check: TrialCheck | undefined; referralCode?: string; signupCampaign?: Campaign; signupSource?: string }): Promise<{ account: number; created: boolean } | Response> {
   const { config } = await runtime(c);
   const dir = directory(c);
   // Same refusals as before; each one also writes its reason to the funnel (funnel-events.ts), once per GitHub id a day.
@@ -433,7 +433,7 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   if (await dir.emailInUse(norm, 0)) return refuse("used", FREE_PLAN_EMAIL_USED_MESSAGE, "email_used");
   const domain = emailDomain(norm);
   if (!PUBLIC_EMAIL_DOMAINS.has(domain) && check !== undefined && check.level !== "full" && (await dir.domainSignupsSince(domain, c.now() - DAY_MS)) >= config.domainSignupsPerDay) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "domain_limit");
-  const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), now: c.now() });
+  const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), now: c.now() });
   if (!started.created) return started;
   const person = account(c, started.account);
   const stored = await dir.getPerson(started.account);

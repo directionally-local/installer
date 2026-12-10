@@ -1060,12 +1060,15 @@ async function githubSession(c: Ctx): Promise<Response> {
   // ENG-477: the sign-up link's first-touch tags, sent by the page with the handoff. Plain tags
   // only; a missing or malformed campaign is simply no campaign.
   const campaign = parseCampaign(body.campaign);
+  // ENG-477: a plain first-touch source for a sign-up with no utm tags (the page's referrer host
+  // or "direct"). A value that isn't a plain tag is simply no source.
+  const source = typeof body.source === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(body.source) ? body.source : undefined;
   // The Free plan (free-plan.ts), while it is on: a GitHub sign-in with no account and no payment
   // makes a Free account instead of the pending "pick a plan" sign-in (and instead of the no-card
   // trial on dl.new/trial: one no-card option). Refused there, dl.new/trial says why; the other
   // pages hold the sign-in for a plan as before.
   if (!body.sessionId && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
-    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}) };
+    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}), ...(source ? { signupSource: source } : {}) };
     const started = await freePlanSignIn(c, identity);
     if (started instanceof Response) {
       if (body.trial === true) return started;
