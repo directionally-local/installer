@@ -124,6 +124,19 @@ describe("browser sign-in", () => {
     assert.doesNotMatch(csp, /script-src/);
   });
 
+  it("the confirm page lets its GitHub button reach github.com (form-action), and no other page widens it", async () => {
+    const service = await createService();
+    const issued = (await (await service.request("POST", "/v1/device/code", { body: {} })).json()) as { user_code: string };
+    const confirm = await service.request("GET", `/device?user_code=${issued.user_code}`);
+    const csp = confirm.headers.get("content-security-policy") ?? "";
+    // /device/authorize answers the form with a 302 to github.com; the browser blocks a form-action
+    // destination that isn't listed, and by then the code has been spent (every terminal sign-in broke).
+    assert.match(csp, /form-action 'self' https:\/\/github\.com/);
+    assert.doesNotMatch(csp, /script-src/);
+    const entry = await service.request("GET", "/device");
+    assert.match(entry.headers.get("content-security-policy") ?? "", /form-action 'self';/, "the code-entry page keeps the strict policy");
+  });
+
   it("links the privacy policy and terms on the sign-in pages", async () => {
     const service = await createService();
     const entry = await (await service.request("GET", "/device")).text();

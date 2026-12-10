@@ -31,6 +31,12 @@ export const BRAND_ORIGIN = "https://dl.new";
 export const PAGES_CSP =
   `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: ${BRAND_ORIGIN}; font-src ${BRAND_ORIGIN}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
 
+/** Where a sign-in form may post: this site, and GitHub for the OAuth hand-off (ENG-410's /device/authorize
+ *  302s to github.com, and with form-action 'self' the browser blocked that redirect after the code was
+ *  already spent, which broke every terminal sign-in). Only the sign-in pages carry this wider policy. */
+export const SIGN_IN_CSP = PAGES_CSP.replace("form-action 'self'", "form-action 'self' https://github.com");
+
+
 const GITHUB_MARK = `<svg viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>`;
 
 /** The dl.new brand's fonts and light and dark tokens; the admin dashboard uses them too. */
@@ -148,9 +154,9 @@ export function codeAge(createdAt: number, now: number): string {
 export function confirmPage(userCode: string, ref?: string, requested?: string): Response {
   const code = escapeHtml(userCode);
   const when = requested ? `<p class="fine">This code was requested ${escapeHtml(requested)}. Only continue if you started <code>dl</code> sign-in yourself, on your own computer, just now.</p>\n` : "";
-  return shell(
-    "Confirm sign-in",
-    `<h1>Sign in to dl</h1>
+  return page({
+    title: `Confirm sign-in · ${PRODUCT_NAME}`,
+    body: `${HEADER}\n<main>\n<h1>Sign in to dl</h1>
 <p class="lede">Check that your terminal shows</p>
 <p class="chip"><code>${code}</code></p>
 ${when}
@@ -165,8 +171,11 @@ ${ref ? `    <input type="hidden" name="ref" value="${escapeHtml(ref)}">\n` : ""
     <button class="link" type="submit">This isn't my code</button>
   </form>
 </div>
-${DISCLOSURE}`,
-  );
+${DISCLOSURE}\n</main>\n${FOOTER}`,
+    status: 200,
+    style: STYLE,
+    csp: SIGN_IN_CSP,
+  });
 }
 
 /**
