@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.80.0](https://github.com/directionally-local/installer/compare/v0.79.0...v0.80.0) (2026-12-11)
+
+
+### Features
+
+* **free:** +30 min no-first-request nudge email, 50/50 holdout (A1) ([#740](https://github.com/directionally-local/installer/issues/740)) ([4eb3191](https://github.com/directionally-local/installer/commit/4eb31914ab44b89ca41f733e89fc0dabb5d9261f))
+* **free:** per-account plan, weekly real tokens and cap hit for the feed (ENG-477) ([#746](https://github.com/directionally-local/installer/issues/746)) ([602dad1](https://github.com/directionally-local/installer/commit/602dad1f38b3cff8c640947fb7f974dfad97b2e8))
+
+
+### Bug Fixes
+
+* **free:** a first-touch source for sign-ups with no utm tags (ENG-477) ([#747](https://github.com/directionally-local/installer/issues/747)) ([a8fbe08](https://github.com/directionally-local/installer/commit/a8fbe08e1a2f6ad18eb3e0e5d68cfe9dcdf2b8fc))
+* **free:** a referral code matching the account's own stored login is self (ENG-477) ([#748](https://github.com/directionally-local/installer/issues/748)) ([826f80d](https://github.com/directionally-local/installer/commit/826f80ddc95903fc55b4a4826aae444bbc8533f2))
+* **free:** a token grant raises a Free winner spend cap so a prize is spendable (ENG-546) ([#759](https://github.com/directionally-local/installer/issues/759)) ([6c9d3a5](https://github.com/directionally-local/installer/commit/6c9d3a513344f0fa2517f3bae981e8441c25fb21))
+* **free:** assign R1 only from a client that shows the line, and report trials and the shared budget (ENG-478) ([#754](https://github.com/directionally-local/installer/issues/754)) ([c118be0](https://github.com/directionally-local/installer/commit/c118be0d671bd40bbced21e5d2557038f2d44df4))
+* **free:** bind internalAmong as one JSON parameter so admin metrics fits the 100-variable limit (ENG-478) ([#752](https://github.com/directionally-local/installer/issues/752)) ([18c0ae9](https://github.com/directionally-local/installer/commit/18c0ae90bfaf3b463432cbb037efe6e3ce65b4a3))
+* **free:** device sign-in works in in-app browsers that send no origin information (ENG-555) ([#761](https://github.com/directionally-local/installer/issues/761)) ([7782bff](https://github.com/directionally-local/installer/commit/7782bff8244af11a565cad3208450ff3f284cb4d))
+* **free:** name old Autopilot, ZCode and claude/ requests, and stop folding real agents into other (ENG-477) ([#749](https://github.com/directionally-local/installer/issues/749)) ([ef1812f](https://github.com/directionally-local/installer/commit/ef1812fa186d403c8fc4cc7ffa1f933027694f3d))
+* **free:** quote the install.ps1 link on the nudge's irm line so a bare & doesn't break the paste (ENG-343) ([#753](https://github.com/directionally-local/installer/issues/753)) ([6e36570](https://github.com/directionally-local/installer/commit/6e365702e39b64c50daf2550d13c5d95b8bf4249))
+* **free:** stop blocked accounts poisoning the creation-batch gate, and make the refusal reason readable (ENG-561) ([#764](https://github.com/directionally-local/installer/issues/764)) ([5540414](https://github.com/directionally-local/installer/commit/5540414551a6deeda6b56f447a2a6bd9a35d9061))
+* **free:** the sign-in confirm page may post to GitHub (form-action), so terminal sign-in works again ([#760](https://github.com/directionally-local/installer/issues/760)) ([3ba3f12](https://github.com/directionally-local/installer/commit/3ba3f125a03b654d6609484c25b1a628657d3072))
+* **laptop:** set autoupdate/telemetry flags directly instead of CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC (ENG-528) ([#758](https://github.com/directionally-local/installer/issues/758)) ([a09ecfd](https://github.com/directionally-local/installer/commit/a09ecfd3d20c2d82c884aaad21178d1fa4f34749))
+
 ## [0.79.0](https://github.com/directionally-local/installer/compare/v0.78.0...v0.79.0) (2026-12-10)
 
 
