@@ -20,6 +20,9 @@
  * outcome once per account per UTC day with `result` (pass/fail) and, on a fail, the `step`. It is
  * not in the path because not every run makes it (it is skippable, and a first `dl <agent>` skips
  * the router altogether), so it never becomes the denominator of the step after it.
+ *
+ * `invite_shown` (ENG-479) is a branch event: one row per time the invite line is put in front of
+ * a person, with `props.surface` = "cli" or "usage". Never the link, the code or a token.
  */
 export const FUNNEL_EVENTS = [
   "web_visit",
@@ -47,6 +50,8 @@ export const FUNNEL_EVENTS = [
   // Experiment R1's branch events (ENG-478): their own counts are what's read.
   "r1_assigned",
   "r1_shown",
+  // ENG-479: the invite line was put in front of a person (props.surface: "cli" or "usage").
+  "invite_shown",
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
@@ -56,7 +61,7 @@ export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
  * referring host, the hero variant (?v=a|b|c|d) and the install method the copy button used
  * (curl or npm), never anything about the person.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm", "surface"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 

@@ -130,7 +130,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
@@ -669,6 +669,7 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "POST" && path === "/v1/chat/completions") return chatCompletions(c);
   if (path === "/v1/responses" || path.startsWith("/v1/responses/")) return responses(c, path, method);
   if (method === "POST" && path === "/v1/events") return events(c);
+  if (method === "POST" && path === "/v1/invite/shown") return inviteShown(c);
   if (path === "/v1/autopilot-keys" || path.startsWith("/v1/autopilot-keys/")) return autopilotKeys(c, path.slice("/v1/autopilot-keys".length).replace(/^\//, ""), method);
   if (path === "/v1/harness-keys" || path.startsWith("/v1/harness-keys/")) return harnessKeys(c, path.slice("/v1/harness-keys".length).replace(/^\//, ""), method);
   if (path.startsWith("/anthropic/")) return anthropic(c, path.slice("/anthropic".length), method);
@@ -1499,8 +1500,6 @@ async function deliver(c: Pick<Ctx, "config" | "env" | "fetch" | "base" | "now">
 
 /** The old token top-up lasted 30 days; a late webhook for one still grants it that long. */
 const LEGACY_TOPUP_DAYS = 30;
-/** A referral reward's expiry, in days (ENG-99). */
-const REFERRAL_REWARD_DAYS = 30;
 
 /** Usage dollars a dollar top-up adds: the paid amount (cents, before tax) times the multiplier, to the cent. */
 export function topupUsage(paidCents: number, multiplier: number): number {
@@ -4236,6 +4235,35 @@ async function events(c: Ctx): Promise<Response> {
   const cleaned = identity.harness ? batch.map((event) => ({ ...event, props: { ...event.props, harness: identity.harness } })) : batch;
   const accepted = await directory(c).recordEvents(identity.githubId, cleaned, c.now());
   return json({ accepted }, 202);
+}
+
+const INVITE_WEEKLY_MS = 7 * DAY_MS;
+const INVITE_REQUEST_WINDOW_MS = DAY_MS;
+/**
+ * POST /v1/invite/shown (ENG-479): the CLI asks, once at the end of a session, whether to show its
+ * invite line. {show:true, line, link} at most once per account in 7 days, and only when the reward
+ * is on, the account has a code and it made a request since the last day began (the session that
+ * just ended did work). Answering true writes the invite_shown funnel row (surface "cli").
+ * {show:false} otherwise; never a 4xx for a quiet no.
+ *
+ * A harness key is allowed: `dl claude` and the other agents run on one, and this answer is the
+ * owner's own link; nothing else is charged or exposed.
+ */
+async function inviteShown(c: Ctx): Promise<Response> {
+  const identity = await authenticate(c, { keys: true, toolKeys: true, autopilotKeys: true, harness: true });
+  if (identity instanceof Response) return identity;
+  const guarded = await apiGuard(c, identity);
+  if (guarded) return guarded;
+  c.callerId = identity.githubId;
+  const { config, person } = await runtime(c);
+  if (!referralRewardOn(config) || !person?.referral) return json({ show: false });
+  const now = c.now();
+  if (!(await directory(c).requestedSince(identity.githubId, now - INVITE_REQUEST_WINDOW_MS))) return json({ show: false });
+  if (await directory(c).inviteShownSince(identity.githubId, now - INVITE_WEEKLY_MS, "cli")) return json({ show: false });
+  const link = referralLink(config.referralLinkBase, person.referral.code);
+  const line = referralInviteLine(link, config.referralRewardRealTokens, REFERRAL_REWARD_DAYS);
+  await recordFunnel(c, { id: `invite:cli:${identity.githubId}:${now}`, at: now, event: "invite_shown", account: identity.githubId, props: { surface: "cli" } });
+  return json({ show: true, line, link });
 }
 
 // ─── Autopilot launched by dl ───────────────────────────────────────────────
