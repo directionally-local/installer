@@ -90,6 +90,7 @@ describe("the Free plan: settings, math and copy", () => {
       "freePlanTokens.hy4": 16_000_000,
       "freePlanTokens.glm": 3_000_000,
       freePlanWeeklyUsdCap: 150,
+      freeGrantWeeklyUsdCap: 20,
       freePlanMinAccountAgeDays: 90,
       freePlanAllowlist: [],
       freePlanDeviceSignIn: false,
