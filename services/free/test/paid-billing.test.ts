@@ -18,6 +18,11 @@ async function world(vars: Record<string, string> = {}) {
   return { service, stripe };
 }
 
+/** The #growth Slack webhook (ENG-485, ENG-560): money in and money out both post here. */
+const GROWTH = "https://hooks.slack.com/services/T000/B000/growth";
+const growthPosts = (service: Service): string[] =>
+  service.calls.webhooks.filter((call) => call.url === GROWTH).map((call) => String(call.body.text ?? ""));
+
 async function paidAccount(service: Service, stripe: FakeStripe, plan: "starter" | "plus" | "max" = "starter", email = "pat@example.com") {
   const session = await buy(service, stripe, plan, email);
   const signedIn = await emailSignIn(service, email, session.id);
@@ -197,7 +202,7 @@ describe("orphaned subscriptions", () => {
   const orphanAlerts = (service: Service) => service.calls.emails.filter((message) => message.raw.includes("Subject: dl.new: orphaned plan subscription cancelled"));
 
   it("cancels and refunds a second payment claimed onto an account that has a plan", async () => {
-    const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com" });
+    const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com", GROWTH_WEBHOOK_URL: GROWTH });
     const { token, account } = await paidAccount(service, stripe, "plus");
     const extra = await buy(service, stripe, "starter", "pat@example.com");
     const twice = await service.request("POST", "/web/checkout/claim", { token, body: { sessionId: extra.id }, headers: DL });
@@ -212,6 +217,14 @@ describe("orphaned subscriptions", () => {
     assert.equal(stripe.refunds[0]!.get("reason"), "duplicate");
     assert.equal(orphanAlerts(service).length, 1);
     assert.match(orphanAlerts(service)[0]!.raw, /\(duplicate\)/);
+    // Money left: #growth hears it, with the amount, why, and Valerie tagged (ENG-560).
+    const refundLines = growthPosts(service).filter((text) => text.startsWith("Refund"));
+    assert.equal(refundLines.length, 1, growthPosts(service).join("\n---\n"));
+    assert.equal(refundLines[0], "Refund — $7 (duplicate)\nMoney out, not revenue.\ncc <@U0CN6QB1P8Q>");
+    // Never the customer's email, name, account or Stripe ids.
+    assert.ok(!refundLines[0]!.includes("pat@example.com"), refundLines[0]);
+    assert.ok(!refundLines[0]!.includes("cus_"), refundLines[0]);
+    assert.ok(!refundLines[0]!.includes("sub_"), refundLines[0]);
     // The account keeps its plan.
     assert.equal(await accountObject(service, account).paidPlan(service.clock.now), "plus");
     // Trying again doesn't refund, cancel or alert twice.
@@ -219,10 +232,11 @@ describe("orphaned subscriptions", () => {
     assert.equal(await errorCode(again), "already_subscribed");
     assert.equal(service.calls.stripe.filter((call) => call.method === "DELETE").length, 1);
     assert.equal(orphanAlerts(service).length, 1);
+    assert.equal(growthPosts(service).filter((text) => text.startsWith("Refund")).length, 1);
   });
 
   it("cancels the subscription of a payment nobody claimed in 7 days, without refunding it", async () => {
-    const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com" });
+    const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com", GROWTH_WEBHOOK_URL: GROWTH });
     const session = await buy(service, stripe, "plus", "late@example.com");
     await webhook(service, "checkout.session.completed", stripe.sessionObject(session, false));
     service.clock.now += 8 * 86_400_000;
@@ -234,6 +248,8 @@ describe("orphaned subscriptions", () => {
     assert.equal(stripe.refunds.length, 0);
     assert.equal(orphanAlerts(service).length, 1);
     assert.match(orphanAlerts(service)[0]!.raw, /\(unclaimed\)/);
+    // No refund happened, so #growth gets no refund line (only a payment line announces money).
+    assert.deepEqual(growthPosts(service).filter((text) => text.startsWith("Refund")), []);
     assert.equal(await accountObject(service, parseAccountId(signedIn.account.accountId)!).paidPlan(service.clock.now), "starter", "the other plan is untouched");
     // The status page asking again changes nothing.
     assert.equal(((await (await service.request("GET", `/web/checkout/${session.id}`)).json()) as any).status, "expired");
@@ -242,7 +258,7 @@ describe("orphaned subscriptions", () => {
   });
 
   it("refunds and cancels a renewal of a Checkout nobody claimed", async () => {
-    const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com" });
+    const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com", GROWTH_WEBHOOK_URL: GROWTH });
     const session = await buy(service, stripe, "starter", "gone@example.com");
     await webhook(service, "checkout.session.completed", stripe.sessionObject(session, false));
     const subscription = stripe.subscriptions.get(session.subscription!)!;
@@ -255,6 +271,11 @@ describe("orphaned subscriptions", () => {
     assert.equal(stripe.refunds.length, 1);
     assert.equal(stripe.refunds[0]!.get("payment_intent"), "pi_for_in_renew");
     assert.equal(orphanAlerts(service).length, 1);
+    // An orphaned renewal's refund is posted once (the paid renewal's own payment post is absent: the refund returns before it).
+    const refundLines = growthPosts(service).filter((text) => text.startsWith("Refund"));
+    assert.equal(refundLines.length, 1, growthPosts(service).join("\n---\n"));
+    assert.equal(refundLines[0], "Refund — $7 (orphan)\nMoney out, not revenue.\ncc <@U0CN6QB1P8Q>");
+    assert.ok(!refundLines[0]!.includes("gone@example.com"), refundLines[0]);
   });
 });
 
@@ -321,7 +342,7 @@ describe("billing", () => {
   });
 
   it("records a refund request, and the admin refunds the first payment and cancels within 24 hours", async () => {
-    const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com" });
+    const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com", GROWTH_WEBHOOK_URL: GROWTH });
     const { session, account, token, signedIn } = await paidAccount(service, stripe);
     const request = await service.request("POST", "/web/billing/refund-request", { token, body: { reason: "not for me" } });
     assert.equal(request.status, 200);
@@ -339,7 +360,13 @@ describe("billing", () => {
     assert.equal(stripe.refunds[0]!.get("payment_intent"), `pi_for_${stripe.subscriptions.get(session.subscription!)!.latest_invoice}`);
     assert.equal(stripe.subscriptions.get(session.subscription!)!.status, "canceled");
     assert.equal(await accountObject(service, account).paidPlan(service.clock.now), null);
+    // The owner-approved refund is in #growth, tagged and marked not revenue (ENG-560).
+    const refundLines = growthPosts(service).filter((text) => text.startsWith("Refund"));
+    assert.equal(refundLines.length, 1, growthPosts(service).join("\n---\n"));
+    assert.equal(refundLines[0], "Refund — $7 (owner-approved)\nMoney out, not revenue.\ncc <@U0CN6QB1P8Q>");
+    assert.ok(!refundLines[0]!.includes("pat@example.com"), refundLines[0]);
     assert.equal(await errorCode(await service.request("POST", "/admin/paid/refund", { headers: { cookie: await adminCookie(service) }, body: { accountId: signedIn.account.accountId } })), "already_refunded");
+    assert.equal(growthPosts(service).filter((text) => text.startsWith("Refund")).length, 1, "a repeat refund posts nothing");
     assert.equal(((await (await service.request("GET", "/admin/paid/refund-requests", { headers: { cookie: await adminCookie(service) } })).json()) as any).requests[0].refundedAt !== null, true);
   });
 

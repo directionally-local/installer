@@ -5,7 +5,7 @@ import { PAID_VARS, PRICES, WEBHOOK_SECRET } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the module reaches app.ts, which needs its cloudflare: stubs.
-const { growthPayment, growthPaymentText } = await import("../src/growth-payments.js");
+const { growthPayment, growthPaymentText, growthRefundText } = await import("../src/growth-payments.js");
 
 /**
  * #growth posts on every real dl.new payment: new subscriptions, renewals, plan changes and
@@ -170,5 +170,24 @@ describe("growth payment text (pure)", () => {
 
   it("never posts a plan Checkout: its first invoice does", () => {
     assert.equal(growthPayment(event("checkout.session.completed", { metadata: { product: "plan", plan: "plus" }, payment_status: "paid", amount_total: 2000 }), PRICES), undefined);
+  });
+
+  it("a refund is never a payment notice, so it can never reach a payment total (ENG-560)", () => {
+    // Stripe's refund events say nothing about a purchase: they must not become a GrowthPayment row.
+    assert.equal(growthPayment(event("charge.refunded", { id: "ch_1", amount: 700, amount_refunded: 700, refunded: true }), PRICES), undefined);
+    assert.equal(growthPayment(event("refund.created", { id: "re_1", amount: 700, charge: "ch_1" }), PRICES), undefined);
+  });
+});
+
+describe("growth refund notices (ENG-560)", () => {
+  it("says Refund, the amount, the reason, and plainly that it is not revenue", () => {
+    const text = growthRefundText({ reason: "duplicate", amountCents: 700, currency: "usd" });
+    assert.equal(text, "Refund — $7 (duplicate)\nMoney out, not revenue.\ncc <@U0CN6QB1P8Q>");
+    assert.ok(!/New subscription|Renewal|Plan change|Top-up/.test(text), text);
+    assert.ok(!text.replace("<@U0CN6QB1P8Q>", "").includes("@"), "only the Valerie mention is an @");
+  });
+
+  it("has no amount when Stripe returned none", () => {
+    assert.equal(growthRefundText({ reason: "orphan", amountCents: null, currency: "usd" }), "Refund — orphan\nMoney out, not revenue.\ncc <@U0CN6QB1P8Q>");
   });
 });
