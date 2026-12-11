@@ -60,6 +60,8 @@ export const RUNTIME_SETTINGS = {
   "planCost.max": { kind: "tokens", env: "PLAN_COST_MAX" },
   /** ENG-317: the weekly real-token guard: "off", "observe" (serve and count would-stops; the default) or "enforce" (refuse). */
   planCostGuard: { kind: "costGuardMode", env: "PLAN_COST_GUARD" },
+  /** ENG-514: the Plus/Max no-weekly-DeepSeek-cap test (default off). */
+  deepseekUncappedTest: { kind: "flag", env: "DEEPSEEK_UNCAPPED_TEST" },
   /**
    * ENG-331: accounts (numeric id as a string) that get per-model weekly caps instead of the
    * shared budget until their moment (Unix ms). Set here, not from env.
