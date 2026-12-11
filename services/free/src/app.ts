@@ -7676,7 +7676,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ githubId, revoked });
   }
 
-  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|delete|reset))?$/.exec(rest);
+  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|delete|reset|internal))?$/.exec(rest);
   if (match) {
     const githubId = Number(match[1]);
     const action = match[2];
@@ -7719,6 +7719,24 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       return json({ githubId, ...(await revokeTokens(c, githubId, now)) });
     }
     if ((action === "delete" || action === "reset") && method === "POST") return deletePerson(c, githubId, (await readJson(c)) ?? {}, actor, action === "reset");
+    // POST /admin/people/:githubId/internal {name}: flags an account that already exists as an
+    // internal service account (internal-accounts.ts), by name. Internal means unmetered and
+    // excluded from the stats (funnel-events.ts), so this is for our own test accounts only, never
+    // for a real user. 201 when this call made the row, 200 when it was already there; 404 for no
+    // such person, 409 when the name belongs to another account (it never renames).
+    if (action === "internal" && method === "POST") {
+      const body = (await readJson(c)) ?? {};
+      const name = internalAccountName(body.name);
+      if (!name) return apiError(400, "invalid_request", `Send {name}: 1 to ${INTERNAL_NAME_MAX} printable characters.`);
+      const flagged = await directory(c).flagInternalAccount({ githubId, name, actor });
+      if (!flagged.flagged) {
+        return flagged.code === "unknown_account"
+          ? apiError(404, "not_found", "No such person.")
+          : apiError(409, "name_taken", `Internal account name ${JSON.stringify(name)} already belongs to another account.`);
+      }
+      const marked = await account(c, githubId).markInternal(flagged.name);
+      return json({ githubId, accountId: accountIdOf(githubId), login: flagged.login, name: flagged.name, createdAt: new Date(flagged.createdAt).toISOString(), created: flagged.created, marked }, flagged.created ? 201 : 200);
+    }
     if ((action === "suspend" || action === "unsuspend") && method === "POST") {
       const status = action === "suspend" ? "suspended" : "active";
       if (!(await directory(c).setPersonStatus(githubId, status))) return apiError(404, "not_found", "No such person.");
