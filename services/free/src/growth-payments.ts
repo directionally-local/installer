@@ -8,6 +8,12 @@ import { invoiceAmount, invoiceChargedPrices, invoiceSubscription, type StripeEv
  * a plan change, and a top-up. Plain text: the plan, the amount, and new vs renewal. Never a
  * customer's email, name or GitHub login, and never a customer id. One post per Stripe event id.
  */
+/**
+ * The teammate #growth money posts tag (Valerie). A payment must never be silent, and this
+ * mention is the only personal detail in the post (ENG-485).
+ */
+export const GROWTH_MONEY_MENTION = "<@U0CN6QB1P8Q>";
+
 export type GrowthPayment = {
   kind: "new" | "renewal" | "change" | "topup";
   plan: PlanId | null;
@@ -101,6 +107,7 @@ export function growthPaymentText(p: GrowthPayment): string {
   if (p.kind !== "topup" && p.listCents !== null && p.chargedCents !== p.listCents) {
     lines.push(`List price ${money(p.listCents, p.currency)}/month.`);
   }
+  lines.push(`cc ${GROWTH_MONEY_MENTION}`);
   return lines.join("\n");
 }
 

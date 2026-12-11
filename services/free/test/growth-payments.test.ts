@@ -57,6 +57,7 @@ describe("growth payment notices", () => {
     assert.match(text, /Renewal/);
     assert.match(text, /dl\.new Plus/);
     assert.match(text, /\$20/);
+    assert.ok(text.includes("<@U0CN6QB1P8Q>"), text);
   });
 
   it("posts a new subscription and says when it charged less than list", async () => {
@@ -102,6 +103,7 @@ describe("growth payment notices", () => {
     const [text] = growthPosts(service);
     assert.ok(text, "no growth post");
     assert.match(text, /Top-up/);
+    assert.ok(text.includes("<@U0CN6QB1P8Q>"), text);
   });
 
   it("does not post a top-up with no amount", async () => {
@@ -142,7 +144,8 @@ describe("growth payment notices", () => {
     await send(service, "invoice.paid", object, "evt_privacy");
     const [text] = growthPosts(service);
     assert.ok(text, "no growth post");
-    assert.ok(!text.includes("@"), text);
+    // The only @ is the #growth mention; never the customer's address.
+    assert.ok(!text.replace("<@U0CN6QB1P8Q>", "").includes("@"), text);
     assert.ok(!text.includes("pat@example.com"), text);
     assert.ok(!text.includes("Pat Example"), text);
     assert.ok(!text.includes("cus_"), text);
@@ -158,11 +161,11 @@ describe("growth payment text (pure)", () => {
   };
 
   it("formats the five cases exactly", () => {
-    assert.equal(text(invoice({ billing_reason: "subscription_create" })), "New subscription — dl.new Plus ($20)");
-    assert.equal(text(invoice({ billing_reason: "subscription_create", amount_paid: 1000, total: 1000 })), "New subscription — dl.new Plus ($10 first month)\nList price $20/month.");
-    assert.equal(text(invoice({ billing_reason: "subscription_cycle" })), "Renewal — dl.new Plus ($20)");
-    assert.equal(text(invoice({ billing_reason: "subscription_update", amount_paid: 1000, total: 1000 })), "Plan change — dl.new Plus ($10 charged)\nList price $20/month.");
-    assert.equal(text({ id: "cs_t", payment_status: "paid", currency: "usd", amount_subtotal: 1000, amount_total: 1000, metadata: { product: "topup" } }, "checkout.session.completed"), "Top-up — $10");
+    assert.equal(text(invoice({ billing_reason: "subscription_create" })), "New subscription — dl.new Plus ($20)\ncc <@U0CN6QB1P8Q>");
+    assert.equal(text(invoice({ billing_reason: "subscription_create", amount_paid: 1000, total: 1000 })), "New subscription — dl.new Plus ($10 first month)\nList price $20/month.\ncc <@U0CN6QB1P8Q>");
+    assert.equal(text(invoice({ billing_reason: "subscription_cycle" })), "Renewal — dl.new Plus ($20)\ncc <@U0CN6QB1P8Q>");
+    assert.equal(text(invoice({ billing_reason: "subscription_update", amount_paid: 1000, total: 1000 })), "Plan change — dl.new Plus ($10 charged)\nList price $20/month.\ncc <@U0CN6QB1P8Q>");
+    assert.equal(text({ id: "cs_t", payment_status: "paid", currency: "usd", amount_subtotal: 1000, amount_total: 1000, metadata: { product: "topup" } }, "checkout.session.completed"), "Top-up — $10\ncc <@U0CN6QB1P8Q>");
   });
 
   it("never posts a plan Checkout: its first invoice does", () => {

@@ -1126,6 +1126,17 @@ The body is plain text: plan, amount and currency (subtotal, discount, tax), the
 customer's email, the account (`acct_…`, or "not set up yet") and the Stripe ids. No card details
 or secrets. A failed send logs only the error's name and never fails the webhook.
 
+The transport can be checked without a payment: `POST /admin/owner-alerts/test` (admin only)
+sends one plain-text message through the same `ALERT_EMAIL` binding, sender and recipient, and
+answers `{"sent": true, ...}`, or `503 owner_alerts_unconfigured` when either is missing.
+`GET /admin/config` carries `ownerAlerts: {emailTo, emailFrom, emailBinding}` so the live
+configuration can be read back.
+
+After every deploy, run `npm run check:free-deploy` (needs the deploy's Cloudflare env): it
+fails loudly if the live Worker is missing `ALERT_EMAIL_TO` or if `https://api.dl.new/v1/plans`
+is not answering 200. A secret survives a normal deploy but not an explicit `secret delete`,
+and that must never again be discovered from a customer who had already left.
+
 ### Runway alerts
 
 The threshold alerts above say when money has gone; the runway alerts (`src/runway.ts`) say
