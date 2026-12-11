@@ -77,8 +77,13 @@ class ResetStripe extends FakeStripe {
 
 const GH = { id: 5005, login: "octo", email: "octo@example.com" };
 
+/** The #growth Slack webhook (ENG-485, ENG-560): money in and money out both post here. */
+const GROWTH = "https://hooks.slack.com/services/T000/B000/growth";
+const growthPosts = (service: Service): string[] =>
+  service.calls.webhooks.filter((call) => call.url === GROWTH).map((call) => String(call.body.text ?? ""));
+
 async function world() {
-  const service = await createService({ ...PAID_VARS }, { userEmail: true });
+  const service = await createService({ ...PAID_VARS, GROWTH_WEBHOOK_URL: GROWTH }, { userEmail: true });
   const stripe = new ResetStripe(service);
   await service.signIn({ id: ADMIN_ID, login: "owner" });
   const admin = await adminCookie(service);
@@ -181,6 +186,23 @@ describe("POST /admin/people/:githubId/reset", () => {
     assert.equal((await reset(service, admin, GH.id, { confirmLogin: GH.login })).status, 404);
   });
 
+  it("a reset's refund posts one #growth line per refunded charge, with no email, name or id (ENG-560)", async () => {
+    const { service, stripe, admin } = await world();
+    const { session } = await paidGithubPerson(service, stripe);
+    const response = await reset(service, admin, GH.id, { confirmLogin: GH.login });
+    assert.equal(response.status, 200, await response.clone().text());
+    const lines = growthPosts(service).filter((text) => text.startsWith("Refund"));
+    assert.equal(lines.length, 1, growthPosts(service).join("\n---\n"));
+    assert.equal(lines[0], `Refund — $${session.amount_total / 100} (account-reset)\nMoney out, not revenue.\ncc <@U0CN6QB1P8Q>`);
+    // Never the customer's email, login, account or Stripe ids.
+    assert.ok(!lines[0]!.includes(GH.email), lines[0]);
+    assert.ok(!lines[0]!.includes(GH.login), lines[0]);
+    assert.ok(!lines[0]!.includes(session.customer!), lines[0]);
+    assert.ok(!lines[0]!.includes(session.subscription!), lines[0]);
+    // And the refund is still never a payment row.
+    assert.ok(!/New subscription|Renewal|Plan change|Top-up/.test(lines[0]!), lines[0]);
+  });
+
   it("is fine with a charge refunded and a subscription canceled in Stripe already", async () => {
     const { service, stripe, admin } = await world();
     const { session } = await paidGithubPerson(service, stripe);
@@ -191,6 +213,8 @@ describe("POST /admin/people/:githubId/reset", () => {
     const body = (await response.json()) as { stripe: Record<string, number> };
     assert.deepEqual(body.stripe, { subscriptionsCanceled: 0, refunds: 0, refundedCents: 0, customersDeleted: 1 });
     assert.equal(stripe.refunds.length, 0);
+    // No refund happened, so #growth gets no refund line (ENG-560).
+    assert.deepEqual(growthPosts(service).filter((text) => text.startsWith("Refund")), []);
   });
 
   it("ignores Stripe's 'already refunded' and 'No such customer' (a rerun after a partial reset)", async () => {

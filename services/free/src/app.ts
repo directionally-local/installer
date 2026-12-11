@@ -16,7 +16,7 @@ import { normalizeUserCode } from "./codes.js";
 import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, isPaidAccountNumber, parseApiKey, parseAutopilotKey } from "./accounts.js";
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
-import { sendGrowthPaymentNotice } from "./growth-payments.js";
+import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
 import { accountView, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
@@ -8244,10 +8244,12 @@ async function deletePerson(c: Ctx, githubId: number, body: Record<string, unkno
       if (!key) return apiError(503, "billing_unavailable", `This person has Stripe records but Stripe isn't configured. ${nothing}`);
       try {
         // Refunds land in the funnel account-less: the person's rows (funnel ones included) are
-        // deleted below, and the money still went back.
-        await wipeStripe(c.fetch, key, { customers: money.customers, subscriptions: money.subscriptions, payments: refs.payments }, stripe, (refunded) =>
-          recordFunnel(c, { id: `refund:${refunded.charge}`, at: c.now(), event: "refunded", props: { amountCents: refunded.amountCents } }),
-        );
+        // deleted below, and the money still went back. A reset's refunds are money out too, so
+        // each one says so in #growth, like the cancelOrphan and owner-approved paths (ENG-560).
+        await wipeStripe(c.fetch, key, { customers: money.customers, subscriptions: money.subscriptions, payments: refs.payments }, stripe, async (refunded) => {
+          await sendGrowthRefundNotice(c, { reason: "account-reset", amountCents: refunded.amountCents, currency: "usd" });
+          await recordFunnel(c, { id: `refund:${refunded.charge}`, at: c.now(), event: "refunded", props: { amountCents: refunded.amountCents } });
+        });
       } catch (error) {
         if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}. No data was deleted; run the reset again to finish.`, { stripe });
         throw error;
