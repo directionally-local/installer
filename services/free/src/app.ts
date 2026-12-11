@@ -4187,10 +4187,8 @@ async function planModels(c: Ctx, config: FreeConfig, githubId: number, isAdmin:
   return listed.filter((model) => planLimitFor(tier, model.id, config) !== undefined);
 }
 
-async function models(c: Ctx): Promise<Response> {
-  // OpenCode's and Grok Build's harness keys may list them too (dl opencode and dl grok read the list to configure themselves).
-  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "codex", "grok"], autopilotKeys: true });
-  if (identity instanceof Response) return identity;
+/** The models a caller may list, after the plan and client filters: /v1/models and the Anthropic list share it. */
+async function modelList(c: Ctx, identity: Caller): Promise<Response | { config: FreeConfig; listed: readonly FreeModel[]; weekUsd: Partial<Record<string, number>> | undefined }> {
   const guarded = await apiGuard(c, identity);
   if (guarded) return guarded;
   const { config, person } = await runtime(c);
@@ -4200,24 +4198,35 @@ async function models(c: Ctx): Promise<Response> {
   const offered = (await modelsFor(c, config, identity.githubId, person)).filter((model) => !heldFromClient(model, config.gpt6Clients, harness, isAdmin));
   const listed = await planModels(c, config, identity.githubId, isAdmin, offered);
   const weekUsd = listed.some((model) => capped(config, model)) ? await directory(c).personProviderWeek(identity.githubId, c.now()) : undefined;
-  return json({
-    object: "list",
-    data: listed.map((model) => ({
-      id: model.id,
-      object: "model",
-      owned_by: isRegistryProvider(model.provider) ? (listedUpstream(config, model) ?? model.provider) : model.provider,
-      name: model.name,
-      context_window: model.contextWindow,
-      max_output_tokens: model.maxOutputTokens,
-      vision: model.vision,
-      // "free", "trusted" (GPT-6), "opt-in" (a credit-limited provider, with its own weekly cap)
-      // or "pro" (dl Pro only; listed for Pro and admins, never for a free account).
-      access: accessOf(config, model),
-      // A capped model's weekly ration for this person (Pro-only, or GLM 5.3 Flash's cap), else
-      // absent (see /v1/me `proModels` and `cappedModels`).
-      ...(capped(config, model) ? { ration: rationView(config, model, weekUsd, c.now()) } : {}),
-    })),
-  });
+  return { config, listed, weekUsd };
+}
+
+/** One model as the lists show it (the Anthropic list adds `type: "model"`). */
+function modelEntry(config: FreeConfig, model: FreeModel, weekUsd: Partial<Record<string, number>> | undefined, now: number) {
+  return {
+    id: model.id,
+    object: "model",
+    owned_by: isRegistryProvider(model.provider) ? (listedUpstream(config, model) ?? model.provider) : model.provider,
+    name: model.name,
+    context_window: model.contextWindow,
+    max_output_tokens: model.maxOutputTokens,
+    vision: model.vision,
+    // "free", "trusted" (GPT-6), "opt-in" (a credit-limited provider, with its own weekly cap)
+    // or "pro" (dl Pro only; listed for Pro and admins, never for a free account).
+    access: accessOf(config, model),
+    // A capped model's weekly ration for this person (Pro-only, or GLM 5.3 Flash's cap), else
+    // absent (see /v1/me `proModels` and `cappedModels`).
+    ...(capped(config, model) ? { ration: rationView(config, model, weekUsd, now) } : {}),
+  };
+}
+
+async function models(c: Ctx): Promise<Response> {
+  // OpenCode's and Grok Build's harness keys may list them too (dl opencode and dl grok read the list to configure themselves).
+  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "codex", "grok"], autopilotKeys: true });
+  if (identity instanceof Response) return identity;
+  const list = await modelList(c, identity);
+  if (list instanceof Response) return list;
+  return json({ object: "list", data: list.listed.map((model) => modelEntry(list.config, model, list.weekUsd, c.now())) });
 }
 
 async function events(c: Ctx): Promise<Response> {
@@ -4420,20 +4429,28 @@ async function toAnthropicErrorResponse(response: Response, tool = false): Promi
 
 /**
  * The Anthropic Messages endpoint for Claude Code through `dl claude` (see anthropic.ts):
- * `POST /anthropic/v1/messages` (Claude Code adds `?beta=true`) and
- * `POST /anthropic/v1/messages/count_tokens`. Auth is a harness key, or a tool key (any
+ * `POST /anthropic/v1/messages` (Claude Code adds `?beta=true`),
+ * `POST /anthropic/v1/messages/count_tokens` and `GET /v1/models` (an Anthropic client's model
+ * list). Auth is a harness key, or a tool key (any
  * Anthropic-style tool, tool-keys.ts), as `x-api-key` or `Authorization: Bearer`. Served by DeepSeek unless it names Kimi exactly, and
  * goes through `chat` like any other: the same reservation, caps, trial, Pro, queue, dl-only
  * check and refusals, with the allowance scaled by `otherHarnessShare`.
  */
 async function anthropic(c: Ctx, path: string, method: string): Promise<Response> {
-  if (method !== "POST" || (path !== "/v1/messages" && path !== "/v1/messages/count_tokens")) {
+  const list = method === "GET" && path === "/v1/models";
+  if (!list && (method !== "POST" || (path !== "/v1/messages" && path !== "/v1/messages/count_tokens"))) {
     return anthropicErrorResponse(404, `${method} /anthropic${path} isn't a route: send POST /anthropic/v1/messages.`, "not_found");
   }
   const identity = await authenticate(c, { harness: ["claude-code"], apiKeyHeader: true, keys: true, toolKeys: true });
   if (identity instanceof Response) return toAnthropicErrorResponse(identity);
   const tool = identity.keyKind === "tool";
   if (identity.via !== "harness" && !tool) return anthropicErrorResponse(401, "Use the key dl claude sets (run dl claude), or an API key from dl api-key.", "invalid_token");
+  if (list) {
+    const listed = await modelList(c, identity);
+    if (listed instanceof Response) return toAnthropicErrorResponse(listed, tool);
+    const data = listed.listed.map((model) => ({ type: "model", ...modelEntry(listed.config, model, listed.weekUsd, c.now()) }));
+    return json({ data, has_more: false, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null });
+  }
   const raw = await c.request.text();
   const bodyBytes = new TextEncoder().encode(raw).length;
   if (bodyBytes > MAX_BODY_BYTES) return anthropicErrorResponse(413, "The request body is larger than 8 MB.", "request_too_large");

@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, allowServerKeys, completion, createService, luminalUsage, MODEL, NOW, sse, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -271,10 +272,70 @@ describe("POST /anthropic/v1/messages", () => {
     assert.equal(service.calls.luminal.length, 0);
   });
 
+  it("lists models for an Anthropic client with x-api-key, without going upstream", async () => {
+    const { service, token } = await world();
+    const { key } = await mint(service, token);
+    const response = await service.request("GET", "/anthropic/v1/models", { headers: { "x-api-key": key, "anthropic-version": "2023-06-01" } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { data: Array<{ id: string; type: string }>; has_more: boolean; first_id: string | null; last_id: string | null };
+    assert.ok(Array.isArray(body.data));
+    assert.ok(body.data.every((model) => typeof model.id === "string"));
+    assert.ok(body.data.some((model) => model.id === MODEL));
+    assert.equal(body.has_more, false);
+    assert.equal(body.first_id, body.data[0]!.id);
+    assert.equal(body.last_id, body.data.at(-1)!.id);
+    assert.equal(service.calls.luminal.length, 0);
+  });
+
+  it("lists the same models for an Anthropic client with a bearer", async () => {
+    const { service, token } = await world();
+    const { key } = await mint(service, token);
+    const ids = async (options: { token?: string; headers?: Record<string, string> }) =>
+      ((await (await service.request("GET", "/anthropic/v1/models", options)).json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
+    const viaHeader = await ids({ headers: { "x-api-key": key, "anthropic-version": "2023-06-01" } });
+    const viaBearer = await ids({ token: key, headers: { "anthropic-version": "2023-06-01" } });
+    assert.deepEqual(viaBearer, viaHeader);
+  });
+
+  it("refuses the model list without a key, in Anthropic's error shape", async () => {
+    const { service } = await world();
+    const response = await service.request("GET", "/anthropic/v1/models", { headers: { "anthropic-version": "2023-06-01" } });
+    assert.equal(response.status, 401);
+    assert.equal((await anthropicError(response)).type, "authentication_error");
+  });
+
+  it("refuses a dashboard server key on the model list, as on messages", async () => {
+    const { service, token } = await world();
+    allowServerKeys(service, 100);
+    const made = await service.request("POST", "/v1/keys", { token, body: { name: "box" } });
+    assert.equal(made.status, 201, await made.clone().text());
+    const { key } = (await made.json()) as { key: string };
+    const response = await service.request("GET", "/anthropic/v1/models", { token: key, headers: { "anthropic-version": "2023-06-01" } });
+    assert.equal(response.status, 401);
+    const error = await anthropicError(response);
+    assert.equal(error.type, "authentication_error");
+    assert.equal(error.code, "invalid_token");
+    assert.equal(error.message, "Use the key dl claude sets (run dl claude), or an API key from dl api-key.");
+  });
+
+  it("lists only DeepSeek for a Free plan account, as /v1/models does", async () => {
+    const service = await createService({ ...PAID_VARS, PAID_PLANS: "true", FREE_PLAN: "on" }, { userEmail: true, email: true });
+    const fragment = await githubRoundTrip(service, { id: 8031, login: "listfree", email: "listfree@example.com" });
+    const signedIn = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    assert.equal(signedIn.status, 200, await signedIn.clone().text());
+    const session = (await signedIn.json()) as { token: string };
+    const made = await service.request("POST", "/web/api-keys", { token: session.token, body: { name: "cc" }, headers: DL });
+    assert.equal(made.status, 201, await made.clone().text());
+    const { key } = (await made.json()) as { key: string };
+    const ids = async (path: string) => ((await (await service.request("GET", path, { token: key })).json()) as { data: Array<{ id: string }> }).data.map((model) => model.id);
+    assert.deepEqual(await ids("/v1/models"), [MODEL]);
+    assert.deepEqual(await ids("/anthropic/v1/models"), [MODEL]);
+  });
+
   it("answers other paths, a missing key and a bad body in Anthropic's error shape", async () => {
     const { service, token } = await world();
     const { key } = await mint(service, token);
-    const other = await service.request("GET", "/anthropic/v1/models", { token: key });
+    const other = await service.request("GET", "/anthropic/v1/usage", { token: key });
     assert.equal(other.status, 404);
     assert.equal((await anthropicError(other)).type, "not_found_error");
     const anonymous = await service.request("POST", "/anthropic/v1/messages", { body: ask });
