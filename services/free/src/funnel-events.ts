@@ -152,10 +152,15 @@ function prop(props: string | null, key: FunnelPropKey): string | null {
   }
 }
 
-/** Counts per event and the accounts created in [since, until], for GET /admin/funnel. */
+/**
+ * Counts per event and the accounts created in [since, until], for GET /admin/funnel. Internal
+ * service accounts (internal-accounts.ts) are unmetered and drop out of every funnel number on
+ * read: their rows stay, but no count, distinct-account figure or new account includes them. Rows
+ * with no account (web_visit, install_copied) are unaffected.
+ */
 export function funnelReport(sql: Sql, window: { since: number; until: number }): FunnelReport {
   const events = Object.fromEntries(FUNNEL_EVENTS.map((event) => [event, { count: 0, accounts: 0 }])) as Record<FunnelEvent, FunnelEventCount>;
-  for (const row of sql.exec<{ event: string; n: number; accounts: number }>("SELECT event, COUNT(*) AS n, COUNT(DISTINCT account) AS accounts FROM funnel_events WHERE at >= ? AND at <= ? GROUP BY event", window.since, window.until).toArray()) {
+  for (const row of sql.exec<{ event: string; n: number; accounts: number }>("SELECT event, COUNT(*) AS n, COUNT(DISTINCT account) AS accounts FROM funnel_events WHERE at >= ? AND at <= ? AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account) GROUP BY event", window.since, window.until).toArray()) {
     if (row.event in events) events[row.event as FunnelEvent] = { count: row.n, accounts: row.accounts };
   }
   // Step-to-step conversion over distinct accounts: the first step (and a step after one that no
@@ -176,6 +181,7 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
               (SELECT f.props FROM funnel_events f WHERE f.event = 'first_request' AND f.account = c.account ORDER BY f.at, f.id LIMIT 1) AS first_props
          FROM funnel_events c
         WHERE c.event = 'account_created' AND c.at >= ? AND c.at <= ? AND c.account IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = c.account)
         ORDER BY c.at, c.account`,
       window.since,
       window.until,

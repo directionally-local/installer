@@ -3045,6 +3045,35 @@ export class DirectoryObject extends DurableObject {
     });
   }
 
+  /**
+   * Flags an account that already exists as an internal service account
+   * (`POST /admin/people/:githubId/internal`): the `internal_accounts` row and the config log
+   * line, never a new account. An internal account is unmetered and excluded from the stats
+   * (funnel-events.ts), so this is only for our own test accounts and never for a real user.
+   * Never renames: a name that belongs to another account, or a different name for an account
+   * already flagged, is `name_taken`. `created`: the row was made by this call.
+   */
+  async flagInternalAccount(input: { githubId: number; name: string; actor: { githubId: number; login: string; now: number } }): Promise<
+    | { flagged: true; account: number; login: string; name: string; createdAt: number; created: boolean }
+    | { flagged: false; code: "unknown_account" | "name_taken" }
+  > {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      const person = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", input.githubId).toArray()[0];
+      if (!person) return { flagged: false as const, code: "unknown_account" as const };
+      const existing = sql.exec<{ name: string; created_at: number }>("SELECT name, created_at FROM internal_accounts WHERE account = ?", input.githubId).toArray()[0];
+      if (existing) {
+        if (existing.name !== input.name) return { flagged: false as const, code: "name_taken" as const };
+        return { flagged: true as const, account: input.githubId, login: person.login, name: existing.name, createdAt: existing.created_at, created: false };
+      }
+      if (internalByName(sql, input.name)) return { flagged: false as const, code: "name_taken" as const };
+      const now = input.actor.now;
+      sql.exec("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (?, ?, ?, ?)", input.githubId, input.name, now, input.actor.githubId);
+      this.#log(`internal_account:${input.githubId}:${person.login}`, null, { name: input.name, flagged: true }, input.actor);
+      return { flagged: true as const, account: input.githubId, login: person.login, name: input.name, createdAt: now, created: true };
+    });
+  }
+
   async setLevel(githubId: number, level: Level, actor: { githubId: number; login: string; now: number }): Promise<boolean> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;

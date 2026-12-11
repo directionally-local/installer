@@ -117,6 +117,63 @@ describe("POST /admin/internal-accounts", () => {
   });
 });
 
+describe("POST /admin/people/:githubId/internal", () => {
+  const flag = (service: Service, githubId: number, body: unknown, cookie: string) =>
+    service.request("POST", `/admin/people/${githubId}/internal`, { headers: { cookie }, body });
+
+  it("is for admins only, needs a person that exists and a valid name", async () => {
+    const { service, admin } = await world();
+    const alice = (await service.signIn({ id: 4242, login: "tester" })).access_token;
+    assert.equal((await service.request("POST", "/admin/people/4242/internal", { token: alice, body: { name: "our test account" } })).status, 401, "a person's token is never an admin one (ENG-410)");
+
+    const unknown = await flag(service, 9999, { name: "our test account" }, admin);
+    assert.equal(unknown.status, 404);
+    assert.equal(await errorCode(unknown), "not_found");
+
+    for (const body of [{}, { name: "" }, { name: "   " }, { name: "x".repeat(65) }, { name: "a\nb" }, { name: 7 }]) {
+      const response = await flag(service, 4242, body, admin);
+      assert.equal(response.status, 400, JSON.stringify(body));
+      assert.equal(await errorCode(response), "invalid_request");
+    }
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM internal_accounts").get()!.n, 0);
+  });
+
+  it("flags an account that already exists, and the same name again is the same row", async () => {
+    const { service, admin } = await world();
+    await service.signIn({ id: 4242, login: "tester" });
+    const first = await flag(service, 4242, { name: "our test account" }, admin);
+    assert.equal(first.status, 201, await first.clone().text());
+    const body = (await first.json()) as { githubId: number; login: string; name: string; createdAt: string; created: boolean; marked: boolean };
+    assert.equal(body.githubId, 4242);
+    assert.equal(body.login, "tester");
+    assert.equal(body.name, "our test account");
+    assert.equal(body.created, true);
+    assert.equal(body.marked, true);
+    assert.deepEqual(db(service).prepare("SELECT account, name FROM internal_accounts").all().map((row) => ({ ...row })), [{ account: 4242, name: "our test account" }]);
+    assert.deepEqual(internalAmong(directorySql(service), [4242]), [4242]);
+    assert.ok(JSON.stringify(db(service).prepare("SELECT * FROM config_log").all()).includes("our test account"));
+    assert.equal(await accountOf(service, 4242).internalName(), "our test account");
+
+    const again = await flag(service, 4242, { name: "our test account" }, admin);
+    assert.equal(again.status, 200);
+    assert.equal(((await again.json()) as { created: boolean }).created, false);
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM internal_accounts").get()!.n, 1);
+  });
+
+  it("refuses a name another internal account already has, and leaves the second account unflagged", async () => {
+    const { service, admin } = await world();
+    await service.signIn({ id: 4242, login: "tester" });
+    await service.signIn({ id: 4243, login: "other" });
+    assert.equal((await flag(service, 4242, { name: "shared name" }, admin)).status, 201);
+
+    const taken = await flag(service, 4243, { name: "shared name" }, admin);
+    assert.equal(taken.status, 409);
+    assert.equal(await errorCode(taken), "name_taken");
+    assert.deepEqual(internalAmong(directorySql(service), [4243]), []);
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM internal_accounts WHERE account = ?").get(4243)!.n, 0);
+  });
+});
+
 describe("an internal account's key", () => {
   it("works on /v1 and /anthropic, even with the tool keys switch off", async () => {
     const { service, admin } = await world();

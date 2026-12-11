@@ -4,6 +4,7 @@ import { ADMIN_ID, completion, createService, FakeState, luminalUsage, MODEL, ty
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelReport, recordFunnelEvent, refusalRows, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
 import { parseAccountId } from "../src/accounts.js";
+import { INTERNAL_ACCOUNT_SCHEMA } from "../src/internal-accounts.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
@@ -19,6 +20,7 @@ const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-l
 function funnelState(): FakeState {
   const state = new FakeState("funnel");
   for (const statement of FUNNEL_EVENT_SCHEMA) state.storage.sql.exec(statement);
+  for (const statement of INTERNAL_ACCOUNT_SCHEMA) state.storage.sql.exec(statement);
   return state;
 }
 
@@ -147,6 +149,29 @@ describe("funnel-events: the rows", () => {
     assert.deepEqual(report.events.signin_finished, { count: 1, accounts: 1 });
     assert.deepEqual(report.events.free_refused, { count: 0, accounts: 0 });
     assert.deepEqual(report.newAccounts, [{ account: 42, createdAt: 1100, via: "free_plan", keys: 1, firstRequestAt: 1300, tool: "claude-code" }]);
+  });
+
+  it("leaves internal service accounts out of every count and the new accounts, and deletes nothing", () => {
+    const state = funnelState();
+    const seed = (id: string, at: number, event: FunnelEvent, account?: number) => recordFunnelEvent(state.storage.sql, { id, at, event, account });
+    // A normal account and an internal one take the same steps; a web visit has no account at all.
+    for (const account of [42, 7]) {
+      seed(`create-${account}`, 1000 + account, "account_created", account);
+      seed(`key-${account}`, 1100 + account, "key_created", account);
+      seed(`first-${account}`, 1200 + account, "first_request", account);
+    }
+    seed("visit", 1300, "web_visit");
+    state.storage.sql.exec("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (?, ?, ?, ?)", 7, "internal test", 1000, ADMIN_ID);
+
+    const report = funnelReport(state.storage.sql, { since: 0, until: 2000 });
+    assert.deepEqual(report.events.account_created, { count: 1, accounts: 1 });
+    assert.deepEqual(report.events.key_created, { count: 1, accounts: 1 });
+    assert.deepEqual(report.events.first_request, { count: 1, accounts: 1 });
+    // A row with no account is unaffected: the correlated match is never true for NULL.
+    assert.deepEqual(report.events.web_visit, { count: 1, accounts: 0 });
+    assert.deepEqual(report.newAccounts.map((entry) => entry.account), [42]);
+    // Nothing is deleted: the internal account's rows are still there, only left out on read.
+    assert.equal(state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM funnel_events WHERE account = ?", 7).toArray()[0]!.n, 3);
   });
 
   it("computes each step's conversion from the previous step's distinct accounts", () => {
