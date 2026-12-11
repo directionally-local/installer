@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.82.0](https://github.com/directionally-local/installer/compare/v0.81.0...v0.82.0) (2026-12-11)
+
+
+### Features
+
+* **free:** flag an existing account internal, and keep internal accounts out of the funnel (ENG-566) ([#768](https://github.com/directionally-local/installer/issues/768)) ([9c2d16e](https://github.com/directionally-local/installer/commit/9c2d16ead7ffdccc580b4955884a409317ec8b6f))
+* **free:** Plus/Max no-DeepSeek-cap test, dark behind a flag (ENG-514) ([#769](https://github.com/directionally-local/installer/issues/769)) ([273a801](https://github.com/directionally-local/installer/commit/273a801c501791845530b2a694d5e74b82df594c))
+* **free:** refunds post one #growth line, marked not revenue (ENG-560) ([#766](https://github.com/directionally-local/installer/issues/766)) ([7bbe2f8](https://github.com/directionally-local/installer/commit/7bbe2f8a3688d33fd847c5208fdc3545acdcfaa5))
+
 ## [0.81.0](https://github.com/directionally-local/installer/compare/v0.80.0...v0.81.0) (2026-12-11)
 
 
