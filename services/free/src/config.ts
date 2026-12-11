@@ -191,6 +191,8 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * cap itself is planCost.<plan>, real DeepSeek tokens a week.
    */
   planCostGuard: CostGuardMode;
+  /** ENG-514: the Plus/Max no-weekly-DeepSeek-cap test, on/off (runtime setting; default off). */
+  deepseekUncappedTest: boolean;
   /**
    * ENG-331: accounts (numeric id as a string) that get per-model weekly caps instead of the
    * shared budget until their moment (Unix ms). Set via /admin/config; empty by default.
@@ -648,6 +650,7 @@ export const DEFAULTS = {
   openAdmission: false,
   planBudgetOn: true,
   planCostGuard: "observe" as CostGuardMode,
+  deepseekUncappedTest: false,
   planStackedUntil: {} as Record<string, number>,
   requireGithubActivity: true,
   dlOnly: false,
@@ -831,6 +834,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     openAdmission: flag(env.OPEN_ADMISSION, DEFAULTS.openAdmission, "OPEN_ADMISSION"),
     planBudgetOn: flag(env.PLAN_BUDGET_ON, DEFAULTS.planBudgetOn, "PLAN_BUDGET_ON"),
     planCostGuard: costGuardMode(env.PLAN_COST_GUARD),
+    deepseekUncappedTest: flag(env.DEEPSEEK_UNCAPPED_TEST, DEFAULTS.deepseekUncappedTest, "DEEPSEEK_UNCAPPED_TEST"),
     planStackedUntil: stackedUntil(env.PLAN_STACKED_UNTIL),
     requireGithubActivity: flag(env.REQUIRE_GITHUB_ACTIVITY, DEFAULTS.requireGithubActivity, "REQUIRE_GITHUB_ACTIVITY"),
     countCachedTokens: flag(env.COUNT_CACHED_TOKENS, DEFAULTS.countCachedTokens, "COUNT_CACHED_TOKENS"),

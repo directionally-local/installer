@@ -132,8 +132,9 @@ import { packById, packCounted, packEligibility, packFromSession, packOfferLine,
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_UPGRADE_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanView, freePlanWarning, notOnFreeNotice, plusLine, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
+import { BUDGET_UNITS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
+import { deepseekTestState } from "./deepseek-test.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
@@ -5464,6 +5465,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   let pool = effective.pool;
   // On a paid plan every attempt is held to the meter of the model that serves it: the plan's
   // meter for its own model (a backup upstream included), DeepSeek's for a fallback to it.
+  // ENG-514: the account's experimental-DeepSeek state, read once, for meter rebuilds (provider
+  // retries/failovers) and the budget warning.
+  const deepseekTest = paidPlan && planState
+    ? deepseekTestState({ plan: paidPlan, on: gate.config.deepseekUncappedTest === true, latchGuardUsd: planState.deepseekTestLatchGuardUsd ?? 0, spendUsd: planState.deepseekTestSpendUsd ?? 0 })
+    : undefined;
   const meterOf = (modelId: string) => {
     // A trial: its own meter for DeepSeek, nothing for any other model.
     if (planServe && trialMeter) return modelId === planServe.model ? planServe.meter : { kind: "trial" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
@@ -5472,9 +5478,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!planServe || !paidPlan || !planState) return undefined;
     if (modelId === planServe.model) return planServe.meter;
     const view = meterFor(paidPlan, modelId, planState.counted[modelId] ?? 0, gate.config, planState.extra);
-    return view
-      ? tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra), planCostCeiling(paidPlan, gate.config))
-      : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
+    if (!view) return { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
+    let meter = tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra), planCostCeiling(paidPlan, gate.config));
+    if (deepseekTest?.uncapped) {
+      if (modelId === DEEPSEEK_MODEL) {
+        meter = { ...meter, test: { guardUsd: deepseekTest.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) };
+      } else if (meter.budget !== undefined && Object.hasOwn(meter.budget.rates, modelId)) {
+        meter = { ...meter, budget: { ...meter.budget, units: meter.budget.units + planState.deepseekTestCounted } };
+      }
+    }
+    return meter;
   };
   const reserveFor = (pool: Pool, serves: { model: FreeModel; provider: Upstream }) => {
     const meter = meterOf(serves.model.id);
@@ -5922,7 +5935,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
   if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
-    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config, planState.budgetDrawnUnits ?? undefined, 0.8, planState.extra);
+    const warnDrawn = deepseekTest?.uncapped === true && planState.budgetDrawnUnits !== undefined
+      ? Math.max(0, planState.budgetDrawnUnits - planState.deepseekTestBudgetUnits)
+      : planState.budgetDrawnUnits ?? undefined;
+    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config, warnDrawn, 0.8, planState.extra);
   }
   const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
   const warning = budgetWarn ? budgetWarn.text : dueWarn;

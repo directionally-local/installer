@@ -1,0 +1,93 @@
+/**
+ * ENG-514: the 4-week Plus/Max no-weekly-DeepSeek-cap test (dark until the runtime setting is on).
+ * The account's shadow meter records every request exactly as today. While eligible, an
+ * experimental DeepSeek request is admitted without the DeepSeek per-model cap and without
+ * drawing the shared converted budget; Hy4 and GLM keep their own caps and their full budget.
+ * A per-account weekly guard in actual provider dollars ($9 Plus, $28 Max) latches the account
+ * back onto the shadow meter for the rest of the UTC week.
+ */
+import { readMeta, writeMeta, type MeterSql } from "./plan-meter.js";
+import type { PlanTier } from "./plans.js";
+import { weekStart } from "./week.js";
+
+export type DeepseekTestPlan = "plus" | "max";
+
+/** The per-account weekly guard, actual provider dollars (Sina, 10 Dec 2026). */
+export const DEEPSEEK_TEST_GUARD_USD: Readonly<Record<DeepseekTestPlan, number>> = { plus: 9, max: 28 };
+
+export const DEEPSEEK_TEST_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS deepseek_test_spend (
+     week_start INTEGER PRIMARY KEY,
+     usd        REAL NOT NULL DEFAULT 0
+   )`,
+  `CREATE TABLE IF NOT EXISTS deepseek_test_usage (
+     week_start INTEGER PRIMARY KEY,
+     counted    INTEGER NOT NULL DEFAULT 0,
+     units      INTEGER NOT NULL DEFAULT 0
+   )`,
+];
+
+const LATCH_META = "deepseek_test_latch";
+
+/** The test plan an account is eligible for, when the setting is on and it is Plus or Max. */
+export function deepseekTestPlan(plan: PlanTier, on: boolean): DeepseekTestPlan | undefined {
+  if (!on) return undefined;
+  return plan === "plus" || plan === "max" ? plan : undefined;
+}
+
+/** The test state: the plan, its guard, and whether the account is uncapped right now. */
+export function deepseekTestState(input: { plan: PlanTier; on: boolean; latchGuardUsd: number; spendUsd: number }): { plan: DeepseekTestPlan; guardUsd: number; uncapped: boolean } | undefined {
+  const plan = deepseekTestPlan(input.plan, input.on);
+  if (plan === undefined) return undefined;
+  const guardUsd = DEEPSEEK_TEST_GUARD_USD[plan];
+  const latchedForPlan = input.latchGuardUsd > 0 && guardUsd <= input.latchGuardUsd;
+  return { plan, guardUsd, uncapped: input.spendUsd < guardUsd && !latchedForPlan };
+}
+
+export function addDeepseekTestSpend(sql: MeterSql, now: number, usd: number): void {
+  if (!(usd > 0)) return;
+  sql.exec("INSERT INTO deepseek_test_spend (week_start, usd) VALUES (?, ?) ON CONFLICT(week_start) DO UPDATE SET usd = usd + excluded.usd", weekStart(now), Math.max(0, usd));
+}
+
+export function deepseekTestSpendThisWeek(sql: MeterSql, now: number): number {
+  return sql.exec<{ usd: number }>("SELECT usd FROM deepseek_test_spend WHERE week_start = ?", weekStart(now)).toArray()[0]?.usd ?? 0;
+}
+
+/** Records an experimental DeepSeek request's counted tokens and the shared-budget units it drew. */
+export function addDeepseekTestUsage(sql: MeterSql, now: number, counted: number, units: number): void {
+  if (!(counted > 0) && !(units > 0)) return;
+  sql.exec(
+    "INSERT INTO deepseek_test_usage (week_start, counted, units) VALUES (?, ?, ?) ON CONFLICT(week_start) DO UPDATE SET counted = counted + excluded.counted, units = units + excluded.units",
+    weekStart(now),
+    Math.max(0, Math.round(counted)),
+    Math.max(0, Math.round(units)),
+  );
+}
+
+export function deepseekTestUsageThisWeek(sql: MeterSql, now: number): { counted: number; units: number } {
+  const row = sql.exec<{ counted: number; units: number }>("SELECT counted, units FROM deepseek_test_usage WHERE week_start = ?", weekStart(now)).toArray()[0];
+  return { counted: row?.counted ?? 0, units: row?.units ?? 0 };
+}
+
+/** Latches the account back onto the shadow meter for this UTC week, at the guard it latched at. */
+export function latchDeepseekTest(sql: MeterSql, now: number, guardUsd: number): void {
+  writeMeta(sql, LATCH_META, `${weekStart(now)}:${guardUsd}`);
+}
+
+/** The guard the account latched at this UTC week (USD); 0 when not latched this week. */
+export function deepseekTestLatchGuard(sql: MeterSql, now: number): number {
+  const stored = readMeta(sql, LATCH_META);
+  if (stored === undefined) return 0;
+  const [week, guard] = stored.split(":");
+  if (week !== String(weekStart(now))) return 0;
+  const value = Number(guard);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export function deepseekTestLatched(sql: MeterSql, now: number): boolean {
+  return deepseekTestLatchGuard(sql, now) > 0;
+}
+
+export function clearDeepseekTestLatch(sql: MeterSql): void {
+  writeMeta(sql, LATCH_META, undefined);
+}

@@ -70,6 +70,7 @@ describe("runtime settings (units)", () => {
       "planCost.plus": 343_000_000,
       "planCost.max": 1_030_000_000,
       planCostGuard: "observe",
+      deepseekUncappedTest: false,
       planStackedUntil: {},
       requireGithubActivity: true,
       fullMinAccountAgeDays: 90,

@@ -184,6 +184,8 @@ export function pruneMeters(sql: MeterSql, now: number): void {
   sql.exec("DELETE FROM plan_extra WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM plan_cost_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM cost_guard WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM deepseek_test_spend WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM deepseek_test_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM plan_notices WHERE week_start < ?", weekStart(now));
 }
 

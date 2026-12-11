@@ -172,12 +172,17 @@ export function decide(input: {
   config: PlanDecisionConfig;
   /** This week's pro-rata upgrade extra (ENG-416), when the account upgraded within the period. */
   extra?: PlanExtra;
+  /** ENG-514: experimental DeepSeek is uncapped for this account (Plus/Max test, guard not hit). */
+  uncappedDeepseek?: boolean;
+  /** Budget used (counted units) that experimental DeepSeek drew: the effective meter leaves it out. */
+  budgetExemptUnits?: number;
   now: number;
 }): PlanDecision {
   const { plan, requested, config, now } = input;
   const model = modelById(requested);
   const name = model ? displayName(model) : requested;
   const resetsAt = new Date(weekEnd(now)).toISOString();
+  const exempt = Math.max(0, input.budgetExemptUnits ?? 0);
   const meter = meterFor(plan, requested, input.counted[requested] ?? 0, config, input.extra);
   if (!meter) {
     const included = includedNames(plan, config);
@@ -190,6 +195,11 @@ export function decide(input: {
       details: { reason: "not_in_plan", plan, model: requested, alternative: DEEPSEEK_MODEL, resetsAt: null, ...(upgrade ? { upgradeUrl: UPGRADE_URL, upgradePlan: upgrade } : {}) },
     };
   }
+  // ENG-514: while the Plus/Max test admits this account uncapped, an experimental DeepSeek
+  // request is never refused by its own meter or by the shared budget (Hy4 and GLM still are).
+  if (input.uncappedDeepseek === true && requested === DEEPSEEK_MODEL) {
+    return { kind: "serve", model: requested, meter, fellBack: false };
+  }
   // The plan's one weekly budget (plans.ts planBudget): DeepSeek, Hy4 and GLM spend from it at
   // their rates, so a person can mix them but never draw every model's whole allowance. Checked
   // first, so the week ends on the budget's message whatever was drawn last. On unless the owner
@@ -199,7 +209,8 @@ export function decide(input: {
   const budgetSpent = () => {
     if (!budgetOn) return undefined;
     const budget = planBudget(plan, config, input.extra);
-    const used = planBudgetUsed(plan, input.counted, config, input.budgetDrawnUnits);
+    const raw = planBudgetUsed(plan, input.counted, config, input.budgetDrawnUnits);
+    const used = isBudgetModel(requested) ? Math.max(0, raw - exempt) : raw;
     return used >= budget.countedUnits ? { budget, used } : undefined;
   };
   if (isBudgetModel(requested)) {
@@ -212,6 +223,9 @@ export function decide(input: {
   if (input.fallback && requested !== DEEPSEEK_MODEL && input.deepseekAvailable) {
     const deepseek = meterFor(plan, DEEPSEEK_MODEL, input.counted[DEEPSEEK_MODEL] ?? 0, config, input.extra);
     if (deepseek) {
+      if (input.uncappedDeepseek === true) {
+        return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
+      }
       const spent = budgetSpent();
       if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra);
       if (deepseek.counted < deepseek.limit) {
