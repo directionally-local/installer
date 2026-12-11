@@ -7,6 +7,7 @@
     "ZONE": "directionallylocal.run",
     "DNS_PROVIDER": "cloudflare"
   },
+  "triggers": { "crons": ["30 0 * * *"] },
   "durable_objects": {
     "bindings": [
       { "name": "NAME_OBJECT", "class_name": "NameObject" },

@@ -8,6 +8,7 @@ import { listProviderInquiries, PROVIDER_INQUIRY_SCHEMA, saveProviderInquiry, ty
 import { NO_GITHUB_SCHEMA, noGithubDays, noGithubDigestLine, noGithubReport, recordNoGithubClick, saveNoGithubLead, withNoGithubLine, type NoGithubAlerts, type NoGithubDay, type NoGithubReport, type NoGithubSource } from "./no-github.js";
 import { normalizeEmail } from "./email-guard.js";
 import { sha256Hex } from "../../shared/src/auth.js";
+import { exportTables, importTables, type TableDump } from "../../shared/src/do-export.js";
 import { newInviteCode, normalizeInviteCode } from "./codes.js";
 import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, lookupEventCode, newEventCode, signedUpWithEventCode, useEventCode, type EventCodeInput, type EventCodeRow } from "./event-codes.js";
 import type { DownloadCount, InstallCount } from "./telemetry.js";
@@ -1391,11 +1392,48 @@ function teamInviteRow(row: TeamInviteRowRaw): TeamInviteRow {
   return { id: row.id, teamId: row.team_id, emailNorm: row.email_norm, invitedBy: row.invited_by, createdAt: row.created_at, expiresAt: row.expires_at, acceptedAt: row.accepted_at, acceptedAccount: row.accepted_account, revokedAt: row.revoked_at };
 }
 
+/** The nightly backup's own small state row (ENG-574). Added with CREATE TABLE IF NOT EXISTS: no migration. */
+export const BACKUP_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS backup_state (
+     id               INTEGER PRIMARY KEY CHECK (id = 1),
+     sgt_date         TEXT NOT NULL,
+     people           INTEGER NOT NULL,
+     accounts         INTEGER NOT NULL,
+     bytes            INTEGER NOT NULL,
+     compressed_bytes INTEGER NOT NULL DEFAULT 0,
+     at               INTEGER NOT NULL
+   )`,
+];
+
+/** The last successful export, from `backup_state`. */
+export interface BackupState {
+  /** The SGT date of the run (`YYYY-MM-DD`). */
+  sgtDate: string;
+  people: number;
+  accounts: number;
+  /** The uploaded file's size in bytes. */
+  bytes: number;
+  /** The gzip size (the size gate's measure). */
+  compressedBytes: number;
+  /** When the upload finished. */
+  at: number;
+}
+
+interface BackupStateRow {
+  id: number;
+  sgt_date: string;
+  people: number;
+  accounts: number;
+  bytes: number;
+  compressed_bytes: number;
+  at: number;
+}
+
 export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...BACKUP_SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -1428,6 +1466,51 @@ export class DirectoryObject extends DurableObject {
       this.#backfillRawRollups();
       this.#dropModerationQuotes();
     });
+  }
+
+  /** Every table's rows, for the nightly backup (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
+  /** Replaces the directory's contents with a backup's. Only reachable through `/__restore`. */
+  async importData(input: { tables: TableDump }): Promise<{ tables: number; rows: number }> {
+    return importTables(this.ctx.storage.sql, input.tables, (callback) => this.ctx.storage.transactionSync(callback));
+  }
+
+  /**
+   * The account numbers the backup exports: every person, whether GitHub-numbered (`gh:<id>`) or
+   * made on dl.new (`acct:<id>`, accounts.ts). Paid accounts have a `people` row too
+   * (paid-store.ts createPaidAccount), so this covers them without guessing.
+   */
+  async backupAccountIds(): Promise<number[]> {
+    return this.ctx.storage.sql.exec<{ github_id: number }>("SELECT github_id FROM people ORDER BY github_id").toArray().map((row) => row.github_id);
+  }
+
+  /** The last successful export's counts and size, for the nightly size gate. */
+  async backupState(): Promise<BackupState | undefined> {
+    const row = this.ctx.storage.sql.exec<BackupStateRow>("SELECT * FROM backup_state WHERE id = 1").toArray()[0];
+    return row ? { sgtDate: row.sgt_date, people: row.people, accounts: row.accounts, bytes: row.bytes, compressedBytes: row.compressed_bytes, at: row.at } : undefined;
+  }
+
+  /** Records a successful export, after its upload lands. */
+  async recordBackupState(input: BackupState): Promise<void> {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO backup_state (id, sgt_date, people, accounts, bytes, compressed_bytes, at) VALUES (1, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         sgt_date = excluded.sgt_date,
+         people = excluded.people,
+         accounts = excluded.accounts,
+         bytes = excluded.bytes,
+         compressed_bytes = excluded.compressed_bytes,
+         at = excluded.at`,
+      input.sgtDate,
+      input.people,
+      input.accounts,
+      input.bytes,
+      input.compressedBytes,
+      input.at,
+    );
   }
 
   /**

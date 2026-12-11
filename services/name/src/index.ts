@@ -2,6 +2,7 @@ import type { DurableObjectNamespace } from "cloudflare:workers";
 import { canonicalRequest, parseAuthorization, sha256Hex, timingSafeEqual, verifyEd25519, withinClockSkew } from "../../shared/src/auth.js";
 import { ConfigError, readNameServiceConfig, type NameServiceConfig } from "../../shared/src/config.js";
 import { json, problem } from "../../shared/src/problem.js";
+import { BACKUP_CRON, runNameBackup, type NameBackupDocument, type NameBackupEnv } from "./backup.js";
 import { auditDayKey, type AuditObject } from "./audit-object.js";
 import type { IndexObject } from "./index-object.js";
 import { canRenew, type Lease } from "./lease.js";
@@ -31,6 +32,21 @@ export interface Env {
   INDEX_OBJECT: DurableObjectNamespace<IndexObject>;
   RATE_LIMITER: DurableObjectNamespace<RateLimiterObject>;
   AUDIT: DurableObjectNamespace<AuditObject>;
+  /** ENG-574: the 32-byte base64 AES-256-GCM key the nightly export is encrypted with. Never logged. */
+  BACKUP_ENC_KEY?: string;
+  /** ENG-574: the upload-only S3 key for the backup bucket. Never logged. */
+  BACKUP_S3_ACCESS_KEY_ID?: string;
+  BACKUP_S3_SECRET_ACCESS_KEY?: string;
+  /** ENG-574: the backup bucket (default `dl-user-data-backup`). */
+  BACKUP_S3_BUCKET?: string;
+  /** ENG-574: enables POST /__restore for the restore proof. Unset in production, so the route does not exist there. */
+  RESTORE_TOKEN?: string;
+}
+
+/** What a cron trigger hands the Worker. */
+export interface ScheduledController {
+  cron: string;
+  scheduledTime: number;
 }
 
 const CLAIM_LIMIT = { capacity: 5, perHour: 5 };
@@ -48,11 +64,25 @@ export default {
     }
     return route(request, new URL(request.url), env, config, now);
   },
+  /** ENG-574: the nightly export to S3. runNameBackup alerts Slack itself and never throws. */
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    if (controller.cron !== BACKUP_CRON) {
+      console.error("scheduled: unknown cron", controller.cron);
+      return;
+    }
+    try {
+      const result = await runNameBackup(env as unknown as NameBackupEnv, { fetch: (input, init) => fetch(input, init), now: () => Date.now() });
+      if (!result.ok) console.error("backup: not uploaded", result.reason);
+    } catch (error) {
+      console.error("backup: run failed", error instanceof Error ? error.name : "error");
+    }
+  },
 };
 
 async function route(request: Request, url: URL, env: Env, config: NameServiceConfig, now: number): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "") || "/";
   if (path === "/health") return json({ ok: true, service: "name", version: VERSION });
+  if (path === "/__restore") return restore(request, env);
   if (!path.startsWith("/v1/")) return notFound(request, url);
 
   const rest = path.slice("/v1/".length);
@@ -73,6 +103,36 @@ async function route(request: Request, url: URL, env: Env, config: NameServiceCo
     }
   }
   return notFound(request, url);
+}
+
+/**
+ * ENG-574's restore proof: replaces every Durable Object's tables with a backup document. It
+ * exists only when `RESTORE_TOKEN` is set (never in production), and `scripts/restore.mjs`
+ * calls it against a local `wrangler dev`.
+ */
+async function restore(request: Request, env: Env): Promise<Response> {
+  const token = env.RESTORE_TOKEN;
+  if (!token) return problem(404, "not-found", "Not found", "restore is not enabled.");
+  if (request.method !== "POST") return problem(405, "method-not-allowed", "Method not allowed", "Use POST.");
+  const header = request.headers.get("authorization") ?? "";
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
+  if (!match || !timingSafeEqual(match[1]!, token)) return problem(401, "unauthorized", "Unauthorized", "Send Authorization: Bearer <RESTORE_TOKEN>.");
+
+  let body: { service?: unknown; data?: unknown };
+  try {
+    body = JSON.parse(await request.text()) as typeof body;
+  } catch {
+    return problem(400, "invalid-json", "Invalid JSON", "The body must be one JSON object.");
+  }
+  if (body.service !== "name" || typeof body.data !== "object" || body.data === null) {
+    return problem(400, "invalid-body", "Invalid body", "Expected {service: \"name\", data}.");
+  }
+  const document = body.data as NameBackupDocument;
+
+  for (const [shard, tables] of Object.entries(document.index ?? {})) await env.INDEX_OBJECT.getByName(shard).importData({ tables });
+  for (const [name, tables] of Object.entries(document.names ?? {})) await env.NAME_OBJECT.getByName(name).importData({ tables });
+  for (const [day, rows] of Object.entries(document.audit ?? {})) await env.AUDIT.getByName(`audit-${day}`).importData({ tables: { audit: rows } });
+  return json({ ok: true, service: "name", names: Object.keys(document.names ?? {}).length });
 }
 
 function notFound(request: Request, url: URL): Response {

@@ -1,5 +1,6 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
+import { BACKUP_CRON, runFreeBackup, type FreeBackupDocument, type FreeBackupEnv } from "./backup.js";
 import { clientReply } from "./client-reply.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
@@ -443,6 +444,15 @@ export interface Env {
   STATUS: DurableObjectNamespace<StatusObject>;
   /** The site's read key for GET /v1/health/uptime (a secret; never logged). */
   STATUS_READ_KEY?: string;
+  /** ENG-574: the 32-byte base64 AES-256-GCM key the nightly export is encrypted with. Never logged. */
+  BACKUP_ENC_KEY?: string;
+  /** ENG-574: the upload-only S3 key for the backup bucket. Never logged. */
+  BACKUP_S3_ACCESS_KEY_ID?: string;
+  BACKUP_S3_SECRET_ACCESS_KEY?: string;
+  /** ENG-574: the backup bucket (default `dl-user-data-backup`). */
+  BACKUP_S3_BUCKET?: string;
+  /** ENG-574: enables POST /__restore for the restore proof. Unset in production, so the route does not exist there. */
+  RESTORE_TOKEN?: string;
 }
 
 export interface HandlerOptions {
@@ -594,6 +604,16 @@ export function createHandler(options: HandlerOptions = {}): {
         }
         return;
       }
+      if (controller.cron === BACKUP_CRON) {
+        // ENG-574: the nightly export to S3. runFreeBackup alerts Slack itself and never throws.
+        try {
+          const result = await runFreeBackup(env as unknown as FreeBackupEnv, { fetch: fetcher, now });
+          if (!result.ok) console.error("backup: not uploaded", result.reason);
+        } catch (error) {
+          console.error("backup: run failed", error instanceof Error ? error.name : "error");
+        }
+        return;
+      }
       if (controller.cron !== DIGEST_CRON) {
         console.error("scheduled: unknown cron", controller.cron);
         return;
@@ -648,10 +668,41 @@ function backgroundOf(execution: BackgroundContext | undefined): ((task: Promise
 
 export default createHandler();
 
+/**
+ * ENG-574's restore proof: replaces every Durable Object's tables with a backup document. It
+ * exists only when `RESTORE_TOKEN` is set (never in production), and `scripts/restore.mjs`
+ * calls it against a local `wrangler dev`.
+ */
+async function restore(c: Ctx): Promise<Response> {
+  const token = c.env.RESTORE_TOKEN;
+  if (!token) return json({ error: "restore is not enabled" }, 404);
+  if (c.request.method !== "POST") return json({ error: "POST required" }, 405);
+  const header = c.request.headers.get("authorization") ?? "";
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
+  if (!match || !timingSafeEqual(match[1]!, token)) return json({ error: "unauthorized" }, 401);
+
+  let body: { service?: unknown; data?: unknown };
+  try {
+    body = JSON.parse(await c.request.text()) as typeof body;
+  } catch {
+    return json({ error: "invalid JSON" }, 400);
+  }
+  if (body.service !== "free" || typeof body.data !== "object" || body.data === null) return json({ error: "expected a free backup document" }, 400);
+  const document = body.data as FreeBackupDocument;
+
+  const directory = await c.env.DIRECTORY.getByName("directory").importData({ tables: document.singletons?.directory ?? {} });
+  const auth = await c.env.AUTH.getByName("auth").importData({ tables: document.singletons?.auth ?? {} });
+  const accounts = Object.entries(document.accounts ?? {});
+  for (const [name, tables] of accounts) await c.env.ACCOUNT.getByName(name).importData({ tables });
+  const people = (await c.env.DIRECTORY.getByName("directory").backupAccountIds()).length;
+  return json({ ok: true, service: "free", people, accounts: accounts.length, tables: { directory, auth } });
+}
+
 async function route(c: Ctx): Promise<Response> {
   const path = c.url.pathname.replace(/\/+$/, "") || "/";
   const method = c.request.method;
   if (path === "/health") return json({ ok: true, service: "free", version: VERSION });
+  if (path === "/__restore") return restore(c);
 
   if (method === "POST" && path === "/v1/device/code") return deviceCode(c);
   if (method === "POST" && path === "/v1/device/token") return deviceToken(c);

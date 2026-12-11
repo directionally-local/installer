@@ -1,5 +1,6 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
+import { exportTables, importTables, type TableDump } from "../../shared/src/do-export.js";
 import { newUserCode } from "./codes.js";
 import { parseCampaign, type Campaign } from "./web-signup.js";
 import {
@@ -201,6 +202,16 @@ export class AuthObject extends DurableObject {
       migrateAccountOAuth(this.ctx.storage.sql);
       migrateAccountHandoffs(this.ctx.storage.sql);
     });
+  }
+
+  /** Every table's rows, for the nightly backup (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
+  /** Replaces the auth object's contents with a backup's. Only reachable through `/__restore`. */
+  async importData(input: { tables: TableDump }): Promise<{ tables: number; rows: number }> {
+    return importTables(this.ctx.storage.sql, input.tables, (callback) => this.ctx.storage.transactionSync(callback));
   }
 
   /**
