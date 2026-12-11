@@ -41,7 +41,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "autopilot-ai": "3.37.5",
+    "autopilot-ai": "3.38.0",
     "hotcell": "0.1.40",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
