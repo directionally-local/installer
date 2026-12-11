@@ -70,6 +70,7 @@ import { campaignFromMetadata, campaignMetadata, parseCampaign } from "./web-sig
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
 import { DAY_MS, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { DEFAULT_CLAIM_GRANT_MS } from "./personal-notice.js";
+import { sendGrowthRefundNotice } from "./growth-payments.js";
 
 const HOUR_MS = 3_600_000;
 import { METER_KEEP_DAYS } from "./plan-meter.js";
@@ -640,6 +641,13 @@ async function cancelOrphan(
         if (payment) {
           const refund = await stripeRequest(c.fetch, key, "POST", "/v1/refunds", { ...payment, ...(input.reason === "duplicate" ? { reason: "duplicate" } : {}), metadata: { subscription: input.subscriptionId, dl_reason: input.reason } }, `orphan-refund-${input.refundInvoice}`);
           refundedCents = typeof refund.amount === "number" ? refund.amount : 0;
+          // Money left the business: say so in #growth, right after Stripe confirmed it (ENG-560).
+          // "renewal" is the orphaned renewal the ticket calls "orphan".
+          await sendGrowthRefundNotice(c, {
+            reason: input.reason === "renewal" ? "orphan" : input.reason,
+            amountCents: typeof refund.amount === "number" ? Math.round(refund.amount) : null,
+            currency: typeof refund.currency === "string" ? refund.currency : "usd",
+          });
         } else refundError = "Stripe has no payment for the invoice";
       } catch (error) {
         // Already refunded (a repeat), or Stripe refused: the cancel still goes ahead.
@@ -2145,6 +2153,12 @@ async function adminRefund(c: Ctx): Promise<Response> {
     const payment = await invoicePayment(c.fetch, key, invoiceId);
     if (!payment) return apiError(404, "no_payment", "Stripe has no payment for the first invoice.");
     const refund = await stripeRequest(c.fetch, key, "POST", "/v1/refunds", { ...payment, reason: "requested_by_customer", metadata: { subscription: subscriptionId, ...(accountNumber !== undefined ? { account_id: accountIdOf(accountNumber) } : {}) } }, `refund-${invoiceId}`);
+    // The owner's refund went through: #growth hears money leave too, before anything else can fail (ENG-560).
+    await sendGrowthRefundNotice(c, {
+      reason: "owner-approved",
+      amountCents: typeof refund.amount === "number" ? Math.round(refund.amount) : null,
+      currency: typeof refund.currency === "string" ? refund.currency : "usd",
+    });
     await cancelSubscription(c.fetch, key, subscriptionId);
     if (person && accountNumber !== undefined) {
       await person.markRefunded(c.now());

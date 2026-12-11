@@ -111,6 +111,40 @@ export function growthPaymentText(p: GrowthPayment): string {
   return lines.join("\n");
 }
 
+/** A refund's one-line #growth post: money out, said to be not revenue (ENG-560). */
+export type GrowthRefund = {
+  /** Why the refund happened: "duplicate", "unclaimed", "orphan" or "owner-approved". */
+  reason: string;
+  /** Stripe's amount when it returned one; the line then has no amount at all. */
+  amountCents: number | null;
+  currency: string;
+};
+
+/**
+ * The refund's #growth line. It leads with "Refund" and says in plain words that this is money
+ * out, not revenue, so nobody adds it to a payment total. Like a payment line it carries no
+ * email, name, login, account id or Stripe id.
+ */
+export function growthRefundText(r: GrowthRefund): string {
+  const head = r.amountCents === null ? `Refund — ${r.reason}` : `Refund — ${money(r.amountCents, r.currency)} (${r.reason})`;
+  return [head, "Money out, not revenue.", `cc ${GROWTH_MONEY_MENTION}`].join("\n");
+}
+
+/**
+ * Posts a refund to #growth. Called only after Stripe has refunded, so it never announces money
+ * that didn't move; like the payment notice it never throws and does nothing without the webhook.
+ */
+export async function sendGrowthRefundNotice(c: Ctx, refund: GrowthRefund): Promise<boolean> {
+  try {
+    const webhookUrl = c.env.GROWTH_WEBHOOK_URL;
+    if (!webhookUrl) return false;
+    return await postSlackText(webhookUrl, growthRefundText(refund), c.fetch);
+  } catch (error) {
+    console.error("growth refund notice failed", error instanceof Error ? error.name : "error");
+    return false;
+  }
+}
+
 /**
  * Posts a real payment to #growth, once per Stripe event id. Never throws, so the billing webhook
  * never fails because of it. Does nothing when GROWTH_WEBHOOK_URL is unset. The awaited post is
