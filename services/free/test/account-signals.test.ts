@@ -136,6 +136,30 @@ describe("additional account signals", () => {
     assert.equal((await chat(service, apart.access_token)).status, 200);
   });
 
+  it("stops counting blocked accounts as creation-batch peers, so a real account created in a blocked farm's window gets in (ENG-561)", async () => {
+    // The Free plan's own age bar, a year below it, and the basic level on: exactly the live shape.
+    const { service, admin } = await open({ STARTER_WEEKLY_TOKENS: "5000000", BASIC_WEEKLY_TOKENS: "10000000", BASIC_MIN_ACCOUNT_AGE_DAYS: "90", FULL_MIN_ACCOUNT_AGE_DAYS: "365" });
+    const day = new Date(service.clock.now - 129 * 86_400_000).toISOString();
+    // Twenty farm accounts signed up with GitHub accounts created on the same day.
+    for (let id = 200; id < 220; id++) await service.signIn(below(id, { createdAt: day }));
+    const directory = service.directory();
+    const createdDay = Math.floor(Date.parse(day) / 86_400_000);
+    // While they are unblocked they count: the check works as designed.
+    assert.equal(await directory.creationBatchPeers(createdDay, 2, 100), 20);
+    await service.signIn(below(100, { createdAt: day }));
+    assert.equal((await person(service, admin, 100)).checks.creationBatch, true);
+    // Blocked, they are known-bad: they no longer flag an account created in the same window.
+    for (const id of [100, ...Array.from({ length: 20 }, (_, i) => 200 + i)]) assert.equal(await directory.setPersonStatus(id, "blocked"), true, `blocked ${id}`);
+    assert.equal(await directory.creationBatchPeers(createdDay, 2, 101), 0);
+    await service.signIn(below(101, { createdAt: day }));
+    const real = await person(service, admin, 101);
+    assert.equal(real.checks.batchPeers, 0);
+    assert.equal(real.checks.creationBatch, false);
+    // (Its level is the basic one on live; here the sign-up network limit places it at Starter,
+    // which is a different gate and not what this test is about.)
+    assert.equal((await directory.getPerson(101))?.batch_flag, 0, "not flagged, so it keeps the level's free tokens");
+  });
+
   it("never flags an established account created on a busy day, and gives it Full with the public bar", async () => {
     const { service, admin } = await open();
     for (let id = 200; id < 220; id++) await service.signIn(below(id, { createdAt: OLD }));
@@ -318,7 +342,6 @@ describe("the admin views of the additional signals", () => {
     assert.equal((await person(service, admin, 100)).signals.githubCreatedDay, null);
     // The object starting again on the same storage.
     new namespace.Class(entry.state as never, {} as never);
-    await new Promise((resolve) => setImmediate(resolve));
     assert.equal((await person(service, admin, 100)).signals.githubCreatedDay, "2026-06-01");
   });
 });

@@ -187,6 +187,34 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
   return { events, conversion, newAccounts };
 }
 
+/**
+ * One Free plan refusal as support reads it: the day, the GitHub id and which gate refused it.
+ * The gate is the only property a free_refused row carries, and until now it was only readable
+ * inside the row, so "which gate fired for this person?" took a code read and a guess (ENG-561).
+ */
+export interface FunnelRefusalRow {
+  /** The row's id (`refuse:<githubId>:<day>`), for reading it again. */
+  id: string;
+  at: number;
+  /** The GitHub id: `people.github_id`, and the same number the funnel row is keyed by. */
+  account: number | null;
+  /** The gate's own reason (free-plan.ts freePlanSignIn): starter_level, batch, network, age, email_used, ... */
+  reason: string | null;
+}
+
+/**
+ * GET /admin/funnel/refused: the free_refused rows in [since, until], newest first, so support
+ * can tell which gate refused one GitHub id without guessing (ENG-561). `account` narrows it to
+ * one GitHub id; `since`/`until` are Unix milliseconds.
+ */
+export function refusalRows(sql: Sql, window: { since: number; until: number; account?: number }, limit = 500): FunnelRefusalRow[] {
+  const rows =
+    window.account === undefined
+      ? sql.exec<{ id: string; at: number; account: number | null; props: string | null }>("SELECT id, at, account, props FROM funnel_events WHERE event = 'free_refused' AND at >= ? AND at <= ? ORDER BY at DESC, id LIMIT ?", window.since, window.until, limit)
+      : sql.exec<{ id: string; at: number; account: number | null; props: string | null }>("SELECT id, at, account, props FROM funnel_events WHERE event = 'free_refused' AND at >= ? AND at <= ? AND account = ? ORDER BY at DESC, id LIMIT ?", window.since, window.until, window.account, limit);
+  return rows.toArray().map((row) => ({ id: row.id, at: row.at, account: row.account, reason: prop(row.props, "reason") }));
+}
+
 export interface CopyMethodCounts {
   curl: number;
   npm: number;
