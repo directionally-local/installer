@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { access, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { FREE_TIER_MODELS } from "./opencode.js";
 import { EXTENSION_FILE, KEY_ENV, PI_COMPAT, PI_INSTALL_NPM, piArgs, piCommand, piExtension, piProvider, type PiDeps } from "./pi.js";
 import { main } from "../cli.js";
+import { snapshotTree } from "../test-support/config-snapshot.js";
 
 const ORIGIN = "https://free.test";
 const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
@@ -65,7 +67,7 @@ async function deps(overrides: Partial<PiDeps> = {}): Promise<PiDeps> {
     terminal: false,
     clearInterval: () => undefined,
     onSignal: () => () => undefined,
-    tmp: await mkdtemp(join(tmpdir(), "dl-pi-test-")),
+    tmp: overrides.tmp ?? await mkdtemp(join(tmpdir(), "dl-pi-test-")),
     ...overrides,
   };
 }
@@ -180,6 +182,28 @@ describe("dl pi", () => {
     const code = await main(["pi", "-c", "--thinking", "high"], capture().io, { pi: async (args) => (seen.push(args), 0), reportPick: () => undefined });
     assert.equal(code, 0);
     assert.deepEqual(seen, [["-c", "--thinking", "high"]]);
+  });
+
+  it("leaves HOME untouched and removes its extension temp dir", async () => {
+    const home = mkdtempSync(join(tmpdir(), "dl-pi-home-"));
+    const tmp = mkdtempSync(join(tmpdir(), "dl-pi-tmp-"));
+    try {
+      // Unrelated files, so a stray write anywhere under HOME is caught.
+      mkdirSync(join(home, ".config"), { recursive: true });
+      writeFileSync(join(home, ".config", "settings.json"), "{}\n");
+      writeFileSync(join(home, "notes.txt"), "notes\n");
+      const before = snapshotTree(home);
+      const out = capture();
+      const d = await deps({ env: { PATH: "/usr/bin", HOME: home }, fetch: fakeService().fetch, spawn: fakeSpawn().spawn, tmp });
+      const code = await piCommand([], out.io, d);
+      assert.equal(code, 0, out.err());
+      assert.ok(!existsSync(join(home, ".pi")), "no ~/.pi");
+      assert.deepEqual(snapshotTree(home), before, "pi wrote to HOME");
+      assert.deepEqual(readdirSync(tmp), [], "the extension directory is removed when Pi exits");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 

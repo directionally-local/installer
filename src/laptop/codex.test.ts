@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
@@ -6,6 +9,7 @@ import { FREE_TIER_MODELS } from "./opencode.js";
 import { bundledInstructions, CODEX_INSTALL, choices, codexArgs, codexCatalog, codexCommand, codexConfigToml, KEY_ENV, providerOverrides } from "./codex.js";
 import type { CodexDeps } from "./codex.js";
 import { main } from "../cli.js";
+import { snapshotTree } from "../test-support/config-snapshot.js";
 
 const ORIGIN = "https://free.test";
 const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
@@ -326,5 +330,23 @@ describe("dl codex", () => {
     const code = await main(["codex", "resume", "--last"], capture().io, { codex: async (args) => (seen.push(args), 0), recordAgentUse: async () => undefined });
     assert.equal(code, 0);
     assert.deepEqual(seen, [["resume", "--last"]]);
+  });
+
+  it("writes nothing to HOME: its config is passed with -c overrides", async () => {
+    const home = mkdtempSync(join(tmpdir(), "dl-codex-home-"));
+    try {
+      // Unrelated files, so a stray write anywhere under HOME is caught.
+      mkdirSync(join(home, ".codex", "sessions"), { recursive: true });
+      writeFileSync(join(home, ".codex", "sessions", "s1"), "session\n");
+      writeFileSync(join(home, "notes.txt"), "notes\n");
+      const before = snapshotTree(home);
+      const out = capture();
+      const code = await codexCommand([], out.io, deps({ env: { PATH: "/usr/bin", HOME: home }, fetch: fakeService().fetch, spawn: fakeSpawn().spawn }));
+      assert.equal(code, 0, out.err());
+      assert.ok(!existsSync(join(home, ".codex", "config.toml")), "no ~/.codex/config.toml");
+      assert.deepEqual(snapshotTree(home), before, "codex wrote to HOME");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

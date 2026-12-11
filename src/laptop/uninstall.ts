@@ -15,15 +15,19 @@
  *     state directories). Projects' .autopilot folders are never touched.
  */
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { copyFile, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { installMethod, packageRoot, scriptHomeOf, SCRIPT_MARKER } from "../install-method.js";
+import { PAIRED_NAME } from "../local/layout.js";
 import { uninstallFromThisComputer } from "../local/setup.js";
 import { palette, PlainUi } from "../ui.js";
 import { removeHookQuietly } from "./claude-code-hook.js";
+import { removeSavedRemotes, type RemoteServer } from "./config.js";
 import { autopilotConfigFile, FREE_TIER_DEFAULT_URL, FREE_TIER_PROVIDER } from "./free-tier.js";
+import { GROK_TABLES_BACKUP_SUFFIX, grokConfigPath, removeGrokSetupQuietly, withoutDlModels } from "./grok.js";
+import { DL_CLAUDE_INSTANCE, isDlClaudeInstance, isV1Instance, removeT3SetupQuietly, t3SetupSettingsPath, t3SetupStatePath, V1_INSTANCE } from "./t3-setup.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -50,6 +54,13 @@ export interface LaptopUninstallOptions {
   /** Stops and removes agents on this computer (`dl local uninstall --purge`); the real one unless replaced. */
   stopLocalAgents?: () => Promise<void>;
   now?: () => Date;
+  /** T3 Code deps, forwarded to removeT3SetupQuietly (tests inject these so no real process is touched). */
+  pidAlive?: (pid: number) => boolean;
+  run?: (command: string, args: string[]) => Promise<{ code: number; stdout: string }>;
+  sleep?: (ms: number) => Promise<void>;
+  commandLine?: (pid: number) => Promise<string | undefined>;
+  copyFile?: typeof copyFile;
+  detectTimeoutMs?: number;
 }
 
 /** Everything a laptop uninstall would touch, worked out before anything changes. */
@@ -67,6 +78,18 @@ export interface LaptopUninstallPlan {
   /** Agents on this computer were set up (`dl local`). */
   localAgents: boolean;
   claudeSettings: string;
+  t3Settings: string;
+  t3State: string;
+  /** dl claude is in T3 Code, or dl t3 setup recorded what it replaced. */
+  t3Setup: boolean;
+  grokConfig: string;
+  /** dl's tables, dl's backup, or the run registry are there. */
+  grokSetup: boolean;
+  remotesFile: string;
+  /** Names of remotes dl setup paired. */
+  setupRemotes: string[];
+  /** ~/.local/state/directionallylocal (XDG_STATE_HOME respected). */
+  dlStateDir: string;
 }
 
 export function dlHomeFor(env: Env, home: string, root: string): string {
@@ -106,6 +129,68 @@ function exists(path: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Whether T3 Code's settings name dl claude (or v1's dl-new), by dl's own shape (read only). */
+function t3HasDlClaude(path: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (typeof parsed !== "object" || parsed === null) return false;
+    const instances = (parsed as Record<string, unknown>).providerInstances;
+    if (typeof instances !== "object" || instances === null) return false;
+    const map = instances as Record<string, unknown>;
+    return isDlClaudeInstance(map[DL_CLAUDE_INSTANCE]) || isV1Instance(map[V1_INSTANCE]);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether Grok Build's config, dl's backup of it, or the run registry is there. */
+function grokHasDlPieces(path: string): boolean {
+  try {
+    if (withoutDlModels(readFileSync(path, "utf8")).removed > 0) return true;
+  } catch {
+    // no file
+  }
+  return exists(join(dirname(path), ".dl-grok")) || exists(`${path}${GROK_TABLES_BACKUP_SUFFIX}`);
+}
+
+/**
+ * A place dl setup paired: it is stamped `managedBy: "dl-setup"`, or (legacy entries, before the
+ * stamp) it is one of the two shapes dl setup wrote: a server pair (any remote with `ssh`) or the
+ * local pair named this-computer (no ssh). In this codebase `dl setup` is the only writer of ssh
+ * remotes, so matching any ssh remote (and any remote named this-computer) is a deliberate legacy
+ * heuristic; the managedBy stamp is the precise path going forward. A person's own remote with
+ * neither is not dl's.
+ */
+export function isDlSetupRemote(remote: RemoteServer): boolean {
+  if (remote.managedBy === "dl-setup") return true;
+  return remote.ssh !== undefined || remote.name === PAIRED_NAME;
+}
+
+/** Names of the remotes in `file` that dl setup paired (read only; anything unexpected is []). */
+function setupRemoteNames(file: string): string[] {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as { remotes?: unknown };
+    if (!Array.isArray(parsed.remotes)) return [];
+    return parsed.remotes
+      .filter((entry): entry is RemoteServer => typeof entry === "object" && entry !== null && typeof (entry as RemoteServer).name === "string")
+      .filter(isDlSetupRemote)
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+/** dl's backups of a settings file, named <file>.dl-backup-<ISO> (read only). */
+function claudeBackupFiles(file: string): string[] {
+  try {
+    const prefix = `${basename(file)}.dl-backup-`;
+    const dir = dirname(file);
+    return readdirSync(dir).filter((name) => name.startsWith(prefix)).map((name) => join(dir, name));
+  } catch {
+    return [];
   }
 }
 
@@ -184,16 +269,33 @@ export function laptopUninstallPlan(options: Pick<LaptopUninstallOptions, "env" 
   });
   const platform = options.platform ?? process.platform;
   const claudeDir = env.CLAUDE_CONFIG_DIR?.trim() || join(home, ".claude");
+  const resolvedEnv: Env = { ...env, HOME: home };
+  const t3Settings = t3SetupSettingsPath(resolvedEnv);
+  const t3State = t3SetupStatePath(resolvedEnv);
+  const grokConfig = grokConfigPath(resolvedEnv);
+  // remotesPath() falls back to homedir(), which ignores an injected home; resolve it here too
+  // so a caller that only answers HOME (tests) never reads or edits the real user's file.
+  const remotesFile = resolvedEnv.AUTOPILOT_REMOTES_FILE?.trim()
+    || join(resolvedEnv.XDG_CONFIG_HOME?.trim() || join(home, ".config"), "autopilot", "remotes.json");
+  const dlStateDir = join(env.XDG_STATE_HOME?.trim() || join(home, ".local", "state"), "directionallylocal");
   return {
     dlHome,
     dlHomeIsOurs: dlHomeIsOurs(dlHome, home),
     links,
     rcFiles,
     dlConfig: join(configHome(env, home), "directionallylocal"),
-    autopilotConfig: autopilotConfigFile(env, existsSync),
+    autopilotConfig: autopilotConfigFile(resolvedEnv, existsSync),
     autopilotDirs: autopilotDirs(env, home).filter(exists),
     localAgents: (platform === "darwin" || platform === "linux") && exists(join(home, ".directionallylocal", "state.json")),
     claudeSettings: join(claudeDir, "settings.json"),
+    t3Settings,
+    t3State,
+    t3Setup: exists(t3State) || t3HasDlClaude(t3Settings),
+    grokConfig,
+    grokSetup: grokHasDlPieces(grokConfig),
+    remotesFile,
+    setupRemotes: setupRemoteNames(remotesFile),
+    dlStateDir,
   };
 }
 
@@ -284,6 +386,10 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
     ...plan.rcFiles.map((file) => `the dl PATH lines in ${show(file)}  ${c.dim("backup kept")}`),
     ...(exists(plan.dlConfig) ? [`${show(plan.dlConfig)}  ${c.dim("dl's settings")}`] : []),
     ...(plan.localAgents ? [`agents set up on this computer  ${c.dim("dl local")}`] : []),
+    ...(plan.t3Setup ? [`dl claude in T3 Code  ${c.dim(show(plan.t3Settings))}`] : []),
+    ...(plan.grokSetup ? [`dl's Grok Build model tables  ${c.dim(show(plan.grokConfig))}`] : []),
+    ...plan.setupRemotes.map((name) => `the "${name}" place in ${show(plan.remotesFile)}  ${c.dim("dl setup")}`),
+    ...(exists(plan.dlStateDir) ? [`${show(plan.dlStateDir)}  ${c.dim("dl's agent, model and proxy state")}`] : []),
     ...(options.purge ? plan.autopilotDirs.map((dir) => `${show(dir)}  ${c.dim("Autopilot's settings, sign-ins and history")}`) : []),
   ];
   io.out(`\n  ${c.bold("dl uninstall")}  ${c.dim("this computer")}\n\n`);
@@ -312,15 +418,91 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
 
   if (plan.localAgents) {
     try {
-      await (options.stopLocalAgents ?? stopLocalAgents(home))();
+      await (options.stopLocalAgents ?? stopLocalAgents(home, { ...env, HOME: home }))();
       done.push("stopped and removed the agents on this computer");
     } catch (error) {
       problems.push(`couldn't remove the agents on this computer (${(error as Error).message}); run dl local uninstall --purge before this, or remove them by hand`);
     }
   }
 
+  let keepDlConfig = false;
+  let keepDlInstalled = false;
+  if (plan.t3Setup) {
+    try {
+      const result = await removeT3SetupQuietly({
+        env: { ...env, HOME: home },
+        t3Settings: plan.t3Settings,
+        statePath: plan.t3State,
+        platform: options.platform,
+        pidAlive: options.pidAlive,
+        run: options.run,
+        sleep: options.sleep,
+        commandLine: options.commandLine,
+        copyFile: options.copyFile,
+        detectTimeoutMs: options.detectTimeoutMs,
+      });
+      if (result.problem) {
+        keepDlConfig = true;
+        keepDlInstalled = true;
+        problems.push(`couldn't remove dl claude from T3 Code (${result.problem}); remove providerInstances.${DL_CLAUDE_INSTANCE} from ${show(result.settingsPath ?? plan.t3Settings)} by hand`);
+      } else if (result.removed) {
+        done.push(`removed dl claude from ${show(result.settingsPath ?? plan.t3Settings)}${result.backupRemoved ? " and its backup" : ""}`);
+      } else {
+        done.push(`dl claude wasn't in ${show(result.settingsPath ?? plan.t3Settings)}`);
+      }
+    } catch (error) {
+      keepDlConfig = true;
+      keepDlInstalled = true;
+      problems.push(`couldn't remove dl claude from T3 Code (${(error as Error).message})`);
+    }
+  }
+
+  if (plan.grokSetup) {
+    try {
+      const result = await removeGrokSetupQuietly({ env: { ...env, HOME: home }, grokConfig: plan.grokConfig });
+      if (result.problem) {
+        problems.push(`couldn't restore Grok Build's config (${result.problem})`);
+      } else if (result.removed > 0 || result.fileRemoved || result.backupRemoved || result.restoredBackup || result.registryRemoved) {
+        const what = [
+          result.removed > 0 ? "removed dl's model tables" : undefined,
+          result.fileRemoved ? "removed the file dl created" : undefined,
+          result.backupRemoved ? "removed its backup" : undefined,
+          result.restoredBackup ? "restored its backup" : undefined,
+          result.registryRemoved ? "removed its run registry" : undefined,
+        ].filter(Boolean).join(", ");
+        done.push(`${what} in ${show(plan.grokConfig)}`);
+      }
+    } catch (error) {
+      problems.push(`couldn't restore Grok Build's config (${(error as Error).message})`);
+    }
+  }
+
+  if (plan.setupRemotes.length > 0) {
+    try {
+      const result = await removeSavedRemotes(isDlSetupRemote, plan.remotesFile);
+      if (result?.problem) {
+        problems.push(`couldn't remove dl's place from ${show(plan.remotesFile)} (${result.problem})`);
+      } else if (result && result.removed.length > 0) {
+        done.push(`removed the ${result.removed.map((entry) => `"${entry.name}"`).join(", ")} place from ${show(plan.remotesFile)}${result.fileRemoved ? " (the file too)" : ""}`);
+      }
+    } catch (error) {
+      problems.push(`couldn't remove dl's place from ${show(plan.remotesFile)} (${(error as Error).message})`);
+    }
+  }
+
   const hook = await removeHookQuietly(plan.claudeSettings, (options.now ?? (() => new Date()))()).catch(() => undefined);
-  if (hook) done.push(`removed dl's hook from ${show(plan.claudeSettings)} (backup ${show(hook.backup)})`);
+  if (hook) {
+    done.push(`removed dl's hook from ${show(plan.claudeSettings)}`);
+    // The hook is out, so the settings are restored: dl's copies are no longer needed.
+    for (const backup of claudeBackupFiles(plan.claudeSettings)) {
+      try {
+        await unlink(backup);
+        done.push(`removed dl's backup ${show(backup)}`);
+      } catch (error) {
+        problems.push(`couldn't remove ${show(backup)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
+      }
+    }
+  }
 
   for (const file of plan.rcFiles) {
     try {
@@ -360,12 +542,30 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
       problems.push(`couldn't remove ${show(path)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
     }
   };
-  await remove(plan.dlConfig, "dl's settings");
+  await remove(plan.dlStateDir, "dl's agent, model and proxy state");
+  if (keepDlConfig && exists(plan.dlConfig)) {
+    if (exists(plan.t3State)) {
+      // Keep only the restore record a later `dl t3 remove` needs; the sign-in (dl-key.json) and
+      // every other setting go, so no live credential is left behind.
+      for (const entry of readdirSync(plan.dlConfig)) {
+        const path = join(plan.dlConfig, entry);
+        if (resolve(path) === resolve(plan.t3State)) continue;
+        await remove(path, "dl's settings");
+      }
+      problems.push(`removed dl's sign-in and other settings from ${show(plan.dlConfig)}, but kept ${show(plan.t3State)}: a later dl t3 remove needs it. Quit T3 Code and run dl uninstall again.`);
+    } else {
+      await remove(plan.dlConfig, "dl's settings");
+      problems.push(`removed dl's sign-in and other settings from ${show(plan.dlConfig)}`);
+    }
+  } else {
+    await remove(plan.dlConfig, "dl's settings");
+  }
   if (options.purge) for (const dir of plan.autopilotDirs) await remove(dir, "Autopilot");
 
   // Last: dl itself runs from here.
   if (exists(plan.dlHome)) {
     if (!plan.dlHomeIsOurs) problems.push(`kept ${show(plan.dlHome)}: it doesn't look like the install script's folder`);
+    else if (keepDlInstalled) problems.push(`kept ${show(plan.dlHome)}: dl is left installed so you can quit T3 Code and run dl uninstall again`);
     else if (await removeDlHome(plan.dlHome)) done.push(`removed ${show(plan.dlHome)} (dl, its Node.js and Autopilot)`);
     else problems.push(`couldn't remove ${show(plan.dlHome)}`);
   }
@@ -373,11 +573,22 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
   for (const line of done) io.out(`  ${c.green("✓")} ${line}\n`);
   for (const line of problems) io.out(`  ${c.yellow("!")} ${line}\n`);
   if (npm) io.out(`  ${c.yellow("!")} This dl came from npm; to remove it as well: npm uninstall -g directionallylocal\n`);
-  io.out(`\n  ${done.length > 0 ? "dl is removed from this computer." : "Nothing needed removing."}${plan.rcFiles.length > 0 ? " Open a new terminal for the PATH change." : ""}\n\n`);
+  const summary = problems.length > 0
+    ? "dl is not fully removed; see the problems above."
+    : done.length > 0 ? "dl is removed from this computer." : "Nothing needed removing.";
+  io.out(`\n  ${summary}${plan.rcFiles.length > 0 ? " Open a new terminal for the PATH change." : ""}\n\n`);
   return 0;
 }
 
+/**
+ * The options `dl local uninstall --purge` runs with here. Exported so the wiring (home and the
+ * resolved env, XDG_CONFIG_HOME included) is testable: removeRemote must target the same file.
+ */
+export function localAgentUninstallOptions(home: string, env: Env): { ui: PlainUi; purge: true; home: string; env: Env } {
+  return { ui: new PlainUi(() => {}), purge: true, home, env };
+}
+
 /** `dl local uninstall --purge`, when agents were set up on this computer. */
-function stopLocalAgents(home: string): () => Promise<void> {
-  return () => uninstallFromThisComputer({ ui: new PlainUi(() => {}), purge: true, home });
+function stopLocalAgents(home: string, env: Env): () => Promise<void> {
+  return () => uninstallFromThisComputer(localAgentUninstallOptions(home, env));
 }
