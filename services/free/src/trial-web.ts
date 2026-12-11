@@ -403,6 +403,10 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   // Same refusals as before; each one also writes its reason to the funnel (funnel-events.ts), once per GitHub id a day.
   // A failed count never turns a refusal into a server error.
   const refuse = async (reason: FreePlanRefusal, message: string, why: FreePlanRefusalReason) => {
+    // One log line per attempt, the gate and the signals it decided on, never a login or an email:
+    // Worker logs are how support dates a refusal without a code read (ENG-561). The same gate is
+    // on the funnel row below (GET /admin/funnel/refused).
+    console.log(`free plan: refused gate=${why} level=${check?.level ?? "none"} ageDays=${check?.accountAgeDays ?? "unknown"} batch=${check?.batchFlagged === true} network=${check?.networkLimited === true} exempt=${exempt}`);
     try {
       await dir.funnelEvent({ id: `refuse:${input.githubId}:${isoDay(c.now())}`, at: c.now(), event: "free_refused", account: input.githubId, props: { reason: why } });
     } catch (error) {

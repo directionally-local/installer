@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, FakeState, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
-import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelReport, recordFunnelEvent, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
+import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelReport, recordFunnelEvent, refusalRows, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
 import { parseAccountId } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -108,8 +108,27 @@ describe("funnel-events: the rows", () => {
     assert.equal(freePlanSignalReason({ trial: true, level: "full", batchFlagged: false, networkLimited: false, accountAgeDays: 400 }, config), null);
   });
 
-  it("counts install_copied rows by the copy button's method, and anything else as none", () => {
-    const rows = [{ props: '{"method":"curl"}' }, { props: '{"method":"npm"}' }, { props: '{"method":"bogus"}' }, { props: null }, { props: "not json" }, { props: "{}" }];
+  it("reads back which gate refused which GitHub id (ENG-561)", () => {
+    const state = funnelState();
+    recordFunnelEvent(state.storage.sql, { id: "refuse:1:2026-12-11", at: 1000, event: "free_refused", account: 1, props: { reason: "batch" } });
+    recordFunnelEvent(state.storage.sql, { id: "refuse:2:2026-12-11", at: 2000, event: "free_refused", account: 2, props: { reason: "starter_level" } });
+    // No account and no readable reason: still a row, so support sees the attempt rather than a gap.
+    recordFunnelEvent(state.storage.sql, { id: "refuse:3:2026-12-11", at: 3000, event: "free_refused", props: { via: "trial" } });
+    // Another event in the window is not a refusal.
+    recordFunnelEvent(state.storage.sql, { id: "paid:9", at: 1500, event: "paid", account: 9 });
+
+    assert.deepEqual(refusalRows(state.storage.sql, { since: 0, until: 5000 }), [
+      { id: "refuse:3:2026-12-11", at: 3000, account: null, reason: null },
+      { id: "refuse:2:2026-12-11", at: 2000, account: 2, reason: "starter_level" },
+      { id: "refuse:1:2026-12-11", at: 1000, account: 1, reason: "batch" },
+    ]);
+    // One account, and the window still applies.
+    assert.deepEqual(refusalRows(state.storage.sql, { since: 0, until: 5000, account: 1 }).map((row) => row.reason), ["batch"]);
+    assert.deepEqual(refusalRows(state.storage.sql, { since: 0, until: 1500, account: 1 }), [{ id: "refuse:1:2026-12-11", at: 1000, account: 1, reason: "batch" }]);
+    assert.deepEqual(refusalRows(state.storage.sql, { since: 4000, until: 5000 }), []);
+  });
+
+  it("counts install_copied rows by the copy button's method, and anything else as none", () => {    const rows = [{ props: '{"method":"curl"}' }, { props: '{"method":"npm"}' }, { props: '{"method":"bogus"}' }, { props: null }, { props: "not json" }, { props: "{}" }];
     assert.deepEqual(countCopyMethods(rows), { curl: 1, npm: 1, none: 4 });
   });
 
@@ -441,6 +460,30 @@ describe("funnel-events: through the Worker", () => {
     assert.equal((await github(service, young, "/trial", { trial: true })).status, 403);
     report = await funnel(service);
     assert.deepEqual(report.events.free_refused, { count: 2, accounts: 1 });
+  });
+
+  it("reads which gate refused a GitHub id from GET /admin/funnel/refused (ENG-561)", async () => {
+    const service = await world();
+    // The account is Full on its own signals (200 days old, 3 repos) but the Free plan wants 365.
+    await setConfig(service, { freePlan: "on", freePlanMinAccountAgeDays: 365 });
+    const user = { id: 8040, login: "aged", email: "aged@example.com", createdAt: new Date(NOW - 200 * DAY).toISOString() };
+    assert.equal((await github(service, user, "/trial", { trial: true })).status, 403);
+
+    const refused = async (query: string, cookie?: string) => {
+      const response = await service.request("GET", `/admin/funnel/refused${query}`, { headers: cookie ? { cookie } : {} });
+      return { status: response.status, body: response.status === 200 ? ((await response.json()) as any) : undefined };
+    };
+    // Admin-only, like the rest of /admin/funnel.
+    assert.equal((await refused("?since=0")).status, 401);
+    const cookie = await adminCookie(service);
+    const all = await refused("?since=0", cookie);
+    assert.equal(all.status, 200);
+    assert.equal(all.body.rows.length, 1);
+    assert.equal(all.body.rows[0].account, 8040);
+    assert.equal(all.body.rows[0].reason, "age", "the gate that fired, not the 90-day message they were shown");
+    assert.equal((await refused("?since=0&account=8040", cookie)).body.rows.length, 1);
+    assert.equal((await refused("?since=0&account=8041", cookie)).body.rows.length, 0);
+    assert.equal((await refused("?since=0&account=nope", cookie)).status, 400);
   });
 
   it("records a Free plan sign-up, its key (once) and its first request", async () => {

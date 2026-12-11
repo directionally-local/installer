@@ -941,21 +941,25 @@ function storedSignals(person: LevelSignalRow): GithubSignals {
  * Every person's stored signals and the checks they pass today, for the admin people API and
  * the dashboard: why someone is Starter. Admin-only.
  */
-function peopleChecks(people: LevelSignalRow[], config: FreeConfig, now: number, eventSignups: ReadonlySet<number> = new Set()): Map<number, LevelChecks> {
+function peopleChecks(people: Array<LevelSignalRow & { status?: PersonStatus }>, config: FreeConfig, now: number, eventSignups: ReadonlySet<number> = new Set()): Map<number, LevelChecks> {
   const rules = signalThresholds(config);
+  // Blocked accounts don't count as peers or as the young background, exactly as at sign-in
+  // (directory-object.ts #batchPeers, ENG-561): the dashboard then explains the same decision.
+  const counted = people.filter((person) => person.status !== "blocked");
   const peers = batchCounter(
-    people.map((person) => person.github_created_day ?? null),
+    counted.map((person) => person.github_created_day ?? null),
     rules.batchWindowDays,
   );
   const bar = levelThresholds(config);
   const youngSince = dayOf(now) - bar.minAccountAgeDays;
-  const youngAccounts = people.filter((person) => person.github_created_day !== null && person.github_created_day !== undefined && person.github_created_day >= youngSince).length;
+  const youngAccounts = counted.filter((person) => person.github_created_day !== null && person.github_created_day !== undefined && person.github_created_day >= youngSince).length;
   const out = new Map<number, LevelChecks>();
   for (const person of people) {
-    // The count includes the person's own row; the check counts the others.
+    // The count includes the person's own row when it is counted at all; the check counts the others.
     const day = person.github_created_day ?? null;
+    const own = person.status === "blocked" || day === null ? 0 : 1;
     // Someone who signed up with an event code is never in a creation batch.
-    const batchPeers = eventSignups.has(person.github_id) ? 0 : Math.max(0, peers(day) - (day === null ? 0 : 1));
+    const batchPeers = eventSignups.has(person.github_id) ? 0 : Math.max(0, peers(day) - own);
     out.set(person.github_id, levelChecks(storedSignals(person), bar, rules, { now, batchPeers, youngAccounts }));
   }
   return out;
@@ -2590,8 +2594,11 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       },
     });
     if (started instanceof Response) {
+      // freePlanSignIn already counted this refusal under the gate that fired (batch, network,
+      // age, ...), client "web". Counting a second, generic row here made every Free refusal
+      // show up twice in refusals_daily and turned not_full_level into a catch-all, so the
+      // per-gate numbers couldn't be read (ENG-561).
       const body = (await started.clone().json().catch(() => undefined)) as { error?: { message?: string; reason?: string } } | undefined;
-      await countRefusal(c, body?.error?.reason === "used" ? "email_in_use" : "not_full_level", identity.githubId);
       await auth(c).decide(target.deviceRef, "denied", identity, c.now(), "free_plan_unavailable");
       return donePage("Can't start on the Free plan", body?.error?.message ?? FREE_PLAN_NOT_ELIGIBLE_MESSAGE, 403);
     }
@@ -7131,6 +7138,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ from, to, reason, dryRun, deleted, log: dryRun ? null : { key: "status_void" } }, 200);
   }
   if (method === "GET" && rest === "funnel/copies") return adminFunnelCopies(c);
+  if (method === "GET" && rest === "funnel/refused") return adminFunnelRefused(c);
   if (method === "GET" && rest === "no-github") {
     // "Don't have GitHub?" clicks per day and source over ?days= (1 to 366, default 30), and the answers.
     const raw = c.url.searchParams.get("days");
@@ -8236,6 +8244,25 @@ async function adminFunnel(c: Ctx): Promise<Response> {
   const until = untilRaw === null ? now : Number(untilRaw);
   if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
   return json(await directory(c).funnelReport(since, until));
+}
+
+/**
+ * GET /admin/funnel/refused?since=<ms>&until=<ms>&account=<githubId>: the Free plan refusals in
+ * the window, newest first, each with the gate that refused it (ENG-561). Support reads this to
+ * tell which gate fired for one account; the counts in /admin/funnel can't be attributed.
+ */
+async function adminFunnelRefused(c: Ctx): Promise<Response> {
+  const now = c.now();
+  const sinceRaw = c.url.searchParams.get("since");
+  const untilRaw = c.url.searchParams.get("until");
+  const accountRaw = c.url.searchParams.get("account");
+  const since = sinceRaw === null ? now - DAY_MS : Number(sinceRaw);
+  const until = untilRaw === null ? now : Number(untilRaw);
+  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
+  const account = accountRaw === null ? undefined : Number(accountRaw);
+  if (account !== undefined && !Number.isSafeInteger(account)) return apiError(400, "invalid_request", "account must be a GitHub id (an integer).");
+  const rows = await directory(c).refusalRows({ since, until, ...(account === undefined ? {} : { account }) });
+  return json({ since, until, ...(account === undefined ? {} : { account }), rows });
 }
 
 /** GET /admin/funnel/copies?since=<ms>&until=<ms>: the install_copied rows in the window, by the copy button's method (curl, npm or none). */

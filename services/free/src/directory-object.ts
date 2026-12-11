@@ -1,5 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, type CopyMethodCounts, type FunnelEventInput } from "./funnel-events.js";
+import { countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
@@ -2802,6 +2802,13 @@ export class DirectoryObject extends DurableObject {
   /**
    * How many people already in the table have a GitHub account created within `windowDays` of
    * `day` (this account left out): the creation-batch count. 0 when the day is unknown.
+   *
+   * Blocked accounts don't count (ENG-561). A farm's accounts are counted while it signs up —
+   * that is the check working — but once they are blocked they are known-bad, and keeping them
+   * as peers permanently flags every real person whose GitHub account happens to share the
+   * farm's creation dates, whoever signs up months later. Today 151 of the 152 accounts created
+   * 1–5 Aug are blocked, and a 129-day-old account with 1 repo was refused for being in that
+   * batch; no threshold changed, the blocked farm just stopped counting.
    */
   async creationBatchPeers(day: number | null | undefined, windowDays: number, githubId: number): Promise<number> {
     return this.#batchPeers(day, windowDays, githubId);
@@ -2823,7 +2830,7 @@ export class DirectoryObject extends DurableObject {
     if (day === undefined || day === null) return 0;
     return (
       this.ctx.storage.sql
-        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM people WHERE github_created_day BETWEEN ? AND ? AND github_id != ?", day - windowDays, day + windowDays, githubId)
+        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM people WHERE github_created_day BETWEEN ? AND ? AND github_id != ? AND status != 'blocked'", day - windowDays, day + windowDays, githubId)
         .toArray()[0]?.n ?? 0
     );
   }
@@ -4254,6 +4261,11 @@ export class DirectoryObject extends DurableObject {
   /** GET /admin/funnel: per-event counts and the accounts created in the window. */
   async funnelReport(since: number, until: number): Promise<ReturnType<typeof readFunnelReport>> {
     return readFunnelReport(this.ctx.storage.sql, { since, until });
+  }
+
+  /** GET /admin/funnel/refused: the free_refused rows in the window, by GitHub id and gate (ENG-561). */
+  async refusalRows(window: { since: number; until: number; account?: number }, limit?: number): Promise<FunnelRefusalRow[]> {
+    return readRefusalRows(this.ctx.storage.sql, window, limit);
   }
 
   /** GET /admin/funnel/copies: the install_copied rows in the window, by the copy button's method. */
