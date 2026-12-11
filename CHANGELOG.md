@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.81.0](https://github.com/directionally-local/installer/compare/v0.80.0...v0.81.0) (2026-12-11)
+
+
+### Features
+
+* **free:** money alerts never go silent — tag Valerie and prove the owner-alert path (ENG-485) ([#763](https://github.com/directionally-local/installer/issues/763)) ([20d2f7a](https://github.com/directionally-local/installer/commit/20d2f7a2409630c2138a3caa2ad7bb30af99ea74))
+* **free:** serve GET /anthropic/v1/models for Anthropic clients (ENG-474) ([#739](https://github.com/directionally-local/installer/issues/739)) ([1334149](https://github.com/directionally-local/installer/commit/1334149b45cff00b9a038c53d6464200b5ab5e03))
+* **free:** show the invite link in the CLI once a week and on /usage (ENG-479) ([#762](https://github.com/directionally-local/installer/issues/762)) ([3dda2c8](https://github.com/directionally-local/installer/commit/3dda2c825c2e28efc7fed146774ba439ff8d6dec))
+
+
+### Bug Fixes
+
+* **uninstall:** undo dl's T3, grok and setup-remote changes (ENG-270) ([#620](https://github.com/directionally-local/installer/issues/620)) ([a2a5077](https://github.com/directionally-local/installer/commit/a2a5077cbc83cee77c6d1c4a74c25478434b96b4))
+
 ## [0.80.0](https://github.com/directionally-local/installer/compare/v0.79.0...v0.80.0) (2026-12-11)
 
 
