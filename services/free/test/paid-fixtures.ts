@@ -9,6 +9,7 @@ import type { Service } from "./harness.js";
 
 export const WEBHOOK_SECRET = "whsec_test_paid_0123456789";
 export const PRICES = {
+  lite: "price_lite123",
   starter: "price_starter123",
   plus: "price_plus123",
   max: "price_max123",
@@ -22,6 +23,7 @@ export const PAID_VARS = {
   LUMINAL_API_KEY: "lum-test",
   STRIPE_SECRET_KEY: "sk_test_fake",
   STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
+  STRIPE_PRICE_LITE: PRICES.lite,
   STRIPE_PRICE_STARTER: PRICES.starter,
   STRIPE_PRICE_PLUS: PRICES.plus,
   STRIPE_PRICE_MAX: PRICES.max,
@@ -354,7 +356,7 @@ export class FakeStripe {
 
   /** The session's price before any discount, in cents. */
   subtotal(session: FakeSession): number {
-    return session.price === PRICES.plus ? 2000 : session.price === PRICES.max ? 6000 : 700;
+    return session.price === PRICES.lite ? 300 : session.price === PRICES.plus ? 2000 : session.price === PRICES.max ? 6000 : 700;
   }
 
   sessionObject(session: FakeSession, expand: boolean): Record<string, unknown> {
@@ -383,7 +385,7 @@ export class FakeStripe {
 
   /** A Price's amount in cents, from its id. */
   priceAmount(priceId: string): number {
-    return priceId === PRICES.plus ? 2000 : priceId === PRICES.max ? 6000 : priceId === PRICES.fast20 ? 2000 : priceId === PRICES.fast60 ? 6000 : priceId === PRICES.fast129 ? 12900 : priceId === PRICES.fast500 ? 50000 : 700;
+    return priceId === PRICES.lite ? 300 : priceId === PRICES.plus ? 2000 : priceId === PRICES.max ? 6000 : priceId === PRICES.fast20 ? 2000 : priceId === PRICES.fast60 ? 6000 : priceId === PRICES.fast129 ? 12900 : priceId === PRICES.fast500 ? 50000 : 700;
   }
 
   priceObject(priceId: string): Record<string, unknown> {
@@ -419,7 +421,7 @@ export async function webhook(service: Service, type: string, object: Record<str
 }
 
 /** Starts Checkout for a plan from dl.new and pays it. */
-export async function buy(service: Service, stripe: FakeStripe, plan: "starter" | "plus" | "max" = "starter", email = "payer@example.com"): Promise<FakeSession> {
+export async function buy(service: Service, stripe: FakeStripe, plan: "lite" | "starter" | "plus" | "max" = "starter", email = "payer@example.com"): Promise<FakeSession> {
   const response = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   const { sessionId } = (await response.json()) as { sessionId: string };

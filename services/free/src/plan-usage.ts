@@ -8,7 +8,7 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanExtra, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -44,7 +44,9 @@ export function bonusOffer(config: Config, fullyClaimed: boolean, now: number) {
  * models only.
  */
 function modelText(plan: PaidPlan, limit: { model: string; name: string; realTokens: number }): string {
-  if (isFastPlan(plan)) return `${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`;
+  // A one-model plan (the Fast line, and Lite, ENG-454) keeps its single figure: there is nothing
+  // else to share a budget with, so "from the shared budget" would read wrong.
+  if (isFastPlan(plan) || isLitePlan(plan)) return `${limit.name} ${approxTokens(limit.realTokens)}/week (${PLAN_MIX_LABEL})`;
   if (!isBudgetModel(limit.model)) return `${limit.name}: ${allowanceTokens(limit.realTokens)} a week on top (${PLAN_MIX_LABEL})`;
   return `${limit.name}: up to ${allowanceTokens(limit.realTokens)} a week from the shared budget (${PLAN_MIX_LABEL})`;
 }
@@ -52,12 +54,20 @@ function modelText(plan: PaidPlan, limit: { model: string; name: string; realTok
 export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, now: number) {
   const entry = (plan: PaidPlan) => {
     const budget = planBudget(plan, config);
+    const limits = planLimits(plan, config);
+    // Rates only for the budget models this plan actually includes: Lite (ENG-454) and the Fast
+    // line are DeepSeek only, so listing Hy4/GLM rates there would advertise models it doesn't serve.
+    const rates = Object.fromEntries(
+      Object.entries(budget.rates)
+        .filter(([key]) => limits.some((limit) => limit.model === PLAN_MODEL_KEYS[key as PlanModelKey]))
+        .map(([key, rate]) => [key, rateDisplay(rate)]),
+    );
     return {
       id: plan,
       name: planName(plan),
       /** The one weekly budget DeepSeek, Hy4 and GLM share (ENG-281): real tokens, and what one token of each spends from it (no Kimi, ENG-310). Rates are display-rounded (ENG-334). */
-      budget: { ...budget, rates: Object.fromEntries(Object.entries(budget.rates).map(([key, rate]) => [key, rateDisplay(rate)])) },
-      models: planLimits(plan, config).map((limit) => ({
+      budget: { ...budget, rates },
+      models: limits.map((limit) => ({
         model: limit.model,
         name: limit.name,
         realTokensPerWeek: limit.realTokens,
@@ -141,7 +151,8 @@ export function planUsageView(input: {
   const weekly = config.gpt6BonusWeeklyUsd;
   const bonusEnabled = config.gpt6Bonus && now < Math.min(config.gpt6BonusEndsAt ?? BONUS_ENDS_AT, BONUS_ENDS_AT);
   const bonus: BonusView = {
-    enabled: bonusEnabled && plan !== "none",
+    // Lite is DeepSeek only (ENG-454): no GPT-6 launch bonus, and no line advertising one.
+    enabled: bonusEnabled && plan !== "none" && !isLitePlan(plan),
     label: BONUS_LABEL,
     line: BONUS_LINE,
     granted: input.bonus.granted,
@@ -237,7 +248,7 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
 export function bonusAccountView(input: { state: PlanState; meters: MeterSnapshot; config: Config; granted: boolean; now: number }) {
   const { config, now } = input;
   const endsAt = Math.min(config.gpt6BonusEndsAt ?? BONUS_ENDS_AT, BONUS_ENDS_AT);
-  if (!config.gpt6Bonus || now >= endsAt || input.state.tier === "none" || !input.granted) return null;
+  if (!config.gpt6Bonus || now >= endsAt || input.state.tier === "none" || isLitePlan(input.state.tier) || !input.granted) return null;
   const used = Math.round(input.meters.bonusUsd * 100) / 100;
   return {
     usdPerWeek: config.gpt6BonusWeeklyUsd,

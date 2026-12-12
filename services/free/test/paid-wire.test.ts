@@ -109,12 +109,13 @@ describe("parts A and B: one plan", () => {
     const owner = await admin(service);
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "planTokens.starter.deepseek": 70_000_000 } })).status, 200);
     const body = (await (await service.request("GET", "/web/plans", { headers: DL })).json()) as any;
-    assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd]), [["starter", 7], ["plus", 20], ["max", 60]]);
-    assert.equal(body.plans[0].models[0].tokensPerWeek, 70_000_000);
-    assert.equal(body.plans[0].models[0].text, "DeepSeek V4.1 Flash: up to 70M a week from the shared budget (95.5% caching applied)");
-    assert.match(body.plans[0].description, /^70M DeepSeek, or 100M Hy4, or 20M GLM a week/);
-    assert.match(body.plans[0].description, /\(95\.5% caching applied\)\. Weekly budget resets Mon 00:00 UTC\.$/);
-    assert.equal(body.plans[2].models.length, 4);
+    assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd]), [["lite", 3], ["starter", 7], ["plus", 20], ["max", 60]]);
+    const starter = body.plans.find((plan: any) => plan.id === "starter");
+    assert.equal(starter.models[0].tokensPerWeek, 70_000_000);
+    assert.equal(starter.models[0].text, "DeepSeek V4.1 Flash: up to 70M a week from the shared budget (95.5% caching applied)");
+    assert.match(starter.description, /^70M DeepSeek, or 100M Hy4, or 20M GLM a week/);
+    assert.match(starter.description, /\(95\.5% caching applied\)\. Weekly budget resets Mon 00:00 UTC\.$/);
+    assert.equal(body.plans.find((plan: any) => plan.id === "max").models.length, 4);
     assert.equal(body.caching.realToCounted, 0.0641);
     assert.equal(body.gpt6Bonus.enabled, false);
     // No public refund promise: the window is the admin refund's alone.
