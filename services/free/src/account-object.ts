@@ -629,8 +629,6 @@ export class AccountObject extends DurableObject<AccountEnv> {
     });
   }
 
-  /** Creates the account on admission, or refreshes the login. A suspension stays. */
-
   /** Every table's rows, for the export (ENG-574). Read-only. */
   async exportData(): Promise<{ tables: TableDump }> {
     return { tables: exportTables(this.ctx.storage.sql) };
@@ -641,6 +639,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return importTables(this.ctx.storage.sql, input.tables, (callback) => this.ctx.storage.transactionSync(callback));
   }
 
+  /** Creates the account on admission, or refreshes the login. A suspension stays. */
   async activate(input: { githubId: number; login: string; isAdmin: boolean; now: number }): Promise<void> {
     this.ctx.storage.sql.exec(
       `INSERT INTO account (github_id, login, status, is_admin, weekly_tokens, weekly_usd, week_start, used, cost_used, created_at)

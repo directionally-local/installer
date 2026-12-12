@@ -1431,7 +1431,6 @@ export class DirectoryObject extends DurableObject {
     });
   }
 
-
   /** Every table's rows, for the export (ENG-574). Read-only. */
   async exportData(): Promise<{ tables: TableDump }> {
     return { tables: exportTables(this.ctx.storage.sql) };
