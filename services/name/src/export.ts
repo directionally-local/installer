@@ -8,7 +8,9 @@ import { AUDIT_DAYS_INSTANCE, INDEX_GAPS_INSTANCE } from "./index-object.js";
 /**
  * The name service's export endpoint (ENG-574): `POST /admin/export/durable-objects` streams
  * every Durable Object's tables as gzipped NDJSON, one line per object, so the nightly backup
- * puller can seal and upload it. Nothing is buffered: the response streams as it reads.
+ * puller can encrypt and upload it. Nothing is buffered: the response streams as it reads.
+ * Audit days are the day index plus the last 90 calendar days, so days written before the
+ * index existed are not missed.
  *
  * The route is bearer-token only (`DL_EXPORT_TOKEN`, a Worker secret) and fails closed when the
  * secret is unset. `RateLimiterObject` is excluded on purpose: it holds nonces and rate-limit
@@ -20,8 +22,11 @@ export const EXPORT_PATH = "/admin/export/durable-objects";
 export const EXPORT_RATE_LIMIT = { capacity: 5, perHour: 300 };
 /** The index is sharded by `shardOf` into this many objects, `index-0` … `index-15`. */
 export const INDEX_SHARDS = 16;
+/** Calendar days of audit always exported, on top of whatever the day index lists. */
+export const AUDIT_DAYS = 90;
 
 const PAGE_SIZE = 200;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export async function exportDurableObjects(request: Request, env: Env, ip: string, now: number): Promise<Response> {
   const token = env.DL_EXPORT_TOKEN;
@@ -64,6 +69,14 @@ export async function exportDurableObjects(request: Request, env: Env, ip: strin
     days = await env.INDEX_OBJECT.getByName(AUDIT_DAYS_INSTANCE).listDays();
   } catch {
     days = [];
+  }
+  // The audit-days index only learns a day when something is appended to it after this deploy.
+  // Cover the last 90 calendar days as well, so days written before the index existed are not
+  // missed. An empty day is still a real (empty) audit table, not a hole in the backup.
+  {
+    const seen = new Set(days);
+    for (let offset = 0; offset < AUDIT_DAYS; offset++) seen.add(new Date(now - offset * DAY_MS).toISOString().slice(0, 10));
+    days = [...seen].sort();
   }
 
   const allNames = [...names, ...gaps];

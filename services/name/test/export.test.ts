@@ -1,5 +1,5 @@
 import { registerHooks } from "node:module";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { gunzipSync } from "node:zlib";
 
@@ -22,6 +22,8 @@ const { default: worker } = await import("../src/index.js");
 const ZONE = "directionallylocal.run";
 const TOKEN = "export-token-test";
 const PATH = "/admin/export/durable-objects";
+/** The export tops the audit day index up with the last 90 calendar days from the clock. */
+const FIXED_NOW = Date.parse("2026-12-12T00:30:00Z");
 
 interface Fakes {
   spends: number;
@@ -120,6 +122,14 @@ describe("export auth", () => {
 });
 
 describe("export stream", () => {
+  const realNow = Date.now;
+  before(() => {
+    Date.now = () => FIXED_NOW;
+  });
+  after(() => {
+    Date.now = realNow;
+  });
+
   it("streams every index shard, name and audit day as gzipped NDJSON, and reports index gaps", async () => {
     const { env } = fakeEnv();
     const response = await worker.fetch(exportRequest("POST", `Bearer ${TOKEN}`), env as never);
@@ -142,9 +152,13 @@ describe("export stream", () => {
     assert.ok(names.includes("alice"), JSON.stringify(names));
     assert.ok(names.includes("bob"), JSON.stringify(names));
     assert.ok(names.includes("broken"), "the gap is exported, not dropped");
+    // The day index lists 2026-12-12; the export also covers the 90 calendar days ending today,
+    // so audit days written before the index existed are not missed.
     const audit = objects.filter((object) => object.kind === "audit");
-    assert.equal(audit.length, 1);
-    assert.equal(audit[0]!.name, "audit-2026-12-12");
+    assert.equal(audit.length, 90);
+    assert.equal(audit[0]!.name, "audit-2026-09-14");
+    assert.equal(audit[audit.length - 1]!.name, "audit-2026-12-12");
+    assert.equal((header.counts as { audit: number }).audit, 90);
     assert.ok(!objects.some((object) => object.kind.includes("rate")), "RateLimiterObject is excluded");
   });
 
