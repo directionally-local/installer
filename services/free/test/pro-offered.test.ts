@@ -219,14 +219,14 @@ describe("the service with proOffered", () => {
     const plans = await (await service.request("GET", "/web/plans", { headers: { origin: "https://dl.new" } })).json() as Record<string, any>;
     const account = await me(service, token);
     assert.deepStrictEqual(account.subscriptions.map((p: any) => [p.id, p.priceUsd, p.promoPriceUsd]), plans.plans.map((p: any) => [p.id, p.priceUsd, p.promoPriceUsd]));
-    assert.equal(account.subscriptions[0].checkoutUrl, "https://dl.new/?plan=starter");
+    assert.equal(account.subscriptions[0].checkoutUrl, "https://dl.new/?plan=lite");
     service.setLuminal(() => completion(usage(2_000_000, 0, 0, 0.001)));
     const chat = () => service.request("POST", "/v1/chat/completions", { token, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } });
     assert.equal((await chat()).status, 200);
     const error = await errorOf(await chat());
     assert.equal(error.code, "trial_ended");
     assert.deepStrictEqual(error.subscriptions.map((p: any) => [p.id, p.priceUsd, p.promoPriceUsd]), plans.plans.map((p: any) => [p.id, p.priceUsd, p.promoPriceUsd]));
-    assert.equal(error.subscriptions[0].checkoutUrl, "https://dl.new/?plan=starter");
+    assert.equal(error.subscriptions[0].checkoutUrl, "https://dl.new/?plan=lite");
     assert.equal(account.offers.topup.fromPrice, "$2");
   });
 

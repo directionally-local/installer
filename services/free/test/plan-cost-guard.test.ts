@@ -329,7 +329,7 @@ describe("ENG-317: the guard on the admin views", () => {
     const admin = await adminSignIn(service.request);
     const spend = (await (await service.request("GET", "/v1/admin/spend", { headers: { cookie: admin } })).json()) as Record<string, any>;
     assert.equal(spend.costGuard, "observe");
-    assert.deepEqual(spend.plans.map((row: any) => [row.plan, row.capRealTokens]), [["starter", 120_000_000], ["plus", 343_000_000], ["max", 1_030_000_000]]);
+    assert.deepEqual(spend.plans.map((row: any) => [row.plan, row.capRealTokens]), [["lite", 25_000_000], ["starter", 120_000_000], ["plus", 343_000_000], ["max", 1_030_000_000]]);
     for (const row of spend.plans) {
       assert.ok(row.usdPerWeek > 0 && row.usdPerMonth > 0, JSON.stringify(row));
       assert.equal(row.usdPerMonth, row.usdPerWeek * (52 / 12));

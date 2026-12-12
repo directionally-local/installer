@@ -500,6 +500,10 @@ describe("paid plans: through the API", () => {
       body.plans.map((plan: Record<string, any>) => [plan.id, plan.models.map((model: Record<string, unknown>) => model.text)]),
       [
         [
+          "lite",
+          ["DeepSeek V4.1 Flash ~25M/week (95.5% caching applied)"],
+        ],
+        [
           "starter",
           [
             "DeepSeek V4.1 Flash: up to 62M a week from the shared budget (95.5% caching applied)",
@@ -530,7 +534,12 @@ describe("paid plans: through the API", () => {
     assert.equal(body.mix.countedFactor, 0.0641);
     assert.equal(body.bonus.enabled, false);
     // ENG-310: the budget's rates are DeepSeek, Hy4 and GLM only; Kimi is its own 1.5M / 4M a week.
+    // ENG-454: Lite is DeepSeek only, so its budget lists DeepSeek's rate alone.
     for (const plan of body.plans as Array<Record<string, any>>) {
+      if (plan.id === "lite") {
+        assert.deepEqual(plan.budget.rates, { deepseek: 1 }, "Lite carries DeepSeek only");
+        continue;
+      }
       assert.deepEqual(plan.budget.rates, { deepseek: 1, hy4: 0.667, glm: 3.33 }, plan.id);
       assert.ok(!Object.keys(plan.budget.rates).includes("kimi"), plan.id);
     }

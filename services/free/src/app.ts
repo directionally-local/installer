@@ -141,7 +141,7 @@ import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
 import { deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPlan, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -398,6 +398,7 @@ export interface Env {
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_PRICE_TOPUP?: string;
   /** dl.new's plans' monthly Prices (plan-prices.ts), made in Stripe by the owner. */
+  STRIPE_PRICE_LITE?: string;
   STRIPE_PRICE_STARTER?: string;
   STRIPE_PRICE_PLUS?: string;
   STRIPE_PRICE_MAX?: string;
@@ -3661,7 +3662,8 @@ async function plansPublic(c: Ctx): Promise<Response> {
   const promo = promoView(gate.config, c.now());
   const plans = catalog.plans.map((plan) => {
     const price = isPlanId(plan.id) ? PLANS[plan.id].priceUsd : undefined;
-    return { ...plan, priceUsd: price ?? null, promoPriceUsd: promo.active && price !== undefined && promo.percentOff !== null ? promoPrice(price, promo.percentOff) : null };
+    // Lite and the Fast line are never discounted (ENG-454, Sina 6 Dec).
+    return { ...plan, priceUsd: price ?? null, promoPriceUsd: promo.active && price !== undefined && promo.percentOff !== null && isPlanId(plan.id) && promoPlan(plan.id) ? promoPrice(price, promo.percentOff) : null };
   });
   const trials = trialsOffer(gate.config, await directory(c).trialBudgets(gate.config, c.now()));
   return json({ ...catalog, plans, promo, trials }, 200, cors);
@@ -8015,8 +8017,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       // or clear it. Same billing fields a webhook would set, so everything downstream agrees.
       const body = (await readJson(c)) ?? {};
       const plan = body.plan;
-      if (plan !== null && plan !== "starter" && plan !== "plus" && plan !== "max") {
-        return apiError(400, "invalid_request", 'Send {plan: "starter" | "plus" | "max", until: "YYYY-MM-DD"} or {plan: null}.');
+      if (plan !== null && plan !== "lite" && plan !== "starter" && plan !== "plus" && plan !== "max") {
+        return apiError(400, "invalid_request", 'Send {plan: "lite" | "starter" | "plus" | "max", until: "YYYY-MM-DD"} or {plan: null}.');
       }
       const person = await directory(c).getPerson(githubId);
       if (!person) return apiError(404, "not_found", "No such person.");

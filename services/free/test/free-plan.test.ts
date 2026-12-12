@@ -210,7 +210,7 @@ describe("the Free plan: switched on", () => {
     // The paid plans stay as they were.
     assert.deepEqual(
       body.plans.map((plan: any) => [plan.id, plan.priceUsd]),
-      [["starter", 7], ["plus", 20], ["max", 60]],
+      [["lite", 3], ["starter", 7], ["plus", 20], ["max", 60]],
     );
   });
 

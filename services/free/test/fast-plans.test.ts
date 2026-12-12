@@ -160,7 +160,7 @@ describe("Fast plans: /web/plans", () => {
   it("lists the Fast cards behind the toggle, priced and capped, with fastAvailable", async () => {
     const { service } = await world({ ...PAID_VARS });
     const body = (await (await service.request("GET", "/web/plans", { headers: DL })).json()) as Record<string, any>;
-    assert.deepEqual(body.plans.map((plan: any) => plan.id), ["starter", "plus", "max"]);
+    assert.deepEqual(body.plans.map((plan: any) => plan.id), ["lite", "starter", "plus", "max"]);
     assert.deepEqual(body.fastPlans.map((plan: any) => [plan.id, plan.priceUsd]), [["fast60", 60], ["fast129", 129], ["fast500", 500]]);
     assert.deepEqual(body.fastPlans.map((plan: any) => plan.models[0]!.tokensPerWeek), [120_000_000, 260_000_000, 1_000_000_000]);
     assert.equal(body.available, true);
