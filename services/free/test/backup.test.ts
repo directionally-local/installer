@@ -1,14 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { gunzipSync } from "node:zlib";
 import { createService, type Service } from "./harness.js";
-import { runFreeBackup, BACKUP_CRON, type FreeBackupDocument, type FreeBackupEnv } from "../src/backup.js";
-import { openBackup } from "../../shared/src/backup-codec.js";
 
-/** ENG-574: the nightly export, its size gate, and the backup_state row. */
+/** ENG-574: the free service's export endpoint the dl-test backup puller reads. */
 
-const KEY = Buffer.from(Array.from({ length: 32 }, (_, index) => index)).toString("base64");
-const AT = Date.parse("2026-12-11T00:20:00Z"); // 00:20 UTC = 08:20 SGT, the cron's moment
-const SGT_DATE = "2026-12-11";
+const TOKEN = "export-token-test";
 const VARS = {
   OPEN_ADMISSION: "true",
   REQUIRE_GITHUB_ACTIVITY: "false",
@@ -18,143 +15,101 @@ const VARS = {
   STARTER_WEEKLY_TOKENS: "0",
   NETWORK_SIGNUPS_PER_DAY: "1000",
   DOMAIN_SIGNUPS_PER_DAY: "1000",
-  BACKUP_ENC_KEY: KEY,
-  BACKUP_S3_ACCESS_KEY_ID: "AKIDBACKUPTEST",
-  BACKUP_S3_SECRET_ACCESS_KEY: "backup-secret-test",
-  SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/T000/B000/test",
+  DL_EXPORT_TOKEN: TOKEN,
 };
 
-interface Capture {
-  puts: Array<{ url: string; headers: Record<string, string>; body: Uint8Array<ArrayBuffer> }>;
-  alerts: string[];
-}
+const PATH = "/admin/export/durable-objects";
+const NOW = Date.parse("2026-12-12T00:45:00Z"); // 08:45 SGT
 
-function fetcher(capture: Capture) {
-  return async (input: string, init: RequestInit = {}): Promise<Response> => {
-    const url = String(input);
-    if (url.startsWith("https://dl-user-data-backup.s3.us-east-1.amazonaws.com/")) {
-      const body = init.body as Uint8Array<ArrayBuffer>;
-      capture.puts.push({ url, headers: Object.fromEntries(new Headers(init.headers).entries()), body });
-      return new Response("", { status: 200 });
-    }
-    if (url.startsWith("https://hooks.slack.com/")) {
-      capture.alerts.push((JSON.parse(String(init.body)) as { text: string }).text);
-      return new Response("ok");
-    }
-    throw new Error(`unexpected fetch ${url}`);
-  };
-}
+type Line = Record<string, unknown>;
 
 async function service(vars: Record<string, string> = VARS): Promise<Service> {
-  return createService(vars);
+  const target = await createService(vars);
+  target.clock.now = NOW;
+  return target;
 }
 
-async function signInOne(target: Service, id = 501): Promise<void> {
+async function signIn(target: Service, id: number): Promise<void> {
   await target.signIn({ id, login: `person${id}`, createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
 }
 
-/** The 20 KB gate needs real bytes: append an incompressible settings row before the export. */
-async function pad(target: Service): Promise<void> {
-  const directory = target.directory();
-  const tables = (await directory.exportData()).tables;
-  const random = [...crypto.getRandomValues(new Uint8Array(30_000))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  tables.settings = [...(tables.settings ?? []), { key: "test-pad", value: random }];
-  await directory.importData({ tables });
+async function exportLines(target: Service, options: { token?: string | null; method?: string } = {}): Promise<{ status: number; response: Response; lines: Line[] }> {
+  const headers: Record<string, string> = {};
+  if (options.token !== null) headers.authorization = `Bearer ${options.token ?? TOKEN}`;
+  const response = await target.request(options.method ?? "POST", PATH, { headers });
+  if (response.status !== 200) return { status: response.status, response, lines: [] };
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  assert.deepEqual([bytes[0], bytes[1]], [0x1f, 0x8b], "the body is gzip");
+  const text = gunzipSync(Buffer.from(bytes)).toString("utf8");
+  assert.ok(text.endsWith("\n"), "every line, header included, ends with a newline");
+  return { status: response.status, response, lines: text.slice(0, -1).split("\n").map((entry) => JSON.parse(entry) as Line) };
 }
 
-describe("runFreeBackup", () => {
-  it("exports every object, encrypts, PUTs the SGT-dated key and records the state", async () => {
+describe("POST /admin/export/durable-objects", () => {
+  it("streams gzipped NDJSON: the header counts exactly match the object lines", async () => {
     const target = await service();
-    await signInOne(target);
-    await pad(target);
-    const capture: Capture = { puts: [], alerts: [] };
+    await signIn(target, 501);
+    await signIn(target, 502);
 
-    const result = await runFreeBackup(target.env as FreeBackupEnv, { now: () => AT, fetch: fetcher(capture) });
+    const { status, response, lines } = await exportLines(target);
+    assert.equal(status, 200);
+    assert.equal(response.headers.get("content-type"), "application/gzip");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("content-encoding"), null, "no Content-Encoding: the client gets the gzip bytes");
 
-    assert.equal(result.ok, true);
-    assert.equal(result.skipped, undefined);
-    assert.equal(capture.alerts.length, 0);
-    assert.equal(capture.puts.length, 1);
-    const put = capture.puts[0]!;
-    assert.equal(put.url, `https://dl-user-data-backup.s3.us-east-1.amazonaws.com/free/${SGT_DATE}.json.gz`);
-    assert.match(put.headers.authorization!, /^AWS4-HMAC-SHA256 Credential=AKIDBACKUPTEST\/20261211\/us-east-1\/s3\/aws4_request, /);
-    assert.equal(put.headers["x-amz-date"], "20261211T002000Z");
-    assert.equal(put.headers["x-amz-content-sha256"]?.length, 64);
+    const header = lines[0]!;
+    assert.equal(header.type, "header");
+    assert.equal(header.service, "free");
+    assert.equal(header.sgtDate, "2026-12-12");
+    assert.equal(header.exportedAt, new Date(NOW).toISOString());
+    const counts = header.counts as Record<string, number>;
+    assert.equal(counts.directory, 1);
+    assert.equal(counts.auth, 1);
+    assert.equal(counts.status, 1);
+    assert.equal(counts.account, 2);
+    assert.equal(counts.people, 2);
+    assert.equal(counts.objects, 5);
+    assert.deepEqual(header.excluded, [{ class: "RateLimiterObject", reason: "throwaway token buckets and nonces, not user data" }]);
 
-    const document = JSON.parse(await openBackup(put.body, KEY)) as FreeBackupDocument;
-    assert.equal(document.version, 1);
-    assert.equal(document.service, "free");
-    assert.equal(document.sgtDate, SGT_DATE);
-    assert.equal(document.counts.people, 1);
-    assert.equal(document.counts.accounts, 1);
-    const directoryTables = document.singletons.directory as Record<string, Array<Record<string, unknown>>>;
-    assert.equal(directoryTables.people!.length, 1);
-    assert.equal(directoryTables.people![0]!.github_id, 501);
-    assert.ok(Object.keys(document.singletons.auth).length > 0);
-    assert.ok(document.accounts["gh:501"], "the account object is keyed as the service keys it");
-    assert.ok(Array.isArray(document.accounts["gh:501"]!.account));
-
-    const state = await target.directory().backupState();
-    assert.equal(state?.sgtDate, SGT_DATE);
-    assert.equal(state?.people, 1);
-    assert.equal(state?.bytes, put.body.length);
+    const objects = lines.slice(1);
+    assert.equal(objects.length, counts.objects);
+    assert.ok(objects.every((entry) => entry.type === "object"));
+    assert.deepEqual(
+      objects.map((entry) => entry.kind).sort(),
+      ["account", "account", "auth", "directory", "status"],
+    );
+    // Every account in the directory is in the export, with its tables.
+    const accounts = objects.filter((entry) => entry.kind === "account").map((entry) => entry.name).sort();
+    assert.deepEqual(accounts, ["gh:501", "gh:502"]);
+    assert.ok(objects.every((entry) => typeof entry.tables === "object" && entry.tables !== null));
   });
 
-  it("skips a second run on the same day instead of overwriting a locked object", async () => {
+  it("exports an empty service: header and the three singletons, no accounts", async () => {
     const target = await service();
-    await signInOne(target);
-    await pad(target);
-    const first: Capture = { puts: [], alerts: [] };
-    assert.equal((await runFreeBackup(target.env as FreeBackupEnv, { now: () => AT, fetch: fetcher(first) })).ok, true);
-
-    const second: Capture = { puts: [], alerts: [] };
-    const result = await runFreeBackup(target.env as FreeBackupEnv, { now: () => AT, fetch: fetcher(second) });
-    assert.equal(result.skipped, true);
-    assert.equal(second.puts.length, 0);
-    assert.equal(second.alerts.length, 0);
+    const { lines } = await exportLines(target);
+    const counts = lines[0]!.counts as Record<string, number>;
+    assert.equal(counts.account, 0);
+    assert.equal(counts.objects, 3);
+    assert.equal(lines.length - 1, 3);
   });
 
-  it("does not upload 0 people, and alerts one line", async () => {
+  it("is 404 without the secret, 401 for a wrong or missing bearer, 405 for a GET", async () => {
+    const disabled = await service({ ...VARS, DL_EXPORT_TOKEN: "" });
+    assert.equal((await exportLines(disabled)).status, 404);
+
     const target = await service();
-    const capture: Capture = { puts: [], alerts: [] };
-    const result = await runFreeBackup(target.env as FreeBackupEnv, { now: () => AT, fetch: fetcher(capture) });
-    assert.equal(result.ok, false);
-    assert.equal(capture.puts.length, 0);
-    assert.equal(capture.alerts.length, 1);
-    assert.equal(capture.alerts[0], `dl backup free ${SGT_DATE}: NOT UPLOADED, 0 people exported; people 0, accounts 0`);
+    assert.equal((await exportLines(target, { token: "wrong" })).status, 401);
+    assert.equal((await exportLines(target, { token: null })).status, 401);
+    assert.equal((await exportLines(target, { method: "GET" })).status, 405);
   });
 
-  it("does not upload under 90% of the last good count", async () => {
+  it("rate-limits a network to 5 requests a minute (the sixth is a 429)", async () => {
     const target = await service();
-    await signInOne(target);
-    await target.directory().recordBackupState({ sgtDate: "2026-12-10", people: 100, accounts: 100, bytes: 1234, compressedBytes: 1234, at: AT - 86_400_000 });
-    const capture: Capture = { puts: [], alerts: [] };
-    const result = await runFreeBackup(target.env as FreeBackupEnv, { now: () => AT, fetch: fetcher(capture) });
-    assert.equal(result.ok, false);
-    assert.equal(capture.puts.length, 0);
-    assert.match(capture.alerts[0]!, /under 90% of the last good 100/);
-  });
-
-  it("does not upload a gzip under 20 KB", async () => {
-    const target = await service();
-    await signInOne(target); // a real person, but a tiny export
-    const capture: Capture = { puts: [], alerts: [] };
-    const result = await runFreeBackup(target.env as FreeBackupEnv, { now: () => AT, fetch: fetcher(capture) });
-    assert.equal(result.ok, false);
-    assert.equal(capture.puts.length, 0);
-    assert.match(capture.alerts[0]!, /under 20 KB/);
-  });
-
-  it("reports the missing secrets instead of throwing", async () => {
-    const target = await service({ ...VARS, BACKUP_ENC_KEY: "", BACKUP_S3_ACCESS_KEY_ID: "" });
-    const capture: Capture = { puts: [], alerts: [] };
-    const result = await runFreeBackup(target.env as FreeBackupEnv, { now: () => AT, fetch: fetcher(capture) });
-    assert.equal(result.ok, false);
-    assert.equal(capture.alerts.length, 1);
-    assert.match(capture.alerts[0]!, /FAILED at config, missing BACKUP_ENC_KEY, BACKUP_S3_ACCESS_KEY_ID/);
-  });
-
-  it("uses 00:20 UTC as its cron", () => {
-    assert.equal(BACKUP_CRON, "20 0 * * *");
+    for (let index = 0; index < 5; index++) {
+      assert.equal((await exportLines(target)).status, 200, `request ${index + 1}`);
+    }
+    const sixth = await exportLines(target);
+    assert.equal(sixth.status, 429);
+    assert.ok(sixth.response.headers.get("retry-after"));
   });
 });

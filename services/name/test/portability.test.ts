@@ -93,19 +93,16 @@ describe("name service portability", () => {
     }
   });
 
-  it("exports only a fetch handler and the backup cron", async () => {
+  it("exports only a fetch handler", async () => {
     const source = await read(service, "src/index.ts");
     assert.match(source, /export default\s*\{/);
-    // ENG-574 gave the name service its first scheduled handler (the nightly S3 export). celld
-    // accepts `triggers` (it is in PORTABLE_CONFIG_KEYS) and `services/free` already ships a
-    // scheduled handler through the same `sobjects build --strict` gate; the four remaining
-    // handler kinds are still name-service-only exports this config must never grow.
-    for (const handler of ["queue", "tail", "email", "webSocketMessage", "webSocketClose"]) {
+    // ENG-574 moved the nightly backup out of the Worker (the dl-test puller reads the export
+    // endpoint instead), so the name service has no scheduled handler and no triggers.
+    for (const handler of ["queue", "tail", "email", "webSocketMessage", "webSocketClose", "scheduled"]) {
       assert.doesNotMatch(source, new RegExp(`\\b${handler}\\s*[:(]`), `index.ts defines ${handler}`);
     }
-    // The one cron is the backup; a second trigger would need the same review.
     const config = JSON.parse(await read(service, "wrangler.jsonc")) as { triggers?: { crons?: string[] } };
-    assert.deepEqual(config.triggers?.crons, ["30 0 * * *"]);
+    assert.equal(config.triggers, undefined);
   });
 
   it("keeps a portable wrangler.jsonc that celld can read", async () => {

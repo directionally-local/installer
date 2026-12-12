@@ -9,7 +9,6 @@ import { adminCookie } from "./admin-web.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
-const { BACKUP_CRON } = await import("../src/backup.js");
 const { PROBE_CRON } = await import("../src/probes.js");
 const { STATUS_CRON } = await import("../src/status-probe.js");
 
@@ -293,7 +292,7 @@ describe("daily digest", () => {
     assert.doesNotMatch(text, /@p20/);
   });
 
-  it("routes only its own crons (the digest, the speed probes and the nightly backup), and both wrangler configs schedule them", async () => {
+  it("routes only its own crons (the digest, the speed probes and the status probes), and both wrangler configs schedule them", async () => {
     const service = await createService({ ALERT_WEBHOOK_URL: "https://alerts.test/hook" });
     await scheduled(service, DIGEST_AT, "*/5 * * * *");
     assert.deepEqual(texts(service), []);
@@ -301,7 +300,7 @@ describe("daily digest", () => {
     assert.equal(texts(service).length, 1);
     for (const file of ["wrangler.jsonc", "wrangler.cloudflare.jsonc"]) {
       const config = JSON.parse(await readFile(new URL(`../${file}`, import.meta.url), "utf8")) as { triggers?: { crons?: string[] } };
-      assert.deepEqual(config.triggers?.crons, [DIGEST_CRON, PROBE_CRON, STATUS_CRON, BACKUP_CRON], file);
+      assert.deepEqual(config.triggers?.crons, [DIGEST_CRON, PROBE_CRON, STATUS_CRON], file);
     }
   });
 });

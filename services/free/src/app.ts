@@ -1,7 +1,8 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
-import { exportFree, type FreeBackupDocument } from "./export.js";
+import { exportFree, type FreeBackupDocument, type FreeExportEnv } from "./export.js";
+import { EXPORT_PATH } from "../../shared/src/backup-export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
 import { githubSignals } from "../../shared/src/github-signals.js";
@@ -331,6 +332,8 @@ const LIMITS = {
   // A personal claim page (personal-notice.ts): its token is 256 random bits, so these only keep it cheap.
   claimViewIp: perMinute(30),
   claimIp: { capacity: 10, perHour: 30 },
+  // ENG-574's export endpoint: 5 a minute per network (the bucket refills over the hour).
+  exportIp: { capacity: 5, perHour: 300 },
 } satisfies Record<string, Limit>;
 
 export interface Env {
@@ -677,10 +680,21 @@ async function restore(c: Ctx): Promise<Response> {
 
   const directory = await c.env.DIRECTORY.getByName("directory").importData({ tables: document.singletons?.directory ?? {} });
   const auth = await c.env.AUTH.getByName("auth").importData({ tables: document.singletons?.auth ?? {} });
+  if (document.singletons?.status) await c.env.STATUS.getByName("status").importData({ tables: document.singletons.status });
   const accounts = Object.entries(document.accounts ?? {});
   for (const [name, tables] of accounts) await c.env.ACCOUNT.getByName(name).importData({ tables });
   const people = (await c.env.DIRECTORY.getByName("directory").backupAccountIds()).length;
   return json({ ok: true, service: "free", people, accounts: accounts.length, tables: { directory, auth } });
+}
+
+/**
+ * ENG-574's export endpoint: the nightly copy the dl-test backup puller reads. Five requests a
+ * minute per network, then the endpoint itself answers 401/404/200 (it never signs anyone in).
+ */
+async function exportRoute(c: Ctx): Promise<Response> {
+  const retry = await limited(c, `export:ip:${c.ipNet}`, LIMITS.exportIp);
+  if (retry !== undefined) return rateLimited(retry);
+  return exportFree(c.request, c.env as Env & FreeExportEnv, c.now());
 }
 
 async function route(c: Ctx): Promise<Response> {
@@ -689,7 +703,7 @@ async function route(c: Ctx): Promise<Response> {
   if (path === "/health") return json({ ok: true, service: "free", version: VERSION });
   if (path === "/__restore") return restore(c);
   // ENG-574: the nightly export the dl-test backup puller reads (Authorization: Bearer DL_EXPORT_TOKEN).
-  if (path === EXPORT_PATH) return exportFree(c.request, c.env, c.url, c.now());
+  if (path === EXPORT_PATH) return exportRoute(c);
 
   if (method === "POST" && path === "/v1/device/code") return deviceCode(c);
   if (method === "POST" && path === "/v1/device/token") return deviceToken(c);

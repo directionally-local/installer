@@ -137,7 +137,8 @@ export function exportResponse(plan: ExportPlan): Response {
     },
   });
 
-  return new Response(plain.pipeThrough(new CompressionStream("gzip")), {
+  const compressed = (plain as ReadableStream<BufferSource>).pipeThrough(new CompressionStream("gzip"));
+  return new Response(compressed, {
     headers: { "content-type": "application/gzip", "cache-control": "no-store" },
   });
 }

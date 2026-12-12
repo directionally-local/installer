@@ -2,6 +2,7 @@ import { registerHooks } from "node:module";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { gunzipSync } from "node:zlib";
 
 /**
  * The Durable Object classes import `cloudflare:workers`; under node:test it resolves to a
@@ -19,17 +20,14 @@ registerHooks({
 
 const { AuditObject } = await import("../src/audit-object.js");
 const { IndexObject } = await import("../src/index-object.js");
-type IndexBackupState = import("../src/index-object.js").IndexBackupState;
 const { NameObject } = await import("../src/name-object.js");
-const { BACKUP_CRON, runNameBackup } = await import("../src/backup.js");
-type NameBackupDocument = import("../src/backup.js").NameBackupDocument;
-type NameBackupEnv = import("../src/backup.js").NameBackupEnv;
-const { openBackup } = await import("../../shared/src/backup-codec.js");
+const { exportName, AUDIT_DAYS_INSTANCE, INDEX_GAPS_INSTANCE } = await import("../src/export.js");
+type NameExportEnv = import("../src/export.js").NameExportEnv;
 
-/** ENG-574: the name service's exportData, the nightly export and its size gate. */
+/** ENG-574: the name service's exportData/importData, its audit-day and index-gap index, and the export endpoint. */
 
-const KEY = Buffer.from(Array.from({ length: 32 }, (_, index) => index)).toString("base64");
-const AT = Date.parse("2026-12-11T00:30:00Z");
+const TOKEN = "export-token-test";
+const AT = Date.parse("2026-12-11T00:45:00Z");
 const SGT_DATE = "2026-12-11";
 
 // ─── a node:sqlite stand-in for the Workers storage, enough for the three classes ──────────
@@ -91,15 +89,22 @@ describe("exportData / importData on the name service's objects", () => {
     assert.equal(restored.lease![0]!.dns_target, "203.0.113.9");
   });
 
-  it("IndexObject exports entries and IndexObject's backup state round-trips", async () => {
+  it("IndexObject exports entries, and remembers audit days and index gaps", async () => {
     const object = new IndexObject(fakeState("index-0") as never, {} as never);
     await object.upsert({ name: "alice", status: "active", ownerKey: "k", updatedAt: 1 });
-    const entries = (await object.exportData()).tables.entries as unknown[];
-    assert.equal(entries.length, 1);
-    assert.equal(await object.backupState(), undefined);
-    const state: IndexBackupState = { sgtDate: "2026-12-11", names: 1, bytes: 10, compressedBytes: 10, at: 1 };
-    await object.recordBackupState(state);
-    assert.deepEqual(await object.backupState(), state);
+    assert.equal(((await object.exportData()).tables.entries as unknown[]).length, 1);
+
+    assert.deepEqual(await object.auditDays(), []);
+    await object.markAuditDay("2026-12-10", 1);
+    await object.markAuditDay("2026-12-11", 2);
+    await object.markAuditDay("2026-12-11", 3);
+    assert.deepEqual(await object.auditDays(), ["2026-12-10", "2026-12-11"]);
+
+    assert.deepEqual(await object.indexGaps(), []);
+    await object.recordIndexGap("bob", 1);
+    await object.recordIndexGap("carol", 1);
+    await object.clearIndexGap("bob");
+    assert.deepEqual(await object.indexGaps(), ["carol"]);
   });
 
   it("AuditObject exports and restores its rows", async () => {
@@ -114,144 +119,122 @@ describe("exportData / importData on the name service's objects", () => {
   });
 });
 
-// ─── runNameBackup against fakes ───────────────────────────────────────────────────────────
+// ─── the export endpoint against fakes ─────────────────────────────────────────────────────
 
-interface Capture {
-  puts: Array<{ url: string; headers: Record<string, string>; body: Uint8Array<ArrayBuffer> }>;
-  alerts: string[];
-}
+type Line = Record<string, unknown>;
 
-function fetcher(capture: Capture) {
-  return async (input: string, init: RequestInit = {}): Promise<Response> => {
-    const url = String(input);
-    if (url.startsWith("https://dl-user-data-backup.s3.us-east-1.amazonaws.com/")) {
-      capture.puts.push({ url, headers: Object.fromEntries(new Headers(init.headers).entries()), body: init.body as Uint8Array<ArrayBuffer> });
-      return new Response("", { status: 200 });
-    }
-    if (url.startsWith("https://hooks.slack.com/")) {
-      capture.alerts.push((JSON.parse(String(init.body)) as { text: string }).text);
-      return new Response("ok");
-    }
-    throw new Error(`unexpected fetch ${url}`);
-  };
-}
-
-interface FakeEnvOptions {
+interface FakeOptions {
   names: string[];
-  /** Adds 60 KB of incompressible hex to a name's lease, so the 20 KB gate passes. */
-  pad?: boolean;
-  state?: IndexBackupState;
+  auditDays?: string[];
+  gaps?: string[];
 }
 
-function fakeEnv(options: FakeEnvOptions): { env: NameBackupEnv; state: { value?: IndexBackupState } } {
-  const state = { value: options.state };
-  const entriesFor = (shard: number): string[] => (shard === 0 ? options.names : []);
-  const indexObject = (shard: number) => {
-    const entries = entriesFor(shard);
-    return {
-      async exportData() {
-        return { tables: { entries: entries.map((name) => ({ name, status: "active", owner_key: "k", updated_at: 1 })) } };
-      },
-      async list(cursor: string | undefined, limit: number) {
-        const start = cursor ? entries.indexOf(cursor) + 1 : 0;
-        const page = entries.slice(start, start + limit);
-        const last = page[page.length - 1];
-        return { entries: page.map((name) => ({ name, status: "active", ownerKey: "k", updatedAt: 1 })), ...(start + page.length < entries.length && last ? { cursor: last } : {}) };
-      },
-      async backupState() {
-        return state.value;
-      },
-      async recordBackupState(next: IndexBackupState) {
-        state.value = next;
-      },
-    };
-  };
-  const big = options.pad
-    ? [...crypto.getRandomValues(new Uint8Array(30_000))].map((byte) => byte.toString(16).padStart(2, "0")).join("")
-    : null;
+function fakeEnv(options: FakeOptions): NameExportEnv {
+  const shardEntries = (shard: number) => (shard === 0 ? options.names : []);
   return {
-    state,
-    env: {
-      BACKUP_ENC_KEY: KEY,
-      BACKUP_S3_ACCESS_KEY_ID: "AKIDBACKUPTEST",
-      BACKUP_S3_SECRET_ACCESS_KEY: "backup-secret-test",
-      SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/T000/B000/test",
-      INDEX_OBJECT: {
-        getByName: (name: string) => (name === "backup-state" ? indexObject(-1) : indexObject(Number(name.split("-")[1] ?? -1))),
-      },
-      NAME_OBJECT: {
-        getByName: (name: string) => ({
+    DL_EXPORT_TOKEN: TOKEN,
+    INDEX_OBJECT: {
+      getByName: (name: string) => {
+        if (name === AUDIT_DAYS_INSTANCE) return { auditDays: async () => options.auditDays ?? [] } as never;
+        if (name === INDEX_GAPS_INSTANCE) return { indexGaps: async () => options.gaps ?? [] } as never;
+        const entries = shardEntries(Number(name.split("-")[1] ?? -1));
+        return {
           async exportData() {
-            return { tables: { lease: [{ name, owner_key: "k", status: "active", dns_target: big, created_at: 1, updated_at: 1, lease_expires_at: 2, grace_expires_at: null, quarantine_until: null }], events: [] } };
+            return { tables: { entries: entries.map((entry) => ({ name: entry, status: "active", owner_key: "k", updated_at: 1 })) } };
           },
-        }),
-      },
-      AUDIT: {
-        getByName: (key: string) => ({
-          async exportData() {
-            return { tables: { audit: key === "audit-2026-12-11" ? [{ at: 1, actor: "owner", action: "claim", subject: "alice", detail: "active" }] : [] } };
+          async list(cursor: string | undefined, limit: number) {
+            const start = cursor ? entries.indexOf(cursor) + 1 : 0;
+            const page = entries.slice(start, start + limit);
+            const last = page[page.length - 1];
+            return { entries: page.map((entry) => ({ name: entry, status: "active", ownerKey: "k", updatedAt: 1 })), ...(start + page.length < entries.length && last ? { cursor: last } : {}) };
           },
-        }),
+        } as never;
       },
-    } as unknown as NameBackupEnv,
+    } as never,
+    NAME_OBJECT: {
+      getByName: (name: string) => ({
+        async exportData() {
+          return { tables: { lease: [{ name, owner_key: "k", status: "active", dns_target: "203.0.113.9", created_at: 1, updated_at: 1, lease_expires_at: 2, grace_expires_at: null, quarantine_until: null }], events: [] } };
+        },
+      }),
+    } as never,
+    AUDIT: {
+      getByName: (key: string) => ({
+        async exportData() {
+          return { tables: { audit: key === "audit-2026-12-11" ? [{ at: 1, actor: "owner", action: "claim", subject: "alice", detail: "active" }] : [] } };
+        },
+      }),
+    } as never,
   };
 }
 
-describe("runNameBackup", () => {
-  it("exports every shard, every name and 90 days of audit to name/<date>.json.gz", async () => {
-    const { env, state } = fakeEnv({ names: ["alice", "bob"], pad: true });
-    const capture: Capture = { puts: [], alerts: [] };
-    const result = await runNameBackup(env, { now: () => AT, fetch: fetcher(capture) });
+async function readLines(response: Response): Promise<{ lines: Line[]; bytes: Uint8Array }> {
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  assert.deepEqual([bytes[0], bytes[1]], [0x1f, 0x8b], "the body is gzip");
+  const text = gunzipSync(Buffer.from(bytes)).toString("utf8");
+  assert.ok(text.endsWith("\n"));
+  return { lines: text.slice(0, -1).split("\n").map((entry) => JSON.parse(entry) as Line), bytes };
+}
 
-    assert.equal(result.ok, true);
-    assert.equal(capture.alerts.length, 0);
-    assert.equal(capture.puts.length, 1);
-    const put = capture.puts[0]!;
-    assert.equal(put.url, `https://dl-user-data-backup.s3.us-east-1.amazonaws.com/name/${SGT_DATE}.json.gz`);
-    assert.match(put.headers.authorization!, /^AWS4-HMAC-SHA256 /);
+function request(body = ""): Request {
+  return new Request("https://names.test/admin/export/durable-objects", { method: "POST", headers: { authorization: `Bearer ${TOKEN}` }, body });
+}
 
-    const document = JSON.parse(await openBackup(put.body, KEY)) as NameBackupDocument;
-    assert.equal(document.service, "name");
-    assert.equal(document.sgtDate, SGT_DATE);
-    assert.equal(document.counts.names, 2);
-    assert.deepEqual(Object.keys(document.names).sort(), ["alice", "bob"]);
-    assert.equal((document.index["index-0"]?.entries as unknown[]).length, 2);
-    assert.equal(Object.keys(document.index).length, 16);
-    assert.equal(Object.keys(document.audit).length, 90);
-    assert.equal(document.audit[SGT_DATE]!.length, 1);
-    assert.equal(state.value?.names, 2);
+describe("exportName", () => {
+  it("streams gzipped NDJSON: header, one line per object, every count to match", async () => {
+    const env = fakeEnv({ names: ["alice", "bob"], auditDays: ["2026-12-09"] });
+    const response = await exportName(request(), env, AT);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "application/gzip");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+
+    const { lines } = await readLines(response);
+    const header = lines[0]!;
+    assert.equal(header.type, "header");
+    assert.equal(header.service, "name");
+    assert.equal(header.sgtDate, SGT_DATE);
+    const counts = header.counts as Record<string, number>;
+    assert.equal(counts.index, 16);
+    assert.equal(counts.name, 2);
+    // The day index's 2026-12-09 plus the last 90 calendar days (2026-12-11 included once).
+    assert.equal(counts.audit, 90);
+    assert.equal(counts.objects, 16 + 2 + 90);
+    assert.deepEqual(header.excluded, [{ class: "RateLimiterObject", reason: "nonces and rate-limit buckets, not user data" }]);
+    assert.equal(header.indexGaps, undefined);
+
+    const objects = lines.slice(1);
+    assert.equal(objects.length, counts.objects);
+    assert.ok(objects.every((entry) => entry.type === "object"));
+    const kinds = objects.map((entry) => entry.kind as string);
+    assert.equal(kinds.filter((kind) => kind === "index").length, 16);
+    assert.deepEqual(objects.filter((entry) => entry.kind === "name").map((entry) => entry.name), ["alice", "bob"]);
+    const audit = objects.filter((entry) => entry.kind === "audit");
+    assert.ok(audit.some((entry) => entry.name === "2026-12-09"), "the day index's day is exported");
+    assert.ok(audit.some((entry) => entry.name === "2026-12-11"), "today is exported");
+    const today = audit.find((entry) => entry.name === "2026-12-11")!;
+    assert.equal(((today.tables as Record<string, unknown[]>).audit ?? []).length, 1);
   });
 
-  it("does not upload 0 names and alerts one line", async () => {
-    const { env } = fakeEnv({ names: [] });
-    const capture: Capture = { puts: [], alerts: [] };
-    const result = await runNameBackup(env, { now: () => AT, fetch: fetcher(capture) });
-    assert.equal(result.ok, false);
-    assert.equal(capture.puts.length, 0);
-    assert.equal(capture.alerts[0], `dl backup name ${SGT_DATE}: NOT UPLOADED, 0 names exported; names 0`);
+  it("exports names the index lost and names them in the header instead of dropping them", async () => {
+    const env = fakeEnv({ names: ["alice"], gaps: ["zed"] });
+    const { lines } = await readLines(await exportName(request(), env, AT));
+    const header = lines[0]!;
+    assert.deepEqual(header.indexGaps, ["zed"]);
+    assert.equal((header.counts as Record<string, number>).name, 2);
+    assert.deepEqual(lines.slice(1).filter((entry) => entry.kind === "name").map((entry) => entry.name).sort(), ["alice", "zed"]);
   });
 
-  it("skips a second run on the same day", async () => {
-    const first = fakeEnv({ names: ["alice"], pad: true });
-    const captureOne: Capture = { puts: [], alerts: [] };
-    assert.equal((await runNameBackup(first.env, { now: () => AT, fetch: fetcher(captureOne) })).ok, true);
+  it("is 404 without the token secret, 401 for a wrong token or no bearer, 405 for GET", async () => {
+    const env = fakeEnv({ names: [] });
+    const disabled = await exportName(request(), { ...env, DL_EXPORT_TOKEN: undefined }, AT);
+    assert.equal(disabled.status, 404);
 
-    const captureTwo: Capture = { puts: [], alerts: [] };
-    const result = await runNameBackup(first.env, { now: () => AT, fetch: fetcher(captureTwo) });
-    assert.equal(result.skipped, true);
-    assert.equal(captureTwo.puts.length, 0);
-  });
-
-  it("refuses under 90% of the last good count", async () => {
-    const { env } = fakeEnv({ names: ["alice"], pad: true, state: { sgtDate: "2026-12-10", names: 100, bytes: 1, compressedBytes: 1, at: 1 } });
-    const capture: Capture = { puts: [], alerts: [] };
-    const result = await runNameBackup(env, { now: () => AT, fetch: fetcher(capture) });
-    assert.equal(result.ok, false);
-    assert.equal(capture.puts.length, 0);
-    assert.match(capture.alerts[0]!, /under 90% of the last good 100/);
-  });
-
-  it("uses 00:30 UTC as its cron", () => {
-    assert.equal(BACKUP_CRON, "30 0 * * *");
+    const wrong = await exportName(new Request("https://names.test/x", { method: "POST", headers: { authorization: "Bearer nope" } }), env, AT);
+    assert.equal(wrong.status, 401);
+    const none = await exportName(new Request("https://names.test/x", { method: "POST" }), env, AT);
+    assert.equal(none.status, 401);
+    const get = await exportName(new Request("https://names.test/x"), env, AT);
+    assert.equal(get.status, 405);
+    for (const response of [wrong, none]) assert.doesNotMatch(await response.clone().text(), /export-token-test/);
   });
 });

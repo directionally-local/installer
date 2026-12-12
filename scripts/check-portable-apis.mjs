@@ -71,5 +71,7 @@ async function sourceFiles(root) {
     // Tests and their helpers run under Node, never in the Worker, so they are out of scope.
     .filter((entry) => entry.isFile() && entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts"))
     .filter((entry) => !relative(root, entry.parentPath).split(/[\\/]/).includes("test"))
+    // Build output (`.wrangler/tmp`, from a local `wrangler dev`) is not source.
+    .filter((entry) => !relative(root, entry.parentPath).split(/[\\/]/).some((segment) => segment.startsWith(".")))
     .map((entry) => relative(process.cwd(), join(entry.parentPath, entry.name)));
 }

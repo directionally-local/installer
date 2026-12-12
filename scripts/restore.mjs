@@ -6,26 +6,30 @@
  *
  * Usage:
  *
- *   # 1. In one terminal, run the service locally with a restore token, backup key and local store:
+ *   # 1. In one terminal, run the service locally with a restore token:
  *   RESTORE_TOKEN=dev-restore npx wrangler dev -c services/free/wrangler.jsonc --local --port 8787
  *   #    (the free service; use services/name for the name service)
  *   # 2. In another:
  *   BACKUP_S3_READ_ACCESS_KEY_ID=... BACKUP_S3_READ_SECRET_ACCESS_KEY=... BACKUP_ENC_KEY=... \
  *     node scripts/restore.mjs free 2026-12-11
  *
+ * The object it reads is the one the dl-test timer wrote: `user-data/<SGT date>/<service>.json.gz.enc`,
+ * the endpoint's gzipped NDJSON sealed with the DLBK1 codec. This script opens it, rebuilds the
+ * document `/__restore` takes from the object lines, and posts it.
+ *
  * Environment:
  *   BACKUP_S3_READ_ACCESS_KEY_ID   the read-only IAM user's access key id (s3:GetObject)
  *   BACKUP_S3_READ_SECRET_ACCESS_KEY   its secret
- *   BACKUP_ENC_KEY                 the same 32-byte base64 key the Worker encrypts with
+ *   BACKUP_ENC_KEY                 the same 32-byte base64 key the dl-test timer encrypts with
  *   RESTORE_TOKEN                  must match the local Worker's RESTORE_TOKEN
  *   RESTORE_URL                    default http://127.0.0.1:8787
  *   BACKUP_S3_BUCKET               default dl-user-data-backup
  *
  * Nothing secret is printed. The script exits non-zero on any failure.
  *
- * The SigV4 GET here is the same algorithm as services/shared/src/sigv4.ts, written out again
- * because a plain `.mjs` cannot import the TypeScript module. It is checked against the same
- * AWS example in services/shared/test/sigv4.test.ts; if one changes, change both.
+ * The SigV4 GET here is written out again because a plain `.mjs` cannot import the TypeScript
+ * modules the Workers use. It is the shape in AWS's get-vanilla example; the restore proof is
+ * what checks it end to end.
  */
 
 import { createHash, createHmac, webcrypto } from "node:crypto";
@@ -60,17 +64,17 @@ if (missing.length > 0) {
   process.exit(2);
 }
 
-const key = `${service}/${date}.json.gz`;
+const key = `user-data/${date}/${service}.json.gz.enc`;
 const objectUrl = `https://${bucket}.s3.${region}.amazonaws.com/${key
   .split("/")
   .map((segment) => encodeURIComponent(segment).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`))
   .join("/")}`;
 
 const file = await fetchObject(objectUrl);
-const document = await openBackup(file);
+const { header, document } = await openBackup(file);
 
-if (document.service !== service) {
-  console.error(`the object at ${key} says service ${JSON.stringify(document.service)}`);
+if (header.service !== service) {
+  console.error(`the object at ${key} says service ${JSON.stringify(header.service)}`);
   process.exit(1);
 }
 
@@ -87,7 +91,7 @@ if (!response.ok) {
 
 const count = service === "free" ? result.people : result.names;
 console.log(`${service} ${date}: restored into ${restoreUrl}`);
-console.log(`  object: ${key} (${file.length} bytes, ${document.counts?.people ?? document.counts?.names} counted at export)`);
+console.log(`  object: ${key} (${file.length} bytes, ${header.counts?.objects} objects counted at export)`);
 console.log(`  records in the restored Worker: ${count}`);
 console.log(`  ${JSON.stringify(result)}`);
 
@@ -158,5 +162,62 @@ async function openBackup(file) {
   const ciphertext = file.subarray(17);
   const cryptoKey = await webcrypto.subtle.importKey("raw", Buffer.from(encKeyBase64, "base64"), { name: "AES-GCM" }, false, ["decrypt"]);
   const plain = new Uint8Array(await webcrypto.subtle.decrypt({ name: "AES-GCM", iv }, cryptoKey, ciphertext));
-  return JSON.parse(gunzipSync(Buffer.from(plain)).toString("utf8"));
+  return parseExport(gunzipSync(Buffer.from(plain)).toString("utf8"));
+}
+
+// ─── NDJSON → the document /__restore takes ─────────────────────────────────
+
+/** The endpoint's gzipped NDJSON: a header line, then one line per Durable Object. */
+function parseExport(text) {
+  if (!text.endsWith("\n")) throw new Error("the export is truncated: its last line has no newline");
+  const lines = text.slice(0, -1).split("\n").map((entry) => JSON.parse(entry));
+  const header = lines[0];
+  if (header?.type !== "header") throw new Error("the export does not start with a header line");
+  const objects = lines.slice(1).filter((entry) => entry.type === "object");
+  if (objects.length !== header.counts?.objects) {
+    throw new Error(`the export has ${objects.length} objects, the header says ${header.counts?.objects}`);
+  }
+
+  if (header.service === "free") {
+    const singletons = { directory: {}, auth: {}, status: {} };
+    const accounts = {};
+    for (const object of objects) {
+      if (object.kind === "account") accounts[object.name] = object.tables;
+      else if (object.kind in singletons) singletons[object.kind] = object.tables;
+    }
+    return {
+      header,
+      document: {
+        version: 1,
+        service: "free",
+        exportedAt: header.exportedAt,
+        sgtDate: header.sgtDate,
+        counts: { people: header.counts.people ?? 0, accounts: header.counts.account ?? 0 },
+        singletons,
+        accounts,
+      },
+    };
+  }
+
+  const index = {};
+  const names = {};
+  const audit = {};
+  for (const object of objects) {
+    if (object.kind === "index") index[object.name] = object.tables;
+    else if (object.kind === "name") names[object.name] = object.tables;
+    else if (object.kind === "audit") audit[object.name] = object.tables;
+  }
+  return {
+    header,
+    document: {
+      version: 1,
+      service: "name",
+      exportedAt: header.exportedAt,
+      sgtDate: header.sgtDate,
+      counts: { names: header.counts.name ?? 0 },
+      index,
+      names,
+      audit,
+    },
+  };
 }
