@@ -2,7 +2,9 @@ import type { DurableObjectNamespace } from "cloudflare:workers";
 import { canonicalRequest, parseAuthorization, sha256Hex, timingSafeEqual, verifyEd25519, withinClockSkew } from "../../shared/src/auth.js";
 import { ConfigError, readNameServiceConfig, type NameServiceConfig } from "../../shared/src/config.js";
 import { json, problem } from "../../shared/src/problem.js";
+import { EXPORT_PATH } from "../../shared/src/backup-export.js";
 import { auditDayKey, type AuditObject } from "./audit-object.js";
+import { AUDIT_DAYS_INSTANCE, INDEX_GAPS_INSTANCE, exportName, type NameBackupDocument, type NameExportEnv } from "./export.js";
 import type { IndexObject } from "./index-object.js";
 import { canRenew, type Lease } from "./lease.js";
 import type { NameObject } from "./name-object.js";
@@ -31,9 +33,15 @@ export interface Env {
   INDEX_OBJECT: DurableObjectNamespace<IndexObject>;
   RATE_LIMITER: DurableObjectNamespace<RateLimiterObject>;
   AUDIT: DurableObjectNamespace<AuditObject>;
+  /** ENG-574: the bearer token the backup puller sends to the export endpoint. Never logged. */
+  DL_EXPORT_TOKEN?: string;
+  /** ENG-574: enables POST /__restore for the restore proof. Unset in production, so the route does not exist there. */
+  RESTORE_TOKEN?: string;
 }
 
 const CLAIM_LIMIT = { capacity: 5, perHour: 5 };
+/** ENG-574's export: 5 requests a minute per network (the bucket refills over the hour). */
+const EXPORT_LIMIT = { capacity: 5, perHour: 300 };
 const NONCE_TTL_MS = 10 * 60 * 1000;
 
 export default {
@@ -53,6 +61,13 @@ export default {
 async function route(request: Request, url: URL, env: Env, config: NameServiceConfig, now: number): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "") || "/";
   if (path === "/health") return json({ ok: true, service: "name", version: VERSION });
+  if (path === "/__restore") return restore(request, env);
+  // ENG-574: the nightly export the backup puller reads (Authorization: Bearer DL_EXPORT_TOKEN).
+  if (path === EXPORT_PATH) {
+    const limited = await spend(env, `export:ip:${clientIp(request, config)}`, EXPORT_LIMIT, now);
+    if (limited) return limited;
+    return exportName(request, env as Env & NameExportEnv, now);
+  }
   if (!path.startsWith("/v1/")) return notFound(request, url);
 
   const rest = path.slice("/v1/".length);
@@ -73,6 +88,36 @@ async function route(request: Request, url: URL, env: Env, config: NameServiceCo
     }
   }
   return notFound(request, url);
+}
+
+/**
+ * ENG-574's restore proof: replaces every Durable Object's tables with a backup document. It
+ * exists only when `RESTORE_TOKEN` is set (never in production), and `scripts/restore.mjs`
+ * calls it against a local `wrangler dev`.
+ */
+async function restore(request: Request, env: Env): Promise<Response> {
+  const token = env.RESTORE_TOKEN;
+  if (!token) return problem(404, "not-found", "Not found", "restore is not enabled.");
+  if (request.method !== "POST") return problem(405, "method-not-allowed", "Method not allowed", "Use POST.");
+  const header = request.headers.get("authorization") ?? "";
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
+  if (!match || !timingSafeEqual(match[1]!, token)) return problem(401, "unauthorized", "Unauthorized", "Send Authorization: Bearer <RESTORE_TOKEN>.");
+
+  let body: { service?: unknown; data?: unknown };
+  try {
+    body = JSON.parse(await request.text()) as typeof body;
+  } catch {
+    return problem(400, "invalid-json", "Invalid JSON", "The body must be one JSON object.");
+  }
+  if (body.service !== "name" || typeof body.data !== "object" || body.data === null) {
+    return problem(400, "invalid-body", "Invalid body", "Expected {service: \"name\", data}.");
+  }
+  const document = body.data as NameBackupDocument;
+
+  for (const [shard, tables] of Object.entries(document.index ?? {})) await env.INDEX_OBJECT.getByName(shard).importData({ tables });
+  for (const [name, tables] of Object.entries(document.names ?? {})) await env.NAME_OBJECT.getByName(name).importData({ tables });
+  for (const [day, tables] of Object.entries(document.audit ?? {})) await env.AUDIT.getByName(`audit-${day}`).importData({ tables });
+  return json({ ok: true, service: "name", names: Object.keys(document.names ?? {}).length });
 }
 
 function notFound(request: Request, url: URL): Response {
@@ -234,16 +279,35 @@ async function spend(env: Env, key: string, limit: { capacity: number; perHour: 
 }
 
 async function updateIndex(env: Env, lease: Lease): Promise<void> {
-  await env.INDEX_OBJECT.getByName(`index-${shardOf(lease.name)}`).upsert({
-    name: lease.name,
-    status: lease.status,
-    ownerKey: lease.ownerKey,
-    updatedAt: lease.updatedAt,
-  });
+  try {
+    await env.INDEX_OBJECT.getByName(`index-${shardOf(lease.name)}`).upsert({
+      name: lease.name,
+      status: lease.status,
+      ownerKey: lease.ownerKey,
+      updatedAt: lease.updatedAt,
+    });
+  } catch (error) {
+    // The index is a cache, but the name must not go missing from the backup (ENG-574): record
+    // the gap so the nightly export names it in its header and exports it anyway.
+    await bestEffort(() => env.INDEX_OBJECT.getByName(INDEX_GAPS_INSTANCE).recordIndexGap(lease.name, lease.updatedAt));
+    throw error;
+  }
+  await bestEffort(() => env.INDEX_OBJECT.getByName(INDEX_GAPS_INSTANCE).clearIndexGap(lease.name));
 }
 
 async function audit(env: Env, now: number, actor: string, action: string, subject: string, detail: string): Promise<void> {
   await env.AUDIT.getByName(auditDayKey(now)).append({ at: now, actor, action, subject, detail });
+  // Remember the day in the day index, so the export enumerates days rather than guessing (ENG-574).
+  await bestEffort(() => env.INDEX_OBJECT.getByName(AUDIT_DAYS_INSTANCE).markAuditDay(new Date(now).toISOString().slice(0, 10), now));
+}
+
+/** Work whose failure must not fail the request: the index is a cache and the export repairs it. */
+async function bestEffort(task: () => Promise<unknown>): Promise<void> {
+  try {
+    await task();
+  } catch {
+    // Nothing to do: the next write retries, and the export still covers the name.
+  }
 }
 
 /**

@@ -96,9 +96,13 @@ describe("name service portability", () => {
   it("exports only a fetch handler", async () => {
     const source = await read(service, "src/index.ts");
     assert.match(source, /export default\s*\{/);
-    for (const handler of ["scheduled", "queue", "tail", "email", "webSocketMessage", "webSocketClose"]) {
+    // ENG-574 moved the nightly backup out of the Worker (the backup puller reads the export
+    // endpoint instead), so the name service has no scheduled handler and no triggers.
+    for (const handler of ["queue", "tail", "email", "webSocketMessage", "webSocketClose", "scheduled"]) {
       assert.doesNotMatch(source, new RegExp(`\\b${handler}\\s*[:(]`), `index.ts defines ${handler}`);
     }
+    const config = JSON.parse(await read(service, "wrangler.jsonc")) as { triggers?: { crons?: string[] } };
+    assert.equal(config.triggers, undefined);
   });
 
   it("keeps a portable wrangler.jsonc that celld can read", async () => {

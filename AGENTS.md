@@ -42,6 +42,7 @@ Also here: `site/` (Worker `directionallylocal-run`, serves the server install s
 - `tsx --test` does not typecheck. A test with an implicit `any` callback (TS7006) can pass every test and fail `npm run typecheck`. Always run typecheck too.
 - Do not write literal placeholder text such as `<redacted>` into files or tests. When you copy a line that holds a credential, replace the value with an obvious dummy (`sk_test_dummy`) instead of copying a mask.
 - Router code must stay portable (`npm run check:portable`): no `waitUntil`, no `process`, no `Buffer`. Deferred work goes in a DO alarm or a DO-to-DO call.
+- Any `wrangler` change that deletes or renames a Durable Object class needs Sina's approval first (ENG-574). Losing a class is the one change the nightly backup cannot undo.
 - Any new sign-up or account-creation path must go through `signIn` in `services/free/src/paid-web.ts` and dedupe identities (a second path left unlinked makes a duplicate account for the same person).
 - PR titles are Conventional Commits (`feat(…): …`, `fix(…): …`); release-please builds the changelog from them. Version bumps and releases are handled by release-please, not by hand.
 

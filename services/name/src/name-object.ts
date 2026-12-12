@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { exportTables, importTables, type TableDump } from "../../shared/src/do-export.js";
 import {
   expire,
   isClaimable,
@@ -72,6 +73,16 @@ export class NameObject extends DurableObject<NameObjectEnv> {
     ctx.blockConcurrencyWhile(async () => {
       for (const statement of SCHEMA) this.ctx.storage.sql.exec(statement);
     });
+  }
+
+  /** Every table's rows, for the nightly backup (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
+  /** Replaces this name's contents with a backup's. Only reachable through `/__restore`. */
+  async importData(input: { tables: TableDump }): Promise<{ tables: number; rows: number }> {
+    return importTables(this.ctx.storage.sql, input.tables, (callback) => this.ctx.storage.transactionSync(callback));
   }
 
   /** Claims the name, or says why it can't be claimed. */

@@ -8,6 +8,7 @@ import { listProviderInquiries, PROVIDER_INQUIRY_SCHEMA, saveProviderInquiry, ty
 import { NO_GITHUB_SCHEMA, noGithubDays, noGithubDigestLine, noGithubReport, recordNoGithubClick, saveNoGithubLead, withNoGithubLine, type NoGithubAlerts, type NoGithubDay, type NoGithubReport, type NoGithubSource } from "./no-github.js";
 import { normalizeEmail } from "./email-guard.js";
 import { sha256Hex } from "../../shared/src/auth.js";
+import { exportTables, importTables, type TableDump } from "../../shared/src/do-export.js";
 import { newInviteCode, normalizeInviteCode } from "./codes.js";
 import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, lookupEventCode, newEventCode, signedUpWithEventCode, useEventCode, type EventCodeInput, type EventCodeRow } from "./event-codes.js";
 import type { DownloadCount, InstallCount } from "./telemetry.js";
@@ -1428,6 +1429,25 @@ export class DirectoryObject extends DurableObject {
       this.#backfillRawRollups();
       this.#dropModerationQuotes();
     });
+  }
+
+  /** Every table's rows, for the nightly backup (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
+  /** Replaces the directory's contents with a backup's. Only reachable through `/__restore`. */
+  async importData(input: { tables: TableDump }): Promise<{ tables: number; rows: number }> {
+    return importTables(this.ctx.storage.sql, input.tables, (callback) => this.ctx.storage.transactionSync(callback));
+  }
+
+  /**
+   * The account numbers the backup exports: every person, whether GitHub-numbered (`gh:<id>`) or
+   * made on dl.new (`acct:<id>`, accounts.ts). Paid accounts have a `people` row too
+   * (paid-store.ts createPaidAccount), so this covers them without guessing.
+   */
+  async backupAccountIds(): Promise<number[]> {
+    return this.ctx.storage.sql.exec<{ github_id: number }>("SELECT github_id FROM people ORDER BY github_id").toArray().map((row) => row.github_id);
   }
 
   /**

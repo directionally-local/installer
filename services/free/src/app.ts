@@ -1,6 +1,8 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
+import { exportFree, type FreeBackupDocument, type FreeExportEnv } from "./export.js";
+import { EXPORT_PATH } from "../../shared/src/backup-export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
 import { githubSignals } from "../../shared/src/github-signals.js";
@@ -331,6 +333,8 @@ const LIMITS = {
   // A personal claim page (personal-notice.ts): its token is 256 random bits, so these only keep it cheap.
   claimViewIp: perMinute(30),
   claimIp: { capacity: 10, perHour: 30 },
+  // ENG-574's export endpoint: 5 a minute per network (the bucket refills over the hour).
+  exportIp: { capacity: 5, perHour: 300 },
 } satisfies Record<string, Limit>;
 
 export interface Env {
@@ -444,6 +448,10 @@ export interface Env {
   STATUS: DurableObjectNamespace<StatusObject>;
   /** The site's read key for GET /v1/health/uptime (a secret; never logged). */
   STATUS_READ_KEY?: string;
+  /** ENG-574: the bearer token the backup puller sends to the export endpoint. Never logged. */
+  DL_EXPORT_TOKEN?: string;
+  /** ENG-574: enables POST /__restore for the restore proof. Unset in production, so the route does not exist there. */
+  RESTORE_TOKEN?: string;
 }
 
 export interface HandlerOptions {
@@ -649,10 +657,54 @@ function backgroundOf(execution: BackgroundContext | undefined): ((task: Promise
 
 export default createHandler();
 
+/**
+ * ENG-574's restore proof: replaces every Durable Object's tables with a backup document. It
+ * exists only when `RESTORE_TOKEN` is set (never in production), and `scripts/restore.mjs`
+ * calls it against a local `wrangler dev`.
+ */
+async function restore(c: Ctx): Promise<Response> {
+  const token = c.env.RESTORE_TOKEN;
+  if (!token) return json({ error: "restore is not enabled" }, 404);
+  if (c.request.method !== "POST") return json({ error: "POST required" }, 405);
+  const header = c.request.headers.get("authorization") ?? "";
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
+  if (!match || !timingSafeEqual(match[1]!, token)) return json({ error: "unauthorized" }, 401);
+
+  let body: { service?: unknown; data?: unknown };
+  try {
+    body = JSON.parse(await c.request.text()) as typeof body;
+  } catch {
+    return json({ error: "invalid JSON" }, 400);
+  }
+  if (body.service !== "free" || typeof body.data !== "object" || body.data === null) return json({ error: "expected a free backup document" }, 400);
+  const document = body.data as FreeBackupDocument;
+
+  const directory = await c.env.DIRECTORY.getByName("directory").importData({ tables: document.singletons?.directory ?? {} });
+  const auth = await c.env.AUTH.getByName("auth").importData({ tables: document.singletons?.auth ?? {} });
+  if (document.singletons?.status) await c.env.STATUS.getByName("status").importData({ tables: document.singletons.status });
+  const accounts = Object.entries(document.accounts ?? {});
+  for (const [name, tables] of accounts) await c.env.ACCOUNT.getByName(name).importData({ tables });
+  const people = (await c.env.DIRECTORY.getByName("directory").backupAccountIds()).length;
+  return json({ ok: true, service: "free", people, accounts: accounts.length, tables: { directory, auth } });
+}
+
+/**
+ * ENG-574's export endpoint: the nightly copy the backup puller reads. Five requests a
+ * minute per network, then the endpoint itself answers 401/404/200 (it never signs anyone in).
+ */
+async function exportRoute(c: Ctx): Promise<Response> {
+  const retry = await limited(c, `export:ip:${c.ipNet}`, LIMITS.exportIp);
+  if (retry !== undefined) return rateLimited(retry);
+  return exportFree(c.request, c.env as Env & FreeExportEnv, c.now());
+}
+
 async function route(c: Ctx): Promise<Response> {
   const path = c.url.pathname.replace(/\/+$/, "") || "/";
   const method = c.request.method;
   if (path === "/health") return json({ ok: true, service: "free", version: VERSION });
+  if (path === "/__restore") return restore(c);
+  // ENG-574: the nightly export the backup puller reads (Authorization: Bearer DL_EXPORT_TOKEN).
+  if (path === EXPORT_PATH) return exportRoute(c);
 
   if (method === "POST" && path === "/v1/device/code") return deviceCode(c);
   if (method === "POST" && path === "/v1/device/token") return deviceToken(c);
