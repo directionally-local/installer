@@ -108,8 +108,8 @@ export interface ExportObject {
  * `services/name`. The header's `excluded` lists the classes deliberately skipped (and why).
  *
  * Nothing is buffered: each `pull()` writes exactly one line, so a large service streams in
- * constant memory. The nightly backup puller pulls this response, seals it with `sealBackup`
- * and uploads it.
+ * constant memory. The nightly backup puller (`scripts/backup-pull.py` on dl-test) pulls this
+ * response, encrypts it with `scripts/backup-crypto.mjs` and uploads the result.
  */
 export function exportResponse(header: ExportHeader, objects: () => AsyncGenerator<ExportObject>): Response {
   const iterator = objects();
