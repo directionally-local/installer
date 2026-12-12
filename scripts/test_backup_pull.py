@@ -126,6 +126,7 @@ class BackupPullTest(unittest.TestCase):
                 "DL_BACKUP_S3_ACCESS_KEY_ID": "test-access",
                 "DL_BACKUP_S3_SECRET_ACCESS_KEY": "test-secret",
                 "DL_BACKUP_S3_REGION": "us-east-1",
+                "DL_BACKUP_S3_BUCKET": "test-bucket",
                 "BACKUP_ENC_KEY_FILE": self.key_file,
                 "BACKUP_CODEC_PATH": os.path.abspath(CODEC),
             }
@@ -165,7 +166,7 @@ class BackupPullTest(unittest.TestCase):
         self.assertIn("name ok", result.stdout)
         uploads = [request for request in s3.requests if request["method"] == "PUT"]
         self.assertEqual(len(uploads), 2)
-        self.assertTrue(uploads[0]["path"].startswith("/dl-user-data-backup/user-data/2026-12-12/"))
+        self.assertTrue(uploads[0]["path"].startswith("/test-bucket/user-data/2026-12-12/"))
         for upload in uploads:
             self.assertTrue(upload["body"].startswith(b"DLBK1"))
         state = self.state()
@@ -184,7 +185,7 @@ class BackupPullTest(unittest.TestCase):
         self.assertIn("free NOT UPLOADED", result.stdout)
         self.assertIn("gzip did not decompress cleanly", result.stdout)
         uploads = [request for request in s3.requests if request["method"] == "PUT"]
-        self.assertEqual([request["path"] for request in uploads], ["/dl-user-data-backup/user-data/2026-12-12/name.json.gz.enc"])
+        self.assertEqual([request["path"] for request in uploads], ["/test-bucket/user-data/2026-12-12/name.json.gz.enc"])
 
     def test_object_line_count_must_match_header(self):
         free = export_server("free", "people", 3, objects=1)

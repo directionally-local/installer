@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
 """ENG-574: pull both Durable Object exports, validate, encrypt (DLBK1), upload to S3.
 
-Runs on dl-test from dl-user-data-backup.timer (deploy/systemd/). Nothing in the Workers
-touches S3; this script is the only place that holds the write-only bucket key and the
-export token. It is a copy of the dl-test script built in the ENG-574 brief; the runbook
-is docs/backups.md.
+Run nightly from the backup host's systemd timer (deploy/systemd/). Nothing in the Workers
+touches S3; this script is the only place that holds the write-only bucket key and the export
+token. The runbook is docs/backups.md. Every host-specific value (bucket, region, the two
+Worker base URLs, the alert channel) comes from the environment, so the repo carries no
+deployment identifiers.
 
-Environment:
+Environment (required unless marked optional):
   DL_EXPORT_TOKEN                 bearer token for POST /admin/export/durable-objects
   DL_BACKUP_S3_ACCESS_KEY_ID      write-only S3 key (s3:PutObject only)
   DL_BACKUP_S3_SECRET_ACCESS_KEY  its secret
-  DL_BACKUP_S3_REGION             bucket region (us-east-1)
+  DL_BACKUP_S3_REGION             bucket region
+  DL_BACKUP_S3_BUCKET             bucket name
+  DL_BACKUP_BASE_FREE             base URL of the free service
+  DL_BACKUP_BASE_NAME             base URL of the name service
+  BACKUP_ENC_KEY_FILE             path to the 32-byte base64 encryption key (mode 600)
 Optional:
-  DL_BACKUP_S3_BUCKET             default dl-user-data-backup
-  BACKUP_ENC_KEY_FILE             default /root/work/backup-enc-key.txt
   BACKUP_CODEC_PATH               default <repo>/services/shared/src/backup-codec.ts
   DL_BACKUP_STATE_DIR             default /var/lib/dl-user-data-backup
   DL_BACKUP_ALERT_CHANNEL         Slack channel for alerts (default #product-eng)
+  DL_BACKUP_ALERT_MENTION         Slack mention to include (e.g. <@U123>); default none
   DL_BACKUP_SLACK_TOKEN_FILE      Slack bot token file; when set, alerts go through
                                   chat.postMessage to DL_BACKUP_ALERT_CHANNEL
-  DL_BACKUP_ALERT_WEBHOOK_FILE    incoming-webhook URL file used when no token file is
-                                  set (default /root/work/secrets/slack-feedback-webhook)
+  DL_BACKUP_ALERT_WEBHOOK_FILE    incoming-webhook URL file used when no token file is set
 
 Never logs a payload, a token, a key or a webhook URL. One journal line per service per run.
 """
@@ -46,17 +49,9 @@ import urllib.request
 
 SERVICES = ("free", "name")
 COUNT_KIND = {"free": "people", "name": "names"}
-DEFAULT_BASES = {
-    "free": "https://free.directionallylocal.com",
-    "name": "https://names.directionallylocal.run",
-}
 EXPORT_PATH = "/admin/export/durable-objects"
-BUCKET_DEFAULT = "dl-user-data-backup"
-ENC_KEY_FILE_DEFAULT = "/root/work/backup-enc-key.txt"
 STATE_DIR_DEFAULT = "/var/lib/dl-user-data-backup"
-ALERT_WEBHOOK_DEFAULT = "/root/work/secrets/slack-feedback-webhook"
 ALERT_CHANNEL_DEFAULT = "#product-eng"
-ASH_SLACK_ID = "U0CM8BFKG85"
 HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup-crypto.mjs")
 FETCH_TIMEOUT = 900
 UPLOAD_TIMEOUT = 600
@@ -125,7 +120,8 @@ def _slack_token(token_file: str) -> str | None:
 
 
 def alert(text: str, enabled: bool, channel: str, token_file: str, webhook_file: str) -> None:
-    line = f"<@{ASH_SLACK_ID}> dl user-data backup ENG-574: {text}"
+    mention = os.environ.get("DL_BACKUP_ALERT_MENTION", "").strip()
+    line = f"{mention + ' ' if mention else ''}dl user-data backup ENG-574: {text}"
     log("ALERT " + line)
     if not enabled:
         return
@@ -453,16 +449,16 @@ def process(service: str, base: str, token: str, args, state: dict, tmpdir: str,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ENG-574 nightly Durable Object export to S3")
-    parser.add_argument("--base-free", default=DEFAULT_BASES["free"])
-    parser.add_argument("--base-name", default=DEFAULT_BASES["name"])
+    parser.add_argument("--base-free", default=os.environ.get("DL_BACKUP_BASE_FREE", ""))
+    parser.add_argument("--base-name", default=os.environ.get("DL_BACKUP_BASE_NAME", ""))
     parser.add_argument("--date", default=None, help="override the SGT date used in the S3 key (default: header)")
-    parser.add_argument("--bucket", default=os.environ.get("DL_BACKUP_S3_BUCKET", BUCKET_DEFAULT))
+    parser.add_argument("--bucket", default=os.environ.get("DL_BACKUP_S3_BUCKET", ""))
     parser.add_argument("--s3-endpoint", default=None, help="override the S3 endpoint (tests)")
     parser.add_argument("--state-dir", default=os.environ.get("DL_BACKUP_STATE_DIR", STATE_DIR_DEFAULT))
     parser.add_argument("--no-upload", action="store_true", help="validate and encrypt only")
     parser.add_argument("--no-alert", action="store_true", help="do not post to Slack")
     parser.add_argument("--keep-temp", action="store_true", help="keep the temporary files")
-    parser.add_argument("--enc-key-file", default=os.environ.get("BACKUP_ENC_KEY_FILE", ENC_KEY_FILE_DEFAULT))
+    parser.add_argument("--enc-key-file", default=os.environ.get("BACKUP_ENC_KEY_FILE", ""))
     parser.add_argument(
         "--codec-path",
         default=os.environ.get(
@@ -478,12 +474,16 @@ def main() -> int:
     token = os.environ.get("DL_EXPORT_TOKEN", "")
     channel = os.environ.get("DL_BACKUP_ALERT_CHANNEL", ALERT_CHANNEL_DEFAULT)
     token_file = os.environ.get("DL_BACKUP_SLACK_TOKEN_FILE", "")
-    webhook_file = os.environ.get("DL_BACKUP_ALERT_WEBHOOK_FILE", ALERT_WEBHOOK_DEFAULT)
+    webhook_file = os.environ.get("DL_BACKUP_ALERT_WEBHOOK_FILE", "")
     alert_on = not args.no_alert
 
     missing = []
     if not token:
         missing.append("DL_EXPORT_TOKEN")
+    if not args.base_free:
+        missing.append("DL_BACKUP_BASE_FREE")
+    if not args.base_name:
+        missing.append("DL_BACKUP_BASE_NAME")
     if not args.no_upload:
         if not args.access_key:
             missing.append("DL_BACKUP_S3_ACCESS_KEY_ID")
@@ -491,7 +491,11 @@ def main() -> int:
             missing.append("DL_BACKUP_S3_SECRET_ACCESS_KEY")
         if not args.region:
             missing.append("DL_BACKUP_S3_REGION")
-    if not os.path.exists(args.enc_key_file):
+        if not args.bucket:
+            missing.append("DL_BACKUP_S3_BUCKET")
+    if not args.enc_key_file:
+        missing.append("BACKUP_ENC_KEY_FILE")
+    elif not os.path.exists(args.enc_key_file):
         missing.append("backup key file")
     if not os.path.exists(args.codec_path):
         missing.append("backup codec")

@@ -12,15 +12,16 @@ the live system.
   `scripts/backup-crypto.mjs` next to it. Installed copies live together in
   `/root/work/tools/`; the script imports the DLBK1 codec from a clone at origin/main
   (`BACKUP_CODEC_PATH`, set in the unit), so the crypto is not copied onto the server.
-- **Endpoint:** `POST /admin/export/durable-objects` on both Workers
-  (`https://free.directionallylocal.com`, `https://names.directionallylocal.run`).
+- **Endpoint:** `POST /admin/export/durable-objects` on both Workers (the two base URLs come
+  from `DL_BACKUP_BASE_FREE` and `DL_BACKUP_BASE_NAME` on the host).
   `Authorization: Bearer $DL_EXPORT_TOKEN`; fails closed (401) when the Worker secret is
   unset; POST only; 5 requests/minute per IP; `Cache-Control: no-store`.
   Body: gzipped NDJSON — a header line (`counts.objects` exact, `sgtDate`), then one line
   per Durable Object. `RateLimiterObject` is excluded and named in the header.
-- **Bucket:** `dl-user-data-backup` in `us-east-1`, Object Lock with 35-day Governance
-  default retention (set by Ops; the writer needs no retention or SSE flags). Keys:
-  `user-data/<SGT date>/free.json.gz.enc` and `user-data/<SGT date>/name.json.gz.enc`.
+- **Bucket:** the name and region come from `DL_BACKUP_S3_BUCKET` and `DL_BACKUP_S3_REGION`
+  in the host's env file, not from this repo. The bucket has Object Lock with 35-day
+  Governance default retention (set by Ops; the writer needs no retention or SSE flags).
+  Keys: `user-data/<SGT date>/free.json.gz.enc` and `user-data/<SGT date>/name.json.gz.enc`.
 - **Format:** `DLBK1` + 12-byte IV + AES-256-GCM ciphertext of the gzipped NDJSON
   (`services/shared/src/backup-codec.ts`). The key is `/root/work/backup-enc-key.txt`
   (mode 600, also in Sina's password manager); it is never in the repo.
@@ -31,13 +32,14 @@ Values live only on dl-test, mode 600. Names:
 
 | File | Variables |
 | --- | --- |
-| `/etc/dl-user-data-backup.env` | `DL_BACKUP_S3_ACCESS_KEY_ID`, `DL_BACKUP_S3_SECRET_ACCESS_KEY`, `DL_BACKUP_S3_REGION` (Sina-managed, writer key: `s3:PutObject` only) |
+| `/etc/dl-user-data-backup.env` | `DL_BACKUP_S3_ACCESS_KEY_ID`, `DL_BACKUP_S3_SECRET_ACCESS_KEY`, `DL_BACKUP_S3_REGION`, `DL_BACKUP_S3_BUCKET`, `DL_BACKUP_BASE_FREE`, `DL_BACKUP_BASE_NAME` (Sina-managed, writer key: `s3:PutObject` only) |
 | `/root/work/secrets/dl-export-token.env` | `DL_EXPORT_TOKEN` (same value as the Worker secret) |
 | `/root/work/secrets/slack-feedback-webhook` or a Slack bot token file | alert delivery; see Alert |
 
-Optional: `DL_BACKUP_S3_BUCKET` (default `dl-user-data-backup`), `DL_BACKUP_STATE_DIR`
+Optional: `BACKUP_ENC_KEY_FILE` (required, path to the key), `DL_BACKUP_STATE_DIR`
 (default `/var/lib/dl-user-data-backup`), `DL_BACKUP_ALERT_CHANNEL` (default
-`#product-eng`), `DL_BACKUP_SLACK_TOKEN_FILE`, `DL_BACKUP_ALERT_WEBHOOK_FILE`.
+`#product-eng`), `DL_BACKUP_ALERT_MENTION`, `DL_BACKUP_SLACK_TOKEN_FILE`,
+`DL_BACKUP_ALERT_WEBHOOK_FILE`.
 The puller never logs a token, a key or a webhook URL.
 
 ## Checks before an upload
