@@ -23,7 +23,8 @@
  *
  * Nothing secret is printed. The script exits non-zero on any failure.
  *
- * The object is DLBK1 (gzip of NDJSON: a header line, then one line per Durable Object). The
+ * The object is DLBK1 (gzip of NDJSON: a header line, then one line per Durable Object), written
+ * by the nightly puller: `user-data/<SGT date>/<service>.json.gz.enc` (docs/backups.md). The
  * SigV4 GET is written out here because a plain `.mjs` cannot import the Worker's TypeScript;
  * S3 requires `x-amz-content-sha256` (the empty-body hash) in SignedHeaders for a GET.
  */
@@ -61,7 +62,7 @@ if (missing.length > 0) {
   process.exit(2);
 }
 
-const key = `${service}/${date}.json.gz`;
+const key = `user-data/${date}/${service}.json.gz.enc`;
 const objectUrl = `https://${bucket}.s3.${region}.amazonaws.com/${key
   .split("/")
   .map((segment) => encodeURIComponent(segment).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`))

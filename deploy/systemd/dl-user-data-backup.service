@@ -1,0 +1,24 @@
+[Unit]
+Description=dl user-data backup: pull both Durable Object exports, encrypt, upload to S3 (ENG-574)
+Documentation=https://github.com/directionally-local/installer/blob/main/docs/backups.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# S3 writer credentials (Sina-managed, mode 600) and the export token (mode 600).
+EnvironmentFile=/etc/dl-user-data-backup.env
+EnvironmentFile=/root/work/secrets/dl-export-token.env
+# The copy of scripts/backup-pull.py runs from /root/work/tools/ and imports the codec
+# from a clone that tracks origin/main. No code is duplicated on the server.
+Environment=BACKUP_CODEC_PATH=/root/work/installer/services/shared/src/backup-codec.ts
+Environment=DL_BACKUP_ALERT_CHANNEL=#product-eng
+ExecStart=/usr/bin/python3 -I /root/work/tools/backup-pull.py
+TimeoutStartSec=1800
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/var/lib/dl-user-data-backup
