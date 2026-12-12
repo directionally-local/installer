@@ -27,10 +27,16 @@ interface Fakes {
   leases: Map<string, Lease>;
   buckets: string[];
   audit: Array<{ actor: string; action: string; subject: string }>;
+  /** The UTC days recorded in the `audit-days` index instance. */
+  days: string[];
+  /** The names recorded in the `index-gaps` index instance. */
+  gaps: string[];
+  /** Flip to make every index shard update fail. */
+  indexUpsertFails: { value: boolean };
 }
 
 function fakeEnv(vars: Record<string, string> = {}): { env: Record<string, unknown>; fakes: Fakes } {
-  const fakes: Fakes = { leases: new Map(), buckets: [], audit: [] };
+  const fakes: Fakes = { leases: new Map(), buckets: [], audit: [], days: [], gaps: [], indexUpsertFails: { value: false } };
   const nonces = new Set<string>();
   const env = {
     ZONE,
@@ -59,7 +65,24 @@ function fakeEnv(vars: Record<string, string> = {}): { env: Record<string, unkno
         },
       }),
     },
-    INDEX_OBJECT: { getByName: () => ({ upsert: async () => {} }) },
+    INDEX_OBJECT: {
+      getByName: () => ({
+        upsert: async () => {
+          if (fakes.indexUpsertFails.value) throw new Error("shard down");
+        },
+        removeGap: async (name: string) => {
+          fakes.gaps = fakes.gaps.filter((gap) => gap !== name);
+        },
+        addGap: async (name: string) => {
+          fakes.gaps.push(name);
+        },
+        recordDay: async (day: string) => {
+          fakes.days.push(day);
+        },
+        listGaps: async () => fakes.gaps,
+        listDays: async () => fakes.days,
+      }),
+    },
     RATE_LIMITER: {
       getByName: () => ({
         spend: async (key: string) => {
@@ -133,6 +156,20 @@ describe("claim", () => {
   it("accepts a Tailscale address", async () => {
     const { env } = fakeEnv();
     assert.equal((await claim(env, key, "alice", "100.101.102.103")).status, 201);
+  });
+
+  it("records the day in the audit day index", async () => {
+    const { env, fakes } = fakeEnv();
+    assert.equal((await claim(env, key, "alice", "alice.example.ts.net")).status, 201);
+    assert.ok(fakes.days.includes(new Date().toISOString().slice(0, 10)), JSON.stringify(fakes.days));
+  });
+
+  it("the claim succeeds and the name is reported as an index gap when its shard update fails", async () => {
+    const { env, fakes } = fakeEnv();
+    fakes.indexUpsertFails.value = true;
+    const response = await claim(env, key, "alice", "alice.example.ts.net");
+    assert.equal(response.status, 201);
+    assert.ok(fakes.gaps.includes("alice"), JSON.stringify(fakes.gaps));
   });
 
   it("refuses a target inside the zone, a loopback address or junk", async () => {

@@ -1,6 +1,7 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
+import { EXPORT_PATH, exportDurableObjects } from "./export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
 import { githubSignals } from "../../shared/src/github-signals.js";
@@ -444,6 +445,8 @@ export interface Env {
   STATUS: DurableObjectNamespace<StatusObject>;
   /** The site's read key for GET /v1/health/uptime (a secret; never logged). */
   STATUS_READ_KEY?: string;
+  /** ENG-574: the bearer token the nightly backup puller sends. A Worker secret; never logged. */
+  DL_EXPORT_TOKEN?: string;
 }
 
 export interface HandlerOptions {
@@ -653,6 +656,7 @@ async function route(c: Ctx): Promise<Response> {
   const path = c.url.pathname.replace(/\/+$/, "") || "/";
   const method = c.request.method;
   if (path === "/health") return json({ ok: true, service: "free", version: VERSION });
+  if (path === EXPORT_PATH) return exportDurableObjects(c);
 
   if (method === "POST" && path === "/v1/device/code") return deviceCode(c);
   if (method === "POST" && path === "/v1/device/token") return deviceToken(c);

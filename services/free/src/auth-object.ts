@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { exportTables, type TableDump } from "../../shared/src/do-export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { newUserCode } from "./codes.js";
 import { parseCampaign, type Campaign } from "./web-signup.js";
@@ -202,6 +203,13 @@ export class AuthObject extends DurableObject {
       migrateAccountHandoffs(this.ctx.storage.sql);
     });
   }
+
+
+  /** Every table's rows, for the export (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
 
   /**
    * `web`: a dl.new web sign-up (web-signup.ts) instead of the CLI's: the same code, GitHub round

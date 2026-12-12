@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { exportTables, type TableDump } from "../../shared/src/do-export.js";
 import { countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport } from "./agent-picks.js";
@@ -1428,6 +1429,22 @@ export class DirectoryObject extends DurableObject {
       this.#backfillRawRollups();
       this.#dropModerationQuotes();
     });
+  }
+
+
+  /** Every table's rows, for the export (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
+
+  /**
+   * The account numbers the export walks: every person, whether GitHub-numbered (`gh:<id>`) or
+   * made on dl.new (`acct:<id>`, accounts.ts). Paid accounts have a `people` row too, so this
+   * covers them without guessing.
+   */
+  async backupAccountIds(): Promise<number[]> {
+    return this.ctx.storage.sql.exec<{ github_id: number }>("SELECT github_id FROM people ORDER BY github_id").toArray().map((row) => row.github_id);
   }
 
   /**
