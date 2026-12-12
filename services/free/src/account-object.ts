@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectNamespace, type DurableObjectState } from "cloudflare:workers";
+import { exportTables, importTables, type TableDump } from "../../shared/src/do-export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import type { DirectoryObject, RequestRecord } from "./directory-object.js";
 import type { Policy } from "./queue.js";
@@ -629,6 +630,17 @@ export class AccountObject extends DurableObject<AccountEnv> {
   }
 
   /** Creates the account on admission, or refreshes the login. A suspension stays. */
+
+  /** Every table's rows, for the export (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
+  /** Replaces this object's contents with a backup's. Only reachable through `/__restore`. */
+  async importData(input: { tables: TableDump }): Promise<{ tables: number; rows: number }> {
+    return importTables(this.ctx.storage.sql, input.tables, (callback) => this.ctx.storage.transactionSync(callback));
+  }
+
   async activate(input: { githubId: number; login: string; isAdmin: boolean; now: number }): Promise<void> {
     this.ctx.storage.sql.exec(
       `INSERT INTO account (github_id, login, status, is_admin, weekly_tokens, weekly_usd, week_start, used, cost_used, created_at)

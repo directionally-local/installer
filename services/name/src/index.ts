@@ -1,9 +1,11 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import { canonicalRequest, parseAuthorization, sha256Hex, timingSafeEqual, verifyEd25519, withinClockSkew } from "../../shared/src/auth.js";
 import { ConfigError, readNameServiceConfig, type NameServiceConfig } from "../../shared/src/config.js";
+import type { TableDump } from "../../shared/src/do-export.js";
 import { json, problem } from "../../shared/src/problem.js";
 import { auditDayKey, type AuditObject } from "./audit-object.js";
-import type { IndexObject } from "./index-object.js";
+import { EXPORT_PATH, exportDurableObjects } from "./export.js";
+import { AUDIT_DAYS_INSTANCE, INDEX_GAPS_INSTANCE, type IndexObject } from "./index-object.js";
 import { canRenew, type Lease } from "./lease.js";
 import type { NameObject } from "./name-object.js";
 import { fqdn, shardOf, validateName } from "./names.js";
@@ -31,6 +33,10 @@ export interface Env {
   INDEX_OBJECT: DurableObjectNamespace<IndexObject>;
   RATE_LIMITER: DurableObjectNamespace<RateLimiterObject>;
   AUDIT: DurableObjectNamespace<AuditObject>;
+  /** ENG-574: enables POST /__restore for the restore proof. Unset in production, so the route does not exist there. */
+  RESTORE_TOKEN?: string;
+  /** ENG-574: the bearer token the nightly backup puller sends. A Worker secret; never logged. */
+  DL_EXPORT_TOKEN?: string;
 }
 
 const CLAIM_LIMIT = { capacity: 5, perHour: 5 };
@@ -53,6 +59,8 @@ export default {
 async function route(request: Request, url: URL, env: Env, config: NameServiceConfig, now: number): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "") || "/";
   if (path === "/health") return json({ ok: true, service: "name", version: VERSION });
+  if (path === EXPORT_PATH) return exportDurableObjects(request, env, clientIp(request, config), now);
+  if (path === "/__restore") return restore(request, env);
   if (!path.startsWith("/v1/")) return notFound(request, url);
 
   const rest = path.slice("/v1/".length);
@@ -73,6 +81,46 @@ async function route(request: Request, url: URL, env: Env, config: NameServiceCo
     }
   }
   return notFound(request, url);
+}
+
+/**
+ * ENG-574's restore proof: replaces every Durable Object's tables with the objects of a streamed
+ * export. It exists only when `RESTORE_TOKEN` is set (never in production), and
+ * `scripts/restore.mjs` calls it against a local `wrangler dev`.
+ */
+async function restore(request: Request, env: Env): Promise<Response> {
+  const token = env.RESTORE_TOKEN;
+  if (!token) return problem(404, "not-found", "Not found", "restore is not enabled.");
+  if (request.method !== "POST") return problem(405, "method-not-allowed", "Method not allowed", "Use POST.");
+  const header = request.headers.get("authorization") ?? "";
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
+  if (!match || !timingSafeEqual(match[1]!, token)) return problem(401, "unauthorized", "Unauthorized", "Send Authorization: Bearer <RESTORE_TOKEN>.");
+
+  let body: { service?: unknown; objects?: unknown };
+  try {
+    body = JSON.parse(await request.text()) as typeof body;
+  } catch {
+    return problem(400, "invalid-json", "Invalid JSON", "The body must be one JSON object.");
+  }
+  if (body.service !== "name" || !Array.isArray(body.objects)) {
+    return problem(400, "invalid-body", "Invalid body", "Expected {service: \"name\", objects: [...]}.");
+  }
+  const objects = body.objects as Array<{ type?: unknown; kind?: unknown; name?: unknown; tables?: unknown }>;
+
+  let names = 0;
+  for (const object of objects) {
+    if (typeof object?.name !== "string" || typeof object.tables !== "object" || object.tables === null) {
+      return problem(400, "invalid-body", "Invalid body", "Every object needs a string name and a tables object.");
+    }
+    const tables = object.tables as TableDump;
+    if (object.kind === "index") await env.INDEX_OBJECT.getByName(object.name).importData({ tables });
+    else if (object.kind === "name") {
+      await env.NAME_OBJECT.getByName(object.name).importData({ tables });
+      names++;
+    } else if (object.kind === "audit") await env.AUDIT.getByName(object.name).importData({ tables });
+    else return problem(400, "invalid-body", "Invalid body", `Unknown object kind ${String(object.kind)}.`);
+  }
+  return json({ ok: true, service: "name", names, objects: objects.length });
 }
 
 function notFound(request: Request, url: URL): Response {
@@ -233,17 +281,39 @@ async function spend(env: Env, key: string, limit: { capacity: number; perHour: 
   });
 }
 
+/**
+ * Updates the name's index shard. Never throws: the lease is the source of truth, so a failed
+ * shard update only means a stale listing. The name is recorded as an index gap instead, so the
+ * export reports it and the next successful update clears it.
+ */
 async function updateIndex(env: Env, lease: Lease): Promise<void> {
-  await env.INDEX_OBJECT.getByName(`index-${shardOf(lease.name)}`).upsert({
-    name: lease.name,
-    status: lease.status,
-    ownerKey: lease.ownerKey,
-    updatedAt: lease.updatedAt,
-  });
+  try {
+    await env.INDEX_OBJECT.getByName(`index-${shardOf(lease.name)}`).upsert({
+      name: lease.name,
+      status: lease.status,
+      ownerKey: lease.ownerKey,
+      updatedAt: lease.updatedAt,
+    });
+    await env.INDEX_OBJECT.getByName(INDEX_GAPS_INSTANCE).removeGap(lease.name);
+  } catch (error) {
+    console.error("index: update failed", lease.name, error instanceof Error ? error.name : "error");
+    try {
+      await env.INDEX_OBJECT.getByName(INDEX_GAPS_INSTANCE).addGap(lease.name, lease.updatedAt);
+    } catch {
+      /* retried on the next update */
+    }
+  }
 }
 
 async function audit(env: Env, now: number, actor: string, action: string, subject: string, detail: string): Promise<void> {
-  await env.AUDIT.getByName(auditDayKey(now)).append({ at: now, actor, action, subject, detail });
+  const dayKey = auditDayKey(now);
+  await env.AUDIT.getByName(dayKey).append({ at: now, actor, action, subject, detail });
+  // Record the UTC day so future exports can enumerate audit days.
+  try {
+    await env.INDEX_OBJECT.getByName(AUDIT_DAYS_INSTANCE).recordDay(dayKey.replace(/^audit-/, ""), now);
+  } catch {
+    /* the day is enumerable from the next append */
+  }
 }
 
 /**
