@@ -113,7 +113,7 @@ describe("the launch offer: plan cards", () => {
     const { service } = await world({}, START - 1);
     const body = await plans(service);
     assert.deepEqual(body.promo, { active: false, percentOff: null, label: null, endsAt: null });
-    assert.deepEqual(body.plans.map((plan: any) => plan.promoPriceUsd), [null, null, null]);
+    assert.deepEqual(body.plans.map((plan: any) => plan.promoPriceUsd), [null, null, null, null]);
     service.clock.now = END;
     assert.equal((await plans(service)).promo.active, false);
   });
@@ -122,10 +122,11 @@ describe("the launch offer: plan cards", () => {
     const { service } = await world();
     const body = await plans(service);
     assert.deepEqual(body.promo, { active: true, percentOff: 50, label: "first month on Standard plans, ends Sat 12 Dec PT", endsAt: "2026-12-13T07:59:59.000Z" });
-    assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd, plan.promoPriceUsd]), [["starter", 7, 3.5], ["plus", 20, 10], ["max", 60, 30]]);
+    // Lite ($3) is never discounted (ENG-454): the offer is for the Standard line's dearer plans.
+    assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd, plan.promoPriceUsd]), [["lite", 3, null], ["starter", 7, 3.5], ["plus", 20, 10], ["max", 60, 30]]);
     const pub = (await (await service.request("GET", "/v1/plans")).json()) as Record<string, any>;
     assert.equal(pub.promo.active, true);
-    assert.deepEqual(pub.plans.map((plan: any) => [plan.id, plan.priceUsd, plan.promoPriceUsd]), [["starter", 7, 3.5], ["plus", 20, 10], ["max", 60, 30]]);
+    assert.deepEqual(pub.plans.map((plan: any) => [plan.id, plan.priceUsd, plan.promoPriceUsd]), [["lite", 3, null], ["starter", 7, 3.5], ["plus", 20, 10], ["max", 60, 30]]);
   });
 
   it("never discounts the Fast plans: their route costs about 10% of the price at full use", async () => {
@@ -163,6 +164,16 @@ describe("the launch offer: Checkout", () => {
     }
     // The Standard plan beside it still gets the offer.
     assert.equal((await checkoutForm(service, stripe, "plus")).get("discounts[0][coupon]"), "dlnew-bf-2026");
+  });
+
+  it("never puts the coupon on a Lite Checkout (ENG-454)", async () => {
+    const { service, stripe } = await world();
+    const form = await checkoutForm(service, stripe, "lite");
+    assert.equal(form.get("discounts[0][coupon]"), null);
+    assert.equal(form.get("metadata[promo]"), null);
+    assert.equal(form.get("metadata[plan]"), "lite");
+    assert.equal(form.get("line_items[0][price]"), "price_lite123");
+    assert.equal(form.get("allow_promotion_codes"), "false");
   });
 
   it("uses no coupon before or after the window", async () => {

@@ -46,12 +46,16 @@ export const RUNTIME_SETTINGS = {
   openAdmission: { kind: "flag", env: "OPEN_ADMISSION" },
   /** ENG-281: paid plans' models share one weekly budget at fixed rates (off: per-model allowances only). */
   planBudgetOn: { kind: "flag", env: "PLAN_BUDGET_ON" },
+  /** Lite's weekly budget in real tokens, DeepSeek only (default 25M, ENG-454). */
+  "planBudget.lite": { kind: "tokens", env: "PLAN_BUDGET_LITE" },
   /** Starter's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 66.7M). */
   "planBudget.starter": { kind: "tokens", env: "PLAN_BUDGET_STARTER" },
   /** Plus's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 300M). */
   "planBudget.plus": { kind: "tokens", env: "PLAN_BUDGET_PLUS" },
   /** Max's shared weekly budget in real tokens, DeepSeek/Hy4/GLM together (default 1B). */
   "planBudget.max": { kind: "tokens", env: "PLAN_BUDGET_MAX" },
+  /** ENG-317/ENG-454: Lite's weekly DeepSeek cap in REAL tokens (default 25M); 0 for no cap. */
+  "planCost.lite": { kind: "tokens", env: "PLAN_COST_LITE" },
   /** ENG-317: Starter's weekly DeepSeek cap in REAL tokens (default 120M); 0 for no cap. */
   "planCost.starter": { kind: "tokens", env: "PLAN_COST_STARTER" },
   /** ENG-317: Plus's weekly DeepSeek cap in REAL tokens (default 343M); 0 for no cap. */
@@ -392,6 +396,8 @@ export const RUNTIME_SETTINGS = {
    * ENG-471: `perWeek` caps how many packs an account may buy a week; absent means one.
    */
   topupPacks: { kind: "packs" },
+  /** Lite's DeepSeek V4.1 Flash a week (default 25M, ENG-454). */
+  "planTokens.lite.deepseek": { kind: "tokens", env: "PLAN_TOKENS_LITE_DEEPSEEK" },
   /** Starter's DeepSeek V4.1 Flash a week (default 62M). */
   "planTokens.starter.deepseek": { kind: "tokens", env: "PLAN_TOKENS_STARTER_DEEPSEEK" },
   /** Starter's Hy4 Flash a week (default 100M, ENG-287). */

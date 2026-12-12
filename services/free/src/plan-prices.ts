@@ -12,7 +12,7 @@
  * CACHING_LABEL; what is enforced is counted tokens.
  */
 
-import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isBudgetModelKey, planBudget, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type Plan, type PlanExtra, type PlanLimitsConfig, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isLitePlan, isBudgetModelKey, planBudget, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type Plan, type PlanExtra, type PlanLimitsConfig, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
 import { TEAM_TIERS, isTeamTier } from "./team-plans.js";
 
 /** The rate helpers live in plans.ts; re-exported so every copy surface imports them from here. */
@@ -33,8 +33,9 @@ export interface PlanSpec {
   priceUsd: number;
 }
 
-/** In card order: the standard line first, then the Fast line (ENG-274). */
+/** In card order: the standard line cheapest first, then the Fast line (ENG-274). */
 export const PLANS: Record<PlanId, PlanSpec> = {
+  lite: { id: "lite", name: "dl.new Lite", priceUsd: 3 },
   starter: { id: "starter", name: "dl.new Starter", priceUsd: 7 },
   plus: { id: "plus", name: "dl.new Plus", priceUsd: 20 },
   max: { id: "max", name: "dl.new Max", priceUsd: 60 },
@@ -276,9 +277,10 @@ export function plansView(input: {
       /**
        * The first month's price while the offer runs (3.5 / 10 / 30 at 50%), else null. The Fast
        * plans are never discounted: their route costs ~10% of the price at full use, so 50% off
-       * loses money (Sina, 6 Dec).
+       * loses money (Sina, 6 Dec). Lite is excluded too (ENG-454): $3 is already the low price, and
+       * the offer is for the Standard line.
        */
-      promoPriceUsd: promo.active && promo.percentOff !== null && !isFastPlan(id) ? promoPrice(plan.priceUsd, promo.percentOff) : null,
+      promoPriceUsd: promo.active && promo.percentOff !== null && promoPlan(id) ? promoPrice(plan.priceUsd, promo.percentOff) : null,
       interval: "month",
       description: planDescription(models.map((model) => ({ model: model.model, name: model.name, realTokens: model.realTokensPerWeek }))),
       /** The one weekly budget the models share (ENG-281): real and counted units, and each model's rate. */
@@ -349,6 +351,15 @@ export interface PromoView {
 }
 
 const INACTIVE_PROMO: PromoView = { active: false, percentOff: null, label: null, endsAt: null };
+
+/**
+ * Whether the launch offer may apply to a plan: the Standard line only. The Fast line costs ~10%
+ * of its price at full use (Sina, 6 Dec), and Lite is already the low price (ENG-454), so neither
+ * is ever discounted.
+ */
+export function promoPlan(plan: PlanId): boolean {
+  return !isFastPlan(plan) && !isLitePlan(plan);
+}
 
 /** The coupon for a plan Checkout started at `now`, or undefined outside the window (or with the offer off). */
 export function activePromoCoupon(config: PromoSettingsConfig, now: number): string | undefined {

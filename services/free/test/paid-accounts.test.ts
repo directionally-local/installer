@@ -51,8 +51,9 @@ describe("plans and Checkout", () => {
     const { service } = await world();
     const body = (await (await service.request("GET", "/web/plans", { headers: DL })).json()) as any;
     assert.equal(body.available, true);
-    assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd]), [["starter", 7], ["plus", 20], ["max", 60]]);
-    assert.equal(body.plans[0].models[0].tokensPerWeek, 62_000_000);
+    assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd]), [["lite", 3], ["starter", 7], ["plus", 20], ["max", 60]]);
+    assert.equal(body.plans.find((plan: any) => plan.id === "lite").models[0].tokensPerWeek, 25_000_000);
+    assert.equal(body.plans.find((plan: any) => plan.id === "starter").models[0].tokensPerWeek, 62_000_000);
     assert.equal(body.caching.label, "(95.5% caching applied)");
     const partial = await createService({ ...PAID_VARS, STRIPE_PRICE_MAX: "" });
     assert.equal(((await (await partial.request("GET", "/web/plans")).json()) as any).available, false);

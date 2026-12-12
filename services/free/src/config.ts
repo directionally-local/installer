@@ -594,10 +594,11 @@ export interface StripeConfig {
   priceTopup: string | undefined;
   /**
    * dl.new's plans (plan-prices.ts), monthly Prices made in Stripe by the owner:
-   * STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX, and the Fast line's
-   * STRIPE_PRICE_FAST20, STRIPE_PRICE_FAST60, STRIPE_PRICE_FAST129 (ENG-274), STRIPE_PRICE_FAST500 (ENG-346).
+   * STRIPE_PRICE_LITE (ENG-454), STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX, and
+   * the Fast line's STRIPE_PRICE_FAST20, STRIPE_PRICE_FAST60, STRIPE_PRICE_FAST129 (ENG-274),
+   * STRIPE_PRICE_FAST500 (ENG-346).
    */
-  prices?: { starter?: string; plus?: string; max?: string; fast20?: string; fast60?: string; fast129?: string; fast500?: string };
+  prices?: { lite?: string; starter?: string; plus?: string; max?: string; fast20?: string; fast60?: string; fast129?: string; fast500?: string };
   successUrl: string;
   cancelUrl: string;
   portalReturnUrl: string;
@@ -1008,6 +1009,7 @@ function planSettings(env: Record<string, unknown>): PlanSettingsConfig & Gpt6Bo
     ...plans,
     // ENG-317: the weekly real-token caps, parsed apart from the whole() loop (real tokens, not
     // dollars: the guard counts prompt + completion tokens).
+    "planCost.lite": whole(env[PLAN_COST_ENV["planCost.lite"]], PLAN_COST_DEFAULTS["planCost.lite"], PLAN_COST_ENV["planCost.lite"]),
     "planCost.starter": whole(env[PLAN_COST_ENV["planCost.starter"]], PLAN_COST_DEFAULTS["planCost.starter"], PLAN_COST_ENV["planCost.starter"]),
     "planCost.plus": whole(env[PLAN_COST_ENV["planCost.plus"]], PLAN_COST_DEFAULTS["planCost.plus"], PLAN_COST_ENV["planCost.plus"]),
     "planCost.max": whole(env[PLAN_COST_ENV["planCost.max"]], PLAN_COST_DEFAULTS["planCost.max"], PLAN_COST_ENV["planCost.max"]),
@@ -1323,6 +1325,7 @@ function valueLine(value: unknown): string {
 function planPrices(env: Record<string, unknown>): NonNullable<StripeConfig["prices"]> {
   const prices: NonNullable<StripeConfig["prices"]> = {};
   for (const [plan, name] of [
+    ["lite", "STRIPE_PRICE_LITE"],
     ["starter", "STRIPE_PRICE_STARTER"],
     ["plus", "STRIPE_PRICE_PLUS"],
     ["max", "STRIPE_PRICE_MAX"],

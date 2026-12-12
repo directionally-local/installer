@@ -49,7 +49,7 @@ import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
-import { countedFactor, countedLimit, isFastPlan, isPlanOnSale, planLimits, planName, plansAfter, type PlanSettingsConfig } from "./plans.js";
+import { countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, planLimits, planName, plansAfter, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription, createCheckout } from "./stripe.js";
@@ -280,7 +280,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const retry = await limited(c, `paid:checkout:ip:${c.ipNet}`, PAID_LIMITS.checkoutIp);
   if (retry !== undefined) return rateLimited(retry);
   const body = (await readJson(c)) ?? {};
-  if (!isPlanId(body.plan)) return apiError(400, "invalid_plan", 'Send {plan: "starter" | "plus" | "max"}.');
+  if (!isPlanId(body.plan)) return apiError(400, "invalid_plan", 'Send {plan: "lite" | "starter" | "plus" | "max"}.');
   // fast20 is retired for new buyers (ENG-346): its existing subscribers keep their plan, but a
   // new Checkout for it is refused. The rest of the Fast line is sold.
   if (!isPlanOnSale(body.plan)) return apiError(400, "plan_retired", `${PLANS[body.plan].name} is no longer sold. Pick Ultra Fast $60, $129 or $500 at dl.new.`);
@@ -295,8 +295,9 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const { config } = await runtime(c);
   // The launch offer: inside its window the coupon goes on the Checkout, no code to type — on the
   // Standard plans only. The Fast plans are never discounted: their route costs about 10% of the
-  // price at full use, so 50% off loses money (Sina, 6 Dec).
-  let coupon = isFastPlan(plan) ? undefined : activePromoCoupon(config, c.now());
+  // price at full use, so 50% off loses money (Sina, 6 Dec). Lite is excluded too (ENG-454): $3 is
+  // already the low price the offer exists to beat.
+  let coupon = isFastPlan(plan) || isLitePlan(plan) ? undefined : activePromoCoupon(config, c.now());
   // A card trial (trials.ts) while its budget has room: $0 now, and the offer's coupon goes on the
   // Checkout too (shown there, kept for the first paid invoice) and is recorded as promo_eligible
   // so trial end re-applies it if it's gone.
@@ -681,7 +682,8 @@ async function cancelOrphan(
  */
 async function sendPlanWelcome(c: Ctx, accountNumber: number, plan: PlanId, sessionId: string, promo: CheckoutPromo | null): Promise<void> {
   const { config } = await runtime(c);
-  const granted = await grantLaunchBonus(c, accountNumber);
+  // Lite is DeepSeek only (ENG-454): it gets no GPT-6 launch bonus and no welcome line offering one.
+  const granted = isLitePlan(plan) ? false : await grantLaunchBonus(c, accountNumber);
   // The launch offer: the percent Stripe actually took off the first month (the setting's when Stripe gave no subtotal).
   const percentOff = promo ? promo.percentOff || config.promoPercentOff : null;
   await userEmail(c, config, "welcome_paid", accountNumber, sessionId, { planWelcome: welcomeValues(plan, config, granted, percentOff) });

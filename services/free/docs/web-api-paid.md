@@ -23,7 +23,7 @@ free cutoff) fills the fields marked **[B]**. Open questions are at the end; add
 - **Ids**: `accountId` is `acct_<base36>`, opaque to the page. Accounts made before the paid
   launch keep working; their GitHub sign-in is now one *identity* of the account.
 - **Times** are ISO 8601 UTC strings. **Money** is USD with cents (`7`, `20`, `60`).
-- **Plans**: `"starter" | "plus" | "max"`. A plan id never changes meaning; prices live in Stripe.
+- **Plans**: `"lite" | "starter" | "plus" | "max"` (plus the Fast line). A plan id never changes meaning; prices live in Stripe.
 
 ## 1. Plans and checkout (no account yet)
 
@@ -641,7 +641,7 @@ allowance).
   `requests.github_id`, `people.github_id`, the Account object). For accounts from before the
   launch it **is** the GitHub id; new accounts get numbers from 2^50 up (`accounts.ts`
   `isPaidAccountNumber`). No meter needs to change its key.
-- `AccountObject.billing()` adds `tier: "starter" | "plus" | "max" | null` (null: legacy dl Pro or
+- `AccountObject.billing()` adds `tier: "lite" | "starter" | "plus" | "max" | null` (null: legacy dl Pro or
   none) and `paymentFailed`. `AccountObject.paidPlan(now)` → the tier while the subscription
   is active or past due (within its period plus grace), else null.
 - `AccountObject.settings()` → `{fallback: boolean}`.

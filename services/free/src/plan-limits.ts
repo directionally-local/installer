@@ -7,7 +7,7 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { allowanceTokens, approxTokens, budgetRate, countedFactor, isBudgetModel, isFastPlan, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX_LABEL, type Plan, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, budgetRate, countedFactor, isBudgetModel, isFastPlan, planSharesBudget, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX_LABEL, type Plan, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
 import { timeLeft, weekEnd } from "./week.js";
 import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
@@ -245,7 +245,10 @@ export function budgetMessage(usedReal: number, limitReal: number, now: number, 
   const share = limitReal > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / limitReal) * 100))) : 100;
   // The explanation comes before the terms so the numbers read first (ENG-428): the share, the
   // allowances, then why one model's bar can sit under 100% while this refuses.
-  const base = `Weekly budget used: ${share}%. ${planAllowanceText(plan, config, extra)}. ${SHARED_BUDGET_HINT} Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+  // The shared-budget explanation only fits a plan whose budget more than one model draws on. On
+  // Lite (DeepSeek only, ENG-454) it would name models the plan doesn't include.
+  const hint = planSharesBudget(plan) ? ` ${SHARED_BUDGET_HINT}` : "";
+  const base = `Weekly budget used: ${share}%. ${planAllowanceText(plan, config, extra)}.${hint} Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
   const next = available ? ` ${available}.` : "";
   return `${base}${next}${upgrade ? ` Upgrade to ${planName(upgrade.plan)} for ${allowanceTokens(upgrade.realTokens)} ${rateName(upgrade.model)} a week: ${UPGRADE_SHOWN}` : ""}`;
 }

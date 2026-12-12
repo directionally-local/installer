@@ -186,7 +186,7 @@ export async function sendOwnerPaymentAlert(c: Ctx, event: StripeEvent): Promise
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-const PLAN_ORDER: readonly PlanId[] = ["starter", "plus", "max"];
+const PLAN_ORDER: readonly PlanId[] = ["lite", "starter", "plus", "max"];
 
 function alert(subject: string, lines: string[]): Alert {
   return { subject, text: lines.join("\n"), footer: "Sent once per Stripe event (dl.new plans). Amounts as Stripe reports them; no card details." };

@@ -11,7 +11,7 @@ import { deepseekTestState } from "./deepseek-test.js";
 import { BONUS_MODEL, BONUS_NAME, bonusBlock, bonusRefusalMessage, measuredRunRate, type BonusProjectionInput, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
 import { budgetRefusal, decide, fallbackNotice, limitRefusal, meterFor, timeLeft, warningFor, type ModelMeter, type PlanDecisionConfig } from "./plan-limits.js";
-import { BUDGET_UNITS, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, type Plan } from "./plans.js";
+import { BUDGET_UNITS, PLAN_MODEL_KEYS, displayName, isLitePlan, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, type Plan } from "./plans.js";
 import { weekEnd } from "./week.js";
 
 /** The models a paid plan's meters are read for on every request. */
@@ -100,6 +100,9 @@ export async function planRoute(input: {
       details: { family: "gpt6", reason, plan, alternative: DEEPSEEK_MODEL, resetsAt: reason === "bonus_used_up" ? resetsAt : null },
     });
     if (requested.id !== BONUS_MODEL) return gptRefusal("not_in_plan", `${displayName(requested)} isn't in dl.new plans. DeepSeek V4.1 Flash is in your plan.`);
+    // Lite is DeepSeek only (ENG-454): the GPT-6 launch bonus is a paid-plan perk on the other
+    // plans, and at ~$8.67/mo of OpenAI spend it never fits a $3 plan.
+    if (isLitePlan(plan)) return gptRefusal("not_in_plan", "The GPT-6 launch bonus isn't included in Lite. DeepSeek V4.1 Flash is in your plan.");
     const projection = bonusProjection(config, input.gate, now);
     const block = bonusBlock({ config, paying: true, paidSince: state.paidSince, agent: input.agent, remainingCreditUsd: projection.remainingCreditUsd, now });
     if (block) return gptRefusal(`bonus_${block}`, bonusRefusalMessage(block, timeLeft(now, weekEnd(now)), config.gpt6BonusDelayHours));
