@@ -1,0 +1,12 @@
+[Unit]
+Description=Nightly dl user-data backup at 00:45 UTC (ENG-574)
+
+[Timer]
+OnCalendar=*-*-* 00:45:00 UTC
+RandomizedDelaySec=300
+Persistent=true
+AccuracySec=1min
+Unit=dl-user-data-backup.service
+
+[Install]
+WantedBy=timers.target

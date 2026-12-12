@@ -1,6 +1,7 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
+import { EXPORT_PATH, exportDurableObjects } from "./export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
 import { githubSignals } from "../../shared/src/github-signals.js";
@@ -444,6 +445,10 @@ export interface Env {
   STATUS: DurableObjectNamespace<StatusObject>;
   /** The site's read key for GET /v1/health/uptime (a secret; never logged). */
   STATUS_READ_KEY?: string;
+  /** ENG-574: the bearer token the nightly backup puller sends. A Worker secret; never logged. */
+  DL_EXPORT_TOKEN?: string;
+  /** ENG-574: enables POST /__restore for the restore proof. Unset in production, so the route does not exist there. */
+  RESTORE_TOKEN?: string;
 }
 
 export interface HandlerOptions {
@@ -649,10 +654,51 @@ function backgroundOf(execution: BackgroundContext | undefined): ((task: Promise
 
 export default createHandler();
 
+/**
+ * ENG-574's restore proof: replaces every Durable Object's tables with a backup document. It
+ * exists only when `RESTORE_TOKEN` is set (never in production), and `scripts/restore.mjs`
+ * calls it against a local `wrangler dev`.
+ */
+async function restore(c: Ctx): Promise<Response> {
+  const token = c.env.RESTORE_TOKEN;
+  if (!token) return json({ error: "restore is not enabled" }, 404);
+  if (c.request.method !== "POST") return json({ error: "POST required" }, 405);
+  const header = c.request.headers.get("authorization") ?? "";
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
+  if (!match || !timingSafeEqual(match[1]!, token)) return json({ error: "unauthorized" }, 401);
+
+  let body: { service?: unknown; objects?: unknown };
+  try {
+    body = JSON.parse(await c.request.text()) as typeof body;
+  } catch {
+    return json({ error: "invalid JSON" }, 400);
+  }
+  if (body.service !== "free" || !Array.isArray(body.objects)) return json({ error: "expected {service: \"free\", objects}" }, 400);
+
+  let accounts = 0;
+  for (const entry of body.objects as Array<{ kind?: unknown; name?: unknown; tables?: unknown }>) {
+    if (!entry || typeof entry !== "object" || typeof entry.name !== "string" || typeof entry.tables !== "object" || entry.tables === null) {
+      return json({ error: "invalid object entry" }, 400);
+    }
+    const tables = entry.tables as Record<string, unknown[]>;
+    if (entry.kind === "directory") await c.env.DIRECTORY.getByName("directory").importData({ tables });
+    else if (entry.kind === "auth") await c.env.AUTH.getByName("auth").importData({ tables });
+    else if (entry.kind === "status") await c.env.STATUS.getByName("status").importData({ tables });
+    else if (entry.kind === "account") {
+      await c.env.ACCOUNT.getByName(entry.name).importData({ tables });
+      accounts++;
+    } else return json({ error: "unknown object kind" }, 400);
+  }
+  const people = (await c.env.DIRECTORY.getByName("directory").backupAccountIds()).length;
+  return json({ ok: true, service: "free", people, accounts, objects: (body.objects as unknown[]).length });
+}
+
 async function route(c: Ctx): Promise<Response> {
   const path = c.url.pathname.replace(/\/+$/, "") || "/";
   const method = c.request.method;
   if (path === "/health") return json({ ok: true, service: "free", version: VERSION });
+  if (path === EXPORT_PATH) return exportDurableObjects(c);
+  if (path === "/__restore") return restore(c);
 
   if (method === "POST" && path === "/v1/device/code") return deviceCode(c);
   if (method === "POST" && path === "/v1/device/token") return deviceToken(c);

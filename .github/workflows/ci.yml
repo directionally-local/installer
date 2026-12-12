@@ -17,6 +17,9 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      # The nightly backup puller is Python (it runs under python3 -I on dl-test); the
+      # stub-server tests cover its export gate and upload path. See docs/backups.md.
+      - run: python3 -m unittest discover -s scripts -p "test_backup_pull.py" -v
       - run: npm run build
       # The published tarball must carry npm-shrinkwrap.json (prepack writes it from
       # package-lock.json, production dependencies only) so `npm install -g` pins dl's
