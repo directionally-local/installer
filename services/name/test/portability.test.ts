@@ -96,9 +96,14 @@ describe("name service portability", () => {
   it("exports only a fetch handler", async () => {
     const source = await read(service, "src/index.ts");
     assert.match(source, /export default\s*\{/);
-    for (const handler of ["scheduled", "queue", "tail", "email", "webSocketMessage", "webSocketClose"]) {
+    // ENG-574 replaced the nightly cron with the pull-based export endpoint, so the name service
+    // has no scheduled handler and no cron trigger at all. The other handler kinds are still
+    // name-service-only exports this config must never grow.
+    for (const handler of ["queue", "tail", "email", "webSocketMessage", "webSocketClose", "scheduled"]) {
       assert.doesNotMatch(source, new RegExp(`\\b${handler}\\s*[:(]`), `index.ts defines ${handler}`);
     }
+    const config = JSON.parse(await read(service, "wrangler.jsonc")) as { triggers?: unknown };
+    assert.equal(config.triggers, undefined, "the name service has no cron trigger");
   });
 
   it("keeps a portable wrangler.jsonc that celld can read", async () => {
