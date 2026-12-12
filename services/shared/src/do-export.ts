@@ -6,6 +6,9 @@
  * and are quoted before they go into a query. No BLOB columns exist in these services; if one
  * is added later, its bytes survive the round trip as a `Uint8Array` and `JSON.stringify` writes
  * it as an object of byte keys — the encrypt/decrypt and restore paths accept that shape.
+ *
+ * workerd keeps its own `_cf_METADATA` table on every Durable Object and the SQL authorizer
+ * rejects app reads on `_cf_` names, so both queries skip those tables (and `sqlite_*`).
  */
 
 import type { SqlStorage } from "cloudflare:workers";
@@ -20,7 +23,7 @@ function quote(identifier: string): string {
 /** Every table's rows, in `sqlite_master` order. Read-only. */
 export function exportTables(sql: SqlStorage): TableDump {
   const tables = sql
-    .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 4) != '_cf_' ORDER BY name")
     .toArray()
     .map((row) => row.name);
   const dump: TableDump = {};
@@ -46,7 +49,7 @@ export function importTables(sql: SqlStorage, dump: TableDump, runTransaction?: 
   const body = (): void => {
     const existing = new Set(
       sql
-        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 4) != '_cf_'")
         .toArray()
         .map((row) => row.name),
     );
@@ -76,4 +79,62 @@ export function importTables(sql: SqlStorage, dump: TableDump, runTransaction?: 
   if (runTransaction) runTransaction(body);
   else body();
   return { tables, rows };
+}
+
+/** The first line of a streamed export: what it is, when it ran, and what it deliberately left out. */
+export interface ExportHeader {
+  type: "header";
+  version: 2;
+  service: "free" | "name";
+  exportedAt: string;
+  sgtDate: string;
+  counts: Record<string, number>;
+  excluded: Array<{ class: string; reason: string }>;
+  indexGaps?: string[];
+}
+
+/** One Durable Object in a streamed export. */
+export interface ExportObject {
+  type: "object";
+  kind: string;
+  name: string;
+  tables: TableDump;
+}
+
+/**
+ * Streams a whole-service export as gzipped NDJSON: the first line is the header, then one line
+ * per Durable Object `{ type: 'object', kind, name, tables }`. `kind` is
+ * `directory | account | auth | status` for `services/free` and `index | name | audit` for
+ * `services/name`. The header's `excluded` lists the classes deliberately skipped (and why).
+ *
+ * Nothing is buffered: each `pull()` writes exactly one line, so a large service streams in
+ * constant memory. The dl-test timer pulls this response, seals it with `sealBackup` and uploads.
+ */
+export function exportResponse(header: ExportHeader, objects: () => AsyncGenerator<ExportObject>): Response {
+  const iterator = objects();
+  const encoder = new TextEncoder();
+  let wroteHeader = false;
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (!wroteHeader) {
+        wroteHeader = true;
+        controller.enqueue(encoder.encode(`${JSON.stringify(header)}\n`));
+        return;
+      }
+      const next = await iterator.next();
+      if (next.done) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(encoder.encode(`${JSON.stringify(next.value)}\n`));
+    },
+    async cancel() {
+      await iterator.return?.();
+    },
+  });
+  const compressed = stream.pipeThrough(new CompressionStream("gzip"));
+  return new Response(compressed, {
+    status: 200,
+    headers: { "content-type": "application/gzip", "cache-control": "no-store" },
+  });
 }

@@ -1,5 +1,5 @@
 /**
- * The bytes of a backup file and its upload (ENG-574): JSON → gzip → AES-256-GCM → S3 PUT.
+ * The bytes of a backup file (ENG-574): JSON → gzip → AES-256-GCM → "DLBK1".
  *
  * File format, version 1 (self-describing so a restore can be written years from now):
  *
@@ -8,12 +8,10 @@
  * The plaintext under the ciphertext is gzip-compressed JSON. Compress first, then encrypt: the
  * gzip is what the size gate measures, and the ciphertext gets no bigger than the gzip.
  *
- * The encryption key (`BACKUP_ENC_KEY`, 32 bytes base64) never leaves the Worker or Sina's
- * password manager. The bucket key (`free/YYYY-MM-DD.json.gz`, `name/YYYY-MM-DD.json.gz`) holds
- * the SGT date of the run.
+ * The Worker does not upload anything: there is no S3 PUT and no AWS credential in the Worker.
+ * A dl-test timer pulls the endpoint's gzipped NDJSON export, runs `sealBackup` on it and
+ * uploads the result. The restore tool reuses `openBackup`.
  */
-
-import { sha256BytesHex, signAwsRequest } from "./sigv4.js";
 
 export const MAGIC = "DLBK1";
 export const IV_BYTES = 12;
@@ -100,105 +98,4 @@ export function checkBackupSize(input: { unit: string; count: number; lastGoodCo
     return { ok: false, reason: `compressed to ${input.compressedBytes} bytes, under 20 KB` };
   }
   return { ok: true };
-}
-
-// ─── S3 ──────────────────────────────────────────────────────────────────────
-
-export interface ObjectStore {
-  bucket: string;
-  region: string;
-  accessKeyId: string;
-  secretAccessKey: string;
-}
-
-export interface BackupSecrets {
-  encKey: string;
-  store: ObjectStore;
-}
-
-/**
- * Reads the backup secrets from the Worker env. Returns the names of the ones that are missing
- * instead of throwing, so the cron can say which secret to set.
- */
-export function readBackupSecrets(env: Record<string, unknown>): { ok: true; value: BackupSecrets } | { ok: false; missing: string[] } {
-  const text = (name: string): string | undefined => {
-    const value = env[name];
-    return typeof value === "string" && value.trim() ? value.trim() : undefined;
-  };
-  const encKey = text("BACKUP_ENC_KEY");
-  const accessKeyId = text("BACKUP_S3_ACCESS_KEY_ID");
-  const secretAccessKey = text("BACKUP_S3_SECRET_ACCESS_KEY");
-  const missing: string[] = [];
-  if (!encKey) missing.push("BACKUP_ENC_KEY");
-  if (!accessKeyId) missing.push("BACKUP_S3_ACCESS_KEY_ID");
-  if (!secretAccessKey) missing.push("BACKUP_S3_SECRET_ACCESS_KEY");
-  if (missing.length > 0) return { ok: false, missing };
-  return {
-    ok: true,
-    value: {
-      encKey: encKey!,
-      store: {
-        bucket: text("BACKUP_S3_BUCKET") ?? "dl-user-data-backup",
-        region: "us-east-1",
-        accessKeyId: accessKeyId!,
-        secretAccessKey: secretAccessKey!,
-      },
-    },
-  };
-}
-
-function encodeKey(key: string): string {
-  return key
-    .split("/")
-    .map((segment) => encodeURIComponent(segment).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`))
-    .join("/");
-}
-
-/** Virtual-hosted-style S3 URL for a key (path-style off, as the ticket asks). */
-export function objectUrl(store: Pick<ObjectStore, "bucket" | "region">, key: string): string {
-  return `https://${store.bucket}.s3.${store.region}.amazonaws.com/${encodeKey(key)}`;
-}
-
-/** Signs and PUTs the encrypted file. Returns the HTTP status and URL; never throws on a non-2xx. */
-export async function putBackupObject(input: {
-  store: ObjectStore;
-  key: string;
-  body: Uint8Array<ArrayBuffer>;
-  fetcher: (input: string, init?: RequestInit) => Promise<Response>;
-  now?: Date;
-}): Promise<{ ok: boolean; status: number; url: string }> {
-  const url = objectUrl(input.store, input.key);
-  const payloadHash = await sha256BytesHex(input.body);
-  const signed = await signAwsRequest({
-    accessKeyId: input.store.accessKeyId,
-    secretAccessKey: input.store.secretAccessKey,
-    region: input.store.region,
-    service: "s3",
-    method: "PUT",
-    url,
-    headers: { "content-type": "application/octet-stream" },
-    payloadHash,
-    ...(input.now ? { now: input.now } : {}),
-  });
-  const response = await input.fetcher(url, { method: "PUT", headers: signed.headers, body: input.body });
-  return { ok: response.ok, status: response.status, url };
-}
-
-/** `SLACK_ALERT_WEBHOOK_URL`, when set. Read separately so a missing backup secret still alerts. */
-export function readAlertWebhook(env: Record<string, unknown>): string | undefined {
-  const value = env.SLACK_ALERT_WEBHOOK_URL;
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-/** One line to `SLACK_ALERT_WEBHOOK_URL`. Never throws, never includes user data or keys. */
-export async function postBackupAlert(webhookUrl: string | undefined, line: string, fetcher: (input: string, init?: RequestInit) => Promise<Response>): Promise<void> {
-  if (!webhookUrl) {
-    console.error(line);
-    return;
-  }
-  try {
-    await fetcher(webhookUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: line }) });
-  } catch {
-    console.error(line);
-  }
 }
