@@ -17,7 +17,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, i
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
-import { accountView, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
@@ -165,7 +165,7 @@ import {
   TIPS_AFTER_MS,
   TIPS_WINDOW_MS,
 } from "./user-email-send.js";
-import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
@@ -1787,7 +1787,7 @@ export async function userEmail(
   kind: UserEmailKind,
   githubId: number,
   period: string,
-  values: { planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues } = {},
+  values: { planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues; cancelWhy?: CancelWhyValues } = {},
 ): Promise<"sent" | "failed" | "skipped"> {
   const routes = userEmailRoutesVia(c, config);
   if (!userEmailsOn(config, userEmailRoute(routes, kind).transport)) return "skipped";
@@ -1805,6 +1805,7 @@ export async function userEmail(
     ...(values.planCap ? { planCap: values.planCap } : {}),
     ...(values.planWelcome ? { planWelcome: values.planWelcome } : {}),
     ...(values.trial ? { trial: values.trial } : {}),
+    ...(values.cancelWhy ? { cancelWhy: values.cancelWhy } : {}),
   });
   logUserEmails(kind, [outcome]);
   return outcome;
@@ -7144,6 +7145,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (rest === "teams" || rest.startsWith("teams/")) return adminTeams(c, rest === "teams" ? "" : rest.slice("teams/".length), method, actor, config);
   // dl.new's paid plans: unclaimed payments, refunds (paid-web.ts).
   if (rest.startsWith("paid/")) return paidAdmin(c, rest.slice("paid/".length), method);
+  // The cancellation follow-up's backfill (paid-web.ts): POST /admin/cancel-emails.
+  if (rest === "cancel-emails") return adminCancelEmails(c, method, config);
   // End-to-end tests only (E2E_ALLOWLIST): a sign-in code without the inbox, and a plan without the card.
   if (rest === "e2e/login-code" || rest === "e2e/plan") return adminE2E(c, rest.slice("e2e/".length), method, config, now);
   // Personal in-tool notices with a claim page (personal-notice.ts, ENG-97).

@@ -233,9 +233,10 @@ export interface PersonRow {
 /**
  * User emails exempt from the one-a-day rule: answers people wait for, and what their plan or
  * trial does next. tips_d0 too: the day-0 welcome (or paid welcome) goes the same day, and the
- * tips email comes an hour in whatever went before it.
+ * tips email comes an hour in whatever went before it. cancel_why: someone who got plan_80 that
+ * morning must still get the founder's follow-up on the day they cancel.
  */
-const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "plan_cap", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "tips_d0", "nudge_30"];
+const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "plan_cap", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "tips_d0", "nudge_30", "cancel_why"];
 
 export interface RequestRecord {
   githubId: number;
@@ -2404,6 +2405,24 @@ export class DirectoryObject extends DurableObject {
       input.kind,
       input.period,
     );
+  }
+
+  /**
+   * What the cancellation backfill (paid-web.ts) needs to explain a skip before it asks for the
+   * email: whether the account exists and whether it could receive one at all. undefined when
+   * there is no such person.
+   */
+  async personEmailFacts(githubId: number): Promise<{ status: string; hasEmail: boolean; stopped: boolean; admittedVia: string } | undefined> {
+    const row = this.ctx.storage.sql
+      .exec<{ email: string | null; email_stop: number; status: string; admitted_via: string }>("SELECT email, email_stop, status, admitted_via FROM people WHERE github_id = ?", githubId)
+      .toArray()[0];
+    if (!row) return undefined;
+    return { status: row.status, hasEmail: row.email !== null, stopped: row.email_stop === 1, admittedVia: row.admitted_via };
+  }
+
+  /** Whether this kind and period already has a claim (pending or sent): the backfill's dedupe read. */
+  async userEmailClaimed(githubId: number, kind: UserEmailKind, period: string): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND kind = ? AND period = ? AND status IN ('pending', 'sent') LIMIT 1", githubId, kind, period).toArray().length > 0;
   }
 
   /**

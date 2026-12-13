@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { ADMIN_ID, completion, createService, MODEL, NOW, startBrowserFlow, usage, type Service } from "./harness.js";
 import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
-import { emailCampaign, FOOTER, renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS } from "../src/user-emails.js";
+import { cancelPlanLine, emailCampaign, FOOTER, renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS } from "../src/user-emails.js";
 import { planAllowanceText, planBudgetLines, planDescription } from "../src/plan-prices.js";
 import { PLAN_DEFAULTS, planLimits } from "../src/plans.js";
 import { adminCookie } from "./admin-web.js";
@@ -87,6 +87,7 @@ describe("emails to users: the copy", () => {
         planReset: { tokens: "~62M", plan: "dl.new Starter", models: "- DeepSeek V4.1 Flash", cachedpct: "2%", sessions: "3", failovers: "0" },
         trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" },
         tips: { planline: "your free plan has 10M tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week." },
+        cancelWhy: { planline: "your starter plan ($7/month)" },
       });
       assert.match(rendered.body, /\n\ndon't want these\? https:\/\/free\.directionallylocal\.com\/email\/stop\?u=1&t=x\n$/);
       assert.doesNotMatch(rendered.body, /\{\w+\}/, `${kind} has a placeholder left`);
@@ -97,6 +98,19 @@ describe("emails to users: the copy", () => {
   it("keeps the source file free of em and en dashes", async () => {
     const source = await readFile(new URL("../src/user-emails.ts", import.meta.url), "utf8");
     assert.doesNotMatch(source, /[—–]/);
+  });
+
+  it("names a cancelled plan as dl.new/pricing labels it, and never guesses an unknown price", () => {
+    assert.equal(cancelPlanLine("starter"), "your starter plan ($7/month)");
+    assert.equal(cancelPlanLine("plus"), "your plus plan ($20/month)");
+    assert.equal(cancelPlanLine("max"), "your max plan ($60/month)");
+    // dl.new/pricing calls the Ultra Fast cards Plus, Max and Pro; PLANS' own names carry prices.
+    assert.equal(cancelPlanLine("fast60"), "your ultra fast plus plan ($60/month)");
+    assert.equal(cancelPlanLine("fast129"), "your ultra fast max plan ($129/month)");
+    assert.equal(cancelPlanLine("fast500"), "your ultra fast pro plan ($500/month)");
+    // An unknown price is never a number: it says "your dl.new plan".
+    assert.equal(cancelPlanLine(undefined), "your dl.new plan");
+    assert.doesNotMatch(cancelPlanLine(undefined), /\d/);
   });
 
   it("writes each plan's allowances the way dl.new/pricing does, never a per-model weekly limit (ENG-281, ENG-315)", () => {

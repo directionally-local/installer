@@ -8,6 +8,7 @@
  * uses (Durable Object stubs, rate limits, the signing key) are app.ts's own.
  */
 
+import type { FreeConfig } from "./config.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubSignInFromCode } from "../../shared/src/github.js";
 import { signJwt, verifyJwt } from "../../shared/src/jwt.js";
 import { randomToken } from "../../shared/src/auth.js";
@@ -66,6 +67,7 @@ import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, checkoutPromo, createPlanCheckout, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import type { FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
+import { cancelPlanLine } from "./user-emails.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign } from "./web-signup.js";
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
 import { DAY_MS, weekEnd, weekStart, WEEK_MS } from "./week.js";
@@ -2112,6 +2114,116 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
   return apiError(404, "not_found", `${method} /admin/paid/${rest} isn't a route.`);
 }
 
+/** A Stripe time (Unix seconds) as Unix ms; undefined for null, absent or not a number. */
+function stripeTimeMs(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value * 1000 : undefined;
+}
+
+/**
+ * POST /admin/cancel-emails {sinceDays?: 1, dryRun?: true, excludeCustomerIds?: ["cus_..."]}:
+ * the cancellation follow-up (cancel_why) for the cancellations the webhook missed. For every
+ * subscription set to cancel or ended since sinceDays it maps the customer to an account and
+ * takes the same send path as the webhook, so the claim and dedupe (one per subscription id)
+ * are shared and nobody gets it twice. Skipped: an excluded customer, an unknown or inactive
+ * account, no email, a stop, an admin, an account with a renewing subscription now (a
+ * cancellation that was undone, or a new plan after it), and one already emailed. Sends
+ * nothing on a dry run, which is the default. Counts only: the response and the log never
+ * carry an account id, an address or a name.
+ */
+export async function adminCancelEmails(c: Ctx, method: string, config: FreeConfig): Promise<Response> {
+  if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/cancel-emails only.");
+  if (!billingOn(c)) return billingUnavailable();
+  const body = ((await readJson(c)) ?? {}) as Record<string, unknown>;
+  if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return apiError(400, "invalid_request", "dryRun must be true or false.");
+  const sinceDays = typeof body.sinceDays === "number" && Number.isFinite(body.sinceDays) && body.sinceDays >= 0 ? Math.min(body.sinceDays, 30) : 1;
+  const dryRun = body.dryRun !== false;
+  const excluded = new Set(Array.isArray(body.excludeCustomerIds) ? body.excludeCustomerIds.filter((id): id is string => typeof id === "string") : []);
+  const since = c.now() - sinceDays * DAY_MS;
+  const key = c.config.stripe.secretKey!;
+  const prices = c.config.stripe.prices ?? {};
+  const dir = directory(c);
+  const skipped = { excluded: 0, noAccount: 0, notActive: 0, noEmail: 0, stopped: 0, admin: 0, renewed: 0, alreadySent: 0 };
+  let considered = 0;
+  let sent = 0;
+  let wouldSend = 0;
+  let failed = 0;
+  try {
+    let startingAfter: string | undefined;
+    for (let page = 0; page < 50; page++) {
+      const query: Record<string, unknown> = { status: "all", limit: 100 };
+      if (startingAfter) query.starting_after = startingAfter;
+      const listing = await stripeRequest(c.fetch, key, "GET", "/v1/subscriptions", query);
+      const data = Array.isArray(listing.data) ? (listing.data as Record<string, any>[]) : [];
+      for (const subscription of data) {
+        const id = idOf(subscription);
+        const canceled = subscription.status === "canceled" || subscription.cancel_at_period_end === true || typeof subscription.cancel_at === "number";
+        // When Stripe says it was cancelled: the event that dated the cancel, not a period end.
+        const canceledAt = stripeTimeMs(subscription.canceled_at) ?? stripeTimeMs(subscription.ended_at);
+        if (id === undefined || !canceled || canceledAt === undefined || canceledAt < since) continue;
+        considered += 1;
+        const customerId = idOf(subscription.customer);
+        if (customerId === undefined) {
+          skipped.noAccount += 1;
+          continue;
+        }
+        if (excluded.has(customerId)) {
+          skipped.excluded += 1;
+          continue;
+        }
+        const owner = await dir.customerOwner(customerId);
+        if (owner === undefined) {
+          skipped.noAccount += 1;
+          continue;
+        }
+        const facts = await dir.personEmailFacts(owner);
+        if (!facts || facts.status !== "active") {
+          skipped.notActive += 1;
+          continue;
+        }
+        if (!facts.hasEmail) {
+          skipped.noEmail += 1;
+          continue;
+        }
+        if (facts.stopped) {
+          skipped.stopped += 1;
+          continue;
+        }
+        if (facts.admittedVia === "admin" || config.adminGithubIds.has(owner)) {
+          skipped.admin += 1;
+          continue;
+        }
+        // A renewal now running: the cancellation was undone, or a new plan replaced it.
+        const billing = await account(c, owner).billing();
+        if (billing.proState === "active" && !billing.cancelAtPeriodEnd) {
+          skipped.renewed += 1;
+          continue;
+        }
+        if (await dir.userEmailClaimed(owner, "cancel_why", id)) {
+          skipped.alreadySent += 1;
+          continue;
+        }
+        if (dryRun) {
+          wouldSend += 1;
+          continue;
+        }
+        const tier = planOfPrice(prices, subscriptionPrice(subscription));
+        const outcome = await userEmail(c, config, "cancel_why", owner, id, { cancelWhy: { planline: cancelPlanLine(tier) } });
+        if (outcome === "sent") sent += 1;
+        else if (outcome === "failed") failed += 1;
+        else skipped.alreadySent += 1;
+      }
+      const last = data[data.length - 1];
+      if (listing.has_more !== true || typeof last?.id !== "string" || last.id === startingAfter) break;
+      startingAfter = last.id;
+    }
+  } catch (error) {
+    if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe didn't answer: ${error.message}`);
+    throw error;
+  }
+  console.log(`cancel emails backfill (${dryRun ? "dry run" : "live"}): ${considered} considered, ${sent} sent, ${failed} failed, ${wouldSend} would send`);
+  return json({ sinceDays, dryRun, considered, sent, wouldSend, failed, skipped });
+}
+
 /** POST /admin/paid/refund {accountId | sessionId, force?}: the first payment back in full, and the subscription cancelled now. */
 async function adminRefund(c: Ctx): Promise<Response> {
   if (!billingOn(c)) return billingUnavailable();
@@ -2241,6 +2353,26 @@ async function sendClaimEmail(c: Ctx, row: PaidCheckoutRow): Promise<void> {
   ].join("\n");
   const sent = await sendPlainEmail(transport, c.config, { to: row.email, subject: "Finish setting up dl.new", text, idempotencyKey: `claim-${row.session_id}` });
   if (!sent.ok) console.error("paid: claim email failed", sent.code ?? "error");
+}
+
+/**
+ * The founder's follow-up after a cancellation (cancel_why, user-emails.ts): one email per
+ * subscription, keyed on its id, so a redelivered event never sends twice and a cancellation
+ * that is undone and set again never sends a second one. `subscription.cancel_at_period_end`
+ * true or a `cancel_at` time is a subscription set to cancel at its period end; a deleted
+ * event is one that has ended. Never throws: a failed email can't fail Stripe's webhook, and
+ * only counts are logged, never an address.
+ */
+async function sendCancelEmail(c: Ctx, owner: number, subscription: Record<string, any>, tier: PlanId | undefined, type: string): Promise<void> {
+  if (typeof subscription.id !== "string") return;
+  const canceling = type === "customer.subscription.deleted" || subscription.cancel_at_period_end === true || typeof subscription.cancel_at === "number";
+  if (!canceling) return;
+  try {
+    const { config } = await runtime(c);
+    await userEmail(c, config, "cancel_why", owner, subscription.id, { cancelWhy: { planline: cancelPlanLine(tier) } });
+  } catch {
+    console.error("user emails (cancel_why): could not send");
+  }
 }
 
 /**
@@ -2392,6 +2524,10 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       }
       // A card trial over in Stripe (its plan started, or it was canceled) closes here (trials.ts).
       if (applied) await trialFromSubscription(c, owner, object, event.type === "customer.subscription.deleted");
+      // The founder's follow-up after a cancellation (cancel_why): on the event that sets the
+      // subscription to cancel at its period end, or ends it. Never on the update that undoes a
+      // cancellation, and never twice (the claim is keyed on the subscription id).
+      if (applied) await sendCancelEmail(c, owner, object, tier, event.type);
       return applied ? `plan_${state}` : "stale";
     }
   }

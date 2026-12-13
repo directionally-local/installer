@@ -1,6 +1,6 @@
 import { base64urlDecode, base64urlEncode } from "../../shared/src/auth.js";
 import type { FreeConfig } from "./config.js";
-import { renderUserEmail, resetsText, trackEmailLinks, type PlanCapValues, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type TipsEmailValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, trackEmailLinks, type CancelWhyValues, type PlanCapValues, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type TipsEmailValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { classOfKind, emailBudgetOf, type EmailBudget, type EmailClass } from "./email-budget.js";
 import { DAY_MS, weekEnd, weekStart } from "./week.js";
 
@@ -40,6 +40,8 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
  *   nudge_30     experiment A1: every 10-minute tick, dl.new accounts 30 to 40 minutes old with
  *                no first request, treatment arm only (app.ts scheduledNudge); not held by the
  *                one-a-day rule
+ *   cancel_why   dl.new: right after a subscription is set to cancel at its period end, or ends
+ *                (paid-web.ts); once per subscription, and not held by the one-a-day rule
  *
  * Only to people with an email who haven't pressed stop, never to admins (unless
  * USER_EMAILS_TO_ADMINS, for testing), at most one a day per person, each kind once per person
@@ -78,6 +80,8 @@ export const USER_EMAIL_SENDERS: Partial<Record<UserEmailKind, { from: string; r
   welcome_paid: SINA_SENDER,
   welcome_free: SINA_SENDER,
   nudge_30: SINA_SENDER,
+  // The founder follow-up after a cancellation: replies go to sina's inbox.
+  cancel_why: SINA_SENDER,
 };
 
 /** The sender for one kind: its own override, else the service's (config.emailFrom/emailReplyTo). */
@@ -352,6 +356,8 @@ export async function deliverUserEmail(input: {
   trial?: TrialEmailValues;
   /** tips_d0's values (its plan line, app.ts scheduledTips). */
   tips?: TipsEmailValues;
+  /** cancel_why's values (the cancelled plan's line, paid-web.ts). */
+  cancelWhy?: CancelWhyValues;
   /** Claim only while fewer than this many emails to users were claimed today (every kind). */
   dailyLimit?: number;
   /** Refuse the claim when the person has made a first request (experiment A1's nudge). */
@@ -380,7 +386,7 @@ export async function deliverUserEmail(input: {
   }
   if (!claim) return "skipped";
   const unsubscribeUrl = await stopUrl(input.base, input.unsubscribeKey, claim.githubId);
-  const email = renderUserEmail(claim.kind, { resets: resetsText(weekEnd(input.now)), unsubscribeUrl, proOffered: config.proOffered, ...(input.weeklyReset ? { weeklyReset: input.weeklyReset } : {}), ...(input.planWarning ? { planWarning: input.planWarning } : {}), ...(input.planCap ? { planCap: input.planCap } : {}), ...(input.planWelcome ? { planWelcome: input.planWelcome } : {}), ...(input.planReset ? { planReset: input.planReset } : {}), ...(input.trial ? { trial: input.trial } : {}), ...(input.tips ? { tips: input.tips } : {}) });
+  const email = renderUserEmail(claim.kind, { resets: resetsText(weekEnd(input.now)), unsubscribeUrl, proOffered: config.proOffered, ...(input.weeklyReset ? { weeklyReset: input.weeklyReset } : {}), ...(input.planWarning ? { planWarning: input.planWarning } : {}), ...(input.planCap ? { planCap: input.planCap } : {}), ...(input.planWelcome ? { planWelcome: input.planWelcome } : {}), ...(input.planReset ? { planReset: input.planReset } : {}), ...(input.trial ? { trial: input.trial } : {}), ...(input.tips ? { tips: input.tips } : {}), ...(input.cancelWhy ? { cancelWhy: input.cancelWhy } : {}) });
   const sender = userEmailSender(config, claim.kind);
   const { ok } = await sendPlainEmail(transport, config, {
     to: claim.email,
