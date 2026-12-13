@@ -75,8 +75,8 @@ export function packCounted(pack: TopupPack, cachedTokenWeight: number): number 
   return countedLimit(pack.realDeepseekTokens, cachedTokenWeight);
 }
 
-/** Why a pack can't be bought: not a paid plan (or a trial), or no such pack. */
-export type PackUnavailableReason = "not_paid" | "unknown_pack";
+/** Why a pack can't be bought: not a paid plan (or a trial), no such pack, or no cap to top up. */
+export type PackUnavailableReason = "not_paid" | "unknown_pack" | "uncapped_test";
 
 /** Whether this account may buy a pack now, and which one. */
 export type PackEligibility = { available: true; pack: TopupPack } | { available: false; reason: PackUnavailableReason };
@@ -85,16 +85,20 @@ export type PackEligibility = { available: true; pack: TopupPack } | { available
  * Whether this account may buy a pack now: a paid dl.new plan (Starter, Plus, Max, every Fast
  * plan), never a free plan or a trial, and a pack config still sells. The week's ceiling is
  * separate (packsPerWeek, counted by the checkout routes): this answers only who may buy at all.
+ * ENG-514: while the Plus/Max test has this account uncapped, a DeepSeek pack has nothing to
+ * top up, so it is refused rather than sold and left unused.
  */
-export function packEligibility(input: { plan: PlanTier | undefined; trial: boolean; pack: TopupPack | undefined }): PackEligibility {
+export function packEligibility(input: { plan: PlanTier | undefined; trial: boolean; pack: TopupPack | undefined; uncapped?: boolean }): PackEligibility {
   if (!isPlan(input.plan) || input.trial) return { available: false, reason: "not_paid" };
   if (!input.pack) return { available: false, reason: "unknown_pack" };
+  if (input.uncapped === true) return { available: false, reason: "uncapped_test" };
   return { available: true, pack: input.pack };
 }
 
 /** The 403's message for a refused pack, in the house voice. */
 export function packRefusalMessage(reason: PackUnavailableReason): string {
   if (reason === "not_paid") return "The DeepSeek top-up pack is for paid plans. Pick a plan at dl.new to buy one.";
+  if (reason === "uncapped_test") return "DeepSeek has no weekly cap on your plan during this test, so there's nothing to top up.";
   return "There's no DeepSeek top-up pack with that id.";
 }
 

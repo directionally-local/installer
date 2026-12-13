@@ -4022,7 +4022,12 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   if (allowance.status === "blocked") return blockedError();
   if (allowance.status === "suspended") return apiError(403, "suspended", "This account is suspended from the free tier.");
   const state = await person.planState(c.now(), [], config);
-  const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack) });
+  // ENG-514: no pack while the test has this account uncapped — there is nothing to top up.
+  const test =
+    state.tier === "plus" || state.tier === "max"
+      ? deepseekTestState({ plan: state.tier, on: config.deepseekUncappedTest === true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0 })
+      : undefined;
+  const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack), uncapped: test?.uncapped === true });
   if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
   // ENG-471: one pack a week (Monday 00:00 UTC), counted before any Stripe session is made.
   if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(eligibility.pack)) {
@@ -5257,8 +5262,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     headers: Record<string, string>,
   ): Promise<Response> => {
     const fixable = refusal.details.reason === "budget" || refusal.details.model === DEEPSEEK_MODEL;
+    // ENG-514: while the test has this account uncapped, a DeepSeek pack tops up nothing: no
+    // offer, no plan_cap email. The refusal itself still carries.
+    const uncappedNow =
+      paidPlan && planState
+        ? deepseekTestState({ plan: paidPlan, on: gate.config.deepseekUncappedTest === true, latchGuardUsd: planState.deepseekTestLatchGuardUsd ?? 0, spendUsd: planState.deepseekTestSpendUsd ?? 0 })?.uncapped === true
+        : false;
     const pack =
-      paidPlan && planState && planState.trial?.active !== true && gate.config.stripe.secretKey !== undefined && gate.config.topupPacks.length > 0 && fixable
+      !uncappedNow && paidPlan && planState && planState.trial?.active !== true && gate.config.stripe.secretKey !== undefined && gate.config.topupPacks.length > 0 && fixable
         ? gate.config.topupPacks.reduce((best, next) => (next.realDeepseekTokens > best.realDeepseekTokens ? next : best))
         : undefined;
     if (!pack || !paidPlan || !planState) return apiError(refusal.status, refusal.code, refusal.message, refusal.details, headers);

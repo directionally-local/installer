@@ -1,9 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { MODEL, completion, createService, luminalUsage, type Service } from "./harness.js";
+import { buy, DL, emailSignIn, FakeStripe, PAID_VARS } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
+import { parseAccountId } from "../src/accounts.js";
 import { countedLimit } from "../src/plans.js";
 import { deepseekTestState } from "../src/deepseek-test.js";
+import { WEEK_MS, weekStart } from "../src/week.js";
 
 /**
  * ENG-514: the 4-week Plus/Max no-weekly-DeepSeek-cap test. Dark behind DEEPSEEK_UNCAPPED_TEST
@@ -229,4 +232,76 @@ describe("ENG-514: the setting on admits experimental DeepSeek", () => {
     assert.equal(service.calls.liquid.length, 0);
     assert.equal(service.calls.luminal.length, 1);
   });
+});
+
+// ─── ENG-514: the effective state on /usage and /account, and no pack while uncapped ───────────
+
+/** A dl.new web account (the /web/* routes' caller) that bought `tier` through Checkout. */
+async function webPaid(vars: Record<string, string>, tier: "starter" | "plus" | "max") {
+  const service = await createService({ ...PAID_VARS, ...KEYS, ...vars }, { userEmail: true, email: true });
+  const stripe = new FakeStripe(service);
+  const session = await buy(service, stripe, tier, "alice@example.com");
+  const signedIn = await emailSignIn(service, "alice@example.com", session.id);
+  assert.ok(parseAccountId(signedIn.account.accountId) !== undefined, JSON.stringify(signedIn.account));
+  return { service, token: signedIn.token };
+}
+
+const view = async (service: Service, route: string, token: string): Promise<Record<string, any>> => {
+  const response = await service.request("GET", route, { token, headers: DL });
+  assert.equal(response.status, 200, await response.clone().text());
+  return (await response.json()) as Record<string, any>;
+};
+
+describe("ENG-514: the effective state while uncapped", () => {
+  it("the account view drops DeepSeek's bar and packs and says uncapped; Starter keeps both", async () => {
+    const { service, token } = await webPaid({ DEEPSEEK_UNCAPPED_TEST: "true" }, "plus");
+    const account = await view(service, "/web/account", token);
+    assert.deepEqual(account.deepseekCapState, {
+      state: "uncapped",
+      plan: "plus",
+      guardUsd: 9,
+      resetsAt: new Date(weekStart(service.clock.now) + WEEK_MS).toISOString(),
+    });
+    assert.equal((account.limits ?? []).some((bar: any) => bar.model === MODEL), false, "no DeepSeek bar while uncapped");
+    assert.deepEqual(account.topupPacks, [], "no pack on sale while uncapped");
+
+    // The setting off: the bar and the pack are back, and no state is claimed.
+    {
+      const off = await webPaid({}, "plus");
+      const plain = await view(off.service, "/web/account", off.token);
+      assert.equal(plain.deepseekCapState, null);
+      assert.equal((plain.limits ?? []).some((bar: any) => bar.model === MODEL), true);
+      assert.equal(plain.topupPacks.length, 1);
+    }
+    // Starter is not eligible for the test, whatever the setting.
+    {
+      const starter = await webPaid({ DEEPSEEK_UNCAPPED_TEST: "true" }, "starter");
+      const small = await view(starter.service, "/web/account", starter.token);
+      assert.equal(small.deepseekCapState, null);
+      assert.equal((small.limits ?? []).some((bar: any) => bar.model === MODEL), true);
+      assert.equal(small.topupPacks.length, 1);
+    }
+  });
+
+  it("the usage page's current week has no DeepSeek limit while uncapped, and the state", async () => {
+    const { service, token } = await webPaid({ DEEPSEEK_UNCAPPED_TEST: "true" }, "max");
+    const usage = await view(service, "/web/usage", token);
+    assert.deepEqual(usage.deepseekCapState, {
+      state: "uncapped",
+      plan: "max",
+      guardUsd: 28,
+      resetsAt: new Date(weekStart(service.clock.now) + WEEK_MS).toISOString(),
+    });
+    assert.equal(usage.models.find((model: any) => model.model === MODEL).limit, null, "the DeepSeek row carries no limit");
+  });
+
+  it("refuses a DeepSeek pack while uncapped: 403 pack_not_available, reason uncapped_test", async () => {
+    const { service, token } = await webPaid({ DEEPSEEK_UNCAPPED_TEST: "true" }, "plus");
+    const response = await service.request("POST", "/web/topup/checkout", { token, body: { pack: "ds-1b" }, headers: DL });
+    assert.equal(response.status, 403, await response.clone().text());
+    const error = await errorOf(response);
+    assert.equal(error.code, "pack_not_available");
+    assert.equal(error.reason, "uncapped_test");
+  });
+
 });
