@@ -22,7 +22,9 @@ import { STOP_LOSS_HEADROOM_USD, STOP_LOSS_HEARTBEAT_STALE_MS, STOP_LOSS_RESERVA
 
 export interface StopLossEnv {
   GROWTH_WEBHOOK_URL?: string;
+  /** The #product-eng webhook; when unset, the routing-safety webhook (also #product-eng). */
   PRODUCT_ENG_WEBHOOK_URL?: string;
+  SLACK_ALERT_WEBHOOK_URL?: string;
 }
 
 export type StopLossReason = "cap" | "rollback" | "ended";
@@ -305,7 +307,9 @@ export class StopLossObject extends DurableObject<StopLossEnv> {
 
   /** Posts one line to each configured webhook, giving up after 3 s; never throws. */
   async #notify(text: string): Promise<void> {
-    for (const url of [this.env.GROWTH_WEBHOOK_URL, this.env.PRODUCT_ENG_WEBHOOK_URL]) {
+    // #product-eng: its own secret when set, else the routing-safety webhook, which posts there.
+    const productEng = this.env.PRODUCT_ENG_WEBHOOK_URL ?? this.env.SLACK_ALERT_WEBHOOK_URL;
+    for (const url of [this.env.GROWTH_WEBHOOK_URL, productEng]) {
       if (typeof url !== "string" || url === "") continue;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3000);

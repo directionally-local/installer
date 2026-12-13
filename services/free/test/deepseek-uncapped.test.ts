@@ -5,7 +5,7 @@ import { buy, DL, emailSignIn, FakeStripe, PAID_VARS } from "./paid-fixtures.js"
 import { readFreeConfig } from "../src/config.js";
 import { parseAccountId } from "../src/accounts.js";
 import { countedLimit } from "../src/plans.js";
-import { deepseekTestState } from "../src/deepseek-test.js";
+import { deepseekTestEffective, deepseekTestState } from "../src/deepseek-test.js";
 import { WEEK_MS, weekStart } from "../src/week.js";
 
 /**
@@ -239,6 +239,8 @@ describe("ENG-514: the setting on admits experimental DeepSeek", () => {
 /** A dl.new web account (the /web/* routes' caller) that bought `tier` through Checkout. */
 async function webPaid(vars: Record<string, string>, tier: "starter" | "plus" | "max") {
   const service = await createService({ ...PAID_VARS, ...KEYS, ...vars }, { userEmail: true, email: true });
+  // ENG-514 slice 2: uncapped admission needs the explicit Monday activation.
+  if (vars.DEEPSEEK_UNCAPPED_TEST === "true") await service.activateStopLoss();
   const stripe = new FakeStripe(service);
   const session = await buy(service, stripe, tier, "alice@example.com");
   const signedIn = await emailSignIn(service, "alice@example.com", session.id);
@@ -260,6 +262,9 @@ describe("ENG-514: the effective state while uncapped", () => {
       state: "uncapped",
       plan: "plus",
       guardUsd: 9,
+      guardLatched: false,
+      reason: null,
+      testEndsAt: new Date(weekStart(service.clock.now) + 4 * 7 * 86_400_000).toISOString(),
       resetsAt: new Date(weekStart(service.clock.now) + WEEK_MS).toISOString(),
     });
     assert.equal((account.limits ?? []).some((bar: any) => bar.model === MODEL), false, "no DeepSeek bar while uncapped");
@@ -290,6 +295,9 @@ describe("ENG-514: the effective state while uncapped", () => {
       state: "uncapped",
       plan: "max",
       guardUsd: 28,
+      guardLatched: false,
+      reason: null,
+      testEndsAt: new Date(weekStart(service.clock.now) + 4 * 7 * 86_400_000).toISOString(),
       resetsAt: new Date(weekStart(service.clock.now) + WEEK_MS).toISOString(),
     });
     assert.equal(usage.models.find((model: any) => model.model === MODEL).limit, null, "the DeepSeek row carries no limit");
@@ -304,4 +312,72 @@ describe("ENG-514: the effective state while uncapped", () => {
     assert.equal(error.reason, "uncapped_test");
   });
 
+});
+
+describe("ENG-514: the effective state needs the coordinator", () => {
+  const NOW = Date.UTC(2026, 11, 2, 12);
+  const base = { plan: "plus" as const, on: true, latchGuardUsd: 0, spendUsd: 0, now: NOW };
+
+  it("reads capped until the coordinator is activated", () => {
+    const inactive = deepseekTestEffective(base);
+    assert.equal(inactive?.uncapped, false);
+    assert.equal(inactive?.reason, "inactive");
+  });
+
+  it("reads uncapped inside the activated window, capped when tripped or ended", () => {
+    const coordinator = { activatedAt: NOW - 1_000, endsAt: NOW + 1_000, tripped: false, tripReason: null };
+    const live = deepseekTestEffective({ ...base, coordinator });
+    assert.equal(live?.uncapped, true);
+    assert.equal(live?.reason, null);
+    assert.equal(live?.endsAt, NOW + 1_000);
+    const tripped = deepseekTestEffective({ ...base, coordinator: { ...coordinator, tripped: true, tripReason: "cap" } });
+    assert.equal(tripped?.uncapped, false);
+    assert.equal(tripped?.reason, "stop_loss");
+    const ended = deepseekTestEffective({ ...base, now: NOW + 2_000, coordinator });
+    assert.equal(ended?.uncapped, false);
+    assert.equal(ended?.reason, "ended");
+  });
+
+  it("reads capped when the account guard is hit", () => {
+    const coordinator = { activatedAt: NOW - 1_000, endsAt: NOW + 1_000, tripped: false, tripReason: null };
+    const guarded = deepseekTestEffective({ ...base, spendUsd: 9, coordinator });
+    assert.equal(guarded?.uncapped, false);
+    assert.equal(guarded?.reason, "guard");
+  });
+
+  it("the account page reads capped until activation, with the bar and packs back", async () => {
+    const service = await createService({ ...PAID_VARS, ...KEYS, DEEPSEEK_UNCAPPED_TEST: "true" }, { userEmail: true, email: true });
+    const stripe = new FakeStripe(service);
+    const session = await buy(service, stripe, "plus", "alice@example.com");
+    const signedIn = await emailSignIn(service, "alice@example.com", session.id);
+    const account = await view(service, "/web/account", signedIn.token);
+    assert.equal(account.deepseekCapState.state, "capped");
+    assert.equal(account.deepseekCapState.reason, "inactive");
+    assert.equal((account.limits ?? []).some((bar: any) => bar.model === MODEL), true, "the bar is back while capped");
+    assert.equal(account.topupPacks.length, 1);
+  });
+});
+
+describe("ENG-514: /v1/usage exposes the state and drops the DeepSeek bar", () => {
+  it("is uncapped with a null DeepSeek limit when activated", async () => {
+    const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true" });
+    await subscribe(service, "plus");
+    const usage = await view(service, "/v1/usage", token);
+    assert.equal(usage.deepseekCapState.state, "uncapped");
+    assert.equal(usage.deepseekCapState.guardLatched, false);
+    const row = usage.models.find((model: any) => model.model === MODEL);
+    assert.equal(row.realLimit, null);
+    assert.equal(row.countedLimit, null);
+  });
+});
+
+describe("ENG-514: the coordinator is never asked with the flag off", () => {
+  it("leaves the STOPLOSS namespace untouched on account, usage, /v1/usage and pack checkout", async () => {
+    const { service, token } = await webPaid({}, "plus");
+    await view(service, "/web/account", token);
+    await view(service, "/web/usage", token);
+    await service.request("GET", "/v1/usage", { token, headers: DL });
+    await service.request("POST", "/web/topup/checkout", { token, body: { pack: "ds-1b" }, headers: DL });
+    assert.equal(service.namespaces.STOPLOSS!.instances.size, 0, "the flag off never calls the coordinator");
+  });
 });

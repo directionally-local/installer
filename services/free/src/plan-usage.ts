@@ -8,6 +8,8 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
+import { DEEPSEEK_MODEL } from "./models.js";
+import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
 import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanExtra, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
@@ -96,6 +98,8 @@ export function planUsageView(input: {
   bonus: { granted: boolean; fullyClaimed: boolean };
   /** The DeepSeek top-up packs still spendable (ENG-366), from AccountObject.packsActive. */
   packs?: ReadonlyArray<{ tokens: number; used: number; left: number; expiresAt: number }>;
+  /** ENG-514: the effective uncapped state, when the test applies to this account. */
+  deepseekTest?: DeepseekTestEffective;
   now: number;
 }) {
   const { state, meters, config, now } = input;
@@ -109,15 +113,17 @@ export function planUsageView(input: {
     const cached = row?.cached ?? 0;
     const prompt = row?.prompt ?? 0;
     const output = row?.output ?? 0;
+    // ENG-514: while the test serves this account uncapped, DeepSeek has no bar (there is no cap).
+    const noCap = input.deepseekTest?.uncapped === true && model === DEEPSEEK_MODEL;
     return {
       model,
       name,
-      realLimit: limit?.realTokens ?? null,
-      countedLimit: limit?.countedTokens ?? null,
+      realLimit: noCap ? null : (limit?.realTokens ?? null),
+      countedLimit: noCap ? null : (limit?.countedTokens ?? null),
       countedUsed: counted,
       /** The bar: counted used as real tokens at the plan mix ("19.6M of ~62M"). */
-      usedAtPlanMix: limit && limit.countedTokens > 0 ? Math.round((counted / limit.countedTokens) * limit.realTokens) : null,
-      usedShare: limit && limit.countedTokens > 0 ? Math.min(1, counted / limit.countedTokens) : null,
+      usedAtPlanMix: noCap ? null : limit && limit.countedTokens > 0 ? Math.round((counted / limit.countedTokens) * limit.realTokens) : null,
+      usedShare: noCap ? null : limit && limit.countedTokens > 0 ? Math.min(1, counted / limit.countedTokens) : null,
       realTokens: prompt + output,
       cachedInput: cached,
       freshInput: prompt - cached,
@@ -187,6 +193,8 @@ export function planUsageView(input: {
     })),
     /** This week's pro-rata upgrade extra (ENG-416), or null: the bigger plan's share unlocked. */
     planExtra: planExtraView(state.extra),
+    /** ENG-514: the effective uncapped state while the test applies, else null. */
+    deepseekCapState: deepseekCapStateView(input.deepseekTest, now),
     bonus,
   };
 }
@@ -207,7 +215,7 @@ export function planExtraView(extra: PlanExtra | undefined) {
  * `/web/account` `limits[]` and `/web/usage` `models[].limit` (CONTRACT.md part A): one entry per
  * model of the plan, the bar's data. `state` is "warning" from 80%, "used_up" at the limit.
  */
-export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot; config: Config; now: number }) {
+export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot; config: Config; deepseekTest?: DeepseekTestEffective; now: number }) {
   const { state, meters, config, now } = input;
   if (state.tier === "none") return null;
   const resetsAt = new Date(weekEnd(now)).toISOString();
@@ -215,20 +223,22 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
     const row = meters.models.find((entry) => entry.model === limit.model);
     const countedUsed = Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
     const percent = limit.countedTokens > 0 ? Math.min(100, Math.floor((countedUsed / limit.countedTokens) * 100)) : 100;
+    // ENG-514: no bar while the test serves this account uncapped.
+    const noCap = input.deepseekTest?.uncapped === true && limit.model === DEEPSEEK_MODEL;
     return {
       model: limit.model,
       name: limit.name,
-      tokensPerWeek: limit.realTokens,
-      countedTokensPerWeek: limit.countedTokens,
+      tokensPerWeek: noCap ? null : limit.realTokens,
+      countedTokensPerWeek: noCap ? null : limit.countedTokens,
       countedUsed,
       /** Real tokens processed (prompt with cached, plus output). */
       realUsed: (row?.prompt ?? 0) + (row?.output ?? 0),
       /** The bar in real tokens at the plan mix: "19.6M of ~62M". */
-      usedAtPlanMix: limit.countedTokens > 0 ? Math.round((countedUsed / limit.countedTokens) * limit.realTokens) : 0,
+      usedAtPlanMix: noCap ? null : limit.countedTokens > 0 ? Math.round((countedUsed / limit.countedTokens) * limit.realTokens) : 0,
       cachingShare: row && row.prompt > 0 ? Math.round((row.cached / row.prompt) * 1000) / 1000 : null,
-      percent,
+      percent: noCap ? 0 : percent,
       resetsAt,
-      state: countedUsed >= limit.countedTokens ? ("used_up" as const) : countedUsed >= limit.countedTokens * 0.8 ? ("warning" as const) : ("ok" as const),
+      state: noCap ? ("ok" as const) : countedUsed >= limit.countedTokens ? ("used_up" as const) : countedUsed >= limit.countedTokens * 0.8 ? ("warning" as const) : ("ok" as const),
     };
   });
 }

@@ -137,7 +137,8 @@ import { PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planA
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import type { ReserveMeter } from "./account-object.js";
 import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
-import { deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
+import { deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
+import { stopLossState } from "./stop-loss-state.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
@@ -3551,7 +3552,14 @@ export async function planUsageFor(c: Ctx, githubId: number, at = c.now()) {
     directory(c).gpt6BonusStatus(githubId, bonusProjection(gate.config, gate, c.now())),
     person.packsActive(at),
   ]);
-  return planUsageView({ state, meters, config: gate.config, bonus, packs, now: at });
+  // ENG-514: the effective uncapped state (the account's guard AND the global coordinator). The
+  // coordinator is asked only when the flag is on and the plan is eligible, never on every load.
+  const testApplies = gate.config.deepseekUncappedTest === true && (state.tier === "plus" || state.tier === "max");
+  const coordinator = testApplies ? await stopLossState(c.env, c.now()) : undefined;
+  const deepseekTest = testApplies
+    ? deepseekTestEffective({ plan: state.tier, on: true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0, now: at, coordinator })
+    : undefined;
+  return planUsageView({ state, meters, config: gate.config, bonus, packs, deepseekTest, now: at });
 }
 
 /**
@@ -3566,7 +3574,7 @@ export async function planAccountFor(c: Ctx, githubId: number, now = c.now()) {
   return {
     state,
     meters,
-    limits: planLimitsView({ state, meters, config: gate.config, now }),
+    limits: planLimitsView({ state, meters, config: gate.config, deepseekTest: gate.config.deepseekUncappedTest === true && (state.tier === "plus" || state.tier === "max") ? deepseekTestEffective({ plan: state.tier, on: true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0, now, coordinator: await stopLossState(c.env, now) }) : undefined, now }),
     gpt6Bonus: bonusAccountView({ state, meters, config: gate.config, granted: bonus.granted, now }),
   };
 }
@@ -3790,7 +3798,7 @@ async function planWeek(c: Ctx, githubId: number) {
   }
   const paid = bars.limits?.find((limit) => limit.model === DEEPSEEK_MODEL);
   const plan = bars.state.tier;
-  if (paid && plan !== "none") {
+  if (paid && paid.tokensPerWeek !== null && paid.countedTokensPerWeek !== null && plan !== "none") {
     const kimi = bars.limits?.find((limit) => limit.model === PLAN_MODEL_KEYS.kimi);
     // DeepSeek, Hy4 and GLM share one weekly budget, so Hy4 or GLM use must reduce the reported
     // DeepSeek-equivalent number: the same rule as plan-limits.ts stillAvailableLine (ENG-478).
@@ -3813,7 +3821,7 @@ async function planWeek(c: Ctx, githubId: number) {
       label: PLAN_MIX_LABEL,
       resetsAt: paid.resetsAt,
       packLeftAtMix,
-      kimiLeftAtMix: kimi ? Math.max(0, kimi.tokensPerWeek - kimi.usedAtPlanMix) : null,
+      kimiLeftAtMix: kimi && kimi.tokensPerWeek !== null && kimi.usedAtPlanMix !== null ? Math.max(0, kimi.tokensPerWeek - kimi.usedAtPlanMix) : null,
     };
   }
   // A paused Free plan (state off) refuses requests, so it has no week to report: printing the
@@ -4024,8 +4032,8 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   const state = await person.planState(c.now(), [], config);
   // ENG-514: no pack while the test has this account uncapped — there is nothing to top up.
   const test =
-    state.tier === "plus" || state.tier === "max"
-      ? deepseekTestState({ plan: state.tier, on: config.deepseekUncappedTest === true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0 })
+    config.deepseekUncappedTest === true && (state.tier === "plus" || state.tier === "max")
+      ? deepseekTestEffective({ plan: state.tier, on: true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0, now: c.now(), coordinator: await stopLossState(c.env, c.now()) })
       : undefined;
   const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack), uncapped: test?.uncapped === true });
   if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
@@ -5264,9 +5272,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const fixable = refusal.details.reason === "budget" || refusal.details.model === DEEPSEEK_MODEL;
     // ENG-514: while the test has this account uncapped, a DeepSeek pack tops up nothing: no
     // offer, no plan_cap email. The refusal itself still carries.
+    const testAppliesNow = gate.config.deepseekUncappedTest === true && (paidPlan === "plus" || paidPlan === "max");
     const uncappedNow =
-      paidPlan && planState
-        ? deepseekTestState({ plan: paidPlan, on: gate.config.deepseekUncappedTest === true, latchGuardUsd: planState.deepseekTestLatchGuardUsd ?? 0, spendUsd: planState.deepseekTestSpendUsd ?? 0 })?.uncapped === true
+      paidPlan && planState && testAppliesNow
+        ? deepseekTestEffective({ plan: paidPlan, on: true, latchGuardUsd: planState.deepseekTestLatchGuardUsd ?? 0, spendUsd: planState.deepseekTestSpendUsd ?? 0, now: c.now(), coordinator: await stopLossState(c.env, c.now()) })?.uncapped === true
         : false;
     const pack =
       !uncappedNow && paidPlan && planState && planState.trial?.active !== true && gate.config.stripe.secretKey !== undefined && gate.config.topupPacks.length > 0 && fixable

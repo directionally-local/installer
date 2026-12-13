@@ -278,3 +278,40 @@ describe("ENG-514: incremental is the spend past the account's normal weekly cap
     assert.equal(rows[1]!.shadow_usd, 0);
   });
 });
+
+describe("ENG-514: an uncapped attempt with no stored shadow cap counts in full", () => {
+  it("books the whole actual cost as incremental", async () => {
+    const { service } = await world({ DEEPSEEK_UNCAPPED_TEST: "true" });
+    const account = service.account(100) as any;
+    const limits = { weeklyTokens: 50_000_000, weeklyUsd: 2 };
+    const reserved = await account.reserve({
+      pool: "deepseek",
+      promptEstimate: 1_000,
+      requestedMaxTokens: 100,
+      limits,
+      now: service.clock.now,
+      provider: "luminal",
+      model: MODEL,
+      creditPrices: attemptListPrices(modelById(MODEL)!, "luminal"),
+      stopLossId: "sl-nocap",
+      meter: { kind: "tokens", model: MODEL, limit: 1_000_000_000, cachedTokenWeight: 0.02, test: { guardUsd: 9 } },
+    });
+    assert.equal(reserved.ok, true);
+    const usage: Usage = { promptTokens: 1_200, completionTokens: 34, cachedTokens: 1_000, costUsd: undefined };
+    await account.settle({
+      reservationId: reserved.reservationId,
+      charged: 254,
+      costUsd: 0.001,
+      rawTokens: 1_234,
+      usage,
+      limits,
+      now: service.clock.now,
+      record: { githubId: 100, isAdmin: false, at: service.clock.now, model: MODEL, status: "ok", latencyMs: 5, upstream: "luminal" },
+      credit: { prices: attemptListPrices(modelById(MODEL)!, "luminal") },
+    });
+    const row = ledger(service)[0]!;
+    assert.equal(row.uncapped, 1);
+    assert.ok(Math.abs(row.incremental_usd - row.actual_usd) < 1e-12, `${row.incremental_usd} vs ${row.actual_usd}`);
+    assert.equal(row.shadow_usd, 0);
+  });
+});

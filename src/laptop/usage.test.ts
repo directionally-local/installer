@@ -303,4 +303,12 @@ describe("dl usage", () => {
     assert.equal(bad.code, 2);
     assert.match(bad.err, /Usage: dl usage/);
   });
+
+  it("renders a null DeepSeek limit as a used figure, never a bar (the uncapped test state)", () => {
+    const view = { login: "alice", plan: "Plus", models: [{ name: "DeepSeek", used: 3_200_000, limit: null, left: null }] };
+    const text = usageText(view);
+    assert.match(text, /3\.2M used this week/);
+    assert.doesNotMatch(text, / of /, "no bar while the service sends no limit (0.82.x behaves the same)");
+  });
+
 });
