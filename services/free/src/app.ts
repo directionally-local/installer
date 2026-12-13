@@ -26,7 +26,7 @@ import { ConfigError, luminalFirstByteTimeoutForPrompt, readFreeConfig, type Fre
 import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, SpendSummary, UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
-import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, poorModelAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
+import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, poorModelAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { modelsLeftDark } from "./routing-safety.js";
 import { policyOf, waitText } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
@@ -560,6 +560,13 @@ export function createHandler(options: HandlerOptions = {}): {
           await runUpstreamSafety(env, fetcher, now);
         } catch (error) {
           console.error("upstream safety: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-604: the Fireworks balance, at most one post an hour while it stays under its
+        // low-balance threshold (Hy4's second upstream and the Fast plans both draw on it).
+        try {
+          await runProviderLowBalance(env, fetcher, now);
+        } catch (error) {
+          console.error("provider low balance: run failed", error instanceof Error ? error.name : "error");
         }
         // The same 10-minute tick prunes the raw log in small steps.
         try {
@@ -3412,6 +3419,52 @@ async function runRunway(env: Env, fetcher: Fetch, now: () => number): Promise<v
   const config = readFreeConfig(env as unknown as Record<string, unknown>);
   const found = await env.DIRECTORY.getByName("directory").runwayAlerts(now(), policyOf(config));
   if (found) await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [found]);
+}
+
+/** ENG-604: how often the low-balance post repeats while a provider's balance stays under. */
+export const LOW_BALANCE_ALERT_WINDOW_MS = 60 * 60_000;
+
+/** One provider's low-balance check, as the admin endpoint reports it (ENG-604). */
+export interface LowBalanceCheck {
+  provider: string;
+  creditUsd: number;
+  usedUsd: number;
+  balanceUsd: number;
+  thresholdUsd: number;
+  below: boolean;
+  posted: boolean;
+}
+
+/**
+ * ENG-604: the Fireworks balance under its low-balance threshold (`providerLowBalance.fireworks`,
+ * $10 by default), on the 10-minute cron and at most one post an hour while it stays under. The
+ * balance is `providerCredit.fireworks` minus what we have metered spending on it, all traffic
+ * included: Fireworks exposes no balance we can read, and the credit setting is what its routing
+ * and credit alerts already count. `force` (the admin endpoint) skips the hourly window so the
+ * alert can be proven. Posts to #product-eng mentioning the CTO, and emails it like every other
+ * alert. Never throws for a missing Directory; the caller wraps it.
+ */
+export async function runProviderLowBalance(env: Env, fetcher: Fetch, now: () => number, force = false): Promise<LowBalanceCheck[]> {
+  if (!env.DIRECTORY) return [];
+  const directoryStub = env.DIRECTORY.getByName("directory");
+  const at = now();
+  const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), await directoryStub.overrides());
+  const thresholdUsd = config["providerLowBalance.fireworks"] ?? 0;
+  const creditUsd = providerSettings(config, "fireworks").creditUsd;
+  const usedUsd = (await directoryStub.gate(at)).providerSpend.usedUsd.fireworks ?? 0;
+  const balanceUsd = Math.round(Math.max(0, creditUsd - usedUsd) * 1e6) / 1e6;
+  const check: LowBalanceCheck = { provider: "fireworks", creditUsd, usedUsd, balanceUsd, thresholdUsd, below: thresholdUsd > 0 && balanceUsd < thresholdUsd, posted: false };
+  if (!check.below) return [check];
+  if (!force && !(await directoryStub.claimGuardAlert("low-balance:fireworks", at, LOW_BALANCE_ALERT_WINDOW_MS))) return [check];
+  const alert = providerLowBalanceAlert({ id: "fireworks", name: "Fireworks" }, balanceUsd, creditUsd, thresholdUsd);
+  await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [alert]);
+  const slack = env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL;
+  if (slack) {
+    const text = `${PRODUCT_ENG_OWNER_MENTION} Fireworks balance low: ${usdLabel(balanceUsd)} left of ${usdLabel(creditUsd)} (${usdLabel(usedUsd)} spent), under the ${usdLabel(thresholdUsd)} alert. Hy4 Flash fails over to Fireworks and the Fast plans ride it too. Top up, then raise providerCredit.fireworks (POST /admin/config).`;
+    void postSlackText(slack, text, fetcher, 5000, "provider low balance");
+  }
+  check.posted = true;
+  return [check];
 }
 
 /** ENG-588: how often each guard alert repeats while the condition lasts. */
@@ -7558,6 +7611,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // ENG-485: prove the owner-alert transport without a payment. Admin-only; one message to
   // the configured owner inbox through the same binding and sender as the plan alerts.
   if (method === "POST" && rest === "owner-alerts/test") return adminOwnerAlertTest(c);
+  // ENG-604: run the provider low-balance check now, bypassing the hourly window. Set a high
+  // `providerLowBalance.fireworks` first to prove the post, then put the real threshold back.
+  if (method === "POST" && rest === "provider-low-balance/check") return json({ checks: await runProviderLowBalance(c.env, c.fetch, c.now, true) });
   if (method === "GET" && rest === "emails/weekly-reset") return adminWeeklyResetPreview(c, config, identity.githubId);
   if (method === "POST" && rest === "emails/broadcast") return adminBroadcast(c, config);
   if (method === "POST" && rest === "grant") {

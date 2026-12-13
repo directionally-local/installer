@@ -338,6 +338,10 @@ export const FREE_MODELS: readonly FreeModel[] = [
   // (https://deepinfra.com/tencent/Hy4-flash), which lists it live on 2026-12-05; its list prices,
   // USD per million tokens: $0.07 / $0.003 / $0.281, about $0.0075 per million real tokens at the
   // plan mix (plans.ts). Falls back to DeepSeek when its cap is spent (plan-limits.ts).
+  // ENG-604: Fireworks is its second upstream, so a DeepInfra failure or pause still serves Hy4.
+  // Fireworks' regular tier (never the cheaper `hy4-flash-spot`, which carries no uptime promise),
+  // at the same list prices DeepInfra charges. It is a backup, not a gated first choice: every plan
+  // fails over to it, and `providerAllowlist.fireworks` (the Fast DeepSeek pilot) does not gate it.
   {
     id: "tencent/hy4-flash",
     name: "Hy4 Flash",
@@ -353,6 +357,11 @@ export const FREE_MODELS: readonly FreeModel[] = [
     reasoning: true,
     fallback: "deepseek/deepseek-v4.1-flash-1017",
     line: "hy4",
+    backups: [
+      // ENG-604: Fireworks, second, while `providerModels.fireworks` lists this model. Its list
+      // prices, USD per million tokens (input / cached input / output), the same as DeepInfra's.
+      { provider: "fireworks", upstreamModel: "accounts/fireworks/models/hy4-flash", creditPrices: { input: 0.07, cached: 0.003, output: 0.281 } },
+    ],
   },
 ];
 
