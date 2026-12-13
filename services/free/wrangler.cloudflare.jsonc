@@ -49,7 +49,8 @@
       { "name": "DIRECTORY", "class_name": "DirectoryObject" },
       { "name": "ACCOUNT", "class_name": "AccountObject" },
       { "name": "RATE_LIMITER", "class_name": "RateLimiterObject" },
-      { "name": "STATUS", "class_name": "StatusObject" }
+      { "name": "STATUS", "class_name": "StatusObject" },
+      { "name": "STOPLOSS", "class_name": "StopLossObject" }
     ]
   },
   "migrations": [
@@ -60,6 +61,10 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["StatusObject"]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": ["StopLossObject"]
     }
   ],
   "routes": [

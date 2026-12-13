@@ -76,7 +76,7 @@ import {
   type SignInRefusal,
 } from "./messages.js";
 import { codeAge, confirmPage, consentPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
-import { chargedTokens, costAtPrices, costOf, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, streamedOutputTokens, type Usage } from "./quota.js";
+import { chargedTokens, costAtPrices, costOf, DEEPSEEK_MAX_OUTPUT_TOKENS, estimateCostUsd, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, streamedOutputTokens, type Usage } from "./quota.js";
 import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, attemptListPrices, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { EMAIL_CODE_TTL_MS } from "./paid-auth.js";
@@ -135,6 +135,8 @@ import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessag
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
+import type { ReserveMeter } from "./account-object.js";
+import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
 import { deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -383,6 +385,10 @@ export interface Env {
   GROWTH_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for the routing-safety alerts (ENG-385). Never logged. Unused when unset. */
   SLACK_ALERT_WEBHOOK_URL?: string;
+  /** A secret: a Slack Incoming Webhook for #product-eng (ENG-514 stop-loss notices). Never logged. */
+  PRODUCT_ENG_WEBHOOK_URL?: string;
+  /** ENG-514: the global stop-loss coordinator for the uncapped-DeepSeek test (stop-loss-object.ts). */
+  STOPLOSS?: DurableObjectNamespace<StopLossObject>;
   ALERT_TELEGRAM_CHAT_ID?: string;
   ALERT_EMAIL_TO?: string;
   ALERT_EMAIL_FROM?: string;
@@ -1178,6 +1184,40 @@ export function account(c: Ctx, githubId: number) {
 
 export function directory(c: Ctx) {
   return c.env.DIRECTORY.getByName("directory");
+}
+
+/** ENG-514: the global stop-loss coordinator of the uncapped-DeepSeek test (stop-loss-object.ts). */
+function stopLoss(c: Ctx) {
+  return c.env.STOPLOSS?.getByName("deepseek-test");
+}
+
+const STOP_LOSS_CALL_TIMEOUT_MS = 750;
+
+/**
+ * One bounded call to the stop-loss coordinator: a missing binding, a throw or no answer in
+ * 750 ms all give `fallback` (admission's fallback is a refusal, so the account is served capped).
+ * Never throws.
+ */
+async function stopLossCall<T>(c: Ctx, action: (object: StopLossObject) => Promise<T>, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const object = stopLoss(c);
+    if (!object) return fallback;
+    const timeout = new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), STOP_LOSS_CALL_TIMEOUT_MS);
+    });
+    return await Promise.race([action(object), timeout]);
+  } catch (error) {
+    console.error("stop-loss unavailable", error instanceof Error ? error.name : "error");
+    return fallback;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Reserves an uncapped attempt at the global stop-loss before the account reservation is made. */
+function admitUncapped(c: Ctx, input: { account: number; plan: string; estimateUsd: number }): Promise<AdmitResult> {
+  return stopLossCall(c, (object) => object.admit({ ...input, now: c.now() }), { ok: false, reason: "unavailable" });
 }
 
 export function auth(c: Ctx) {
@@ -5519,19 +5559,30 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // The requested model’s pool pays for the request, even when its fallback serves it: someone
   // who asks for Sol spends Sol’s allowance, not Luna’s.
   let pool = effective.pool;
+  // ENG-514 slice 2: set when the global stop-loss refused this request's uncapped admission, so
+  // it is served capped (the notices below must read as capped too).
+  let servedCappedByStopLoss = false;
+  // A meter with its experimental-test marker removed: the account is back on its shadow meter,
+  // whose guard mode is the configured one, not "observe".
+  const stripTest = (meter: ReserveMeter): ReserveMeter => {
+    if (meter.test === undefined) return meter;
+    const { test: _test, ...rest } = meter;
+    const mode = paidPlan ? (planCostCeiling(paidPlan, gate.config)?.mode ?? "observe") : "observe";
+    return { ...rest, ...(rest.cost ? { cost: { ...rest.cost, mode } } : {}) };
+  };
   // On a paid plan every attempt is held to the meter of the model that serves it: the plan's
   // meter for its own model (a backup upstream included), DeepSeek's for a fallback to it.
-  const meterOf = (modelId: string) => {
+  const meterOf = (modelId: string, allowTest = true) => {
     // A trial: its own meter for DeepSeek, nothing for any other model.
     if (planServe && trialMeter) return modelId === planServe.model ? planServe.meter : { kind: "trial" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
     // The Free plan: the week's meter for DeepSeek, nothing for any other model.
     if (planServe && freeMeter) return modelId === planServe.model ? planServe.meter : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
     if (!planServe || !paidPlan || !planState) return undefined;
-    if (modelId === planServe.model) return planServe.meter;
+    if (modelId === planServe.model) return allowTest ? planServe.meter : stripTest(planServe.meter);
     const view = meterFor(paidPlan, modelId, planState.counted[modelId] ?? 0, gate.config, planState.extra);
     if (!view) return { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
     let meter = tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra), planCostCeiling(paidPlan, gate.config));
-    if (deepseekTest?.uncapped) {
+    if (deepseekTest?.uncapped && allowTest) {
       if (modelId === DEEPSEEK_MODEL) {
         meter = { ...meter, test: { guardUsd: deepseekTest.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) };
       } else if (meter.budget !== undefined && Object.hasOwn(meter.budget.rates, modelId)) {
@@ -5540,9 +5591,26 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
     return meter;
   };
-  const reserveFor = (pool: Pool, serves: { model: FreeModel; provider: Upstream }) => {
-    const meter = meterOf(serves.model.id);
-    return person.reserve({
+  const reserveFor = async (pool: Pool, serves: { model: FreeModel; provider: Upstream }, allowTest = true) => {
+    const meter = meterOf(serves.model.id, allowTest);
+    // ENG-514 slice 2: an experimental DeepSeek attempt is reserved at the global stop-loss before
+    // the account reservation is made; refused, the account is served capped on its shadow meter.
+    let stopLossReservation: { id: string; estimateUsd: number } | undefined;
+    if (allowTest && meter?.test !== undefined && serves.model.id === DEEPSEEK_MODEL && paidPlan) {
+      const estimateUsd = estimateCostUsd(promptEstimate, Math.min(requestedMax ?? serves.model.maxOutputTokens, DEEPSEEK_MAX_OUTPUT_TOKENS), attemptListPrices(serves.model, serves.provider));
+      const verdict = await admitUncapped(c, { account: identity.githubId, plan: paidPlan, estimateUsd });
+      if (!verdict.ok) {
+        console.error(`stop-loss: serving capped (${verdict.reason})`);
+        servedCappedByStopLoss = true;
+        if (planServe) {
+          const { uncapped: _uncapped, ...rest } = planServe;
+          planServe = rest;
+        }
+        return reserveFor(pool, serves, false);
+      }
+      stopLossReservation = { id: verdict.id, estimateUsd };
+    }
+    const result = await person.reserve({
       pool,
       promptEstimate,
       requestedMaxTokens: requestedMax,
@@ -5553,7 +5621,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // ENG-317: the serving upstream's credit prices, for the plan-mix USD record.
       creditPrices: creditPrices(serves.model),
       ...(meter ? { meter } : {}),
+      ...(stopLossReservation ? { stopLossId: stopLossReservation.id } : {}),
     });
+    if (!result.ok && stopLossReservation) {
+      await stopLossCall(c, (object) => object.release({ id: stopLossReservation!.id, now: c.now() }), undefined);
+    }
+    return result.ok && stopLossReservation ? { ...result, stopLoss: stopLossReservation } : result;
   };
   /**
    * The refusal for a reservation a plan's meter turned away (plan_limit) where nothing else
@@ -5761,6 +5834,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     usage: Usage | undefined,
     status: string,
     options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number } = {},
+    stopLoss?: { id: string },
   ) => {
     const { chargeNothing = false, host, failure } = options;
     if (host && failure && cooldownMs > 0) await hosts(c).markHostFailing(host, c.now());
@@ -5803,7 +5877,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       ...(trialMeter ? { trial: trialMeter.kind } : {}),
       ...(freeMeter ? { freePlan: true } : {}),
     };
-    const settled = await person.settle({
+    const settled = (await person.settle({
       reservationId,
       charged,
       costUsd: cost,
@@ -5819,8 +5893,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       policy: policyOf(gate.config),
       serving: servingContext(c, gate.config, model, gate.providerSpend),
       credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: attemptListPrices(model, provider) },
-    });
+    })) as Awaited<ReturnType<AccountObject["settle"]>> & { ledger?: { actualUsd: number; shadowUsd: number; incrementalUsd: number; estimated: number; uncapped: number } };
     if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
+    // ENG-514 slice 2: settle (or release) the attempt's global stop-loss reservation with the
+    // ledger's figures. A reservation that ended up capped releases instead, so capped traffic
+    // never counts toward the cohort's stop-loss.
+    if (stopLoss !== undefined && settled.ledger !== undefined) {
+      const ledger = settled.ledger;
+      if (ledger.uncapped === 1) await stopLossCall(c, (object) => object.settle({ id: stopLoss.id, incrementalUsd: ledger.incrementalUsd, now: c.now() }), { settled: false });
+      else await stopLossCall(c, (object) => object.release({ id: stopLoss.id, now: c.now() }), undefined);
+    }
     // Path E (ENG-99): a referred account's first served request pays the referrer 100M and the
     // new account 100M, once, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off unless
     // referralRewardRealTokens is set; never for a blocked, suspended or internal side, and never
@@ -5903,7 +5985,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
 
   /** One attempt on `model`, with a fresh reservation; on a failure before any bytes, `then` in order (nextSteps). */
   const attempt = (model: FreeModel, provider: Upstream, res: Extract<typeof reservation, { ok: true }>, then: readonly Step[] = []): Promise<Response> => {
-    const settleFor: Settle = (usage, status, options) => settle(model, provider, res.reservationId, usage, status, options);
+    const settleFor: Settle = (usage, status, options) => settle(model, provider, res.reservationId, usage, status, options, res.stopLoss);
     const retry = retryOn(then);
     if (provider === "openai") {
       return openaiChat(c, { model, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, timeoutSeconds: gate.config.openaiFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
@@ -5986,7 +6068,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
   if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
-    const warnDrawn = deepseekTest?.uncapped === true && planState.budgetDrawnUnits !== undefined
+    const warnDrawn = deepseekTest?.uncapped === true && !servedCappedByStopLoss && planState.budgetDrawnUnits !== undefined
       ? Math.max(0, planState.budgetDrawnUnits - planState.deepseekTestBudgetUnits)
       : planState.budgetDrawnUnits ?? undefined;
     budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config, warnDrawn, 0.8, planState.extra);
@@ -7201,6 +7283,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (rest === "e2e/login-code" || rest === "e2e/plan") return adminE2E(c, rest.slice("e2e/".length), method, config, now);
   // Personal in-tool notices with a claim page (personal-notice.ts, ENG-97).
   if (rest === "notice" || rest === "notices" || rest.startsWith("notice/")) return adminNotice(c, rest, method, actor);
+  // ENG-514 slice 2: the uncapped-DeepSeek test's global stop-loss state, ledger view and the
+  // manual rollback/end. Works with no chat request; the coordinator does the notifying.
+  if (rest === "deepseek-test" || rest === "deepseek-test/rollback" || rest === "deepseek-test/end") return adminDeepseekTest(c, rest, method, now, config);
 
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
@@ -7980,6 +8065,42 @@ const failed = (failure: AdminFailure) => apiError(failure.status, failure.code,
  * calling admin's own. Nothing about any person changes: no user_emails row, no one-a-day cap. It
  * works while the `userEmails` setting is off, so the owner can look before turning them on.
  */
+/**
+ * GET /admin/deepseek-test: the coordinator's state, its events and the ledger view (this week's
+ * cohort vs all plans, the last 7 days, the top accounts), plus `?account=<id>` for that account's
+ * real plan state and guard events. POST /admin/deepseek-test/rollback {reason} and
+ * /admin/deepseek-test/end latch it with no further request.
+ */
+async function adminDeepseekTest(c: Ctx, rest: string, method: string, now: number, config: FreeConfig): Promise<Response> {
+  if (rest === "deepseek-test" && method === "GET") {
+    const coordinator = await stopLossCall(c, (object) => object.state(now), undefined);
+    const events = await stopLossCall(c, (object) => object.events(), []);
+    const report = await directory(c).deepseekTestReport({ now });
+    const raw = c.url.searchParams.get("account");
+    let detail: Record<string, unknown> | null = null;
+    if (raw !== null && /^[1-9][0-9]{0,15}$/.test(raw)) {
+      const accountId = Number(raw);
+      const person = account(c, accountId);
+      detail = { planState: await person.planState(now, PLAN_METER_MODELS, config), guardEvents: await person.deepseekTestEvents() };
+    }
+    return json({ coordinator: coordinator ?? { unavailable: true }, events, report, ...(detail ? { account: detail } : {}) });
+  }
+  if (rest === "deepseek-test/rollback" && method === "POST") {
+    const body = (await readJson(c)) ?? {};
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (reason === "" || reason.length > 200) return apiError(400, "invalid_request", "Send {reason}: 1 to 200 characters.");
+    const coordinator = await stopLossCall(c, (object) => object.rollback({ reason, now }), undefined);
+    if (!coordinator) return apiError(503, "stop_loss_unavailable", "The stop-loss coordinator didn't answer. Nothing was changed.");
+    return json({ coordinator });
+  }
+  if (rest === "deepseek-test/end" && method === "POST") {
+    const coordinator = await stopLossCall(c, (object) => object.end(now), undefined);
+    if (!coordinator) return apiError(503, "stop_loss_unavailable", "The stop-loss coordinator didn't answer. Nothing was changed.");
+    return json({ coordinator });
+  }
+  return apiError(404, "not_found", "Use GET /admin/deepseek-test, POST /admin/deepseek-test/rollback or POST /admin/deepseek-test/end.");
+}
+
 async function adminTestEmail(c: Ctx, adminId: number): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const result = await sendTestEmail(c, adminId, body);
