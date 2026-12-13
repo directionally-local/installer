@@ -64,7 +64,7 @@ import { DEEPSEEK_MODEL } from "./models.js";
 import { capacityFull, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
-import { CHECKOUT_SESSION_ID, checkoutPromo, createPlanCheckout, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
+import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import type { FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { cancelPlanLine } from "./user-emails.js";
@@ -568,7 +568,7 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
       subscriptionId: checkout.subscriptionId,
       state,
       periodEnd: end,
-      cancelAtPeriodEnd: subscription?.cancel_at_period_end === true,
+      cancelAtPeriodEnd: subscription ? cancelsAtPeriodEnd(subscription) : false,
       ...(checkout.customerId ? { customerId: checkout.customerId } : {}),
       eventAt: Math.floor(c.now() / 1000),
       tier: checkout.plan,
@@ -2535,7 +2535,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       const state = event.type === "customer.subscription.deleted" ? "canceled" : planState(object.status);
       const tier = planOfPrice(prices, subscriptionPrice(object));
       const end = periodEnd(object);
-      const applied = await account(c, owner).applySubscription({ subscriptionId: object.id, state, periodEnd: end, cancelAtPeriodEnd: object.cancel_at_period_end === true, eventAt: event.created, ...(tier ? { tier } : {}), trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object) });
+      const applied = await account(c, owner).applySubscription({ subscriptionId: object.id, state, periodEnd: end, cancelAtPeriodEnd: cancelsAtPeriodEnd(object), eventAt: event.created, ...(tier ? { tier } : {}), trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object) });
       if (applied) await dir.mirrorSubscription({ githubId: owner, state, periodEnd: end, eventAt: event.created });
       // Churn: the subscription ended (cancelled now, or at its period end). One row per
       // subscription id, however many times Stripe delivers the event.

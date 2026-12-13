@@ -19,7 +19,7 @@ import { apiError } from "./errors.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { PLANS, isPlanId, planBudgetLines, type PlanId } from "./plan-prices.js";
 import { approxTokens, type PlanSettingsConfig } from "./plans.js";
-import { attachCoupon, endTrialNow, invoiceDiscountPercent, isCouponRefusal, periodEnd, planState, promoEligible, StripeError, subscriptionTrial } from "./stripe.js";
+import { attachCoupon, cancelsAtPeriodEnd, endTrialNow, invoiceDiscountPercent, isCouponRefusal, periodEnd, planState, promoEligible, StripeError, subscriptionTrial } from "./stripe.js";
 import {
   countedText,
   dayText,
@@ -227,7 +227,7 @@ export async function convertTrial(c: Ctx, accountNumber: number): Promise<Conve
     return "failed";
   }
   const state = planState(subscription.status);
-  await person.applySubscription({ subscriptionId, state, periodEnd: periodEnd(subscription), cancelAtPeriodEnd: subscription.cancel_at_period_end === true, eventAt: Math.floor(now / 1000), trial: subscriptionTrial(subscription), paymentFailed: false });
+  await person.applySubscription({ subscriptionId, state, periodEnd: periodEnd(subscription), cancelAtPeriodEnd: cancelsAtPeriodEnd(subscription), eventAt: Math.floor(now / 1000), trial: subscriptionTrial(subscription), paymentFailed: false });
   await directory(c).mirrorSubscription({ githubId: accountNumber, state, periodEnd: periodEnd(subscription), eventAt: Math.floor(now / 1000) });
   if (subscription.status === "trialing") {
     await person.releaseTrialConversion();

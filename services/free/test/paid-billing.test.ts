@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, lastCode, PAID_VARS, PRICES, webhook, type SessionResponse } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
+import { cancelsAtPeriodEnd } from "../src/stripe.js";
 import { adminCookie } from "./admin-web.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
@@ -188,6 +189,33 @@ describe("plan webhooks", () => {
     subscription.cancel_at_period_end = false;
     await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription));
     assert.equal(await cancelling(), false);
+  });
+
+  it("reads a scheduled cancellation from cancel_at, and clears it when Stripe clears it (ENG-590)", async () => {
+    // This API version: cancel_at_period_end is false on a scheduled cancellation; cancel_at dates it.
+    assert.equal(cancelsAtPeriodEnd({ cancel_at_period_end: true }), true);
+    assert.equal(cancelsAtPeriodEnd({ cancel_at_period_end: false, cancel_at: 1_800_000_000 }), true);
+    assert.equal(cancelsAtPeriodEnd({ cancel_at_period_end: false, cancel_at: null }), false);
+    assert.equal(cancelsAtPeriodEnd({}), false);
+
+    const { service, stripe } = await world();
+    const { session, token } = await paidAccount(service, stripe);
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    const plan = async () => ((await (await service.request("GET", "/web/account", { token })).json()) as any).plan;
+
+    service.clock.now += 60_000;
+    const scheduled = await webhook(service, "customer.subscription.updated", { ...stripe.subscriptionObject(subscription), cancel_at: subscription.current_period_end });
+    assert.equal(scheduled.body.outcome, "plan_active");
+    let view = await plan();
+    assert.equal(view.status, "active");
+    assert.equal(view.cancelAtPeriodEnd, true, "the account page reads cancels/ends");
+
+    // The undo: Stripe clears cancel_at on the next update.
+    service.clock.now += 60_000;
+    const undone = await webhook(service, "customer.subscription.updated", { ...stripe.subscriptionObject(subscription), cancel_at: null });
+    assert.equal(undone.body.outcome, "plan_active");
+    view = await plan();
+    assert.equal(view.cancelAtPeriodEnd, false, "and renews again once the cancellation is undone");
   });
 
   it("leaves dl Pro's events to the old handling", async () => {

@@ -270,6 +270,16 @@ export function periodEnd(subscription: Record<string, any>): number | null {
   return typeof seconds === "number" ? seconds * 1000 : null;
 }
 
+/**
+ * Whether the subscription is set to cancel at its period end. Stripe dates a scheduled
+ * cancellation in `cancel_at` and can leave `cancel_at_period_end` false (this API version), so
+ * read both: the account page then reads "cancels on <date>" and "ends" at the period end, and
+ * the update that undoes the cancellation (cancel_at null) clears it.
+ */
+export function cancelsAtPeriodEnd(subscription: Record<string, any>): boolean {
+  return subscription.cancel_at_period_end === true || typeof subscription.cancel_at === "number";
+}
+
 /** The subscription an invoice belongs to, and its metadata, across API versions. */
 export function invoiceSubscription(invoice: Record<string, any>): { subscriptionId: string | undefined; metadata: Record<string, unknown> } {
   const details = invoice.parent?.subscription_details ?? invoice.subscription_details ?? {};

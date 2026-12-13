@@ -24,7 +24,7 @@ import type { KeyFormat } from "./account-object.js";
 import { ConfigError, luminalFirstByteTimeoutForPrompt, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
 import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, SpendSummary, UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
-import { createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
+import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { accessRequestAlert, autoPauseAlert, deliverAlerts, isHeaderSafeAddress, pauseAlert, poorModelAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { policyOf, waitText } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
@@ -4101,7 +4101,7 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
         subscriptionId: object.id,
         state: event.type === "customer.subscription.deleted" ? "canceled" : proState(object.status),
         periodEnd: periodEnd(object),
-        cancelAtPeriodEnd: object.cancel_at_period_end === true,
+        cancelAtPeriodEnd: cancelsAtPeriodEnd(object),
       });
       // Churn on an older (dl Pro) subscription, once per subscription id.
       if (outcome !== "stale" && event.type === "customer.subscription.deleted") await recordFunnel(c, { id: `cancel:${object.id}`, at: eventAt * 1000, event: "cancelled", account: githubId });
