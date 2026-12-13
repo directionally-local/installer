@@ -66,7 +66,8 @@ export function autoUpdateStateFile(env: NodeJS.ProcessEnv = process.env): strin
 
 interface AutoUpdateState {
   checkedAt: number;
-  latest: string;
+  /** The version npm gave; absent when that check failed. */
+  latest?: string;
 }
 
 export interface AutoUpdateDeps {
@@ -83,7 +84,7 @@ export interface AutoUpdateDeps {
  * Checks npm for a newer dl at most once a day, and installs it before an agent starts.
  *
  * The check's result is kept in a small state file, so a run within 24 hours of the last
- * successful check doesn't ask npm again. `DL_NO_AUTO_UPDATE=1` and CI turn it off. A state
+ * check — successful or not — doesn't ask npm again. `DL_NO_AUTO_UPDATE=1` and CI turn it off. A state
  * file that can't be read or written is ignored: it only means the next run checks again.
  * Never throws; a failed check or install is reported as "failed".
  */
@@ -98,9 +99,11 @@ export async function autoUpdate(deps: AutoUpdateDeps): Promise<"updated" | "cur
   try {
     latest = await deps.latest();
   } catch {
+    // Remember the attempt, not a version: an offline laptop would otherwise pay the check's
+    // timeout on every launch. It is tried again after the interval, like a successful check.
+    writeAutoUpdateState(stateFile, { checkedAt: now(), ...(state?.latest ? { latest: state.latest } : {}) });
     return "failed";
   }
-  // Only a successful check is remembered: a failed one is tried again next time.
   writeAutoUpdateState(stateFile, { checkedAt: now(), latest });
   let newer: boolean;
   try {
@@ -122,8 +125,9 @@ export async function autoUpdate(deps: AutoUpdateDeps): Promise<"updated" | "cur
 function readAutoUpdateState(path: string): AutoUpdateState | undefined {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as { checkedAt?: unknown; latest?: unknown };
-    if (typeof parsed.checkedAt !== "number" || !Number.isFinite(parsed.checkedAt) || typeof parsed.latest !== "string") return undefined;
-    return { checkedAt: parsed.checkedAt, latest: parsed.latest };
+    if (typeof parsed.checkedAt !== "number" || !Number.isFinite(parsed.checkedAt)) return undefined;
+    if (parsed.latest !== undefined && typeof parsed.latest !== "string") return undefined;
+    return { checkedAt: parsed.checkedAt, ...(typeof parsed.latest === "string" ? { latest: parsed.latest } : {}) };
   } catch {
     return undefined;
   }
