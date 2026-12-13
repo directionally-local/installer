@@ -159,7 +159,7 @@ export function autoPauseDecisions(
 export function modelsLeftDark(upstream: string, blocked: (modelId: string, provider: string) => boolean): Array<{ id: string; name: string }> {
   const out: Array<{ id: string; name: string }> = [];
   for (const model of FREE_MODELS) {
-    const providers = upstreamsOf(model).map((entry) => entry.provider);
+    const providers: string[] = upstreamsOf(model).map((entry) => entry.provider);
     if (!providers.includes(upstream)) continue;
     if (blocked(model.id, upstream)) continue;
     if (providers.some((provider) => provider !== upstream && !blocked(model.id, provider))) continue;
