@@ -123,8 +123,9 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     keyEnv: "FIREWORKS_API_KEY",
     kind: "registry",
     // The Fast plans' upstream (ENG-274) and a per-person pilot (ENG-266): only an account on a
-    // Fast plan or a GitHub id on `providerAllowlist.fireworks` reaches it. Never a default or a
-    // backup for anyone else, and never named in a public list.
+    // Fast plan or a GitHub id on `providerAllowlist.fireworks` reaches it as a first choice, and it
+    // is never named in a public list. Its one ungated route is Hy4 Flash's backup (ENG-604):
+    // every plan fails over to it when DeepInfra can't serve.
     allowlistedOnly: true,
     fastTier: true,
     hidden: true,
@@ -245,6 +246,12 @@ export type RegistrySettingsConfig = {
   "providerPlans.fireworks": ProviderPlans;
   "providerModels.fireworks": readonly string[];
   /**
+   * The balance under which the owner is told Fireworks is running low (ENG-604), USD: its
+   * `providerCredit.fireworks` minus what we have metered spending on it. Checked on the
+   * 10-minute cron, posted to #product-eng at most once an hour while it stays under. 0: off.
+   */
+  "providerLowBalance.fireworks": number;
+  /**
    * The GitHub ids this per-person pilot serves (`allowlistedOnly`), and only they. Empty: nobody.
    * Not a public setting and never a fallback: a person not on the list keeps the model's normal
    * upstreams with no error.
@@ -349,6 +356,9 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerOptIn.fireworks": false,
   "providerPlans.fireworks": "pro",
   "providerModels.fireworks": providerModels("fireworks").map((model) => model.id),
+  // ENG-604: warn the owner at $10 left, so Hy4's failover and the Fast plans are topped up
+  // before the balance runs out. The live value is set in /admin/config (the real balance).
+  "providerLowBalance.fireworks": 10,
   "providerAllowlist.fireworks": [],
   // Autoloops: registered but off; enabling is a live-config decision.
   "providerStatus.autoloops": "paused",

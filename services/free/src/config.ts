@@ -1114,6 +1114,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerOptIn.fireworks": flag(env.FIREWORKS_OPT_IN, d["providerOptIn.fireworks"], "FIREWORKS_OPT_IN"),
     "providerPlans.fireworks": plans("FIREWORKS_PLANS", d["providerPlans.fireworks"]),
     "providerModels.fireworks": list("FIREWORKS_MODELS", d["providerModels.fireworks"], isRegistryModelList, "a comma-separated list of Fireworks model ids"),
+    "providerLowBalance.fireworks": amount(env.FIREWORKS_LOW_BALANCE_USD, d["providerLowBalance.fireworks"], "FIREWORKS_LOW_BALANCE_USD"),
     "providerAllowlist.fireworks": idList("FIREWORKS_ALLOWLIST", d["providerAllowlist.fireworks"]),
     "providerStatus.autoloops": status("AUTOLOOPS_STATUS", d["providerStatus.autoloops"]),
     "providerCredit.autoloops": amount(env.AUTOLOOPS_CREDIT_USD, d["providerCredit.autoloops"], "AUTOLOOPS_CREDIT_USD"),

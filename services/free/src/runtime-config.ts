@@ -267,8 +267,10 @@ export const RUNTIME_SETTINGS = {
   "providerOptIn.fireworks": { kind: "flag", env: "FIREWORKS_OPT_IN" },
   /** Who gets Fireworks: "pro" (the default; the allowlist still gates it) or "all". */
   "providerPlans.fireworks": { kind: "providerPlans", env: "FIREWORKS_PLANS" },
-  /** The Fireworks models that are on, by id; [] for none. Default: DeepSeek V4.1 Flash Ultra-fast. */
+  /** The Fireworks models that are on, by id; [] for none. Default: DeepSeek V4.1 Flash Ultra-fast (the pilot) and Hy4 Flash (its second upstream). */
   "providerModels.fireworks": { kind: "models", env: "FIREWORKS_MODELS" },
+  /** The balance under which Fireworks' low-balance alert posts to #product-eng (ENG-604), USD; 0 turns it off. */
+  "providerLowBalance.fireworks": { kind: "amount", env: "FIREWORKS_LOW_BALANCE_USD" },
   /** The account numbers (personId) the Fireworks Ultra-fast pilot serves, and only they; [] (the default) serves nobody. */
   "providerAllowlist.fireworks": { kind: "githubIds", env: "FIREWORKS_ALLOWLIST" },
   /** Autoloops "on" or "paused" (the default: registered but off, so it receives no traffic). */

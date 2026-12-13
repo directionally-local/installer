@@ -345,6 +345,23 @@ export function providerCreditAlert(provider: { id: string; name: string; fallsB
   };
 }
 
+/** Ash's Slack id: the #product-eng routing alerts mention him (ENG-604). */
+export const PRODUCT_ENG_OWNER_MENTION = "<@U0CM8BFKG85>";
+
+/**
+ * ENG-604: a provider's prepaid balance under its alert threshold (Fireworks: $10 by default).
+ * `balanceUsd` is the credit setting minus our metered spend on it, all traffic included; the Fast
+ * plans and Hy4 Flash's failover both draw on that one balance.
+ */
+export function providerLowBalanceAlert(provider: { id: string; name: string }, balanceUsd: number, creditUsd: number, thresholdUsd: number): Alert {
+  const usedUsd = Math.max(0, creditUsd - balanceUsd);
+  const what = provider.id === "fireworks" ? " Hy4 Flash fails over to it and the Fast plans ride it too: top up, then raise providerCredit.fireworks (POST /admin/config)." : "";
+  return {
+    subject: `dl free tier: ${provider.name} balance low (${dollars(balanceUsd)} left)`,
+    text: `dl free tier: ${provider.name}'s balance is ${dollars(balanceUsd)} (${dollars(usedUsd)} of the ${dollars(creditUsd)} credit spent), under the ${dollars(thresholdUsd)} alert.${what}`,
+  };
+}
+
 /** Sign-ups a day let through because GitHub's API didn't answer the activity check, before the alert. */
 export const GITHUB_CHECK_ERROR_ALERT = 5;
 
