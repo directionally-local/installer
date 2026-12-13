@@ -108,4 +108,25 @@ describe("autoUpdateBeforeAgent", () => {
     });
     assert.equal(result, "failed");
   });
+
+  it("says the automatic update failed, after the line it promised it", async () => {
+    const io = capture();
+    const result = await autoUpdateBeforeAgent("claude", io, {
+      stdin: tty,
+      stderr: tty,
+      current: "0.16.0",
+      latest: async () => "0.17.0",
+      install: async () => 7,
+      autoUpdate: async (deps) => {
+        await deps.latest();
+        await deps.install();
+        return "failed";
+      },
+    });
+    assert.equal(result, "failed");
+    const lines = io.errText().split("\n").filter((line) => line.trim() !== "");
+    assert.equal(lines.length, 2);
+    assert.match(lines[0]!, /dl 0\.16\.0 → 0\.17\.0 \(auto\)/);
+    assert.match(lines[1]!, /failed; run dl update/);
+  });
 });
