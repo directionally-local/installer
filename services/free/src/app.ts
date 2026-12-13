@@ -5622,6 +5622,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       creditPrices: creditPrices(serves.model),
       ...(meter ? { meter } : {}),
       ...(stopLossReservation ? { stopLossId: stopLossReservation.id } : {}),
+      ...(stopLossReservation && paidPlan ? { shadowCapCounted: planLimitFor(paidPlan, DEEPSEEK_MODEL, gate.config)?.countedTokens } : {}),
     });
     if (!result.ok && stopLossReservation) {
       await stopLossCall(c, (object) => object.release({ id: stopLossReservation!.id, now: c.now() }), undefined);
@@ -5900,7 +5901,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // never counts toward the cohort's stop-loss.
     if (stopLoss !== undefined && settled.ledger !== undefined) {
       const ledger = settled.ledger;
-      if (ledger.uncapped === 1) await stopLossCall(c, (object) => object.settle({ id: stopLoss.id, incrementalUsd: ledger.incrementalUsd, now: c.now() }), { settled: false });
+      if (ledger.uncapped === 1) await stopLossCall(c, (object) => object.settle({ id: stopLoss.id, incrementalUsd: ledger.incrementalUsd, weekStart: weekStart(started), now: c.now() }), { settled: false });
       else await stopLossCall(c, (object) => object.release({ id: stopLoss.id, now: c.now() }), undefined);
     }
     // Path E (ENG-99): a referred account's first served request pays the referrer 100M and the
@@ -7285,7 +7286,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (rest === "notice" || rest === "notices" || rest.startsWith("notice/")) return adminNotice(c, rest, method, actor);
   // ENG-514 slice 2: the uncapped-DeepSeek test's global stop-loss state, ledger view and the
   // manual rollback/end. Works with no chat request; the coordinator does the notifying.
-  if (rest === "deepseek-test" || rest === "deepseek-test/rollback" || rest === "deepseek-test/end") return adminDeepseekTest(c, rest, method, now, config);
+  if (rest === "deepseek-test" || rest === "deepseek-test/rollback" || rest === "deepseek-test/end" || rest === "deepseek-test/activate") return adminDeepseekTest(c, rest, method, now, config);
 
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
@@ -8068,7 +8069,8 @@ const failed = (failure: AdminFailure) => apiError(failure.status, failure.code,
 /**
  * GET /admin/deepseek-test: the coordinator's state, its events and the ledger view (this week's
  * cohort vs all plans, the last 7 days, the top accounts), plus `?account=<id>` for that account's
- * real plan state and guard events. POST /admin/deepseek-test/rollback {reason} and
+ * real plan state and guard events. POST /admin/deepseek-test/activate {monday} starts the window
+ * (a Monday 00:00 UTC exactly); POST /admin/deepseek-test/rollback {reason} and
  * /admin/deepseek-test/end latch it with no further request.
  */
 async function adminDeepseekTest(c: Ctx, rest: string, method: string, now: number, config: FreeConfig): Promise<Response> {
@@ -8084,6 +8086,15 @@ async function adminDeepseekTest(c: Ctx, rest: string, method: string, now: numb
       detail = { planState: await person.planState(now, PLAN_METER_MODELS, config), guardEvents: await person.deepseekTestEvents() };
     }
     return json({ coordinator: coordinator ?? { unavailable: true }, events, report, ...(detail ? { account: detail } : {}) });
+  }
+  if (rest === "deepseek-test/activate" && method === "POST") {
+    const body = (await readJson(c)) ?? {};
+    const at = typeof body.monday === "string" ? Date.parse(body.monday) : Number.NaN;
+    // A Monday 00:00:00.000 UTC exactly: weekStart(at) is that Monday's midnight.
+    if (!Number.isFinite(at) || weekStart(at) !== at) return apiError(400, "invalid_request", "Send {monday}: an ISO time at a Monday 00:00 UTC exactly.");
+    const coordinator = await stopLossCall(c, (object) => object.activate({ at, now }), undefined);
+    if (!coordinator) return apiError(503, "stop_loss_unavailable", "The stop-loss coordinator didn't answer. Nothing was changed.");
+    return json({ coordinator });
   }
   if (rest === "deepseek-test/rollback" && method === "POST") {
     const body = (await readJson(c)) ?? {};

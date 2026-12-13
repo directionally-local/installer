@@ -5707,8 +5707,8 @@ export class DirectoryObject extends DurableObject {
       .exec<{ actual: number | null; shadow: number | null; incremental: number | null; attempts: number; accounts: number; internal: number | null; external: number | null }>(
         `SELECT SUM(actual_usd) AS actual, SUM(shadow_usd) AS shadow, SUM(incremental_usd) AS incremental, COUNT(*) AS attempts,
                 COUNT(DISTINCT github_id) AS accounts,
-                SUM(CASE WHEN is_admin = 1 THEN actual_usd ELSE 0 END) AS internal,
-                SUM(CASE WHEN is_admin = 0 THEN actual_usd ELSE 0 END) AS external
+                SUM(CASE WHEN internal = 1 THEN actual_usd ELSE 0 END) AS internal,
+                SUM(CASE WHEN internal = 0 THEN actual_usd ELSE 0 END) AS external
            FROM provider_attempts WHERE week_start = ? AND uncapped = 1`,
         week,
       )

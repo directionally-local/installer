@@ -4,7 +4,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { MODEL, completion, createService, luminalUsage, type Service } from "./harness.js";
 import { RATE_VERSION, attemptListPrices, modelById } from "../src/models.js";
 import { costAtPrices, type Usage } from "../src/quota.js";
-import { usdPerMillionReal } from "../src/plans.js";
+import { countedLimit, usdPerMillionReal } from "../src/plans.js";
+import { readFreeConfig } from "../src/config.js";
 
 /**
  * ENG-514: the global provider-attempt ledger. Every provider attempt leaves exactly one row,
@@ -17,9 +18,13 @@ import { usdPerMillionReal } from "../src/plans.js";
 const DAY = 86_400_000;
 const KEYS = { OPENAI_API_KEY: "sk_test_dummy", LUMINAL_API_KEY: "lum_test_dummy" };
 const LIMITS = { weeklyTokens: 50_000_000, weeklyUsd: 2, deepseekWeeklyUsd: 8 };
+/** Plus's normal weekly DeepSeek counted cap (300M real at the default mix). */
+const PLUS_CAP = countedLimit(300_000_000, readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", ...KEYS }).cachedTokenWeight);
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", ...KEYS, ...vars });
+  // ENG-514 slice 2: uncapped admission needs the explicit Monday activation.
+  if (vars.DEEPSEEK_UNCAPPED_TEST === "true") await service.activateStopLoss();
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, token };
 }
@@ -39,12 +44,14 @@ function ledger(service: Service): Array<Record<string, any>> {
   return db.prepare("SELECT * FROM provider_attempts ORDER BY id").all() as Array<Record<string, any>>;
 }
 
-/** The exact figures a successful attempt should carry, from the same helpers the code uses. */
+/**
+ * The exact figures a successful attempt under the normal weekly cap should carry: the whole
+ * attempt is shadow, so incremental is 0 (Sina's B: only spend past the cap is incremental).
+ */
 function figures(usage: Usage, provider: "luminal" | "openai" | "deepinfra", model = MODEL) {
   const prices = attemptListPrices(modelById(model)!, provider);
   const actual = costAtPrices(usage, prices);
-  const shadow = (usdPerMillionReal(prices) * (usage.promptTokens + usage.completionTokens)) / 1_000_000;
-  return { prices, actual, shadow, incremental: actual - shadow };
+  return { prices, actual, shadow: actual, incremental: 0 };
 }
 
 const rateLimited = () => new Response(JSON.stringify({ error: { message: "slow down", type: "rate_limit" } }), { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } });
@@ -222,5 +229,52 @@ describe("ENG-514: the provider-attempt ledger", () => {
     const rows = ledger(service);
     assert.equal(rows.length, 1);
     assert.equal(rows[0]!.plan, "free");
+  });
+});
+
+describe("ENG-514: incremental is the spend past the account's normal weekly cap", () => {
+  const countedOf = (row: Record<string, any>) => row.prompt_tokens - row.cached_tokens + row.completion_tokens + Math.ceil(row.cached_tokens * 0.02);
+
+  it("under the cap: incremental 0 and shadow is the full actual cost", async () => {
+    const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true" });
+    await subscribe(service, "plus");
+    service.setLuminal(() => completion(luminalUsage(1_000, 100, 400)));
+    const response = await chat(service, token);
+    assert.equal(response.status, 200, await response.clone().text());
+    await service.settle();
+    const row = ledger(service)[0]!;
+    assert.equal(row.uncapped, 1);
+    assert.equal(row.incremental_usd, 0);
+    assert.ok(Math.abs(row.shadow_usd - row.actual_usd) < 1e-12);
+  });
+
+  it("crossing the cap: the attempt splits pro rata by counted tokens", async () => {
+    const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true" });
+    await subscribe(service, "plus");
+    service.setLuminal(() => completion(luminalUsage(400_000_000, 2_000_000, 382_000_000)));
+    const response = await chat(service, token);
+    assert.equal(response.status, 200, await response.clone().text());
+    await service.settle();
+    const row = ledger(service)[0]!;
+    const counted = countedOf(row);
+    assert.ok(counted > PLUS_CAP, `counted ${counted} vs cap ${PLUS_CAP}`);
+    const expected = (row.actual_usd * (counted - PLUS_CAP)) / counted;
+    assert.ok(Math.abs(row.incremental_usd - expected) < 1e-9, `${row.incremental_usd} vs ${expected}`);
+    assert.ok(Math.abs(row.shadow_usd - (row.actual_usd - expected)) < 1e-9);
+  });
+
+  it("past the cap: the whole attempt is incremental", async () => {
+    const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true" });
+    await subscribe(service, "plus");
+    service.setLuminal(() => completion(luminalUsage(400_000_000, 2_000_000, 382_000_000)));
+    assert.equal((await chat(service, token)).status, 200);
+    await service.settle();
+    service.setLuminal(() => completion(luminalUsage(1_000, 100, 400)));
+    assert.equal((await chat(service, token)).status, 200);
+    await service.settle();
+    const rows = ledger(service);
+    assert.equal(rows.length, 2);
+    assert.ok(Math.abs(rows[1]!.incremental_usd - rows[1]!.actual_usd) < 1e-12, "the second attempt is fully past the cap");
+    assert.equal(rows[1]!.shadow_usd, 0);
   });
 });

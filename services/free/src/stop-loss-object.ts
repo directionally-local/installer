@@ -56,6 +56,10 @@ const SCHEMA = [
      first_at   INTEGER NOT NULL,
      PRIMARY KEY (week_start, account)
    ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS settled_ids (
+     id TEXT PRIMARY KEY,
+     at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS events (
      id         INTEGER PRIMARY KEY AUTOINCREMENT,
      type       TEXT NOT NULL,
@@ -83,7 +87,7 @@ export interface StopLossState {
   accounts: number;
 }
 
-export type AdmitResult = { ok: true; id: string } | { ok: false; reason: "tripped" | "ended" | "stale" | "unavailable" };
+export type AdmitResult = { ok: true; id: string } | { ok: false; reason: "tripped" | "ended" | "inactive" | "headroom" | "stale" | "unavailable" };
 
 export class StopLossObject extends DurableObject<StopLossEnv> {
   constructor(ctx: DurableObjectState, env: StopLossEnv) {
@@ -113,9 +117,10 @@ export class StopLossObject extends DurableObject<StopLossEnv> {
     await this.ctx.storage.setAlarm(next);
   }
 
-  /** Drops reservations past their TTL (the handler died before it could settle). */
+  /** Drops reservations past their TTL (their spend, if any, is settled by id later). */
   #expire(now: number): void {
     this.ctx.storage.sql.exec("DELETE FROM reservations WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec("DELETE FROM settled_ids WHERE at < ?", now - 35 * DAY_MS);
   }
 
   #set(now: number): StopLossState {
@@ -164,21 +169,22 @@ export class StopLossObject extends DurableObject<StopLossEnv> {
       await this.#arm(now);
       return { ok: false, reason: "stale" };
     }
-    if (row.activated_at === null) {
-      const activated = weekStart(now);
-      this.ctx.storage.sql.exec("UPDATE state SET activated_at = ?, ends_at = ? WHERE id = 1", activated, activated + STOP_LOSS_WEEKS * 7 * DAY_MS);
-      this.#event("activated", `activated:${activated}`, now, weekStart(now), null, null, null);
-      row = this.#row(now);
-    } else if (row.ends_at !== null && now >= row.ends_at) {
+    // Explicit activation only: no admission before POST /admin/deepseek-test/activate.
+    if (row.activated_at === null || now < row.activated_at) {
+      await this.#arm(now);
+      return { ok: false, reason: "inactive" };
+    }
+    if (row.ends_at !== null && now >= row.ends_at) {
       await this.#latch("ended", "the 4-week window ended", now, stopUsd);
       return { ok: false, reason: "ended" };
     }
     const week = weekStart(now);
     const settled = this.ctx.storage.sql.exec<{ usd: number | null }>("SELECT incremental_usd AS usd FROM settled WHERE week_start = ?", week).toArray()[0]?.usd ?? 0;
     const reserved = this.ctx.storage.sql.exec<{ usd: number | null }>("SELECT SUM(estimate_usd) AS usd FROM reservations WHERE week_start = ?", week).toArray()[0]?.usd ?? 0;
+    // At the headroom, refuse and serve capped; only a settled total at the stop latches.
     if (settled + reserved >= headroomUsd) {
-      await this.#latch("cap", "the settled + reserved line was reached", now, stopUsd);
-      return { ok: false, reason: "tripped" };
+      await this.#arm(now);
+      return { ok: false, reason: "headroom" };
     }
     const id = crypto.randomUUID();
     this.ctx.storage.sql.exec(
@@ -197,20 +203,25 @@ export class StopLossObject extends DurableObject<StopLossEnv> {
     return { ok: true, id };
   }
 
-  /** Settles a reservation once: adds its incremental spend, and latches once the week reaches the stop. */
-  async settle(input: { id: string; incrementalUsd: number; now: number; stopUsd?: number }): Promise<{ settled: boolean }> {
+  /**
+   * Settles a reservation once. Counts even when its 15-minute reservation already expired (a long
+   * stream), using the caller's `weekStart` (the attempt's start week). Idempotent per reservation
+   * id through `settled_ids`, and latches once the week's settled total reaches the stop.
+   */
+  async settle(input: { id: string; incrementalUsd: number; weekStart: number; now: number; stopUsd?: number }): Promise<{ settled: boolean }> {
     const { now } = input;
-    const reservation = this.ctx.storage.sql.exec<{ week_start: number }>("SELECT week_start FROM reservations WHERE id = ?", input.id).toArray()[0];
     this.#beat(now);
     await this.#arm(now);
-    if (!reservation) return { settled: false };
+    const seen = this.ctx.storage.sql.exec("SELECT 1 FROM settled_ids WHERE id = ?", input.id).toArray();
+    if (seen.length > 0) return { settled: false };
+    this.ctx.storage.sql.exec("INSERT INTO settled_ids (id, at) VALUES (?, ?)", input.id, now);
     this.ctx.storage.sql.exec("DELETE FROM reservations WHERE id = ?", input.id);
     this.ctx.storage.sql.exec(
       "INSERT INTO settled (week_start, incremental_usd, attempts) VALUES (?, ?, 1) ON CONFLICT(week_start) DO UPDATE SET incremental_usd = incremental_usd + excluded.incremental_usd, attempts = attempts + 1",
-      reservation.week_start,
-      input.incrementalUsd,
+      input.weekStart,
+      Math.max(0, input.incrementalUsd),
     );
-    const total = this.ctx.storage.sql.exec<{ usd: number }>("SELECT incremental_usd AS usd FROM settled WHERE week_start = ?", reservation.week_start).toArray()[0]?.usd ?? 0;
+    const total = this.ctx.storage.sql.exec<{ usd: number }>("SELECT incremental_usd AS usd FROM settled WHERE week_start = ?", input.weekStart).toArray()[0]?.usd ?? 0;
     if (total >= (input.stopUsd ?? STOP_LOSS_STOP_USD)) await this.#latch("cap", "the weekly stop was reached", now, input.stopUsd);
     return { settled: true };
   }
@@ -227,6 +238,21 @@ export class StopLossObject extends DurableObject<StopLossEnv> {
     this.#beat(now);
     await this.#arm(now);
     return this.#set(now);
+  }
+
+  /**
+   * Activates the test window at the given Monday 00:00 UTC (the only accepted moment). Idempotent:
+   * an existing activation is returned unchanged.
+   */
+  async activate(input: { at: number; now: number }): Promise<StopLossState> {
+    const row = this.#row(input.now);
+    if (row.activated_at === null) {
+      this.ctx.storage.sql.exec("UPDATE state SET activated_at = ?, ends_at = ? WHERE id = 1", input.at, input.at + STOP_LOSS_WEEKS * 7 * DAY_MS);
+      this.#event("activated", `activated:${input.at}`, input.now, weekStart(input.at), null, null, null);
+    }
+    this.#beat(input.now);
+    await this.#arm(input.now);
+    return this.#set(input.now);
   }
 
   /** Manual rollback: latches with reason "rollback"; works with no other request. */

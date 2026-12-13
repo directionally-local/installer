@@ -597,6 +597,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       if (!columns.includes("test_guard")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN test_guard REAL");
       // ENG-514 slice 2: the global stop-loss reservation this attempt was admitted under.
       if (!columns.includes("stop_loss_id")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN stop_loss_id TEXT");
+      // ENG-514 slice 2: the plan's normal DeepSeek counted-token cap at admission, for the
+      // stop-loss's incremental split (spend past the cap).
+      if (!columns.includes("shadow_cap_counted")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN shadow_cap_counted INTEGER");
       // Dollar top-ups: `usd` is the usage dollars bought (null on a token top-up), `used_usd` what is spent.
       const topupColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('topups')").toArray().map((column) => column.name);
       if (!topupColumns.includes("usd")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN usd REAL");
@@ -690,6 +693,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     creditPrices?: TokenPrices;
     /** ENG-514 slice 2: the global stop-loss reservation this attempt was admitted under. */
     stopLossId?: string;
+    /** ENG-514 slice 2: the plan's normal DeepSeek counted-token cap, for the incremental split. */
+    shadowCapCounted?: number;
   }): Promise<ReserveResult> {
     const result = await this.#reserve(input);
     // A personal notice due today (personal-notice.ts) rides on the reservation the request makes
@@ -756,7 +761,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const reservationId = crypto.randomUUID();
     const expiresAt = input.now + RESERVATION_TTL_MS;
     this.ctx.storage.sql.exec(
-      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, stop_loss_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, stop_loss_id, shadow_cap_counted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       reservationId,
       plan.amount,
       input.now,
@@ -769,6 +774,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       Math.max(0, Math.round(input.promptEstimate)),
       estimate(plan.maxTokens),
       input.stopLossId ?? null,
+      input.shadowCapCounted ?? null,
     );
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > expiresAt) await this.ctx.storage.setAlarm(expiresAt);
@@ -785,7 +791,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     row: AccountRow,
     before: Allowance,
     pool: Pool,
-    input: { promptEstimate: number; requestedMaxTokens: number | undefined; now: number; provider?: Upstream; model?: string; meter: ReserveMeter; limits: Limits; stopLossId?: string },
+    input: { promptEstimate: number; requestedMaxTokens: number | undefined; now: number; provider?: Upstream; model?: string; meter: ReserveMeter; limits: Limits; stopLossId?: string; shadowCapCounted?: number },
   ): Promise<ReserveResult> {
     const { meter } = input;
     const sql = this.ctx.storage.sql;
@@ -870,7 +876,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // for top-ups, but the reservation should describe itself as it is).
       const topupCost = model ? estimateCostUsd(input.promptEstimate, topup.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + topup.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
       sql.exec(
-        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?, 0, 0, NULL, NULL)",
+        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL)",
         topupId,
         topup.amount,
         input.now,
@@ -887,7 +893,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const reservationId = crypto.randomUUID();
     sql.exec(
-      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       reservationId,
       plan.amount,
       input.now,
@@ -903,6 +909,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       uncappedDeepseek ? 1 : 0,
       uncappedDeepseek ? meter.test!.guardUsd : null,
       input.stopLossId ?? null,
+      input.shadowCapCounted ?? null,
     );
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > expiresAt) await this.ctx.storage.setAlarm(expiresAt);
@@ -1153,8 +1160,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     credit?: { reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices };
   }): Promise<{ charged: number; costUsd: number; paid: boolean; allowance: Allowance; estimate?: NoUsageEstimate; trial?: TrialMeter | null; alerts?: Alert[] }> {
     const reservation = this.ctx.storage.sql
-      .exec<{ amount: number; source: Source; paid: number; pool: Pool; model: string | null; prompt_estimate: number | null; uncapped: number | null; test_guard: number | null }>(
-        "SELECT amount, source, paid, pool, model, prompt_estimate, uncapped, test_guard FROM reservations WHERE id = ?",
+      .exec<{ amount: number; source: Source; paid: number; pool: Pool; model: string | null; prompt_estimate: number | null; uncapped: number | null; test_guard: number | null; shadow_cap_counted: number | null }>(
+        "SELECT amount, source, paid, pool, model, prompt_estimate, uncapped, test_guard, shadow_cap_counted FROM reservations WHERE id = ?",
         input.reservationId,
       )
       .toArray()[0];
@@ -1246,8 +1253,16 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // estimate, never assume the attempt was free.
       const ledgerUsage = input.usage ?? estimate?.usage ?? estimate?.prompt ?? (reservation.prompt_estimate ? this.#estimate(row, reservation.prompt_estimate, 0).prompt : undefined);
       const actualUsd = ledgerUsage ? costAtPrices(ledgerUsage, prices) : 0;
-      const ledgerTokens = ledgerUsage ? ledgerUsage.promptTokens + ledgerUsage.completionTokens : 0;
-      const shadowUsd = (usdPerMillionReal(prices) * ledgerTokens) / 1_000_000;
+      // ENG-514 slice 2 (Sina's B): incremental is the spend past the account's normal weekly
+      // DeepSeek cap, split pro rata by counted tokens. Under the cap the attempt is shadow;
+      // over it the whole attempt is incremental; a crossing attempt splits. Never negative.
+      const capCounted = reservation.shadow_cap_counted ?? 0;
+      const ledgerCounted = Math.max(0, finalCharged > 0 ? finalCharged : ledgerUsage ? chargedTokens(ledgerUsage, input.noUsage?.cachedTokenWeight ?? 0) : 0);
+      const afterCounted = countedThisWeek(this.ctx.storage.sql, DEEPSEEK_MODEL, input.now);
+      const beforeCounted = Math.max(0, afterCounted - finalCharged);
+      const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledgerCounted, capCounted) - Math.min(beforeCounted, capCounted)) : ledgerCounted;
+      const incrementalUsd = reservation.uncapped === 1 && ledgerCounted > 0 ? Math.max(0, (actualUsd * (ledgerCounted - underCounted)) / ledgerCounted) : 0;
+      const shadowUsd = Math.max(0, actualUsd - incrementalUsd);
       const tier = tierOf(this.#plan(input.now) === "pro", readMeta(this.ctx.storage.sql, META.tier));
       const record = input.record;
       providerAttempt = {
@@ -1264,10 +1279,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
         actualUsd,
         reportedUsd: input.credit.reportedUsd ?? null,
         shadowUsd,
-        incrementalUsd: actualUsd - shadowUsd,
+        incrementalUsd,
         status: record.status,
         estimated: input.usage === undefined ? 1 : 0,
         uncapped: reservation.uncapped === 1 ? 1 : 0,
+        internal: readMeta(this.ctx.storage.sql, INTERNAL_META) !== undefined ? 1 : 0,
         weekStart: weekStart(record.at),
       };
     }
@@ -2183,8 +2199,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
   async sweep(now: number): Promise<number> {
     const row = this.#current(now);
     const stale = this.ctx.storage.sql
-      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null; uncapped: number | null; stop_loss_id: string | null }>(
-        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate, uncapped, stop_loss_id FROM reservations WHERE expires_at <= ?",
+      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null; uncapped: number | null; stop_loss_id: string | null; shadow_cap_counted: number | null }>(
+        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate, uncapped, stop_loss_id, shadow_cap_counted FROM reservations WHERE expires_at <= ?",
         now,
       )
       .toArray();
@@ -2217,7 +2233,13 @@ export class AccountObject extends DurableObject<AccountEnv> {
         const prices = model ? attemptListPrices(model, provider) : undefined;
         const realTokens = prompt ? prompt.promptTokens + prompt.completionTokens : 0;
         const actualUsd = prompt && prices ? costAtPrices(prompt, prices) : 0;
-        const shadowUsd = prices ? (usdPerMillionReal(prices) * realTokens) / 1_000_000 : 0;
+        // ENG-514 slice 2: the same cap split as settle — spend past the normal weekly cap.
+        const capCounted = reservation.shadow_cap_counted ?? 0;
+        const ledgerCounted = prompt?.promptTokens ?? 0;
+        const beforeCounted = countedThisWeek(this.ctx.storage.sql, DEEPSEEK_MODEL, now);
+        const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledgerCounted, capCounted) - Math.min(beforeCounted, capCounted)) : ledgerCounted;
+        const incrementalUsd = reservation.uncapped === 1 && ledgerCounted > 0 ? Math.max(0, (actualUsd * (ledgerCounted - underCounted)) / ledgerCounted) : 0;
+        const shadowUsd = Math.max(0, actualUsd - incrementalUsd);
         const providerAttempt: ProviderAttempt = {
           at: reservation.created_at,
           githubId: row.github_id,
@@ -2232,10 +2254,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
           actualUsd,
           reportedUsd: null,
           shadowUsd,
-          incrementalUsd: actualUsd - shadowUsd,
+          incrementalUsd,
           status: "abandoned",
           estimated: 1,
           uncapped: reservation.uncapped === 1 ? 1 : 0,
+          internal: readMeta(this.ctx.storage.sql, INTERNAL_META) !== undefined ? 1 : 0,
           weekStart: weekStart(reservation.created_at),
         };
         await this.env.DIRECTORY.getByName("directory").recordRequest({
@@ -2259,7 +2282,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
         // ENG-514 slice 2: an abandoned uncapped attempt still settles the global stop-loss once.
         if (reservation.stop_loss_id !== null && reservation.uncapped === 1 && this.env.STOPLOSS) {
           await this.env.STOPLOSS.getByName("deepseek-test")
-            .settle({ id: reservation.stop_loss_id, incrementalUsd: providerAttempt.incrementalUsd, now })
+            .settle({ id: reservation.stop_loss_id, incrementalUsd: providerAttempt.incrementalUsd, weekStart: weekStart(reservation.created_at), now })
             .catch((error: unknown) => console.error("stop-loss settle failed", error instanceof Error ? error.name : "error"));
         }
       }

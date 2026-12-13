@@ -32,6 +32,7 @@ export const PROVIDER_LEDGER_SCHEMA = [
      status            TEXT NOT NULL,
      estimated         INTEGER NOT NULL,
      uncapped          INTEGER NOT NULL,
+     internal          INTEGER NOT NULL,
      week_start        INTEGER NOT NULL
    )`,
   `CREATE INDEX IF NOT EXISTS provider_attempts_at ON provider_attempts (at)`,
@@ -58,14 +59,16 @@ export interface ProviderAttempt {
   status: string;
   estimated: number;
   uncapped: number;
+  /** The ENG-566 internal-service-account flag (not the admin flag): admin reports split on it. */
+  internal: number;
   weekStart: number;
 }
 
 /** Writes one attempt's row. One INSERT: a settle that runs twice never reaches here twice. */
 export function recordProviderAttempt(sql: MeterSql, attempt: ProviderAttempt): void {
   sql.exec(
-    `INSERT INTO provider_attempts (at, github_id, is_admin, plan, model, provider, prompt_tokens, cached_tokens, completion_tokens, rate_version, actual_usd, reported_usd, shadow_usd, incremental_usd, status, estimated, uncapped, week_start)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO provider_attempts (at, github_id, is_admin, plan, model, provider, prompt_tokens, cached_tokens, completion_tokens, rate_version, actual_usd, reported_usd, shadow_usd, incremental_usd, status, estimated, uncapped, internal, week_start)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     attempt.at,
     attempt.githubId,
     attempt.isAdmin ? 1 : 0,
@@ -83,6 +86,7 @@ export function recordProviderAttempt(sql: MeterSql, attempt: ProviderAttempt): 
     attempt.status,
     attempt.estimated,
     attempt.uncapped,
+    attempt.internal ? 1 : 0,
     attempt.weekStart,
   );
 }

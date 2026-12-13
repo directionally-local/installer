@@ -243,6 +243,8 @@ export interface Service {
   directory(): any;
   account(githubId: number): any;
   stopLoss(): any;
+  /** ENG-514: activates the stop-loss window at this clock's Monday 00:00 UTC (required for uncapped). */
+  activateStopLoss(): Promise<void>;
   namespaces: Record<string, FakeNamespace<unknown>>;
   /** Work started beside requests (HandlerOptions.background), not yet waited for. */
   background: Array<Promise<unknown>>;
@@ -736,6 +738,11 @@ export async function createService(vars: Record<string, string> = {}, options: 
     directory: () => namespaces.DIRECTORY.getByName("directory"),
     account: (githubId) => namespaces.ACCOUNT.getByName(accountObjectName(githubId)),
     stopLoss: () => namespaces.STOPLOSS!.getByName("deepseek-test"),
+    activateStopLoss: async () => {
+      const { weekStart } = await import("../src/week.js");
+      const stopLoss = namespaces.STOPLOSS!.getByName("deepseek-test") as { activate(input: { at: number; now: number }): Promise<unknown> };
+      await stopLoss.activate({ at: weekStart(clock.now), now: clock.now });
+    },
     namespaces: namespaces as never,
   };
   requestsOf.set(request, service);
