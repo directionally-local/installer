@@ -7218,6 +7218,11 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if (!Number.isInteger(days) || days < 1 || days > 366) return apiError(400, "invalid_request", "Use ?days=1 to 366.");
     return json(await directory(c).agentsReport({ now, days, adminIds: [...c.config.adminGithubIds] }));
   }
+  if (method === "GET" && rest === "dl-versions") {
+    // ENG-594: each account active this UTC week and the dl version it last reported, so the stats
+    // feed can show the share on 0.81+, 0.80 and older. Read-only, admins left out, no content.
+    return json(await directory(c).dlVersionWeek({ now, adminIds: [...c.config.adminGithubIds] }));
+  }
   if (method === "GET" && rest === "agent-requests") {
     // Coding agents people asked dl to support (agent-request.ts), newest first. User content.
     return json(agentRequestsJson(await directory(c).agentRequests()));

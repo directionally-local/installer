@@ -147,12 +147,13 @@ describe("stream metering", () => {
 
 describe("events", () => {
   it("drops props outside the allowlist", () => {
-    assert.deepEqual(cleanProps({ turns: 2.7, prompt: "x", code: "y", filePath: "/a", errorCode: "E1", autopilotVersion: "3.1.2", toolCalls: [] }), {
+    assert.deepEqual(cleanProps({ turns: 2.7, prompt: "x", code: "y", filePath: "/a", errorCode: "E1", autopilotVersion: "3.1.2", dlVersion: "0.82.0", toolCalls: [] }), {
       turns: 2,
       errorCode: "E1",
       autopilotVersion: "3.1.2",
+      dlVersion: "0.82.0",
     });
-    assert.deepEqual(cleanProps({ model: "m".repeat(101), durationMs: -1, os: 3 }), {});
+    assert.deepEqual(cleanProps({ model: "m".repeat(101), dlVersion: "0".repeat(41), durationMs: -1, os: 3 }), {});
     assert.deepEqual(cleanProps("nope"), {});
   });
 

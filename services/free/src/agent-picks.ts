@@ -418,6 +418,53 @@ function parseList(text: string): string[] {
   }
 }
 
+// ─── dl version share (ENG-594) ─────────────────────────────────────────────
+
+/** One weekly-active account and the dl version it last reported, if any. */
+export interface DlVersionPerson {
+  githubId: number;
+  login: string | null;
+  /** The latest version the router recorded for this account; null when it never sent one. */
+  dlVersion: string | null;
+}
+
+export interface DlVersionShare {
+  /** Monday 00:00 UTC of the week read, ISO date. */
+  weekStart: string;
+  /**
+   * Every account that made a request this UTC week (admins out), one row each, so the reader
+   * buckets and can drop internal accounts the way every other feed total does.
+   */
+  people: DlVersionPerson[];
+}
+
+/**
+ * ENG-594: which dl version each weekly-active account runs, for the stats feed's version share.
+ * Active is at least one request this UTC week (person_daily), so the denominator is the same as
+ * the feed's weekly actives; the version is the latest one the router recorded
+ * (agent_pick_people.dl_version, kept since dl 0.51), null for accounts that never sent one.
+ * Read-only: ids, logins and versions only, no content.
+ */
+export function dlVersionWeek(sql: Sql, input: { now: number; adminIds: readonly number[] }): DlVersionShare {
+  const week = weekStart(input.now);
+  const from = Math.floor(week / DAY_MS);
+  const admins = JSON.stringify([...input.adminIds]);
+  const people = sql
+    .exec<{ github_id: number; login: string | null; dl_version: string | null }>(
+      `SELECT d.github_id, p.login, a.dl_version
+         FROM (SELECT DISTINCT github_id FROM person_daily WHERE day >= ? AND requests > 0 AND is_admin = 0) d
+         LEFT JOIN people p ON p.github_id = d.github_id
+         LEFT JOIN agent_pick_people a ON a.github_id = d.github_id
+        WHERE ${notAdmin("d.github_id")}
+        ORDER BY d.github_id`,
+      from,
+      admins,
+    )
+    .toArray()
+    .map((row) => ({ githubId: row.github_id, login: row.login, dlVersion: row.dl_version }));
+  return { weekStart: isoDay(week), people };
+}
+
 // ─── The admin home's card ──────────────────────────────────────────────────
 
 const n = (value: number) => value.toLocaleString("en-US");

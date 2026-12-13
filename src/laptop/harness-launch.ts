@@ -7,6 +7,7 @@ import { findAutopilot, type AutopilotCommand } from "./autopilot.js";
 import { freeTierAccessToken, type FreeTierToken } from "./free-tier-token.js";
 import { browserSignIn, dlKeyPlan, readDlKey, type DlKey } from "./dl-key.js";
 import { palette } from "../ui.js";
+import { dlVersion } from "../versions.js";
 import { oneLine } from "./printable.js";
 import { telemetryOff } from "./telemetry.js";
 import { offerInvite } from "./invite.js";
@@ -314,7 +315,7 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
           await call(`${origin}/v1/events`, {
             method: "POST",
             headers: session.headers({ "content-type": "application/json" }),
-            body: JSON.stringify({ events: [{ id: `${session.id}-${++session.count}`, type, sessionId: session.id, at: new Date(now()).toISOString(), props: optedOut ? {} : { harness: session.harness, os: platform(), ...props } }] }),
+            body: JSON.stringify({ events: [{ id: `${session.id}-${++session.count}`, type, sessionId: session.id, at: new Date(now()).toISOString(), props: optedOut ? {} : { harness: session.harness, os: platform(), dlVersion: dlVersion(), ...props } }] }),
             redirect: "error",
             signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
           });
