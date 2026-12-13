@@ -414,6 +414,9 @@ export async function autoUpdateBeforeAgent(
   } catch {
     return "failed";
   }
+  // The line above promised the update; say so when it didn't happen (a global npm prefix that
+  // needs sudo, no network for the installer). Once a day at most, like the check.
+  if (result === "failed" && latest !== undefined) io.err("  the automatic dl update failed; run dl update\n");
   return result;
 }
 
