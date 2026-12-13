@@ -440,3 +440,17 @@ export function allowancePrices(model: FreeModel): Prices {
 export function creditPrices(model: FreeModel): Prices {
   return model.creditPrices ?? model.prices;
 }
+
+/**
+ * The version of the price table. Bump it in the same change whenever any model's `prices` or
+ * `creditPrices` change, so a ledger row says which rates it was costed at.
+ */
+export const RATE_VERSION = "2026-12-05";
+
+/**
+ * What one provider attempt costs at list rate: OpenRouter is billed at the model's own list
+ * prices; every other upstream at its `creditPrices`, which `onUpstream` already swapped in.
+ */
+export function attemptListPrices(model: FreeModel, provider: Provider): Prices {
+  return provider === "openrouter" ? model.prices : creditPrices(model);
+}

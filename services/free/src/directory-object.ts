@@ -23,6 +23,7 @@ import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./c
 import { addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
 import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 import { DEEPSEEK_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
+import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, POOR_MODEL_WINDOW_MS, ROUTING_SAFETY_SCHEMA, type AutoPauseDecision, type PoorModelDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
@@ -301,6 +302,8 @@ export interface RequestRecord {
   sessionKey?: string | null;
   /** Its session for GPT-6's trust gate (gpt6-trust.ts): the session id, or "harness:<key id>". Not stored on the row. */
   trustSession?: string;
+  /** ENG-514: the provider attempt this record settles, for the global ledger (provider-ledger.ts). */
+  providerAttempt?: ProviderAttempt;
 }
 
 /**
@@ -1396,7 +1399,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -4378,6 +4381,8 @@ export class DirectoryObject extends DurableObject {
         record.sessionKey ?? null,
         record.failover ? 1 : 0,
       );
+      // ENG-514: one row per provider attempt, in the same transaction as its request record.
+      if (record.providerAttempt) recordProviderAttempt(this.ctx.storage.sql, record.providerAttempt);
       const admin = record.isAdmin ? 1 : 0;
       // Three buckets: admins; paid usage (Pro, top-ups); and free usage, the only one the caps count.
       const paid = !admin && record.paid === true;
@@ -5619,13 +5624,15 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * One bounded step of the raw log's retention: deletes at most PRUNE_BATCH_ROWS of the oldest
-   * `requests` and of the oldest `events` from before the kept whole UTC days (`rawLogKeepDays`,
-   * at most RAW_LOG_MAX_KEEP_DAYS). Nothing is lost that a reader needs: every all-time number reads the
-   * rollups `recordRequest` and `recordEvents` keep. Just before the first row of a UTC day goes,
-   * that day's latency percentiles are kept (`latency_daily`), and pruned free requests no session
-   * event covered are carried for the dl-only check (abuse.ts outsideDl). `more`: call again.
+   * `requests`, `provider_attempts` (the ENG-514 ledger, which has no rollup of its own) and
+   * `events` from before the kept whole UTC days (`rawLogKeepDays`, at most
+   * RAW_LOG_MAX_KEEP_DAYS). Nothing is lost that a reader needs: every all-time number reads the
+   * rollups `recordRequest` and `recordEvents` keep, and the stop-loss reads only the current week.
+   * Just before the first row of a UTC day goes, that day's latency percentiles are kept
+   * (`latency_daily`), and pruned free requests no session event covered are carried for the
+   * dl-only check (abuse.ts outsideDl). `more`: call again.
    */
-  async pruneRawLogs(now: number, envKeepDays: number): Promise<{ keepDays: number; requests: number; events: number; more: boolean }> {
+  async pruneRawLogs(now: number, envKeepDays: number): Promise<{ keepDays: number; requests: number; attempts: number; events: number; more: boolean }> {
     const keepDays = this.#keepDays(envKeepDays);
     const cutoff = (Math.floor(now / DAY_MS) - keepDays) * DAY_MS;
     const sql = this.ctx.storage.sql;
@@ -5668,6 +5675,8 @@ export class DirectoryObject extends DurableObject {
         );
       }
       if (rows.length > 0) sql.exec("DELETE FROM requests WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(rows.map((row) => row.id)));
+      // ENG-514: the provider-attempt ledger is raw log too, with no rollup to fall back on.
+      const attempts = sql.exec("DELETE FROM provider_attempts WHERE id IN (SELECT id FROM provider_attempts WHERE at < ? ORDER BY at LIMIT ?) RETURNING 1", cutoff, PRUNE_BATCH_ROWS).toArray().length;
       const events = sql.exec("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE at < ? ORDER BY at LIMIT ?) RETURNING 1", cutoff, PRUNE_BATCH_ROWS).toArray().length;
       if (rows.length > 0 || events > 0) {
         const before = this.#pruned();
@@ -5676,7 +5685,7 @@ export class DirectoryObject extends DurableObject {
           JSON.stringify({ at: now, requests: before.requests + rows.length, events: before.events + events }),
         );
       }
-      return { keepDays, requests: rows.length, events, more: rows.length === PRUNE_BATCH_ROWS || events === PRUNE_BATCH_ROWS };
+      return { keepDays, requests: rows.length, attempts, events, more: rows.length === PRUNE_BATCH_ROWS || attempts === PRUNE_BATCH_ROWS || events === PRUNE_BATCH_ROWS };
     });
   }
 
@@ -6997,6 +7006,7 @@ export class DirectoryObject extends DurableObject {
 /** The tables GET /admin/metrics counts rows of: the raw log, its rollups and the other big ones. */
 const STORAGE_TABLES = [
   "requests",
+  "provider_attempts",
   "events",
   "daily_activity",
   "person_daily",

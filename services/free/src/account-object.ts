@@ -3,7 +3,8 @@ import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.j
 import type { DirectoryObject, RequestRecord } from "./directory-object.js";
 import type { Policy } from "./queue.js";
 import type { Alert, ServingContext } from "./alerts.js";
-import { DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
+import { DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, RATE_VERSION, attemptListPrices, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
+import type { ProviderAttempt } from "./provider-ledger.js";
 import type { CostGuardMode, FreeConfig, Upstream } from "./config.js";
 import type { Level } from "./admission.js";
 import {
@@ -1226,7 +1227,49 @@ export class AccountObject extends DurableObject<AccountEnv> {
         );
       }
     });
-    const alerts = await this.#writeRecord(input, input.usage ?? estimate?.usage, finalCharged, finalCost, reservation.paid === 1, estimate);
+    // ENG-514: one ledger row per provider attempt. Only the first settlement of a reservation
+    // writes it (a repeat finds no reservation and returns above), and only when the caller named
+    // the serving upstream's prices: a direct unit settle with no provider isn't an attempt.
+    let providerAttempt: ProviderAttempt | undefined;
+    if (input.record && input.credit) {
+      const prices = input.credit.prices;
+      // A failed attempt that charged nothing still read the prompt: cost that prompt-only
+      // estimate, never assume the attempt was free.
+      const ledgerUsage = input.usage ?? estimate?.usage ?? estimate?.prompt ?? (reservation.prompt_estimate ? this.#estimate(row, reservation.prompt_estimate, 0).prompt : undefined);
+      const actualUsd = ledgerUsage ? costAtPrices(ledgerUsage, prices) : 0;
+      const ledgerTokens = ledgerUsage ? ledgerUsage.promptTokens + ledgerUsage.completionTokens : 0;
+      const shadowUsd = (usdPerMillionReal(prices) * ledgerTokens) / 1_000_000;
+      const tier = tierOf(this.#plan(input.now) === "pro", readMeta(this.ctx.storage.sql, META.tier));
+      const record = input.record;
+      providerAttempt = {
+        at: record.at,
+        githubId: record.githubId,
+        isAdmin: record.isAdmin,
+        plan: tier === "none" ? "free" : tier,
+        model: reservation.model ?? record.model,
+        provider: record.upstream ?? "openrouter",
+        promptTokens: ledgerUsage?.promptTokens ?? 0,
+        cachedTokens: ledgerUsage?.cachedTokens ?? 0,
+        completionTokens: ledgerUsage?.completionTokens ?? 0,
+        rateVersion: RATE_VERSION,
+        actualUsd,
+        reportedUsd: input.credit.reportedUsd ?? null,
+        shadowUsd,
+        incrementalUsd: actualUsd - shadowUsd,
+        status: record.status,
+        estimated: input.usage === undefined ? 1 : 0,
+        uncapped: reservation.uncapped === 1 ? 1 : 0,
+        weekStart: weekStart(record.at),
+      };
+    }
+    const alerts = await this.#writeRecord(
+      providerAttempt && input.record ? { ...input, record: { ...input.record, providerAttempt } } : input,
+      input.usage ?? estimate?.usage,
+      finalCharged,
+      finalCost,
+      reservation.paid === 1,
+      estimate,
+    );
     return {
       charged: finalCharged,
       costUsd: finalCost,
@@ -2120,8 +2163,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
   async sweep(now: number): Promise<number> {
     const row = this.#current(now);
     const stale = this.ctx.storage.sql
-      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null }>(
-        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate FROM reservations WHERE expires_at <= ?",
+      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null; uncapped: number | null }>(
+        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate, uncapped FROM reservations WHERE expires_at <= ?",
         now,
       )
       .toArray();
@@ -2148,6 +2191,33 @@ export class AccountObject extends DurableObject<AccountEnv> {
         }
       });
       if (row && this.env.DIRECTORY) {
+        // ENG-514: an abandoned reservation is still a provider attempt: the prompt it read is
+        // costed at the serving upstream's list prices, with the plan-mix shadow beside it.
+        const tier = tierOf(this.#plan(now) === "pro", readMeta(this.ctx.storage.sql, META.tier));
+        const prices = model ? attemptListPrices(model, provider) : undefined;
+        const realTokens = prompt ? prompt.promptTokens + prompt.completionTokens : 0;
+        const actualUsd = prompt && prices ? costAtPrices(prompt, prices) : 0;
+        const shadowUsd = prices ? (usdPerMillionReal(prices) * realTokens) / 1_000_000 : 0;
+        const providerAttempt: ProviderAttempt = {
+          at: reservation.created_at,
+          githubId: row.github_id,
+          isAdmin: row.is_admin === 1,
+          plan: tier === "none" ? "free" : tier,
+          model: model?.id ?? DEFAULT_MODEL,
+          provider,
+          promptTokens: prompt?.promptTokens ?? 0,
+          cachedTokens: prompt?.cachedTokens ?? 0,
+          completionTokens: prompt?.completionTokens ?? 0,
+          rateVersion: RATE_VERSION,
+          actualUsd,
+          reportedUsd: null,
+          shadowUsd,
+          incrementalUsd: actualUsd - shadowUsd,
+          status: "abandoned",
+          estimated: 1,
+          uncapped: reservation.uncapped === 1 ? 1 : 0,
+          weekStart: weekStart(reservation.created_at),
+        };
         await this.env.DIRECTORY.getByName("directory").recordRequest({
           githubId: row.github_id,
           isAdmin: row.is_admin === 1,
@@ -2164,6 +2234,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
           creditUsd,
           ...(reservation.paid === 1 ? { paid: true } : {}),
           family: familyOfPool(reservation.pool),
+          providerAttempt,
         });
       }
     }

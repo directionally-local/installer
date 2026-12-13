@@ -77,7 +77,7 @@ import {
 } from "./messages.js";
 import { codeAge, confirmPage, consentPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
 import { chargedTokens, costAtPrices, costOf, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, streamedOutputTokens, type Usage } from "./quota.js";
-import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
+import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, attemptListPrices, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { EMAIL_CODE_TTL_MS } from "./paid-auth.js";
 import { normalizeEventCode, parseEventCodeInput, type EventCodeRow } from "./event-codes.js";
@@ -5817,7 +5817,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       record,
       policy: policyOf(gate.config),
       serving: servingContext(c, gate.config, model, gate.providerSpend),
-      credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: creditPrices(model) },
+      credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: attemptListPrices(model, provider) },
     });
     if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
     // Path E (ENG-99): a referred account's first served request pays the referrer 100M and the
