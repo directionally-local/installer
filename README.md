@@ -1,5 +1,7 @@
 # Directionally Local installer
 
+[![npm downloads per month](https://img.shields.io/npm/dm/directionallylocal?label=npm%20downloads)](https://www.npmjs.com/package/directionallylocal)
+
 dl gives your coding agent open models (DeepSeek, Kimi) on one flat plan. It's a router: run `dl`, sign in through the browser, and it opens the coding agent you already use (Claude Code, OpenCode, Pi, T3 Code, Cursor, Cline, Zed, Codex CLI, Aider, Goose…) on your [dl.new](https://dl.new) plan. [Autopilot](https://github.com/directionally-local/autopilot), dl's own open-source agent, is optional.
 
 On your own server, dl also runs background tasks: each runs in its own [Hotcell](https://github.com/directionally-local/hotcell) sandbox, driven by Autopilot, and comes back as a pull request, even with your laptop closed. On an Nvidia GPU you own, `dl model` sets up an open model, tests it, and connects dl to it; see [On your own GPUs](#on-your-own-gpus).
