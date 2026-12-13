@@ -1177,10 +1177,10 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const planUsd = input.credit ? (usdPerMillionReal(input.credit.prices) * realTokens) / 1_000_000 : 0;
     // ENG-514: the actual provider cost of an experimental DeepSeek attempt, at the serving
     // upstream's credit prices, for the per-account weekly dollar guard.
-    const providerUsage = input.usage ?? estimate?.usage;
+    const providerUsage = input.usage ?? estimate?.usage ?? estimate?.prompt ?? (reservation.prompt_estimate ? this.#estimate(row, reservation.prompt_estimate, 0).prompt : undefined);
     const providerPrices = input.credit?.prices ?? (reservation.model ? modelById(reservation.model)?.prices : undefined);
-    const providerUsd = reservation.uncapped === 1 && reservation.model === DEEPSEEK_MODEL
-      ? input.credit?.reportedUsd ?? (providerUsage && providerPrices ? costAtPrices(providerUsage, providerPrices) : 0)
+    const providerUsd = reservation.uncapped === 1 && reservation.model === DEEPSEEK_MODEL && providerUsage && providerPrices
+      ? (input.credit?.reportedUsd ?? costAtPrices(providerUsage, providerPrices))
       : 0;
     this.ctx.storage.transactionSync(() => {
       this.#charge(row.github_id, input.reservationId, reservation.source, reservation.pool, finalCharged, finalCost, input.now, reservation.model);

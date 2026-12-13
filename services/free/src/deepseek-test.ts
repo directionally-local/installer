@@ -7,7 +7,7 @@
  * back onto the shadow meter for the rest of the UTC week.
  */
 import { readMeta, writeMeta, type MeterSql } from "./plan-meter.js";
-import type { PlanTier } from "./plans.js";
+import { BUDGET_UNITS, type PlanTier } from "./plans.js";
 import { weekStart } from "./week.js";
 
 export type DeepseekTestPlan = "plus" | "max";
@@ -42,6 +42,15 @@ export function deepseekTestState(input: { plan: PlanTier; on: boolean; latchGua
   const guardUsd = DEEPSEEK_TEST_GUARD_USD[plan];
   const latchedForPlan = input.latchGuardUsd > 0 && guardUsd <= input.latchGuardUsd;
   return { plan, guardUsd, uncapped: input.spendUsd < guardUsd && !latchedForPlan };
+}
+
+/**
+ * The counted tokens a week's experimental-DeepSeek draw exempts from the shared budget: the
+ * stored budget units (counted × the asked model's rate × BUDGET_UNITS) back at counted tokens.
+ * The one conversion every rebuilt meter uses, so the exemption is the same number everywhere.
+ */
+export function deepseekTestExemptCounted(units: number): number {
+  return Math.max(0, units) / BUDGET_UNITS;
 }
 
 export function addDeepseekTestSpend(sql: MeterSql, now: number, usd: number): void {
