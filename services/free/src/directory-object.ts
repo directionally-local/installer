@@ -5716,15 +5716,15 @@ export class DirectoryObject extends DurableObject {
     const all = sql.exec<{ actual: number | null; attempts: number }>("SELECT SUM(actual_usd) AS actual, COUNT(*) AS attempts FROM provider_attempts WHERE week_start = ?", week).toArray()[0];
     const since = Math.floor(input.now / DAY_MS) * DAY_MS - 6 * DAY_MS;
     const days = sql
-      .exec<{ day: number; cohort: number | null; all: number | null }>(
+      .exec<{ day: number; cohort: number | null; total: number | null }>(
         `SELECT (at / ${DAY_MS}) * ${DAY_MS} AS day,
                 SUM(CASE WHEN uncapped = 1 THEN actual_usd ELSE 0 END) AS cohort,
-                SUM(actual_usd) AS all
+                SUM(actual_usd) AS total
            FROM provider_attempts WHERE at >= ? GROUP BY day ORDER BY day`,
         since,
       )
       .toArray()
-      .map((entry) => ({ date: new Date(entry.day).toISOString().slice(0, 10), cohortActualUsd: entry.cohort ?? 0, allActualUsd: entry.all ?? 0 }));
+      .map((entry) => ({ date: new Date(entry.day).toISOString().slice(0, 10), cohortActualUsd: entry.cohort ?? 0, allActualUsd: entry.total ?? 0 }));
     const accounts = sql
       .exec<{ github_id: number; plan: string; actual: number | null; shadow: number | null; incremental: number | null; attempts: number; last: number | null }>(
         `SELECT github_id, MAX(plan) AS plan, SUM(actual_usd) AS actual, SUM(shadow_usd) AS shadow, SUM(incremental_usd) AS incremental, COUNT(*) AS attempts, MAX(at) AS last

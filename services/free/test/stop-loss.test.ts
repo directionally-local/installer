@@ -252,3 +252,17 @@ describe("ENG-514 stop-loss: the activation endpoint", () => {
     assert.equal(body.coordinator.endsAt, MONDAY + STOP_LOSS_WEEKS * 7 * DAY);
   });
 });
+
+describe("ENG-514 stop-loss: the admin report", () => {
+  it("answers with the coordinator state and the ledger view (the day rows use a non-reserved alias)", async () => {
+    const { service } = await world();
+    const cookie = await adminSignIn(service.request);
+    const response = await service.request("GET", "/admin/deepseek-test", { headers: { cookie } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as Record<string, any>;
+    assert.equal(body.coordinator.tripped, false);
+    assert.equal(body.coordinator.activatedAt, null);
+    assert.ok(body.report);
+    assert.deepEqual(body.report.allPlans, { actualUsd: 0, attempts: 0 });
+  });
+});
