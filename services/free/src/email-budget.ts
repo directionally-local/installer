@@ -24,7 +24,7 @@
  *   code           a 6-digit sign-in or email-change code (paid-web.ts)
  *   transactional  what someone is waiting for or must know: the "finish setting up" claim email,
  *                  the paid welcome (key, commands, limits, refund), plan_80, an answer to an
- *                  access request
+ *                  access request, the founder follow-up after a cancellation (cancel_why)
  *   bulk           everything else: lifecycle (welcome_*, didnt_start, week_80, trial_80,
  *                  gone_quiet, weekly_reset, plan_reset) and the owner's broadcasts
  *
@@ -69,7 +69,7 @@ export function emailBudgetOf(config: EmailBudgetSettingsConfig): EmailBudget {
 }
 
 /** The user-email kinds people are waiting for; every other kind is bulk. */
-export const TRANSACTIONAL_KINDS: readonly (UserEmailKind | "claim")[] = ["welcome_paid", "plan_80", "plan_cap", "access_granted", "access_granted_trial", "claim", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100"];
+export const TRANSACTIONAL_KINDS: readonly (UserEmailKind | "claim")[] = ["welcome_paid", "plan_80", "plan_cap", "access_granted", "access_granted_trial", "claim", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "cancel_why"];
 
 /** Where bulk mail goes when RESEND_API_KEY is set beside the USER_EMAIL binding (runtime setting `broadcastEmailProvider`). */
 export const BROADCAST_EMAIL_PROVIDERS = ["resend", "cloudflare"] as const;

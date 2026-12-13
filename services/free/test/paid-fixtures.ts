@@ -58,6 +58,10 @@ export interface FakeSubscription {
   item: string;
   current_period_end: number;
   cancel_at_period_end: boolean;
+  /** Unix seconds a cancellation was set or the subscription ended (the backfill's window). */
+  canceled_at?: number | null;
+  ended_at?: number | null;
+  cancel_at?: number | null;
   latest_invoice: string;
   metadata: Record<string, string>;
   /** Unix seconds the subscription was created. */
@@ -397,6 +401,9 @@ export class FakeStripe {
       customer: subscription.customer,
       status: subscription.status,
       cancel_at_period_end: subscription.cancel_at_period_end,
+      canceled_at: subscription.canceled_at ?? null,
+      ended_at: subscription.ended_at ?? null,
+      cancel_at: subscription.cancel_at ?? null,
       latest_invoice: subscription.latest_invoice,
       metadata: subscription.metadata,
       created: subscription.created,

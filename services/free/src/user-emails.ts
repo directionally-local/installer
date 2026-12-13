@@ -22,8 +22,8 @@
  * When each one goes out is in user-email-send.ts.
  */
 
-import { allowanceTokens, approxTokens, planLimits, type Plan, type PlanSettingsConfig } from "./plans.js";
-import { CACHING_LABEL, planAllowanceText } from "./plan-prices.js";
+import { allowanceTokens, approxTokens, planLimits, planName, type Plan, type PlanSettingsConfig } from "./plans.js";
+import { CACHING_LABEL, planAllowanceText, PLANS, type PlanId } from "./plan-prices.js";
 
 export type UserEmailKind =
   | "welcome"
@@ -50,7 +50,8 @@ export type UserEmailKind =
   | "free_80"
   | "free_100"
   | "tips_d0"
-  | "nudge_30";
+  | "nudge_30"
+  | "cancel_why";
 
 /** The welcome kinds: held back while the person waits in line for free tokens. */
 export const WELCOME_KINDS: readonly UserEmailKind[] = ["welcome", "welcome_basic", "welcome_starter", "welcome_starter_small", "welcome_trial"];
@@ -430,6 +431,25 @@ if anything gets stuck during install or your first session, you can reply to th
 nicole / customer success at dl`,
   },
 
+  // 6. dl.new: the founder's follow-up after a paid plan is cancelled (paid-web.ts). Nicole's
+  // copy, approved by Ash: lower case, no offer, no promise. {planline} is the one line naming
+  // the plan and its monthly price ("your starter plan ($7/month)"), or "your dl.new plan" with
+  // no number when the price is not one of ours. Replies reach sina (USER_EMAIL_SENDERS).
+  cancel_why: {
+    subject: "about your dl plan",
+    body: `hey,
+
+hope you're well.
+
+you cancelled {planline}.
+
+i want to know 2 things: what went wrong, and what we could have done better.
+
+you can reply to this email directly. it comes straight to me and i read every one.
+
+sina`,
+  },
+
   // 3l. Experiment A1: the +30 minute "no first request" nudge (app.ts scheduledNudge), a 50/50
   // account holdout. Sina's copy, verbatim; no placeholders of its own.
   nudge_30: {
@@ -561,6 +581,36 @@ export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cach
   return `your ${plan} plan has ${planAllowanceText(plan, config)} ${CACHING_LABEL}, and it resets every week.`;
 }
 
+/** cancel_why's values (paid-web.ts): the one line naming the plan that was cancelled. */
+export interface CancelWhyValues {
+  /** "your plus plan ($20/month)", or "your dl.new plan" when the price isn't one of ours. */
+  planline: string;
+}
+
+/**
+ * The plans dl.new/pricing labels differently from planName: PLANS' own names carry the prices
+ * ("dl.new Ultra Fast $60") and planName says "Fast $60", while the pricing page calls those
+ * cards Ultra Fast Plus, Max and Pro. fast20 reads "Fast": its price is printed beside the name
+ * and "Ultra Fast $20 ($20/month)" would say it twice. Every other plan reads planName (Lite,
+ * Starter, Plus, Max), so a plan added to the catalogue later needs no change here.
+ */
+const PRICING_LABELS: Partial<Record<PlanId, string>> = {
+  fast20: "Fast",
+  fast60: "Ultra Fast Plus",
+  fast129: "Ultra Fast Max",
+  fast500: "Ultra Fast Pro",
+};
+
+/**
+ * cancel_why's plan line: the plan's name as dl.new/pricing labels it and its monthly price,
+ * all lower case ("your plus plan ($20/month)"). An unknown price id never guesses: it is
+ * "your dl.new plan", with no number.
+ */
+export function cancelPlanLine(plan: PlanId | undefined): string {
+  if (plan === undefined) return "your dl.new plan";
+  return `your ${(PRICING_LABELS[plan] ?? planName(plan)).toLowerCase()} plan ($${PLANS[plan].priceUsd}/month)`;
+}
+
 /** weekly_reset's own values: the person's weekly tokens, Full's, and their invite code. */
 export interface WeeklyResetValues {
   tokens: number;
@@ -634,7 +684,7 @@ const PRO_OR_TOPUP = /dl pro or a top up/g;
  */
 export function renderUserEmail(
   kind: UserEmailKind,
-  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues; tips?: TipsEmailValues },
+  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues; tips?: TipsEmailValues; cancelWhy?: CancelWhyValues },
 ): UserEmailCopy {
   const reset = values.weeklyReset;
   const named: Record<string, string> = {
@@ -653,6 +703,7 @@ export function renderUserEmail(
     ...(values.planReset ?? {}),
     ...(values.trial ?? {}),
     ...(values.tips ?? {}),
+    ...(values.cancelWhy ?? {}),
   };
   const fill = (text: string) => {
     const filled = text.replace(/\{(\w+)\}/g, (match, name: string) => named[name] ?? match);
