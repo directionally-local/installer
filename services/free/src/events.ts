@@ -25,6 +25,9 @@ const SHORT_TEXT: Record<string, number> = {
   exitReason: 64,
   errorCode: 64,
   autopilotVersion: 32,
+  // ENG-594: the dl release that sent the event (dl's own version, e.g. "0.82.0"), so the feed can
+  // show which share of people run a version new enough for the meter and invite lines.
+  dlVersion: 40,
   os: 32,
   // The coding agent dl launched other than Autopilot (`dl claude`: "claude-code").
   harness: 32,

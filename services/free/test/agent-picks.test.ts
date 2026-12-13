@@ -209,6 +209,47 @@ describe("GET /admin/agents", () => {
   });
 });
 
+describe("GET /admin/dl-versions", () => {
+  it("lists each account active this UTC week with the dl version it last reported, admins out", async () => {
+    const s = await createService(VARS);
+    const alice = (await s.signIn({ id: 100, login: "alice" })).access_token;
+    const bob = (await s.signIn({ id: 101, login: "bob" })).access_token;
+    const carol = (await s.signIn({ id: 102, login: "carol" })).access_token;
+    await s.signIn({ id: ADMIN_ID, login: "owner" });
+    assert.equal((await pick(s, alice, { agent: "claude-code", dlVersion: "0.82.0" })).status, 202);
+    assert.equal((await pick(s, bob, { agent: "autopilot", dlVersion: "0.79.1" })).status, 202);
+    for (const token of [alice, bob, carol]) assert.equal((await chat(s, token)).status, 200);
+    // The admin's own traffic stays out, the same as every other feed total.
+    const admin = (await s.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    assert.equal((await chat(s, admin)).status, 200);
+
+    const response = await s.request("GET", "/admin/dl-versions", { headers: { cookie: await adminCookie(s) } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const data = (await response.json()) as { weekStart: string; people: Array<{ githubId: number; login: string | null; dlVersion: string | null }> };
+    assert.equal(data.weekStart, "2026-11-02", "Monday 00:00 UTC of the week NOW falls in");
+    // Carol made a request but never picked an agent: she reads as no version, not as absent.
+    assert.deepEqual(data.people, [
+      { githubId: 100, login: "alice", dlVersion: "0.82.0" },
+      { githubId: 101, login: "bob", dlVersion: "0.79.1" },
+      { githubId: 102, login: "carol", dlVersion: null },
+    ]);
+
+    // A request last week doesn't make someone active this week.
+    s.clock.now = NOW + 8 * DAY;
+    const aliceAgain = (await s.signIn({ id: 100, login: "alice" })).access_token;
+    assert.equal((await chat(s, aliceAgain)).status, 200);
+    const next = (await (await s.request("GET", "/admin/dl-versions", { headers: { cookie: await adminCookie(s) } })).json()) as typeof data;
+    assert.deepEqual(next.people.map((person) => person.githubId), [100]);
+  });
+
+  it("is for admins only", async () => {
+    const s = await createService(VARS);
+    const alice = (await s.signIn({ id: 100, login: "alice" })).access_token;
+    assert.equal((await s.request("GET", "/admin/dl-versions", { token: alice })).status, 401, "ENG-410: a device-flow token is never an admin one");
+    assert.equal((await s.request("GET", "/v1/admin/dl-versions", { headers: { cookie: await adminCookie(s) } })).status, 200);
+  });
+});
+
 describe("agentsCard", () => {
   it("renders the agents, cohorts and found tables, escaped", () => {
     const html = agentsCard({

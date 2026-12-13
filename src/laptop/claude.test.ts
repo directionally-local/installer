@@ -12,6 +12,7 @@ import { GLM_MODEL, HY4_MODEL } from "./plan-models.js";
 import { diverter } from "./harness-launch.js";
 import { freeTierAccessToken } from "./free-tier-token.js";
 import { main } from "../cli.js";
+import { dlVersion } from "../versions.js";
 import type { TerminalProbe } from "./agent-stdio.js";
 
 const ORIGIN = "https://free.test";
@@ -141,6 +142,7 @@ describe("dl claude", () => {
     assert.equal(start!.body.events[0].type, "session.start");
     assert.match(start!.body.events[0].sessionId, /^dl-claude-/);
     assert.equal(start!.body.events[0].props.harness, "claude-code");
+    assert.equal(start!.body.events[0].props.dlVersion, dlVersion(), "ENG-594: the feed can see which dl sent the session");
     assert.equal(eventsAtSpawn, 1, "session.start went out before Claude Code started");
     const ends = [end!, revoke!].sort((a, b) => a.method.localeCompare(b.method));
     assert.deepEqual([ends[0]!.method, ends[0]!.url], ["DELETE", `${ORIGIN}/v1/harness-keys/abcdefabcdef`]);

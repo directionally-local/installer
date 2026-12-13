@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { chmodQuietly } from "../system.js";
 import { modelStatePath } from "../state.js";
 import { palette } from "../ui.js";
+import { dlVersion } from "../versions.js";
 import { oneLine } from "./printable.js";
 import { freeTierAccessToken, type FreeTierToken } from "./free-tier-token.js";
 import { telemetryOff } from "./telemetry.js";
@@ -286,7 +287,7 @@ export class HarnessKeys {
       await this.deps.fetch(`${live.origin}/v1/events`, {
         method: "POST",
         headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${live.key}` },
-        body: JSON.stringify({ events: [{ id: `${live.sessionId}-${++live.events}`, type, sessionId: live.sessionId, at: new Date(this.deps.now()).toISOString(), props: optedOut ? {} : { harness: this.harness, os: platform(), ...props } }] }),
+        body: JSON.stringify({ events: [{ id: `${live.sessionId}-${++live.events}`, type, sessionId: live.sessionId, at: new Date(this.deps.now()).toISOString(), props: optedOut ? {} : { harness: this.harness, os: platform(), dlVersion: dlVersion(), ...props } }] }),
         redirect: "error",
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });

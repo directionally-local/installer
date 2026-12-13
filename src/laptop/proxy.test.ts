@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { conductorText, createProxyServer, localToken, proxyCommand, proxyPaths, proxyStatus, route, runProxy, serviceFiles, stopProxy, type ProxyPaths, type ProxyServer } from "./proxy.js";
 import { palette } from "../ui.js";
+import { dlVersion } from "../versions.js";
 
 interface Seen {
   method: string;
@@ -188,7 +189,9 @@ describe("dl proxy server", () => {
     // session.start went out before the first request.
     const order = service.seen.map((s) => s.path);
     assert.ok(order.indexOf("/v1/events") < order.indexOf("/anthropic/v1/messages?beta=true"));
-    assert.equal(JSON.parse(service.seen.find((s) => s.path === "/v1/events")!.body).events[0].type, "session.start");
+    const start = JSON.parse(service.seen.find((s) => s.path === "/v1/events")!.body).events[0];
+    assert.equal(start.type, "session.start");
+    assert.equal(start.props.dlVersion, dlVersion(), "ENG-594: the feed can see which dl sent the session");
 
     const count = await call(port, "/v1/messages/count_tokens", { headers: { "x-api-key": TOKEN }, body: "{}" });
     assert.equal(count.status, 200);

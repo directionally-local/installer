@@ -1,7 +1,7 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
-import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport } from "./agent-picks.js";
+import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, dlVersionWeek, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport, type DlVersionShare } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
 import { SLACK_FEEDBACK_SCHEMA, takeSlackPost as takeSlackPostRow } from "./slack-feedback.js";
 import { listProviderInquiries, PROVIDER_INQUIRY_SCHEMA, saveProviderInquiry, type ProviderInquiry, type ProviderInquiryInput } from "./provider-inquiry.js";
@@ -5953,6 +5953,11 @@ export class DirectoryObject extends DurableObject {
   /** Picks, usage, retention and paying people by coding agent over the last `days` days (admins left out). */
   async agentsReport(input: { now: number; days: number; adminIds: readonly number[] }): Promise<AgentsReport> {
     return agentsReport(this.ctx.storage.sql, input);
+  }
+
+  /** ENG-594: the dl version each account active this UTC week last reported (admins left out). */
+  async dlVersionWeek(input: { now: number; adminIds: readonly number[] }): Promise<DlVersionShare> {
+    return dlVersionWeek(this.ctx.storage.sql, input);
   }
 
   // ─── Personal notices and claim pages (personal-notice.ts) ──────────────────
