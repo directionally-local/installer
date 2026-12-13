@@ -266,3 +266,43 @@ describe("ENG-514 stop-loss: the admin report", () => {
     assert.deepEqual(body.report.allPlans, { actualUsd: 0, attempts: 0 });
   });
 });
+
+describe("ENG-514 stop-loss: the #product-eng webhook falls back to SLACK_ALERT_WEBHOOK_URL", () => {
+  it("posts to growth and the routing-safety webhook when PRODUCT_ENG_WEBHOOK_URL is unset", async () => {
+    const stop = await make(new FakeState("deepseek-test"), { GROWTH_WEBHOOK_URL: "https://hooks.slack.com/services/growth", SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/eng" });
+    await stop.activate({ at: MONDAY, now: NOW });
+    const urls: string[] = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => {
+      urls.push(String(url));
+      return new Response("ok");
+    }) as typeof fetch;
+    try {
+      await stop.rollback({ reason: "fallback test", now: NOW });
+      assert.deepEqual(urls, ["https://hooks.slack.com/services/growth", "https://hooks.slack.com/services/eng"]);
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+
+  it("prefers PRODUCT_ENG_WEBHOOK_URL when it is set", async () => {
+    const stop = await make(new FakeState("deepseek-test"), {
+      GROWTH_WEBHOOK_URL: "https://hooks.slack.com/services/growth",
+      PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/product",
+      SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/eng",
+    });
+    await stop.activate({ at: MONDAY, now: NOW });
+    const urls: string[] = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => {
+      urls.push(String(url));
+      return new Response("ok");
+    }) as typeof fetch;
+    try {
+      await stop.rollback({ reason: "preference test", now: NOW });
+      assert.deepEqual(urls, ["https://hooks.slack.com/services/growth", "https://hooks.slack.com/services/product"]);
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+});

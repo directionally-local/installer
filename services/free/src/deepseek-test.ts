@@ -8,7 +8,7 @@
  */
 import { readMeta, writeMeta, type MeterSql } from "./plan-meter.js";
 import { BUDGET_UNITS, type PlanTier } from "./plans.js";
-import { weekStart } from "./week.js";
+import { weekEnd, weekStart } from "./week.js";
 
 export type DeepseekTestPlan = "plus" | "max";
 
@@ -66,6 +66,75 @@ export function deepseekTestState(input: { plan: PlanTier; on: boolean; latchGua
  */
 export function deepseekTestExemptCounted(units: number): number {
   return Math.max(0, units) / BUDGET_UNITS;
+}
+
+/** The coordinator's public state, as the UI needs it (a subset of StopLossState). */
+export interface DeepseekTestCoordinator {
+  activatedAt: number | null;
+  endsAt: number | null;
+  tripped: boolean;
+  tripReason: string | null;
+}
+
+export type DeepseekTestReason = "guard" | "stop_loss" | "ended" | "inactive" | null;
+
+export interface DeepseekTestEffective {
+  plan: DeepseekTestPlan;
+  guardUsd: number;
+  guardLatched: boolean;
+  guardSpendUsd: number;
+  /** The test window's end (from the coordinator's activation), or null before activation. */
+  endsAt: number | null;
+  /** True only while it is actually served uncapped: activated, inside the window, not tripped, under the guard. */
+  uncapped: boolean;
+  /** Why it is capped (or null while uncapped). */
+  reason: DeepseekTestReason;
+}
+
+/**
+ * The effective state for the UI and the pack paths: the account's own test state AND the global
+ * coordinator's (activated, inside the 4-week window, not tripped). A test that is not activated,
+ * tripped, or past its window reads capped, which is what the serving path does.
+ */
+export function deepseekTestEffective(input: { plan: PlanTier; on: boolean; latchGuardUsd: number; spendUsd: number; now: number; coordinator?: DeepseekTestCoordinator | undefined }): DeepseekTestEffective | undefined {
+  const state = deepseekTestState(input);
+  if (state === undefined) return undefined;
+  const coordinator = input.coordinator;
+  const activatedAt = coordinator?.activatedAt ?? null;
+  const endsAt = coordinator?.endsAt ?? null;
+  const tripped = coordinator?.tripped === true;
+  const active = activatedAt !== null && input.now >= activatedAt && (endsAt === null || input.now < endsAt);
+  const guardLatched = input.latchGuardUsd > 0 && state.guardUsd <= input.latchGuardUsd;
+  const guardHit = guardLatched || input.spendUsd >= state.guardUsd;
+  const uncapped = state.uncapped && active && !tripped;
+  const reason: DeepseekTestReason = uncapped ? null : guardHit ? "guard" : tripped ? "stop_loss" : endsAt !== null && input.now >= endsAt ? "ended" : "inactive";
+  return { plan: state.plan, guardUsd: state.guardUsd, guardLatched, guardSpendUsd: input.spendUsd, endsAt, uncapped, reason };
+}
+
+/**
+ * The state object the account and usage pages show while the test applies: a state and its
+ * guard, never a sentinel allowance. `state` is "uncapped" only while the account is actually
+ * served without the DeepSeek cap; `reason` says why when it is capped.
+ */
+export function deepseekCapStateView(effective: DeepseekTestEffective | undefined, now: number): {
+  state: "uncapped" | "capped";
+  plan: DeepseekTestPlan;
+  guardUsd: number;
+  guardLatched: boolean;
+  reason: DeepseekTestReason;
+  testEndsAt: string | null;
+  resetsAt: string;
+} | null {
+  if (effective === undefined) return null;
+  return {
+    state: effective.uncapped ? "uncapped" : "capped",
+    plan: effective.plan,
+    guardUsd: effective.guardUsd,
+    guardLatched: effective.guardLatched,
+    reason: effective.reason,
+    testEndsAt: effective.endsAt === null ? null : new Date(effective.endsAt).toISOString(),
+    resetsAt: new Date(weekEnd(now)).toISOString(),
+  };
 }
 
 export function addDeepseekTestSpend(sql: MeterSql, now: number, usd: number): void {

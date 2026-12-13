@@ -1260,7 +1260,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       const ledgerCounted = Math.max(0, finalCharged > 0 ? finalCharged : ledgerUsage ? chargedTokens(ledgerUsage, input.noUsage?.cachedTokenWeight ?? 0) : 0);
       const afterCounted = countedThisWeek(this.ctx.storage.sql, DEEPSEEK_MODEL, input.now);
       const beforeCounted = Math.max(0, afterCounted - finalCharged);
-      const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledgerCounted, capCounted) - Math.min(beforeCounted, capCounted)) : ledgerCounted;
+      // No stored cap (an uncapped attempt without one): nothing is covered, so the whole attempt counts.
+const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledgerCounted, capCounted) - Math.min(beforeCounted, capCounted)) : 0;
       const incrementalUsd = reservation.uncapped === 1 && ledgerCounted > 0 ? Math.max(0, (actualUsd * (ledgerCounted - underCounted)) / ledgerCounted) : 0;
       const shadowUsd = Math.max(0, actualUsd - incrementalUsd);
       const tier = tierOf(this.#plan(input.now) === "pro", readMeta(this.ctx.storage.sql, META.tier));
@@ -2237,7 +2238,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
         const capCounted = reservation.shadow_cap_counted ?? 0;
         const ledgerCounted = prompt?.promptTokens ?? 0;
         const beforeCounted = countedThisWeek(this.ctx.storage.sql, DEEPSEEK_MODEL, now);
-        const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledgerCounted, capCounted) - Math.min(beforeCounted, capCounted)) : ledgerCounted;
+        // No stored cap (an uncapped attempt without one): nothing is covered, so the whole attempt counts.
+const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledgerCounted, capCounted) - Math.min(beforeCounted, capCounted)) : 0;
         const incrementalUsd = reservation.uncapped === 1 && ledgerCounted > 0 ? Math.max(0, (actualUsd * (ledgerCounted - underCounted)) / ledgerCounted) : 0;
         const shadowUsd = Math.max(0, actualUsd - incrementalUsd);
         const providerAttempt: ProviderAttempt = {

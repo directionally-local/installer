@@ -77,6 +77,8 @@ import { sendGrowthRefundNotice } from "./growth-payments.js";
 const HOUR_MS = 3_600_000;
 import { METER_KEEP_DAYS } from "./plan-meter.js";
 import { planExtraView } from "./plan-usage.js";
+import { deepseekCapStateView, deepseekTestEffective } from "./deepseek-test.js";
+import { stopLossState } from "./stop-loss-state.js";
 
 /** A dl.new web session lives this long (the old GitHub one: an hour). */
 export const PAID_WEB_SESSION_TTL_S = 7 * 86_400;
@@ -1263,6 +1265,22 @@ export async function accountView(c: Ctx, accountNumber: number) {
   const referralUrl = referralCode && referralRewardOn(gate.config) ? referralLink(gate.config.referralLinkBase, referralCode) : null;
   const referralLine = referralUrl ? { link: referralUrl, line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS) } : null;
   const trial = trialView(bars.state.trial, gate.config, c.now());
+  // ENG-514: the effective state is the account's guard AND the global coordinator (activated,
+  // inside the window, not tripped). Ask the coordinator only when the flag is on and the plan is
+  // eligible, never on every page load.
+  const testApplies = gate.config.deepseekUncappedTest === true && (bars.state.tier === "plus" || bars.state.tier === "max");
+  const coordinator = testApplies ? await stopLossState(c.env, c.now()) : undefined;
+  const deepseekTest = testApplies
+      ? deepseekTestEffective({
+          plan: bars.state.tier as "plus" | "max",
+          on: true,
+          latchGuardUsd: bars.state.deepseekTestLatchGuardUsd ?? 0,
+          spendUsd: bars.state.deepseekTestSpendUsd ?? 0,
+          now: c.now(),
+          coordinator,
+        })
+      : undefined;
+  const uncapped = deepseekTest?.uncapped === true;
   const current = planView(billing, gate.config);
   const tier = current && current.status !== "canceled" ? billing.tier : null;
   // Extra tokens (ENG-428): what admin grants and DeepSeek top-up packs still hold, in REAL tokens.
@@ -1289,7 +1307,11 @@ export async function accountView(c: Ctx, accountNumber: number) {
     legacy: isPaidAccountNumber(accountNumber) || billing.tier !== null ? null : { plan },
     settings,
     // Part B: one bar per plan model and the GPT-6 launch bonus (plan-usage.ts), null without them.
-    limits: bars.limits,
+    // ENG-514: DeepSeek's bar drops out while the test has this account uncapped (no cap to draw).
+    limits: uncapped && bars.limits ? bars.limits.filter((bar) => bar.model !== DEEPSEEK_MODEL) : bars.limits,
+    // ENG-514: the effective DeepSeek cap state while the test applies, else null. A state and
+    // its guard, never a sentinel allowance; capped unless the coordinator says uncapped.
+    deepseekCapState: deepseekCapStateView(deepseekTest, c.now()),
     gpt6Bonus: bars.gpt6Bonus,
     // The free trial's meter (trials.ts), or null: counted used of its limit, and as real tokens at 95.5% caching.
     trial,
@@ -1301,7 +1323,8 @@ export async function accountView(c: Ctx, accountNumber: number) {
     // ENG-366: the DeepSeek top-up packs on sale, from the runtime config. Every account gets the
     // list; the page decides who may buy (paid, non-trial), and checkout enforces eligibility.
     // ENG-471: each says whether this week's pack is used, and when the next one opens.
-    topupPacks: packCatalog(config.topupPacks, packsThisWeek, c.now()),
+    // ENG-514: none while the test has this account uncapped — a pack would top up nothing.
+    topupPacks: uncapped ? [] : packCatalog(config.topupPacks, packsThisWeek, c.now()),
     // This week's pro-rata upgrade extra (ENG-416), or null: the bigger plan's share unlocked by
     // an upgrade within the billing period, in real tokens.
     planExtra: planExtraView(bars.state.extra),
@@ -1457,7 +1480,12 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   const { config } = await runtime(c);
   const person = account(c, caller.account);
   const state = await person.planState(c.now());
-  const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack) });
+  // ENG-514: no pack while the test has this account uncapped — there is nothing to top up.
+  const test =
+    config.deepseekUncappedTest === true && (state.tier === "plus" || state.tier === "max")
+      ? deepseekTestEffective({ plan: state.tier, on: true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0, now: c.now(), coordinator: await stopLossState(c.env, c.now()) })
+      : undefined;
+  const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack), uncapped: test?.uncapped === true });
   if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
   // ENG-471: one pack a week (Monday 00:00 UTC), counted before any Stripe session is made.
   if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(eligibility.pack)) {
@@ -1743,7 +1771,25 @@ async function usage(c: Ctx): Promise<Response> {
   const view = await planUsageFor(c, caller.account, at);
   // The bars are this week's only: a past week's usage isn't held to today's limits.
   const thisWeek = start === weekStart(now);
-  const bars = thisWeek ? (await planAccountFor(c, caller.account)).limits : null;
+  const accountNow = thisWeek ? await planAccountFor(c, caller.account) : null;
+  const bars = accountNow?.limits ?? null;
+  // ENG-514: uncapped only while the account guard AND the coordinator (activated, inside the
+  // window, not tripped) both say so. The coordinator is asked only when the flag is on and the
+  // week is the current one; a past week keeps its history and never calls it.
+  const testApplies = thisWeek && config.deepseekUncappedTest === true && accountNow !== null && (accountNow.state.tier === "plus" || accountNow.state.tier === "max");
+  const coordinator = testApplies ? await stopLossState(c.env, now) : undefined;
+  const testNow =
+    testApplies && accountNow
+      ? deepseekTestEffective({
+          plan: accountNow.state.tier as "plus" | "max",
+          on: true,
+          latchGuardUsd: accountNow.state.deepseekTestLatchGuardUsd ?? 0,
+          spendUsd: accountNow.state.deepseekTestSpendUsd ?? 0,
+          now,
+          coordinator,
+        })
+      : undefined;
+  const uncapped = testNow?.uncapped === true;
   const t = view.totals;
   const prompt = t.cachedInput + t.freshInput;
   return json({
@@ -1763,7 +1809,8 @@ async function usage(c: Ctx): Promise<Response> {
       failovers: t.failovers,
     },
     models: view.models
-      .filter((model) => model.requests > 0 || model.realLimit !== null)
+      // ENG-514: keep the uncapped DeepSeek row (it carries usage numbers and `limit: null`).
+      .filter((model) => model.requests > 0 || model.realLimit !== null || (uncapped && model.model === DEEPSEEK_MODEL))
       .map((model) => ({
         model: model.model,
         name: model.name,
@@ -1775,14 +1822,17 @@ async function usage(c: Ctx): Promise<Response> {
         countedTokens: model.countedUsed,
         cachingShare: share(model.cachedInput, model.cachedInput + model.freshInput),
         failovers: model.failovers,
-        limit: bars?.find((bar) => bar.model === model.model) ?? null,
+        limit: uncapped && model.model === DEEPSEEK_MODEL ? null : (bars?.find((bar) => bar.model === model.model) ?? null),
       })),
     days: view.days.map((day) => ({ day: day.date, countedTokens: day.counted, realTokens: day.real })),
     tools: view.tools.map((tool) => ({ tool: meterTool(tool.tool), requests: tool.requests, realTokens: tool.real, countedTokens: tool.counted })).sort((a, b) => b.countedTokens - a.countedTokens),
-    trial: trialView((await planAccountFor(c, caller.account)).state.trial, config, now),
+    trial: trialView(accountNow ? accountNow.state.trial : (await planAccountFor(c, caller.account)).state.trial, config, now),
     // The Free plan's week (free-plan.ts): used of the weekly cap, the upgrade line; null when not on Free.
     freePlan: await freePlanUsage(c, caller.account, thisWeek),
     gpt6Bonus: thisWeek && view.bonus.enabled && view.bonus.granted ? { usdPerWeek: view.bonus.weeklyUsd, usedUsd: view.bonus.spentUsd, leftUsd: view.bonus.leftUsd, label: view.bonus.label, line: view.bonus.line } : null,
+    // ENG-514: the current week's effective DeepSeek cap state while the test has this account
+    // uncapped, else null. A past week never reports it (its usage was held to the caps of its day).
+    deepseekCapState: deepseekCapStateView(testNow, now),
     cachedTokenWeight: weight,
   });
 }
