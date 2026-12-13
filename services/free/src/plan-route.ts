@@ -7,11 +7,11 @@
 
 import type { PlanState, ReserveMeter } from "./account-object.js";
 import type { CostGuardMode } from "./config.js";
-import { deepseekTestState } from "./deepseek-test.js";
+import { deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
 import { BONUS_MODEL, BONUS_NAME, bonusBlock, bonusRefusalMessage, measuredRunRate, type BonusProjectionInput, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
 import { budgetRefusal, decide, fallbackNotice, limitRefusal, meterFor, timeLeft, warningFor, type ModelMeter, type PlanDecisionConfig } from "./plan-limits.js";
-import { BUDGET_UNITS, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, type Plan } from "./plans.js";
+import { PLAN_MODEL_KEYS, displayName, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, type Plan } from "./plans.js";
 import { weekEnd } from "./week.js";
 
 /** The models a paid plan's meters are read for on every request. */
@@ -89,8 +89,7 @@ export async function planRoute(input: {
   const resetsAt = new Date(weekEnd(now)).toISOString();
   const test = deepseekTestState({ plan, on: config.deepseekUncappedTest === true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0 });
   const uncapped = test?.uncapped === true;
-  const exemptUnits = uncapped ? (state.deepseekTestBudgetUnits ?? 0) / BUDGET_UNITS : 0;
-  const exemptCounted = uncapped ? state.deepseekTestCounted ?? 0 : 0;
+  const exemptUnits = uncapped ? deepseekTestExemptCounted(state.deepseekTestBudgetUnits ?? 0) : 0;
   if (requested.family === "gpt6") {
     const gptRefusal = (reason: string, message: string): PlanRefuse => ({
       kind: "refuse",
@@ -129,7 +128,7 @@ export async function planRoute(input: {
   const servedDeepseekUncapped = uncapped && decision.model === DEEPSEEK_MODEL;
   let budget = config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra);
   if (budget !== undefined && uncapped && decision.model !== DEEPSEEK_MODEL && Object.hasOwn(budget.rates, decision.model)) {
-    budget = { ...budget, units: budget.units + exemptCounted };
+    budget = { ...budget, units: budget.units + exemptUnits };
   }
   const built = tokenMeter(decision.meter, weight, budget, planCostCeiling(plan, config));
   const meter = servedDeepseekUncapped && test !== undefined
@@ -156,7 +155,7 @@ export function afterMeterFull(input: { plan: Plan; state: PlanState; served: Pl
   const { plan, state, served, config, now } = input;
   const test = deepseekTestState({ plan, on: config.deepseekUncappedTest === true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0 });
   const uncapped = test?.uncapped === true;
-  const exemptUnits = uncapped ? (state.deepseekTestBudgetUnits ?? 0) / BUDGET_UNITS : 0;
+  const exemptUnits = uncapped ? deepseekTestExemptCounted(state.deepseekTestBudgetUnits ?? 0) : 0;
   if (served.uncapped) return served;
   if (served.bonus) {
     return { kind: "refuse", status: 402, code: "gpt_limit", message: bonusRefusalMessage("used_up", timeLeft(now, weekEnd(now))), details: { family: "gpt6", reason: "bonus_used_up", plan, alternative: DEEPSEEK_MODEL, resetsAt: new Date(weekEnd(now)).toISOString() } };
@@ -168,7 +167,7 @@ export function afterMeterFull(input: { plan: Plan; state: PlanState; served: Pl
       const servedUncapped = uncapped && decision.model === DEEPSEEK_MODEL;
       let budget = config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra);
       if (budget !== undefined && uncapped && decision.model !== DEEPSEEK_MODEL && Object.hasOwn(budget.rates, decision.model)) {
-        budget = { ...budget, units: budget.units + (state.deepseekTestCounted ?? 0) };
+        budget = { ...budget, units: budget.units + exemptUnits };
       }
       const built = tokenMeter(decision.meter, config.cachedTokenWeight, budget, planCostCeiling(plan, config));
       const meter = servedUncapped && test !== undefined

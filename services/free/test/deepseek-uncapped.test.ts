@@ -22,6 +22,8 @@ const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, 
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", ...KEYS, ...vars });
+  // ENG-514 slice 2: uncapped admission needs the explicit Monday activation.
+  if (vars.DEEPSEEK_UNCAPPED_TEST === "true") await service.activateStopLoss();
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, token };
 }

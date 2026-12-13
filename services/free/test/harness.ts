@@ -242,6 +242,9 @@ export interface Service {
   signIn(user: GitHubUserFixture, options?: { invite?: string; deviceId?: string }): Promise<Tokens>;
   directory(): any;
   account(githubId: number): any;
+  stopLoss(): any;
+  /** ENG-514: activates the stop-loss window at this clock's Monday 00:00 UTC (required for uncapped). */
+  activateStopLoss(): Promise<void>;
   namespaces: Record<string, FakeNamespace<unknown>>;
   /** Work started beside requests (HandlerOptions.background), not yet waited for. */
   background: Array<Promise<unknown>>;
@@ -431,7 +434,7 @@ export function servedRecently(service: Service, upstream: string, model: string
   db.prepare("INSERT INTO upstream_last_ok (upstream, model, at) VALUES (?, ?, ?) ON CONFLICT(upstream, model) DO UPDATE SET at = MAX(upstream_last_ok.at, excluded.at)").run(upstream, model, at);
 }
 
-export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }] = await Promise.all([
+export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }] = await Promise.all([
     import("../src/app.js"),
     import("../src/accounts.js"),
     import("../src/auth-object.js"),
@@ -439,6 +442,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     import("../src/account-object.js"),
     import("../src/rate-limit-object.js"),
     import("../src/status-object.js"),
+    import("../src/stop-loss-object.js"),
   ]);
   const envRef: { env: Record<string, unknown> } = { env: {} };
   const namespaces = {
@@ -447,6 +451,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     ACCOUNT: new FakeNamespace(AccountObject as never, envRef),
     RATE_LIMITER: new FakeNamespace(RateLimiterObject as never, envRef),
     STATUS: new FakeNamespace(StatusObject as never, envRef),
+    STOPLOSS: new FakeNamespace(StopLossObject as never, envRef),
   };
   envRef.env = {
     OPENROUTER_API_KEY: "sk-or-test",
@@ -732,6 +737,12 @@ export async function createService(vars: Record<string, string> = {}, options: 
     signIn,
     directory: () => namespaces.DIRECTORY.getByName("directory"),
     account: (githubId) => namespaces.ACCOUNT.getByName(accountObjectName(githubId)),
+    stopLoss: () => namespaces.STOPLOSS!.getByName("deepseek-test"),
+    activateStopLoss: async () => {
+      const { weekStart } = await import("../src/week.js");
+      const stopLoss = namespaces.STOPLOSS!.getByName("deepseek-test") as { activate(input: { at: number; now: number }): Promise<unknown> };
+      await stopLoss.activate({ at: weekStart(clock.now), now: clock.now });
+    },
     namespaces: namespaces as never,
   };
   requestsOf.set(request, service);

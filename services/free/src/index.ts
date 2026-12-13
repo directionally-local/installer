@@ -9,3 +9,4 @@ export { AuthObject } from "./auth-object.js";
 export { DirectoryObject } from "./directory-object.js";
 export { RateLimiterObject } from "./rate-limit-object.js";
 export { StatusObject } from "./status-object.js";
+export { StopLossObject } from "./stop-loss-object.js";

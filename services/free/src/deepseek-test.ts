@@ -7,10 +7,18 @@
  * back onto the shadow meter for the rest of the UTC week.
  */
 import { readMeta, writeMeta, type MeterSql } from "./plan-meter.js";
-import type { PlanTier } from "./plans.js";
+import { BUDGET_UNITS, type PlanTier } from "./plans.js";
 import { weekStart } from "./week.js";
 
 export type DeepseekTestPlan = "plus" | "max";
+
+// ENG-514 slice 2: the global stop-loss (stop-loss-object.ts). Kept here so both the coordinator
+// and the tests can read them without loading the Durable Object module.
+export const STOP_LOSS_STOP_USD = 400;
+export const STOP_LOSS_HEADROOM_USD = 390;
+export const STOP_LOSS_WEEKS = 4;
+export const STOP_LOSS_HEARTBEAT_STALE_MS = 5 * 60_000;
+export const STOP_LOSS_RESERVATION_TTL_MS = 15 * 60_000;
 
 /** The per-account weekly guard, actual provider dollars (Sina, 10 Dec 2026). */
 export const DEEPSEEK_TEST_GUARD_USD: Readonly<Record<DeepseekTestPlan, number>> = { plus: 9, max: 28 };
@@ -24,6 +32,13 @@ export const DEEPSEEK_TEST_SCHEMA = [
      week_start INTEGER PRIMARY KEY,
      counted    INTEGER NOT NULL DEFAULT 0,
      units      INTEGER NOT NULL DEFAULT 0
+   )`,
+  // One row per guard fight this account had, with its time and the spend it latched at.
+  `CREATE TABLE IF NOT EXISTS deepseek_test_events (
+     id        INTEGER PRIMARY KEY AUTOINCREMENT,
+     at        INTEGER NOT NULL,
+     type      TEXT NOT NULL,
+     spend_usd REAL NOT NULL
    )`,
 ];
 
@@ -42,6 +57,15 @@ export function deepseekTestState(input: { plan: PlanTier; on: boolean; latchGua
   const guardUsd = DEEPSEEK_TEST_GUARD_USD[plan];
   const latchedForPlan = input.latchGuardUsd > 0 && guardUsd <= input.latchGuardUsd;
   return { plan, guardUsd, uncapped: input.spendUsd < guardUsd && !latchedForPlan };
+}
+
+/**
+ * The counted tokens a week's experimental-DeepSeek draw exempts from the shared budget: the
+ * stored budget units (counted × the asked model's rate × BUDGET_UNITS) back at counted tokens.
+ * The one conversion every rebuilt meter uses, so the exemption is the same number everywhere.
+ */
+export function deepseekTestExemptCounted(units: number): number {
+  return Math.max(0, units) / BUDGET_UNITS;
 }
 
 export function addDeepseekTestSpend(sql: MeterSql, now: number, usd: number): void {
@@ -71,7 +95,9 @@ export function deepseekTestUsageThisWeek(sql: MeterSql, now: number): { counted
 
 /** Latches the account back onto the shadow meter for this UTC week, at the guard it latched at. */
 export function latchDeepseekTest(sql: MeterSql, now: number, guardUsd: number): void {
+  const already = deepseekTestLatchGuard(sql, now);
   writeMeta(sql, LATCH_META, `${weekStart(now)}:${guardUsd}`);
+  if (already !== guardUsd) sql.exec("INSERT INTO deepseek_test_events (at, type, spend_usd) VALUES (?, 'guard', ?)", now, guardUsd);
 }
 
 /** The guard the account latched at this UTC week (USD); 0 when not latched this week. */
