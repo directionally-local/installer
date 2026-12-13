@@ -18,16 +18,32 @@ function quote(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 
-/** Every table's rows, in `sqlite_master` order. Read-only. */
-export function exportTables(sql: SqlStorage): TableDump {
-  const tables = sql
+/** Tables that are raw telemetry, pruned by the raw-log retention: never in a user-data backup. */
+export const RAW_TELEMETRY_TABLES = ["requests", "upstream_timings", "events"] as const;
+
+/** Whether a table is raw telemetry (the three above and every `host_*` counter). */
+export function isRawTelemetryTable(name: string): boolean {
+  return (RAW_TELEMETRY_TABLES as readonly string[]).includes(name) || name.startsWith("host_");
+}
+
+/** The object's own table names, in `sqlite_master` order, minus `sqlite_*`, `_cf_*` and `exclude`. */
+export function tableNames(sql: SqlStorage, exclude: readonly string[] = []): string[] {
+  return sql
     .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 4) != '_cf_' ORDER BY name")
     .toArray()
-    .map((row) => row.name);
+    .map((row) => row.name)
+    .filter((name) => !exclude.includes(name));
+}
+
+/** One table's rows, read-only, with its name quoted. */
+export function exportTable(sql: SqlStorage, table: string): unknown[] {
+  return sql.exec<Record<string, unknown>>(`SELECT * FROM ${quote(table)}`).toArray().map((row) => ({ ...row }));
+}
+
+/** Every table's rows, in `sqlite_master` order (minus `exclude`). Read-only. */
+export function exportTables(sql: SqlStorage, exclude: readonly string[] = []): TableDump {
   const dump: TableDump = {};
-  for (const table of tables) {
-    dump[table] = sql.exec<Record<string, unknown>>(`SELECT * FROM ${quote(table)}`).toArray().map((row) => ({ ...row }));
-  }
+  for (const table of tableNames(sql, exclude)) dump[table] = exportTable(sql, table);
   return dump;
 }
 

@@ -1,5 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { exportTables, type TableDump } from "../../shared/src/do-export.js";
+import { exportTable, isRawTelemetryTable, tableNames } from "../../shared/src/do-export.js";
 import { countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, dlVersionWeek, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport, type DlVersionShare } from "./agent-picks.js";
@@ -1436,9 +1436,23 @@ export class DirectoryObject extends DurableObject {
   }
 
 
-  /** Every table's rows, for the export (ENG-574). Read-only. */
-  async exportData(): Promise<{ tables: TableDump }> {
-    return { tables: exportTables(this.ctx.storage.sql) };
+  /** The tables the export walks: every table minus the raw telemetry (pruned logs, not user data). */
+  async exportTableNames(): Promise<string[]> {
+    return tableNames(this.ctx.storage.sql).filter((name) => !isRawTelemetryTable(name));
+  }
+
+  /** The raw telemetry tables this Directory currently has, for the export header's `excluded`. */
+  async exportExcludedTables(): Promise<string[]> {
+    return tableNames(this.ctx.storage.sql).filter((name) => isRawTelemetryTable(name));
+  }
+
+  /**
+   * One table's rows, for the export (ENG-574). The name must be a table this object actually has
+   * and not a raw-telemetry one: the caller never chooses a table the export may not read.
+   */
+  async exportTableData(table: string): Promise<{ table: string; rows: unknown[] }> {
+    if (!tableNames(this.ctx.storage.sql).includes(table) || isRawTelemetryTable(table)) throw new Error("table_not_exportable");
+    return { table, rows: exportTable(this.ctx.storage.sql, table) };
   }
 
 

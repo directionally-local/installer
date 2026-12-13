@@ -39,6 +39,8 @@ export async function exportDurableObjects(c: Ctx): Promise<Response> {
     return refusal(500, "enumerate_failed");
   }
 
+  // The raw telemetry tables are left out (pruned logs, not user data) and named in the header.
+  const excludedTables = await directory.exportExcludedTables();
   const exportHeader: ExportHeader = {
     type: "header",
     version: 2,
@@ -46,11 +48,20 @@ export async function exportDurableObjects(c: Ctx): Promise<Response> {
     exportedAt: new Date(c.now()).toISOString(),
     sgtDate: sgtDate(c.now()),
     counts: { people: ids.length, accounts: ids.length, objects: ids.length + 3 },
-    excluded: [{ class: "RateLimiterObject", reason: "transient rate-limit buckets and nonces; no user data" }],
+    excluded: [
+      { class: "RateLimiterObject", reason: "transient rate-limit buckets and nonces; no user data" },
+      ...excludedTables.map((table) => ({ class: `table:${table}`, reason: "raw telemetry, pruned at 35 days" })),
+    ],
   };
 
   return exportResponse(exportHeader, async function* (): AsyncGenerator<ExportObject> {
-    yield { type: "object", kind: "directory", name: "directory", tables: (await directory.exportData()).tables };
+    // The Directory one table per call: no single table can sink the whole object's export, and
+    // the raw telemetry is never read (its tables are listed in the header's `excluded`).
+    const directoryTables: Record<string, unknown[]> = {};
+    for (const table of await directory.exportTableNames()) {
+      directoryTables[table] = (await directory.exportTableData(table)).rows;
+    }
+    yield { type: "object", kind: "directory", name: "directory", tables: directoryTables };
     for (const id of ids) {
       const name = accountObjectName(id);
       yield { type: "object", kind: "account", name, tables: (await c.env.ACCOUNT.getByName(name).exportData()).tables };

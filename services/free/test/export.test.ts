@@ -75,8 +75,13 @@ describe("POST /admin/export/durable-objects", () => {
     assert.equal(header.type, "header");
     assert.equal(header.version, 2);
     assert.equal(header.service, "free");
-    const excluded = header.excluded as Array<{ class: string }>;
+    const excluded = header.excluded as Array<{ class: string; reason: string }>;
     assert.equal(excluded[0]!.class, "RateLimiterObject");
+    // ENG-603: raw telemetry is out of the Directory export and named in the header.
+    const telemetry = excluded.filter((entry) => entry.class.startsWith("table:")).map((entry) => entry.class.slice("table:".length));
+    assert.ok(telemetry.includes("requests") && telemetry.includes("events") && telemetry.includes("upstream_timings"), telemetry.join(","));
+    assert.ok(telemetry.every((table) => table === "requests" || table === "events" || table === "upstream_timings" || table.startsWith("host_")), telemetry.join(","));
+    assert.ok(excluded.filter((entry) => entry.class.startsWith("table:")).every((entry) => entry.reason === "raw telemetry, pruned at 35 days"));
 
     const objects = parsed.slice(1);
     assert.ok(objects.every((line) => line.type === "object"), "every line after the header is an object");
@@ -91,6 +96,26 @@ describe("POST /admin/export/durable-objects", () => {
     assert.deepEqual(exported, expected);
     assert.ok(exported.includes("gh:501") && exported.includes("gh:502"));
     assert.equal((header.counts as { accounts: number }).accounts, 2);
+    assert.equal(objects.length, (header.counts as { objects: number }).objects, "every object counted is exported");
+
+    // ENG-603: the Directory object carries no raw telemetry, and keeps the ledger and funnel tables.
+    const directoryLine = objects.find((line) => line.kind === "directory")!;
+    const tables = Object.keys(directoryLine.tables as Record<string, unknown>);
+    for (const table of tables) {
+      assert.ok(!["requests", "events", "upstream_timings"].includes(table) && !table.startsWith("host_"), `raw telemetry table exported: ${table}`);
+    }
+    assert.ok(tables.includes("provider_attempts"), "the ENG-514 ledger is kept");
+    assert.ok(tables.includes("funnel_events"), "funnel events are kept");
+    assert.ok(tables.includes("people"));
+  });
+
+  it("never exports a raw-telemetry table through the per-table call", async () => {
+    const target = await createService(EXPORT_VARS);
+    await assert.rejects(() => target.directory().exportTableData("requests") as Promise<unknown>, /table_not_exportable/);
+    await assert.rejects(() => target.directory().exportTableData("host_daily") as Promise<unknown>, /table_not_exportable/);
+    await assert.rejects(() => target.directory().exportTableData("no_such_table") as Promise<unknown>, /table_not_exportable/);
+    const kept = await (target.directory().exportTableData("people") as Promise<{ table: string; rows: unknown[] }>);
+    assert.equal(kept.table, "people");
   });
 
   it("rate limits to 5 a minute per IP", async () => {
