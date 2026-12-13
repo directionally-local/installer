@@ -26,7 +26,7 @@ import { acpCommand, zedCommand } from "./laptop/zed.js";
 import { apiKeyCommand, dlKeyFromFreeTier } from "./laptop/api-key.js";
 import { usageCommand } from "./laptop/usage.js";
 import { loadRemotes, resolveTarget } from "./laptop/config.js";
-import { dlUpdate } from "./laptop/self-update.js";
+import { autoUpdate, dlUpdate, latestDlVersion } from "./laptop/self-update.js";
 import { PAIRED_NAME } from "./local/layout.js";
 import { provider as providerCommand } from "./laptop/provider.js";
 import { loadSettings, model, saveSettings } from "./laptop/settings.js";
@@ -56,7 +56,7 @@ import { realSshExec } from "./laptop/ssh.js";
 import { update } from "./laptop/update.js";
 import { localCommand } from "./local/cli.js";
 import { localStatus, setUpOnThisComputer } from "./local/setup.js";
-import { pinnedAutopilotVersion, pinnedHotcellVersion } from "./versions.js";
+import { dlVersion, pinnedAutopilotVersion, pinnedHotcellVersion } from "./versions.js";
 import { TtyPrompter, type Prompter } from "./prompt.js";
 import { readState as readInstallState, type InstallState } from "./state.js";
 import { DryRunSystem, RealSystem, type System } from "./system.js";
@@ -356,6 +356,65 @@ export interface MainOptions {
    * replaced; with `detectAgents` replaced (tests) and this not, it's never offered.
    */
   claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"];
+  /** The daily check for a newer dl before an agent starts (autoUpdateBeforeAgent); the real one unless replaced. */
+  autoUpdate?: typeof autoUpdate;
+}
+
+/** The commands that start an agent: a newer dl is installed before one of these runs. */
+export const AGENT_COMMANDS: ReadonlySet<string> = new Set(["autopilot", "claude", "opencode", "pi", "codex", "t3", "grok", "zed", "cursor"]);
+
+/**
+ * The daily auto-update before an agent starts (self-update.ts autoUpdate): skipped when nobody
+ * is at a terminal, in CI, and for `dl update` itself. Says one line when it updated dl, and
+ * nothing when it didn't. Never throws.
+ */
+export async function autoUpdateBeforeAgent(
+  command: string,
+  io: { out: (text: string) => void; err: (text: string) => void },
+  deps: {
+    stdin?: { isTTY?: boolean };
+    stderr?: { isTTY?: boolean };
+    autoUpdate?: typeof autoUpdate;
+    current?: string;
+    latest?: () => Promise<string>;
+    install?: () => Promise<number>;
+    env?: NodeJS.ProcessEnv;
+    stateFile?: string;
+    now?: () => number;
+  } = {},
+): Promise<"updated" | "current" | "skipped" | "failed"> {
+  if (command === "update" || !(deps.stdin ?? process.stdin).isTTY || !(deps.stderr ?? process.stderr).isTTY) return "skipped";
+  const current = deps.current ?? dlVersion();
+  let latest: string | undefined;
+  const fetchLatest = deps.latest ?? (() => latestDlVersion());
+  const install = deps.install ?? (() => dlUpdate({
+    io: { out: io.out, err: io.err },
+    check: false,
+    wait: false,
+    // Never update the user's remote place at startup: dlUpdate with no defaultPlace looks at
+    // the remotes and may ssh into their server. Only dl itself (and its own pinned Autopilot).
+    defaultPlace: async () => ({ kind: "none" }),
+  }));
+  // Said before the install, not after: an install is 10-30 s of silence.
+  const installSaying = async () => {
+    io.err(`  dl ${current} → ${latest ?? "newer"} (auto)\n`);
+    return install();
+  };
+  let result: "updated" | "current" | "skipped" | "failed";
+  try {
+    result = await (deps.autoUpdate ?? autoUpdate)({
+      current,
+      latest: async () => (latest = await fetchLatest()),
+      install: installSaying,
+      io: { out: io.out, err: io.err },
+      env: deps.env ?? process.env,
+      ...(deps.stateFile ? { stateFile: deps.stateFile } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+  } catch {
+    return "failed";
+  }
+  return result;
 }
 
 export async function main(
@@ -379,6 +438,14 @@ export async function main(
       // Dropped.
     }
   };
+  // Before an agent starts, install a newer dl (at most once a day). Never blocks the agent.
+  if (argv[0] !== undefined && AGENT_COMMANDS.has(argv[0])) {
+    await autoUpdateBeforeAgent(argv[0], io, {
+      stdin: options.stdin ?? process.stdin,
+      stderr: process.stderr,
+      ...(options.autoUpdate ? { autoUpdate: options.autoUpdate } : {}),
+    }).catch(() => undefined);
+  }
   if (argv[0] === "claude") {
     await used("claude-code");
     // The one-time offer of the Claude Code limit note, as the router makes it: the install now
