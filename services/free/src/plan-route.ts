@@ -7,7 +7,7 @@
 
 import type { PlanState, ReserveMeter } from "./account-object.js";
 import type { CostGuardMode } from "./config.js";
-import { deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
+import { DEEPSEEK_TEST_GUARD_LINE, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
 import { BONUS_MODEL, BONUS_NAME, bonusBlock, bonusRefusalMessage, measuredRunRate, type BonusProjectionInput, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
 import { budgetRefusal, decide, fallbackNotice, limitRefusal, meterFor, timeLeft, warningFor, type ModelMeter, type PlanDecisionConfig } from "./plan-limits.js";
@@ -124,7 +124,12 @@ export async function planRoute(input: {
     };
   }
   const decision = decide({ plan, requested: requested.id, counted: state.counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, now, ...(uncapped ? { uncappedDeepseek: true, budgetExemptUnits: exemptUnits } : {}) });
-  if (decision.kind === "refuse") return decision;
+  if (decision.kind === "refuse") {
+    // ENG-514: an account under the test but capped by its guard gets the guard's line, whether
+    // the shared budget or DeepSeek's own meter refused it.
+    if (test !== undefined && !uncapped && decision.details.model === DEEPSEEK_MODEL) return { ...decision, message: DEEPSEEK_TEST_GUARD_LINE };
+    return decision;
+  }
   const servedDeepseekUncapped = uncapped && decision.model === DEEPSEEK_MODEL;
   let budget = config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra);
   if (budget !== undefined && uncapped && decision.model !== DEEPSEEK_MODEL && Object.hasOwn(budget.rates, decision.model)) {

@@ -5,7 +5,7 @@ import { buy, DL, emailSignIn, FakeStripe, PAID_VARS } from "./paid-fixtures.js"
 import { readFreeConfig } from "../src/config.js";
 import { parseAccountId } from "../src/accounts.js";
 import { countedLimit } from "../src/plans.js";
-import { deepseekTestEffective, deepseekTestState } from "../src/deepseek-test.js";
+import { DEEPSEEK_TEST_ENDED_LINE, DEEPSEEK_TEST_GUARD_LINE, DEEPSEEK_TEST_UNCAPPED_LINE, deepseekTestEffective, deepseekTestState } from "../src/deepseek-test.js";
 import { WEEK_MS, weekStart } from "../src/week.js";
 
 /**
@@ -152,7 +152,9 @@ describe("ENG-514: the setting on admits experimental DeepSeek", () => {
     service.setLuminal(() => completion(luminalUsage(400_000_000, 2_000_000, 382_000_000)));
     const refused = await chat(service, token);
     assert.equal(refused.status, 402);
-    assert.equal((await errorOf(refused)).code, "plan_limit");
+    const error = await errorOf(refused);
+    assert.equal(error.code, "plan_limit");
+    assert.ok(error.message.startsWith(DEEPSEEK_TEST_GUARD_LINE), error.message);
   });
 
   it("resumes uncapped when a Plus account upgrades to Max with spend under $28", async () => {
@@ -234,6 +236,24 @@ describe("ENG-514: the setting on admits experimental DeepSeek", () => {
   });
 });
 
+describe("ENG-514: a latched coordinator refuses in the 'this test has ended' line", () => {
+  it("serves the first request, then refuses with the ended line after a rollback", async () => {
+    const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true" });
+    await subscribe(service, "plus");
+    // 27.64M counted (past the 19.23M Plus cap) but ~$6.6 of provider cost: under the $9 guard.
+    service.setLuminal(() => completion(luminalUsage(400_000_000, 2_000_000, 382_000_000)));
+    const first = await chat(service, token);
+    assert.equal(first.status, 200, await first.clone().text());
+    await service.settle();
+    await service.stopLoss().rollback({ reason: "manual test", now: service.clock.now });
+    const refused = await chat(service, token);
+    assert.equal(refused.status, 402);
+    const error = await errorOf(refused);
+    assert.equal(error.code, "plan_limit");
+    assert.ok(error.message.startsWith(DEEPSEEK_TEST_ENDED_LINE), error.message);
+  });
+});
+
 // ─── ENG-514: the effective state on /usage and /account, and no pack while uncapped ───────────
 
 /** A dl.new web account (the /web/* routes' caller) that bought `tier` through Checkout. */
@@ -266,6 +286,7 @@ describe("ENG-514: the effective state while uncapped", () => {
       reason: null,
       testEndsAt: new Date(weekStart(service.clock.now) + 4 * 7 * 86_400_000).toISOString(),
       resetsAt: new Date(weekStart(service.clock.now) + WEEK_MS).toISOString(),
+      notice: DEEPSEEK_TEST_UNCAPPED_LINE,
     });
     assert.equal((account.limits ?? []).some((bar: any) => bar.model === MODEL), false, "no DeepSeek bar while uncapped");
     assert.deepEqual(account.topupPacks, [], "no pack on sale while uncapped");
@@ -299,6 +320,7 @@ describe("ENG-514: the effective state while uncapped", () => {
       reason: null,
       testEndsAt: new Date(weekStart(service.clock.now) + 4 * 7 * 86_400_000).toISOString(),
       resetsAt: new Date(weekStart(service.clock.now) + WEEK_MS).toISOString(),
+      notice: DEEPSEEK_TEST_UNCAPPED_LINE,
     });
     assert.equal(usage.models.find((model: any) => model.model === MODEL).limit, null, "the DeepSeek row carries no limit");
   });
@@ -310,6 +332,7 @@ describe("ENG-514: the effective state while uncapped", () => {
     const error = await errorOf(response);
     assert.equal(error.code, "pack_not_available");
     assert.equal(error.reason, "uncapped_test");
+    assert.equal(error.message, "deepseek packs are off during the test: you're not capped, so a pack would buy nothing. they're back if the test ends or your account goes back to the standard cap.");
   });
 
 });
@@ -365,6 +388,7 @@ describe("ENG-514: /v1/usage exposes the state and drops the DeepSeek bar", () =
     const usage = await view(service, "/v1/usage", token);
     assert.equal(usage.deepseekCapState.state, "uncapped");
     assert.equal(usage.deepseekCapState.guardLatched, false);
+    assert.equal(usage.deepseekCapState.notice, DEEPSEEK_TEST_UNCAPPED_LINE);
     const row = usage.models.find((model: any) => model.model === MODEL);
     assert.equal(row.realLimit, null);
     assert.equal(row.countedLimit, null);
