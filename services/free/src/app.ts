@@ -3413,7 +3413,13 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
   } else if (queue.length > 0) {
     // ENG-588: never the last upstream of a model. The spend says which upstreams are out of credit.
     const spend = (await directoryStub.gate(at)).providerSpend;
+    // ENG-588: `config` is read once, before this loop, so a pause applied earlier in the same run
+    // is not in it. Rows stay queued across runs, so the queue can hold one model on two upstreams
+    // while only one is failing now; without this set the second job would pause too and leave the
+    // model dark. Every upstream whose pause this run applied counts as gone for the next job.
+    const pausedThisRun = new Set<string>();
     const blocked = (modelId: string, provider: string) => {
+      if (pausedThisRun.has(provider)) return true;
       const model = modelById(modelId);
       return !model || upstreamBlock(config, model, provider as ProviderId, spend) !== undefined;
     };
@@ -3428,6 +3434,7 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
         continue;
       }
       if (!(await directoryStub.applyAutoPause(job.upstream, job.model, job.queueId, at))) continue;
+      pausedThisRun.add(job.upstream);
       const decision = result.decisions.find((entry) => entry.upstream === job.upstream && entry.model === job.model);
       if (!decision) continue;
       await send(autoPauseAlert(decision), decision.slack);
