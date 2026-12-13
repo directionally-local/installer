@@ -295,7 +295,9 @@ describe("Open Relay: past a limit, DeepSeek", () => {
   it("a pause is not a fallback: another agent gets the 402 too", async () => {
     const { service, token, admin } = await member(ON);
     const key = await opencodeKey(service, token);
-    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.openrelay": "paused" } })).status, 200);
+    // ENG-588: here Open Relay is GLM 5.3 Flash's last upstream, so the pause is refused without
+    // `force`; this test is about the refusal that follows a pause, so it forces it.
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.openrelay": "paused", force: true } })).status, 200);
     const refused = await chat(service, key, GLM_FLASH);
     assert.equal(refused.status, 402);
     assert.equal((await errorOf(refused)).reason, "paused");

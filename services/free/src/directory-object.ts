@@ -4699,6 +4699,28 @@ export class DirectoryObject extends DurableObject {
     });
   }
 
+  /**
+   * Drops a queued pause without applying it (ENG-588's guard said no); false when it is gone.
+   * The removal is by queue id too, so a later decision on the same pair isn't dropped by a stale
+   * step.
+   */
+  async dropAutoPause(upstream: string, model: string, queueId: number): Promise<boolean> {
+    return this.ctx.storage.sql.exec("DELETE FROM auto_pause WHERE upstream = ? AND model = ? AND queue_id = ? RETURNING upstream", upstream, model, queueId).toArray().length > 0;
+  }
+
+  /**
+   * Claims a guard alert for `key`, at most once per `windowMs` (ENG-588): true when this call may
+   * send it. One row per key, so a failure that lasts is one alert per window, not per minute.
+   */
+  async claimGuardAlert(key: string, now: number, windowMs: number): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => {
+      const last = this.ctx.storage.sql.exec<{ at: number }>("SELECT at FROM guard_alerts WHERE key = ?", key).toArray()[0];
+      if (last && now - last.at < windowMs) return false;
+      this.ctx.storage.sql.exec("INSERT INTO guard_alerts (key, at) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET at = excluded.at", key, now);
+      return true;
+    });
+  }
+
   /** Every manual lift of an auto-pause, by upstream and model (read before the check's transaction). */
   async liftRows(): Promise<Array<{ upstream: string; model: string; lifted_at: number }>> {
     return this.ctx.storage.sql.exec<{ upstream: string; model: string; lifted_at: number }>("SELECT upstream, model, lifted_at FROM auto_pause_lift").toArray();
