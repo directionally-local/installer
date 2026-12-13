@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { updateCommand } from "../install-method.js";
@@ -52,6 +53,89 @@ export async function latestDlVersion(fetcher: typeof fetch = fetch, timeoutMs =
   }
   if (typeof version !== "string" || !EXACT_VERSION.test(version)) throw new Error("npm's answer had no version");
   return version;
+}
+
+/** How long a check for a newer dl is good for: once a day. */
+const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/** Where the daily check's result is kept: $XDG_CONFIG_HOME/dl/auto-update.json, or ~/.config/dl/auto-update.json. */
+export function autoUpdateStateFile(env: NodeJS.ProcessEnv = process.env): string {
+  const config = env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config");
+  return join(config, "dl", "auto-update.json");
+}
+
+interface AutoUpdateState {
+  checkedAt: number;
+  latest: string;
+}
+
+export interface AutoUpdateDeps {
+  current: string;
+  latest: () => Promise<string>;
+  install: () => Promise<number>;
+  io: UpdateIO;
+  now?: () => number;
+  stateFile?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Checks npm for a newer dl at most once a day, and installs it before an agent starts.
+ *
+ * The check's result is kept in a small state file, so a run within 24 hours of the last
+ * successful check doesn't ask npm again. `DL_NO_AUTO_UPDATE=1` and CI turn it off. A state
+ * file that can't be read or written is ignored: it only means the next run checks again.
+ * Never throws; a failed check or install is reported as "failed".
+ */
+export async function autoUpdate(deps: AutoUpdateDeps): Promise<"updated" | "current" | "skipped" | "failed"> {
+  const env = deps.env ?? process.env;
+  if (env.DL_NO_AUTO_UPDATE === "1" || env.CI) return "skipped";
+  const now = deps.now ?? Date.now;
+  const stateFile = deps.stateFile ?? autoUpdateStateFile(env);
+  const state = readAutoUpdateState(stateFile);
+  if (state && now() - state.checkedAt < AUTO_UPDATE_INTERVAL_MS) return "skipped";
+  let latest: string;
+  try {
+    latest = await deps.latest();
+  } catch {
+    return "failed";
+  }
+  // Only a successful check is remembered: a failed one is tried again next time.
+  writeAutoUpdateState(stateFile, { checkedAt: now(), latest });
+  let newer: boolean;
+  try {
+    newer = compareSemver(deps.current, latest) < 0;
+  } catch {
+    return "failed";
+  }
+  if (!newer) return "current";
+  let code: number;
+  try {
+    code = await deps.install();
+  } catch {
+    return "failed";
+  }
+  writeAutoUpdateState(stateFile, { checkedAt: now(), latest });
+  return code === 0 ? "updated" : "failed";
+}
+
+function readAutoUpdateState(path: string): AutoUpdateState | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { checkedAt?: unknown; latest?: unknown };
+    if (typeof parsed.checkedAt !== "number" || !Number.isFinite(parsed.checkedAt) || typeof parsed.latest !== "string") return undefined;
+    return { checkedAt: parsed.checkedAt, latest: parsed.latest };
+  } catch {
+    return undefined;
+  }
+}
+
+function writeAutoUpdateState(path: string, state: AutoUpdateState): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(state)}\n`);
+  } catch {
+    // A state file that can't be written only means the next run checks again.
+  }
 }
 
 /** One installer run: a command, its arguments and environment, and the script for its stdin. */
