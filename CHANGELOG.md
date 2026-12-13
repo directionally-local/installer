@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.83.0](https://github.com/directionally-local/installer/compare/v0.82.0...v0.83.0) (2026-12-13)
+
+
+### Features
+
+* **free:** founder follow-up email on paid-plan cancellation (cancel_why) ([#777](https://github.com/directionally-local/installer/issues/777)) ([7cf49d1](https://github.com/directionally-local/installer/commit/7cf49d198bd838d8d85b89ce91dfad2404fe23ab))
+* send dl version on session.start and add the weekly dl version share (ENG-594) ([#781](https://github.com/directionally-local/installer/issues/781)) ([20c24d3](https://github.com/directionally-local/installer/commit/20c24d3913ca80ddbbdad8c848c986cc14941af4))
+
+
+### Bug Fixes
+
+* **deps:** bump autopilot-ai ([#773](https://github.com/directionally-local/installer/issues/773)) ([422f195](https://github.com/directionally-local/installer/commit/422f195341b4ada38d369baa5262f86bc210d47e))
+* **free:** backfill: a scheduled cancellation counts as cancelling, not renewing ([#779](https://github.com/directionally-local/installer/issues/779)) ([20771c9](https://github.com/directionally-local/installer/commit/20771c99836decdf5f93a45f6772331c4b0c7807))
+* **free:** read a scheduled cancellation from cancel_at (ENG-590) ([#780](https://github.com/directionally-local/installer/issues/780)) ([8ceef43](https://github.com/directionally-local/installer/commit/8ceef43ec4f49e75d1debe9db81778d530b3fb7f))
+
 ## [0.82.0](https://github.com/directionally-local/installer/compare/v0.81.0...v0.82.0) (2026-12-11)
 
 
