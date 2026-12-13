@@ -25,7 +25,8 @@ import { ConfigError, luminalFirstByteTimeoutForPrompt, readFreeConfig, type Fre
 import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, SpendSummary, UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
-import { accessRequestAlert, autoPauseAlert, deliverAlerts, isHeaderSafeAddress, pauseAlert, poorModelAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
+import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, poorModelAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
+import { modelsLeftDark } from "./routing-safety.js";
 import { policyOf, waitText } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { networkOf, rateLimitNetwork } from "./network.js";
@@ -3368,10 +3369,20 @@ async function runRunway(env: Env, fetcher: Fetch, now: () => number): Promise<v
   if (found) await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [found]);
 }
 
+/** ENG-588: how often each guard alert repeats while the condition lasts. */
+export const GUARD_ALERT_WINDOW_MS = 15 * 60_000;
+
 /**
  * ENG-385: the auto-rollback's cron step. Checks the last minutes' failure rates, applies the
  * queued pauses (emailing the owner and posting to Slack), and alerts on a poor model. Never
  * throws: the caller wraps it.
+ *
+ * ENG-588 guards both kinds of pause, because a pause that leaves a model with no upstream, or
+ * that takes every upstream at once, is how the free tier goes dark (Sina: existential risk):
+ * - several upstreams failing in the same check pause none of them (it is most likely our side);
+ * - an auto-pause never takes a model's last working upstream away;
+ * - a manual `providerStatus.<upstream>` = "paused" through /admin/config is refused (409) for
+ *   the same reason, unless the request says `"force": true`.
  */
 export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => number): Promise<void> {
   // The Slack webhook is optional: without it the emails still go out, and nothing throws.
@@ -3383,16 +3394,54 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
   const result = await directoryStub.checkUpstreamSafety(at);
   const config = applyOverrides(envConfig, await directoryStub.overrides());
   const target = { config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now };
-  for (const job of await directoryStub.takeAutoPauseQueue(at)) {
-    if (!(await directoryStub.applyAutoPause(job.upstream, job.model, job.queueId, at))) continue;
-    const decision = result.decisions.find((entry) => entry.upstream === job.upstream && entry.model === job.model);
-    if (!decision) continue;
-    await deliver(target, [autoPauseAlert(decision)]);
-    if (slack) void postSlackText(slack, decision.slack, fetcher, 5000, "upstream safety");
+  const send = async (alert: Alert, slackText: string) => {
+    await deliver(target, [alert]);
+    if (slack) void postSlackText(slack, slackText, fetcher, 5000, "upstream safety");
+  };
+  const queue = await directoryStub.takeAutoPauseQueue(at);
+  // ENG-588: 2+ distinct upstreams failing in one check is most likely our side (a bad request
+  // shape, our own timeout), and pausing all of them is how every model goes dark at once.
+  const failing = [...new Set(result.decisions.map((decision) => decision.upstream))];
+  if (failing.length >= 2) {
+    for (const job of queue) {
+      if (failing.includes(job.upstream)) await directoryStub.dropAutoPause(job.upstream, job.model, job.queueId);
+    }
+    if (await directoryStub.claimGuardAlert("correlated-failure", at, GUARD_ALERT_WINDOW_MS)) {
+      const alert = correlatedFailureAlert(result.decisions);
+      await send(alert, alert.subject);
+    }
+  } else if (queue.length > 0) {
+    // ENG-588: never the last upstream of a model. The spend says which upstreams are out of credit.
+    const spend = (await directoryStub.gate(at)).providerSpend;
+    // ENG-588: `config` is read once, before this loop, so a pause applied earlier in the same run
+    // is not in it. Rows stay queued across runs, so the queue can hold one model on two upstreams
+    // while only one is failing now; without this set the second job would pause too and leave the
+    // model dark. Every upstream whose pause this run applied counts as gone for the next job.
+    const pausedThisRun = new Set<string>();
+    const blocked = (modelId: string, provider: string) => {
+      if (pausedThisRun.has(provider)) return true;
+      const model = modelById(modelId);
+      return !model || upstreamBlock(config, model, provider as ProviderId, spend) !== undefined;
+    };
+    for (const job of queue) {
+      const dark = modelsLeftDark(job.upstream, blocked);
+      if (dark.length > 0) {
+        await directoryStub.dropAutoPause(job.upstream, job.model, job.queueId);
+        if (await directoryStub.claimGuardAlert(`last-upstream:${job.upstream}`, at, GUARD_ALERT_WINDOW_MS)) {
+          const alert = lastUpstreamAlert(job.upstream, job.model, dark.map((model) => model.name));
+          await send(alert, alert.subject);
+        }
+        continue;
+      }
+      if (!(await directoryStub.applyAutoPause(job.upstream, job.model, job.queueId, at))) continue;
+      pausedThisRun.add(job.upstream);
+      const decision = result.decisions.find((entry) => entry.upstream === job.upstream && entry.model === job.model);
+      if (!decision) continue;
+      await send(autoPauseAlert(decision), decision.slack);
+    }
   }
   for (const decision of result.poorModels) {
-    await deliver(target, [poorModelAlert(decision)]);
-    if (slack) void postSlackText(slack, decision.slack, fetcher, 5000, "upstream safety");
+    await send(poorModelAlert(decision), decision.slack);
   }
 }
 
@@ -7472,6 +7521,29 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       // `force: true` is the explicit "route this share now, canary or not": it records the force
       // routing reads (percent.force.<provider>.<key>) and is logged as an automatic change.
       const forced = forceRaw === true;
+      // ENG-588: a manual pause may not take a model's last upstream away either. Every upstream
+      // paused in this same request counts as gone, so pausing two at once is caught too. An
+      // operator who means it says `"force": true`.
+      const pausing = new Set(parsed.changes.filter((change) => change.key.startsWith("providerStatus.") && change.value === "paused").map((change) => change.key.slice("providerStatus.".length)));
+      if (pausing.size > 0 && !forced) {
+        const state = await runtime(c);
+        const dark = [...pausing]
+          .map((upstream) => {
+            // Every other upstream paused in this same request counts as gone; the one under test
+            // is the pause being judged, so it is not "another" upstream.
+            const blocked = (modelId: string, provider: string) => {
+              if (provider !== upstream && pausing.has(provider)) return true;
+              const model = modelById(modelId);
+              return !model || upstreamBlock(state.config, model, provider as ProviderId, state.providerSpend) !== undefined;
+            };
+            return { upstream, models: modelsLeftDark(upstream, blocked).map((model) => model.name) };
+          })
+          .filter((entry) => entry.models.length > 0);
+        if (dark.length > 0) {
+          const list = dark.map((entry) => `${entry.upstream} is the last upstream for ${entry.models.join(", ")}`).join("; ");
+          return apiError(409, "last_upstream", `Not paused: ${list}. Send {"force": true} with the setting to pause anyway.`, { lastUpstream: dark });
+        }
+      }
       // ENG-385: a share above the canary is stored as sent but routes at 10 until the upstream has served in the last 24h or is forced; say so in the reply.
       const canaryCapped = forced ? [] : parsed.changes.filter((change) => change.key.startsWith("firstChoicePercent.") && typeof change.value === "number" && change.value > FIRST_CHOICE_CANARY_PERCENT).map((change) => change.key);
       let changes = parsed.changes;

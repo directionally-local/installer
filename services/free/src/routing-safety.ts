@@ -9,7 +9,7 @@
  * not (the content was clamped, not the upstream failing).
  */
 
-import { modelById, upstreamsOf } from "./models.js";
+import { FREE_MODELS, modelById, upstreamsOf } from "./models.js";
 
 /** One upstream, one model: pause it when more than this share of its requests failed… */
 export const AUTO_PAUSE_FAILURE_RATE = 0.2;
@@ -150,6 +150,24 @@ export function autoPauseDecisions(
   return { decisions, poorModels };
 }
 
+/**
+ * ENG-588: the models a pause of `upstream` would leave with no upstream that can serve them.
+ * Only models the upstream can serve now count (a model it is already blocked on loses nothing by
+ * the pause), and `blocked(modelId, provider)` says an upstream can't serve the model now, as
+ * providers.ts upstreamBlock does. Empty means the pause takes no model's last upstream away.
+ */
+export function modelsLeftDark(upstream: string, blocked: (modelId: string, provider: string) => boolean): Array<{ id: string; name: string }> {
+  const out: Array<{ id: string; name: string }> = [];
+  for (const model of FREE_MODELS) {
+    const providers: string[] = upstreamsOf(model).map((entry) => entry.provider);
+    if (!providers.includes(upstream)) continue;
+    if (blocked(model.id, upstream)) continue;
+    if (providers.some((provider) => provider !== upstream && !blocked(model.id, provider))) continue;
+    out.push({ id: model.id, name: model.name });
+  }
+  return out;
+}
+
 /** The auto-rollback's tables (directory-object.ts runs them at start-up). */
 export const ROUTING_SAFETY_SCHEMA = [
   // Requests and failures per upstream, model and minute: the 2- and 5-minute windows.
@@ -187,5 +205,11 @@ export const ROUTING_SAFETY_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS poor_model_alert (
      model TEXT NOT NULL PRIMARY KEY,
      at    INTEGER NOT NULL
+   )`,
+  // ENG-588: the last time each guard alert went out (last upstream, correlated failures), so a
+  // failure that lasts isn't emailed every minute. One row per guard, not per occurrence.
+  `CREATE TABLE IF NOT EXISTS guard_alerts (
+     key TEXT NOT NULL PRIMARY KEY,
+     at  INTEGER NOT NULL
    )`,
 ];

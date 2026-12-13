@@ -326,3 +326,96 @@ describe("ENG-385 Directory auto-rollback", () => {
     assert.ok(body.lifted!.every((entry) => entry.startsWith("openrelay|")));
   });
 });
+
+describe("ENG-588 the last upstream is never paused", () => {
+  const HY4 = "tencent/hy4-flash";
+  // DeepInfra configured and on: it is Hy4's only upstream, so its pause is what the guard refuses.
+  const WITH_DEEPINFRA = { ...BASE_ENV, DEEPINFRA_API_KEY: "di-test", DEEPINFRA_STATUS: "on" };
+
+  const override = (service: Service, key: string) => db(service).prepare("SELECT value FROM settings WHERE key = ?").get(`override:${key}`) as { value: string } | undefined;
+
+  /** A fetcher that keeps what the Slack posts said, for the run's alerts. */
+  function slackCapture(): { posts: string[]; fetcher: (url: string, init?: RequestInit) => Promise<Response> } {
+    const posts: string[] = [];
+    return {
+      posts,
+      fetcher: async (_url: string, init?: RequestInit) => {
+        posts.push(typeof init?.body === "string" ? init.body : "");
+        return new Response("ok");
+      },
+    };
+  }
+
+  it("a Hy4 burst on DeepInfra is not a pause: it is Hy4's last upstream", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...WITH_DEEPINFRA, SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/test" });
+    insertMinutes(service, Math.floor(NOW / 60_000), "deepinfra", HY4, 20, 5);
+    const { posts, fetcher } = slackCapture();
+    await runUpstreamSafety(service.env as never, fetcher as never, () => NOW);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(override(service, "providerStatus.deepinfra"), undefined, "DeepInfra is still on");
+    assert.equal((await service.directory().takeAutoPauseQueue(NOW)).length, 0, "the queue row is dropped");
+    assert.match(posts.join("\n"), /left deepinfra on \(last upstream for .*Hy4 Flash\)/);
+  });
+
+  it("Open Relay and DeepInfra failing in the same check pause neither: it is likely our side", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...WITH_DEEPINFRA, SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/test" });
+    const minute = Math.floor(NOW / 60_000);
+    insertMinutes(service, minute, "openrelay", MODEL, 20, 5);
+    insertMinutes(service, minute, "deepinfra", HY4, 20, 5);
+    const { posts, fetcher } = slackCapture();
+    await runUpstreamSafety(service.env as never, fetcher as never, () => NOW);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(override(service, "providerStatus.openrelay"), undefined, "Open Relay is still on");
+    assert.equal(override(service, "providerStatus.deepinfra"), undefined, "DeepInfra is still on");
+    assert.equal((await service.directory().takeAutoPauseQueue(NOW)).length, 0, "both queue rows are dropped");
+    assert.ok(posts.join("\n").includes("nothing paused"), posts.join("\n"));
+  });
+
+  it("a DeepSeek burst on Open Relay still pauses it while Luminal and DeepInfra can serve", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...WITH_DEEPINFRA, SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/test" });
+    insertMinutes(service, Math.floor(NOW / 60_000), "openrelay", MODEL, 20, 5);
+    const { posts, fetcher } = slackCapture();
+    await runUpstreamSafety(service.env as never, fetcher as never, () => NOW);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const setting = override(service, "providerStatus.openrelay");
+    assert.ok(setting, "Open Relay is paused");
+    assert.equal(JSON.parse(setting!.value), "paused");
+    assert.ok(posts.join("\n").includes("openrelay failed 5 of 20"), posts.join("\n"));
+  });
+
+  it("a pause applied earlier in the run cannot take a model's second-to-last upstream too", async () => {
+    // Rows stay queued across runs and `config` is read once per run, so the queue can hold one
+    // model on two upstreams while only one is failing now. Luminal is out of credit; the queue
+    // holds DeepSeek on Open Relay from an earlier run, and this run decides DeepSeek on DeepInfra.
+    // The first pause must count for the second job, or both go and DeepSeek is left dark.
+    const service = await createService({ OPEN_ADMISSION: "true", ...WITH_DEEPINFRA, LUMINAL_CREDIT_USD: "0", SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/test" });
+    db(service).prepare("INSERT INTO auto_pause (upstream, model, at, queue_id) VALUES ('openrelay', ?, ?, ?)").run(MODEL, NOW - 60_000, NOW - 60_000);
+    insertMinutes(service, Math.floor(NOW / 60_000), "deepinfra", MODEL, 20, 5);
+    const { posts, fetcher } = slackCapture();
+    await runUpstreamSafety(service.env as never, fetcher as never, () => NOW);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const openrelay = override(service, "providerStatus.openrelay");
+    assert.ok(openrelay, "Open Relay is paused: DeepInfra can still serve DeepSeek");
+    assert.equal(JSON.parse(openrelay!.value), "paused");
+    assert.equal(override(service, "providerStatus.deepinfra"), undefined, "DeepInfra is left on: it is DeepSeek's last upstream now");
+    assert.equal((await service.directory().takeAutoPauseQueue(NOW)).length, 0, "both queue rows are gone");
+    assert.match(posts.join("\n"), /left deepinfra on \(last upstream for .*DeepSeek/);
+  });
+
+  it("POST /admin/config refuses to pause a model's last upstream without force", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...WITH_DEEPINFRA, GITHUB_CLIENT_ID: "gh-client", GITHUB_CLIENT_SECRET: "gh-secret", TOKEN_SIGNING_KEY: SIGNING_KEY });
+    const admin = await adminCookie(service);
+    const post = (body: Record<string, unknown>) => service.request("POST", "/admin/config", { headers: { cookie: admin }, body });
+    const refused = await post({ "providerStatus.deepinfra": "paused" });
+    assert.equal(refused.status, 409);
+    const body = (await refused.json()) as { error: { code: string; message: string } };
+    assert.equal(body.error.code, "last_upstream");
+    assert.match(body.error.message, /hy4|Hy4 Flash/);
+    assert.equal(override(service, "providerStatus.deepinfra"), undefined, "nothing was written");
+    // Forced: the operator means it.
+    assert.equal((await post({ "providerStatus.deepinfra": "paused", force: true })).status, 200);
+    const setting = override(service, "providerStatus.deepinfra");
+    assert.ok(setting);
+    assert.equal(JSON.parse(setting!.value), "paused");
+  });
+});

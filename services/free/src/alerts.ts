@@ -267,6 +267,30 @@ export function poorModelAlert(decision: PoorModelDecision): Alert {
   return { subject: decision.subject, text: decision.text };
 }
 
+/**
+ * ENG-588: an auto-pause the guard refused, because pausing the upstream would have left a model
+ * with no upstream that can serve it. Says which models and that it was left on.
+ */
+export function lastUpstreamAlert(upstream: string, model: string, models: readonly string[]): Alert {
+  return {
+    subject: `dl free tier: left ${upstream} on (last upstream for ${models.join(", ")})`,
+    text: `dl free tier: auto-pause would have paused ${upstream} for ${model} (auto: error rate), but it is the last upstream for ${models.join(", ")}; left on.`,
+  };
+}
+
+/**
+ * ENG-588: several upstreams failed in the same check, which is far more likely our side (a bad
+ * request shape, our own timeout) than all of theirs at once: nothing is paused.
+ */
+export function correlatedFailureAlert(decisions: readonly AutoPauseDecision[]): Alert {
+  const upstreams = [...new Set(decisions.map((decision) => decision.upstream))];
+  const lines = decisions.map((decision) => `${decision.upstream} failed ${decision.failures} of ${decision.requests} requests for ${decision.model} (${Math.round(decision.rate * 1000) / 10}%)`);
+  return {
+    subject: `dl free tier: ${upstreams.join(", ")} failing at once; nothing paused`,
+    text: `dl free tier: several providers failing at once (${lines.join("; ")}). Most likely our side, nothing paused.`,
+  };
+}
+
 export function pauseAlert(paused: boolean, login: string): Alert {
   return paused
     ? { subject: "dl free tier: free tokens paused (kill switch)", text: `dl free tier: free tokens paused for everyone by ${login} (kill switch).` }
