@@ -197,6 +197,22 @@ describe("cancel_why: POST /admin/cancel-emails", () => {
     assert.equal(cancelEmails(service).length, 2, "nobody gets it twice");
   });
 
+  it("sends for a scheduled cancellation even though the account still reads renewing", async () => {
+    const { service, stripe } = await world();
+    const { subscription } = await paid(service, stripe, "plus", "scheduled@example.com");
+    // Stripe's live shape for a scheduled cancellation in this API version: status active,
+    // cancel_at set, cancel_at_period_end false. The billing mirror therefore says renewing.
+    const sub = stripe.subscriptions.get(subscription.id)!;
+    sub.cancel_at = stripe.now + 30 * 86_400;
+    sub.canceled_at = stripe.now;
+
+    const body = (await (
+      await service.request("POST", "/admin/cancel-emails", { headers: await admin(service), body: { sinceDays: 1, dryRun: true } })
+    ).json()) as any;
+    assert.equal(body.skipped.renewed, 0);
+    assert.equal(body.wouldSend, 1);
+  });
+
   it("skips a cancellation the account replaced with a new plan, and an excluded customer", async () => {
     const { service, stripe } = await world();
     // Cancelled, then a new subscription is running: an active renewing plan is on the account.
