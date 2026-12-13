@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { exportTables, type TableDump } from "../../shared/src/do-export.js";
 
 /**
  * The status page's uptime counts (status-probe.ts), one object named "status": every minute's
@@ -139,6 +140,12 @@ export class StatusObject extends DurableObject {
       );
     });
   }
+
+  /** Every table's rows, for the export (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
 
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname.replace(/\/+$/, "");

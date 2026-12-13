@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { exportTables, type TableDump } from "../../shared/src/do-export.js";
 import {
   expire,
   isClaimable,
@@ -73,6 +74,13 @@ export class NameObject extends DurableObject<NameObjectEnv> {
       for (const statement of SCHEMA) this.ctx.storage.sql.exec(statement);
     });
   }
+
+
+  /** Every table's rows, for the export (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
 
   /** Claims the name, or says why it can't be claimed. */
   async claim(input: ClaimInput): Promise<ClaimResult> {

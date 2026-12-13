@@ -3,7 +3,8 @@ import { canonicalRequest, parseAuthorization, sha256Hex, timingSafeEqual, verif
 import { ConfigError, readNameServiceConfig, type NameServiceConfig } from "../../shared/src/config.js";
 import { json, problem } from "../../shared/src/problem.js";
 import { auditDayKey, type AuditObject } from "./audit-object.js";
-import type { IndexObject } from "./index-object.js";
+import { EXPORT_PATH, exportDurableObjects } from "./export.js";
+import { AUDIT_DAYS_INSTANCE, INDEX_GAPS_INSTANCE, type IndexObject } from "./index-object.js";
 import { canRenew, type Lease } from "./lease.js";
 import type { NameObject } from "./name-object.js";
 import { fqdn, shardOf, validateName } from "./names.js";
@@ -31,6 +32,8 @@ export interface Env {
   INDEX_OBJECT: DurableObjectNamespace<IndexObject>;
   RATE_LIMITER: DurableObjectNamespace<RateLimiterObject>;
   AUDIT: DurableObjectNamespace<AuditObject>;
+  /** ENG-574: the bearer token the nightly backup puller sends. A Worker secret; never logged. */
+  DL_EXPORT_TOKEN?: string;
 }
 
 const CLAIM_LIMIT = { capacity: 5, perHour: 5 };
@@ -53,6 +56,7 @@ export default {
 async function route(request: Request, url: URL, env: Env, config: NameServiceConfig, now: number): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "") || "/";
   if (path === "/health") return json({ ok: true, service: "name", version: VERSION });
+  if (path === EXPORT_PATH) return exportDurableObjects(request, env, clientIp(request, config), now);
   if (!path.startsWith("/v1/")) return notFound(request, url);
 
   const rest = path.slice("/v1/".length);
@@ -233,17 +237,39 @@ async function spend(env: Env, key: string, limit: { capacity: number; perHour: 
   });
 }
 
+/**
+ * Updates the name's index shard. Never throws: the lease is the source of truth, so a failed
+ * shard update only means a stale listing. The name is recorded as an index gap instead, so the
+ * export reports it and the next successful update clears it.
+ */
 async function updateIndex(env: Env, lease: Lease): Promise<void> {
-  await env.INDEX_OBJECT.getByName(`index-${shardOf(lease.name)}`).upsert({
-    name: lease.name,
-    status: lease.status,
-    ownerKey: lease.ownerKey,
-    updatedAt: lease.updatedAt,
-  });
+  try {
+    await env.INDEX_OBJECT.getByName(`index-${shardOf(lease.name)}`).upsert({
+      name: lease.name,
+      status: lease.status,
+      ownerKey: lease.ownerKey,
+      updatedAt: lease.updatedAt,
+    });
+    await env.INDEX_OBJECT.getByName(INDEX_GAPS_INSTANCE).removeGap(lease.name);
+  } catch (error) {
+    console.error("index: update failed", lease.name, error instanceof Error ? error.name : "error");
+    try {
+      await env.INDEX_OBJECT.getByName(INDEX_GAPS_INSTANCE).addGap(lease.name, lease.updatedAt);
+    } catch {
+      /* retried on the next update */
+    }
+  }
 }
 
 async function audit(env: Env, now: number, actor: string, action: string, subject: string, detail: string): Promise<void> {
-  await env.AUDIT.getByName(auditDayKey(now)).append({ at: now, actor, action, subject, detail });
+  const dayKey = auditDayKey(now);
+  await env.AUDIT.getByName(dayKey).append({ at: now, actor, action, subject, detail });
+  // Record the UTC day so future exports can enumerate audit days.
+  try {
+    await env.INDEX_OBJECT.getByName(AUDIT_DAYS_INSTANCE).recordDay(dayKey.replace(/^audit-/, ""), now);
+  } catch {
+    /* the day is enumerable from the next append */
+  }
 }
 
 /**

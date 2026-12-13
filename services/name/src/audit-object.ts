@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { exportTables, type TableDump } from "../../shared/src/do-export.js";
 
 /**
  * An append-only audit log, one object per day (`audit-<YYYY-MM-DD>`). Claims, renewals,
@@ -37,6 +38,13 @@ export class AuditObject extends DurableObject {
       );
     });
   }
+
+
+  /** Every table's rows, for the export (ENG-574). Read-only. */
+  async exportData(): Promise<{ tables: TableDump }> {
+    return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
 
   async append(entry: AuditEntry): Promise<void> {
     this.ctx.storage.sql.exec(
