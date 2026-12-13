@@ -89,6 +89,40 @@ describe("cancel_why: the webhook", () => {
     assert.equal(cancelEmails(service).length, 1, "one email per subscription, ever");
   });
 
+  it("skips a trial that never paid, and sends once it has converted", async () => {
+    const { service, stripe } = await world();
+    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL });
+    assert.equal(response.status, 200, await response.clone().text());
+    const { sessionId } = (await response.json()) as { sessionId: string };
+    const session = stripe.startTrial(sessionId, "trial@example.com");
+    await emailSignIn(service, "trial@example.com", session.id);
+    const sub = stripe.subscriptions.get(session.subscription!)!;
+
+    // Still trialing and set to cancel: the card was never charged, so no email.
+    await webhook(service, "customer.subscription.updated", { ...stripe.subscriptionObject(sub), cancel_at_period_end: true, canceled_at: stripe.now });
+    assert.equal(cancelEmails(service).length, 0, "still trialing");
+
+    // Ended before its trial end: still never paid, still nothing.
+    await webhook(service, "customer.subscription.deleted", { ...stripe.subscriptionObject(sub), status: "canceled", canceled_at: stripe.now, ended_at: stripe.now });
+    assert.equal(cancelEmails(service).length, 0, "ended before the trial end");
+
+    // Converted: its trial is behind it, so the plan is paid and it gets the follow-up.
+    await webhook(service, "customer.subscription.updated", { ...stripe.subscriptionObject(sub), status: "active", trial_end: stripe.now - 60, cancel_at_period_end: true, canceled_at: stripe.now });
+    assert.equal(cancelEmails(service).length, 1);
+  });
+
+  it("still sends when the person already had an email today", async () => {
+    const { service, stripe } = await world();
+    const { subscription, account } = await paid(service, stripe, "plus");
+    const claim = (kind: string, period: string) =>
+      service.directory().claimUserEmail({ githubId: account, kind, period, now: service.clock.now, adminIds: [], includeAdmins: false });
+    assert.ok(await claim("plan_80", "w:deepseek"), "plan_80 went out today");
+    assert.equal(await claim("plan_reset", "w2"), undefined, "the one-a-day rule still holds the other kinds");
+
+    await webhook(service, "customer.subscription.updated", canceling(stripe, subscription));
+    assert.equal(cancelEmails(service).length, 1, "cancel_why is exempt from the one-a-day rule");
+  });
+
   it("falls back to 'your dl.new plan' and no number when the price is unknown", async () => {
     const { service, stripe } = await world();
     const { subscription } = await paid(service, stripe, "plus");
@@ -193,6 +227,25 @@ describe("cancel_why: POST /admin/cancel-emails", () => {
     assert.equal(body.wouldSend, 0);
     assert.equal(body.skipped.renewed, 1);
     assert.equal(body.skipped.excluded, 1);
+  });
+
+  it("counts an unpaid trial as skipped", async () => {
+    const { service, stripe } = await world();
+    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL });
+    assert.equal(response.status, 200, await response.clone().text());
+    const { sessionId } = (await response.json()) as { sessionId: string };
+    const session = stripe.startTrial(sessionId, "trial@example.com");
+    await emailSignIn(service, "trial@example.com", session.id);
+    const sub = stripe.subscriptions.get(session.subscription!)!;
+    sub.status = "canceled";
+    sub.canceled_at = stripe.now;
+    sub.ended_at = stripe.now;
+
+    const body = (await (
+      await service.request("POST", "/admin/cancel-emails", { headers: await admin(service), body: { sinceDays: 1, dryRun: true } })
+    ).json()) as any;
+    assert.equal(body.skipped.trial, 1);
+    assert.equal(body.wouldSend, 0);
   });
 
   it("only counts cancellations from the window", async () => {

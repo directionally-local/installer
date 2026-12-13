@@ -2124,11 +2124,11 @@ function stripeTimeMs(value: unknown): number | undefined {
  * the cancellation follow-up (cancel_why) for the cancellations the webhook missed. For every
  * subscription set to cancel or ended since sinceDays it maps the customer to an account and
  * takes the same send path as the webhook, so the claim and dedupe (one per subscription id)
- * are shared and nobody gets it twice. Skipped: an excluded customer, an unknown or inactive
- * account, no email, a stop, an admin, an account with a renewing subscription now (a
- * cancellation that was undone, or a new plan after it), and one already emailed. Sends
- * nothing on a dry run, which is the default. Counts only: the response and the log never
- * carry an account id, an address or a name.
+ * are shared and nobody gets it twice. Skipped: a trial that never paid, an excluded customer,
+ * an unknown or inactive account, no email, a stop, an admin, an account with a renewing
+ * subscription now (a cancellation that was undone, or a new plan after it), and one already
+ * emailed. Sends nothing on a dry run, which is the default. Counts only: the response and
+ * the log never carry an account id, an address or a name.
  */
 export async function adminCancelEmails(c: Ctx, method: string, config: FreeConfig): Promise<Response> {
   if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/cancel-emails only.");
@@ -2142,7 +2142,7 @@ export async function adminCancelEmails(c: Ctx, method: string, config: FreeConf
   const key = c.config.stripe.secretKey!;
   const prices = c.config.stripe.prices ?? {};
   const dir = directory(c);
-  const skipped = { excluded: 0, noAccount: 0, notActive: 0, noEmail: 0, stopped: 0, admin: 0, renewed: 0, alreadySent: 0 };
+  const skipped = { trial: 0, excluded: 0, noAccount: 0, notActive: 0, noEmail: 0, stopped: 0, admin: 0, renewed: 0, alreadySent: 0 };
   let considered = 0;
   let sent = 0;
   let wouldSend = 0;
@@ -2161,6 +2161,10 @@ export async function adminCancelEmails(c: Ctx, method: string, config: FreeConf
         const canceledAt = stripeTimeMs(subscription.canceled_at) ?? stripeTimeMs(subscription.ended_at);
         if (id === undefined || !canceled || canceledAt === undefined || canceledAt < since) continue;
         considered += 1;
+        if (trialNeverPaid(subscription)) {
+          skipped.trial += 1;
+          continue;
+        }
         const customerId = idOf(subscription.customer);
         if (customerId === undefined) {
           skipped.noAccount += 1;
@@ -2356,17 +2360,29 @@ async function sendClaimEmail(c: Ctx, row: PaidCheckoutRow): Promise<void> {
 }
 
 /**
+ * A cancellation of a trial that never paid: still trialing, or ended before its trial end.
+ * cancel_why is for paid plans (Sina's spec), and naming a monthly price to someone whose card
+ * was never charged is wrong, so both the webhook and the backfill leave these out.
+ */
+function trialNeverPaid(subscription: Record<string, any>): boolean {
+  if (subscription.status === "trialing") return true;
+  const canceledAt = stripeTimeMs(subscription.canceled_at);
+  const trialEnd = stripeTimeMs(subscription.trial_end);
+  return canceledAt !== undefined && trialEnd !== undefined && canceledAt < trialEnd;
+}
+
+/**
  * The founder's follow-up after a cancellation (cancel_why, user-emails.ts): one email per
  * subscription, keyed on its id, so a redelivered event never sends twice and a cancellation
  * that is undone and set again never sends a second one. `subscription.cancel_at_period_end`
  * true or a `cancel_at` time is a subscription set to cancel at its period end; a deleted
- * event is one that has ended. Never throws: a failed email can't fail Stripe's webhook, and
- * only counts are logged, never an address.
+ * event is one that has ended. A trial that never paid is left out. Never throws: a failed
+ * email can't fail Stripe's webhook, and only counts are logged, never an address.
  */
 async function sendCancelEmail(c: Ctx, owner: number, subscription: Record<string, any>, tier: PlanId | undefined, type: string): Promise<void> {
   if (typeof subscription.id !== "string") return;
   const canceling = type === "customer.subscription.deleted" || subscription.cancel_at_period_end === true || typeof subscription.cancel_at === "number";
-  if (!canceling) return;
+  if (!canceling || trialNeverPaid(subscription)) return;
   try {
     const { config } = await runtime(c);
     await userEmail(c, config, "cancel_why", owner, subscription.id, { cancelWhy: { planline: cancelPlanLine(tier) } });

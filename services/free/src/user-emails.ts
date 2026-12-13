@@ -590,11 +590,12 @@ export interface CancelWhyValues {
 /**
  * The plans dl.new/pricing labels differently from planName: PLANS' own names carry the prices
  * ("dl.new Ultra Fast $60") and planName says "Fast $60", while the pricing page calls those
- * cards Ultra Fast Plus, Max and Pro. Every other plan reads planName (Lite, Starter, Plus, Max),
- * so a plan added to the catalogue later needs no change here.
+ * cards Ultra Fast Plus, Max and Pro. fast20 reads "Fast": its price is printed beside the name
+ * and "Ultra Fast $20 ($20/month)" would say it twice. Every other plan reads planName (Lite,
+ * Starter, Plus, Max), so a plan added to the catalogue later needs no change here.
  */
 const PRICING_LABELS: Partial<Record<PlanId, string>> = {
-  fast20: "Ultra Fast $20",
+  fast20: "Fast",
   fast60: "Ultra Fast Plus",
   fast129: "Ultra Fast Max",
   fast500: "Ultra Fast Pro",

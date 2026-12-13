@@ -105,6 +105,8 @@ describe("emails to users: the copy", () => {
     assert.equal(cancelPlanLine("plus"), "your plus plan ($20/month)");
     assert.equal(cancelPlanLine("max"), "your max plan ($60/month)");
     // dl.new/pricing calls the Ultra Fast cards Plus, Max and Pro; PLANS' own names carry prices.
+    // fast20 says "Fast" only: its price is beside the name, so the price is never repeated.
+    assert.equal(cancelPlanLine("fast20"), "your fast plan ($20/month)");
     assert.equal(cancelPlanLine("fast60"), "your ultra fast plus plan ($60/month)");
     assert.equal(cancelPlanLine("fast129"), "your ultra fast max plan ($129/month)");
     assert.equal(cancelPlanLine("fast500"), "your ultra fast pro plan ($500/month)");
