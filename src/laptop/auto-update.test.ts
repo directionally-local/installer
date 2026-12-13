@@ -98,10 +98,21 @@ describe("autoUpdate", () => {
     assert.equal(h.latestCalls(), 1);
   });
 
-  it("doesn't write state when the check fails", async () => {
-    const h = harness({ latest: async () => { throw new Error("offline"); } });
+  it("remembers a failed check, so the timeout isn't paid on every launch", async () => {
+    let calls = 0;
+    const h = harness({ latest: async () => { calls++; throw new Error("offline"); } });
     assert.equal(await autoUpdate(h.deps), "failed");
-    assert.throws(() => readFileSync(h.deps.stateFile!, "utf8"));
+    assert.equal(calls, 1);
+    // A second run within 24 hours, with a check that would work now: no npm request either way.
+    assert.equal(await autoUpdate({ ...h.deps, latest: async () => { calls++; return "0.17.0"; } }), "skipped");
+    assert.equal(calls, 1);
+  });
+
+  it("keeps the last known version across a failed check", async () => {
+    const h = harness({ latest: async () => { throw new Error("offline"); } });
+    writeState(h.deps.stateFile!, { checkedAt: NOW - DAY - 1, latest: "0.16.5" });
+    assert.equal(await autoUpdate(h.deps), "failed");
+    assert.deepEqual(JSON.parse(readFileSync(h.deps.stateFile!, "utf8")), { checkedAt: NOW, latest: "0.16.5" });
   });
 
   it("keeps the state under XDG_CONFIG_HOME", () => {
