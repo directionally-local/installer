@@ -630,7 +630,7 @@ export function createHandler(options: HandlerOptions = {}): {
       } catch (error) {
         console.error("user emails (daily): run failed", error instanceof Error ? error.name : "error");
       }
-      // Experiment C1: the low-cache warning email (off by default; nothing goes until
+      // Experiment C1, the low-cache warning, off by default: nothing goes until
       // lowCacheWarning is on, which waits for Sina's approval of the copy).
       try {
         await scheduledLowCache(env, config, fetcher, now(), emailGapMs);
