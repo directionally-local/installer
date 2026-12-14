@@ -250,7 +250,7 @@ async function freePlanUsage(c: Ctx, accountNumber: number, thisWeek: boolean) {
   if (!thisWeek) return null;
   const [{ config }, bars] = await Promise.all([runtime(c), planAccountFor(c, accountNumber)]);
   if (!bars.state.freePlan || bars.state.tier !== "none") return null;
-  return freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, now: c.now() });
+  return freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, meters: bars.meters, now: c.now() });
 }
 
 /** A plan's line ("DeepSeek V4.1 Flash ~62M/week (95.5% caching applied). ...") at the live settings. */
@@ -1406,7 +1406,7 @@ export async function accountView(c: Ctx, accountNumber: number) {
     // The free trial's meter (trials.ts), or null: counted used of its limit, and as real tokens at 95.5% caching.
     trial,
     // The Free plan's week (free-plan.ts), or null for an account not on it (or with a paid plan).
-    freePlan: tier === null && bars.state.freePlan ? freePlanView({ on: freePlanOn(gate.config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config: gate.config, now: c.now() }) : null,
+    freePlan: tier === null && bars.state.freePlan ? freePlanView({ on: freePlanOn(gate.config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config: gate.config, meters: bars.meters, now: c.now() }) : null,
     // The extra tokens still spendable past the week (admin grants and DeepSeek packs), in real
     // tokens, with the earliest expiry; null when there are none. No ids or per-row data.
     extraTokens,
