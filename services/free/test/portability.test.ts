@@ -105,8 +105,14 @@ describe("free tier portability", () => {
     assert.match(source, /export default createHandler\(\);/);
     // scheduled() only runs the daily digest (a cron trigger, which celld's config accepts too).
     assert.equal(source.match(/\basync scheduled\s*\(/g)?.length, 1);
+    // Prose is not a handler: a comment saying "the low-cache warning email (off by default)"
+    // tripped this on 14 Dec (ENG-495), so full-line comments are dropped before the check.
+    const code = source
+      .split("\n")
+      .filter((line) => !/^\s*\/\//.test(line))
+      .join("\n");
     for (const handler of ["queue", "tail", "email", "webSocketMessage", "webSocketClose"]) {
-      assert.doesNotMatch(source, new RegExp(`\\b${handler}\\s*[:(]`), `index.ts defines ${handler}`);
+      assert.doesNotMatch(code, new RegExp(`\\b${handler}\\s*[:(]`), `index.ts defines ${handler}`);
     }
   });
 
