@@ -138,7 +138,7 @@ import { PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planA
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import type { ReserveMeter } from "./account-object.js";
 import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
-import { deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
+import { DEEPSEEK_TEST_ENDED_LINE, deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -5312,6 +5312,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       await headers(),
     );
   }
+  // ENG-514: the reason the global stop-loss coordinator refused this request's uncapped
+  // admission (if it did). A tripped or ended test reads in its own line (Joe's copy).
+  let stopLossRefusalReason: "tripped" | "ended" | "inactive" | "headroom" | "stale" | "unavailable" | undefined;
+  const testCappedMessage = (message: string): string => stopLossRefusalReason === "tripped" || stopLossRefusalReason === "ended" ? DEEPSEEK_TEST_ENDED_LINE : message;
   /**
    * A paid plan's refusal, with the DeepSeek top-up pack's line when a pack can fix it (ENG-366):
    * the 402's message gains "$20 of DeepSeek, 1B tokens (95.5% caching applied), good until 8 Mar:
@@ -5338,7 +5342,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       !uncappedNow && paidPlan && planState && planState.trial?.active !== true && gate.config.stripe.secretKey !== undefined && gate.config.topupPacks.length > 0 && fixable
         ? gate.config.topupPacks.reduce((best, next) => (next.realDeepseekTokens > best.realDeepseekTokens ? next : best))
         : undefined;
-    if (!pack || !paidPlan || !planState) return apiError(refusal.status, refusal.code, refusal.message, refusal.details, headers);
+    if (!pack || !paidPlan || !planState) return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, headers);
     // ENG-471: this week's pack is already bought: no offer, no email, just when the next one opens.
     if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(pack)) {
       // No details.topup: there is nothing to buy until the week turns (docs/web-api-paid.md).
@@ -5368,7 +5372,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     return apiError(
       refusal.status,
       refusal.code,
-      `${refusal.message} Need more now? ${packOfferLine(pack, c.now(), isFastPlan(paidPlan))}: ${url}`,
+      `${testCappedMessage(refusal.message)} Need more now? ${packOfferLine(pack, c.now(), isFastPlan(paidPlan))}: ${url}`,
       { ...refusal.details, topup: { url, pack: pack.id, usd: pack.usd, realTokens: pack.realDeepseekTokens, goodUntil } },
       headers,
     );
@@ -5636,9 +5640,6 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // The requested model’s pool pays for the request, even when its fallback serves it: someone
   // who asks for Sol spends Sol’s allowance, not Luna’s.
   let pool = effective.pool;
-  // ENG-514 slice 2: set when the global stop-loss refused this request's uncapped admission, so
-  // it is served capped (the notices below must read as capped too).
-  let servedCappedByStopLoss = false;
   // A meter with its experimental-test marker removed: the account is back on its shadow meter,
   // whose guard mode is the configured one, not "observe".
   const stripTest = (meter: ReserveMeter): ReserveMeter => {
@@ -5678,7 +5679,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       const verdict = await admitUncapped(c, { account: identity.githubId, plan: paidPlan, estimateUsd });
       if (!verdict.ok) {
         console.error(`stop-loss: serving capped (${verdict.reason})`);
-        servedCappedByStopLoss = true;
+        stopLossRefusalReason = verdict.reason;
         if (planServe) {
           const { uncapped: _uncapped, ...rest } = planServe;
           planServe = rest;
@@ -5721,7 +5722,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (failed.cost && paidPlan && isPaidPlan(paidPlan)) {
       const refusal = costRefusal(paidPlan, gate.config, c.now());
       await countLimitHit("plan_limit:cost");
-      return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quota);
+      return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quota);
     }
     if (freeMeter) return freeRefusal(quota, freeMeter.counted, freeMeter.limit);
     if (trialMeter?.kind === "nocard") {
@@ -5761,7 +5762,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (!reservation.ok && reservation.code === "plan_limit" && reservation.cost && paidPlan && isPaidPlan(paidPlan)) {
     const refusal = costRefusal(paidPlan, gate.config, c.now());
     await countLimitHit("plan_limit:cost");
-    return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quotaHeaders(reservation.allowance));
+    return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quotaHeaders(reservation.allowance));
   }
   // The meter filled up between the plan's read and the reservation (requests in parallel):
   // DeepSeek in its place when allowed, else the plan's refusal.
@@ -5785,7 +5786,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (reservation.cost && isPaidPlan(paidPlan)) {
         const refusal = costRefusal(paidPlan, gate.config, c.now());
         await countLimitHit("plan_limit:cost");
-        return apiError(refusal.status, refusal.code, refusal.message, refusal.details, quotaHeaders(reservation.allowance));
+        return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quotaHeaders(reservation.allowance));
       }
       const view = meterFor(paidPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config, planState.extra);
       const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra) : undefined;
@@ -6146,7 +6147,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
   if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
-    const warnDrawn = deepseekTest?.uncapped === true && !servedCappedByStopLoss && planState.budgetDrawnUnits !== undefined
+    const warnDrawn = deepseekTest?.uncapped === true && stopLossRefusalReason === undefined && planState.budgetDrawnUnits !== undefined
       ? Math.max(0, planState.budgetDrawnUnits - planState.deepseekTestBudgetUnits)
       : planState.budgetDrawnUnits ?? undefined;
     budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config, warnDrawn, 0.8, planState.extra);

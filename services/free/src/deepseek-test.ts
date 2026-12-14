@@ -23,6 +23,14 @@ export const STOP_LOSS_RESERVATION_TTL_MS = 15 * 60_000;
 /** The per-account weekly guard, actual provider dollars (Sina, 10 Dec 2026). */
 export const DEEPSEEK_TEST_GUARD_USD: Readonly<Record<DeepseekTestPlan, number>> = { plus: 9, max: 28 };
 
+/**
+ * Joe's approved copy (ENG-514, 13 Dec 2026), verbatim: never reworded, capitalised or
+ * re-punctuated, and never "unlimited".
+ */
+export const DEEPSEEK_TEST_UNCAPPED_LINE = "deepseek: no weekly cap during this test. fair use applies, and heavy use can end the test early.";
+export const DEEPSEEK_TEST_GUARD_LINE = "deepseek fair-use limit reached for this test. you're back on the standard weekly allowance until mon 00:00 UTC.";
+export const DEEPSEEK_TEST_ENDED_LINE = "deepseek fair-use limit reached. this test has ended. you're back on the standard weekly allowance until mon 00:00 UTC.";
+
 export const DEEPSEEK_TEST_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS deepseek_test_spend (
      week_start INTEGER PRIMARY KEY,
@@ -111,6 +119,15 @@ export function deepseekTestEffective(input: { plan: PlanTier; on: boolean; latc
   return { plan: state.plan, guardUsd: state.guardUsd, guardLatched, guardSpendUsd: input.spendUsd, endsAt, uncapped, reason };
 }
 
+/** The line the test state carries (ENG-514): the uncapped line, the guard's, the ended one, or none. */
+export function deepseekTestLine(effective: DeepseekTestEffective | undefined): string | null {
+  if (effective === undefined) return null;
+  if (effective.uncapped) return DEEPSEEK_TEST_UNCAPPED_LINE;
+  if (effective.reason === "guard") return DEEPSEEK_TEST_GUARD_LINE;
+  if (effective.reason === "stop_loss" || effective.reason === "ended") return DEEPSEEK_TEST_ENDED_LINE;
+  return null;
+}
+
 /**
  * The state object the account and usage pages show while the test applies: a state and its
  * guard, never a sentinel allowance. `state` is "uncapped" only while the account is actually
@@ -124,6 +141,7 @@ export function deepseekCapStateView(effective: DeepseekTestEffective | undefine
   reason: DeepseekTestReason;
   testEndsAt: string | null;
   resetsAt: string;
+  notice: string | null;
 } | null {
   if (effective === undefined) return null;
   return {
@@ -134,6 +152,7 @@ export function deepseekCapStateView(effective: DeepseekTestEffective | undefine
     reason: effective.reason,
     testEndsAt: effective.endsAt === null ? null : new Date(effective.endsAt).toISOString(),
     resetsAt: new Date(weekEnd(now)).toISOString(),
+    notice: deepseekTestLine(effective),
   };
 }
 

@@ -77,6 +77,8 @@ export interface UsageView {
   resetsAt?: string;
   /** Present only while the shared Free pool is full. */
   capacityFull?: UsageCapacityFull;
+  /** ENG-514: the service's line for the DeepSeek test state (no cap / guard hit), shown where the DeepSeek row would be. */
+  notice?: string;
 }
 
 export const USAGE_USAGE = `  Usage: dl usage [--json]
@@ -270,6 +272,7 @@ export function usageView(me: Rec, usage: Rec): UsageView {
   const topupTokensLeft = num(me.topupTokensLeft);
   const topupUsdLeft = num(me.topupUsdLeft);
   const resetsAt = resetsAtOf(usage, me);
+  const notice = str(rec(usage.deepseekCapState).notice);
 
   // The shared Free pool is full: the service says so with a queue place, or by reporting nothing
   // left in any of the shared pools while their own week still has room. A pool used up on its
@@ -301,6 +304,7 @@ export function usageView(me: Rec, usage: Rec): UsageView {
     ...(topupUsdLeft !== undefined && topupUsdLeft > 0 ? { topupUsdLeft } : {}),
     ...(resetsAt ? { resetsAt } : {}),
     ...(capacityFull ? { capacityFull } : {}),
+    ...(notice ? { notice } : {}),
   };
 }
 
@@ -336,6 +340,7 @@ function resetsAtOf(usage: Rec, me: Rec): string | undefined {
 export function usageText(view: UsageView, options: { now?: number; timeZone?: string; color?: ReturnType<typeof palette> } = {}): string {
   const color = options.color;
   const lines = [`  ${color ? color.bold(`@${view.login} · ${view.plan}`) : `@${view.login} · ${view.plan}`}`, ""];
+  if (view.notice) lines.push(`  ${view.notice}`);
   // One label column, wide enough for "GPT-6 bonus"; a longer model name ("DeepSeek V4.1 Flash")
   // runs on with a single space rather than pushing its numbers out of line.
   const label = (name: string) => (name.length < LABEL_WIDTH ? name.padEnd(LABEL_WIDTH) : `${name} `);

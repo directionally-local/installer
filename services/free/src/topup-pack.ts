@@ -98,7 +98,7 @@ export function packEligibility(input: { plan: PlanTier | undefined; trial: bool
 /** The 403's message for a refused pack, in the house voice. */
 export function packRefusalMessage(reason: PackUnavailableReason): string {
   if (reason === "not_paid") return "The DeepSeek top-up pack is for paid plans. Pick a plan at dl.new to buy one.";
-  if (reason === "uncapped_test") return "DeepSeek has no weekly cap on your plan during this test, so there's nothing to top up.";
+  if (reason === "uncapped_test") return "deepseek packs are off during the test: you're not capped, so a pack would buy nothing. they're back if the test ends or your account goes back to the standard cap.";
   return "There's no DeepSeek top-up pack with that id.";
 }
 

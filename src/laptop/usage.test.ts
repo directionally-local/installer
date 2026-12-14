@@ -110,6 +110,13 @@ describe("dl usage", () => {
     assert.match(text, /DeepSeek {4}12\.3k used this week/);
   });
 
+  it("prints the service's DeepSeek test notice verbatim, where the DeepSeek row would be", () => {
+    const notice = "deepseek: no weekly cap during this test. fair use applies, and heavy use can end the test early.";
+    const view = { login: "alice", plan: "Plus", models: [], notice };
+    assert.ok(usageText(view).includes(`  ${notice}\n`), usageText(view));
+    assert.equal(usageView({ login: "alice" }, { plan: "plus", deepseekCapState: { notice } }).notice, notice);
+  });
+
   it("shows the full shared free pool, the queue place and that their own allowance is untouched", async () => {
     const me = { ...freeMe, queue: { position: 3, etaAt: "2026-12-14T00:00:00.000Z", waiting: 1204 } };
     const fake = fakeFetch({ "GET /v1/me": { status: 200, body: me }, "GET /v1/usage": { status: 200, body: freeUsage } });
