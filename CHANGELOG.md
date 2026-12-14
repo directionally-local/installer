@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.86.0](https://github.com/directionally-local/installer/compare/v0.85.0...v0.86.0) (2026-12-14)
+
+
+### Features
+
+* **free:** Lite plan — $3/mo, 25M real DeepSeek/week, DeepSeek only (ENG-454) ([#793](https://github.com/directionally-local/installer/issues/793)) ([445f354](https://github.com/directionally-local/installer/commit/445f35494775bddc138e4d20b8d152fa3d52cf9a))
+* **free:** store first and last touch on every sign-up route (ENG-607) ([#804](https://github.com/directionally-local/installer/issues/804)) ([86864f0](https://github.com/directionally-local/installer/commit/86864f0745540a58797e19425d66cb0ede762303))
+
+
+### Bug Fixes
+
+* **free:** one strict setting per request, strip schema regex keywords, drop empty assistant messages (ENG-623) ([#801](https://github.com/directionally-local/installer/issues/801)) ([3292629](https://github.com/directionally-local/installer/commit/32926296d218963aaa58ba61aadb74e356166f7b))
+
 ## [0.85.0](https://github.com/directionally-local/installer/compare/v0.84.0...v0.85.0) (2026-12-14)
 
 
