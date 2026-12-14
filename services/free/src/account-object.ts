@@ -84,7 +84,7 @@ export interface TopupRow {
 }
 
 export const RESERVATION_TTL_MS = 30 * 60_000;
-/** Pro stays on this long past the paid period's end, so a renewal webhook that runs late doesn't cut anyone off. */
+/** Pro stays on this long past the paid period's end, so a renewal webhook that runs late doesn't cut anyone off. A subscription set to end at its period end gets none of it (#plan, ENG-470). */
 export const PRO_GRACE_MS = 3 * 86_400_000;
 /** Server keys per account. */
 export const MAX_SERVER_KEYS = 5;
@@ -1534,7 +1534,12 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     // trial whose first real charge failed never gets the plan (trials.ts).
     const pastDueOn = billing.tier !== null && billing.proState === "past_due" && (billing.firstPaidAt !== null || readAccountTrial(this.ctx.storage.sql, now)?.kind !== "card");
     const on = billing.proState === "active" || pastDueOn;
-    return on && (billing.periodEnd === null || now < billing.periodEnd + PRO_GRACE_MS) ? "pro" : "free";
+    // The grace is for a renewal whose webhook runs late. A subscription set to end at its period
+    // end (a Customer Portal cancellation: cancel_at_period_end or cancel_at) renews nothing, so
+    // it stops at the period end the customer paid for (ENG-470): no free days at the plan's
+    // allowance after it, whatever webhook lands or doesn't.
+    const grace = billing.proState === "active" && billing.cancelAtPeriodEnd ? 0 : PRO_GRACE_MS;
+    return on && (billing.periodEnd === null || now < billing.periodEnd + grace) ? "pro" : "free";
   }
 
   /** dl.new's plan now: the tier while the subscription is on (see #plan), else null. */
