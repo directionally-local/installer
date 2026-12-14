@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.85.0](https://github.com/directionally-local/installer/compare/v0.84.0...v0.85.0) (2026-12-14)
+
+
+### Features
+
+* **cli:** daily auto-update so a dl release reaches users (ENG-594) ([#782](https://github.com/directionally-local/installer/issues/782)) ([f28bf40](https://github.com/directionally-local/installer/commit/f28bf40f5d099e0b9b509de0c01c23fd0385eb1d))
+
+
+### Bug Fixes
+
+* **free:** cool down an upstream per model on a 429 (ENG-618) ([#799](https://github.com/directionally-local/installer/issues/799)) ([cb264ee](https://github.com/directionally-local/installer/commit/cb264ee2135ba45038462dad3af19859f11ee643))
+
 ## [0.84.0](https://github.com/directionally-local/installer/compare/v0.83.0...v0.84.0) (2026-12-14)
 
 
