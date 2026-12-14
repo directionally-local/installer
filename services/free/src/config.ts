@@ -397,6 +397,12 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   nudgeExperimentStartsAt: number;
   /**
+   * Experiment C1: the low-cache warning email (c1_low_cache, c1.ts) on or off (LOW_CACHE_WARNING,
+   * default off); also a runtime setting. Off until Sina approves Nicole's copy. `userEmails` off
+   * stops it too.
+   */
+  lowCacheWarning: boolean;
+  /**
    * Whether a trusted proxy in front sets `x-forwarded-for` (TRUST_X_FORWARDED_FOR, default off).
    * Off, only `cf-connecting-ip` names the client; on, without it, the header's last address (the
    * one the proxy saw) does. Without such a proxy the client writes the header itself, so every
@@ -963,6 +969,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     onboardingTips: flag(env.ONBOARDING_TIPS, false, "ONBOARDING_TIPS"),
     onboardingNudge: flag(env.ONBOARDING_NUDGE, false, "ONBOARDING_NUDGE"),
     nudgeExperimentStartsAt: env.NUDGE_EXPERIMENT_STARTS_AT === undefined ? 0 : instant(env.NUDGE_EXPERIMENT_STARTS_AT, "NUDGE_EXPERIMENT_STARTS_AT") ?? 0,
+    lowCacheWarning: flag(env.LOW_CACHE_WARNING, false, "LOW_CACHE_WARNING"),
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),
     dlOnly: flag(env.DL_ONLY, DEFAULTS.dlOnly, "DL_ONLY"),
     allowOtherHarnesses: flag(env.ALLOW_OTHER_HARNESSES, DEFAULTS.allowOtherHarnesses, "ALLOW_OTHER_HARNESSES"),

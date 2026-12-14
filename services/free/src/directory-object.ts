@@ -77,6 +77,8 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
+import { C1_MIN_DAYS, C1_MIN_REAL_TOKENS } from "./c1.js";
+import { PLAN_MIX } from "./plans.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
   endTrialRow,
@@ -2426,9 +2428,11 @@ export class DirectoryObject extends DurableObject {
    * being sent, one already sent or being sent today, or (with `retry` only) a failed attempt
    * that may be tried once more. With `noFirstRequest` (experiment A1's nudge), also refuses when
    * the person has made a first request, re-read here so a request that lands between the
-   * candidate query and the claim can't be nudged. Atomic, so two runs can't both claim it.
+   * candidate query and the claim can't be nudged. With `cooldownDays` (experiment C1's
+   * low-cache warning), it refuses when this kind went to the person in the last that many days.
+   * Atomic, so two runs can't both claim it.
    */
-  async claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean }): Promise<UserEmailClaim | undefined> {
+  async claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean; cooldownDays?: number }): Promise<UserEmailClaim | undefined> {
     const sql = this.ctx.storage.sql;
     const day = Math.floor(input.now / DAY_MS);
     return this.ctx.storage.transactionSync((): UserEmailClaim | undefined => {
@@ -2451,6 +2455,9 @@ export class DirectoryObject extends DurableObject {
         .toArray()[0];
       if (existing && (existing.status !== "failed" || !input.retry || existing.attempts >= 2)) return undefined;
       if (!existing && input.retry) return undefined;
+      // Experiment C1: at most one email of this kind per account every `cooldownDays` (4 weeks),
+      // re-read here so a run that started before another run's send can't double-send.
+      if (input.cooldownDays !== undefined && sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND kind = ? AND day >= ? AND status IN ('pending', 'sent') LIMIT 1", input.githubId, input.kind, day - input.cooldownDays).toArray().length > 0) return undefined;
       // Welcome and "didn't start" wait while the person waits in the queue for free tokens.
       if ((WELCOME_KINDS.includes(input.kind) || input.kind === "didnt_start") && sql.exec("SELECT 1 FROM queue WHERE github_id = ? AND admitted_at IS NULL", input.githubId).toArray().length > 0) return undefined;
       // At most one a day, except the answer to an access request the person asked for.
@@ -2563,6 +2570,60 @@ export class DirectoryObject extends DurableObject {
       .toArray()
       .filter((row) => input.includeAdmins || (row.admitted_via !== "admin" && !input.adminIds.includes(row.github_id)))
       .map((row) => ({ githubId: row.github_id, retry: row.email_status === "failed" }));
+  }
+
+  /**
+   * Experiment C1's candidates (`c1_low_cache`): everyone whose week to date could qualify, from
+   * the request log. The plan-independent conditions are here; the plan's own budget (Free or
+   * Starter, and the 20% of it) is checked by the caller (c1.ts, app.ts scheduledLowCache),
+   * because it lives in the account object.
+   *
+   * Active, has an email, not unsubscribed, not an admin (unless `includeAdmins`) and not an
+   * internal service account. Usage this week (from `weekFrom` to `weekTo`) on 2 or more UTC days,
+   * at least 1M real tokens, cache share under the 95.5% plan mix, and prompt tokens only for the
+   * cache side. No C1 email in `cooldownDay` days or since, and never assigned before
+   * (`c1_assigned`), so the 50/50 arm is drawn once. A failed attempt this week comes back with
+   * `retry` so the claim can try it once more. Admins are left out here, not only at the claim, so
+   * they never enter the experiment's denominator.
+   */
+  async lowCacheCandidates(input: { weekFrom: number; weekTo: number; cooldownDay: number; period: string; adminIds: number[]; includeAdmins: boolean }): Promise<Array<{ githubId: number; login: string; admittedVia: string; promptTokens: number; cachedTokens: number; completionTokens: number; days: number; retry: boolean }>> {
+    return this.ctx.storage.sql
+      .exec<{ github_id: number; login: string; admitted_via: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; days: number; retry: number }>(
+        `SELECT p.github_id, p.login, p.admitted_via,
+                SUM(r.prompt_tokens) AS prompt_tokens,
+                SUM(r.cached_tokens) AS cached_tokens,
+                SUM(r.completion_tokens) AS completion_tokens,
+                COUNT(DISTINCT r.at / ${DAY_MS}) AS days,
+                EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.period = ? AND e.status = 'failed' AND e.attempts < 2) AS retry
+           FROM people p
+           JOIN requests r ON r.github_id = p.github_id AND r.at >= ? AND r.at < ?
+          WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
+            AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+            AND NOT EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.day >= ? AND e.status IN ('pending', 'sent'))
+            AND NOT EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'c1_assigned' AND f.account = p.github_id)
+          GROUP BY p.github_id
+         HAVING SUM(r.prompt_tokens) > 0
+            AND SUM(r.prompt_tokens + r.completion_tokens) >= ${C1_MIN_REAL_TOKENS}
+            AND COUNT(DISTINCT r.at / ${DAY_MS}) >= ${C1_MIN_DAYS}
+            AND SUM(r.cached_tokens) < ${PLAN_MIX.cached} * SUM(r.prompt_tokens)
+          ORDER BY p.github_id`,
+        input.period,
+        input.weekFrom,
+        input.weekTo,
+        input.cooldownDay,
+      )
+      .toArray()
+      .filter((row) => input.includeAdmins || (row.admitted_via !== "admin" && !input.adminIds.includes(row.github_id)))
+      .map((row) => ({
+        githubId: row.github_id,
+        login: row.login,
+        admittedVia: row.admitted_via,
+        promptTokens: row.prompt_tokens,
+        cachedTokens: row.cached_tokens,
+        completionTokens: row.completion_tokens,
+        days: row.days,
+        retry: row.retry === 1,
+      }));
   }
 
   /** The account's first served request (people.first_request_at), or null when it hasn't made one. */

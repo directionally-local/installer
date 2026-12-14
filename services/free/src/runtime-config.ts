@@ -313,6 +313,8 @@ export const RUNTIME_SETTINGS = {
   onboardingNudge: { kind: "flag", env: "ONBOARDING_NUDGE" },
   /** Experiment A1: when the nudge experiment started (Unix ms); accounts admitted before it are never nudged. 0 (the default): never started. */
   nudgeExperimentStartsAt: { kind: "instant", env: "NUDGE_EXPERIMENT_STARTS_AT" },
+  /** Experiment C1: the low-cache warning email (c1_low_cache); off until Sina approves the copy. userEmails off stops it too. */
+  lowCacheWarning: { kind: "flag", env: "LOW_CACHE_WARNING" },
   /** Emails to users a UTC day at most, every kind but codes (email-budget.ts; default 300). */
   userEmailsDailyMax: { kind: "count", env: "USER_EMAILS_DAILY_MAX" },
   /** Of userEmailsDailyMax, kept for transactional mail (claim, paid welcome, plan_80): bulk and lifecycle mail stop short of it (default 100). */
