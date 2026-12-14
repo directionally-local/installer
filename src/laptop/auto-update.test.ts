@@ -1,9 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { autoUpdate, autoUpdateStateFile, type AutoUpdateDeps } from "./self-update.js";
+import { autoUpdate, autoUpdateStateFile, PERMISSION_BACKOFF_MS, type AutoUpdateDeps } from "./self-update.js";
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = 1_700_000_000_000;
@@ -31,7 +31,7 @@ function harness(overrides: Partial<AutoUpdateDeps> = {}) {
   const deps: AutoUpdateDeps = {
     current: "0.16.0",
     latest: async () => { latestCalls++; return "0.16.0"; },
-    install: async () => { installCalls++; return 0; },
+    install: async () => { installCalls++; return { code: 0, output: [] }; },
     io,
     now: () => NOW,
     stateFile: stateFile(),
@@ -87,8 +87,59 @@ describe("autoUpdate", () => {
   });
 
   it("returns failed when the install fails, without throwing", async () => {
-    const h = harness({ latest: async () => "0.17.0", install: async () => 1 });
+    const h = harness({ latest: async () => "0.17.0", install: async () => ({ code: 1, output: [] }) });
     assert.equal(await autoUpdate(h.deps), "failed");
+  });
+
+  it("leaves a permission failure alone for a week", async () => {
+    const h = harness({ latest: async () => "0.17.0", install: async () => ({ code: 1, output: ["npm ERR! code EACCES"] }) });
+    assert.equal(await autoUpdate(h.deps), "failed");
+    assert.deepEqual(JSON.parse(readFileSync(h.deps.stateFile!, "utf8")), { checkedAt: NOW, latest: "0.17.0", failedUntil: NOW + PERMISSION_BACKOFF_MS });
+    // Six days later: still skipped, and npm isn't asked.
+    let calls = 0;
+    assert.equal(await autoUpdate({ ...h.deps, now: () => NOW + 6 * DAY, latest: async () => { calls++; return "0.17.0"; } }), "skipped");
+    assert.equal(calls, 0);
+    // Seven days later: tried again.
+    assert.equal(await autoUpdate({ ...h.deps, now: () => NOW + 7 * DAY, latest: async () => { calls++; return "0.17.0"; }, install: async () => ({ code: 0, output: [] }) }), "updated");
+    assert.equal(calls, 1);
+  });
+
+  it("keeps the 24-hour rule for an ordinary failure", async () => {
+    const h = harness({ latest: async () => "0.17.0", install: async () => ({ code: 1, output: ["npm ERR! network"] }) });
+    assert.equal(await autoUpdate(h.deps), "failed");
+    assert.deepEqual(JSON.parse(readFileSync(h.deps.stateFile!, "utf8")), { checkedAt: NOW, latest: "0.17.0" });
+  });
+
+  it("doesn't treat CI=false or CI=0 as CI", async () => {
+    for (const value of ["false", "0", " FALSE "]) {
+      const h = harness({ env: { CI: value } });
+      assert.equal(await autoUpdate(h.deps), "current");
+      assert.equal(h.latestCalls(), 1);
+    }
+  });
+
+  it("doesn't treat DL_NO_AUTO_UPDATE=0 as off", async () => {
+    const h = harness({ env: { DL_NO_AUTO_UPDATE: "0" } });
+    assert.equal(await autoUpdate(h.deps), "current");
+    assert.equal(h.latestCalls(), 1);
+  });
+
+  it("skips while another launch holds a fresh install lock", async () => {
+    const h = harness({ latest: async () => "0.17.0" });
+    writeFileSync(`${h.deps.stateFile!}.lock`, "");
+    assert.equal(await autoUpdate(h.deps), "skipped");
+    assert.equal(h.installCalls(), 0);
+  });
+
+  it("takes over a lock older than ten minutes", async () => {
+    const h = harness({ latest: async () => "0.17.0" });
+    const lock = `${h.deps.stateFile!}.lock`;
+    writeFileSync(lock, "");
+    const old = (NOW - 11 * 60 * 1000) / 1000;
+    utimesSync(lock, old, old);
+    assert.equal(await autoUpdate(h.deps), "updated");
+    assert.equal(h.installCalls(), 1);
+    assert.equal(existsSync(lock), false);
   });
 
   it("treats a corrupt state file as stale", async () => {
