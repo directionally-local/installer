@@ -79,6 +79,7 @@ describe("runtime settings (units)", () => {
       fullMinPublicRepos: 3,
       fullMinContributions: 50,
       humanSignalsNeeded: 2,
+      lowCacheWarning: false,
       minActiveWeeks: 4,
       minRepoAgeDays: 90,
       minSocial: 5,
