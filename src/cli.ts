@@ -26,7 +26,8 @@ import { acpCommand, zedCommand } from "./laptop/zed.js";
 import { apiKeyCommand, dlKeyFromFreeTier } from "./laptop/api-key.js";
 import { usageCommand } from "./laptop/usage.js";
 import { loadRemotes, resolveTarget } from "./laptop/config.js";
-import { autoUpdate, dlUpdate, latestDlVersion } from "./laptop/self-update.js";
+import { autoUpdate, dlUpdate, installerFor, latestDlVersion, permissionFailure, type DlUpdateDeps } from "./laptop/self-update.js";
+import { packageRoot, updateCommand } from "./install-method.js";
 import { PAIRED_NAME } from "./local/layout.js";
 import { provider as providerCommand } from "./laptop/provider.js";
 import { loadSettings, model, saveSettings } from "./laptop/settings.js";
@@ -377,7 +378,11 @@ export async function autoUpdateBeforeAgent(
     autoUpdate?: typeof autoUpdate;
     current?: string;
     latest?: () => Promise<string>;
-    install?: () => Promise<number>;
+    install?: () => Promise<{ code: number; output: readonly string[] }>;
+    /** The command that updates this dl; updateCommand() by default. */
+    cmd?: string;
+    /** Passed to dlUpdate for the install (tests replace the runner, the command and npm). */
+    dlUpdateDeps?: Partial<DlUpdateDeps>;
     env?: NodeJS.ProcessEnv;
     stateFile?: string;
     now?: () => number;
@@ -385,20 +390,43 @@ export async function autoUpdateBeforeAgent(
 ): Promise<"updated" | "current" | "skipped" | "failed"> {
   if (command === "update" || !(deps.stdin ?? process.stdin).isTTY || !(deps.stderr ?? process.stderr).isTTY) return "skipped";
   const current = deps.current ?? dlVersion();
+  // Only npm and the user-level script update dl here. The server form (`| sudo sh`) would ask
+  // for a password and run `dl up` on a server, from `dl claude` over ssh; as root its display
+  // has no "sudo", so the command itself is checked too.
+  const cmd = deps.cmd ?? updateCommand();
+  let display: string;
+  try {
+    display = installerFor(cmd, current, { uid: process.getuid?.(), packageRoot: packageRoot() }).display;
+  } catch {
+    return "skipped";
+  }
+  if (display.includes("sudo") || /\|\s*sudo\s+sh\s*$/.test(cmd.trim())) return "skipped";
   let latest: string | undefined;
   const fetchLatest = deps.latest ?? (() => latestDlVersion());
-  const install = deps.install ?? (() => dlUpdate({
-    io: { out: io.out, err: io.err },
-    check: false,
-    wait: false,
-    // Never update the user's remote place at startup: dlUpdate with no defaultPlace looks at
-    // the remotes and may ssh into their server. Only dl itself (and its own pinned Autopilot).
-    defaultPlace: async () => ({ kind: "none" }),
+  // The installer's output is captured, not streamed: a success says nothing more than the line
+  // above, and a failure says why in one line.
+  const lines: string[] = [];
+  const capture = { out: (text: string) => { lines.push(text); }, err: (text: string) => { lines.push(text); } };
+  const install = deps.install ?? (async () => ({
+    code: await dlUpdate({
+      io: capture,
+      check: false,
+      wait: false,
+      current,
+      // Never update the user's remote place at startup: dlUpdate with no defaultPlace looks at
+      // the remotes and may ssh into their server. Only dl itself (and its own pinned Autopilot).
+      defaultPlace: async () => ({ kind: "none" }),
+      ...deps.dlUpdateDeps,
+    }),
+    output: lines,
   }));
   // Said before the install, not after: an install is 10-30 s of silence.
   const installSaying = async () => {
-    io.err(`  dl ${current} → ${latest ?? "newer"} (auto)\n`);
-    return install();
+    io.err(`  dl ${current} → ${latest ?? "newer"} (auto; takes effect next launch)\n`);
+    const result = await install();
+    // A replaced install (tests) brings its own lines; the real one wrote them into `lines`.
+    if (result.output !== lines) lines.push(...result.output);
+    return result;
   };
   let result: "updated" | "current" | "skipped" | "failed";
   try {
@@ -414,10 +442,20 @@ export async function autoUpdateBeforeAgent(
   } catch {
     return "failed";
   }
-  // The line above promised the update; say so when it didn't happen (a global npm prefix that
+  // The line above promised the update; say why it didn't happen (a global npm prefix that
   // needs sudo, no network for the installer). Once a day at most, like the check.
-  if (result === "failed" && latest !== undefined) io.err("  the automatic dl update failed; run dl update\n");
+  if (result === "failed") {
+    const detail = failureDetail(lines);
+    io.err(`  the automatic dl update failed${detail ? ` (${detail})` : ""}; run dl update\n`);
+  }
   return result;
+}
+
+/** Why an automatic update failed, for its one line: a permission failure, or the installer's last line. */
+function failureDetail(output: readonly string[]): string | undefined {
+  if (permissionFailure(output)) return "permission denied";
+  const last = [...output].reverse().find((line) => line.trim() !== "");
+  return last?.trim().slice(0, 120);
 }
 
 export async function main(
@@ -441,9 +479,10 @@ export async function main(
       // Dropped.
     }
   };
-  // Before an agent starts, install a newer dl (at most once a day). Never blocks the agent.
-  if (argv[0] !== undefined && AGENT_COMMANDS.has(argv[0])) {
-    await autoUpdateBeforeAgent(argv[0], io, {
+  // Before an agent starts (or the picker renders), install a newer dl (at most once a day).
+  // Never blocks the agent.
+  if (argv[0] === undefined || AGENT_COMMANDS.has(argv[0])) {
+    await autoUpdateBeforeAgent(argv[0] ?? "dl", io, {
       stdin: options.stdin ?? process.stdin,
       stderr: process.stderr,
       ...(options.autoUpdate ? { autoUpdate: options.autoUpdate } : {}),
