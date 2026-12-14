@@ -1,6 +1,7 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
+import { adminCampaigns } from "./campaign-readout.js";
 import { EXPORT_PATH, exportDurableObjects } from "./export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
@@ -7580,6 +7581,12 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (rest === "deepseek-test" || rest === "deepseek-test/rollback" || rest === "deepseek-test/end" || rest === "deepseek-test/activate") return adminDeepseekTest(c, rest, method, now, config);
 
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
+  // ENG-609: sign-ups and paid subscriptions by campaign (first and last touch), full list, and
+  // one campaign's last 7 days for the link's owner. Counts only, never an identity.
+  if (rest === "campaigns" || rest.startsWith("campaigns/")) {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/campaigns or /admin/campaigns/<slug>.");
+    return adminCampaigns(c, rest === "campaigns" ? undefined : rest.slice("campaigns/".length));
+  }
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
   if (method === "GET" && rest === "referrals") {
     // ENG-477: referrals per UTC week in ?from=&to= (ISO dates, default the last 28 days), and the
