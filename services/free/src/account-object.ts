@@ -736,15 +736,16 @@ export class AccountObject extends DurableObject<AccountEnv> {
       spendFull = inFlight.count > 0 && before.spentUsdThisWeek + inFlight.usd + estimate(plan.maxTokens) > before.usdPerWeek;
       if (spendFull) plan = undefined;
     }
-    if (!plan) {
+    // ENG-52: a family budget of exactly zero means that family is off on this path, not spent. A
+    // positive cap that is used up keeps today's behavior: a top-up or credit may still serve it.
+    const familyOff = before.budgets[family].usdPerWeek !== null && before.budgets[family].usdPerWeek <= 0;
+    if (!plan && !familyOff) {
       // Token top-ups next. A scoped one (an admin's grant) serves only its model; the old
-      // unscoped ones serve any model. A family budget of exactly zero means that family is off,
-      // not spent (ENG-52): a grant never serves it, only the unscoped top-ups do.
-      const familyOff = before.budgets[family].usdPerWeek !== null && before.budgets[family].usdPerWeek <= 0;
+      // unscoped ones serve any model. Neither serves a family that is off (above).
       source = "topup";
-      plan = planReservation(input.promptEstimate, input.requestedMaxTokens, this.#topupRoom(familyOff ? null : (input.model ?? DEFAULT_MODEL), input.now), outputCap);
+      plan = planReservation(input.promptEstimate, input.requestedMaxTokens, this.#topupRoom(input.model ?? DEFAULT_MODEL, input.now), outputCap);
     }
-    if (!plan) {
+    if (!plan && !familyOff) {
       // Dollar top-ups last, held like the dollar caps: what is spent plus the estimates in flight.
       // With nothing else in flight a request goes through while any of the balance is left.
       const credit = this.#creditLeft(input.now);
