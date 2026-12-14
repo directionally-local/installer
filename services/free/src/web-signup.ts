@@ -184,6 +184,64 @@ export function parseCampaign(raw: unknown): Campaign | undefined {
   return { source, medium, campaign, ref };
 }
 
+/** An account's first- or last-touch attribution (ENG-606 sends these; ENG-607 stores them). */
+export interface Touch {
+  source: string;   // "" or a plain tag
+  medium: string;   // ""
+  campaign: string; // ""
+  content: string;  // utm_content, "" or a plain tag
+  ref: string;      // referring host, "" or a host
+  path: string;     // "" or a site path starting with "/"
+  at: number;       // Unix ms
+}
+
+const PATH_TAG = /^\/[A-Za-z0-9._~\/%-]{0,127}$/;
+
+/**
+ * The touch in `raw`, or undefined when there is none or a tag isn't plain. Only the allowlisted
+ * keys above are kept; anything else in `raw` is dropped. `at` must be a positive integer: a
+ * future one is clamped to `now`; a missing one is `now`. A touch with no tag and no path is undefined.
+ */
+export function parseTouch(raw: unknown, now: number): Touch | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const source = tag(value.source);
+  const medium = tag(value.medium);
+  const campaign = tag(value.campaign);
+  const content = tag(value.content);
+  const ref = tag(value.ref);
+  if (source === undefined || medium === undefined || campaign === undefined || content === undefined || ref === undefined) return undefined;
+  if (ref !== "" && !HOST.test(ref)) return undefined;
+  const rawPath = value.path;
+  let path = "";
+  if (rawPath !== undefined && rawPath !== null && rawPath !== "") {
+    if (typeof rawPath !== "string" || !PATH_TAG.test(rawPath)) return undefined;
+    path = rawPath;
+  }
+  // Nothing to attribute: no tag and no path is no touch at all.
+  if (!source && !medium && !campaign && !content && !ref && !path) return undefined;
+  const at = Number.isSafeInteger(value.at) && (value.at as number) > 0 ? Math.min(value.at as number, now) : now;
+  return { source, medium, campaign, content, ref, path, at };
+}
+
+/** A flat Campaign (or the page's plain `source`) as a Touch taken at `now`. */
+export function touchFromFlat(campaign: unknown, source: unknown, now: number): Touch | undefined {
+  const parsed = parseCampaign(campaign);
+  if (parsed) return touchFromCampaign(parsed, now);
+  // An older page's free-form campaign string: lowercased, and only when it is a plain tag.
+  const legacy = tag(campaign);
+  const plainSource = tag(source);
+  if (legacy === undefined || plainSource === undefined) return undefined;
+  if (!legacy && !plainSource) return undefined;
+  return { source: plainSource, medium: "", campaign: legacy, content: "", ref: "", path: "", at: now };
+}
+
+/** A Campaign as a Touch taken at `now`. */
+export function touchFromCampaign(campaign: Campaign | undefined, now: number): Touch | undefined {
+  if (!campaign) return undefined;
+  return { source: campaign.source, medium: campaign.medium, campaign: campaign.campaign, content: "", ref: campaign.ref, path: "", at: now };
+}
+
 /** The campaign on a `/web/signin` link: `utm_source`, `utm_medium`, `utm_campaign`, `utm_ref`. */
 export function campaignFromParams(params: URLSearchParams): Campaign | undefined {
   return parseCampaign({ source: params.get("utm_source"), medium: params.get("utm_medium"), campaign: params.get("utm_campaign"), ref: params.get("utm_ref") });
