@@ -263,6 +263,8 @@ describe("autoUpdateBeforeAgent", () => {
       },
       stateFile: file,
       now: () => NOW,
+      // A real CI run sets CI=true, which (rightly) skips: the check itself is not under test here.
+      env: {},
     };
     assert.equal(await autoUpdateBeforeAgent("claude", io, deps), "failed");
     const said = lines(io.errText());
