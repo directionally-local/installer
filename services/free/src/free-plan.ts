@@ -112,8 +112,6 @@ export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig
 /** The share of the week's cap that sends the 80% notice and email. */
 export const FREE_PLAN_WARN_SHARE = 0.8;
 export const FREE_PLAN_URL = "https://dl.new";
-/** The one-click upgrade to Plus the Free limit refusal points at. */
-export const FREE_PLAN_UPGRADE_URL = "https://dl.new/upgrade?plan=plus";
 /** dl.new's plan page, where the cap-hit line points for the Starter upgrade. */
 export const FREE_PLAN_PRICING_URL = "https://dl.new/pricing";
 const CACHING = `(${PLAN_MIX_LABEL})`;
@@ -211,6 +209,8 @@ export interface FreePlanMeterRow {
   prompt: number;
   cached: number;
   output: number;
+  /** The same row's counted tokens (settled): the other half of the user's own counted-per-real. */
+  counted?: number;
 }
 
 /**
@@ -224,6 +224,36 @@ export function freePlanOwnUsage(row: FreePlanMeterRow | undefined): { realUsed:
   const cached = Math.min(prompt, Math.max(0, row?.cached ?? 0));
   const output = Math.max(0, row?.output ?? 0);
   return { realUsed: prompt + output, cachedShare: prompt > 0 ? cached / prompt : null };
+}
+
+/** Counted tokens per real token at a cache share: 0.955 → 0.0641, 0.595 → 0.4169. */
+export function countedPerReal(cachedShare: number, cachedTokenWeight: number): number {
+  const s = Math.min(1, Math.max(0, cachedShare));
+  return s * cachedTokenWeight + (1 - s);
+}
+
+/**
+ * The user's own counted tokens per real token (ENG-490): their settled counted usage over their
+ * real tokens when both are known (output and fresh input are not at the mix, so the exact ratio
+ * beats the cache-share formula: the ticket's week is 0.4229, not 0.4169), else the formula. Null
+ * when neither is available.
+ */
+export function ownCountedPerReal(input: { counted: number; realUsed: number; cachedShare: number | null; cachedTokenWeight: number }): number | null {
+  if (input.counted > 0 && input.realUsed > 0) return input.counted / input.realUsed;
+  if (input.cachedShare === null || !Number.isFinite(input.cachedShare)) return null;
+  return countedPerReal(input.cachedShare, input.cachedTokenWeight);
+}
+
+/**
+ * The real-token cap a Free week reaches at the user's own caching (ENG-490): the lower of the
+ * plan's real figure and the counted cap translated to real tokens at their own counted-per-real
+ * ("quote whichever is lower"). At 59.5% cache the week runs out near 1.5M real tokens; at 95.5%
+ * it reaches the full 10M. No own ratio (no meter row) reads the plan's real figure.
+ */
+export function freePlanRealCeiling(input: { counted: number; realUsed: number; cachedShare: number | null; realLimit: number; countedLimit: number; cachedTokenWeight: number }): number {
+  const factor = ownCountedPerReal(input);
+  if (factor === null || !(factor > 0)) return input.realLimit;
+  return Math.min(input.realLimit, Math.round(input.countedLimit / factor));
 }
 
 /** Real tokens as dl.new/usage writes them: "1.77M", "9.9M", "62M", "843K" (two decimals under 10M). */
@@ -241,6 +271,14 @@ function realTokensText(tokens: number): string {
 function cacheShareText(share: number): string {
   const r = Math.round(share * 1000) / 10;
   return `${Number.isInteger(r) ? r : r.toFixed(1)}%`;
+}
+
+/** A "near" figure, two significant digits: 1.5157M → "1.5M", 9.39M → "9.4M", 10M → "10M". */
+function approxRealTokens(tokens: number): string {
+  const v = Math.max(0, tokens);
+  const [div, unit] = v >= 1e9 ? [1e9, "B"] : v >= 1e6 ? [1e6, "M"] : v >= 1e3 ? [1e3, "K"] : [1, ""];
+  if (!unit) return String(Math.round(v));
+  return `${Number((v / div).toPrecision(2))}${unit}`;
 }
 
 // ─── Copy ────────────────────────────────────────────────────────────────────
@@ -261,29 +299,47 @@ export function upgradeLine(config: Pick<PlanSettingsConfig, "planTokens.starter
   return `Upgrade at ${FREE_PLAN_URL}: ${starterLine(config)}.`;
 }
 
-/** The refusal JSON's upgrade line: "Plus $20/mo, ~150M/week (95.5% caching applied)". */
-export function plusLine(config: Pick<PlanSettingsConfig, "planTokens.plus.deepseek">): string {
-  return `Plus $${PLANS.plus.priceUsd}/mo, ${approxTokens(config["planTokens.plus.deepseek"])}/week ${CACHING}`;
-}
-
 /** The plan page's one no-card option: "Start free (no card) — 10M tokens/week (95.5% caching applied). Sign in with GitHub." */
 export function freePlanLine(config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens">): string {
   return `Start free (no card) — ${exact(config.freePlanWeeklyRealTokens)} tokens/week ${CACHING}. Sign in with GitHub.`;
 }
 
-/** "Free plan: 81% of this week used (~8.1M of 10M at 95.5% caching), ~1.9M left until Mon 00:00 UTC. Upgrade at https://dl.new: Starter ..." */
-export function freePlanWarning(input: { counted: number; limit: number; realLimit: number; config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek"> }): string {
-  const share = Math.min(99, Math.max(80, Math.floor((input.counted / Math.max(1, input.limit)) * 100)));
-  const used = freePlanRealUsed(input.counted, input.limit, input.realLimit);
-  return `Free plan: ${share}% of this week used (${approxTokens(used)} of ${exact(input.realLimit)} at 95.5% caching), ${approxTokens(Math.max(0, input.realLimit - used))} left until Mon 00:00 UTC. ${upgradeLine(input.config)}`;
+/**
+ * The 80% notice in the tool (ENG-490): the user's own real tokens and cache share against the
+ * real-token cap their week reaches, then Starter at their own caching. Never the plan-mix used
+ * figure and never a 62M their cache does not buy.
+ */
+export function freePlanWarning(input: {
+  counted: number;
+  limit: number;
+  realUsed: number;
+  cachedShare: number | null;
+  config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek"> & Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens"> & { cachedTokenWeight: number };
+}): string {
+  const share = input.cachedShare;
+  const factor = ownCountedPerReal({ counted: input.counted, realUsed: input.realUsed, cachedShare: share, cachedTokenWeight: input.config.cachedTokenWeight });
+  const ceiling = freePlanRealCeiling({ counted: input.counted, realUsed: input.realUsed, cachedShare: share, realLimit: input.config.freePlanWeeklyRealTokens, countedLimit: input.limit, cachedTokenWeight: input.config.cachedTokenWeight });
+  const pct = Math.min(99, Math.max(80, Math.round((input.realUsed / Math.max(1, ceiling)) * 100)));
+  const cached = share === null || !Number.isFinite(share) ? "" : `, ${cacheShareText(share)} cached`;
+  const left = Math.max(0, ceiling - input.realUsed);
+  let starter = `Starter $${PLANS.starter.priceUsd}/mo: ${FREE_PLAN_PRICING_URL}`;
+  if (factor !== null && share !== null) {
+    const starterReal = Math.round(countedLimit(input.config["planTokens.starter.deepseek"], input.config.cachedTokenWeight) / factor);
+    starter = `Starter $${PLANS.starter.priceUsd}/mo gives ~${approxRealTokens(starterReal)} real tokens/week at your ${cacheShareText(share)} caching: ${FREE_PLAN_PRICING_URL}`;
+  }
+  return `Free plan: ${pct}% of this week used (${realTokensText(input.realUsed)} of ~${approxRealTokens(ceiling)} real tokens${cached}), ~${realTokensText(left)} left until Mon 00:00 UTC. ${starter}`;
 }
 
 /**
- * 402 free_plan_limit (ENG-490): the user's own week as they actually ran it, never the plan-mix
- * re-expression ("10M of 10M") that read wrong next to /cost. The line names their real tokens and,
- * when their cache share is below ~80%, their own cache % with a plain reason the week went fast.
- * With `realUsed` unknown (an old caller), it keeps the plan-mix line. The referral invite line is
- * appended when the reward is on and this person has a link (ENG-99).
+ * 402 free_plan_limit (ENG-490), the copy Sina approves: the user's own week as they actually ran
+ * it, never the plan-mix re-expression ("10M of 10M") that read wrong next to /cost. One number
+ * rule: quote whichever is lower, the plan's real figure or their own counted usage at their own
+ * counted-per-real, so the cap they hit and the cache share agree.
+ *
+ * Below ~80% cached it explains why the week went fast and what Starter buys *at their* caching;
+ * above it, the short form. With `realUsed` unknown or 0 (a missing meter row), it keeps the
+ * plan-mix line rather than rendering "0 real tokens". The referral invite line is appended when
+ * the reward is on and this person has a link (ENG-99).
  */
 export function freePlanLimitMessage(input: {
   counted: number;
@@ -293,22 +349,54 @@ export function freePlanLimitMessage(input: {
   realUsed?: number;
   /** The user's own cache share this week (0..1); below FREE_PLAN_LOW_CACHE_SHARE it explains why. */
   cachedShare?: number | null;
-  config: Pick<PlanSettingsConfig, "planTokens.plus.deepseek" | "planTokens.starter.deepseek">;
+  config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek"> & { cachedTokenWeight: number };
   referralLine?: string;
 }): string {
-  if (input.realUsed === undefined) {
-    // Backward compatible: a caller with no meter row keeps the plan-mix line.
+  // ENG-490: a real usage of 0 means a missing meter row, not a user who ran nothing: fall back to
+  // the plan-mix line rather than rendering "0 real tokens" at 100% used.
+  if (input.realUsed === undefined || !(input.realUsed > 0)) {
     const used = freePlanRealUsed(input.counted, input.limit, input.realLimit);
-    const plusOffer = `Plus is $${PLANS.plus.priceUsd}/mo and takes you to ${approxTokens(input.config["planTokens.plus.deepseek"])}/week: ${FREE_PLAN_UPGRADE_URL}`;
-    const base = `You've used ${exact(used)} of your ${exact(input.realLimit)} Free tokens this week ${CACHING}. They reset Mon 00:00 UTC. ${plusOffer}`;
+    const base = `You've used ${exact(used)} of your ${exact(input.realLimit)} Free tokens this week ${CACHING}. They reset Mon 00:00 UTC. ${starterAtShare(input.config, null)}`;
     return input.referralLine ? `${base} ${input.referralLine}` : base;
   }
-  const share = typeof input.cachedShare === "number" && Number.isFinite(input.cachedShare) ? input.cachedShare : undefined;
-  const low = share !== undefined && share < FREE_PLAN_LOW_CACHE_SHARE;
-  const cached = share === undefined ? "" : `, ${cacheShareText(share)} cached${low ? " (most sessions are ~96%, so tokens go faster)" : ""}`;
-  const starter = `Starter $${PLANS.starter.priceUsd} gives ${realTokensText(input.config["planTokens.starter.deepseek"])} real tokens/week at the same 95.5% caching: ${FREE_PLAN_PRICING_URL}`;
-  const base = `You've used your Free week: ${realTokensText(input.realUsed)} real tokens${cached}. Your week resets Mon 00:00 UTC. ${starter}`;
+  const share = typeof input.cachedShare === "number" && Number.isFinite(input.cachedShare) ? input.cachedShare : null;
+  const factor = ownCountedPerReal({ counted: input.counted, realUsed: input.realUsed, cachedShare: share, cachedTokenWeight: input.config.cachedTokenWeight });
+  const ceiling = freePlanRealCeiling({ counted: input.counted, realUsed: input.realUsed, cachedShare: share, realLimit: input.realLimit, countedLimit: input.limit, cachedTokenWeight: input.config.cachedTokenWeight });
+  const low = share !== null && share < FREE_PLAN_LOW_CACHE_SHARE;
+  const price = PLANS.starter.priceUsd;
+  const starterWeek = exact(input.config["planTokens.starter.deepseek"]);
+  if (low) {
+    const starterReal = Math.round(countedLimit(input.config["planTokens.starter.deepseek"], input.config.cachedTokenWeight) / (factor ?? 1));
+    const times = Math.max(1, Math.round(starterReal / Math.max(1, ceiling)));
+    const base =
+      `Your Free week is used up: ${realTokensText(input.realUsed)} real tokens, ${cacheShareText(share)} cached. ` +
+      `Caching sets how far the Free week goes. At ${cacheShareText(share)} it runs out near ${approxRealTokens(ceiling)} real tokens; a 95.5%-cached week reaches the full ${exact(input.realLimit)}. ` +
+      `Starter is $${price} a month for ${starterWeek} real tokens a week at the standard mix, about ${approxRealTokens(starterReal)} at your caching, roughly ${times}x this week. ` +
+      `Your week resets Mon 00:00 UTC. ${FREE_PLAN_PRICING_URL}`;
+    return input.referralLine ? `${base} ${input.referralLine}` : base;
+  }
+  const cached = share === null ? "" : `, ${cacheShareText(share)} cached`;
+  const base = `Your Free week is used up: ${realTokensText(input.realUsed)} real tokens${cached}. Your week resets Mon 00:00 UTC. Starter is $${price} a month for ${starterWeek} real tokens a week: ${FREE_PLAN_PRICING_URL}`;
   return input.referralLine ? `${base} ${input.referralLine}` : base;
+}
+
+/**
+ * Starter's week at a person's own caching, and the same line with dl.new/pricing (a tool message).
+ * With their settled `counted`/`realUsed` it uses their measured ratio, the same one the 402 text
+ * used, so the message and the JSON's upgrade line quote identical figures.
+ */
+export function starterAtShare(
+  config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek"> & { cachedTokenWeight: number },
+  cachedShare: number | null,
+  own?: { counted: number; realUsed: number },
+): string {
+  if (cachedShare === null || !Number.isFinite(cachedShare)) return `Starter $${PLANS.starter.priceUsd}/mo: ${FREE_PLAN_PRICING_URL}`;
+  const factor = own
+    ? ownCountedPerReal({ ...own, cachedShare, cachedTokenWeight: config.cachedTokenWeight })
+    : countedPerReal(cachedShare, config.cachedTokenWeight);
+  const counted = countedLimit(config["planTokens.starter.deepseek"], config.cachedTokenWeight);
+  const equivalent = Math.round(counted / (factor ?? countedPerReal(cachedShare, config.cachedTokenWeight)));
+  return `Starter $${PLANS.starter.priceUsd}/mo gives ~${approxRealTokens(equivalent)} real tokens/week at your ${cacheShareText(cachedShare)} caching: ${FREE_PLAN_PRICING_URL}`;
 }
 
 /** 402 free_capacity_full: the global weekly cap is reached. */
@@ -369,8 +457,17 @@ export function freePlanView(input: {
   const realLimit = config.freePlanWeeklyRealTokens;
   const used = freePlanRealUsed(input.counted, limit, realLimit);
   const own = freePlanOwnUsage(input.meters?.models.find((row) => row.model === DEEPSEEK_MODEL));
+  // ENG-490: the week's own ceiling (the lower of 10M and the counted cap at their caching), and a
+  // percentage in the same unit as the real tokens beside it: 1.77M of ~1.5M reads 100%, not 18%.
+  const realCeiling = freePlanRealCeiling({ counted: input.counted, realUsed: own.realUsed, cachedShare: own.cachedShare, realLimit, countedLimit: limit, cachedTokenWeight: config.cachedTokenWeight });
   const state = !input.on ? "off" : input.counted >= limit ? "used_up" : input.counted >= limit * FREE_PLAN_WARN_SHARE ? "warning" : "ok";
-  const percent = limit > 0 ? Math.min(100, Math.floor((input.counted / limit) * 100)) : 100;
+  const percent = own.realUsed > 0 && realCeiling > 0
+    ? Math.min(100, Math.floor((own.realUsed / realCeiling) * 100))
+    : limit > 0 ? Math.min(100, Math.floor((input.counted / limit) * 100)) : 100;
+  const lowCache = own.cachedShare !== null && own.cachedShare < FREE_PLAN_LOW_CACHE_SHARE;
+  const cachedNote = own.cachedShare === null ? "" : `, ${cacheShareText(own.cachedShare)} cached`;
+  const starterReal = Math.round(countedLimit(config["planTokens.starter.deepseek"], config.cachedTokenWeight) / (ownCountedPerReal({ counted: input.counted, realUsed: own.realUsed, cachedShare: own.cachedShare, cachedTokenWeight: config.cachedTokenWeight }) ?? 1));
+  const times = Math.max(1, Math.round(starterReal / Math.max(1, realCeiling)));
   return {
     plan: "free",
     name: "Free",
@@ -383,6 +480,8 @@ export function freePlanView(input: {
     realUsed: own.realUsed,
     /** The user's own cache share (0..1), or null when nothing was prompted: why a low-cache week runs out early. */
     cachingShare: own.cachedShare,
+    /** The real-token cap this week reaches at the user's own caching (ENG-490): what /usage meters against. */
+    realCeiling,
     countedLimit: limit,
     countedUsed: input.counted,
     percent,
@@ -393,23 +492,40 @@ export function freePlanView(input: {
       state === "off"
         ? `The Free plan is paused. Pick a plan at ${FREE_PLAN_URL} to keep going.`
         : state === "used_up"
-          ? freePlanLimitMessage({ counted: input.counted, limit, realLimit, realUsed: own.realUsed, cachedShare: own.cachedShare, config })
-          : `Free plan: ${approxTokens(used)} of ${exact(realLimit)} tokens this week ${CACHING}. Resets Mon 00:00 UTC.${state === "warning" ? ` ${upgradeLine(config)}` : ""}`,
+          ? lowCache && own.cachedShare !== null
+            ? `The Free week is ${exact(realLimit)} real tokens at 95.5% caching, and at ${cacheShareText(own.cachedShare)} cached it is used up near ${approxRealTokens(realCeiling)} real tokens. Starter $${PLANS.starter.priceUsd} is about ${times}x that. Resets Mon 00:00 UTC. ${FREE_PLAN_PRICING_URL}`
+            : `Week resets Mon 00:00 UTC. Starter is $${PLANS.starter.priceUsd} a month for ${exact(config["planTokens.starter.deepseek"])} real tokens a week: ${FREE_PLAN_PRICING_URL}`
+          : `Free plan: ${realTokensText(own.realUsed)} of ~${approxRealTokens(realCeiling)} real tokens this week${cachedNote}. Resets Mon 00:00 UTC.${state === "warning" ? ` ${starterAtShare(config, own.cachedShare)}` : ""}`,
     upgrade: { url: FREE_PLAN_URL, line: starterLine(config) },
   };
 }
 
-/** free_80 / free_100 email values (user-emails.ts): {share} {used} {tokens} {left} {upgrade}. */
-export function freePlanEmailValues(input: { counted: number; config: FreePlanSettingsConfig & PlanSettingsConfig & { cachedTokenWeight: number } }): Record<"share" | "used" | "tokens" | "left" | "upgrade", string> {
+/**
+ * free_80 / free_100 email values (user-emails.ts), all real tokens at the user's own caching
+ * (ENG-490): the week's own numbers, the cap it runs out near, and Starter's own figure. And the
+ * exact 402 text for free_100, so the email and the tool agree at the same cap hit.
+ */
+export function freePlanEmailValues(input: {
+  counted: number;
+  realUsed?: number;
+  cachedShare?: number | null;
+  config: FreePlanSettingsConfig & PlanSettingsConfig & { cachedTokenWeight: number };
+}): Record<"realUsed" | "cachePct" | "ownCapReal" | "ownStarterReal" | "freeTokens" | "starterPrice" | "message", string> {
   const limit = freePlanCountedLimit(input.config);
   const realLimit = input.config.freePlanWeeklyRealTokens;
-  const used = freePlanRealUsed(input.counted, limit, realLimit);
+  const share = typeof input.cachedShare === "number" && Number.isFinite(input.cachedShare) ? input.cachedShare : null;
+  const realUsed = input.realUsed !== undefined && input.realUsed > 0 ? input.realUsed : freePlanRealUsed(input.counted, limit, realLimit);
+  const factor = ownCountedPerReal({ counted: input.counted, realUsed, cachedShare: share, cachedTokenWeight: input.config.cachedTokenWeight });
+  const ceiling = freePlanRealCeiling({ counted: input.counted, realUsed, cachedShare: share, realLimit, countedLimit: limit, cachedTokenWeight: input.config.cachedTokenWeight });
+  const starterReal = Math.round(countedLimit(input.config["planTokens.starter.deepseek"], input.config.cachedTokenWeight) / (factor ?? 1));
   return {
-    share: String(Math.min(100, Math.max(80, Math.floor((input.counted / Math.max(1, limit)) * 100)))),
-    used: approxTokens(used),
-    tokens: exact(realLimit),
-    left: approxTokens(Math.max(0, realLimit - used)),
-    upgrade: starterLine(input.config),
+    realUsed: realTokensText(realUsed),
+    cachePct: share === null ? "95.5" : cacheShareText(share).replace(/%$/, ""),
+    ownCapReal: approxRealTokens(ceiling),
+    ownStarterReal: approxRealTokens(starterReal),
+    freeTokens: exact(realLimit),
+    starterPrice: `$${PLANS.starter.priceUsd}`,
+    message: freePlanLimitMessage({ counted: input.counted, limit, realLimit, realUsed: input.realUsed ?? realUsed, cachedShare: share, config: input.config }),
   };
 }
 
