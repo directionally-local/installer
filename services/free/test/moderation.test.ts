@@ -231,6 +231,49 @@ describe("moderation decides and acts", () => {
     assert.match(digest, /Moderation reviews: 1 \(0 block, 0 watch, 1 pass\), 0 auto-blocked/);
   });
 
+  it("sends one BLOCKED email when a second review finds the person already blocked", async () => {
+    const { service, token } = await setup({}, () => answer(VERDICT("block", 0.92)));
+    // Two high labels in different categories, both chats sent before the reviews run: the first
+    // blocks, the second finds the person already blocked. Hold the second review's case until the
+    // first review has blocked, so it sees that.
+    const directory = service.namespaces.DIRECTORY!.instances.get("directory")!.object as unknown as {
+      moderationCase: (input: unknown) => Promise<unknown>;
+      finishModeration: (input: unknown) => Promise<unknown>;
+    };
+    const moderationCase = directory.moderationCase.bind(directory);
+    const finishModeration = directory.finishModeration.bind(directory);
+    let release: () => void = () => undefined;
+    const firstDone = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let cases = 0;
+    directory.moderationCase = async (input) => {
+      cases++;
+      if (cases === 2) await firstDone;
+      return moderationCase(input);
+    };
+    directory.finishModeration = async (input) => {
+      const alerts = await finishModeration(input);
+      release();
+      return alerts;
+    };
+    const [first, second] = await Promise.all([chat(service, token, KEYLOGGER, "s-1"), chat(service, token, PHISHING, "s-2")]);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    await service.settle();
+    const rows = decisions(service);
+    assert.deepEqual(rows.map((row) => row.action), ["blocked", "already_blocked"]);
+    assert.deepEqual(useEmails(service), ["dl free tier: BLOCKED @alice automatically (0.92)"], "no second email that reads as an unblock");
+    // The next morning's daily digest counts both reviews, and only the one auto-block.
+    const { DIGEST_CRON } = await import("../src/app.js");
+    const at = (Math.floor(service.clock.now / DAY) + 1) * DAY + HOUR;
+    service.clock.now = at;
+    await (service.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron: DIGEST_CRON, scheduledTime: at }, service.env as never);
+    const digest = service.calls.emails.map((email) => emailText(email.raw)).find((text) => text.includes("daily digest"));
+    assert.ok(digest, "a digest was sent");
+    assert.match(digest, /Moderation reviews: 2 \(2 block, 0 watch, 0 pass\), 1 auto-blocked/);
+  });
+
   it("emails a watch at most once per person per day, but always stores the decision", async () => {
     const { service, token } = await setup({ MODERATION_COOLDOWN_MINUTES: "0" });
     await chat(service, token, KEYLOGGER, "s-1");
@@ -506,9 +549,27 @@ describe("moderation settings and parsing", () => {
       label: { use: "x", category: "malware", model: "keyword" },
       blockUrl: "u",
     });
+    assert.ok(moderation);
     assert.match(moderation.text, /account id acct_/);
     assert.doesNotMatch(moderation.text, /GitHub id/);
     assert.match(flaggedUseAlert({ login: "alice", githubId: 100, use: "x", category: "malware", blockUrl: "u" }).text, /GitHub id 100/);
+  });
+
+  it("sends nothing for an already_blocked action", () => {
+    assert.equal(
+      moderationAlert({
+        login: "alice",
+        githubId: 100,
+        verdict: "block",
+        confidence: 0.9,
+        reason: "x",
+        action: "already_blocked",
+        mode: "enforce",
+        label: { use: "x", category: "malware", model: "keyword" },
+        blockUrl: "u",
+      }),
+      null,
+    );
   });
 
   it("parses the reviewer's answer defensively", () => {
