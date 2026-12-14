@@ -606,6 +606,8 @@ export interface DailyDigest {
   accessRequests?: { count: number; logins: string[]; pending: number };
   /** Moderation reviews that day (moderation.ts), by verdict, and how many blocked; absent when there were none. */
   moderation?: { block: number; watch: number; pass: number; blocked: number };
+  /** Accounts at or over the provider-refusal threshold that day (provider-refusals.ts), one review case opened each; absent when none. */
+  providerRefusals?: Array<{ login: string; count: number; topReason: string | null }>;
   /** Token allocator decisions that day (allocator.ts), by outcome; absent when there were none. */
   allocator?: { raised10m: number; raisedFull: number; stayed: number; errors: number; graces: number };
 }
@@ -685,6 +687,9 @@ export function dailyDigestAlert(digest: DailyDigest): Alert {
   if (asks) {
     lines.push(`Access requests: ${count(asks.count)} new, ${count(asks.pending)} waiting for an answer${asks.pending > 0 ? " (answer them on the admin Tools page)" : ""}`);
     if (asks.logins.length > 0) lines.push(`  ${asks.logins.map((login) => `@${login}`).join(", ")}${asks.count > asks.logins.length ? ` and ${count(asks.count - asks.logins.length)} more` : ""}`);
+  }
+  if (digest.providerRefusals?.length) {
+    lines.push(`Provider refusals: ${digest.providerRefusals.map((row) => `@${row.login} ${count(row.count)}${row.topReason ? ` (${row.topReason})` : ""}`).join(", ")}; review case opened. GET /v1/admin/moderation?days=1`);
   }
   const reviews = digest.moderation;
   if (reviews) {

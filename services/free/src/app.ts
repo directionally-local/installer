@@ -175,6 +175,7 @@ import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
+import { PROVIDER_REFUSAL_TOP_ACCOUNTS } from "./provider-refusals.js";
 import { allowedReturn, CAMPAIGN_CLIENT_STEPS, campaignFromParams, campaignTotals, isInstallOption, ONE_TIME_CODE, parseCampaign, planFor, WEB_SESSION_TTL_S, WEB_STATE, webCors, webFunnelCsv, type Campaign, type CampaignStep, type WebStep } from "./web-signup.js";
 import { grantUsdText, MAX_GRANT_LOGINS, MAX_GRANT_REAL_TOKENS, MAX_GRANT_USD, parseGrantUsd, parseLogins, parseTokenGrant, TOKEN_GRANT_USAGE, type GrantResult } from "./grant.js";
 import { CLAIM_TOKEN, claimUrlFor, clubFor, DEFAULT_CLAIM_GRANT_MS, NOTICE_USAGE, noticeLine, parseContact, parseNotice, type NoticeRow } from "./personal-notice.js";
@@ -5912,7 +5913,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     reservationId: string,
     usage: Usage | undefined,
     status: string,
-    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number } = {},
+    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string } } = {},
     stopLoss?: { id: string },
   ) => {
     const { chargeNothing = false, host, failure } = options;
@@ -5974,6 +5975,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: attemptListPrices(model, provider) },
     })) as Awaited<ReturnType<AccountObject["settle"]>> & { ledger?: { actualUsd: number; shadowUsd: number; incrementalUsd: number; estimated: number; uncapped: number } };
     if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
+    // ENG-615: a provider's refusal, counted per day, upstream, model, status and account. The
+    // reason is the existing identifier only; the provider's message and the request never are.
+    if (options.refusal) await countProviderRefusal(c, identity.githubId, { upstream: provider, model: model.id, ...options.refusal });
     // ENG-514 slice 2: settle (or release) the attempt's global stop-loss reservation with the
     // ledger's figures. A reservation that ended up capped releases instead, so capped traffic
     // never counts toward the cohort's stop-loss.
@@ -6630,17 +6634,21 @@ async function openRouterChat(
 
   if (!response.ok) {
     const text = errorText ?? "";
+    const refusal = upstreamRefusal(text);
+    // ENG-615: a 4xx other than 429 (OpenRouter declining the request, not rate limiting it) is
+    // recorded with the sanitised identifier; a 5xx is an outage and is not.
+    const refusalRecord = response.status !== 429 && response.status < 500 ? { status: response.status, ...(refusal.reason ? { reason: refusal.reason } : {}) } : undefined;
     const host = response.status >= 500 ? hostOf(parseJson(text)) : undefined;
     const failure: HostFailure | undefined = host ? { kind: "http_5xx", upstreamStatus: response.status } : undefined;
     const upstreamError = response.status === 429 || response.status >= 500;
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError, ...(response.status === 429 ? { outcome: "rate_limited" as const } : {}), ...(host ? { host } : {}), ...(failure ? { failure } : {}) });
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError, ...(response.status === 429 ? { outcome: "rate_limited" as const } : {}), ...(host ? { host } : {}), ...(failure ? { failure } : {}), ...(refusalRecord ? { refusal: refusalRecord } : {}) });
     const quota = quotaHeaders(allowance);
     if (response.status === 429) {
       const retryAfter = Math.max(1, Number(response.headers.get("retry-after")) || 10);
       return rateLimited(retryAfter, quota);
     }
     if (response.status === 402) return apiError(503, "service_paused", "The model provider paused the service's account. Try again later.", { upstreamStatus: response.status }, quota);
-    return apiError(response.status >= 500 ? 502 : 400, "upstream_error", upstreamRefusal(text).message, upstreamDetails(response.status, text), quota);
+    return apiError(response.status >= 500 ? 502 : 400, "upstream_error", refusal.message, upstreamDetails(response.status, text), quota);
   }
 
   const contentType = response.headers.get("content-type") ?? "";
@@ -6687,7 +6695,7 @@ async function openRouterChat(
 type Settle = (
   usage: Usage | undefined,
   status: string,
-  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number },
+  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string } },
 ) => Promise<Allowance>;
 
 /** One more place to send a request that failed before any bytes: the model as `provider` serves it, and whether it is another model (the fallback). */
@@ -6915,6 +6923,10 @@ async function compatibleChat(
 
   if (!response.ok) {
     const text = await response.text().catch(() => "");
+    // ENG-615: the sanitised reason we already compute (an identifier, never the provider's
+    // message) is recorded with each 4xx below, so the refusal is visible by status and account.
+    const refusal = upstreamRefusal(text);
+    const refusalRecord = { status: response.status, ...(refusal.reason ? { reason: refusal.reason } : {}) };
     const retryAfter = response.headers.get("retry-after");
     if (response.status === 429 && target.upstream === "openrelay") {
       // Open Relay's token rate limit names its wait only in the message ("retry after 74s"; no
@@ -6930,24 +6942,24 @@ async function compatibleChat(
     // Open Relay first for a model with a longer context elsewhere (DeepSeek: 384K there, 1M on
     // Luminal): a prompt it can't take goes on to the next upstream. Without one, the 400 goes back.
     if (target.upstream === "openrelay" && input.retry && contextTooLong(text)) {
-      await settle(undefined, "upstream_context", { chargeNothing: true, ttfbMs });
+      await settle(undefined, "upstream_context", { chargeNothing: true, ttfbMs, refusal: refusalRecord });
       return input.retry();
     }
     // Open Relay refuses some requests other upstreams take (live: 400 invalid_request_error,
     // "the request was rejected by the model", for a message history it won't read) and never
     // says why: the request goes on to the next upstream, which answers or gives its own 400.
     if (target.upstream === "openrelay" && input.retry && response.status === 400) {
-      await settle(undefined, "upstream_rejected", { chargeNothing: true, ttfbMs });
+      await settle(undefined, "upstream_rejected", { chargeNothing: true, ttfbMs, refusal: refusalRecord });
       return input.retry();
     }
     // A 4xx: the request itself (400), or the service's key or account (401, 402, 403).
     const ours = response.status === 401 || response.status === 402 || response.status === 403;
     if (ours && input.retry) {
-      await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError: true });
+      await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError: true, refusal: refusalRecord });
       return input.retry();
     }
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, ...(ours ? { upstreamError: true } : {}) });
-    return apiError(ours ? 502 : 400, "upstream_error", ours ? "The model provider refused the service's key. Try again later." : upstreamRefusal(text).message, ours ? { upstreamStatus: response.status } : upstreamDetails(response.status, text), quotaHeaders(allowance));
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, ...(ours ? { upstreamError: true } : {}), refusal: refusalRecord });
+    return apiError(ours ? 502 : 400, "upstream_error", ours ? "The model provider refused the service's key. Try again later." : refusal.message, ours ? { upstreamStatus: response.status } : upstreamDetails(response.status, text), quotaHeaders(allowance));
   }
 
   const contentType = response.headers.get("content-type") ?? "";
@@ -7563,6 +7575,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       days,
       verdict: verdict ?? null,
       decisions: rows.map((row) => ({ login: row.login, githubId: row.githubId, verdict: row.verdict, confidence: row.confidence, reason: row.reason, action: row.action, category: row.category, sessionId: row.sessionId, labelId: row.labelId, model: row.model, error: row.error, at: new Date(row.at).toISOString() })),
+      // ENG-615: the accounts a provider keeps refusing, by login (no emails).
+      providerRefusals: await directory(c).providerRefusalAccounts({ since: now - days * DAY_MS, limit: PROVIDER_REFUSAL_TOP_ACCOUNTS, adminIds: [...c.config.adminGithubIds] }),
     });
   }
   if (method === "GET" && rest === "provider-report.json") {
@@ -8720,9 +8734,11 @@ async function adminMetrics(c: Ctx): Promise<Response> {
   const from = parse("from") ?? to - 27 * DAY_MS;
   if (Number.isNaN(to) || Number.isNaN(from) || from > to) return apiError(400, "invalid_request", "from and to must be ISO dates with from <= to.");
   if (to - from > 366 * DAY_MS) return apiError(400, "invalid_request", "The range can't be longer than 366 days.");
-  const [metrics, refusals, noGithub, guard, pro, campaigns, weeklyReset] = await Promise.all([
+  const [metrics, refusals, providerRefusals, noGithub, guard, pro, campaigns, weeklyReset] = await Promise.all([
     directory(c).metrics({ from, to, now, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays }),
     directory(c).refusals(Math.floor(from / DAY_MS), Math.floor(to / DAY_MS)),
+    // ENG-615: the accounts a provider keeps refusing, by login (no emails).
+    directory(c).providerRefusalAccounts({ since: from, limit: PROVIDER_REFUSAL_TOP_ACCOUNTS, adminIds: [...c.config.adminGithubIds] }),
     directory(c).noGithubDays({ from: Math.floor(from / DAY_MS) * DAY_MS, until: Math.floor(to / DAY_MS) * DAY_MS + DAY_MS }),
     // GPT-6's pre-send checks per UTC day, and how many non-admins its trust gate would serve now.
     directory(c).gpt6GuardMetrics({ from, to: to + DAY_MS, now, adminIds: [...c.config.adminGithubIds] }),
@@ -8736,6 +8752,7 @@ async function adminMetrics(c: Ctx): Promise<Response> {
   return json({
     ...metrics,
     refusals: refusalsView(refusals),
+    providerRefusals,
     noGithub,
     gpt6Guard: guard.days,
     gpt6Trusted: guard.trustedPeople,
@@ -9377,6 +9394,19 @@ export async function countRefusal(c: Ctx, reason: RefusalReason, githubId?: num
     await directory(c).countRefusal(reason, client, c.now(), githubId);
   } catch (error) {
     console.error("refusals: count failed", error instanceof Error ? error.name : "error");
+  }
+}
+
+/**
+ * Counts one provider refusal (ENG-615) per day, upstream, model, HTTP status and account. The
+ * reason is the sanitised identifier upstream-errors.ts keeps, never the provider's message, and
+ * no content is passed. Never fails the request.
+ */
+async function countProviderRefusal(c: Ctx, githubId: number, record: { upstream: Upstream; model: string; status: number; reason?: string }): Promise<void> {
+  try {
+    await directory(c).countProviderRefusal({ ...record, reason: record.reason ?? "", githubId, now: c.now() });
+  } catch (error) {
+    console.error("provider refusals: count failed", error instanceof Error ? error.name : "error");
   }
 }
 

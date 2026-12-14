@@ -1,6 +1,7 @@
 import { DASHBOARD_COLUMNS, installBreakdown, notAdmin, upstreamStats, type InstallFunnel, type Sql, type UpstreamStats } from "./dashboard-data.js";
 import { GPU_DETECT_OUTCOMES, GPU_EARLY_ACCESS_VENDORS, GPU_OPTIONS, GPU_PATHS, GPU_VENDORS } from "./events.js";
 import { DAY_MS } from "./week.js";
+import { summariseProviderRefusals, type ProviderRefusalRow, type ProviderRefusalSummary } from "./provider-refusals.js";
 
 /**
  * The admin health CSVs (/admin/dashboard/health-*.csv): what Autopilot's session events and
@@ -50,6 +51,7 @@ export const HEALTH_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   requests: ["github_id", "is_admin", "at", "model", "status"],
   // notAdmin(): who was admitted as an admin.
   people: ["github_id", "admitted_via"],
+  provider_refusals_daily: ["day", "upstream", "model", "status", "reason", "github_id", "n"],
   install_daily: DASHBOARD_COLUMNS.install_daily!,
   upstream_daily: DASHBOARD_COLUMNS.upstream_daily!,
   upstream_timings: DASHBOARD_COLUMNS.upstream_timings!,
@@ -137,6 +139,8 @@ export interface HealthData {
     requests: Array<{ model: string; requests: number; failed: number; share: number }>;
     upstreams: UpstreamStats[];
   };
+  /** Provider refusals (a 4xx other than 429) per day, upstream, model, status and sanitised reason (ENG-615). */
+  providerRefusals: ProviderRefusalSummary[];
   installs: {
     ok: number;
     failed: number;
@@ -386,6 +390,19 @@ export function healthData(store: Sql, input: { now: number; adminIds: readonly 
   const requestTotal = [...modelRequests.values()].reduce((sum, row) => sum + row.requests, 0);
   const requestFailed = [...modelRequests.values()].reduce((sum, row) => sum + row.failed, 0);
 
+  // ── Provider refusals (ENG-615): counts per day, upstream, model, status and reason. No content.
+  const providerRefusals = summariseProviderRefusals(
+    sql
+      .exec<ProviderRefusalRow>(
+        `SELECT day, upstream, model, status, reason, github_id AS githubId, n AS count FROM provider_refusals_daily
+         WHERE day >= ? AND day <= ? AND ${notAdmin("github_id")}`,
+        fromDay,
+        today,
+        admins,
+      )
+      .toArray(),
+  );
+
   // ── Tools: per-turn counts from turn.end (session.end repeats them). Every name, for the total.
   const toolRows = sql
     .exec<{ tool: string; calls: number; sessions: number }>(
@@ -496,6 +513,7 @@ export function healthData(store: Sql, input: { now: number; adminIds: readonly 
       platforms,
       failedSteps: breakdown.failedSteps,
     },
+    providerRefusals,
     gpus,
   };
 }
