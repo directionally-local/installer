@@ -12,7 +12,7 @@ import { sha256Hex } from "../../shared/src/auth.js";
 import { newInviteCode, normalizeInviteCode } from "./codes.js";
 import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, lookupEventCode, newEventCode, signedUpWithEventCode, useEventCode, type EventCodeInput, type EventCodeRow } from "./event-codes.js";
 import type { DownloadCount, InstallCount } from "./telemetry.js";
-import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type WebFunnelRow, type WebStep } from "./web-signup.js";
+import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type Touch, type WebFunnelRow, type WebStep } from "./web-signup.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
@@ -231,6 +231,10 @@ export interface PersonRow {
   email_at: number | null;
   /** 1 once the person pressed stop on an email's unsubscribe link: no more user emails. */
   email_stop: number;
+  /** ENG-607: the account's first and last touch (web-signup.ts Touch JSON), and when the last was taken. */
+  first_touch: string | null;
+  last_touch: string | null;
+  last_touch_at: number | null;
 }
 
 /**
@@ -475,6 +479,25 @@ export interface UseRow {
 
 function useClientOf(value: string | null): UseClient | null {
   return value === "autopilot" || value === "opencode" || value === "claude-code" || value === "pi" || value === "codex" || value === "grok" || value === "tool" ? value : null;
+}
+
+/**
+ * ENG-607: keeps an account's first and last touch. The first write wins (COALESCE), and the last
+ * touch only moves forward, so a later sign-in with an older touch changes nothing. Idempotent:
+ * writing the same touch twice leaves the row as it was.
+ */
+function writeTouch(sql: Sql, account: number, touch: Touch | undefined): void {
+  if (!touch) return;
+  const json = JSON.stringify(touch);
+  sql.exec(
+    "UPDATE people SET first_touch = COALESCE(first_touch, ?), last_touch = CASE WHEN ? > COALESCE(last_touch_at, -1) THEN ? ELSE last_touch END, last_touch_at = CASE WHEN ? > COALESCE(last_touch_at, -1) THEN ? ELSE last_touch_at END WHERE github_id = ?",
+    json,
+    touch.at,
+    json,
+    touch.at,
+    touch.at,
+    account,
+  );
 }
 
 export interface SpendSummary {
@@ -1276,6 +1299,11 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["people", "first_request_at", "INTEGER"],
   ["people", "signup_source", "TEXT"],
   ["people", "signup_campaign", "TEXT"],
+  // ENG-607: the account's first and last touch (web-signup.ts Touch JSON) and when the last was
+  // taken. The flat signup_source/signup_campaign above stay exactly as they are.
+  ["people", "first_touch", "TEXT"],
+  ["people", "last_touch", "TEXT"],
+  ["people", "last_touch_at", "INTEGER"],
   // The contact email from the sign-in step, and whether the person wants product updates.
   ["people", "email", "TEXT"],
   ["people", "email_updates", "INTEGER"],
@@ -1756,6 +1784,8 @@ export class DirectoryObject extends DurableObject {
      * `signup_source`/`signup_campaign` (ENG-88). Paid web sign-ups carry none: NULL.
      */
     signupCampaign?: Campaign | undefined;
+    /** ENG-607: the sign-in's touch, kept on a new account (first and last touch). */
+    touch?: Touch | undefined;
     /** A keyed hash of the network the sign-in came from (referral anti-abuse). */
     networkHash?: string | undefined;
     /** The effective settings; without them nobody is queued. */
@@ -1808,6 +1838,8 @@ export class DirectoryObject extends DurableObject {
             input.githubId,
           );
         }
+        // ENG-607: the sign-in's touch, on the new account only (a returning account keeps its own).
+        if (created) writeTouch(sql, input.githubId, input.touch);
         if (sig) this.#storeExtraSignals(input.githubId, sig);
         // The batch flag follows the rules, except on a level an admin or an invite set: that stands as it is.
         if (sig) sql.exec("UPDATE people SET batch_flag = ? WHERE github_id = ? AND (level_reason IS NULL OR level_reason NOT IN ('admin', 'invite'))", input.batchFlagged ? 1 : 0, input.githubId);
@@ -2812,6 +2844,18 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-607: records a sign-in's first and last touch on the account, in one transaction. Used
+   * both for creation (the first write) and for later sign-ins (the last touch moves forward only).
+   */
+  async noteTouches(input: { account: number; firstTouch?: Touch; lastTouch?: Touch; now: number }): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      writeTouch(sql, input.account, input.firstTouch);
+      writeTouch(sql, input.account, input.lastTouch);
+    });
+  }
+
+  /**
    * Sets a person's status; false when there is no such person. With `actor`, a change is
    * logged in the config log (key `person_status:<github id>:<login>`), which the dashboard shows.
    */
@@ -3499,13 +3543,15 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for a GitHub sign-in with none, in one step with its
    * record; the existing account when the identity already has one (a race).
    */
-  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; now: number }): Promise<{ account: number; created: boolean }> {
+  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; touch?: Touch; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
       insertFreePlan(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, now: input.now });
+      // ENG-607: the sign-in's touch, alongside the flat columns below.
+      writeTouch(sql, account, input.touch);
       // ENG-477: where the sign-up came from, kept once like the device path does: the link's
       // first-touch tags when it had them, else the page's first-touch source ("direct", or a
       // referring host).
@@ -3527,13 +3573,15 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for an allowlisted pilot sign-in of any identity
    * kind, in one step with its record; the existing account when the identity already has one.
    */
-  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number }): Promise<{ account: number; created: boolean }> {
+  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
       insertFreePlan(sql, { account, githubId: account, emailNorm: normalizeEmail(input.email), now: input.now });
+      // ENG-607: the sign-in's touch, on the new account.
+      writeTouch(sql, account, input.touch);
       recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "pilot" } });
       return { account, created: true };
     });
@@ -4192,12 +4240,14 @@ export class DirectoryObject extends DurableObject {
    * The identity's account, made now if there is none: a dl.new account (paid-store.ts
    * createPaidAccount). `created` is false when the identity already had one (a race).
    */
-  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number; via: "paid" | "web" }): Promise<{ account: number; created: boolean }> {
+  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; now: number; via: "paid" | "web" }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { ...input, login: paidLogin, admittedVia: input.via });
+      // ENG-607: the sign-in's touch, on the new account.
+      writeTouch(sql, account, input.touch);
       recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: input.via } });
       return { account, created: true };
     });

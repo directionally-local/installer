@@ -176,7 +176,7 @@ import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
 import { PROVIDER_REFUSAL_TOP_ACCOUNTS } from "./provider-refusals.js";
-import { allowedReturn, CAMPAIGN_CLIENT_STEPS, campaignFromParams, campaignTotals, isInstallOption, ONE_TIME_CODE, parseCampaign, planFor, WEB_SESSION_TTL_S, WEB_STATE, webCors, webFunnelCsv, type Campaign, type CampaignStep, type WebStep } from "./web-signup.js";
+import { allowedReturn, CAMPAIGN_CLIENT_STEPS, campaignFromParams, campaignTotals, isInstallOption, ONE_TIME_CODE, parseCampaign, planFor, touchFromCampaign, WEB_SESSION_TTL_S, WEB_STATE, webCors, webFunnelCsv, type Campaign, type CampaignStep, type WebStep } from "./web-signup.js";
 import { grantUsdText, MAX_GRANT_LOGINS, MAX_GRANT_REAL_TOKENS, MAX_GRANT_USD, parseGrantUsd, parseLogins, parseTokenGrant, TOKEN_GRANT_USAGE, type GrantResult } from "./grant.js";
 import { CLAIM_TOKEN, claimUrlFor, clubFor, DEFAULT_CLAIM_GRANT_MS, NOTICE_USAGE, noticeLine, parseContact, parseNotice, type NoticeRow } from "./personal-notice.js";
 import { completionText, isUseRisk, parseUseLabel, USE_DESCRIPTIONS_PER_PERSON_PER_DAY, USE_KEEP_DAYS, USE_MAX_TOKENS, USE_REASONING_ROOM, USE_TIMEOUT_SECONDS, useInput, useMessages, type UseInput } from "./use-description.js";
@@ -2661,6 +2661,8 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
     const signupLimit = { capacity: signInConfig.networkSignupsPerDay, perHour: signInConfig.networkSignupsPerDay / 24 };
     const signupsLeft = (await c.env.RATE_LIMITER.getByName(signupKey).check(signupKey, signupLimit, 1, c.now())).allowed;
     const accountAgeDays = level.signals?.accountAgeDays;
+    // ENG-607: the link's first-touch campaign, kept as the account's touch too.
+    const signupCampaign = await auth(c).webCampaign(target.deviceRef);
     const started = await freePlanSignIn(c, {
       githubId: identity.githubId,
       login: identity.login,
@@ -2672,6 +2674,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
         networkLimited: !signupsLeft && level.level !== "full",
         ...(accountAgeDays === undefined ? {} : { accountAgeDays }),
       },
+      ...(signupCampaign ? { signupCampaign } : {}),
     });
     if (started instanceof Response) {
       // freePlanSignIn already counted this refusal under the gate that fired (batch, network,
@@ -2681,6 +2684,15 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       const body = (await started.clone().json().catch(() => undefined)) as { error?: { message?: string; reason?: string } } | undefined;
       await auth(c).decide(target.deviceRef, "denied", identity, c.now(), "free_plan_unavailable");
       return donePage("Can't start on the Free plan", body?.error?.message ?? FREE_PLAN_NOT_ELIGIBLE_MESSAGE, 403);
+    }
+    // ENG-607: a returning account keeps its first touch; this sign-in's campaign moves the last.
+    // Attribution only: a touch write never fails the sign-in.
+    if (!started.created) {
+      try {
+        await directory(c).noteTouches({ account: started.account, lastTouch: touchFromCampaign(signupCampaign, c.now()), now: c.now() });
+      } catch (error) {
+        console.error("touches: device sign-in", error instanceof Error ? error.name : "error");
+      }
     }
     await auth(c).decide(target.deviceRef, "approved", identity, c.now());
     return signedInDonePage(`Signed in as ${identity.login}. Return to your terminal; you can close this tab.`);
@@ -3083,6 +3095,8 @@ async function admitAndFinish(
     maxActive: config.maxActiveUsers,
     referralCode,
     ...(signupCampaign ? { signupCampaign } : {}),
+    // ENG-607: the link's first-touch campaign as the new account's touch.
+    touch: touchFromCampaign(signupCampaign, c.now()),
     networkHash: await networkHash(c),
     policy: policyOf(config),
     ...(signIn ? { signals: signIn.signals, level, levelReason, batchFlagged: signIn.batchFlagged === true && level !== "full" } : {}),

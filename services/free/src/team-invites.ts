@@ -15,7 +15,7 @@ import { account, directory, limited, mapLimited, rateLimited, readJson, runtime
 import { emailBudgetOf } from "./email-budget.js";
 import { apiError, json } from "./errors.js";
 import { planName } from "./plans.js";
-import { checkedEmail, paidCaller, type PaidRoute } from "./paid-web.js";
+import { checkedEmail, paidCaller, touchesFromBody, type PaidRoute } from "./paid-web.js";
 import { TEAM_INVITE_TTL_MS, teamMrrUsd, teamTierName, type TeamInviteRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import { sendPlainEmail } from "./user-email-send.js";
 
@@ -173,6 +173,8 @@ async function webTeamJoin(c: Ctx): Promise<Response> {
   const retry = await limited(c, `paid:join:acct:${caller.account}`, JOIN_LIMIT);
   if (retry !== undefined) return rateLimited(retry);
   const body = (await readJson(c)) ?? {};
+  // ENG-607: the page's first and last touch, sent with the join.
+  const touches = touchesFromBody(body, c.now());
   const token = typeof body.token === "string" ? body.token : "";
   const tokenHash = await sha256Hex(token);
   const found = await directory(c).inviteByToken(tokenHash, c.now());
@@ -187,6 +189,13 @@ async function webTeamJoin(c: Ctx): Promise<Response> {
     if (accepted.reason === "seats_full") return apiError(409, "seats_full", "This team has no free seat now.");
     if (accepted.reason === "no_such_team") return apiError(404, "no_such_team", "No such team.");
     return apiError(404, "invite_gone", "This invite is gone. Ask for a new one.");
+  }
+  // ENG-607: the join's touches (a returning account keeps its first touch; the last moves on).
+  // Attribution only: a touch write never fails the join.
+  try {
+    await directory(c).noteTouches({ account: caller.account, ...touches, now: c.now() });
+  } catch (error) {
+    console.error("touches: team join", error instanceof Error ? error.name : "error");
   }
   // Directory first, then the account's tier: never leave a member on a tier with no seat.
   await account(c, caller.account).setTeamSeat({ teamId: accepted.team.id, tier: accepted.team.tier });
