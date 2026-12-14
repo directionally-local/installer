@@ -2246,7 +2246,9 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
   const key = await unsubscribeKey(config);
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
   const outcomes: Array<"sent" | "failed" | "skipped"> = [];
-  for (const candidate of candidates.slice(0, config.userEmailsDailyMax)) {
+  // Every candidate is checked against its own plan: the daily email max is enforced by the
+  // claim's budget, so slicing here could let a run of out-of-scope plans hide eligible ones.
+  for (const candidate of candidates) {
     try {
       const planFor = await lowCachePlanFor(env, config, candidate.githubId, now);
       if (planFor === undefined) continue;
