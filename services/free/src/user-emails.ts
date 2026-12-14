@@ -3,12 +3,13 @@
  * easy to edit. Keep it lowercase everywhere (subjects too), and use no em or en dashes and no
  * other dashes as punctuation: a test checks this file.
  *
- * Never use the person's login or any name: every greeting is just "hey,". The one exception is
- * weekly_reset's invite link, https://dl.new/r/{login}, which carries the person's invite code (their
- * GitHub login, as the referral link has it) inside the URL. Placeholders: {resets} is the day the
- * week resets, like "monday 10 nov"; weekly_reset's {tokens} is the person's own weekly allowance
- * and {grows} the below-Full paragraph (WEEKLY_RESET_GROWS, or nothing). Every email gets FOOTER
- * after a blank line, with {unsubscribeUrl}.
+ * Never use the person's login or any name: every greeting is just "hey," (c1_low_cache opens
+ * "hello,": it is Nicole's copy, ENG-495). The one exception is weekly_reset's invite link,
+ * https://dl.new/r/{login}, which carries the person's invite code (their GitHub login, as the
+ * referral link has it) inside the URL. Placeholders: {resets} is the day the week resets, like
+ * "monday 10 nov"; weekly_reset's {tokens} is the person's own weekly allowance and {grows} the
+ * below-Full paragraph (WEEKLY_RESET_GROWS, or nothing). Every email gets FOOTER after a blank
+ * line, with {unsubscribeUrl}.
  *
  * The emails are plain text, so commands are written as they are typed, without backticks.
  *
@@ -51,6 +52,7 @@ export type UserEmailKind =
   | "free_100"
   | "tips_d0"
   | "nudge_30"
+  | "c1_low_cache"
   | "cancel_why";
 
 /** The welcome kinds: held back while the person waits in line for free tokens. */
@@ -463,6 +465,28 @@ or just reply with what happened. one line helps a lot.
 sina`,
   },
 
+  // 3m. Experiment C1: the low-cache warning, partway through the week (app.ts scheduledLowCache),
+  // a 50/50 account holdout. Nicole's copy (ENG-495, 14 Dec), pending Sina's approval; the flag is
+  // off until he approves it. {cache} is the person's cache share as a whole percent, truncated;
+  // {x} is how much faster than the 95.5% plan mix their tokens burn, to 1 decimal. 1 CTA, no
+  // token gift and no plan mention, so the same text works on Free and Starter.
+  c1_low_cache: {
+    subject: "your tokens are going {x}x faster than they should",
+    body: `hello,
+hope you're well.
+
+this week {cache}% of what you sent was cached (most users are around 96%), so your weekly tokens go about {x}x faster than planned.
+
+3 things that help:
+- keep to 1 session per task instead of starting a new one each time
+- run /compact sooner, and keep each message lean
+- in scripts, keep the start of the prompt the same and put the changing part at the end
+
+your usage: https://dl.new/usage
+
+sina`,
+  },
+
   // 5b. dl.new: every Monday, to paying accounts only, once free tokens have ended (freeEndsAt)
   // and while weeklyResetEmail is on (app.ts scheduledPlanReset). {tokens} is the plan's weekly
   // budget ("~62M"), {plan} its name, {models} last week per model with the counted math,
@@ -587,6 +611,14 @@ export interface CancelWhyValues {
   planline: string;
 }
 
+/** Experiment C1's values (c1.ts): the cache share and how much faster the tokens burn. */
+export interface LowCacheValues {
+  /** The week's cache share as a whole percent, truncated: "94". */
+  cache: string;
+  /** The burn multiple to 1 decimal: "1.2". */
+  x: string;
+}
+
 /**
  * The plans dl.new/pricing labels differently from planName: PLANS' own names carry the prices
  * ("dl.new Ultra Fast $60") and planName says "Fast $60", while the pricing page calls those
@@ -684,7 +716,7 @@ const PRO_OR_TOPUP = /dl pro or a top up/g;
  */
 export function renderUserEmail(
   kind: UserEmailKind,
-  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues; tips?: TipsEmailValues; cancelWhy?: CancelWhyValues },
+  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues; tips?: TipsEmailValues; cancelWhy?: CancelWhyValues; lowCache?: LowCacheValues },
 ): UserEmailCopy {
   const reset = values.weeklyReset;
   const named: Record<string, string> = {
@@ -704,6 +736,7 @@ export function renderUserEmail(
     ...(values.trial ?? {}),
     ...(values.tips ?? {}),
     ...(values.cancelWhy ?? {}),
+    ...(values.lowCache ?? {}),
   };
   const fill = (text: string) => {
     const filled = text.replace(/\{(\w+)\}/g, (match, name: string) => named[name] ?? match);

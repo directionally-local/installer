@@ -1,6 +1,6 @@
 import { base64urlDecode, base64urlEncode } from "../../shared/src/auth.js";
 import type { FreeConfig } from "./config.js";
-import { renderUserEmail, resetsText, trackEmailLinks, type CancelWhyValues, type PlanCapValues, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type TipsEmailValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, trackEmailLinks, type CancelWhyValues, type LowCacheValues, type PlanCapValues, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type TipsEmailValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { classOfKind, emailBudgetOf, type EmailBudget, type EmailClass } from "./email-budget.js";
 import { DAY_MS, weekEnd, weekStart } from "./week.js";
 
@@ -40,6 +40,9 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
  *   nudge_30     experiment A1: every 10-minute tick, dl.new accounts 30 to 40 minutes old with
  *                no first request, treatment arm only (app.ts scheduledNudge); not held by the
  *                one-a-day rule
+ *   c1_low_cache experiment C1: the daily run, Free and Starter accounts whose week's cache-miss
+ *                cost is at least a fifth of their weekly budget, email arm only (app.ts
+ *                scheduledLowCache); once per account, with a 4-week cooldown
  *   cancel_why   dl.new: right after a subscription is set to cancel at its period end, or ends
  *                (paid-web.ts); once per subscription, and not held by the one-a-day rule
  *
@@ -80,6 +83,8 @@ export const USER_EMAIL_SENDERS: Partial<Record<UserEmailKind, { from: string; r
   welcome_paid: SINA_SENDER,
   welcome_free: SINA_SENDER,
   nudge_30: SINA_SENDER,
+  // Experiment C1's warning signs sina too.
+  c1_low_cache: SINA_SENDER,
   // The founder follow-up after a cancellation: replies go to sina's inbox.
   cancel_why: SINA_SENDER,
 };
@@ -104,7 +109,7 @@ export type BroadcastClaim = Omit<UserEmailClaim, "kind"> & { kind: "broadcast" 
 
 /** The Directory's side (directory-object.ts). */
 export interface UserEmailStore {
-  claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean }): Promise<UserEmailClaim | undefined>;
+  claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean; cooldownDays?: number }): Promise<UserEmailClaim | undefined>;
   finishUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; ok: boolean; now: number }): Promise<void>;
 }
 
@@ -356,12 +361,16 @@ export async function deliverUserEmail(input: {
   trial?: TrialEmailValues;
   /** tips_d0's values (its plan line, app.ts scheduledTips). */
   tips?: TipsEmailValues;
+  /** C1's values (the cache share and burn multiple, app.ts scheduledLowCache). */
+  lowCache?: LowCacheValues;
   /** cancel_why's values (the cancelled plan's line, paid-web.ts). */
   cancelWhy?: CancelWhyValues;
   /** Claim only while fewer than this many emails to users were claimed today (every kind). */
   dailyLimit?: number;
   /** Refuse the claim when the person has made a first request (experiment A1's nudge). */
   noFirstRequest?: boolean;
+  /** Refuse the claim when this kind went to the person in the last this many days (experiment C1). */
+  cooldownDays?: number;
 }): Promise<"sent" | "failed" | "skipped"> {
   const { config } = input;
   const { transport, budgetClass } = userEmailRoute(input.routes, input.kind);
@@ -378,6 +387,7 @@ export async function deliverUserEmail(input: {
       ...(input.retry ? { retry: true } : {}),
       ...(input.dailyLimit !== undefined ? { dailyLimit: input.dailyLimit } : {}),
       ...(input.noFirstRequest ? { noFirstRequest: true } : {}),
+      ...(input.cooldownDays !== undefined ? { cooldownDays: input.cooldownDays } : {}),
       budget: emailBudgetOf(config),
       budgetClass,
     });
@@ -386,7 +396,7 @@ export async function deliverUserEmail(input: {
   }
   if (!claim) return "skipped";
   const unsubscribeUrl = await stopUrl(input.base, input.unsubscribeKey, claim.githubId);
-  const email = renderUserEmail(claim.kind, { resets: resetsText(weekEnd(input.now)), unsubscribeUrl, proOffered: config.proOffered, ...(input.weeklyReset ? { weeklyReset: input.weeklyReset } : {}), ...(input.planWarning ? { planWarning: input.planWarning } : {}), ...(input.planCap ? { planCap: input.planCap } : {}), ...(input.planWelcome ? { planWelcome: input.planWelcome } : {}), ...(input.planReset ? { planReset: input.planReset } : {}), ...(input.trial ? { trial: input.trial } : {}), ...(input.tips ? { tips: input.tips } : {}), ...(input.cancelWhy ? { cancelWhy: input.cancelWhy } : {}) });
+  const email = renderUserEmail(claim.kind, { resets: resetsText(weekEnd(input.now)), unsubscribeUrl, proOffered: config.proOffered, ...(input.weeklyReset ? { weeklyReset: input.weeklyReset } : {}), ...(input.planWarning ? { planWarning: input.planWarning } : {}), ...(input.planCap ? { planCap: input.planCap } : {}), ...(input.planWelcome ? { planWelcome: input.planWelcome } : {}), ...(input.planReset ? { planReset: input.planReset } : {}), ...(input.trial ? { trial: input.trial } : {}), ...(input.tips ? { tips: input.tips } : {}), ...(input.cancelWhy ? { cancelWhy: input.cancelWhy } : {}), ...(input.lowCache ? { lowCache: input.lowCache } : {}) });
   const sender = userEmailSender(config, claim.kind);
   const { ok } = await sendPlainEmail(transport, config, {
     to: claim.email,

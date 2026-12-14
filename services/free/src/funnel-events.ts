@@ -47,6 +47,10 @@ export const FUNNEL_EVENTS = [
   "a1_assigned",
   "a1_sent",
   "a1_skipped",
+  // Experiment C1 (the low-cache warning email): the arm every eligible account is assigned to
+  // (once, ever) and the email arm's send. Branch events, not path steps.
+  "c1_assigned",
+  "c1_sent",
   // Experiment R1's branch events (ENG-478): their own counts are what's read.
   "r1_assigned",
   "r1_shown",
@@ -61,7 +65,7 @@ export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
  * referring host, the hero variant (?v=a|b|c|d) and the install method the copy button used
  * (curl or npm), never anything about the person.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm", "surface"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 

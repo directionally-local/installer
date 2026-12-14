@@ -76,7 +76,8 @@ describe("emails to users: the copy", () => {
         // Only weekly_reset's invite link carries the login, inside the URL.
         assert.doesNotMatch(text.replace("https://dl.new/r/{login}", ""), /\{login\}/, `${kind} uses the login`);
       }
-      assert.match(copy.body, /^hey,\n/, `${kind} starts with "hey,"`);
+      // c1_low_cache is Nicole's copy (ENG-495) and opens "hello,"; every other email is "hey,".
+      assert.match(copy.body, kind === "c1_low_cache" ? /^hello,\n/ : /^hey,\n/, `${kind} has the wrong greeting`);
       const rendered = renderUserEmail(kind as keyof typeof USER_EMAILS, {
         resets: "monday 10 nov",
         unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
@@ -88,6 +89,7 @@ describe("emails to users: the copy", () => {
         trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" },
         tips: { planline: "your free plan has 10M tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week." },
         cancelWhy: { planline: "your starter plan ($7/month)" },
+        lowCache: { cache: "90", x: "1.8" },
       });
       assert.match(rendered.body, /\n\ndon't want these\? https:\/\/free\.directionallylocal\.com\/email\/stop\?u=1&t=x\n$/);
       assert.doesNotMatch(rendered.body, /\{\w+\}/, `${kind} has a placeholder left`);
