@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.84.0](https://github.com/directionally-local/installer/compare/v0.83.0...v0.84.0) (2026-12-14)
+
+
+### Features
+
+* **free:** /web/account lists every bonus row with tokens left and expiry (ENG-121) ([#797](https://github.com/directionally-local/installer/issues/797)) ([b5df912](https://github.com/directionally-local/installer/commit/b5df9123165a7b315d72d567a5581fe7d7da5970))
+* **free:** ENG-514 copy — uncapped, pack-refusal and guard-hit lines ([#792](https://github.com/directionally-local/installer/issues/792)) ([f082271](https://github.com/directionally-local/installer/commit/f0822714df3489ddbb5ae2e9c0a27f03b9d75592))
+* **free:** ENG-514 slice 2 — provider-attempt ledger, $400 stop-loss, ENG-567 fixes ([#786](https://github.com/directionally-local/installer/issues/786)) ([e31a512](https://github.com/directionally-local/installer/commit/e31a512e22f887a0772add1c3c7beea7343c3f2b))
+* **free:** Fireworks as Hy4 Flash's second upstream, with a low-balance alert (ENG-604) ([#791](https://github.com/directionally-local/installer/issues/791)) ([066d9c6](https://github.com/directionally-local/installer/commit/066d9c6cb689022b563b454fb61d3f659be7a9bb))
+* **free:** provider refusals counted by reason, status and account (ENG-615) ([#796](https://github.com/directionally-local/installer/issues/796)) ([0dee78f](https://github.com/directionally-local/installer/commit/0dee78f3fe9b359ec7083b73180e0d3ef479ca2e))
+* **free:** read the uncapped state on /usage and /account, no pack while the ENG-514 test holds ([#783](https://github.com/directionally-local/installer/issues/783)) ([0572d4e](https://github.com/directionally-local/installer/commit/0572d4ec87d71c4d03affcc3b80f11bc1b289a39))
+* **services:** admin-only Durable Object export endpoint for the nightly backup (ENG-574) ([#776](https://github.com/directionally-local/installer/issues/776)) ([dee784d](https://github.com/directionally-local/installer/commit/dee784d8ddf107a803ef588a85f78cab61405f5e))
+
+
+### Bug Fixes
+
+* **free:** keep raw telemetry out of the Directory export, one table per call (ENG-603) ([#788](https://github.com/directionally-local/installer/issues/788)) ([01a61cc](https://github.com/directionally-local/installer/commit/01a61cc381d6ac9b76205f7419601b2834597c08))
+* **free:** never pause a model's last upstream, nor every upstream at once (ENG-588) ([#784](https://github.com/directionally-local/installer/issues/784)) ([5a3c57c](https://github.com/directionally-local/installer/commit/5a3c57ca2970f1e2415c0fd2f2f7d8e1576daa47))
+* **free:** the ENG-514 admin report's day rows use a non-reserved SQL alias (ENG-514) ([#787](https://github.com/directionally-local/installer/issues/787)) ([8492294](https://github.com/directionally-local/installer/commit/84922944a22b760f25cf3ed40c77448a1ef075bb))
+
 ## [0.83.0](https://github.com/directionally-local/installer/compare/v0.82.0...v0.83.0) (2026-12-13)
 
 
