@@ -626,11 +626,14 @@ describe("an account's bonuses on the account view (ENG-121)", () => {
 });
 
 describe("the account view's top-up pack catalog (ENG-366)", () => {
-  it("lists the packs on sale from config, for every account, with the week's ceiling and no other keys", async () => {
+  it("lists the pack on sale for the account's plan, with the week's ceiling and no other keys", async () => {
     const service = await world(SMALL);
     const adminToken = await admin(service);
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
-    const { token } = await freeAccount(service, { id: 8895, login: "packscatalog", email: "packscatalog@example.com" });
+    const { token, account } = await freeAccount(service, { id: 8895, login: "packscatalog", email: "packscatalog@example.com" });
+    // ENG-454 slice 2: the packs follow the plan — Starter and up see ds-1b (Lite sees ds-50m).
+    await service.account(account).applySubscription({ subscriptionId: "sub_catalog", state: "active", periodEnd: service.clock.now + 60 * 86_400_000, eventAt: 1 });
+    assert.equal(await service.account(account).setPlanTier("starter"), true);
     const body = (await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as Record<string, any>;
 
     assert.ok(Array.isArray(body.topupPacks), "topupPacks is an array");
@@ -644,7 +647,9 @@ describe("the usage page's top-up packs come from the runtime config (ENG-366)",
   it("a topupPacks override reaches GET /web/account, and [] takes every pack off sale", async () => {
     const service = await world(SMALL);
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
-    const { token } = await freeAccount(service, { id: 8896, login: "packssetting", email: "packssetting@example.com" });
+    const { token, account } = await freeAccount(service, { id: 8896, login: "packssetting", email: "packssetting@example.com" });
+    await service.account(account).applySubscription({ subscriptionId: "sub_setting", state: "active", periodEnd: service.clock.now + 60 * 86_400_000, eventAt: 1 });
+    assert.equal(await service.account(account).setPlanTier("starter"), true);
     const packs = async () => ((await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as Record<string, any>).topupPacks;
     const unused = { perWeek: 1, usedThisWeek: false, nextAvailableAt: null, message: null };
     assert.deepEqual(await packs(), [{ id: "ds-1b", usd: 20, realTokens: 1_000_000_000, days: 90, ...unused }], "the default pack");
