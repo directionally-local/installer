@@ -3600,13 +3600,15 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * Skips `provider` until `until` (ms): it asked for a wait (Open Relay's 429 "retry after
-   * Ns"). A later wait than the one held extends it; an earlier one doesn't shorten it.
+   * Ns"). The wait is provider-wide (no `model`) or for that provider on one `model`. A later
+   * wait than the one held extends it; an earlier one doesn't shorten it.
    */
-  async coolDownProvider(provider: string, until: number): Promise<void> {
+  async coolDownProvider(provider: string, until: number, model?: string): Promise<void> {
+    const key = model === undefined ? `${COOLDOWN_PREFIX}${provider}` : `${COOLDOWN_PREFIX}${provider}:${model}`;
     this.ctx.storage.sql.exec(
       `INSERT INTO settings (key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(settings.value AS INTEGER) < CAST(excluded.value AS INTEGER) THEN excluded.value ELSE settings.value END`,
-      `${COOLDOWN_PREFIX}${provider}`,
+      key,
       String(Math.round(until)),
     );
   }

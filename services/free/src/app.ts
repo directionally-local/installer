@@ -1327,6 +1327,26 @@ async function coolDownOpenRelay(c: Ctx, seconds: number): Promise<void> {
   }
 }
 
+/** How long an upstream is skipped after a 429 that didn't name a wait, and the longest wait a Retry-After may set. */
+const DEFAULT_UPSTREAM_COOLDOWN_S = 60;
+const MAX_UPSTREAM_COOLDOWN_S = 300;
+
+/** Seconds to skip an upstream after a 429: its Retry-After in seconds when it gives a usable one, else 60; never above 300. */
+export function upstreamCooldownSeconds(retryAfterHeader: string | null): number {
+  const seconds = Number(retryAfterHeader);
+  const wanted = Number.isFinite(seconds) && seconds > 0 ? seconds : DEFAULT_UPSTREAM_COOLDOWN_S;
+  return Math.min(Math.max(1, Math.ceil(wanted)), MAX_UPSTREAM_COOLDOWN_S);
+}
+
+/** A provider answered 429 for one model: requests skip (provider, model) for `seconds` while another upstream can serve it. Never fails the request. */
+async function coolDownUpstream(c: Ctx, provider: Upstream, modelId: string, seconds: number): Promise<void> {
+  try {
+    await directory(c).coolDownProvider(provider, c.now() + Math.ceil(seconds) * 1000, modelId);
+  } catch {
+    // The wait is a courtesy: without it the next request tries the rate-limited upstream and falls back again.
+  }
+}
+
 /** Whether a provider has a key and credit left (a registry provider: also on, inside its weekly budget). */
 function providerReady(provider: Upstream, config: FreeConfig, gate: ProviderGate): boolean {
   if (provider === "openai") return config.openaiApiKey !== undefined && gate.openaiCreditUsedUsd < config.openaiCreditUsd;
@@ -1441,16 +1461,21 @@ function servingModel(
 
 /**
  * `serving` without the upstreams cooling down (Open Relay after a 429 that named its wait):
- * one that would serve first gives way to the first backup that isn't, and is left out of the
- * backups. With no other upstream to serve, it serves anyway.
+ * an upstream cooling down for the requested model is skipped and gives way to the next
+ * upstream, and is left out of the backups. With no other upstream to serve, it serves anyway.
  */
 export function withoutCooledDown<S extends { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] }>(requested: FreeModel, serving: S | undefined, cooled: readonly string[]): S | undefined {
   if (!serving || cooled.length === 0) return serving;
-  const backups = (serving.backups ?? []).filter((provider) => !cooled.includes(provider));
-  if (!cooled.includes(serving.provider)) return serving.backups ? { ...serving, backups } : serving;
+  const backups = (serving.backups ?? []).filter((provider) => !isCooledDown(cooled, provider, requested.id));
+  if (!isCooledDown(cooled, serving.provider, requested.id)) return serving.backups ? { ...serving, backups } : serving;
   const [next, ...rest] = backups;
   if (!next) return serving;
   return { ...serving, model: onUpstream(requested, next), provider: next, backups: rest };
+}
+
+/** Whether `provider` is cooling down for `modelId`: a provider-wide wait ("deepinfra"), or one for that model ("deepinfra:tencent/hy4-flash"). */
+export function isCooledDown(cooled: readonly string[], provider: string, modelId: string): boolean {
+  return cooled.includes(provider) || cooled.includes(`${provider}:${modelId}`);
 }
 
 /** servingModel before cooling-down upstreams are skipped. */
@@ -6645,6 +6670,7 @@ async function openRouterChat(
     const quota = quotaHeaders(allowance);
     if (response.status === 429) {
       const retryAfter = Math.max(1, Number(response.headers.get("retry-after")) || 10);
+      await coolDownUpstream(c, "openrouter", model.id, upstreamCooldownSeconds(response.headers.get("retry-after")));
       return rateLimited(retryAfter, quota);
     }
     if (response.status === 402) return apiError(503, "service_paused", "The model provider paused the service's account. Try again later.", { upstreamStatus: response.status }, quota);
@@ -6891,7 +6917,7 @@ async function fireworksChat(
 async function compatibleChat(
   c: Ctx,
   target: { upstream: "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "autoloops"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
-  input: { stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
+  input: { model: FreeModel; stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;
   const { payload } = target;
@@ -6935,7 +6961,10 @@ async function compatibleChat(
       if (seconds !== undefined) await coolDownOpenRelay(c, seconds);
       return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter ?? (seconds !== undefined ? String(seconds) : null), { status: "upstream_busy", outcome: "rate_limited", ttfbMs });
     }
-    if (response.status === 429) return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs });
+    if (response.status === 429) {
+      await coolDownUpstream(c, target.upstream, input.model.id, upstreamCooldownSeconds(retryAfter));
+      return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs });
+    }
     if (response.status >= 500) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs });
     // Liquid: no seller's offer passes the rules right now (live: 400, code `no_eligible_offer`).
     if (target.upstream === "liquid" && noEligibleOffer(text)) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_no_offer", outcome: "error", ttfbMs });
