@@ -69,6 +69,7 @@ import type { FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { cancelPlanLine } from "./user-emails.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign } from "./web-signup.js";
+import { touchFromJson, touchJson, touchMetadata, touchesFromBody, touchesFromMetadata, type Touch } from "./attribution.js";
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
 import { DAY_MS, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { DEFAULT_CLAIM_GRANT_MS } from "./personal-notice.js";
@@ -294,7 +295,13 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const campaign = parseCampaign(body.campaign);
   // An older page's free-form string: kept as metadata as before, not counted.
   const legacyCampaign = !campaign && typeof body.campaign === "string" && /^[\x20-\x7e]{1,200}$/.test(body.campaign) ? body.campaign : undefined;
-  const attribution = campaign ? campaignMetadata(campaign) : legacyCampaign ? { campaign: legacyCampaign } : undefined;
+  // ENG-607: the buyer's first and last touch ride on the Checkout's metadata like the campaign
+  // tags, so the claim (whoever it is, from whichever browser) can fill the account's first touch.
+  const touches = touchesFromBody(body, c.now());
+  const attribution = {
+    ...(campaign ? campaignMetadata(campaign) : legacyCampaign ? { campaign: legacyCampaign } : {}),
+    ...touchMetadata(touches),
+  };
   const plan = body.plan;
   const { config } = await runtime(c);
   // The launch offer: inside its window the coupon goes on the Checkout, no code to type — on the
@@ -319,7 +326,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       price,
       successUrl: `${site}/account?session_id={CHECKOUT_SESSION_ID}`,
       cancelUrl: `${site}/?plan=${plan}`,
-      ...(attribution ? { attribution } : {}),
+      ...(Object.keys(attribution).length > 0 ? { attribution } : {}),
       ...(termsConsent ? { termsConsent } : {}),
       ...(withCoupon ? { coupon: withCoupon } : {}),
       ...(trial ? { trial } : {}),
@@ -434,6 +441,8 @@ interface VerifiedCheckout {
   promo: CheckoutPromo | null;
   /** A card trial (trials.ts): nothing paid yet; the coupon the first real charge gets, if any. */
   trial: { promoEligible: string | undefined } | null;
+  /** The buyer's first and last touch the Checkout carried (attribution.ts, ENG-607); both absent for none. */
+  touches: { firstTouch?: Touch; lastTouch?: Touch };
 }
 
 /** Reads a Checkout Session from Stripe and checks it is a paid dl.new plan; else the error response. */
@@ -476,6 +485,7 @@ async function verifyCheckout(c: Ctx, sessionId: unknown): Promise<VerifiedCheck
     termsAcceptedAt: termsAccepted(session) ? paidAt : null,
     promo: checkoutPromo(session),
     trial: trialCheckout ? { promoEligible: promoEligible(session) } : null,
+    touches: touchesFromMetadata(session.metadata),
   };
 }
 
@@ -535,9 +545,18 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
     return apiError(409, "already_subscribed", "This account already has a plan. Manage it at dl.new/billing; write to contact@directionallylocal.com about the second payment and we'll refund it.");
   }
   const dir = directory(c);
-  await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}) });
+  const recorded = await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}), ...(checkout.touches.firstTouch ? { firstTouch: touchJson(checkout.touches.firstTouch) } : {}), ...(checkout.touches.lastTouch ? { lastTouch: touchJson(checkout.touches.lastTouch) } : {}) });
   const claimed = await dir.claimPaidCheckout(checkout.sessionId, accountNumber, c.now());
   if (claimed !== "claimed") return apiError(409, "checkout_claimed", "This payment is already linked to another dl.new account. Sign in with that one.");
+  // ENG-607: a Checkout that carried a touch backfills the account's first touch when it has
+  // none (an account made at this Checkout, or one from before), and advances its last touch.
+  // Read from the Checkout itself and from the stored row, so a claim that arrives before the
+  // webhook still gets them.
+  const checkoutTouches = {
+    firstTouch: checkout.touches.firstTouch ?? touchFromJson(recorded.first_touch),
+    lastTouch: checkout.touches.lastTouch ?? touchFromJson(recorded.last_touch),
+  };
+  if (checkoutTouches.firstTouch || checkoutTouches.lastTouch) await dir.recordTouch(accountNumber, checkoutTouches);
   // The funnel rows written before the claim (the Checkout as it started, the payment from its
   // webhook) had no account yet: the same ids now know theirs. A first payment whose webhook
   // hasn't come yet is written here too; the webhook's later write keeps one row.
@@ -743,7 +762,7 @@ function pilotAllowed(config: { pilotSignup: boolean; pilotEmails: readonly stri
  * Signs an identity in: its account, or (with a paid, unclaimed Checkout) a new account, and the
  * Checkout claimed onto it. Answers the session response.
  */
-async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown): Promise<Response> {
+async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touch: { firstTouch?: Touch; lastTouch?: Touch } = {}): Promise<Response> {
   const dir = directory(c);
   let accountNumber = await dir.resolveIdentity(identity.kind, identity.subject, c.now());
   let checkout: VerifiedCheckout | undefined;
@@ -824,6 +843,9 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown): Pro
     if (result instanceof Response) return result;
     claimed = result;
   }
+  // ENG-607: the touch this sign-in carried. A new account (a pilot or a paid Checkout's) gets it
+  // as its first touch; an account that has one keeps it, and its last touch advances if newer.
+  if (touch.firstTouch || touch.lastTouch) await dir.recordTouch(accountNumber, touch);
   const session = await issueWebSession(c, accountNumber, person.login);
   return json({ ...session, account: await accountView(c, accountNumber), created, claimed });
 }
@@ -1010,7 +1032,9 @@ async function emailVerify(c: Ctx): Promise<Response> {
   const code = typeof body.code === "string" ? body.code.replace(/\s+/g, "") : "";
   const check = await auth(c).verifyEmailCode({ emailNorm: norm, purpose: "signin", code, now: c.now() });
   if (!check.ok) return codeRefusal(check);
-  return signIn(c, { kind: "email", subject: norm, label: email, email }, body.sessionId);
+  // ENG-607: an email-code sign-in carries the page's touches like GitHub and Google (none today,
+  // stored the day the page sends them).
+  return signIn(c, { kind: "email", subject: norm, label: email, email }, body.sessionId, touchesFromBody(body, c.now()));
 }
 
 /** GET /web/auth/github?return=&state=[&ref=]: dl.new's own GitHub sign-in (scope user:email). */
@@ -1076,6 +1100,9 @@ async function githubSession(c: Ctx): Promise<Response> {
   // ENG-477: a plain first-touch source for a sign-up with no utm tags (the page's referrer host
   // or "direct"). A value that isn't a plain tag is simply no source.
   const source = typeof body.source === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(body.source) ? body.source : undefined;
+  // ENG-607: the page's first and last touch objects (attribution.ts); the flat campaign/source
+  // above is folded in when they are absent, so every page carries a touch after this ships.
+  const touches = touchesFromBody(body, c.now());
   // The Free plan (free-plan.ts), while it is on: a GitHub sign-in with no account and no payment
   // makes a Free account instead of the pending "pick a plan" sign-in (and instead of the no-card
   // trial on dl.new/trial: one no-card option). Refused there, dl.new/trial says why; the other
@@ -1085,8 +1112,9 @@ async function githubSession(c: Ctx): Promise<Response> {
     const started = await freePlanSignIn(c, identity);
     if (started instanceof Response) {
       if (body.trial === true) return started;
-      return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId);
+      return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId, touches);
     }
+    await directory(c).recordTouch(started.account, touches);
     if (campaign) {
       // The campaign's own counters (web-signup.ts): a sign-in, and a new account. Best effort.
       try {
@@ -1110,6 +1138,7 @@ async function githubSession(c: Ctx): Promise<Response> {
   if (body.trial === true && !body.sessionId) {
     const started = await noCardTrialSignIn(c, { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details) });
     if (started instanceof Response) return started;
+    await directory(c).recordTouch(started.account, touches);
     const person = await directory(c).getPerson(started.account);
     if (!person) return apiError(403, "no_account", NO_ACCOUNT_MESSAGE);
     if (person.status === "blocked") {
@@ -1119,7 +1148,7 @@ async function githubSession(c: Ctx): Promise<Response> {
     const session = await issueWebSession(c, started.account, person.login);
     return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, trialStarted: started.created });
   }
-  return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId);
+  return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId, touches);
 }
 
 // ─── Continue with Google (google.ts) ────────────────────────────────────────
@@ -1182,8 +1211,10 @@ async function googleSession(c: Ctx): Promise<Response> {
   if (typeof body.code !== "string" || !HANDOFF_CODE.test(body.code) || typeof body.state !== "string" || !PAGE_STATE.test(body.state)) return invalid();
   const handoff = await auth(c).claimGoogleHandoff({ code: body.code, state: body.state, now: c.now() });
   if (!handoff) return invalid();
+  // ENG-607: Google sign-ins carry the page's touches too (the flat campaign/source folded in).
+  const touches = touchesFromBody(body, c.now());
   await directory(c).resolveGoogleIdentity({ subject: handoff.subject, email: handoff.email, now: c.now() });
-  return signIn(c, { kind: "google", subject: handoff.subject, label: handoff.email, email: handoff.email }, body.sessionId);
+  return signIn(c, { kind: "google", subject: handoff.subject, label: handoff.email, email: handoff.email }, body.sessionId, touches);
 }
 
 /** POST /web/signout: this web session stops working at once. */
@@ -1744,6 +1775,12 @@ async function cliDecide(c: Ctx, raw: string, approve: boolean): Promise<Respons
   const decided = await auth(c).decideCliLogin({ userCode, account: caller.account, approve, now: c.now() });
   if (decided === "missing" || decided === "expired") return apiError(404, "cli_login_not_found", "That code is unknown or expired. Run the command again.");
   if (decided === "decided") return apiError(409, "cli_login_decided", "This sign-in was already answered.");
+  // ENG-607: approving dl's browser sign-in is a sign-in for this account: its last touch advances
+  // (and a first touch is filled in) from the page's touches, when the page sent any.
+  if (approve && decided === "approved") {
+    const touches = touchesFromBody(await readJson(c), c.now());
+    if (touches.firstTouch || touches.lastTouch) await directory(c).recordTouch(caller.account, touches);
+  }
   return json({ status: decided });
 }
 
@@ -2491,6 +2528,8 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       const plan: PlanId | undefined = isPlanId(object.metadata?.plan) ? object.metadata.plan : undefined;
       if (!plan || typeof object.id !== "string") return "ignored";
       const campaign = campaignFromMetadata(object.metadata);
+      // ENG-607: the touches the Checkout carried (attribution.ts), kept for the claim's backfill.
+      const touches = touchesFromMetadata(object.metadata);
       const row = await dir.recordPaidCheckout({
         sessionId: object.id,
         plan,
@@ -2503,6 +2542,8 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         promo: checkoutPromo(object),
         ...(trialCheckout ? { trial: true, promoEligible: promoEligible(object) ?? null } : {}),
         ...(campaign ? { campaign: JSON.stringify(campaign) } : {}),
+        ...(touches.firstTouch ? { firstTouch: touchJson(touches.firstTouch) } : {}),
+        ...(touches.lastTouch ? { lastTouch: touchJson(touches.lastTouch) } : {}),
       });
       // A link campaign's Checkout (web-signup.ts): a card trial, or the first real payment.
       if (campaign) {

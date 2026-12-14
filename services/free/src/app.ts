@@ -177,6 +177,7 @@ import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, p
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
 import { PROVIDER_REFUSAL_TOP_ACCOUNTS } from "./provider-refusals.js";
 import { allowedReturn, CAMPAIGN_CLIENT_STEPS, campaignFromParams, campaignTotals, isInstallOption, ONE_TIME_CODE, parseCampaign, planFor, WEB_SESSION_TTL_S, WEB_STATE, webCors, webFunnelCsv, type Campaign, type CampaignStep, type WebStep } from "./web-signup.js";
+import { touchFromCampaign } from "./attribution.js";
 import { grantUsdText, MAX_GRANT_LOGINS, MAX_GRANT_REAL_TOKENS, MAX_GRANT_USD, parseGrantUsd, parseLogins, parseTokenGrant, TOKEN_GRANT_USAGE, type GrantResult } from "./grant.js";
 import { CLAIM_TOKEN, claimUrlFor, clubFor, DEFAULT_CLAIM_GRANT_MS, NOTICE_USAGE, noticeLine, parseContact, parseNotice, type NoticeRow } from "./personal-notice.js";
 import { completionText, isUseRisk, parseUseLabel, USE_DESCRIPTIONS_PER_PERSON_PER_DAY, USE_KEEP_DAYS, USE_MAX_TOKENS, USE_REASONING_ROOM, USE_TIMEOUT_SECONDS, useInput, useMessages, type UseInput } from "./use-description.js";
@@ -2683,6 +2684,11 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       return donePage("Can't start on the Free plan", body?.error?.message ?? FREE_PLAN_NOT_ELIGIBLE_MESSAGE, 403);
     }
     await auth(c).decide(target.deviceRef, "approved", identity, c.now());
+    // ENG-607: a device sign-in started from a dl.new link keeps that link's campaign as the
+    // account's first and last touch (the device flow carries no touch objects; the tags do).
+    const campaign = await auth(c).webCampaign(target.deviceRef);
+    const deviceTouch = touchFromCampaign(campaign, undefined, c.now());
+    if (deviceTouch) await directory(c).recordTouch(started.account, { firstTouch: deviceTouch, lastTouch: deviceTouch });
     return signedInDonePage(`Signed in as ${identity.login}. Return to your terminal; you can close this tab.`);
   }
   // The details step: the contact email, asked once, and the level's line with an invite field
@@ -3100,6 +3106,10 @@ async function admitAndFinish(
     if (result.queued) await countRefusal(c, "queued", identity.githubId);
     if (result.created && !withEvent && (result.via === "invite" || result.via === "open")) await c.env.RATE_LIMITER.getByName(signupKey).spend(signupKey, LIMITS.signupIp, 1, c.now());
     await account(c, identity.githubId).activate({ githubId: identity.githubId, login: identity.login, isAdmin, now: c.now() });
+    // ENG-607: the link campaign the free-tier sign-in carried (ENG-88's tags) as the account's
+    // first and last touch. A CLI sign-in carries none, so nothing is stored for it.
+    const deviceTouch = touchFromCampaign(signupCampaign, undefined, c.now());
+    if (deviceTouch) await directory(c).recordTouch(identity.githubId, { firstTouch: deviceTouch, lastTouch: deviceTouch });
     // A pre-grant's personal weekly dollar cap, now that the account exists.
     if (result.grantUsdPerWeek !== undefined) await raiseGrantCap(c, identity.githubId, result.grantUsdPerWeek);
     await auth(c).decide(deviceRef, "approved", identity, c.now());

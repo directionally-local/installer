@@ -13,6 +13,7 @@ import { newInviteCode, normalizeInviteCode } from "./codes.js";
 import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, lookupEventCode, newEventCode, signedUpWithEventCode, useEventCode, type EventCodeInput, type EventCodeRow } from "./event-codes.js";
 import type { DownloadCount, InstallCount } from "./telemetry.js";
 import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type WebFunnelRow, type WebStep } from "./web-signup.js";
+import { newestTouch, touchFromJson, touchJson, type Touch } from "./attribution.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
@@ -231,6 +232,15 @@ export interface PersonRow {
   email_at: number | null;
   /** 1 once the person pressed stop on an email's unsubscribe link: no more user emails. */
   email_stop: number;
+  /**
+   * The first and last touch a sign-up came from (attribution.ts Touch, as JSON), ENG-607. The
+   * first is written once and never overwritten; the last advances only on a newer touch. Null for
+   * accounts from before this was stored and for a sign-up that carried no touch.
+   */
+  first_touch: string | null;
+  last_touch: string | null;
+  /** The stored last touch's `at` (Unix ms), so a newer one is decided without parsing JSON. */
+  last_touch_at: number | null;
 }
 
 /**
@@ -1276,6 +1286,10 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["people", "first_request_at", "INTEGER"],
   ["people", "signup_source", "TEXT"],
   ["people", "signup_campaign", "TEXT"],
+  // ENG-607: where the sign-up came from, first and last (attribution.ts Touch JSON).
+  ["people", "first_touch", "TEXT"],
+  ["people", "last_touch", "TEXT"],
+  ["people", "last_touch_at", "INTEGER"],
   // The contact email from the sign-in step, and whether the person wants product updates.
   ["people", "email", "TEXT"],
   ["people", "email_updates", "INTEGER"],
@@ -1328,6 +1342,9 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["paid_checkouts", "promo_percent_off", "INTEGER"],
   ["paid_checkouts", "trial", "INTEGER NOT NULL DEFAULT 0"],
   ["paid_checkouts", "promo_eligible", "TEXT"],
+  // ENG-607: the buyer's touches at Checkout, so the claim can backfill the account's first touch.
+  ["paid_checkouts", "first_touch", "TEXT"],
+  ["paid_checkouts", "last_touch", "TEXT"],
   // The link campaign a dl.new plan Checkout came from (web-signup.ts Campaign JSON), for its first payment.
   ["paid_checkouts", "campaign", "TEXT"],
   // Error events per person per day (the metrics' errorEvents), so they outlive the raw events.
@@ -2809,6 +2826,32 @@ export class DirectoryObject extends DurableObject {
   async getPerson(githubId: number): Promise<PersonRow | undefined> {
     const row = this.ctx.storage.sql.exec<PersonRow>("SELECT * FROM people WHERE github_id = ?", githubId).toArray()[0];
     return row ? { ...row } : undefined;
+  }
+
+  /**
+   * Stores the touch a sign-in or a claimed Checkout carried (attribution.ts, ENG-607).
+   *
+   * `firstTouch` is written once and never overwritten: a later sign-in from a new link does not
+   * change where the account came from. When the request carried only a last touch and the
+   * account has no first touch yet, that last touch is the earliest one we know, so it becomes
+   * the first too (and the claim backfill works the same way).
+   *
+   * `lastTouch` (or the first, when that is all there is) advances the stored last touch only when
+   * it is newer than what is stored, so an out-of-order request never rewinds it. Both writes are
+   * conditional in SQL: a duplicate sign-in in parallel cannot set the first touch twice or move
+   * the last one backwards.
+   */
+  async recordTouch(githubId: number, input: { firstTouch?: Touch | undefined; lastTouch?: Touch | undefined }): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const found = sql.exec<{ first_touch: string | null; last_touch: string | null; last_touch_at: number | null }>("SELECT first_touch, last_touch, last_touch_at FROM people WHERE github_id = ?", githubId).toArray()[0];
+    if (!found) return;
+    const first = !found.first_touch ? (input.firstTouch ?? input.lastTouch) : undefined;
+    if (first) sql.exec("UPDATE people SET first_touch = ? WHERE github_id = ? AND first_touch IS NULL", touchJson(first), githubId);
+    const newest = newestTouch(input.lastTouch, input.firstTouch);
+    if (!newest) return;
+    const storedAt = found.last_touch_at ?? touchFromJson(found.last_touch)?.at ?? -1;
+    if (newest.at <= storedAt) return;
+    sql.exec("UPDATE people SET last_touch = ?, last_touch_at = ? WHERE github_id = ? AND (last_touch_at IS NULL OR last_touch_at < ?)", touchJson(newest), newest.at, githubId, newest.at);
   }
 
   /**
