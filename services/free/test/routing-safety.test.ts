@@ -418,4 +418,30 @@ describe("ENG-588 the last upstream is never paused", () => {
     assert.ok(setting);
     assert.equal(JSON.parse(setting!.value), "paused");
   });
+
+  it("with DeepInfra paused, Fireworks is Hy4 Flash's last upstream: pausing Fireworks is refused (ENG-604)", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...WITH_DEEPINFRA, FIREWORKS_API_KEY: "fw_test_secret", GITHUB_CLIENT_ID: "gh-client", GITHUB_CLIENT_SECRET: "gh-secret", TOKEN_SIGNING_KEY: SIGNING_KEY });
+    const admin = await adminCookie(service);
+    const post = (body: Record<string, unknown>) => service.request("POST", "/admin/config", { headers: { cookie: admin }, body });
+    // While DeepInfra serves Hy4, Fireworks is only its backup: pausing it takes no model's last
+    // upstream away.
+    assert.equal((await post({ "providerStatus.fireworks": "paused" })).status, 200);
+    assert.equal((await post({ "providerStatus.fireworks": "on" })).status, 200);
+    // DeepInfra forced off: Hy4's only upstream is Fireworks now.
+    assert.equal((await post({ "providerStatus.deepinfra": "paused", force: true })).status, 200);
+    const refused = await post({ "providerStatus.fireworks": "paused" });
+    assert.equal(refused.status, 409);
+    const body = (await refused.json()) as { error: { code: string; message: string } };
+    assert.equal(body.error.code, "last_upstream");
+    // Hy4 Flash, and GLM 5.3 Flash too: DeepInfra is its only upstream.
+    assert.match(body.error.message, /Hy4 Flash/);
+    const unchanged = override(service, "providerStatus.fireworks");
+    assert.ok(unchanged);
+    assert.equal(JSON.parse(unchanged!.value), "on", "the refused pause wrote nothing: Fireworks is still on");
+    // Forced: the operator means it.
+    assert.equal((await post({ "providerStatus.fireworks": "paused", force: true })).status, 200);
+    const setting = override(service, "providerStatus.fireworks");
+    assert.ok(setting);
+    assert.equal(JSON.parse(setting!.value), "paused");
+  });
 });
