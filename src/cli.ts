@@ -26,7 +26,8 @@ import { acpCommand, zedCommand } from "./laptop/zed.js";
 import { apiKeyCommand, dlKeyFromFreeTier } from "./laptop/api-key.js";
 import { usageCommand } from "./laptop/usage.js";
 import { loadRemotes, resolveTarget } from "./laptop/config.js";
-import { dlUpdate } from "./laptop/self-update.js";
+import { autoUpdate, dlUpdate, installerFor, latestDlVersion, permissionFailure, type DlUpdateDeps } from "./laptop/self-update.js";
+import { packageRoot, updateCommand } from "./install-method.js";
 import { PAIRED_NAME } from "./local/layout.js";
 import { provider as providerCommand } from "./laptop/provider.js";
 import { loadSettings, model, saveSettings } from "./laptop/settings.js";
@@ -56,7 +57,7 @@ import { realSshExec } from "./laptop/ssh.js";
 import { update } from "./laptop/update.js";
 import { localCommand } from "./local/cli.js";
 import { localStatus, setUpOnThisComputer } from "./local/setup.js";
-import { pinnedAutopilotVersion, pinnedHotcellVersion } from "./versions.js";
+import { dlVersion, pinnedAutopilotVersion, pinnedHotcellVersion } from "./versions.js";
 import { TtyPrompter, type Prompter } from "./prompt.js";
 import { readState as readInstallState, type InstallState } from "./state.js";
 import { DryRunSystem, RealSystem, type System } from "./system.js";
@@ -356,6 +357,105 @@ export interface MainOptions {
    * replaced; with `detectAgents` replaced (tests) and this not, it's never offered.
    */
   claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"];
+  /** The daily check for a newer dl before an agent starts (autoUpdateBeforeAgent); the real one unless replaced. */
+  autoUpdate?: typeof autoUpdate;
+}
+
+/** The commands that start an agent: a newer dl is installed before one of these runs. */
+export const AGENT_COMMANDS: ReadonlySet<string> = new Set(["autopilot", "claude", "opencode", "pi", "codex", "t3", "grok", "zed", "cursor"]);
+
+/**
+ * The daily auto-update before an agent starts (self-update.ts autoUpdate): skipped when nobody
+ * is at a terminal, in CI, and for `dl update` itself. Says one line when it updated dl, and
+ * nothing when it didn't. Never throws.
+ */
+export async function autoUpdateBeforeAgent(
+  command: string,
+  io: { out: (text: string) => void; err: (text: string) => void },
+  deps: {
+    stdin?: { isTTY?: boolean };
+    stderr?: { isTTY?: boolean };
+    autoUpdate?: typeof autoUpdate;
+    current?: string;
+    latest?: () => Promise<string>;
+    install?: () => Promise<{ code: number; output: readonly string[] }>;
+    /** The command that updates this dl; updateCommand() by default. */
+    cmd?: string;
+    /** Passed to dlUpdate for the install (tests replace the runner, the command and npm). */
+    dlUpdateDeps?: Partial<DlUpdateDeps>;
+    env?: NodeJS.ProcessEnv;
+    stateFile?: string;
+    now?: () => number;
+  } = {},
+): Promise<"updated" | "current" | "skipped" | "failed"> {
+  if (command === "update" || !(deps.stdin ?? process.stdin).isTTY || !(deps.stderr ?? process.stderr).isTTY) return "skipped";
+  const current = deps.current ?? dlVersion();
+  // Only npm and the user-level script update dl here. The server form (`| sudo sh`) would ask
+  // for a password and run `dl up` on a server, from `dl claude` over ssh; as root its display
+  // has no "sudo", so the command itself is checked too.
+  const cmd = deps.cmd ?? updateCommand();
+  let display: string;
+  try {
+    display = installerFor(cmd, current, { uid: process.getuid?.(), packageRoot: packageRoot() }).display;
+  } catch {
+    return "skipped";
+  }
+  if (display.includes("sudo") || /\|\s*sudo\s+sh\s*$/.test(cmd.trim())) return "skipped";
+  let latest: string | undefined;
+  const fetchLatest = deps.latest ?? (() => latestDlVersion());
+  // The installer's output is captured, not streamed: a success says nothing more than the line
+  // above, and a failure says why in one line.
+  const lines: string[] = [];
+  const capture = { out: (text: string) => { lines.push(text); }, err: (text: string) => { lines.push(text); } };
+  const install = deps.install ?? (async () => ({
+    code: await dlUpdate({
+      io: capture,
+      check: false,
+      wait: false,
+      current,
+      // Never update the user's remote place at startup: dlUpdate with no defaultPlace looks at
+      // the remotes and may ssh into their server. Only dl itself (and its own pinned Autopilot).
+      defaultPlace: async () => ({ kind: "none" }),
+      ...deps.dlUpdateDeps,
+    }),
+    output: lines,
+  }));
+  // Said before the install, not after: an install is 10-30 s of silence.
+  const installSaying = async () => {
+    io.err(`  dl ${current} → ${latest ?? "newer"} (auto; takes effect next launch)\n`);
+    const result = await install();
+    // A replaced install (tests) brings its own lines; the real one wrote them into `lines`.
+    if (result.output !== lines) lines.push(...result.output);
+    return result;
+  };
+  let result: "updated" | "current" | "skipped" | "failed";
+  try {
+    result = await (deps.autoUpdate ?? autoUpdate)({
+      current,
+      latest: async () => (latest = await fetchLatest()),
+      install: installSaying,
+      io: { out: io.out, err: io.err },
+      env: deps.env ?? process.env,
+      ...(deps.stateFile ? { stateFile: deps.stateFile } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+  } catch {
+    return "failed";
+  }
+  // The line above promised the update; say why it didn't happen (a global npm prefix that
+  // needs sudo, no network for the installer). Once a day at most, like the check.
+  if (result === "failed") {
+    const detail = failureDetail(lines);
+    io.err(`  the automatic dl update failed${detail ? ` (${detail})` : ""}; run dl update\n`);
+  }
+  return result;
+}
+
+/** Why an automatic update failed, for its one line: a permission failure, or the installer's last line. */
+function failureDetail(output: readonly string[]): string | undefined {
+  if (permissionFailure(output)) return "permission denied";
+  const last = [...output].reverse().find((line) => line.trim() !== "");
+  return last?.trim().slice(0, 120);
 }
 
 export async function main(
@@ -379,6 +479,15 @@ export async function main(
       // Dropped.
     }
   };
+  // Before an agent starts (or the picker renders), install a newer dl (at most once a day).
+  // Never blocks the agent.
+  if (argv[0] === undefined || AGENT_COMMANDS.has(argv[0])) {
+    await autoUpdateBeforeAgent(argv[0] ?? "dl", io, {
+      stdin: options.stdin ?? process.stdin,
+      stderr: process.stderr,
+      ...(options.autoUpdate ? { autoUpdate: options.autoUpdate } : {}),
+    }).catch(() => undefined);
+  }
   if (argv[0] === "claude") {
     await used("claude-code");
     // The one-time offer of the Claude Code limit note, as the router makes it: the install now

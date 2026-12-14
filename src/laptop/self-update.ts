@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { updateCommand } from "../install-method.js";
@@ -52,6 +53,152 @@ export async function latestDlVersion(fetcher: typeof fetch = fetch, timeoutMs =
   }
   if (typeof version !== "string" || !EXACT_VERSION.test(version)) throw new Error("npm's answer had no version");
   return version;
+}
+
+/** How long a check for a newer dl is good for: once a day. */
+const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/** How long an install that couldn't write (a global npm prefix without sudo) is left alone. */
+export const PERMISSION_BACKOFF_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** How old an install lock has to be before another launch takes it over. */
+const LOCK_STALE_MS = 10 * 60 * 1000;
+
+/** Whether an installer's output shows it couldn't write (a global npm prefix without sudo, a read-only install). */
+export function permissionFailure(output: readonly string[]): boolean {
+  return output.some((line) => /EACCES|EPERM|permission denied|read-only file system/i.test(line));
+}
+
+/** Where the daily check's result is kept: $XDG_CONFIG_HOME/dl/auto-update.json, or ~/.config/dl/auto-update.json. */
+export function autoUpdateStateFile(env: NodeJS.ProcessEnv = process.env): string {
+  const config = env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config");
+  return join(config, "dl", "auto-update.json");
+}
+
+interface AutoUpdateState {
+  checkedAt: number;
+  /** The version npm gave; absent when that check failed. */
+  latest?: string;
+  /** An install that couldn't write is left alone until then (epoch ms). */
+  failedUntil?: number;
+}
+
+export interface AutoUpdateDeps {
+  current: string;
+  latest: () => Promise<string>;
+  /** Runs the installer; its exit code and the lines it printed. */
+  install: () => Promise<{ code: number; output: readonly string[] }>;
+  io: UpdateIO;
+  now?: () => number;
+  stateFile?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Checks npm for a newer dl at most once a day, and installs it before an agent starts.
+ *
+ * The check's result is kept in a small state file, so a run within 24 hours of the last
+ * check — successful or not — doesn't ask npm again. `DL_NO_AUTO_UPDATE=1` and CI turn it off. A state
+ * file that can't be read or written is ignored: it only means the next run checks again.
+ * Never throws; a failed check or install is reported as "failed".
+ */
+export async function autoUpdate(deps: AutoUpdateDeps): Promise<"updated" | "current" | "skipped" | "failed"> {
+  const env = deps.env ?? process.env;
+  if (on(env.DL_NO_AUTO_UPDATE) || on(env.CI)) return "skipped";
+  const now = deps.now ?? Date.now;
+  const stateFile = deps.stateFile ?? autoUpdateStateFile(env);
+  const state = readAutoUpdateState(stateFile);
+  // A permission failure is left alone for a week: the same install would fail the same way.
+  if (state?.failedUntil !== undefined && now() < state.failedUntil) return "skipped";
+  if (state && now() - state.checkedAt < AUTO_UPDATE_INTERVAL_MS) return "skipped";
+  let latest: string;
+  try {
+    latest = await deps.latest();
+  } catch {
+    // Remember the attempt, not a version: an offline laptop would otherwise pay the check's
+    // timeout on every launch. It is tried again after the interval, like a successful check.
+    writeAutoUpdateState(stateFile, { checkedAt: now(), ...(state?.latest ? { latest: state.latest } : {}) });
+    return "failed";
+  }
+  writeAutoUpdateState(stateFile, { checkedAt: now(), latest });
+  let newer: boolean;
+  try {
+    newer = compareSemver(deps.current, latest) < 0;
+  } catch {
+    return "failed";
+  }
+  if (!newer) return "current";
+  // Two launches at once would both run the installer; the second one waits for the next launch.
+  const lockFile = `${stateFile}.lock`;
+  if (!takeLock(lockFile, now)) return "skipped";
+  let result: { code: number; output: readonly string[] };
+  try {
+    result = await deps.install();
+  } catch {
+    return "failed";
+  } finally {
+    try {
+      unlinkSync(lockFile);
+    } catch {
+      // Already gone: nothing to release.
+    }
+  }
+  const failedUntil = result.code !== 0 && permissionFailure(result.output) ? now() + PERMISSION_BACKOFF_MS : undefined;
+  writeAutoUpdateState(stateFile, { checkedAt: now(), latest, ...(failedUntil === undefined ? {} : { failedUntil }) });
+  return result.code === 0 ? "updated" : "failed";
+}
+
+/** A switch that's on unless it's unset or says 0/false: CI=false and CI=0 aren't CI. */
+function on(value: string | undefined): boolean {
+  const text = value?.trim();
+  return text !== undefined && text !== "" && !/^(0|false)$/i.test(text);
+}
+
+/**
+ * Takes the install lock, so two launches don't both run the installer. False when another
+ * launch holds a fresh one; a lock older than ten minutes is taken over. A lock that can't be
+ * made for another reason is ignored: the install goes ahead unlocked.
+ */
+function takeLock(path: string, now: () => number): boolean {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      closeSync(openSync(path, "wx"));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return true;
+      try {
+        if (now() - statSync(path).mtimeMs < LOCK_STALE_MS) return false;
+        unlinkSync(path);
+      } catch {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function readAutoUpdateState(path: string): AutoUpdateState | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { checkedAt?: unknown; latest?: unknown; failedUntil?: unknown };
+    if (typeof parsed.checkedAt !== "number" || !Number.isFinite(parsed.checkedAt)) return undefined;
+    if (parsed.latest !== undefined && typeof parsed.latest !== "string") return undefined;
+    return {
+      checkedAt: parsed.checkedAt,
+      ...(typeof parsed.latest === "string" ? { latest: parsed.latest } : {}),
+      ...(typeof parsed.failedUntil === "number" && Number.isFinite(parsed.failedUntil) ? { failedUntil: parsed.failedUntil } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function writeAutoUpdateState(path: string, state: AutoUpdateState): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(state)}\n`);
+  } catch {
+    // A state file that can't be written only means the next run checks again.
+  }
 }
 
 /** One installer run: a command, its arguments and environment, and the script for its stdin. */
