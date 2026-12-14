@@ -14,6 +14,7 @@ import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, looku
 import type { DownloadCount, InstallCount } from "./telemetry.js";
 import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type WebFunnelRow, type WebStep } from "./web-signup.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
+import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
 import { dailyCohorts, dashboardData, installBreakdown, median, notAdmin, RETENTION_DAYS, signupFunnel, UPSTREAM_NAMES, type DashboardData, type DashboardLimits, type Sql } from "./dashboard-data.js";
 import type { CleanEvent, GpuCount } from "./events.js";
@@ -1168,6 +1169,20 @@ const SCHEMA = [
      day  INTEGER PRIMARY KEY,
      salt TEXT NOT NULL
    )`,
+  // A provider refusing a request (a 4xx other than 429), per UTC day, upstream, model, status,
+  // sanitised reason and account (provider-refusals.ts, ENG-615): counts only. `reason` is the
+  // existing identifier, never the provider's message; no content is stored. Kept
+  // PROVIDER_REFUSALS_KEEP_DAYS days.
+  `CREATE TABLE IF NOT EXISTS provider_refusals_daily (
+     day       INTEGER NOT NULL,
+     upstream  TEXT NOT NULL,
+     model     TEXT NOT NULL,
+     status    INTEGER NOT NULL,
+     reason    TEXT NOT NULL,
+     github_id INTEGER NOT NULL,
+     n         INTEGER NOT NULL,
+     PRIMARY KEY (day, upstream, model, status, reason, github_id)
+   ) WITHOUT ROWID`,
   // Rollups of the raw log (`requests`, `events`), which keeps only RAW_LOG_KEEP_DAYS days
   // (pruneRawLogs): everything that reads further back reads these. Kept with each record and
   // built once from the log (#backfillRawRollups). Counts only.
@@ -5288,7 +5303,7 @@ export class DirectoryObject extends DurableObject {
     const row = this.ctx.storage.sql
       .exec<{ total: number; block: number | null; watch: number | null; pass: number | null; blocked: number | null }>(
         `SELECT COUNT(*) AS total, SUM(verdict = 'block') AS block, SUM(verdict = 'watch') AS watch, SUM(verdict = 'pass') AS pass, SUM(action = 'blocked') AS blocked
-         FROM moderation_decisions WHERE created_at >= ? AND created_at < ?`,
+         FROM moderation_decisions WHERE created_at >= ? AND created_at < ? AND category != 'provider-refusal'`,
         from,
         until,
       )
@@ -5872,6 +5887,61 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * Adds one to today's count of a provider refusal (provider-refusals.ts, ENG-615). `reason` is
+   * the sanitised identifier only; the provider's message and the request are never passed here.
+   */
+  async countProviderRefusal(input: { upstream: string; model: string; status: number; reason: string; githubId: number; now: number }): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const day = Math.floor(input.now / DAY_MS);
+    this.#pruneProviderRefusals(day);
+    sql.exec(
+      `INSERT INTO provider_refusals_daily (day, upstream, model, status, reason, github_id, n) VALUES (?, ?, ?, ?, ?, ?, 1)
+       ON CONFLICT (day, upstream, model, status, reason, github_id) DO UPDATE SET n = n + 1`,
+      day,
+      input.upstream,
+      input.model,
+      input.status,
+      input.reason,
+      input.githubId,
+    );
+  }
+
+  /** Provider refusal rows for UTC days `fromDay` to `toDay` (inclusive), oldest first. */
+  async providerRefusals(fromDay: number, toDay: number): Promise<ProviderRefusalRow[]> {
+    return this.ctx.storage.sql
+      .exec<ProviderRefusalRow>(
+        "SELECT day, upstream, model, status, reason, github_id AS githubId, n AS count FROM provider_refusals_daily WHERE day >= ? AND day <= ? ORDER BY day, upstream, model, status, reason, github_id",
+        fromDay,
+        toDay,
+      )
+      .toArray();
+  }
+
+  /** The top accounts by provider refusals since `since` (epoch ms), with login and newest reason. Admins left out. */
+  async providerRefusalAccounts(input: { since: number; limit: number; adminIds: readonly number[] }): Promise<ProviderRefusalAccount[]> {
+    const rows = this.ctx.storage.sql
+      .exec<{ github_id: number; login: string | null; reason: string; n: number }>(
+        `SELECT r.github_id, p.login, r.reason, r.n AS n
+           FROM provider_refusals_daily r LEFT JOIN people p ON p.github_id = r.github_id
+          WHERE r.day >= ? AND r.github_id != 0 AND ${notAdmin("r.github_id")}
+          ORDER BY r.day DESC, r.n DESC`,
+        Math.floor(input.since / DAY_MS),
+        JSON.stringify([...input.adminIds]),
+      )
+      .toArray();
+    const byPerson = new Map<number, ProviderRefusalAccount>();
+    for (const row of rows) {
+      let person = byPerson.get(row.github_id);
+      if (!person) byPerson.set(row.github_id, (person = { githubId: row.github_id, login: row.login, count: 0, lastReason: null }));
+      person.count += row.n;
+      if (person.lastReason === null && row.reason !== "") person.lastReason = row.reason;
+    }
+    return [...byPerson.values()]
+      .sort((a, b) => b.count - a.count || String(a.login).localeCompare(String(b.login)))
+      .slice(0, input.limit);
+  }
+
+  /**
    * ENG-477: referrals per UTC (Monday) week over [from, to), for the stats feed and the growth
    * scorecard, plus the latest rows for a hand check. Logins only, never emails or names.
    */
@@ -5924,6 +5994,63 @@ export class DirectoryObject extends DurableObject {
     sql.exec("DELETE FROM refusal_salts WHERE day < ?", day);
     sql.exec("DELETE FROM refusals_daily WHERE day < ?", day - REFUSALS_KEEP_DAYS);
     sql.exec("INSERT INTO settings (key, value) VALUES ('refusals:pruned_day', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", String(day));
+  }
+
+  /** Once a UTC day: provider refusal counts older than PROVIDER_REFUSALS_KEEP_DAYS go. */
+  #pruneProviderRefusals(day: number): void {
+    const sql = this.ctx.storage.sql;
+    const done = sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = 'provider_refusals:pruned_day'").toArray()[0]?.value;
+    if (done === String(day)) return;
+    sql.exec("DELETE FROM provider_refusals_daily WHERE day < ?", day - PROVIDER_REFUSALS_KEEP_DAYS);
+    sql.exec("INSERT INTO settings (key, value) VALUES ('provider_refusals:pruned_day', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", String(day));
+  }
+
+  /**
+   * ENG-615: the day's accounts at or over PROVIDER_REFUSAL_ACCOUNT_THRESHOLD provider refusals,
+   * for the digest line; a low-risk moderation case (category `provider-refusal`, action none) is
+   * opened once per account per day, from stored counts and labels only. Nothing is blocked.
+   */
+  #providerRefusalDigest(from: number, admins: string): Array<{ login: string; count: number; topReason: string | null }> {
+    const sql = this.ctx.storage.sql;
+    const rows = sql
+      .exec<{ github_id: number; login: string | null; reason: string; n: number }>(
+        `SELECT r.github_id, p.login, r.reason, SUM(r.n) AS n
+           FROM provider_refusals_daily r LEFT JOIN people p ON p.github_id = r.github_id
+          WHERE r.day = ? AND r.github_id != 0 AND ${notAdmin("r.github_id")}
+          GROUP BY r.github_id, r.reason`,
+        Math.floor(from / DAY_MS),
+        admins,
+      )
+      .toArray();
+    const byPerson = new Map<number, { login: string; count: number; reasons: Map<string, number> }>();
+    for (const row of rows) {
+      let person = byPerson.get(row.github_id);
+      if (!person) byPerson.set(row.github_id, (person = { login: row.login ?? String(row.github_id), count: 0, reasons: new Map() }));
+      person.count += row.n;
+      person.reasons.set(row.reason, (person.reasons.get(row.reason) ?? 0) + row.n);
+    }
+    return [...byPerson.entries()]
+      .filter(([, person]) => person.count >= PROVIDER_REFUSAL_ACCOUNT_THRESHOLD)
+      .map(([githubId, person]) => {
+        const topReason = [...person.reasons.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] || null;
+        this.#openProviderRefusalCase(githubId, person.count, topReason, from);
+        return { login: person.login, count: person.count, topReason };
+      })
+      .sort((a, b) => b.count - a.count || a.login.localeCompare(b.login));
+  }
+
+  /** One low-risk moderation case per account per day: stored labels only, action none, never a block. */
+  #openProviderRefusalCase(githubId: number, count: number, topReason: string | null, at: number): void {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM moderation_decisions WHERE github_id = ? AND category = 'provider-refusal' AND created_at >= ?", githubId, at).toArray().length > 0) return;
+    const labels = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM use_descriptions WHERE github_id = ? AND created_at >= ?", githubId, at - MODERATION_HISTORY_DAYS * DAY_MS).toArray()[0]?.n ?? 0;
+    sql.exec(
+      `INSERT INTO moderation_decisions (github_id, label_id, session_id, category, verdict, confidence, reason, signals, action, model, created_at)
+       VALUES (?, NULL, NULL, 'provider-refusal', 'watch', 0, ?, '[]', 'none', 'provider-refusal', ?)`,
+      githubId,
+      `${count} provider refusals in a day${topReason ? ` (top reason: ${topReason})` : ""}; ${labels} stored labels in the last ${MODERATION_HISTORY_DAYS} days.`,
+      at,
+    );
   }
 
   /**
@@ -6308,6 +6435,7 @@ export class DirectoryObject extends DurableObject {
       .map((row) => ({ login: row.login, how: { via: signupVia(row.admitted_via), referral: row.referral === 1 } satisfies SignupHow }));
     const { platforms, failedSteps } = installBreakdown(sql, from / DAY_MS, until / DAY_MS);
     const moderation = this.#moderationDay(from, until);
+    const providerRefusals = this.#providerRefusalDigest(from, admins);
     const allocator = allocatorCounts(sql, from, until);
     const allocated = allocator.raised10m + allocator.raisedFull + allocator.stayed + allocator.errors + allocator.graces > 0;
     const noGithubLine = noGithubDigestLine(sql, from);
@@ -6340,6 +6468,7 @@ export class DirectoryObject extends DurableObject {
       paused: envPaused || this.#paused(),
       ...(this.#accessRequestsInDigest(policy, from, until) ? { accessRequests: this.#accessRequestDay(from, until) } : {}),
       ...(moderation ? { moderation } : {}),
+      ...(providerRefusals.length > 0 ? { providerRefusals } : {}),
       ...(allocated ? { allocator } : {}),
     }), noGithubLine);
   }

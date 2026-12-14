@@ -90,6 +90,7 @@ export const HEALTH_CSV_TABLES = [
   "health-tools",
   "health-models",
   "health-upstreams",
+  "health-refusals",
   "health-installs",
   "health-gpus",
 ] as const;
@@ -1122,6 +1123,12 @@ export function healthCsv(table: HealthCsvTable, h: HealthData): Response {
       body = csv(
         ["upstream", "requests", "errors", "ttft_median_ms", "ttft_p90_ms", "ttfb_median_ms", "ttfb_p99_ms"],
         h.models.upstreams.map((row) => [row.upstream, row.requests, row.errors, row.medianTtftMs, row.p90TtftMs, row.medianTtfbMs, row.p99TtfbMs]),
+      );
+      break;
+    case "health-refusals":
+      body = csv(
+        ["day", "upstream", "model", "status", "reason", "requests", "people"],
+        h.providerRefusals.map((row) => [row.day, row.upstream, row.model, row.status, row.reason, row.requests, row.people]),
       );
       break;
     case "health-installs":
