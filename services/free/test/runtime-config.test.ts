@@ -179,6 +179,7 @@ describe("runtime settings (units)", () => {
       onboardingTips: false,
       onboardingNudge: false,
       nudgeExperimentStartsAt: 0,
+      lowCacheWarning: false,
       dlOnly: false,
       allowOtherHarnesses: true,
       otherHarnessShare: 1,

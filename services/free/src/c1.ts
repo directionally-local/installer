@@ -12,6 +12,8 @@
  *   - the week-to-date cache-miss cost is at least a fifth of the plan's weekly budget, where
  *     cache-miss cost (counted tokens) = promptCounted − promptTokens at the 95.5% plan mix
  *     = prompt × 0.98 × (0.955 − cacheShare). Prompt tokens only: output doesn't depend on cache.
+ *     Starter has one shared budget; Free has a cap per model, so each model's miss is measured
+ *     against that model's own cap.
  *   - at least 1M real tokens this week (one-off curl/API tests can't cache anyway)
  *   - usage on 2 or more different UTC days (one bad session doesn't count)
  *   - at least 2 whole UTC days left in the week, so it runs Monday to Friday only
@@ -22,8 +24,8 @@
  * never assigned before.
  */
 
-import { BUDGET_MODELS, PLAN_MODEL_KEYS, PLAN_MIX, countedFactor, countedLimit, planBudget, planBudgetUsed, type PlanExtra, type PlanLimitsConfig, type PlanTier } from "./plans.js";
-import type { FreePlanSettingsConfig } from "./free-plan.js";
+import { PLAN_MIX, countedFactor, planBudget, planBudgetUsed, type PlanExtra, type PlanLimitsConfig, type PlanTier } from "./plans.js";
+import { freePlanCountedLimitFor, type FreePlanSettingsConfig } from "./free-plan.js";
 
 /** The account's arm: sha256("c1:" + accountId), first byte even = email, odd = control. */
 export type LowCacheVariant = "email" | "control";
@@ -44,6 +46,14 @@ export async function lowCacheVariant(accountId: number): Promise<LowCacheVarian
   return bytes[0]! % 2 === 0 ? "email" : "control";
 }
 
+/** One model's week to date in the request log. */
+export interface LowCacheModelUsage {
+  /** The model id the request was served on. */
+  model: string;
+  promptTokens: number;
+  cachedTokens: number;
+}
+
 /** One account's week to date, from the request log. */
 export interface LowCacheUsage {
   /** Prompt tokens, cached ones included. */
@@ -53,6 +63,8 @@ export interface LowCacheUsage {
   completionTokens: number;
   /** Different UTC days in the week with at least one request. */
   days: number;
+  /** The same prompt and cached tokens by model (Free has a weekly cap per model). */
+  models?: readonly LowCacheModelUsage[];
 }
 
 /** The week's cache share: cached prompt tokens ÷ prompt tokens; null with no prompt tokens. */
@@ -106,36 +118,68 @@ export function lowCachePlan(tier: PlanTier, onTrial: boolean): LowCachePlan | u
 }
 
 /** What C1 reads off the plan settings (the live FreeConfig). */
-export type LowCacheBudgetConfig = PlanLimitsConfig & Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens">;
+export type LowCacheBudgetConfig = PlanLimitsConfig & FreePlanSettingsConfig;
 
 /**
- * The plan's weekly budget and this week's draw, both in counted tokens. Free has one weekly cap
- * per model; its "draw" is every model's counted tokens added up. A standard plan's one shared
- * budget draws at each model's rate (planBudgetUsed, ENG-428/ENG-334).
+ * A standard plan's one shared weekly budget and this week's draw, both in counted tokens. The
+ * draw is at each model's rate (planBudgetUsed, ENG-428/ENG-334).
  */
-export function lowCacheBudget(
-  plan: LowCachePlan,
+export function lowCacheStarterBudget(
   counted: Readonly<Record<string, number>>,
   drawnUnits: number | undefined,
   config: LowCacheBudgetConfig,
   extra?: PlanExtra,
 ): { budgetCounted: number; usedCounted: number } {
-  if (plan === "free") {
-    const used = BUDGET_MODELS.reduce((total, key) => total + (counted[PLAN_MODEL_KEYS[key]] ?? 0), 0);
-    return { budgetCounted: countedLimit(config.freePlanWeeklyRealTokens, config.cachedTokenWeight), usedCounted: used };
-  }
   const budget = planBudget("starter", config, extra);
   return { budgetCounted: budget.countedUnits, usedCounted: planBudgetUsed("starter", counted, config, drawnUnits) };
 }
 
-/** Whether a week of usage qualifies, once the plan's budget is known. */
-export function lowCacheDue(input: { usage: LowCacheUsage; budgetCounted: number; cachedTokenWeight: number; daysLeft: number }): boolean {
-  const { usage } = input;
+/**
+ * The plan-independent conditions: usage on 2+ UTC days, 1M+ real tokens, and a cache share
+ * under the 95.5% plan mix (at or above it, bad caching costs nothing extra).
+ */
+export function lowCacheUsageDue(usage: LowCacheUsage, daysLeft: number): boolean {
   if (usage.days < C1_MIN_DAYS) return false;
-  if (input.daysLeft < C1_MIN_DAYS_LEFT) return false;
+  if (daysLeft < C1_MIN_DAYS_LEFT) return false;
   if (usage.promptTokens + usage.completionTokens < C1_MIN_REAL_TOKENS) return false;
   const share = cacheShare(usage.promptTokens, usage.cachedTokens);
-  if (share === null || share >= PLAN_MIX.cached) return false;
+  return share !== null && share < PLAN_MIX.cached;
+}
+
+/**
+ * Starter: its one shared budget, so the week's whole cache-miss cost is measured against it.
+ */
+export function lowCacheDue(input: { usage: LowCacheUsage; budgetCounted: number; cachedTokenWeight: number; daysLeft: number }): boolean {
+  if (!lowCacheUsageDue(input.usage, input.daysLeft)) return false;
   if (input.budgetCounted <= 0) return false;
-  return cacheMissCounted(usage.promptTokens, usage.cachedTokens, input.cachedTokenWeight) >= input.budgetCounted * C1_MIN_CACHE_MISS_SHARE;
+  return cacheMissCounted(input.usage.promptTokens, input.usage.cachedTokens, input.cachedTokenWeight) >= input.budgetCounted * C1_MIN_CACHE_MISS_SHARE;
+}
+
+/**
+ * Free's weekly budget is one cap per model (10M DeepSeek, 16M Hy4, 3M GLM), so each model's own
+ * cache-miss cost is measured against that model's cap: a GLM-heavy account is not judged by
+ * DeepSeek's much larger one.
+ */
+export function lowCacheFreeDue(usage: LowCacheUsage, config: LowCacheBudgetConfig, daysLeft: number): boolean {
+  if (!lowCacheUsageDue(usage, daysLeft)) return false;
+  return (usage.models ?? []).some((model) => {
+    const cap = freePlanCountedLimitFor(config, model.model);
+    return cap !== undefined && cap > 0 && cacheMissCounted(model.promptTokens, model.cachedTokens, config.cachedTokenWeight) >= cap * C1_MIN_CACHE_MISS_SHARE;
+  });
+}
+
+/**
+ * Free's budget for reporting: the model whose cache-miss cost fills the largest share of its own
+ * cap (that is the model that would run out first). undefined when no model was used.
+ */
+export function lowCacheFreeBudget(usage: LowCacheUsage, config: LowCacheBudgetConfig): { model: string; budgetCounted: number; cacheMiss: number } | undefined {
+  let best: { model: string; budgetCounted: number; cacheMiss: number; share: number } | undefined;
+  for (const model of usage.models ?? []) {
+    const cap = freePlanCountedLimitFor(config, model.model);
+    if (cap === undefined || cap <= 0) continue;
+    const cacheMiss = cacheMissCounted(model.promptTokens, model.cachedTokens, config.cachedTokenWeight);
+    const share = cacheMiss / cap;
+    if (best === undefined || share > best.share) best = { model: model.model, budgetCounted: cap, cacheMiss, share };
+  }
+  return best === undefined ? undefined : { model: best.model, budgetCounted: best.budgetCounted, cacheMiss: best.cacheMiss };
 }
