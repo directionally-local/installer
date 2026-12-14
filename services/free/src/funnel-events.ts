@@ -17,7 +17,8 @@
  * counts once a UTC day, under visit:<visitorId>:<day> / copy:<visitorId>:<day>).
  *
  * `selftest` (ENG-166) is a branch event at the end: dl's first-run setup check reports its
- * outcome once per account per UTC day with `result` (pass/fail) and, on a fail, the `step`. It is
+ * outcome once per account per UTC day with `result` (pass/fail) and, on a fail, the `step`, the
+ * HTTP `status` the service answered with and the `reason` it failed (ENG-481). It is
  * not in the path because not every run makes it (it is skippable, and a first `dl <agent>` skips
  * the router altogether), so it never becomes the denominator of the step after it.
  *
@@ -65,7 +66,7 @@ export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
  * referring host, the hero variant (?v=a|b|c|d) and the install method the copy button used
  * (curl or npm), never anything about the person.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "status", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 

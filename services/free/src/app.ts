@@ -10008,11 +10008,13 @@ async function agentPick(c: Ctx): Promise<Response> {
 }
 
 /**
- * POST /v1/selftest {result: "pass" | "fail", step?} → 202 {ok: true}: dl's first-run setup
- * check (selftest-report.ts), reported once so activation can be measured. Needs the dl key (or
- * any other key or sign-in of the account); spends nothing, so it isn't held to grants or the
- * tool keys switch. One funnel row per account per UTC day (selftest:<githubId>:<day>), props
- * {result} and, on a fail, {step}. 20 an hour per account.
+ * POST /v1/selftest {result: "pass" | "fail", step?, status?, reason?} → 202 {ok: true}: dl's
+ * first-run setup check (selftest-report.ts), reported once so activation can be measured. Needs
+ * the dl key (or any other key or sign-in of the account); spends nothing, so it isn't held to
+ * grants or the tool keys switch. One funnel row per account per UTC day
+ * (selftest:<githubId>:<day>), props {result} and, on a fail, {step, status?, reason?}: the HTTP
+ * status the service answered with and why it failed (ENG-481). A pass carries neither. 20 an
+ * hour per account.
  */
 async function selfTestReport(c: Ctx): Promise<Response> {
   if (Number(c.request.headers.get("content-length") ?? 0) > SELFTEST_MAX_BYTES) return apiError(413, "too_large", "A selftest body is under 1 KB.");
@@ -10030,7 +10032,12 @@ async function selfTestReport(c: Ctx): Promise<Response> {
     at: c.now(),
     event: "selftest",
     account: identity.githubId,
-    props: { result: parsed.value.result, ...(parsed.value.step ? { step: parsed.value.step } : {}) },
+    props: {
+      result: parsed.value.result,
+      ...(parsed.value.step ? { step: parsed.value.step } : {}),
+      ...(parsed.value.status !== null ? { status: parsed.value.status } : {}),
+      ...(parsed.value.reason ? { reason: parsed.value.reason } : {}),
+    },
   });
   return json({ ok: true }, 202);
 }
