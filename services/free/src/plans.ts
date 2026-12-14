@@ -25,8 +25,17 @@ import { TEAM_TIERS, TEAM_TIER_DEFAULTS, isTeamTier, teamTierName, type TeamTier
 /** The team tier guard and type are re-exported here so callers read plans from one module (ENG-189). */
 export { isTeamTier, type TeamTier } from "./team-plans.js";
 
-/** The standard plans. */
-export const STANDARD_PLANS = ["starter", "plus", "max"] as const;
+/** The standard plans, cheapest first: Lite ($3) is the entry plan (ENG-454). */
+export const STANDARD_PLANS = ["lite", "starter", "plus", "max"] as const;
+/**
+ * The Lite plan's id (ENG-454): $3/month, 25M real DeepSeek tokens a week, DeepSeek only. Its one
+ * special rule beyond a smaller allowance is that the launch offer never applies to it (no coupon
+ * on its Checkout, no first-month price on its card).
+ */
+export const LITE_PLAN = "lite" as const;
+export function isLitePlan(value: unknown): boolean {
+  return value === LITE_PLAN;
+}
 /**
  * The Fast plans (ENG-274): DeepSeek only, served by the Fireworks Ultra-fast route, with a hard
  * weekly real-token cap and no overage. Same endpoint and model id as every other plan; the plan
@@ -98,6 +107,7 @@ export function countedLimit(realTokens: number, cachedTokenWeight: number): num
 
 /** The plan settings as the config keeps them: `planTokens.<plan>.<model>`, real tokens a week. */
 export type PlanSettingsConfig = {
+  "planTokens.lite.deepseek": number;
   "planTokens.starter.deepseek": number;
   "planTokens.starter.hy4": number;
   "planTokens.starter.glm": number;
@@ -110,6 +120,7 @@ export type PlanSettingsConfig = {
   "planTokens.max.hy4": number;
   "planTokens.max.glm": number;
   /** A standard plan's shared weekly budget, real tokens: DeepSeek, Hy4 and GLM together (ENG-334). */
+  "planBudget.lite": number;
   "planBudget.starter": number;
   "planBudget.plus": number;
   "planBudget.max": number;
@@ -118,6 +129,7 @@ export type PlanSettingsConfig = {
    * dollars: the cost guard refuses the plan's DeepSeek requests once the week's settled real
    * tokens reach it. The same count for every cache profile and every upstream.
    */
+  "planCost.lite": number;
   "planCost.starter": number;
   "planCost.plus": number;
   "planCost.max": number;
@@ -129,15 +141,18 @@ export type PlanSettingsConfig = {
 };
 
 /** The plan settings that are a weekly real-token cap (ENG-317), parsed apart from the whole() loop. */
-export type PlanCostKey = "planCost.starter" | "planCost.plus" | "planCost.max";
+export type PlanCostKey = "planCost.lite" | "planCost.starter" | "planCost.plus" | "planCost.max";
 
 /**
  * ENG-317: the standard plans' weekly real-token caps on DeepSeek, real tokens a week. The guard
  * stops a plan's DeepSeek requests at the same real-token count whatever the cache mix or the
- * upstream: Starter 120M, Plus 343M, Max 1.03B. A 95.5%-cache user's counted cap (62M/300M/1B
- * real) binds first, so their experience is unchanged.
+ * upstream: Lite 25M, Starter 120M, Plus 343M, Max 1.03B. At the plan mix a user reaches the
+ * counted cap at the same point as the real cap (Lite, which has no headroom) or before it
+ * (Starter/Plus/Max), so a normal user's experience is unchanged. Lite's cap is its own 25M
+ * entitlement (ENG-454): a cache-heavy user can't turn a $3 plan into more real tokens.
  */
 export const PLAN_COST_DEFAULTS: Readonly<Record<PlanCostKey, number>> = {
+  "planCost.lite": 25_000_000,
   "planCost.starter": 120_000_000,
   "planCost.plus": 343_000_000,
   "planCost.max": 1_030_000_000,
@@ -162,6 +177,9 @@ export type PlanLimitsConfig = PlanSettingsConfig & { cachedTokenWeight: number;
  */
 export const PLAN_DEFAULTS: PlanSettingsConfig = {
   ...PLAN_COST_DEFAULTS,
+  // ENG-454: Lite, $3/month. One 25M real-token DeepSeek allowance, and its own budget of the
+  // same size (DeepSeek is the only budget model on it).
+  "planTokens.lite.deepseek": 25_000_000,
   "planTokens.starter.deepseek": 62_000_000,
   // ENG-287: 100M / 20M at the same blended cost as the 62M DeepSeek cap.
   "planTokens.starter.hy4": 100_000_000,
@@ -180,6 +198,8 @@ export const PLAN_DEFAULTS: PlanSettingsConfig = {
   "planTokens.max.glm": 300_000_000,
   // ENG-334: a standard plan's shared weekly budget in real units, no longer read from its
   // DeepSeek allowance. Starter is 200M/3 rounded up: 100M Hy4 at 2/3 and 20M GLM at 10/3 both fit.
+  // ENG-454: Lite is DeepSeek-only, so its budget is exactly its 25M allowance.
+  "planBudget.lite": 25_000_000,
   "planBudget.starter": 66_666_667,
   "planBudget.plus": 300_000_000,
   "planBudget.max": 1_000_000_000,
@@ -194,6 +214,7 @@ export const PLAN_DEFAULTS: PlanSettingsConfig = {
 
 /** Every plan setting name, with its env var. */
 export const PLAN_SETTING_ENV: Readonly<Record<Exclude<keyof PlanSettingsConfig, PlanCostKey>, string>> = {
+  "planTokens.lite.deepseek": "PLAN_TOKENS_LITE_DEEPSEEK",
   "planTokens.starter.deepseek": "PLAN_TOKENS_STARTER_DEEPSEEK",
   "planTokens.starter.hy4": "PLAN_TOKENS_STARTER_HY4",
   "planTokens.starter.glm": "PLAN_TOKENS_STARTER_GLM",
@@ -205,6 +226,7 @@ export const PLAN_SETTING_ENV: Readonly<Record<Exclude<keyof PlanSettingsConfig,
   "planTokens.max.kimi": "PLAN_TOKENS_MAX_KIMI",
   "planTokens.max.hy4": "PLAN_TOKENS_MAX_HY4",
   "planTokens.max.glm": "PLAN_TOKENS_MAX_GLM",
+  "planBudget.lite": "PLAN_BUDGET_LITE",
   "planBudget.starter": "PLAN_BUDGET_STARTER",
   "planBudget.plus": "PLAN_BUDGET_PLUS",
   "planBudget.max": "PLAN_BUDGET_MAX",
@@ -216,6 +238,7 @@ export const PLAN_SETTING_ENV: Readonly<Record<Exclude<keyof PlanSettingsConfig,
 
 /** The weekly real-token caps' env vars (ENG-317), parsed apart from the whole() loop. */
 export const PLAN_COST_ENV: Readonly<Record<PlanCostKey, string>> = {
+  "planCost.lite": "PLAN_COST_LITE",
   "planCost.starter": "PLAN_COST_STARTER",
   "planCost.plus": "PLAN_COST_PLUS",
   "planCost.max": "PLAN_COST_MAX",
@@ -223,6 +246,9 @@ export const PLAN_COST_ENV: Readonly<Record<PlanCostKey, string>> = {
 
 /** The models of each plan, in the order they're shown (the default model first). */
 const PLAN_MODELS: Readonly<Record<Plan, readonly PlanModelKey[]>> = {
+  // ENG-454: Lite is DeepSeek only. A Lite account asking for Kimi/Hy4/GLM gets the normal
+  // not-in-plan refusal (plan-limits.ts decide), never a silent fallback to another paid model.
+  lite: ["deepseek"],
   // ENG-287: every standard plan now carries the two launch models, each on its own cap.
   starter: ["deepseek", "hy4", "glm"],
   plus: ["deepseek", "kimi", "hy4", "glm"],
@@ -359,6 +385,16 @@ export function isBudgetModelKey(key: string): key is BudgetModelKey {
   return (BUDGET_MODELS as readonly string[]).includes(key);
 }
 
+/**
+ * Whether a plan's weekly budget is shared by more than one model. True on Starter/Plus/Max and
+ * the team tiers; false on a one-model plan (Lite, ENG-454, and the DeepSeek-only Fast line),
+ * where "from the shared budget" would be wrong and the single allowance is the whole plan.
+ */
+export function planSharesBudget(plan: Plan): boolean {
+  if (isTeamTier(plan)) return true;
+  return PLAN_MODELS[plan].filter(isBudgetModelKey).length > 1;
+}
+
 /** Whether a model id spends the shared budget (DeepSeek, Hy4, GLM); Kimi and anything else don't. */
 export function isBudgetModel(modelId: string): boolean {
   return BUDGET_MODELS.some((key) => PLAN_MODEL_KEYS[key] === modelId);
@@ -479,9 +515,10 @@ export function displayName(model: Pick<FreeModel, "id" | "name">): string {
 /** The Fast plans' monthly prices, for their short name ("Fast $60"). */
 const FAST_PLAN_PRICES: Readonly<Record<FastPlan, number>> = { fast20: 20, fast60: 60, fast129: 129, fast500: 500 };
 
-/** "Starter", "Plus", "Max", "Fast $20", "Fast $60", "Fast $129", "Fast $500", "Team", "Team Plus", "Team Max". */
+/** "Lite", "Starter", "Plus", "Max", "Fast $20", "Fast $60", "Fast $129", "Fast $500", "Team", "Team Plus", "Team Max". */
 export function planName(plan: Plan): string {
   if (isTeamTier(plan)) return teamTierName(plan);
+  if (plan === "lite") return "Lite";
   if (plan === "starter") return "Starter";
   if (plan === "plus") return "Plus";
   if (plan === "max") return "Max";
