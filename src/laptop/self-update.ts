@@ -201,6 +201,44 @@ function writeAutoUpdateState(path: string, state: AutoUpdateState): void {
   }
 }
 
+/**
+ * The newest dl a daily check has seen: the `latest` in the state autoUpdate writes, or undefined
+ * when there's no usable state. A local file read, never a request, and never a throw: `dl
+ * --version` must print whether or not npm was reachable the last time anything checked.
+ */
+export function cachedLatestDlVersion(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const state = readAutoUpdateState(autoUpdateStateFile(env));
+  return state?.latest !== undefined && EXACT_VERSION.test(state.latest) ? state.latest : undefined;
+}
+
+/** ` (latest <cached>)` when the cached dl is newer than this one, else "": the rest of `dl --version`'s line. */
+export function latestNote(installed: string, cached: string | undefined): string {
+  if (cached === undefined || !EXACT_VERSION.test(cached)) return "";
+  try {
+    return compareSemver(installed, cached) < 0 ? ` (latest ${cached})` : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * `dl --version`'s line: the installed version, and the cached latest when it's newer. The cache
+ * is only read at a terminal and outside CI, so piped output and scripts keep getting just the
+ * version. Never blocks and never fails: a missing or unreadable cache means the plain version.
+ */
+export function versionLine(deps: { installed?: string; terminal?: boolean; env?: NodeJS.ProcessEnv } = {}): string {
+  const env = deps.env ?? process.env;
+  const installed = deps.installed ?? dlVersion();
+  if (!(deps.terminal ?? process.stdout.isTTY === true) || on(env.CI)) return installed;
+  let cached: string | undefined;
+  try {
+    cached = cachedLatestDlVersion(env);
+  } catch {
+    return installed;
+  }
+  return `${installed}${latestNote(installed, cached)}`;
+}
+
 /** One installer run: a command, its arguments and environment, and the script for its stdin. */
 export interface InstallerRun {
   command: string;

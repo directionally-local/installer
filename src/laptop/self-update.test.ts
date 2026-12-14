@@ -1,10 +1,11 @@
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { NPM_UPDATE, SCRIPT_UPDATE, SERVER_UPDATE, updateCommand } from "../install-method.js";
-import { dlUpdate, DL_UPDATE, installerFor, latestDlVersion, scriptHome, shippedInstallScript, type DlUpdateDeps, type InstallerRun } from "./self-update.js";
+import { cachedLatestDlVersion, dlUpdate, DL_UPDATE, installerFor, latestDlVersion, latestNote, scriptHome, shippedInstallScript, versionLine, type DlUpdateDeps, type InstallerRun } from "./self-update.js";
 
 const ROOT = "/home/ada/.directionallylocal/dl/lib/node_modules/directionallylocal";
 const SCRIPT = "#!/bin/sh\necho fake install script\n";
@@ -289,5 +290,56 @@ describe("dl update", () => {
 
   it("is what every update hint says", () => {
     assert.equal(DL_UPDATE, "dl update");
+  });
+});
+
+describe("dl --version's line", () => {
+  /** An XDG_CONFIG_HOME holding autoUpdateStateFile()'s state (a string is written as-is), or none. */
+  function config(state?: unknown): NodeJS.ProcessEnv {
+    const root = mkdtempSync(join(tmpdir(), "dl-version-"));
+    if (state !== undefined) {
+      mkdirSync(join(root, "dl"), { recursive: true });
+      writeFileSync(join(root, "dl", "auto-update.json"), typeof state === "string" ? state : JSON.stringify(state));
+    }
+    return { XDG_CONFIG_HOME: root };
+  }
+
+  it("adds the cached latest when it's newer", () => {
+    const env = config({ checkedAt: 1, latest: "0.83.0" });
+    assert.equal(cachedLatestDlVersion(env), "0.83.0");
+    assert.equal(versionLine({ installed: "0.75.0", terminal: true, env }), "0.75.0 (latest 0.83.0)");
+  });
+
+  it("prints the plain version when nothing is cached", () => {
+    const env = config();
+    assert.equal(cachedLatestDlVersion(env), undefined);
+    assert.equal(versionLine({ installed: "0.75.0", terminal: true, env }), "0.75.0");
+    // The line is a read: it never runs a check that leaves a state file behind.
+    assert.equal(existsSync(join(env.XDG_CONFIG_HOME!, "dl", "auto-update.json")), false);
+  });
+
+  it("keeps the plain version when the cached one isn't newer", () => {
+    assert.equal(versionLine({ installed: "0.83.0", terminal: true, env: config({ checkedAt: 1, latest: "0.83.0" }) }), "0.83.0");
+    assert.equal(versionLine({ installed: "0.84.0", terminal: true, env: config({ checkedAt: 1, latest: "0.83.0" }) }), "0.84.0");
+  });
+
+  it("skips the cache away from a terminal and in CI", () => {
+    const env = config({ checkedAt: 1, latest: "0.83.0" });
+    assert.equal(versionLine({ installed: "0.75.0", terminal: false, env }), "0.75.0");
+    assert.equal(versionLine({ installed: "0.75.0", terminal: true, env: { ...env, CI: "true" } }), "0.75.0");
+    // CI=false and CI=0 aren't CI, like autoUpdate's switch.
+    assert.equal(versionLine({ installed: "0.75.0", terminal: true, env: { ...env, CI: "0" } }), "0.75.0 (latest 0.83.0)");
+  });
+
+  it("ignores an unreadable or malformed cache", () => {
+    for (const bad of ["not json", {}, { checkedAt: 1, latest: "latest" }, { latest: "0.83.0" }]) {
+      assert.equal(versionLine({ installed: "0.75.0", terminal: true, env: config(bad) }), "0.75.0");
+    }
+  });
+
+  it("puts the installed version first, so scripts reading it still work", () => {
+    assert.equal(latestNote("0.75.0", undefined), "");
+    assert.equal(latestNote("0.75.0", "0.83.0"), " (latest 0.83.0)");
+    assert.equal(latestNote("not-a-version", "0.83.0"), "");
   });
 });

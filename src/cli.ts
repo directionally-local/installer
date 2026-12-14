@@ -26,7 +26,7 @@ import { acpCommand, zedCommand } from "./laptop/zed.js";
 import { apiKeyCommand, dlKeyFromFreeTier } from "./laptop/api-key.js";
 import { usageCommand } from "./laptop/usage.js";
 import { loadRemotes, resolveTarget } from "./laptop/config.js";
-import { autoUpdate, dlUpdate, installerFor, latestDlVersion, permissionFailure, type DlUpdateDeps } from "./laptop/self-update.js";
+import { autoUpdate, dlUpdate, installerFor, latestDlVersion, permissionFailure, versionLine, type DlUpdateDeps } from "./laptop/self-update.js";
 import { packageRoot, updateCommand } from "./install-method.js";
 import { PAIRED_NAME } from "./local/layout.js";
 import { provider as providerCommand } from "./laptop/provider.js";
@@ -623,7 +623,7 @@ export async function main(
   const [command] = parsed.positionals;
   const { values } = parsed;
   if (values.version) {
-    io.out(`${packageVersion()}\n`);
+    io.out(`${versionLine({ installed: packageVersion(), ...(options.terminal === undefined ? {} : { terminal: options.terminal }) })}\n`);
     return 0;
   }
   if (values.help || command === "help") {
