@@ -5227,7 +5227,8 @@ export class DirectoryObject extends DurableObject {
       if (input.action !== "blocked" && internalAmong(sql, [input.githubId]).length > 0) return [];
       if (input.action !== "blocked" && !this.#markAlert(`use-high:${input.githubId}:${day}`, input.now)) return [];
       const login = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", input.githubId).toArray()[0]?.login ?? String(input.githubId);
-      return [moderationAlert({ login, githubId: input.githubId, ...input.answer, action: input.action, mode: input.mode, label: input.label, blockUrl: input.blockUrl })];
+      const alert = moderationAlert({ login, githubId: input.githubId, ...input.answer, action: input.action, mode: input.mode, label: input.label, blockUrl: input.blockUrl });
+      return alert ? [alert] : [];
     });
   }
 

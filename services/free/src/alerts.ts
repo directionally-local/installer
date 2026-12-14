@@ -200,7 +200,9 @@ export function flaggedUseAlert(input: { login: string; githubId: number; use: s
  * the reviewer's reason (its own words, quoted spans cut out; never the person's words), the label
  * that started it (the stored 60-character description), and how to undo or do the block.
  * An auto-block is always sent; a "watch" (or a block verdict that didn't block) at most once per
- * person per UTC day. A "pass" sends nothing (the daily digest counts it).
+ * person per UTC day. A "pass" sends nothing (the daily digest counts it), and neither does an
+ * "already_blocked" action: the person was blocked before this review, so a second email would
+ * read as an unblock (ENG-628).
  */
 export function moderationAlert(input: {
   login: string;
@@ -212,15 +214,17 @@ export function moderationAlert(input: {
   mode: string;
   label: { use: string; category: string; model: string };
   blockUrl: string;
-}): Alert {
+}): Alert | null {
   const confidence = input.confidence.toFixed(2);
+  // ENG-628: no second email for an account that was already blocked; the decision is stored and
+  // counted in the digest.
+  if (input.action === "already_blocked") return null;
   const blocked = input.action === "blocked";
   // The first line answers "was this person blocked?" in plain words; the details follow.
   const notBlocked: Record<string, string> = {
     shadow: "Not blocked: moderation is in shadow mode (decides, never blocks).",
     allowlisted: "Not blocked: this person is on the moderation allowlist.",
     admin: "Not blocked: this person is an admin.",
-    already_blocked: "Already blocked before this review.",
     none:
       input.verdict === "block"
         ? `Not blocked. The reviewer recommends blocking, but its confidence (${confidence}) is below the auto-block line (moderationBlockConfidence). Your call.`
