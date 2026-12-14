@@ -6,12 +6,14 @@ import { FREE_MODELS, modelById, onUpstream } from "../src/models.js";
 import { cacheKeyOf, openRelayRequest, takesPromptCacheKey } from "../src/providers.js";
 import {
   clampedMaxTokens,
+  consistentStrict,
   OPENRELAY_MAX_OUTPUT_TOKENS,
   openRelayRetryAfterSeconds,
   restoreToolNamesInCompletion,
   restoreToolNamesInStream,
   safeToolNames,
   strictComplete,
+  stripRegexKeys,
 } from "../src/openrelay-shape.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -133,18 +135,229 @@ describe("Open Relay DeepSeek: strict tools", () => {
     assert.equal((body.tools[0]!.function as Record<string, unknown>).strict, true);
   });
 
-  it("keeps strict on a strict-complete schema, and keeps strict: false", () => {
+  it("sends strict: true on every tool when every schema is strict-complete, and no strict when one is not", () => {
     const complete = { type: "object", properties: { tz: { type: "string" }, opts: { type: "object", properties: { a: { type: "integer" } }, required: ["a"], additionalProperties: false } }, required: ["tz", "opts"], additionalProperties: false };
     assert.ok(strictComplete(complete));
-    const body = { messages: OK, tools: [tool("ok", { strict: true, parameters: complete }), tool("noop", { strict: false })] };
-    assert.equal(shape(deepseek, body).payload.tools, body.tools);
+    const all = { messages: OK, tools: [tool("ok", { strict: true, parameters: complete }), tool("noop", { strict: false, parameters: complete })] };
+    const allFns = (shape(deepseek, all).payload.tools as Array<{ function: Record<string, unknown> }>).map((entry) => entry.function);
+    assert.deepEqual(allFns.map((fn) => fn.strict), [true, true]);
+    const mixed = { messages: OK, tools: [tool("ok", { strict: true, parameters: complete }), tool("noop", { strict: false })] };
+    const mixedFns = (shape(deepseek, mixed).payload.tools as Array<{ function: Record<string, unknown> }>).map((entry) => entry.function);
+    assert.deepEqual(mixedFns.map((fn) => "strict" in fn), [false, false]);
     assert.ok(!strictComplete({ ...complete, properties: { ...complete.properties, opts: { type: "object", properties: { a: { type: "integer" } }, required: [] , additionalProperties: false } } }));
     assert.ok(!strictComplete({ type: "array", items: { type: "object", properties: { a: {} } } }));
+  });
+
+  it("sends strict: true on both tools when one had strict: true and the other had none, all schemas complete", () => {
+    const complete = { type: "object", properties: { tz: { type: "string" } }, required: ["tz"], additionalProperties: false };
+    const body = { messages: OK, tools: [tool("a", { strict: true, parameters: complete }), tool("b", { parameters: complete })] };
+    const before = JSON.stringify(body);
+    const { payload } = shape(deepseek, body);
+    const fns = (payload.tools as Array<{ function: Record<string, unknown> }>).map((entry) => entry.function);
+    assert.deepEqual(fns.map((fn) => fn.strict), [true, true]);
+    assert.equal(JSON.stringify(body), before);
+    // A tool with no parameters, or an optional property, makes the whole request non-strict.
+    const noParameters = { messages: OK, tools: [tool("a", { parameters: complete }), { type: "function", function: { name: "b" } }] };
+    const noParametersFns = (shape(deepseek, noParameters).payload.tools as Array<{ function: Record<string, unknown> }>).map((entry) => entry.function);
+    assert.deepEqual(noParametersFns.map((fn) => "strict" in fn), [false, false]);
+    const optional = { messages: OK, tools: [tool("a", { parameters: complete }), tool("b", { parameters: { type: "object", properties: { tz: { type: "string" } }, required: [], additionalProperties: false } })] };
+    const optionalFns = (shape(deepseek, optional).payload.tools as Array<{ function: Record<string, unknown> }>).map((entry) => entry.function);
+    assert.deepEqual(optionalFns.map((fn) => "strict" in fn), [false, false]);
+  });
+
+  it("sends no strict at all when one schema is incomplete, and never mutates the client's body", () => {
+    const complete = { type: "object", properties: { tz: { type: "string" } }, required: ["tz"], additionalProperties: false };
+    const body = { messages: OK, tools: [tool("a", { strict: true, parameters: complete }), tool("b", { strict: true, parameters: TOOL.function.parameters })] };
+    const before = JSON.stringify(body);
+    const { payload } = shape(deepseek, body);
+    const fns = (payload.tools as Array<{ function: Record<string, unknown> }>).map((entry) => entry.function);
+    assert.deepEqual(fns.map((fn) => "strict" in fn), [false, false]);
+    assert.equal(JSON.stringify(body), before);
+    assert.equal((body.tools[0]!.function as Record<string, unknown>).strict, true);
+    assert.equal((body.tools[1]!.function as Record<string, unknown>).strict, true);
+  });
+
+  it("consistentStrict leaves an empty or absent tools array alone", () => {
+    const empty = { messages: OK, tools: [] };
+    assert.equal(consistentStrict(empty), empty);
+    const none = { messages: OK };
+    assert.equal(consistentStrict(none), none);
   });
 
   it("leaves strict on Kimi (it takes it)", () => {
     const body = { messages: [U], tools: [{ type: "function", function: { ...TOOL.function, strict: true } }] };
     assert.equal(shape(kimi, body).payload.tools, body.tools);
+  });
+});
+
+describe("Open Relay: regex keywords in schemas", () => {
+  it("strips pattern and patternProperties from a tool schema at every depth, and leaves the rest", () => {
+    const parameters = {
+      type: "object",
+      properties: {
+        id: { type: "string", pattern: "^[a-z]+-(?=x)" },
+        nested: { type: "object", properties: { a: { type: "string" } }, patternProperties: { "^x": { type: "string" } } },
+        list: { type: "array", items: { type: "string", pattern: "^a" } },
+      },
+      required: ["id", "nested", "list"],
+      additionalProperties: false,
+      $defs: { thing: { type: "object", properties: { b: { type: "string", pattern: "^b" } } } },
+    };
+    const body = { messages: OK, tools: [{ type: "function", function: { name: "artifact", parameters } }] };
+    const before = JSON.parse(JSON.stringify(body));
+    const { payload } = shape(deepseek, body);
+    assert.deepEqual(body, before);
+    const sent = JSON.stringify(payload);
+    assert.ok(!sent.includes("\"pattern\""));
+    assert.ok(!sent.includes("patternProperties"));
+    const fn = (payload.tools as Array<{ function: { parameters: Record<string, any> } }>)[0]!.function;
+    assert.deepEqual(fn.parameters.properties.id, { type: "string" });
+    assert.deepEqual(fn.parameters.properties.nested, { type: "object", properties: { a: { type: "string" } } });
+    assert.deepEqual(fn.parameters.properties.list, { type: "array", items: { type: "string" } });
+    assert.deepEqual(fn.parameters.$defs, { thing: { type: "object", properties: { b: { type: "string" } } } });
+    assert.deepEqual(fn.parameters.required, ["id", "nested", "list"]);
+    assert.equal(fn.parameters.additionalProperties, false);
+  });
+
+  it("strips pattern from response_format's json_schema, nested schema included", () => {
+    const body = {
+      messages: OK,
+      response_format: { type: "json_schema", json_schema: { name: "x", schema: { type: "object", properties: { id: { type: "string", pattern: "^a" } } } } },
+    };
+    const before = JSON.parse(JSON.stringify(body));
+    const { payload } = shape(deepseek, body);
+    assert.deepEqual(body, before);
+    const format = payload.response_format as { type: string; json_schema: { name: string; schema: Record<string, any> } };
+    assert.equal(format.type, "json_schema");
+    assert.equal(format.json_schema.name, "x");
+    assert.deepEqual(format.json_schema.schema, { type: "object", properties: { id: { type: "string" } } });
+  });
+
+  it("strips pattern from a json_schema that is itself the schema, with no wrapper", () => {
+    const body = {
+      messages: OK,
+      response_format: { type: "json_schema", json_schema: { type: "object", properties: { id: { type: "string", pattern: "^a" } } } },
+    };
+    const before = JSON.parse(JSON.stringify(body));
+    const { payload } = shape(deepseek, body);
+    assert.deepEqual(body, before);
+    const format = payload.response_format as { json_schema: Record<string, any> };
+    assert.deepEqual(format.json_schema, { type: "object", properties: { id: { type: "string" } } });
+  });
+
+  it("keeps tool arguments named pattern and patternProperties, shaping only their schemas", () => {
+    // Claude Code's Grep tool has a `pattern` argument: it is a property name, not a keyword.
+    const parameters = {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "Regex to search for" },
+        patternProperties: { type: "object", properties: { x: { type: "string", pattern: "^x" } } },
+      },
+      required: ["pattern", "patternProperties"],
+      additionalProperties: false,
+    };
+    const body = { messages: OK, tools: [{ type: "function", function: { name: "grep", parameters } }] };
+    const before = JSON.parse(JSON.stringify(body));
+    const { payload } = shape(deepseek, body);
+    assert.deepEqual(body, before);
+    const fn = (payload.tools as Array<{ function: { parameters: Record<string, any> } }>)[0]!.function;
+    assert.deepEqual(fn.parameters.properties.pattern, { type: "string", description: "Regex to search for" });
+    assert.deepEqual(fn.parameters.properties.patternProperties, { type: "object", properties: { x: { type: "string" } } });
+    assert.deepEqual(fn.parameters.required, ["pattern", "patternProperties"]);
+  });
+
+  it("keeps definitions and dependencies named pattern, stripping the keyword inside them", () => {
+    const result = stripRegexKeys({
+      type: "object",
+      properties: { thing: { $ref: "#/$defs/pattern" } },
+      $defs: { pattern: { type: "object", properties: { x: { type: "string", pattern: "^x" } } } },
+      dependentSchemas: { pattern: { type: "object", properties: { y: { type: "string", pattern: "^y" } } } },
+      dependencies: { patternProperties: { type: "object", properties: { z: { type: "string", pattern: "^z" } } } },
+    });
+    assert.equal(result.pattern, 3);
+    assert.equal(result.patternProperties, 0);
+    const value = result.value as Record<string, any>;
+    assert.deepEqual(value.$defs, { pattern: { type: "object", properties: { x: { type: "string" } } } });
+    assert.deepEqual(value.dependentSchemas, { pattern: { type: "object", properties: { y: { type: "string" } } } });
+    assert.deepEqual(value.dependencies, { patternProperties: { type: "object", properties: { z: { type: "string" } } } });
+    assert.deepEqual(value.properties.thing, { $ref: "#/$defs/pattern" });
+  });
+
+  it("leaves data values alone: default, examples, enum and const may hold a pattern key", () => {
+    const result = stripRegexKeys({
+      type: "object",
+      properties: { id: { type: "string", pattern: "^a" } },
+      default: { pattern: "^keep", other: 1 },
+      examples: [{ pattern: "keep" }],
+      enum: [{ pattern: "keep" }],
+      const: { pattern: "keep" },
+    });
+    assert.equal(result.pattern, 1);
+    const value = result.value as Record<string, any>;
+    assert.deepEqual(value.properties.id, { type: "string" });
+    assert.deepEqual(value.default, { pattern: "^keep", other: 1 });
+    assert.deepEqual(value.examples, [{ pattern: "keep" }]);
+    assert.deepEqual(value.enum, [{ pattern: "keep" }]);
+    assert.deepEqual(value.const, { pattern: "keep" });
+  });
+
+  it("stripRegexKeys counts removals and reuses untouched references", () => {
+    const untouched = { type: "string" };
+    const result = stripRegexKeys({ type: "object", properties: { a: untouched, b: { pattern: "^x", c: 1 }, d: { patternProperties: { "^y": {} } } } });
+    assert.equal(result.pattern, 1);
+    assert.equal(result.patternProperties, 1);
+    const properties = (result.value as Record<string, any>).properties;
+    assert.equal(properties.a, untouched);
+    assert.deepEqual(properties.b, { c: 1 });
+    assert.deepEqual(properties.d, {});
+    const same = { type: "object", properties: { a: { type: "string" } } };
+    assert.equal(stripRegexKeys(same).value, same);
+    assert.equal((stripRegexKeys([same]).value as unknown[])[0], same);
+  });
+});
+
+describe("Open Relay: empty assistant messages", () => {
+  it("drops assistant messages with no content and no calls, and keeps every other message in order", () => {
+    const messages = [
+      { role: "system", content: "sys" },
+      { role: "assistant", content: "" },
+      { role: "user", content: "hi" },
+      { role: "assistant", content: null },
+      { role: "assistant", content: "   " },
+      { role: "assistant", content: "hi" },
+      { role: "assistant", content: null, tool_calls: [{ id: "c", type: "function", function: { name: "get_time", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "c", content: "" },
+      { role: "assistant", content: [] },
+      { role: "assistant", content: null, function_call: { name: "get_time", arguments: "{}" } },
+      { role: "user", content: "" },
+    ];
+    const body = { messages, tools: [TOOL] };
+    const before = JSON.stringify(body);
+    const { payload } = shape(deepseek, body);
+    assert.equal(JSON.stringify(body), before);
+    assert.deepEqual(payload.messages, [messages[0], messages[2], messages[5], messages[6], messages[7], messages[9], messages[10]]);
+  });
+
+  it("leaves messages alone when every message would be dropped", () => {
+    const messages = [{ role: "assistant", content: "" }, { role: "assistant", content: null }];
+    const body = { messages };
+    assert.equal(shape(deepseek, body).payload.messages, body.messages);
+  });
+
+  it("logs one counts-only line when it removed something, and nothing otherwise", () => {
+    const lines: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => {
+      lines.push(args.join(" "));
+    };
+    try {
+      shape(deepseek, { messages: OK, tools: [{ type: "function", function: { name: "a", parameters: { type: "object", properties: { id: { type: "string", pattern: "^a" } } } } }] });
+      shape(deepseek, { messages: [{ role: "assistant", content: "" }, U] });
+      shape(deepseek, { messages: OK });
+    } finally {
+      console.log = original;
+    }
+    assert.deepEqual(lines, ["openrelay-shape: pattern=1 patternProperties=0 emptyAssistant=0", "openrelay-shape: pattern=0 patternProperties=0 emptyAssistant=1"]);
   });
 });
 

@@ -9,8 +9,15 @@
  *   collision) everywhere the request names a tool (tools, tool_choice, the history's tool calls
  *   and tool results), and renamed back in the answer (a completion's tool calls, a stream's
  *   tool call deltas), so the client only ever sees its own names.
- * - DeepSeek refuses `strict: true` on a schema that isn't strict-complete (every property
- *   required and `additionalProperties: false`, all the way down): `strict` is dropped there.
+ * - DeepSeek refuses a request whose tools mix `strict` settings, and refuses `strict: true` on a
+ *   schema that isn't strict-complete (every property required and `additionalProperties: false`,
+ *   all the way down). So one setting is chosen for the whole request: `strict: true` on every tool
+ *   when every schema is strict-complete, and no `strict` key at all otherwise.
+ * - It refuses the `pattern` and `patternProperties` keywords in a tool schema or
+ *   `response_format`'s JSON schema: those keywords are stripped (and counted) before the request
+ *   goes, at schema positions only, so a property or definition named `pattern` and data values
+ *   (`default`, `examples`, `enum`, ...) stay as they came.
+ * - It refuses an assistant message with no content and no tool calls: those are dropped.
  * - `max_tokens` fits the model's window: prompt and output share it (DeepSeek 393,216 tokens,
  *   Kimi 262,144), and a `max_tokens` far past it gets DeepSeek's opaque 400 rather than
  *   `context_length_exceeded`. Never 0 (Kimi refuses it). Kimi also refuses `top_logprobs`,
@@ -169,17 +176,167 @@ export function strictComplete(schema: unknown): boolean {
   return children.every(strictComplete);
 }
 
-/** `payload` without `strict: true` on tools whose schema isn't strict-complete. */
-function looseStrictDropped(payload: Json): Json {
-  if (!Array.isArray(payload.tools)) return payload;
+/**
+ * `payload` with one `strict` setting across its tools: `strict: true` on every tool when every
+ * schema is strict-complete, and no `strict` key on any tool otherwise. A tool with no
+ * `parameters`, a non-object entry or an incomplete schema makes the whole request non-strict.
+ * The same payload when there is nothing to change; the input is never mutated.
+ */
+export function consistentStrict(payload: Json): Json {
+  if (!Array.isArray(payload.tools) || payload.tools.length === 0) return payload;
+  const strictAll = payload.tools.every(
+    (tool) => isObject(tool) && isObject(tool.function) && tool.function.parameters !== undefined && strictComplete(tool.function.parameters),
+  );
   let changed = false;
   const tools = payload.tools.map((tool) => {
-    if (!isObject(tool) || !isObject(tool.function) || tool.function.strict !== true || strictComplete(tool.function.parameters)) return tool;
+    if (!isObject(tool) || !isObject(tool.function)) return tool;
+    const fn = tool.function;
+    if (strictAll) {
+      if (fn.strict === true) return tool;
+      changed = true;
+      return { ...tool, function: { ...fn, strict: true } };
+    }
+    if (!("strict" in fn)) return tool;
     changed = true;
-    const { strict: _strict, ...fn } = tool.function;
-    return { ...tool, function: fn };
+    const { strict: _strict, ...rest } = fn;
+    return { ...tool, function: rest };
   });
   return changed ? { ...payload, tools } : payload;
+}
+
+/** A value walked as a schema, and how many `pattern` and `patternProperties` keywords went. */
+interface Stripped {
+  value: unknown;
+  pattern: number;
+  patternProperties: number;
+}
+
+/** Schema keys whose value is a map of names to schemas: the map's keys are names, never keywords. */
+const SCHEMA_MAP_KEYS = new Set(["properties", "$defs", "definitions", "dependentSchemas", "dependencies"]);
+/** Schema keys whose value is a single schema. */
+const SCHEMA_VALUE_KEYS = new Set([
+  "additionalProperties",
+  "additionalItems",
+  "not",
+  "if",
+  "then",
+  "else",
+  "contains",
+  "propertyNames",
+  "unevaluatedProperties",
+  "unevaluatedItems",
+  "contentSchema",
+]);
+/** Schema keys whose value is an array of schemas. */
+const SCHEMA_ARRAY_KEYS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
+
+/** `schemas` walked as an array of schemas, copying only what changes. */
+function stripSchemaArray(schemas: unknown[]): Stripped {
+  let pattern = 0;
+  let patternProperties = 0;
+  let changed = false;
+  const out = schemas.map((schema) => {
+    const stripped = stripSchema(schema);
+    pattern += stripped.pattern;
+    patternProperties += stripped.patternProperties;
+    if (stripped.value !== schema) changed = true;
+    return stripped.value;
+  });
+  return { value: changed ? out : schemas, pattern, patternProperties };
+}
+
+/** `map` (names to schemas) with each value walked as a schema; its keys are names and stay. */
+function stripSchemaMap(map: unknown): Stripped {
+  if (!isObject(map)) return { value: map, pattern: 0, patternProperties: 0 };
+  let pattern = 0;
+  let patternProperties = 0;
+  let changed = false;
+  const out: Json = {};
+  for (const [name, schema] of Object.entries(map)) {
+    const stripped = stripSchema(schema);
+    pattern += stripped.pattern;
+    patternProperties += stripped.patternProperties;
+    if (stripped.value !== schema) changed = true;
+    out[name] = stripped.value;
+  }
+  return { value: changed ? out : map, pattern, patternProperties };
+}
+
+/**
+ * `schema` without its `pattern` and `patternProperties` keywords, and how many of each went.
+ * Only schema positions are walked: a property, definition or dependency named `pattern` is a
+ * name and stays, and data (`default`, `examples`, `enum`, `const`, ...) is left as it came.
+ * Copy-on-write: a value with nothing removed under it is returned as it came, and a dropped
+ * keyword's value is not walked.
+ */
+function stripSchema(schema: unknown): Stripped {
+  if (Array.isArray(schema)) return stripSchemaArray(schema);
+  if (!isObject(schema)) return { value: schema, pattern: 0, patternProperties: 0 };
+  let pattern = 0;
+  let patternProperties = 0;
+  let changed = false;
+  const out: Json = {};
+  for (const [key, item] of Object.entries(schema)) {
+    if (key === "pattern") {
+      pattern++;
+      changed = true;
+      continue;
+    }
+    if (key === "patternProperties") {
+      patternProperties++;
+      changed = true;
+      continue;
+    }
+    let stripped: Stripped | undefined;
+    if (SCHEMA_MAP_KEYS.has(key)) stripped = stripSchemaMap(item);
+    else if (SCHEMA_ARRAY_KEYS.has(key)) stripped = Array.isArray(item) ? stripSchemaArray(item) : undefined;
+    else if (key === "items") stripped = Array.isArray(item) ? stripSchemaArray(item) : isObject(item) ? stripSchema(item) : undefined;
+    else if (SCHEMA_VALUE_KEYS.has(key)) stripped = stripSchema(item);
+    if (stripped === undefined) {
+      out[key] = item;
+      continue;
+    }
+    pattern += stripped.pattern;
+    patternProperties += stripped.patternProperties;
+    if (stripped.value !== item) changed = true;
+    out[key] = stripped.value;
+  }
+  return { value: changed ? out : schema, pattern, patternProperties };
+}
+
+/**
+ * `value` walked as a schema: its `pattern` and `patternProperties` keywords dropped, and how
+ * many of each were removed. Names that happen to be `pattern` or `patternProperties` (a
+ * property, a definition, a dependency) and data values are left alone.
+ */
+export function stripRegexKeys(value: unknown): { value: unknown; pattern: number; patternProperties: number } {
+  return stripSchema(value);
+}
+
+/** Whether a message's `content` says nothing: absent, null, blank, or an empty array. */
+function emptyContent(content: unknown): boolean {
+  if (content === undefined || content === null) return true;
+  if (typeof content === "string") return content.trim() === "";
+  if (Array.isArray(content)) return content.length === 0;
+  return false;
+}
+
+/** Whether a message carries tool calls (or the older `function_call`). */
+function hasCalls(message: Json): boolean {
+  return (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) || isObject(message.function_call);
+}
+
+/**
+ * `payload` without assistant messages that say nothing and call nothing, and how many were
+ * dropped. Every other message stays, in order; when every message would go, none is dropped.
+ */
+function dropEmptyAssistant(payload: Json): { payload: Json; dropped: number } {
+  if (!Array.isArray(payload.messages)) return { payload, dropped: 0 };
+  const messages = payload.messages;
+  const kept = messages.filter((message) => !(isObject(message) && message.role === "assistant" && emptyContent(message.content) && !hasCalls(message)));
+  const dropped = messages.length - kept.length;
+  if (dropped === 0 || kept.length === 0) return { payload, dropped: 0 };
+  return { payload: { ...payload, messages: kept }, dropped };
 }
 
 /** An Open Relay request shaped to its rules, and the tool names to give back to the client (upstream → client). */
@@ -202,7 +359,42 @@ export function shapeOpenRelayRequest(payload: Json, rules: OpenRelayRules): Sha
       toolNames = new Map([...renamed].map(([client, upstream]) => [upstream, client]));
     }
   }
-  if (rules.strictNeedsCompleteSchema) shaped = looseStrictDropped(shaped);
+  if (rules.strictNeedsCompleteSchema) shaped = consistentStrict(shaped);
+  let pattern = 0;
+  let patternProperties = 0;
+  if (Array.isArray(shaped.tools)) {
+    let changed = false;
+    const tools = shaped.tools.map((tool) => {
+      if (!isObject(tool) || !isObject(tool.function) || tool.function.parameters === undefined) return tool;
+      const stripped = stripRegexKeys(tool.function.parameters);
+      pattern += stripped.pattern;
+      patternProperties += stripped.patternProperties;
+      if (stripped.value === tool.function.parameters) return tool;
+      changed = true;
+      return { ...tool, function: { ...tool.function, parameters: stripped.value } };
+    });
+    if (changed) shaped = { ...shaped, tools };
+  }
+  if (isObject(shaped.response_format) && isObject(shaped.response_format.json_schema)) {
+    const jsonSchema = shaped.response_format.json_schema;
+    // OpenAI's wrapper is `{ name, description?, schema, strict? }`, not a schema itself; a
+    // `json_schema` with no `schema` but schema-shaped keys is walked as the schema it is.
+    const target =
+      jsonSchema.schema !== undefined
+        ? jsonSchema.schema
+        : "type" in jsonSchema || "properties" in jsonSchema || "items" in jsonSchema
+          ? jsonSchema
+          : undefined;
+    if (target !== undefined) {
+      const stripped = stripRegexKeys(target);
+      pattern += stripped.pattern;
+      patternProperties += stripped.patternProperties;
+      if (stripped.value !== target) {
+        const next = target === jsonSchema ? stripped.value : { ...jsonSchema, schema: stripped.value };
+        shaped = { ...shaped, response_format: { ...shaped.response_format, json_schema: next } };
+      }
+    }
+  }
   if (rules.toolsNeedEffort && Array.isArray(shaped.tools) && shaped.tools.length > 0) {
     const effort = shaped.reasoning_effort;
     if (effort === undefined || effort === null || effort === "medium") shaped = { ...shaped, reasoning_effort: TOOLS_EFFORT };
@@ -216,6 +408,11 @@ export function shapeOpenRelayRequest(payload: Json, rules: OpenRelayRules): Sha
       const { [field]: _dropped, ...rest } = shaped;
       shaped = rest;
     }
+  }
+  const emptied = dropEmptyAssistant(shaped);
+  shaped = emptied.payload;
+  if (pattern > 0 || patternProperties > 0 || emptied.dropped > 0) {
+    console.log(`openrelay-shape: pattern=${pattern} patternProperties=${patternProperties} emptyAssistant=${emptied.dropped}`);
   }
   return toolNames ? { payload: shaped, toolNames } : { payload: shaped };
 }
