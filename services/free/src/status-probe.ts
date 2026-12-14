@@ -122,10 +122,11 @@ export function providerServing(config: FreeConfig, provider: string, model: Fre
 /**
  * Every upstream we are actively serving `model` on this minute, in routing order, as a standard
  * person gets it (app.ts routeServing, without the person- or spend-gated `primaryUpstream`
- * override). A registry model is served by its own provider only. Otherwise: the usual provider
- * (its own, Luminal's credit, or OpenRouter when Luminal has no key), then the firstChoice
- * upstreams that serve everyone (`firstChoicePercent > 0`), then the backups app.ts would retry on.
- * The gated Fireworks pilot is left out: only Fast plans and its allowlist reach it.
+ * override). A registry model is served by its own provider, then its backups (ENG-604). Otherwise:
+ * the usual provider (its own, Luminal's credit, or OpenRouter when Luminal has no key), then the
+ * firstChoice upstreams that serve everyone (`firstChoicePercent > 0`), then the backups app.ts
+ * would retry on. The gated Fireworks first-choice pilot is left out: only Fast plans and its
+ * allowlist reach it there; as a backup it is a route everyone gets.
  */
 export function servingProviders(config: FreeConfig, model: FreeModel, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = [], recentlyOk: readonly { upstream: string; model: string }[] = []): string[] {
   // ENG-385: only this model's own successes exempt an upstream from the canary cap.
@@ -143,7 +144,13 @@ export function servingProviders(config: FreeConfig, model: FreeModel, spend: Pr
   // list (that list is the standard split): the pilot itself, a key and on.
   const pilot = PROVIDERS.find((entry) => entry.fastTier === true);
   if (pilot && model.provider === pilot.id) return providerKey(config, pilot.id) !== undefined && providerSettings(config, pilot.id).status === "on" ? [pilot.id] : [];
-  if (isRegistryProvider(model.provider)) return ready(model.provider) ? [model.provider] : [];
+  if (isRegistryProvider(model.provider)) {
+    // ENG-604: a backup upstream is a route people get too (Hy4 Flash's Fireworks), so the page
+    // probes it: with DeepInfra paused, Hy4 is served by Fireworks, not dark.
+    const own = ready(model.provider) ? [model.provider] : [];
+    const backups = (model.backups ?? []).map((upstream) => upstream.provider as string).filter((provider) => ready(provider));
+    return [...new Set([...own, ...backups])];
+  }
   const usual = usualServing(config, model, spend);
   // The firstChoice upstreams with a share (`firstChoicePercent > 0`) that can serve, less the
   // gated pilot (Fireworks: Fast plans and its allowlist only, never a person's standard route).
@@ -158,7 +165,9 @@ export function servingProviders(config: FreeConfig, model: FreeModel, spend: Pr
   // What everyone gets first: a firstChoice upstream at 100%, else the usual provider. Then every
   // other serving upstream (the mix the split sends people to), and the backups app.ts retries on.
   const first = [...serving.filter((entry) => entry.share >= 100).map((entry) => entry.provider), ...(usual !== undefined && ready(usual) ? [usual] : []), ...serving.map((entry) => entry.provider)];
-  const backups = (model.backups ?? []).map((upstream) => upstream.provider as string).filter((provider) => provider !== "fireworks" && ready(provider));
+  // A backup is a route everyone gets (Hy4's Fireworks, ENG-604), unlike the first-choice pilot
+  // above: no allowlist gates it, so it is probed.
+  const backups = (model.backups ?? []).map((upstream) => upstream.provider as string).filter((provider) => ready(provider));
   return [...new Set([...first, ...backups])];
 }
 
