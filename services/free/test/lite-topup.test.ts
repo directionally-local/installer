@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, type Service } from "./harness.js";
-import { DL, githubRoundTrip, PAGE_STATE } from "./paid-fixtures.js";
+import { DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, WEBHOOK_SECRET, webhook } from "./paid-fixtures.js";
 import { countedLimit } from "../src/plans.js";
 import { checkoutParams, signatureHeader } from "../src/stripe.js";
 import { LITE_TOPUP_PACK, packMetadata, packSellsTo, TOPUP_PACK_DEFAULTS } from "../src/topup-pack.js";
@@ -16,7 +16,7 @@ import { weekStart } from "../src/week.js";
  */
 
 const DAY = 86_400_000;
-const SECRET = "whsec_test_lite_pack_0123456789";
+const SECRET = WEBHOOK_SECRET;
 const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", FIREWORKS_API_KEY: "fw_test" };
 const BILLING = { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: SECRET };
 const LITE = LITE_TOPUP_PACK;
@@ -202,5 +202,50 @@ describe("ENG-454 slice 2: the pack's Stripe line", () => {
     assert.equal(params.metadata.pack, "ds-50m");
     assert.equal(params.metadata.pack_real_tokens, "50000000");
     assert.equal(params.metadata.pack_days, "90");
+  });
+});
+
+describe("ENG-454: a Lite card trial holds no GPT-6 launch bonus", () => {
+  /** The first real charge after a card trial: the plan starts (trial-web.ts finishCardTrial). */
+  async function convert(service: Service, stripe: FakeStripe, sessionId: string, email: string): Promise<number> {
+    const session = stripe.startTrial(sessionId, email);
+    const claimedSession = await emailSignIn(service, email, sessionId);
+    const account = Number(JSON.parse(Buffer.from(claimedSession.token.split(".")[1]!, "base64url").toString()).sub);
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    await webhook(service, "checkout.session.completed", stripe.sessionObject(session, false));
+    // Day 30: Stripe charges the first month and the subscription goes active.
+    service.clock.now += 30 * 86_400_000;
+    subscription.status = "active";
+    subscription.trial_end = null;
+    const amount = subscription.price === PRICES.lite ? 300 : 700;
+    await webhook(service, "invoice.paid", {
+      id: `in_${session.subscription}_real`,
+      customer: subscription.customer,
+      billing_reason: "subscription_cycle",
+      amount_paid: amount,
+      total: amount,
+      subscription: subscription.id,
+      lines: { data: [{ price: { id: subscription.price }, period: { end: Math.floor(service.clock.now / 1000) + 30 * 86_400 } }] },
+    });
+    await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription));
+    await service.settle();
+    return account;
+  }
+
+  it("grants the bonus on a converted Starter trial and never on a converted Lite one", async () => {
+    for (const [plan, granted] of [["lite", false], ["starter", true]] as const) {
+      const service = await createService({ ...PAID_VARS, ...KEYS, ...BILLING, PAID_PLANS: "true", GPT6_BONUS: "true", GPT6_PRESEND_GUARD: "enforce" }, { userEmail: true });
+      const stripe = new FakeStripe(service);
+      const started = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL });
+      assert.equal(started.status, 200, await started.clone().text());
+      const { sessionId, trial } = (await started.json()) as { sessionId: string; trial: boolean };
+      assert.equal(trial, true, `${plan} offers the card trial`);
+      const account = await convert(service, stripe, sessionId, `trial-${plan}@example.com`);
+      const bonus = await service.directory().gpt6BonusStatus(account, { weeklyUsd: 2, runRateUsdPerWeek: 0, remainingCreditUsd: 5000, now: service.clock.now, endsAt: Date.UTC(2027, 0, 31) });
+      assert.equal(bonus.granted, granted, plan);
+      // The conversion email follows the grant: a Lite trial says nothing about a bonus.
+      const text = service.calls.userEmail.map((message) => String(message.text ?? "")).join("\n");
+      assert.equal(/launch bonus/i.test(text), granted, `${plan} email`);
+    }
   });
 });

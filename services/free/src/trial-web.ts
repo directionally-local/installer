@@ -18,7 +18,7 @@ import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, PUBLIC_E
 import { apiError } from "./errors.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { PLANS, isPlanId, planBudgetLines, type PlanId } from "./plan-prices.js";
-import { approxTokens, type PlanSettingsConfig } from "./plans.js";
+import { approxTokens, isLitePlan, type PlanSettingsConfig } from "./plans.js";
 import { attachCoupon, cancelsAtPeriodEnd, endTrialNow, invoiceDiscountPercent, isCouponRefusal, periodEnd, planState, promoEligible, StripeError, subscriptionTrial } from "./stripe.js";
 import {
   countedText,
@@ -164,8 +164,10 @@ export async function finishCardTrial(c: Ctx, accountNumber: number, input: { su
   if (!ended) return false;
   await directory(c).endTrial({ ...(trial.subscriptionId ? { subscriptionId: trial.subscriptionId } : { account: accountNumber }), kind: "card", reason, at: c.now() });
   const { config } = await runtime(c);
-  const granted = await grantLaunchBonus(c, accountNumber).catch(() => false);
   const plan = isPlanId(trial.plan) ? trial.plan : ((await person.billing()).tier ?? "starter");
+  // ENG-454: Lite never holds the GPT-6 launch bonus — a $3 plan can't carry ~$8.67/mo of OpenAI
+  // — so a Lite card trial that converts grants nothing and its email says nothing about it.
+  const granted = isLitePlan(plan) ? false : await grantLaunchBonus(c, accountNumber).catch(() => false);
   const task = userEmail(c, config, "trial_converted", accountNumber, trial.subscriptionId ?? String(trial.startedAt), {
     trial: {
       plan: PLANS[plan].name,
