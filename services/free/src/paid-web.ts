@@ -1293,6 +1293,29 @@ export async function accountView(c: Ctx, accountNumber: number) {
     earliest === undefined || extraLeft <= 0
       ? null
       : { realTokensLeft: Math.round(extraLeft / countedFactor(gate.config.cachedTokenWeight)), expiresAt: new Date(earliest.expiresAt).toISOString() };
+  // ENG-121: what each bonus still holds, one row each, so the /usage page can list them. The kinds
+  // by id prefix; every other row (a legacy bare id, a dollar top-up) is not a bonus and is skipped.
+  const bonusKinds = [
+    ["grant:", "grant", "Grant from dl.new"],
+    ["pack:", "pack", "Top-up pack"],
+    ["claim:", "bonus", "Bonus from dl.new"],
+    ["ref-welcome-", "referral_welcome", "Referral welcome bonus"],
+    ["ref-", "referral", "Referral reward"],
+  ] as const;
+  const bonuses = grants.flatMap((row) => {
+    const kind = row.left > 0 ? bonusKinds.find(([prefix]) => row.id.startsWith(prefix)) : undefined;
+    return kind === undefined
+      ? []
+      : [
+          {
+            kind: kind[1],
+            label: kind[2],
+            realTokensLeft: Math.round(row.left / countedFactor(gate.config.cachedTokenWeight)),
+            expiresAt: new Date(row.expiresAt).toISOString(),
+            model: row.model ?? null,
+          },
+        ];
+  });
   return {
     accountId: accountIdOf(accountNumber),
     email: stored?.email ?? null,
@@ -1320,6 +1343,10 @@ export async function accountView(c: Ctx, accountNumber: number) {
     // The extra tokens still spendable past the week (admin grants and DeepSeek packs), in real
     // tokens, with the earliest expiry; null when there are none. No ids or per-row data.
     extraTokens,
+    // ENG-121: one row per bonus the account still holds in real tokens, soonest expiry first, the
+    // order the service draws them in. Each says its kind and label, its tokens left and when it
+    // expires; never an id, a login or any other identifier.
+    bonuses,
     // ENG-366: the DeepSeek top-up packs on sale, from the runtime config. Every account gets the
     // list; the page decides who may buy (paid, non-trial), and checkout enforces eligibility.
     // ENG-471: each says whether this week's pack is used, and when the next one opens.

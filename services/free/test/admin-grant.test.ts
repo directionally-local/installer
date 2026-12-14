@@ -582,6 +582,49 @@ describe("an admin's one-time token grant: extra tokens on the account view (ENG
   });
 });
 
+describe("an account's bonuses on the account view (ENG-121)", () => {
+  it("lists one row per bonus, soonest expiry first, in real tokens, and never a legacy row", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
+    const { token, account } = await freeAccount(service, { id: 8891, login: "bonuslist", email: "bonuslist@example.com" });
+    const me = async () => ((await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as Record<string, any>);
+
+    // A fresh account holds no bonuses: [] rather than null.
+    assert.deepEqual((await me()).bonuses, []);
+
+    // Two admin grants of 1,000,000 real tokens each (64,100 counted), 1 day and 30 days out.
+    const day = await grant(service, adminToken, account, { id: "eng121-day", realTokens: 1_000_000, days: 1 });
+    assert.equal(day.status, 200);
+    const month = await grant(service, adminToken, account, { id: "eng121-month", realTokens: 1_000_000, days: 30 });
+    assert.equal(month.status, 200);
+
+    const now = service.clock.now;
+    const at = (ms: number) => new Date(ms).toISOString();
+    const doAccount = service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as { grantTopup(input: unknown): Promise<unknown> };
+    // A claim grant (500,000 real), a referral reward (100,000 real), a pack expiring last, and an old
+    // bare-id top-up with the earliest expiry: including it would lead the list.
+    await doAccount.grantTopup({ id: "claim:tok123", tokens: 32_050, createdAt: now, expiresAt: now + 10 * 86_400_000, model: MODEL });
+    await doAccount.grantTopup({ id: "ref-123", tokens: 6_410, createdAt: now, expiresAt: now + 20 * 86_400_000, model: MODEL });
+    await doAccount.grantTopup({ id: "pack:cs_test", tokens: 64_100, createdAt: now, expiresAt: now + 60 * 86_400_000, model: MODEL });
+    await doAccount.grantTopup({ id: "12345", tokens: 64_100, createdAt: now, expiresAt: now + 3_600_000 });
+
+    const bonuses = (await me()).bonuses;
+    assert.deepEqual(
+      bonuses,
+      [
+        { kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000, expiresAt: day.body.grant.expiresAt, model: MODEL },
+        { kind: "bonus", label: "Bonus from dl.new", realTokensLeft: 500_000, expiresAt: at(now + 10 * 86_400_000), model: MODEL },
+        { kind: "referral", label: "Referral reward", realTokensLeft: 100_000, expiresAt: at(now + 20 * 86_400_000), model: MODEL },
+        { kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000, expiresAt: month.body.grant.expiresAt, model: MODEL },
+        { kind: "pack", label: "Top-up pack", realTokensLeft: 1_000_000, expiresAt: at(now + 60 * 86_400_000), model: MODEL },
+      ],
+      "soonest expiry first, in real tokens, with the legacy row absent",
+    );
+    assert.doesNotMatch(JSON.stringify(bonuses), /eng121|claim:|ref-|pack:|12345|cs_test/, "no ids or other identifiers");
+  });
+});
+
 describe("the account view's top-up pack catalog (ENG-366)", () => {
   it("lists the packs on sale from config, for every account, with the week's ceiling and no other keys", async () => {
     const service = await world(SMALL);
