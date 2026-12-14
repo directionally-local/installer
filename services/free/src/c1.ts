@@ -94,13 +94,14 @@ export type LowCachePlan = "free" | "starter";
 
 /**
  * The plan C1 measures this account on, or undefined when it is not in scope: Free and Starter
- * only. Free is the Free plan, and an account still on the pre-plan free tier ("none"). A trial
- * account is left out: its one-time allowance is not a weekly budget.
+ * only. The paid tier comes first: an account that started on the Free plan and then subscribed
+ * keeps its `freePlan` mark (AccountObject never clears it), so the tier, not the mark, decides.
+ * A trial account is left out: its one-time allowance is not a weekly budget.
  */
-export function lowCachePlan(tier: PlanTier, freePlan: boolean, onTrial: boolean): LowCachePlan | undefined {
+export function lowCachePlan(tier: PlanTier, onTrial: boolean): LowCachePlan | undefined {
   if (onTrial) return undefined;
-  if (freePlan || tier === "none") return "free";
   if (tier === "starter") return "starter";
+  if (tier === "none") return "free";
   return undefined;
 }
 

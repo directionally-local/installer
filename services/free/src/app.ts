@@ -2208,7 +2208,7 @@ const LOW_CACHE_MODELS = BUDGET_MODELS.map((key) => PLAN_MODEL_KEYS[key]);
  */
 async function lowCachePlanFor(env: Env, config: FreeConfig, githubId: number, now: number): Promise<{ plan: LowCachePlan; budgetCounted: number; usedCounted: number } | undefined> {
   const state = await env.ACCOUNT.getByName(accountObjectName(githubId)).planState(now, LOW_CACHE_MODELS, config);
-  const plan = lowCachePlan(state.tier, state.freePlan, state.trial !== null);
+  const plan = lowCachePlan(state.tier, state.trial !== null);
   if (plan === undefined) return undefined;
   const { budgetCounted, usedCounted } = lowCacheBudget(plan, state.counted, state.budgetDrawnUnits, config, state.extra);
   return { plan, budgetCounted, usedCounted };

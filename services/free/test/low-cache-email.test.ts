@@ -91,6 +91,8 @@ async function week(s: Service, githubId: number, prompt = 5_000_000, share = 0.
 
 /** Makes the account a paying subscriber on `tier`. */
 async function subscribe(s: Service, githubId: number, tier: "starter" | "plus" | "max"): Promise<void> {
+  // A real upgrade starts on the Free plan and keeps its freePlan mark, so keep it here too.
+  await s.account(githubId).startFreePlan(RUN - 2 * DAY);
   await s.account(githubId).applySubscription({ subscriptionId: `sub_${githubId}`, state: "active", periodEnd: RUN + 60 * DAY, eventAt: 1 });
   assert.equal(await s.account(githubId).setPlanTier(tier), true);
 }
