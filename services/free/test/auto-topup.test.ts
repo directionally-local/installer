@@ -20,11 +20,12 @@ const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LI
 // One request of luminalUsage(4000, 10, 3800) counts 200 x 1 + 3800 x 0.02 + 10 = 286.
 // A 5,000 real-token week (95.5% caching applied) is 321 counted: the 3rd request is over.
 const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
-// A bigger request, 580 counted (luminalUsage(4000, 10, 3500): 500 x 1 + 3500 x 0.02 + 10). A
-// 1,000-counted week (15,601 real tokens) fits two under it; the third is over. A top-up of 580
-// counted (9,048 real) is exactly one request's charge, so one served request spends it to zero.
+// A bigger request, 580 counted (luminalUsage(4000, 10, 3500): 500 x 1 + 3500 x 0.02 + 10). An
+// 8,020-real-token week is 514 counted: two requests fit exactly (each 4,010 real), so the third
+// is over both the counted cap and the 10M real-token floor's rule and takes the top-up. A top-up
+// of 580 counted (9,048 real) is exactly one request's charge, so one served request spends it.
 const BIG_USAGE = luminalUsage(4_000, 10, 3_500);
-const WIDE = { FREE_PLAN_WEEKLY_REAL_TOKENS: "15601" };
+const WIDE = { FREE_PLAN_WEEKLY_REAL_TOKENS: "8020" };
 const BIG_TOPUP = 9_048;
 const DEFAULT_TOPUP = countedLimit(50_000_000, 0.02); // 3,205,000 counted
 
@@ -130,7 +131,8 @@ describe("the automatic top-up: once per account, ever", () => {
     const adminToken = await admin(service);
     await setConfig(service, { freePlan: "on" });
     const { key, account } = await freeAccount(service, { id: 8802, login: "spent", email: "spent@example.com" });
-    // Two requests under the week's cap, each counting 580.
+    // Two requests, each counting 580 and 4,010 real: the first is under the counted cap, the
+    // second is past it but still under the week's real allowance (ENG-653), not a top-up.
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
     assert.equal((await chat(service, key)).status, 200);
