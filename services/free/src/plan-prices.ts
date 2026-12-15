@@ -20,10 +20,11 @@ export { rateDisplay, rateText } from "./plans.js";
 
 /**
  * The guide that explains what a low cache rate costs and how to fix it, with worked examples
- * (ENG-490, Sina 15 Dec). One constant for every surface: dl.new/caching the hour Joe's page is
- * live, dl.new/pricing until then, so no shipped string ever links a 404.
+ * (ENG-490, Sina 15 Dec). One constant for every surface — Free and paid alike. It points at
+ * dl.new/caching, so the site page (dlnew-website#395) must be live before this service deploys:
+ * merge #395 first, never deploy this ahead of it.
  */
-export const PLAN_GUIDE_URL = "https://dl.new/pricing";
+export const PLAN_GUIDE_URL = "https://dl.new/caching";
 
 export const PLAN_IDS = PAID_PLANS;
 export const STANDARD_PLAN_IDS = STANDARD_PLANS;

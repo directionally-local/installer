@@ -91,41 +91,35 @@ function cacheText(share: number): string {
 }
 
 /**
- * The plan's own week as dl.new/pricing writes it: its DeepSeek week in real tokens and the same
- * in counted tokens. The sentence names this figure, never the internal budget-unit total (Starter
- * is 62M on the page, 66.7M in budget units).
- */
-function planWeekFigures(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): { counted: number; real: number } {
-  const real = planLimitFor(plan, DEEPSEEK_MODEL, config, extra)?.realTokens ?? 0;
-  return { counted: countedLimit(real, config.cachedTokenWeight), real };
-}
-
-/**
- * The low-cache explanation (ENG-490, Sina 15 Dec 10:39, the final copy): a paid week at a cache
- * share below the plan mix ends early, and the plan's week buys less work than the page's figure
- * assumes. Say what their rate costs once, plainly, then where the fix is; never a bigger plan's
- * figure, and no upgrade offer:
+ * The low-cache explanation (ENG-490, Sina 15 Dec): a paid week at a cache share below the plan mix
+ * ends early. Say their own numbers, say caching is why, then where the fix is — and no plan figure
+ * at all below the mix (Sina, 15 Dec 10:08: quoting a plan's weekly figure there prices a bad deal
+ * as if it were normal), and no upgrade offer:
  *
- *   Your Plus week is used up: 46M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC.
- *   Plus is $20 a month for 300M real tokens a week; at your cache rate that is 46M.
+ *   Your Plus week is used up: 24.1M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC.
+ *   At this cache rate the same work costs about 7x more tokens.
  *   How to fix it, with worked examples: https://dl.new/caching
  *
- * The equivalence is the plan week's counted tokens at the user's own counted-per-real. Undefined
- * at or above the mix (the plan's own figure is then true) or without the week's numbers.
+ * The multiplier is how much dearer their counted-per-real is than the plan mix's, so it is true at
+ * any share (95.5% is ~1.0x, 59.5% ~7x, 50% ~10x) and never names the week's figure. Undefined at
+ * or above the mix, or without the week's numbers.
  */
-function lowCacheNote(week: OwnWeek | undefined, plan: Plan, planWeek: { counted: number; real: number }, usedCounted: number): string | undefined {
+function lowCacheNote(week: OwnWeek | undefined, plan: Plan, config: PlanLimitsConfig): string | undefined {
   // The same threshold as the Free copy (free-plan.ts belowPlanMix): a 95.5%-cached week is the
   // mix, and at or above it the plan's own figure is true and the copy is unchanged.
   if (!week || week.share === null || !Number.isFinite(week.share)) return undefined;
   if (week.share >= PLAN_MIX.cached) return undefined;
-  if (!(week.realUsed > 0) || !(usedCounted > 0) || !(planWeek.counted > 0)) return undefined;
-  const nominal = realText(planWeek.real);
-  const equivalent = Math.round(planWeek.counted / (usedCounted / week.realUsed));
+  if (!(week.realUsed > 0)) return undefined;
+  // Counted tokens per real token: a cached prompt token counts `cachedTokenWeight`, a fresh or
+  // output one counts 1. The plan mix is the baseline the week is measured against.
+  const weigh = (share: number): number => share * config.cachedTokenWeight + (1 - share);
+  const mixRate = weigh(PLAN_MIX.cached);
+  const weekRate = weigh(week.share);
+  const ratio = mixRate > 0 ? weekRate / mixRate : 1;
+  const times = ratio >= 1.5 ? `${Math.round(ratio)}x` : `${(Math.round(ratio * 10) / 10).toFixed(1)}x`;
   const first = `Your ${planName(plan)} week is used up: ${realText(week.realUsed)} real tokens, ${cacheText(week.share)} cached. Your week resets Mon 00:00 UTC.`;
-  // Team tiers are priced per seat and have no PLANS entry: name the week without a price.
-  const price = isPaidPlan(plan) ? `$${PLANS[plan].priceUsd} a month` : "";
-  const rest = `${planName(plan)} is ${price ? `${price} for ` : ""}${nominal} real tokens a week; at your cache rate that is ${realText(equivalent)}.`;
-  return `${first} ${rest} How to fix it, with worked examples: ${PLAN_GUIDE_URL}`;
+  const why = ` At this cache rate the same work costs about ${times} more tokens.`;
+  return `${first}${why} How to fix it, with worked examples: ${PLAN_GUIDE_URL}`;
 }
 
 /**
@@ -341,7 +335,7 @@ export function budgetRefusal(
   const upgrade = upgradeFor(plan, meter.model, config);
   const usedReal = usedUnits / countedFactor(config.cachedTokenWeight);
   const available = counted ? stillAvailableLine(plan, counted, config, meter.model, drawn, extra) : undefined;
-  const lowCache = lowCacheNote(week, plan, planWeekFigures(plan, config, extra), usedUnits);
+  const lowCache = lowCacheNote(week, plan, config);
   return {
     kind: "refuse",
     status: 402,
@@ -375,14 +369,12 @@ export function limitRefusal(plan: Plan, meter: ModelMeter, now: number, config:
   // On a plan with the one budget the week is the budget's, even when a model's safety cap fired
   // first: its size and the week's draw are the budget's, at the user's own counted-per-real.
   const onBudget = config.planBudgetOn !== false && !isFastPlan(plan);
-  const planWeek = planWeekFigures(plan, config, extra);
-  const usedCounted = onBudget && counted ? planBudgetUsed(plan, counted, config, drawn) : meter.counted;
   // ENG-490 (Sina, 15 Dec): on a below-mix week the same three sentences replace the refusal, but
   // only where the week really is over — the Fast line, whose one model is the whole week. A safety
   // cap inside the shared budget is not the week ending, so that one keeps its own line and just
-  // drops the upgrade figure.
+  // drops the upgrade figure (and, on a below-mix week, any plan figure with it).
   const belowMixWeek = isBudgetModel(meter.model) && week !== undefined && week.share !== null && Number.isFinite(week.share) && week.share < PLAN_MIX.cached;
-  const weekOver = belowMixWeek && !safetyCap && !onBudget ? lowCacheNote(week, plan, planWeek, usedCounted) : undefined;
+  const weekOver = belowMixWeek && !safetyCap && !onBudget ? lowCacheNote(week, plan, config) : undefined;
   return {
     kind: "refuse",
     status: 402,
