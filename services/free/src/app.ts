@@ -6572,7 +6572,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const counted = row?.counted ?? freeMeter.counted;
     const tip = own.cachedShare !== null && freeTipDue(own.cachedShare) ? own.cachedShare : null;
     if (tip !== null && (await directory(c).lowCacheEmailSince(identity.githubId, c.now() - C1_COOLDOWN_DAYS * DAY_MS))) {
-      // They already have this email: send nothing and claim nothing.
+      // They already got the low-cache mail: send nothing and claim nothing.
     } else if (await person.claimPlanNotice("free:80", c.now())) {
       notices.push(freePlanWarning({ counted, limit: freeMeter.limit, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }));
       if (tip !== null) notices.push(freeCacheTipText(tip));
