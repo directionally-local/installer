@@ -8,8 +8,9 @@ import { adminCookie } from "./admin-web.js";
 /**
  * ENG-470: a subscription set to end at its period end stops there. The 3 days' grace
  * (PRO_GRACE_MS) exists for a renewal whose webhook runs late; a cancellation renews nothing, so
- * it must not buy 3 free days at the plan's allowance. And once the plan has ended, a top-up pack
- * or an admin grant can't carry requests either: there is no plan to serve.
+ * it must not buy 3 free days at the plan's allowance. Once the plan has ended an admin grant
+ * can't carry requests either: there is no plan to serve. (A top-up pack bought on the plan now
+ * does carry them, to its own expiry: ENG-651, test/pack-after-plan.test.ts.)
  */
 
 const DAY = 86_400_000;
@@ -78,11 +79,11 @@ describe("a cancelled subscription after its period end (ENG-470)", () => {
     assert.equal(await person.paidPlan(service.clock.now), "starter", "renewed, so the grace is back");
   });
 
-  it("serves neither a top-up pack nor an admin grant once the plan has ended", async () => {
+  it("serves no admin grant once the plan has ended", async () => {
     const { service, stripe } = await world();
     const { key, person, account, subscription } = await paidAccount(service, stripe, "plus");
-    // A pack bought while on the plan (1B real tokens, 90 days) and an admin's grant on top.
-    await person.buyPack({ sessionId: "cs_eng470", tokens: 64_100_000, createdAt: service.clock.now, expiresAt: service.clock.now + 90 * DAY });
+    // An admin's grant taken while on the plan. (A pack bought on the plan does carry requests
+    // past the period end; that is ENG-651 and lives in pack-after-plan.test.ts.)
     const grant = await service.request("POST", `/admin/people/${account}/grant`, {
       headers: { cookie: await adminCookie(service) },
       body: { id: "eng470", realTokens: 1_000_000, days: 30 },
@@ -93,7 +94,7 @@ describe("a cancelled subscription after its period end (ENG-470)", () => {
     const periodEnd = await cancelAtPeriodEnd(service, stripe, subscription);
     service.clock.now = periodEnd + 60_000;
     const refused = await chat(service, key);
-    assert.equal(refused.status, 402, "a cancelled plan is not served from a pack or a grant");
+    assert.equal(refused.status, 402, "a cancelled plan is not served from an admin grant");
     assert.equal(((await refused.json()) as any).error.code, "plan_required");
   });
 });
