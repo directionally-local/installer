@@ -7,9 +7,9 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { allowanceTokens, approxTokens, budgetRate, countedFactor, countedLimit, isBudgetModel, isFastPlan, planSharesBudget, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX, PLAN_MIX_LABEL, type Plan, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, budgetRate, countedFactor, countedLimit, isBudgetModel, isFastPlan, isPaidPlan, planSharesBudget, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX, PLAN_MIX_LABEL, type Plan, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
 import { timeLeft, weekEnd } from "./week.js";
-import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
+import { PLANS, PLAN_GUIDE_URL, planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
 /**
  * How a standard plan's one weekly budget is explained wherever a share of it is shown (the budget
@@ -101,20 +101,31 @@ function planWeekFigures(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra
 }
 
 /**
- * The low-cache explanation (ENG-490, Sina 15 Dec): a paid week at a cache share below the plan
- * mix ends early, and the plan's week buys less work than the page's figure assumes. State the
- * user's own numbers, say caching is why, and never quote a bigger plan's (or this plan's own)
- * token figure. The week's equivalent is the plan week at the user's own counted-per-real. Undefined
+ * The low-cache explanation (ENG-490, Sina 15 Dec 10:39, the final copy): a paid week at a cache
+ * share below the plan mix ends early, and the plan's week buys less work than the page's figure
+ * assumes. Say what their rate costs once, plainly, then where the fix is; never a bigger plan's
+ * figure, and no upgrade offer:
+ *
+ *   Your Plus week is used up: 46M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC.
+ *   Plus is $20 a month for 300M real tokens a week; at your cache rate that is 46M.
+ *   How to fix it, with worked examples: https://dl.new/caching
+ *
+ * The equivalence is the plan week's counted tokens at the user's own counted-per-real. Undefined
  * at or above the mix (the plan's own figure is then true) or without the week's numbers.
  */
-function lowCacheNote(week: OwnWeek | undefined, planWeek: { counted: number; real: number }, usedCounted: number): string | undefined {
+function lowCacheNote(week: OwnWeek | undefined, plan: Plan, planWeek: { counted: number; real: number }, usedCounted: number): string | undefined {
   // The same threshold as the Free copy (free-plan.ts belowPlanMix): a 95.5%-cached week is the
   // mix, and at or above it the plan's own figure is true and the copy is unchanged.
   if (!week || week.share === null || !Number.isFinite(week.share)) return undefined;
   if (week.share >= PLAN_MIX.cached) return undefined;
   if (!(week.realUsed > 0) || !(usedCounted > 0) || !(planWeek.counted > 0)) return undefined;
+  const nominal = realText(planWeek.real);
   const equivalent = Math.round(planWeek.counted / (usedCounted / week.realUsed));
-  return `You've used your ${realText(planWeek.real)} week: ${realText(week.realUsed)} real tokens, ${cacheText(week.share)} cached. At this cache rate ${realText(planWeek.real)} is about ${realText(equivalent)} of real work.`;
+  const first = `Your ${planName(plan)} week is used up: ${realText(week.realUsed)} real tokens, ${cacheText(week.share)} cached. Your week resets Mon 00:00 UTC.`;
+  // Team tiers are priced per seat and have no PLANS entry: name the week without a price.
+  const price = isPaidPlan(plan) ? `$${PLANS[plan].priceUsd} a month` : "";
+  const rest = `${planName(plan)} is ${price ? `${price} for ` : ""}${nominal} real tokens a week; at your cache rate that is ${realText(equivalent)}.`;
+  return `${first} ${rest} How to fix it, with worked examples: ${PLAN_GUIDE_URL}`;
 }
 
 /**
@@ -124,16 +135,16 @@ function lowCacheNote(week: OwnWeek | undefined, planWeek: { counted: number; re
  * on the same weekly budget." The week is not over, so the other models still serve. On the Fast
  * line the model IS the plan's allowance: "DeepSeek V4.1 Flash weekly limit reached, resumes Mon
  * 00:00 UTC (in 4d 12h)." Either way, the upgrade line follows when a bigger plan has more. No
- * upgrade line on the top plan, and none on a below-mix cache week (`lowCache`, ENG-490): that
- * week gets the user's own numbers and the cache explanation instead of a bigger plan's figure.
+ * upgrade line on the top plan, and none on a below-mix cache week (`suppressUpgrade`, ENG-490):
+ * quoting a bigger plan's token figure there is what Sina ruled out on 15 Dec.
  */
-export function limitMessage(name: string, now: number, upgrade: { plan: Plan; realTokens: number } | undefined, safetyCap = false, available?: string, lowCache?: string): string {
+export function limitMessage(name: string, now: number, upgrade: { plan: Plan; realTokens: number } | undefined, safetyCap = false, available?: string, suppressUpgrade = false): string {
   const reset = `${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))})`;
   const base = safetyCap
     ? `${name} safety cap reached for this week (inside your one weekly budget). Resets ${reset}.`
     : `${name} weekly limit reached, resumes ${reset}.`;
   const next = available ? ` ${available}.` : "";
-  if (lowCache) return `${base}${next} ${lowCache}`;
+  if (suppressUpgrade) return `${base}${next}`;
   return `${base}${next}${upgrade ? ` Upgrade to ${planName(upgrade.plan)} for ${approxTokens(upgrade.realTokens)}/week: ${UPGRADE_SHOWN}` : ""}`;
 }
 
@@ -302,7 +313,7 @@ export function decide(input: {
  */
 export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: Plan, config: PlanDecisionConfig, upgrade?: { plan: Plan; realTokens: number; model: string }, available?: string, extra?: PlanExtra, lowCache?: string): string {
   // ENG-490: a below-mix cache week gets its own numbers and no bigger plan's figure.
-  if (lowCache) return `${lowCache} Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).${available ? ` ${available}.` : ""}`;
+  if (lowCache) return `${lowCache}${available ? ` ${available}.` : ""}`;
   const share = limitReal > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / limitReal) * 100))) : 100;
   // The explanation comes before the terms so the numbers read first (ENG-428): the share, the
   // allowances, then why one model's bar can sit under 100% while this refuses.
@@ -330,7 +341,7 @@ export function budgetRefusal(
   const upgrade = upgradeFor(plan, meter.model, config);
   const usedReal = usedUnits / countedFactor(config.cachedTokenWeight);
   const available = counted ? stillAvailableLine(plan, counted, config, meter.model, drawn, extra) : undefined;
-  const lowCache = lowCacheNote(week, planWeekFigures(plan, config, extra), usedUnits);
+  const lowCache = lowCacheNote(week, plan, planWeekFigures(plan, config, extra), usedUnits);
   return {
     kind: "refuse",
     status: 402,
@@ -366,12 +377,17 @@ export function limitRefusal(plan: Plan, meter: ModelMeter, now: number, config:
   const onBudget = config.planBudgetOn !== false && !isFastPlan(plan);
   const planWeek = planWeekFigures(plan, config, extra);
   const usedCounted = onBudget && counted ? planBudgetUsed(plan, counted, config, drawn) : meter.counted;
-  const lowCache = isBudgetModel(meter.model) ? lowCacheNote(week, planWeek, usedCounted) : undefined;
+  // ENG-490 (Sina, 15 Dec): on a below-mix week the same three sentences replace the refusal, but
+  // only where the week really is over — the Fast line, whose one model is the whole week. A safety
+  // cap inside the shared budget is not the week ending, so that one keeps its own line and just
+  // drops the upgrade figure.
+  const belowMixWeek = isBudgetModel(meter.model) && week !== undefined && week.share !== null && Number.isFinite(week.share) && week.share < PLAN_MIX.cached;
+  const weekOver = belowMixWeek && !safetyCap && !onBudget ? lowCacheNote(week, plan, planWeek, usedCounted) : undefined;
   return {
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined, safetyCap, available, lowCache),
+    message: weekOver ?? limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined, safetyCap, available, belowMixWeek),
     details: {
       plan,
       model: meter.model,
