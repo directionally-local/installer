@@ -6,7 +6,7 @@ import { PROBE_CRON } from "../src/probes.js";
 import { userEmailRoute, userEmailRoutes } from "../src/user-email-send.js";
 import { tipsPlanLine } from "../src/user-emails.js";
 import { ADMIN_ID, createService, type Service } from "./harness.js";
-import { buy, emailSignIn, FakeStripe, PAID_VARS } from "./paid-fixtures.js";
+import { buy, DL, FakeStripe, PAID_VARS, type SessionResponse } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
@@ -35,12 +35,25 @@ async function freeAccount(s: Service, githubId: number, email: string, at: numb
   return account;
 }
 
+/** The 6-digit code in the last Resend email sent to `to`. */
+function codeFromResend(s: Service, to: string): string {
+  const message = [...s.calls.resend].reverse().find((entry) => (entry.body.to as string[])[0] === to);
+  assert.ok(message, `no Resend email to ${to}`);
+  const match = /\b(\d{6})\b/.exec(String(message.body.text));
+  assert.ok(match, String(message.body.text));
+  return match[1]!;
+}
+
 /** A paid dl.new account (Plus unless said), made at `at` through pay then the account step. */
 async function paidAccount(s: Service, email: string, at: number, plan: "starter" | "plus" | "max" = "plus"): Promise<number> {
   const stripe = new FakeStripe(s);
   s.clock.now = at;
   const session = await buy(s, stripe, plan, email);
-  const signedIn = await emailSignIn(s, email, session.id);
+  const start = await s.request("POST", "/web/auth/email/start", { body: { email, sessionId: session.id }, headers: DL });
+  assert.equal(start.status, 200, await start.clone().text());
+  const verify = await s.request("POST", "/web/auth/email/verify", { body: { email, code: codeFromResend(s, email), sessionId: session.id }, headers: DL });
+  assert.equal(verify.status, 200, await verify.clone().text());
+  const signedIn = (await verify.json()) as SessionResponse;
   return parseAccountId(signedIn.account.accountId)!;
 }
 

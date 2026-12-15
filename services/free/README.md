@@ -1992,17 +1992,18 @@ when each goes out is in `src/user-email-send.ts`. The provider:
 2. Otherwise **Resend** (`POST https://api.resend.com/emails`) when `RESEND_API_KEY` is set.
 3. Otherwise nothing is sent and nothing fails.
 
-With both the binding and `RESEND_API_KEY`, the runtime setting `broadcastEmailProvider`
-(default `resend`) splits them by class (`src/email-budget.ts`): sign-in codes and transactional
-mail (the claim email, the paid welcome, `plan_80`, access answers, trial emails) stay on the
-binding; bulk mail (lifecycle emails, `weekly_reset`, `plan_reset` and `POST
-/admin/emails/broadcast`) goes through Resend, with the same sender, Reply-To, stop link and
-`List-Unsubscribe` headers, paced at the same 2 requests a second. Bulk mail through Resend is
-counted in its own class, `resend_bulk`, against `resendBulkDailyMax` (default 2000 a UTC day),
-never against the binding's `userEmailsDailyMax`. A refused Resend send (non-2xx) counts as
-failed in the result and is logged with its status only; it never falls back to the binding,
-and a 429 stops the broadcast call. `broadcastEmailProvider: "cloudflare"` (POST /admin/config)
-puts bulk mail back on the binding and its budget.
+With both the binding and `RESEND_API_KEY`, every email to a user goes through Resend —
+sign-in codes and the claim email included (`userEmailVia`, `src/app.ts` / `src/paid-web.ts`):
+the `USER_EMAIL` send_email binding only delivers to verified destination addresses and
+refuses the rest, so it is the fallback only when `RESEND_API_KEY` is unset. Broadcasts follow
+the runtime setting `broadcastEmailProvider` (default `resend`), with the same sender,
+Reply-To, stop link and `List-Unsubscribe` headers, paced at the same 2 requests a second.
+Bulk mail through Resend is counted in its own class, `resend_bulk`, against
+`resendBulkDailyMax` (default 2000 a UTC day), never against the binding's
+`userEmailsDailyMax`. A refused Resend send (non-2xx) counts as failed in the result and is
+logged with its status only; it never falls back to the binding, and a 429 stops the broadcast
+call. `broadcastEmailProvider: "cloudflare"` (POST /admin/config) puts broadcasts back on the
+binding and its budget.
 
 | email | when |
 |---|---|

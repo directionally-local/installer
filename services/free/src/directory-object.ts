@@ -47,6 +47,7 @@ import { runwayAlert, runwayFindings } from "./runway.js";
 import type { BroadcastAudience } from "./broadcast.js";
 import {
   claimPaidCheckout,
+  clearClaimEmailFailure,
   createPaidAccount,
   emailIdentityTaken,
   firstCheckoutOf,
@@ -62,9 +63,11 @@ import {
   paidCheckoutBySubscription,
   recordPaidCheckout,
   recordRefundRequest,
+  releaseClaimEmail,
   replaceEmailIdentity,
   resolveGoogleIdentity,
   resolveIdentity,
+  unclaimedCheckoutsForEmail,
   usageRows,
   type PaidCheckoutRow,
   type CheckoutPromo,
@@ -1265,6 +1268,8 @@ const SCHEMA = [
 /** Columns added after their table first shipped: added in place on start. */
 const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> = [
   ["requests", "paid", "INTEGER NOT NULL DEFAULT 0"],
+  // ENG-675: when the claim email last failed, so the backfill retries it after a day.
+  ["paid_checkouts", "claim_email_failed_at", "INTEGER"],
   ["spend_weeks", "paid_usd", "REAL NOT NULL DEFAULT 0"],
   ["spend_weeks", "paid_tokens", "INTEGER NOT NULL DEFAULT 0"],
   ["spend_weeks", "paid_requests", "INTEGER NOT NULL DEFAULT 0"],
@@ -1477,6 +1482,11 @@ export class DirectoryObject extends DurableObject {
         if (columns.some((existing) => existing.name === column)) continue;
         this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
         added.add(`${table}.${column}`);
+      }
+      // ENG-675: unclaimed Checkouts marked "sent" by the old binding path get one more attempt
+      // from the claim-email backfill (the column is new once).
+      if (added.has("paid_checkouts.claim_email_failed_at")) {
+        this.ctx.storage.sql.exec("UPDATE paid_checkouts SET claim_email_sent_at = NULL WHERE claimed_by IS NULL");
       }
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
       // ENG-88: the first request's time, taken from the same `first_request` funnel rows the
@@ -4440,12 +4450,24 @@ export class DirectoryObject extends DurableObject {
     return paidCheckoutBySubscription(this.ctx.storage.sql, subscriptionId);
   }
 
+  async unclaimedCheckoutsForEmail(email: string, now: number, claimDays: number): Promise<PaidCheckoutRow[]> {
+    return unclaimedCheckoutsForEmail(this.ctx.storage.sql, email, now, claimDays);
+  }
+
   async claimPaidCheckout(sessionId: string, account: number, now: number): Promise<"claimed" | "taken" | "missing"> {
     return this.ctx.storage.transactionSync(() => claimPaidCheckout(this.ctx.storage.sql, sessionId, account, now));
   }
 
   async markClaimEmail(sessionId: string, now: number): Promise<boolean> {
     return markClaimEmail(this.ctx.storage.sql, sessionId, now);
+  }
+
+  async releaseClaimEmail(sessionId: string, now: number): Promise<boolean> {
+    return releaseClaimEmail(this.ctx.storage.sql, sessionId, now);
+  }
+
+  async clearClaimEmailFailure(sessionId: string): Promise<void> {
+    clearClaimEmailFailure(this.ctx.storage.sql, sessionId);
   }
 
   async paidCheckouts(status: "unclaimed" | "claimed" | "all"): Promise<PaidCheckoutRow[]> {
