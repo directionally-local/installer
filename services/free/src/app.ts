@@ -1342,6 +1342,14 @@ const DEFAULT_UPSTREAM_COOLDOWN_S = 60;
 const MAX_UPSTREAM_COOLDOWN_S = 300;
 
 /**
+ * How long an upstream is skipped for one model after it sent nothing before its first-byte
+ * timeout (ENG-662). Shorter than a 429's 60 s default: a cold, very long prompt at a slow
+ * upstream looks the same as a stall, and ENG-518 showed Open Relay serves a 475,049-token
+ * prompt with 200 (72 s cold), so a timeout is weaker evidence than a 429.
+ */
+const TIMEOUT_UPSTREAM_COOLDOWN_S = 30;
+
+/**
  * How long one request may keep starting new upstream hops after a failure (ENG-518). Its
  * upstreams' first-byte timeouts are 30 s each, so without a budget one lost request walks three
  * of them (72 s in the 10 Dec logs: Open Relay 30, DeepInfra 30, Luminal 12) while the tab waits.
@@ -7151,7 +7159,13 @@ async function compatibleChat(
   } catch {
     return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, null, { status: "upstream_unreachable", outcome: "error" });
   }
-  if (response === "timeout") return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
+  if (response === "timeout") {
+    // ENG-662: the upstream sent nothing before its first-byte budget. Skip it for this model
+    // for a short window, through the same store the 429 path uses, so the next requests start
+    // on a backup instead of each paying the same wait. A failed write never fails the request.
+    await coolDownUpstream(c, target.upstream, input.model.id, TIMEOUT_UPSTREAM_COOLDOWN_S);
+    return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
+  }
   const ttfbMs = c.now() - started;
 
   if (!response.ok) {
