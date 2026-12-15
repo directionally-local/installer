@@ -13,6 +13,7 @@ import { newInviteCode, normalizeInviteCode } from "./codes.js";
 import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, lookupEventCode, newEventCode, signedUpWithEventCode, useEventCode, type EventCodeInput, type EventCodeRow } from "./event-codes.js";
 import type { DownloadCount, InstallCount } from "./telemetry.js";
 import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type Touch, type WebFunnelRow, type WebStep } from "./web-signup.js";
+import { campaignReadout as readCampaigns, type CampaignReadout } from "./campaign-readout.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
@@ -6211,6 +6212,14 @@ export class DirectoryObject extends DurableObject {
       ref,
       step,
     );
+  }
+
+  /**
+   * ENG-609: the campaign readout over [from, to) for GET /admin/campaigns (campaign-readout.ts),
+   * by first touch and last touch. Read-only; no identity leaves the aggregate.
+   */
+  async campaignReadout(input: { from: number; to: number; adminIds: number[] }): Promise<CampaignReadout> {
+    return readCampaigns(this.ctx.storage.sql, input);
   }
 
   /** Campaign step counts for UTC days `fromDay` to `toDay` (inclusive), oldest first. */

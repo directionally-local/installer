@@ -19,15 +19,32 @@ const report = (s: Service, token: string | undefined, body: unknown) => s.reque
 
 describe("parseSelfTestReport", () => {
   it("keeps a pass, and a fail with its step", () => {
-    assert.deepEqual(parseSelfTestReport({ result: "pass" }), { ok: true, value: { result: "pass", step: null } });
+    assert.deepEqual(parseSelfTestReport({ result: "pass" }), { ok: true, value: { result: "pass", step: null, status: null, reason: null } });
     for (const step of ["key", "model", "token", "file"]) {
-      assert.deepEqual(parseSelfTestReport({ result: "fail", step }), { ok: true, value: { result: "fail", step } });
+      assert.deepEqual(parseSelfTestReport({ result: "fail", step }), { ok: true, value: { result: "fail", step, status: null, reason: null } });
     }
   });
 
   it("drops a step on a pass, and ignores unknown fields", () => {
-    assert.deepEqual(parseSelfTestReport({ result: "pass", step: "file", email: "someone@example.com", key: "dl_sk_x" }), { ok: true, value: { result: "pass", step: null } });
-    assert.deepEqual(parseSelfTestReport({ result: "fail", step: "token", extra: 1 }), { ok: true, value: { result: "fail", step: "token" } });
+    assert.deepEqual(parseSelfTestReport({ result: "pass", step: "file", email: "someone@example.com", key: "dl_sk_x" }), { ok: true, value: { result: "pass", step: null, status: null, reason: null } });
+    assert.deepEqual(parseSelfTestReport({ result: "fail", step: "token", extra: 1 }), { ok: true, value: { result: "fail", step: "token", status: null, reason: null } });
+  });
+
+  it("keeps the status and reason of a failure, and drops a bad one", () => {
+    assert.deepEqual(parseSelfTestReport({ result: "fail", step: "token", status: 402, reason: "cap" }), { ok: true, value: { result: "fail", step: "token", status: 402, reason: "cap" } });
+    for (const reason of ["network", "cap", "rate", "refused", "server", "other"]) {
+      assert.deepEqual(parseSelfTestReport({ result: "fail", step: "token", reason }), { ok: true, value: { result: "fail", step: "token", status: null, reason } });
+    }
+    for (const status of [99, 600, 4.5, "402", null, true]) {
+      assert.deepEqual(parseSelfTestReport({ result: "fail", step: "token", status }), { ok: true, value: { result: "fail", step: "token", status: null, reason: null } }, `status ${String(status)} is dropped, not refused`);
+    }
+    for (const reason of ["bogus", 3, null]) {
+      assert.deepEqual(parseSelfTestReport({ result: "fail", step: "token", reason }), { ok: true, value: { result: "fail", step: "token", status: null, reason: null } }, `reason ${String(reason)} is dropped, not refused`);
+    }
+  });
+
+  it("carries neither on a pass, even when the body has them", () => {
+    assert.deepEqual(parseSelfTestReport({ result: "pass", status: 402, reason: "cap" }), { ok: true, value: { result: "pass", step: null, status: null, reason: null } });
   });
 
   it("refuses a missing or unknown result, an unknown step, and a fail with no step", () => {
@@ -35,7 +52,7 @@ describe("parseSelfTestReport", () => {
     assert.equal(parseSelfTestReport({ result: "ok" }).ok, false);
     assert.equal(parseSelfTestReport({ result: "fail" }).ok, false);
     assert.equal(parseSelfTestReport({ result: "fail", step: "network" }).ok, false);
-    assert.deepEqual(parseSelfTestReport({ result: "pass", step: 3 }), { ok: true, value: { result: "pass", step: null } }, "a non-string step is dropped, not refused");
+    assert.deepEqual(parseSelfTestReport({ result: "pass", step: 3 }), { ok: true, value: { result: "pass", step: null, status: null, reason: null } }, "a non-string step is dropped, not refused");
     assert.equal(parseSelfTestReport("pass").ok, false);
     assert.equal(parseSelfTestReport([]).ok, false);
     assert.equal(parseSelfTestReport(null).ok, false);
@@ -61,6 +78,24 @@ describe("POST /v1/selftest", () => {
     assert.equal((await report(s, bob, { result: "fail", step: "token" })).status, 202);
     const failed = directorySql(s).exec<{ props: string }>("SELECT props FROM funnel_events WHERE id = ?", `selftest:101:${day}`).toArray()[0];
     assert.deepEqual(JSON.parse(failed!.props), { result: "fail", step: "token" });
+  });
+
+  it("stores the status and reason of a failure on the funnel row", async () => {
+    const s = await createService(VARS);
+    const alice = (await s.signIn({ id: 100, login: "alice" })).access_token;
+    assert.equal((await report(s, alice, { result: "fail", step: "token", status: 402, reason: "cap" })).status, 202);
+    const day = Math.floor(s.clock.now / DAY_MS);
+    const row = directorySql(s).exec<{ props: string }>("SELECT props FROM funnel_events WHERE id = ?", `selftest:100:${day}`).toArray()[0];
+    assert.deepEqual(JSON.parse(row!.props), { result: "fail", step: "token", status: 402, reason: "cap" });
+  });
+
+  it("keeps a pass a pass: a stray status and reason land no reason on the row", async () => {
+    const s = await createService(VARS);
+    const alice = (await s.signIn({ id: 100, login: "alice" })).access_token;
+    assert.equal((await report(s, alice, { result: "pass", status: 402, reason: "cap" })).status, 202);
+    const day = Math.floor(s.clock.now / DAY_MS);
+    const row = directorySql(s).exec<{ props: string }>("SELECT props FROM funnel_events WHERE id = ?", `selftest:100:${day}`).toArray()[0];
+    assert.deepEqual(JSON.parse(row!.props), { result: "pass" });
   });
 
   it("keeps the first outcome of the day: a re-run after a fix lands no second row", async () => {

@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, webhook } from "./paid-fixtures.js";
+import { DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { cardTrialLine, noCardTrialLine, noCardUsedUpMessage, trialCountedLimit, trialWarningNotice, TRIAL_DEFAULTS } from "../src/trials.js";
@@ -340,6 +340,27 @@ describe("trials: a card trial in use", () => {
     assert.match(started[0]!.text, /first month 50% off\./);
     assert.match(started[0]!.text, /your free trial ended/);
     assert.equal(trialEnds(stripe).length, 0, "Stripe ended it, not us");
+  });
+
+  it("never puts the launch coupon on a trial switched to Lite in the portal (ENG-581)", async () => {
+    const { service, stripe } = await world();
+    const { subscriptionId } = await trialAccount(service, stripe, "starter");
+    const subscription = stripe.subscriptions.get(subscriptionId)!;
+    assert.equal(subscription.metadata.promo_eligible, "dlnew-bf-2026", "the Checkout recorded the offer");
+    // The Customer Portal swaps the trialing subscription to the Lite price before the trial ends.
+    subscription.price = PRICES.lite;
+    const willEnd = await webhook(service, "customer.subscription.trial_will_end", stripe.subscriptionObject(subscription));
+    assert.equal(willEnd.body.outcome, "plan_trial_offer_not_covered");
+    assert.deepEqual(subscription.discounts, [], "the $3 plan is never charged at 50% off");
+    // A Fast plan is outside the offer the same way.
+    subscription.price = PRICES.fast20;
+    const fast = await webhook(service, "customer.subscription.trial_will_end", stripe.subscriptionObject(subscription));
+    assert.equal(fast.body.outcome, "plan_trial_offer_not_covered");
+    // Back on Starter, the coupon lands as before.
+    subscription.price = PRICES.starter;
+    const starter = await webhook(service, "customer.subscription.trial_will_end", stripe.subscriptionObject(subscription));
+    assert.equal(starter.body.outcome, "plan_trial_coupon_attached");
+    assert.deepEqual(subscription.discounts, ["dlnew-bf-2026"]);
   });
 
   it("leaves the trial's tokens out of the refund's weekly-limit check", async () => {

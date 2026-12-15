@@ -205,6 +205,33 @@ describe("Checkout claim touches (ENG-607)", () => {
     assert.deepEqual(JSON.parse(person.last_touch!), { ...last, at: NOW - DAY });
     assert.equal(person.last_touch_at, NOW - DAY);
   });
+
+  it("a checkout another account wins on a race leaves this account's touches null", async () => {
+    const service = await world({ CARD_TRIAL: "false" });
+    const stripe = new FakeStripe(service);
+    const { account, token } = await githubSession(service, { id: 987654407, login: "touch-race" });
+    const first = touch({ campaign: "race-first", at: NOW - 2 * DAY });
+    const last = touch({ campaign: "race-last", at: NOW - DAY });
+    const checkout = await service.request("POST", "/web/checkout/plan", { body: { plan: "starter", firstTouch: first, lastTouch: last }, headers: DL });
+    assert.equal(checkout.status, 200, await checkout.clone().text());
+    const { sessionId } = (await checkout.json()) as { sessionId: string };
+    stripe.pay(sessionId);
+    // The race the ordering in claimCheckout exists for: this request read the row as unclaimed,
+    // and another account claims it before this one's claim lands. The touches must stay off the
+    // account that didn't get the checkout.
+    const dir = service.directory();
+    const realClaim = dir.claimPaidCheckout.bind(dir);
+    dir.claimPaidCheckout = async (id: string, _account: number, at: number) => {
+      await realClaim(id, 987654499, at);
+      return "taken" as const;
+    };
+    const claimed = await service.request("POST", "/web/checkout/claim", { body: { sessionId }, token });
+    assert.equal(claimed.status, 409, await claimed.clone().text());
+    const person = await personOf(service, account);
+    assert.equal(person.first_touch, null);
+    assert.equal(person.last_touch, null);
+    assert.equal(person.last_touch_at, null);
+  });
 });
 
 describe("pilot and team touches (ENG-607)", () => {

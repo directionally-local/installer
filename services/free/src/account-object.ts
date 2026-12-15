@@ -84,7 +84,7 @@ export interface TopupRow {
 }
 
 export const RESERVATION_TTL_MS = 30 * 60_000;
-/** Pro stays on this long past the paid period's end, so a renewal webhook that runs late doesn't cut anyone off. */
+/** Pro stays on this long past the paid period's end, so a renewal webhook that runs late doesn't cut anyone off. A subscription set to end at its period end gets none of it (#plan, ENG-470). */
 export const PRO_GRACE_MS = 3 * 86_400_000;
 /** Server keys per account. */
 export const MAX_SERVER_KEYS = 5;
@@ -736,15 +736,16 @@ export class AccountObject extends DurableObject<AccountEnv> {
       spendFull = inFlight.count > 0 && before.spentUsdThisWeek + inFlight.usd + estimate(plan.maxTokens) > before.usdPerWeek;
       if (spendFull) plan = undefined;
     }
-    if (!plan) {
+    // ENG-52: a family budget of exactly zero means that family is off on this path, not spent. A
+    // positive cap that is used up keeps today's behavior: a top-up or credit may still serve it.
+    const familyOff = before.budgets[family].usdPerWeek !== null && before.budgets[family].usdPerWeek <= 0;
+    if (!plan && !familyOff) {
       // Token top-ups next. A scoped one (an admin's grant) serves only its model; the old
-      // unscoped ones serve any model. A family budget of exactly zero means that family is off,
-      // not spent (ENG-52): a grant never serves it, only the unscoped top-ups do.
-      const familyOff = before.budgets[family].usdPerWeek !== null && before.budgets[family].usdPerWeek <= 0;
+      // unscoped ones serve any model. Neither serves a family that is off (above).
       source = "topup";
-      plan = planReservation(input.promptEstimate, input.requestedMaxTokens, this.#topupRoom(familyOff ? null : (input.model ?? DEFAULT_MODEL), input.now), outputCap);
+      plan = planReservation(input.promptEstimate, input.requestedMaxTokens, this.#topupRoom(input.model ?? DEFAULT_MODEL, input.now), outputCap);
     }
-    if (!plan) {
+    if (!plan && !familyOff) {
       // Dollar top-ups last, held like the dollar caps: what is spent plus the estimates in flight.
       // With nothing else in flight a request goes through while any of the balance is left.
       const credit = this.#creditLeft(input.now);
@@ -955,7 +956,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const counted: Record<string, number> = {};
     for (const model of models) counted[model] = countedThisWeek(sql, model, now);
     const extra = config !== undefined && tier !== "none" ? planExtraFor(readPlanExtra(sql, now), tier, config) : undefined;
-    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan(), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}) };
+    return { tier, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() || this.#packOnEndedPlan(now), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}) };
   }
 
   /** Whether this account number has ever signed in (an empty object is not an account). */
@@ -1411,7 +1412,10 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       return;
     }
     let left = charged;
-    for (const topup of sql.exec<{ id: string; tokens: number; used: number }>("SELECT id, tokens, used FROM topups WHERE expires_at > ? AND used < tokens AND (model IS NULL OR model = ?) ORDER BY expires_at, id", now, model).toArray()) {
+    // ENG-651: the draw follows the room the reservation came from: an ended plan's admin grants
+    // are not drawn (they serve no longer), its pack is.
+    const grantFilter = this.#grantFilter(now);
+    for (const topup of sql.exec<{ id: string; tokens: number; used: number }>(`SELECT id, tokens, used FROM topups WHERE expires_at > ? AND used < tokens AND (model IS NULL OR model = ?)${grantFilter} ORDER BY expires_at, id`, now, model).toArray()) {
       if (left <= 0) break;
       const take = Math.min(left, topup.tokens - topup.used);
       sql.exec("UPDATE topups SET used = used + ? WHERE id = ?", take, topup.id);
@@ -1525,6 +1529,33 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
   }
 
   /**
+   * ENG-651: whether a plan that has ended still has a prepaid pack with room. A pack is value the
+   * customer paid for, so it keeps serving to its own expiry after the subscription ends (#818
+   * stops the plan itself at the period end); the account is then treated as on the Free plan (the
+   * Free week first, the pack after it). No pack, no Free: an account with no plan is refused as
+   * before. A plan that is on, past due and retrying, or a team seat is not affected.
+   */
+  #packOnEndedPlan(now: number): boolean {
+    if (!this.#grantsEnded(now)) return false;
+    return this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM topups WHERE id LIKE 'pack:%' AND tokens > 0 AND expires_at > ? AND used < tokens", now).toArray()[0]!.n > 0;
+  }
+
+  /**
+   * ENG-651: a plan that has ended takes its admin grants with it (a grant is allowance we gave,
+   * not value the customer paid for), while a pack bought on the plan keeps serving to its expiry.
+   * True while billing still names a tier but the plan is off: a cancellation at its period end, or
+   * a renewal that failed and Stripe has ended.
+   */
+  #grantsEnded(now: number): boolean {
+    return this.#billing().tier !== null && this.#plan(now) !== "pro";
+  }
+
+  /** ENG-651: the SQL that keeps an ended plan's admin grants out of a top-up draw (a pack still serves; the Free plan's own automatic top-up is not an admin grant). */
+  #grantFilter(now: number): string {
+    return this.#grantsEnded(now) ? " AND (id NOT LIKE 'grant:%' OR id LIKE 'grant:auto-cap-%')" : "";
+  }
+
+  /**
    * Pro while the subscription is active and its paid period (plus a grace) hasn't ended. A
    * dl.new plan (a tier) also stays on while past due: Stripe's retries decide when it ends.
    */
@@ -1534,7 +1565,12 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     // trial whose first real charge failed never gets the plan (trials.ts).
     const pastDueOn = billing.tier !== null && billing.proState === "past_due" && (billing.firstPaidAt !== null || readAccountTrial(this.ctx.storage.sql, now)?.kind !== "card");
     const on = billing.proState === "active" || pastDueOn;
-    return on && (billing.periodEnd === null || now < billing.periodEnd + PRO_GRACE_MS) ? "pro" : "free";
+    // The grace is for a renewal whose webhook runs late. A subscription set to end at its period
+    // end (a Customer Portal cancellation: cancel_at_period_end or cancel_at) renews nothing, so
+    // it stops at the period end the customer paid for (ENG-470): no free days at the plan's
+    // allowance after it, whatever webhook lands or doesn't.
+    const grace = billing.proState === "active" && billing.cancelAtPeriodEnd ? 0 : PRO_GRACE_MS;
+    return on && (billing.periodEnd === null || now < billing.periodEnd + grace) ? "pro" : "free";
   }
 
   /** dl.new's plan now: the tier while the subscription is on (see #plan), else null. */
@@ -1772,10 +1808,13 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     // DeepSeek top-up packs (ENG-366) are DeepSeek requests' only: `includePacks` false leaves
     // them out, so a Kimi refusal is never served on DeepSeek from a pack (they are not grants).
     const packFilter = includePacks ? "" : " AND id NOT LIKE 'pack:%'";
+    // ENG-651: once the plan has ended, an admin grant serves no longer; a pack bought on the plan
+    // still does (this is the room the Free plan's serving path draws the pack from).
+    const grantFilter = this.#grantFilter(now);
     const left = (
       model === null
-        ? sql.exec<{ left: number | null }>(`SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND model IS NULL${packFilter} AND expires_at > ? AND used < tokens`, now)
-        : sql.exec<{ left: number | null }>(`SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND (model IS NULL OR model = ?)${packFilter} AND expires_at > ? AND used < tokens`, model, now)
+        ? sql.exec<{ left: number | null }>(`SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND model IS NULL${packFilter}${grantFilter} AND expires_at > ? AND used < tokens`, now)
+        : sql.exec<{ left: number | null }>(`SELECT SUM(tokens - used) AS left FROM topups WHERE tokens > 0 AND (model IS NULL OR model = ?)${packFilter}${grantFilter} AND expires_at > ? AND used < tokens`, model, now)
     ).toArray()[0]?.left ?? 0;
     const reserved = (
       model === null
@@ -2349,10 +2388,12 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const reservedBy = (source: Source) => sql.exec<{ total: number | null }>("SELECT SUM(amount) AS total FROM reservations WHERE source = ?", source).toArray()[0]?.total ?? 0;
     const plan = row ? this.#plan(now) : "free";
     const billing = this.#billing();
-    const topups = sql.exec<{ left: number | null }>("SELECT SUM(tokens - used) AS left FROM topups WHERE expires_at > ?", now).toArray()[0]?.left ?? 0;
+    // ENG-651: what top-ups may still serve after a plan has ended: its pack, never its admin grants.
+    const grantFilter = billing.tier !== null && plan !== "pro" ? " AND (id NOT LIKE 'grant:%' OR id LIKE 'grant:auto-cap-%')" : "";
+    const topups = sql.exec<{ left: number | null }>(`SELECT SUM(tokens - used) AS left FROM topups WHERE expires_at > ?${grantFilter}`, now).toArray()[0]?.left ?? 0;
     const topupTokensLeft = Math.max(0, topups - reservedBy("topup"));
     const topupTokensExpiresAt =
-      sql.exec<{ at: number | null }>("SELECT MIN(expires_at) AS at FROM topups WHERE tokens > 0 AND expires_at > ? AND used < tokens", now).toArray()[0]?.at ?? null;
+      sql.exec<{ at: number | null }>(`SELECT MIN(expires_at) AS at FROM topups WHERE tokens > 0 AND expires_at > ? AND used < tokens${grantFilter}`, now).toArray()[0]?.at ?? null;
     const topupUsdLeft = Math.max(0, Math.round((this.#creditLeft(now) - this.#inFlight("credit").usd) * 1e6) / 1e6);
     const topupUsdExpiresAt =
       sql.exec<{ at: number | null }>("SELECT MIN(expires_at) AS at FROM topups WHERE usd IS NOT NULL AND expires_at > ? AND used_usd < usd", now).toArray()[0]?.at ?? null;

@@ -179,6 +179,7 @@ describe("runtime settings (units)", () => {
       onboardingTips: false,
       onboardingNudge: false,
       nudgeExperimentStartsAt: 0,
+      // ENG-495: the low-cache warning, dark behind its flag.
       lowCacheWarning: false,
       dlOnly: false,
       allowOtherHarnesses: true,

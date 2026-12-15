@@ -86,12 +86,13 @@ describe("runSelfTest", () => {
     const o = capture();
     const result = await runSelfTest(KEY, { env: {}, fetch: r.fetch, out: o.out });
 
-    assert.deepEqual(result, { ok: false, step: "key" });
+    assert.deepEqual(result, { ok: false, step: "key", status: 401, reason: "refused" });
     assert.ok(!r.paths().includes("/v1/models"), "no further steps run");
+    assert.match(o.text(), /key not accepted \(HTTP 401\)/);
     assert.match(o.text(), /dl login/);
     const reports = r.calls.filter((call) => call.url.endsWith("/v1/selftest"));
     assert.equal(reports.length, 1);
-    assert.deepEqual(bodyOf(reports[0]!.init), { result: "fail", step: "key" });
+    assert.deepEqual(bodyOf(reports[0]!.init), { result: "fail", step: "key", status: 401, reason: "refused" });
   });
 
   it("stops at the model when the list is empty", async () => {
@@ -102,11 +103,70 @@ describe("runSelfTest", () => {
     assert.match(o.text(), /didn't list a model/);
   });
 
-  it("stops at the token when the model doesn't answer", async () => {
-    const r = healthy({ "/v1/chat/completions": () => json({ error: "boom" }, 500) });
+  it("stops at the token when the service fails, and says it's on our side", async () => {
+    const r = healthy({ "/v1/chat/completions": () => json({ error: { code: "internal", message: "Something broke." } }, 500) });
     const o = capture();
-    assert.deepEqual(await runSelfTest(KEY, { env: {}, fetch: r.fetch, out: o.out }), { ok: false, step: "token" });
+    assert.deepEqual(await runSelfTest(KEY, { env: {}, fetch: r.fetch, out: o.out }), { ok: false, step: "token", status: 500, reason: "server" });
+    const text = o.text();
+    assert.match(text, /one token generated \(HTTP 500 · internal\)/);
+    assert.match(text, /Something broke\./);
+    assert.match(text, /on our side/);
+    assert.match(text, /contact@directionallylocal\.com/);
+  });
+
+  it("keeps the connection advice when the answer has no token", async () => {
+    const r = healthy({ "/v1/chat/completions": () => json({ choices: [] }) });
+    const o = capture();
+    assert.deepEqual(await runSelfTest(KEY, { env: {}, fetch: r.fetch, out: o.out }), { ok: false, step: "token", reason: "other" });
     assert.match(o.text(), /didn't answer/);
+  });
+
+  it("shows a 402's message, when the allowance resets and where to go", async () => {
+    const r = healthy({
+      "/v1/chat/completions": () =>
+        json({ error: { code: "free_plan_limit", message: "You've used all your Free tokens this week.", resetsAt: "2026-11-16T00:00:00.000Z", plansUrl: "https://dl.new" } }, 402),
+    });
+    const o = capture();
+    const result = await runSelfTest(KEY, { env: {}, fetch: r.fetch, out: o.out });
+    assert.deepEqual(result, { ok: false, step: "token", status: 402, reason: "cap" });
+    const text = o.text();
+    assert.match(text, /one token generated \(HTTP 402 · free_plan_limit\)/);
+    assert.match(text, /You've used all your Free tokens this week\./);
+    assert.match(text, /It resets Mon, Nov 16, 2026, 00:00 UTC\./);
+    assert.match(text, /Pick a plan at https:\/\/dl\.new\./);
+    const reports = r.calls.filter((call) => call.url.endsWith("/v1/selftest"));
+    assert.deepEqual(bodyOf(reports[0]!.init), { result: "fail", step: "token", status: 402, reason: "cap" });
+  });
+
+  it("shows a 429 as busy, with the Retry-After seconds", async () => {
+    const r = healthy({
+      "/v1/chat/completions": () =>
+        new Response(JSON.stringify({ error: { code: "rate_limited", message: "Too many requests. Try again in 30 seconds." } }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "30" },
+        }),
+    });
+    const o = capture();
+    const result = await runSelfTest(KEY, { env: {}, fetch: r.fetch, out: o.out });
+    assert.deepEqual(result, { ok: false, step: "token", status: 429, reason: "rate" });
+    const text = o.text();
+    assert.match(text, /one token generated \(HTTP 429 · rate_limited\)/);
+    assert.match(text, /busy right now/);
+    assert.match(text, /Try again in 30 seconds/);
+    assert.match(text, /Run dl again/);
+  });
+
+  it("keeps the connection advice when the request throws, and reports a network failure", async () => {
+    const r = healthy({ "/v1/chat/completions": () => { throw new Error("offline"); } });
+    const o = capture();
+    const result = await runSelfTest(KEY, { env: {}, fetch: r.fetch, out: o.out });
+    assert.deepEqual(result, { ok: false, step: "token", reason: "network" });
+    const text = o.text();
+    assert.match(text, /one token generated\n/);
+    assert.ok(!text.includes("(HTTP"), "a thrown request has no status to show");
+    assert.match(text, /Check your connection/);
+    const reports = r.calls.filter((call) => call.url.endsWith("/v1/selftest"));
+    assert.deepEqual(bodyOf(reports[0]!.init), { result: "fail", step: "token", reason: "network" });
   });
 
   it("stops at the file when the temp directory is missing", async () => {

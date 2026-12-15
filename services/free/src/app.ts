@@ -1,6 +1,7 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
+import { adminCampaigns } from "./campaign-readout.js";
 import { EXPORT_PATH, exportDurableObjects } from "./export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
@@ -630,7 +631,7 @@ export function createHandler(options: HandlerOptions = {}): {
       } catch (error) {
         console.error("user emails (daily): run failed", error instanceof Error ? error.name : "error");
       }
-      // Experiment C1: the low-cache warning, off by default; nothing goes until
+      // Experiment C1, the low-cache warning, off by default: nothing goes until
       // lowCacheWarning is on, which waits for Sina's approval of the copy.
       try {
         await scheduledLowCache(env, config, fetcher, now(), emailGapMs);
@@ -7599,6 +7600,12 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (rest === "deepseek-test" || rest === "deepseek-test/rollback" || rest === "deepseek-test/end" || rest === "deepseek-test/activate") return adminDeepseekTest(c, rest, method, now, config);
 
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
+  // ENG-609: sign-ups and paid subscriptions by campaign (first and last touch), full list, and
+  // one campaign's last 7 days for the link's owner. Counts only, never an identity.
+  if (rest === "campaigns" || rest.startsWith("campaigns/")) {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/campaigns or /admin/campaigns/<slug>.");
+    return adminCampaigns(c, rest === "campaigns" ? undefined : rest.slice("campaigns/".length));
+  }
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
   if (method === "GET" && rest === "referrals") {
     // ENG-477: referrals per UTC week in ?from=&to= (ISO dates, default the last 28 days), and the
@@ -10027,11 +10034,13 @@ async function agentPick(c: Ctx): Promise<Response> {
 }
 
 /**
- * POST /v1/selftest {result: "pass" | "fail", step?} → 202 {ok: true}: dl's first-run setup
- * check (selftest-report.ts), reported once so activation can be measured. Needs the dl key (or
- * any other key or sign-in of the account); spends nothing, so it isn't held to grants or the
- * tool keys switch. One funnel row per account per UTC day (selftest:<githubId>:<day>), props
- * {result} and, on a fail, {step}. 20 an hour per account.
+ * POST /v1/selftest {result: "pass" | "fail", step?, status?, reason?} → 202 {ok: true}: dl's
+ * first-run setup check (selftest-report.ts), reported once so activation can be measured. Needs
+ * the dl key (or any other key or sign-in of the account); spends nothing, so it isn't held to
+ * grants or the tool keys switch. One funnel row per account per UTC day
+ * (selftest:<githubId>:<day>), props {result} and, on a fail, {step, status?, reason?}: the HTTP
+ * status the service answered with and why it failed (ENG-481). A pass carries neither. 20 an
+ * hour per account.
  */
 async function selfTestReport(c: Ctx): Promise<Response> {
   if (Number(c.request.headers.get("content-length") ?? 0) > SELFTEST_MAX_BYTES) return apiError(413, "too_large", "A selftest body is under 1 KB.");
@@ -10049,7 +10058,12 @@ async function selfTestReport(c: Ctx): Promise<Response> {
     at: c.now(),
     event: "selftest",
     account: identity.githubId,
-    props: { result: parsed.value.result, ...(parsed.value.step ? { step: parsed.value.step } : {}) },
+    props: {
+      result: parsed.value.result,
+      ...(parsed.value.step ? { step: parsed.value.step } : {}),
+      ...(parsed.value.status !== null ? { status: parsed.value.status } : {}),
+      ...(parsed.value.reason ? { reason: parsed.value.reason } : {}),
+    },
   });
   return json({ ok: true }, 202);
 }
