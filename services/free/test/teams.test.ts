@@ -164,7 +164,9 @@ describe("team plans: the manual set-up (ENG-189)", () => {
     assert.equal(second.status, 402, await second.clone().text());
     const error = await errorOf(second);
     assert.equal(error.code, "plan_limit");
-    assert.match(error.message, /Resets Mon 00:00 UTC/);
+    // ENG-490: the seat's own week and cache rate, the reset, and where the fix is; no plan figure.
+    assert.match(error.message, /^Your Team week is used up: 4\.01K real tokens, 95% cached\. Your week resets Mon 00:00 UTC\./);
+    assert.match(error.message, /How to fix it, with worked examples: https:\/\/dl\.new\/pricing/);
 
     // Bob's own meter is untouched: no pooling.
     const bobFirst = await chat(service, bob, MODEL);

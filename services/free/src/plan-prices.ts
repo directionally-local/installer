@@ -18,6 +18,13 @@ import { TEAM_TIERS, isTeamTier } from "./team-plans.js";
 /** The rate helpers live in plans.ts; re-exported so every copy surface imports them from here. */
 export { rateDisplay, rateText } from "./plans.js";
 
+/**
+ * The guide that explains what a low cache rate costs and how to fix it, with worked examples
+ * (ENG-490, Sina 15 Dec). One constant for every surface: dl.new/caching the hour Joe's page is
+ * live, dl.new/pricing until then, so no shipped string ever links a 404.
+ */
+export const PLAN_GUIDE_URL = "https://dl.new/pricing";
+
 export const PLAN_IDS = PAID_PLANS;
 export const STANDARD_PLAN_IDS = STANDARD_PLANS;
 export const FAST_PLAN_IDS = FAST_PLANS;

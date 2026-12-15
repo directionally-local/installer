@@ -197,12 +197,19 @@ describe("paid plans: the numbers", () => {
     const cfg = config();
     const plus = { plan: "plus" as const, fallback: false, deepseekAvailable: true, config: cfg, now: NOW };
     const cap = countedLimit(300_000_000, cfg.cachedTokenWeight);
-    // Sina's rule (15 Dec): a 59.5%-cached week that spent Plus's week reads its own real tokens and
-    // cache share, then what the week is worth at that rate. No "Upgrade to Max for 1B/week".
+    // Sina's rule (15 Dec 10:39, final): a 59.5%-cached week that spent Plus's week says what their
+    // rate cost, once, then where the fix is. No "Upgrade to Max for 1B/week", no plan pitch.
     const low = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap }, week: { share: 0.595, realUsed: 46_000_000 } });
     assert.equal(low.kind, "refuse");
     const lowMessage = low.kind === "refuse" ? low.message : "";
-    assert.ok(lowMessage.startsWith("You've used your 300M week: 46M real tokens, 59.5% cached. At this cache rate 300M is about 46M of real work. Resets Mon 00:00 UTC (in 4d 12h)."), lowMessage);
+    assert.ok(
+      lowMessage.startsWith(
+        "Your Plus week is used up: 46M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. Plus is $20 a month for 300M real tokens a week; at your cache rate that is 46M. How to fix it, with worked examples: https://dl.new/pricing",
+      ),
+      lowMessage,
+    );
+    // What still serves is a fact about this plan, not a pitch, so it stays.
+    assert.match(lowMessage, /Kimi K3\.1 still has/, lowMessage);
     assert.doesNotMatch(lowMessage, /Upgrade to Max|\b1B\b|Weekly budget used/, lowMessage);
     assert.doesNotMatch(lowMessage, /450M|90M/, lowMessage);
     // The Fast line's single model is its whole week, and gets the same sentence.
@@ -210,7 +217,7 @@ describe("paid plans: the numbers", () => {
     const fast = decide({ plan: "fast20", requested: MODEL, counted: { [MODEL]: fastCap }, fallback: false, deepseekAvailable: true, config: cfg, now: NOW, week: { share: 0.595, realUsed: 6_150_000 } });
     assert.equal(
       fast.kind === "refuse" ? fast.message : "",
-      "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). You've used your 40M week: 6.15M real tokens, 59.5% cached. At this cache rate 40M is about 6.15M of real work.",
+      "Your Fast $20 week is used up: 6.15M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. Fast $20 is $20 a month for 40M real tokens a week; at your cache rate that is 6.15M. How to fix it, with worked examples: https://dl.new/pricing",
     );
     // At or above the 95.5% mix the plan's own figure is true, so the copy is unchanged.
     for (const share of [0.955, 0.96, 0.99]) {
@@ -220,13 +227,17 @@ describe("paid plans: the numbers", () => {
     }
     // Just below it, the explanation appears.
     const under = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap }, week: { share: 0.95, realUsed: 290_000_000 } });
-    assert.match(under.kind === "refuse" ? under.message : "", /At this cache rate 300M is about 290M of real work/, under.kind === "refuse" ? under.message : "");
+    assert.match(
+      under.kind === "refuse" ? under.message : "",
+      /^Your Plus week is used up: 290M real tokens, 95% cached\. .*at your cache rate that is 290M\. How to fix it, with worked examples: /,
+      under.kind === "refuse" ? under.message : "",
+    );
     // No week's numbers (an older caller): the line stays as it was.
     const noWeek = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap } });
     assert.match(noWeek.kind === "refuse" ? noWeek.message : "", /^Weekly budget used: 100%/);
     // Kimi's allowance is its own (ENG-310): no cache explanation on it, even on a low-cache week.
     const kimi = decide({ ...plus, requested: KIMI, counted: { [KIMI]: 96_150 }, week: { share: 0.595, realUsed: 46_000_000 } });
-    assert.doesNotMatch(kimi.kind === "refuse" ? kimi.message : "", /At this cache rate/, kimi.kind === "refuse" ? kimi.message : "");
+    assert.doesNotMatch(kimi.kind === "refuse" ? kimi.message : "", /How to fix it|cache rate/, kimi.kind === "refuse" ? kimi.message : "");
   });
 
   it("ENG-369: a cap-hit refusal names the model that hit its cap and what is still served", () => {
@@ -325,7 +336,10 @@ describe("paid plans: through the API", () => {
     assert.equal(error.code, "plan_limit");
     // ENG-490 (Sina, 15 Dec): this week cached at 47.5%, below the 95.5% mix, so the refusal is the
     // user's own numbers and the cache explanation, never Starter's 62M or Plus's 300M.
-    assert.equal(error.message, "You've used your 62M week: 8M real tokens, 47.5% cached. At this cache rate 62M is about 7.44M of real work. Resets Mon 00:00 UTC (in 4d 12h).");
+    assert.equal(
+      error.message,
+      "Your Starter week is used up: 8M real tokens, 47.5% cached. Your week resets Mon 00:00 UTC. Starter is $7 a month for 62M real tokens a week; at your cache rate that is 7.44M. How to fix it, with worked examples: https://dl.new/pricing",
+    );
     assert.equal(error.upgradeUrl, "https://dl.new/upgrade");
     // Monday 00:00 UTC: a new week.
     service.clock.now = Date.UTC(2026, 10, 9);
