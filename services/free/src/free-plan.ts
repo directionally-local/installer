@@ -24,7 +24,7 @@
 
 import { allowanceTokens, approxTokens, countedFactor, countedLimit, PLAN_CACHED_SHARE, PLAN_MIX, PLAN_MIX_LABEL, WEEKS_PER_MONTH, type PlanSettingsConfig } from "./plans.js";
 import { DEEPSEEK_MODEL } from "./models.js";
-import { PLANS } from "./plan-prices.js";
+import { PLANS, PLAN_GUIDE_URL } from "./plan-prices.js";
 import { weekEnd, weekStart } from "./week.js";
 
 export const FREE_PLAN_MODES = ["off", "on"] as const;
@@ -116,10 +116,10 @@ const CACHING = `(${PLAN_MIX_LABEL})`;
 /**
  * The guide that explains what a low cache rate costs and how to fix it, with worked examples
  * (ENG-490, Sina 15 Dec: "there should be a link to a guide… we want to educate the user"). One
- * constant on the Free side, and the paid copy imports it (plan-limits.ts) so both flip together:
+ * constant for every surface (plan-prices.ts PLAN_GUIDE_URL), so Free and paid flip together:
  * dl.new/caching the hour Joe's page is live, dl.new/pricing until then, so nothing links a 404.
  */
-export const FREE_PLAN_GUIDE_URL = "https://dl.new/pricing";
+export const FREE_PLAN_GUIDE_URL = PLAN_GUIDE_URL;
 
 /**
  * How much work the same plan loses at this cache share, as the copy writes it (ENG-490, Sina 15
