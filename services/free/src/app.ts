@@ -6599,6 +6599,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       else await task;
     }
   }
+  // ENG-687: old dl clients never call POST /v1/invite/shown, so the router puts the invite
+  // line in the answer itself, once a week per account, for every client version. Same
+  // wording as the Free cap message (no days suffix), only on a 200 answer.
+  if (answered.status === 200 && referralLine !== undefined && !unmetered && (await person.claimPlanNotice("invite:inband", c.now()))) {
+    notices.push(referralLine);
+  }
   // A personal notice (personal-notice.ts), at most once a UTC day: out of band, in x-dl-notice.
   // Its text only: the claim URL is a bearer link, so it never enters the answer or the header.
   let personalNotice: string | undefined;
