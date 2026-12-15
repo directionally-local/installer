@@ -1,0 +1,90 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { DatabaseSync } from "node:sqlite";
+import { createService, MODEL, servedRecently, type Service } from "./harness.js";
+
+// After the harness: app.js loads cloudflare:workers, which the harness's loader resolves.
+const { FAILOVER_BUDGET_MS } = await import("../src/app.js");
+
+/**
+ * ENG-518, failover budget: a request that has already waited out the budget stops starting new
+ * upstream hops instead of walking the rest of the chain (each first-byte timeout is 30 s, so a
+ * three-hop walk held the tab for 72 s in the 10 Dec logs). No upstream is skipped up front for
+ * its prompt size: Open Relay serves a 475,049-token DeepSeek prompt with 200 (72 s cold,
+ * measured 15 Dec 2026), so a size-based skip moved cache-heavy sessions off their warm cache.
+ */
+
+const KEY = "or_test_secret";
+/** Open Relay first for everyone on DeepSeek (FIRST), like the Open Relay first-choice split. */
+const FIRST = { OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on", OPENRELAY_MODELS: MODEL, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" };
+
+let ips = 0;
+const ip = () => `10.32.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
+
+async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string }> {
+  const service = await createService({ OPEN_ADMISSION: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", ...vars });
+  const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+  // ENG-385: a share above 10 routes as written only once the upstream has served in the last 24h.
+  servedRecently(service, "openrelay");
+  return { service, token };
+}
+
+const chat = (service: Service, token: string, body: Record<string, unknown> = {}) =>
+  service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model: MODEL, messages: [{ role: "user", content: "hello" }], ...body } });
+
+function db(service: Service): DatabaseSync {
+  service.directory();
+  return (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
+}
+
+function rows(service: Service): Array<Record<string, any>> {
+  return db(service).prepare("SELECT model, upstream, status FROM requests ORDER BY id").all() as Array<Record<string, any>>;
+}
+
+/** A completion as Luminal answers it. */
+const answered = () =>
+  Response.json({ id: "x", object: "chat.completion", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "hi" } }], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } });
+
+describe("ENG-518: the failover budget", () => {
+  it("stops starting new hops once the request has waited past the budget", async () => {
+    const { service, token } = await member(FIRST);
+    // The first hop spends the whole budget before it fails, as a 30 s timeout plus a slow 503 would.
+    service.setOpenRelay(() => {
+      service.clock.now += FAILOVER_BUDGET_MS + 1_000;
+      return Response.json({ error: { type: "api_error" } }, { status: 503 });
+    });
+    service.setLuminal(() => answered());
+    const response = await chat(service, token);
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as any;
+    assert.equal(body.error.code, "upstream_timeout");
+    assert.equal(body.error.reason, "failover_budget");
+    assert.equal(service.calls.luminal.length, 0, "the second hop is never started");
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"]]);
+  });
+
+  it("still fails over inside the budget", async () => {
+    const { service, token } = await member(FIRST);
+    service.setOpenRelay(() => {
+      service.clock.now += 20_000;
+      return Response.json({ error: { type: "api_error" } }, { status: 503 });
+    });
+    service.setLuminal(() => answered());
+    assert.equal((await chat(service, token)).status, 200);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"], ["luminal", "ok"]]);
+  });
+});
+
+describe("ENG-518: a long prompt keeps its first choice", () => {
+  it("still sends a prompt past Open Relay's published window to Open Relay first", async () => {
+    const { service, token } = await member(FIRST);
+    service.setOpenRelay(() => answered());
+    service.setLuminal(() => answered());
+    // About 400,000 real tokens by the estimate; Open Relay serves this (measured 15 Dec 2026).
+    const content = "x".repeat(1_600_000);
+    const response = await chat(service, token, { messages: [{ role: "user", content }], max_tokens: 16 });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(service.calls.openrelay.length, 1, "Open Relay is asked first");
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "ok"]]);
+  });
+});

@@ -45,7 +45,7 @@ import { PROVIDER_INQUIRY_MAX_BYTES, parseProviderInquiry, providerInquiriesJson
 import { NO_GITHUB_PATH, noGithubBody, noGithubClickAlert, noGithubJson, noGithubLeadAlert, noGithubSource, parseNoGithubLead } from "./no-github.js";
 import { ACCESS_REQUEST_MAX_BYTES, ACCESS_REQUEST_USAGE, ACCESS_REQUESTS_PER_DAY, parseAccessRequest } from "./access-request.js";
 import { cleanBatch, cleanGpuTelemetry, earlyAccessEmail, type GpuCount } from "./events.js";
-import { cleanDownload, cleanInstall, cleanWebEvent, MAX_TELEMETRY_BYTES } from "./telemetry.js";
+import { cleanCheckoutEvent, cleanDownload, cleanInstall, cleanWebEvent, MAX_TELEMETRY_BYTES } from "./telemetry.js";
 import {
   BLOCKED_MESSAGE,
   DEVICE_TAKEN_MESSAGE,
@@ -173,7 +173,7 @@ import {
 } from "./user-email-send.js";
 import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
-import { C1_COOLDOWN_DAYS, C1_MIN_DAYS_LEFT, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheBudget, lowCacheDue, lowCachePlan, lowCacheVariant, type LowCachePlan } from "./c1.js";
+import { C1_COOLDOWN_DAYS, C1_MIN_DAYS_LEFT, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -313,6 +313,9 @@ const LIMITS = {
   // (de-duped per visitor per UTC day).
   telemetryVisitIp: perMinute(120),
   telemetryCopyIp: perMinute(60),
+  // The plan page's checkout steps (ENG-658): a click and its redirect, generous because an
+  // office shares an address.
+  telemetryCheckoutIp: perMinute(60),
   // A GPU first run sends a handful of counts (detected, prompt, option, result) per machine.
   telemetryGpuIp: { capacity: 60, perHour: 60 },
   // Feedback is an email to the owner: a few at a time is plenty.
@@ -632,7 +635,7 @@ export function createHandler(options: HandlerOptions = {}): {
         console.error("user emails (daily): run failed", error instanceof Error ? error.name : "error");
       }
       // Experiment C1, the low-cache warning, off by default: nothing goes until
-      // lowCacheWarning is on, which waits for Sina's approval of the copy).
+      // lowCacheWarning is on, which waits for Sina's approval of the copy.
       try {
         await scheduledLowCache(env, config, fetcher, now(), emailGapMs);
       } catch (error) {
@@ -711,6 +714,7 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "POST" && path === "/v1/telemetry/install") return telemetry(c, "install");
   if (method === "POST" && path === "/v1/telemetry/visit") return websiteTelemetry(c, "visit");
   if (method === "POST" && path === "/v1/telemetry/install-copied") return websiteTelemetry(c, "copy");
+  if (method === "POST" && path === "/v1/telemetry/checkout") return checkoutTelemetry(c);
   if (method === "POST" && path === "/v1/telemetry/gpu") return telemetry(c, "gpu");
   if (method === "POST" && path === "/v1/telemetry/web") return webTelemetry(c);
   if (method === "POST" && path === "/v1/install-code/exchange") return installCodeExchange(c);
@@ -1340,6 +1344,23 @@ async function coolDownOpenRelay(c: Ctx, seconds: number): Promise<void> {
 /** How long an upstream is skipped after a 429 that didn't name a wait, and the longest wait a Retry-After may set. */
 const DEFAULT_UPSTREAM_COOLDOWN_S = 60;
 const MAX_UPSTREAM_COOLDOWN_S = 300;
+
+/**
+ * How long an upstream is skipped for one model after it sent nothing before its first-byte
+ * timeout (ENG-662). Shorter than a 429's 60 s default: a cold, very long prompt at a slow
+ * upstream looks the same as a stall, and ENG-518 showed Open Relay serves a 475,049-token
+ * prompt with 200 (72 s cold), so a timeout is weaker evidence than a 429.
+ */
+const TIMEOUT_UPSTREAM_COOLDOWN_S = 30;
+
+/**
+ * How long one request may keep starting new upstream hops after a failure (ENG-518). Its
+ * upstreams' first-byte timeouts are 30 s each, so without a budget one lost request walks three
+ * of them (72 s in the 10 Dec logs: Open Relay 30, DeepInfra 30, Luminal 12) while the tab waits.
+ * A hop that cannot start before the budget, or a prompt an upstream's window cannot take, ends
+ * the chain early instead of adding to it.
+ */
+export const FAILOVER_BUDGET_MS = 45_000;
 
 /** Seconds to skip an upstream after a 429: its Retry-After in seconds when it gives a usable one, else 60; never above 300. */
 export function upstreamCooldownSeconds(retryAfterHeader: string | null): number {
@@ -2207,12 +2228,26 @@ const LOW_CACHE_MODELS = BUDGET_MODELS.map((key) => PLAN_MODEL_KEYS[key]);
  * scope (Plus/Max are in the ENG-514 no-cap test; Lite, the Fast line, team seats and trials are
  * left out too).
  */
-async function lowCachePlanFor(env: Env, config: FreeConfig, githubId: number, now: number): Promise<{ plan: LowCachePlan; budgetCounted: number; usedCounted: number } | undefined> {
+async function lowCachePlanFor(env: Env, config: FreeConfig, githubId: number, now: number): Promise<{ plan: LowCachePlan; state: PlanState } | undefined> {
   const state = await env.ACCOUNT.getByName(accountObjectName(githubId)).planState(now, LOW_CACHE_MODELS, config);
-  const plan = lowCachePlan(state.tier, state.trial !== null);
-  if (plan === undefined) return undefined;
-  const { budgetCounted, usedCounted } = lowCacheBudget(plan, state.counted, state.budgetDrawnUnits, config, state.extra);
-  return { plan, budgetCounted, usedCounted };
+  // Only a trial that is still running is out of scope: a card trial that converted keeps a
+  // TrialMeter with active: false, and that account is on its paid plan now.
+  const plan = lowCachePlan(state.tier, state.trial?.active === true);
+  return plan === undefined ? undefined : { plan, state };
+}
+
+/**
+ * The candidate's budget numbers: its due-ness under its plan's own budget, the counted budget
+ * it is measured against, and this week's draw against that budget.
+ */
+function lowCacheBudgetFor(input: { plan: LowCachePlan; state: PlanState; usage: LowCacheUsage; config: FreeConfig; daysLeft: number }): { due: boolean; budgetCounted: number; usedCounted: number } {
+  const { plan, state, usage, config, daysLeft } = input;
+  if (plan === "free") {
+    const budget = lowCacheFreeBudget(usage, config);
+    return { due: lowCacheFreeDue(usage, config, daysLeft), budgetCounted: budget?.budgetCounted ?? 0, usedCounted: budget === undefined ? 0 : (state.counted[budget.model] ?? 0) };
+  }
+  const budget = lowCacheStarterBudget(state.counted, state.budgetDrawnUnits, config, state.extra);
+  return { due: lowCacheDue({ usage, budgetCounted: budget.budgetCounted, cachedTokenWeight: config.cachedTokenWeight, daysLeft }), budgetCounted: budget.budgetCounted, usedCounted: budget.usedCounted };
 }
 
 /**
@@ -2240,6 +2275,7 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
     weekTo: now + 1,
     cooldownDay: Math.floor(now / DAY_MS) - C1_COOLDOWN_DAYS,
     period: String(week),
+    models: LOW_CACHE_MODELS,
     adminIds: [...config.adminGithubIds],
     includeAdmins: config.userEmailsToAdmins,
   });
@@ -2253,14 +2289,15 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
     try {
       const planFor = await lowCachePlanFor(env, config, candidate.githubId, now);
       if (planFor === undefined) continue;
-      const usage = { promptTokens: candidate.promptTokens, cachedTokens: candidate.cachedTokens, completionTokens: candidate.completionTokens, days: candidate.days };
-      if (!lowCacheDue({ usage, budgetCounted: planFor.budgetCounted, cachedTokenWeight: config.cachedTokenWeight, daysLeft })) continue;
+      const usage = { promptTokens: candidate.promptTokens, cachedTokens: candidate.cachedTokens, completionTokens: candidate.completionTokens, days: candidate.days, models: candidate.models };
+      const budget = lowCacheBudgetFor({ plan: planFor.plan, state: planFor.state, usage, config, daysLeft });
+      if (!budget.due) continue;
       const share = cacheShare(candidate.promptTokens, candidate.cachedTokens)!;
       const variant = await lowCacheVariant(candidate.githubId);
       const assigned = {
         variant,
         cacheShare: Math.round(share * 10_000) / 10_000,
-        budgetUsedPct: planFor.budgetCounted > 0 ? Math.round((planFor.usedCounted / planFor.budgetCounted) * 1000) / 10 : 0,
+        budgetUsedPct: budget.budgetCounted > 0 ? Math.round((budget.usedCounted / budget.budgetCounted) * 1000) / 10 : 0,
       };
       if (variant === "control") {
         // Assigned but never emailed: the control arm's rows are the holdout's denominator.
@@ -2311,6 +2348,7 @@ async function adminLowCachePreview(c: Ctx, config: FreeConfig): Promise<Respons
     weekTo: now + 1,
     cooldownDay: Math.floor(now / DAY_MS) - C1_COOLDOWN_DAYS,
     period: String(week),
+    models: LOW_CACHE_MODELS,
     adminIds: [...config.adminGithubIds],
     includeAdmins: config.userEmailsToAdmins,
   });
@@ -2318,18 +2356,20 @@ async function adminLowCachePreview(c: Ctx, config: FreeConfig): Promise<Respons
   for (const row of rows) {
     const planFor = await lowCachePlanFor(c.env, config, row.githubId, now);
     if (planFor === undefined) continue;
-    const usage = { promptTokens: row.promptTokens, cachedTokens: row.cachedTokens, completionTokens: row.completionTokens, days: row.days };
-    if (!lowCacheDue({ usage, budgetCounted: planFor.budgetCounted, cachedTokenWeight: config.cachedTokenWeight, daysLeft })) continue;
+    const usage = { promptTokens: row.promptTokens, cachedTokens: row.cachedTokens, completionTokens: row.completionTokens, days: row.days, models: row.models };
+    const budget = lowCacheBudgetFor({ plan: planFor.plan, state: planFor.state, usage, config, daysLeft });
+    if (!budget.due) continue;
     const share = cacheShare(row.promptTokens, row.cachedTokens)!;
+    const freeBudget = planFor.plan === "free" ? lowCacheFreeBudget(usage, config) : undefined;
     candidates.push({
       githubId: row.githubId,
       login: row.login,
       plan: planFor.plan,
       variant: await lowCacheVariant(row.githubId),
       cacheSharePct: Math.round(share * 10_000) / 100,
-      cacheMissCounted: Math.round(cacheMissCounted(row.promptTokens, row.cachedTokens, config.cachedTokenWeight)),
-      budgetCounted: planFor.budgetCounted,
-      budgetUsedPct: planFor.budgetCounted > 0 ? Math.round((planFor.usedCounted / planFor.budgetCounted) * 1000) / 10 : 0,
+      cacheMissCounted: Math.round(freeBudget?.cacheMiss ?? cacheMissCounted(row.promptTokens, row.cachedTokens, config.cachedTokenWeight)),
+      budgetCounted: budget.budgetCounted,
+      budgetUsedPct: budget.budgetCounted > 0 ? Math.round((budget.usedCounted / budget.budgetCounted) * 1000) / 10 : 0,
     });
   }
   const email = candidates.filter((candidate) => candidate.variant === "email");
@@ -5213,6 +5253,36 @@ async function websiteTelemetry(c: Ctx, kind: "visit" | "copy"): Promise<Respons
 }
 
 /**
+ * POST /v1/telemetry/checkout {phase: "clicked" | "redirected", plan, signedIn, referrer?, ua?,
+ * session?} (ENG-658): the dl.new plan page's own two checkout steps, one funnel row each. The
+ * service already records `checkout_started` when it creates the Checkout (one row per Session);
+ * these say whether the click reached the API and whether the browser then navigated to Stripe's
+ * URL, which is where yesterday's 13 sessions and 0 payments went wrong. Anonymous like the other
+ * telemetry: no IP (the rate-limit key is a salted hash), no login, no email. A random id per
+ * report, so two clicks are two rows.
+ */
+async function checkoutTelemetry(c: Ctx): Promise<Response> {
+  const day = Math.floor(c.now() / DAY_MS);
+  const ipKey = await hashNetwork(c.config, `telemetry:${day}`, c.ipNet);
+  const retry = await limited(c, `telemetry:checkout:${ipKey}`, LIMITS.telemetryCheckoutIp);
+  if (retry !== undefined) return rateLimited(retry);
+  if (Number(c.request.headers.get("content-length") ?? 0) > MAX_TELEMETRY_BYTES) return apiError(413, "too_large", "A telemetry body is under 1 KB.");
+  const text = await c.request.text();
+  if (text.length > MAX_TELEMETRY_BYTES) return apiError(413, "too_large", "A telemetry body is under 1 KB.");
+  const event = cleanCheckoutEvent(parseJson(text));
+  if (typeof event === "string") return apiError(400, "invalid_request", event);
+  const { phase, plan, signedIn, referrer, ua, session } = event;
+  // The row is the point of the request, so it is awaited rather than left to c.background.
+  await recordFunnel(c, {
+    id: `checkout-${phase}:${crypto.randomUUID()}`,
+    at: c.now(),
+    event: phase === "clicked" ? "checkout_clicked" : "checkout_redirected",
+    props: { plan, signedIn, ...(referrer ? { referrer } : {}), ...(ua ? { ua } : {}), ...(session ? { session } : {}) },
+  });
+  return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+}
+
+/**
  * A "yes" to GPU early access may carry an email address (events.ts earlyAccessEmail): kept, apart from
  * the anonymous count, in early_access_leads, one row per inbox and vendor. A malformed or
  * blocked (blockedEmails) address is dropped silently; the count above stands either way. The
@@ -6256,6 +6326,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const [next, ...rest] = steps;
     if (!next) return undefined;
     return async (): Promise<Response> => {
+      // ENG-518: the request has already waited out the failover budget, so it fails once here
+      // instead of walking upstreams the person will give up on anyway.
+      if (c.now() - started >= FAILOVER_BUDGET_MS) {
+        await countLimitHit("failover_budget");
+        return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "failover_budget" });
+      }
       const again = await reserveFor(pool, next);
       if (!again.ok) return (again.code === "plan_limit" ? await planLimitError(again) : undefined) ?? apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(again.allowance));
       const response = await attempt(next.model, next.provider, again, rest);
@@ -7120,7 +7196,13 @@ async function compatibleChat(
   } catch {
     return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, null, { status: "upstream_unreachable", outcome: "error" });
   }
-  if (response === "timeout") return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
+  if (response === "timeout") {
+    // ENG-662: the upstream sent nothing before its first-byte budget. Skip it for this model
+    // for a short window, through the same store the 429 path uses, so the next requests start
+    // on a backup instead of each paying the same wait. A failed write never fails the request.
+    await coolDownUpstream(c, target.upstream, input.model.id, TIMEOUT_UPSTREAM_COOLDOWN_S);
+    return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
+  }
   const ttfbMs = c.now() - started;
 
   if (!response.ok) {
@@ -7639,6 +7721,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ from, to, reason, dryRun, deleted, log: dryRun ? null : { key: "status_void" } }, 200);
   }
   if (method === "GET" && rest === "funnel/copies") return adminFunnelCopies(c);
+  if (method === "GET" && rest === "funnel/checkout") return adminFunnelCheckout(c);
   if (method === "GET" && rest === "funnel/refused") return adminFunnelRefused(c);
   if (method === "GET" && rest === "no-github") {
     // "Don't have GitHub?" clicks per day and source over ?days= (1 to 366, default 30), and the answers.
@@ -8933,6 +9016,22 @@ async function adminFunnelCopies(c: Ctx): Promise<Response> {
   const until = untilRaw === null ? now : Number(untilRaw);
   if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
   return json({ since, until, ...(await directory(c).copyMethods(since, until)) });
+}
+
+/** GET /admin/funnel/checkout?since=<ms>&until=<ms>: the page's checkout_clicked/checkout_redirected rows in the window (ENG-658). */
+async function adminFunnelCheckout(c: Ctx): Promise<Response> {
+  const now = c.now();
+  const sinceRaw = c.url.searchParams.get("since");
+  const untilRaw = c.url.searchParams.get("until");
+  const since = sinceRaw === null ? now - DAY_MS : Number(sinceRaw);
+  const until = untilRaw === null ? now : Number(untilRaw);
+  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
+  const [rows, sessions] = await Promise.all([directory(c).checkoutRows({ since, until }), directory(c).checkoutSessions({ since, until })]);
+  // The join the issue asks for: of the sessions the service created, how many tabs reported
+  // reaching Stripe (checkout_redirected) and how many never did. A pair a minute apart looks
+  // like a session created, no redirect, then a retry.
+  const summary = { sessions: sessions.length, redirected: sessions.filter((session) => session.redirectedAt !== null).length, clicked: rows.filter((row) => row.event === "checkout_clicked").length };
+  return json({ since, until, summary, sessions, rows });
 }
 
 async function adminMetrics(c: Ctx): Promise<Response> {

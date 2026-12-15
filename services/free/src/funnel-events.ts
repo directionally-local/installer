@@ -24,6 +24,12 @@
  *
  * `invite_shown` (ENG-479) is a branch event: one row per time the invite line is put in front of
  * a person, with `props.surface` = "cli" or "usage". Never the link, the code or a token.
+ *
+ * `checkout_clicked` and `checkout_redirected` (ENG-658) are branch/diagnostic events, not path
+ * steps: a check that the plan page's click reached the API, and that the browser then navigated
+ * to the Stripe URL. They are anonymous (no account, no IP, no login, no email) and one row per
+ * event, so two clicks are two rows; `props.session` joins a redirect to the service's own
+ * `checkout_started` row.
  */
 export const FUNNEL_EVENTS = [
   "web_visit",
@@ -57,6 +63,9 @@ export const FUNNEL_EVENTS = [
   "r1_shown",
   // ENG-479: the invite line was put in front of a person (props.surface: "cli" or "usage").
   "invite_shown",
+  // ENG-658: the plan page's own two checkout steps. Branch/diagnostic events, not path steps.
+  "checkout_clicked",
+  "checkout_redirected",
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
@@ -64,9 +73,11 @@ export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
  * The only prop keys a row may carry. `path`, `utm_source`, `utm_campaign`, `referrer`,
  * `variant` and `method` are the website steps' (ENG-151): the page, the link's tags, the
  * referring host, the hero variant (?v=a|b|c|d) and the install method the copy button used
- * (curl or npm), never anything about the person.
+ * (curl or npm), never anything about the person. `ua`, `signedIn` and `session` are the
+ * checkout steps' (ENG-658): the browser's own user-agent string, whether the page had a dl.new
+ * session, and Stripe's opaque Checkout session id.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "status", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "status", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct", "ua", "signedIn", "session"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 
@@ -229,6 +240,97 @@ export function refusalRows(sql: Sql, window: { since: number; until: number; ac
       ? sql.exec<{ id: string; at: number; account: number | null; props: string | null }>("SELECT id, at, account, props FROM funnel_events WHERE event = 'free_refused' AND at >= ? AND at <= ? ORDER BY at DESC, id LIMIT ?", window.since, window.until, limit)
       : sql.exec<{ id: string; at: number; account: number | null; props: string | null }>("SELECT id, at, account, props FROM funnel_events WHERE event = 'free_refused' AND at >= ? AND at <= ? AND account = ? ORDER BY at DESC, id LIMIT ?", window.since, window.until, window.account, limit);
   return rows.toArray().map((row) => ({ id: row.id, at: row.at, account: row.account, reason: prop(row.props, "reason") }));
+}
+
+/**
+ * One checkout step as the plan page reported it (ENG-658): the event, the plan, whether the page
+ * had a dl.new session, the referring host, the browser's user-agent string and, on a redirect,
+ * Stripe's Checkout session id. Anonymous: no account, no IP, no login, no email.
+ */
+export interface FunnelCheckoutRow {
+  id: string;
+  at: number;
+  event: "checkout_clicked" | "checkout_redirected";
+  account: number | null;
+  plan: string | null;
+  signedIn: string | null;
+  referrer: string | null;
+  ua: string | null;
+  session: string | null;
+}
+
+/**
+ * GET /admin/funnel/checkout: the page's checkout_clicked/checkout_redirected rows in
+ * [since, until], newest first, so support can see whether a click reached the API and whether
+ * the browser then navigated to Stripe (ENG-658). `since`/`until` are Unix milliseconds.
+ */
+export function checkoutRows(sql: Sql, window: { since: number; until: number }, limit = 500): FunnelCheckoutRow[] {
+  return sql
+    .exec<{ id: string; at: number; event: "checkout_clicked" | "checkout_redirected"; account: number | null; props: string | null }>(
+      "SELECT id, at, event, account, props FROM funnel_events WHERE event IN ('checkout_clicked','checkout_redirected') AND at >= ? AND at <= ? ORDER BY at DESC, id LIMIT ?",
+      window.since,
+      window.until,
+      limit,
+    )
+    .toArray()
+    .map((row) => ({
+      id: row.id,
+      at: row.at,
+      event: row.event,
+      account: row.account,
+      plan: prop(row.props, "plan"),
+      signedIn: prop(row.props, "signedIn"),
+      referrer: prop(row.props, "referrer"),
+      ua: prop(row.props, "ua"),
+      session: prop(row.props, "session"),
+    }));
+}
+
+/**
+ * One Checkout session and whether its tab ever reached Stripe (ENG-658): the service's own
+ * `checkout_started` row (id `checkout:<session>`) joined to the page's `checkout_redirected` row
+ * by the same Stripe session id. `redirectedAt` is null when the session was created but no tab
+ * ever reported leaving for Stripe's URL. This is the join that answers "13 sessions, how many
+ * reached Stripe", newest session first.
+ */
+export interface FunnelCheckoutSession {
+  session: string;
+  startedAt: number;
+  plan: string | null;
+  account: number | null;
+  redirectedAt: number | null;
+  signedIn: string | null;
+  referrer: string | null;
+  ua: string | null;
+}
+
+/** GET /admin/funnel/checkout: Checkout sessions in [since, until] with whether each one redirected (ENG-658). */
+export function checkoutSessions(sql: Sql, window: { since: number; until: number }, limit = 500): FunnelCheckoutSession[] {
+  const rows = sql
+    .exec<{ id: string; at: number; event: string; account: number | null; props: string | null }>(
+      "SELECT id, at, event, account, props FROM funnel_events WHERE event IN ('checkout_started','checkout_redirected') AND at >= ? AND at <= ? ORDER BY at DESC, id DESC",
+      window.since,
+      window.until,
+    )
+    .toArray();
+  const sessions = new Map<string, FunnelCheckoutSession>();
+  for (const row of rows) {
+    if (row.event !== "checkout_started") continue;
+    const session = row.id.startsWith("checkout:") ? row.id.slice("checkout:".length) : row.id;
+    if (sessions.has(session)) continue;
+    sessions.set(session, { session, startedAt: row.at, plan: prop(row.props, "plan"), account: row.account, redirectedAt: null, signedIn: null, referrer: null, ua: null });
+  }
+  for (const row of rows) {
+    if (row.event !== "checkout_redirected") continue;
+    const session = prop(row.props, "session");
+    const entry = session === null ? undefined : sessions.get(session);
+    if (!entry) continue;
+    entry.redirectedAt = row.at;
+    entry.signedIn = prop(row.props, "signedIn");
+    entry.referrer = prop(row.props, "referrer");
+    entry.ua = prop(row.props, "ua");
+  }
+  return [...sessions.values()].slice(0, limit);
 }
 
 export interface CopyMethodCounts {

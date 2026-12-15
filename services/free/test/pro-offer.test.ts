@@ -188,6 +188,18 @@ describe("dollar top-ups", () => {
     return { svc, account: svc.account(100) as any };
   }
 
+  /**
+   * The weekly cap already used up: a positive cap, spent (ENG-52 — only a cap of exactly 0 turns
+   * the family off, a spent one still lets the legacy top-ups serve).
+   */
+  async function spentWeek(account: any, now: number): Promise<Limits> {
+    const limits = { ...LIMITS };
+    const first = await account.reserve({ pool: "sol", promptEstimate: 100_000, requestedMaxTokens: undefined, limits, now, model: "gpt-6.1-sol" });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    await account.settle({ reservationId: first.reservationId, charged: 1_000, costUsd: 1.5, limits, now });
+    return limits;
+  }
+
   it("adds each paid dollar times the multiplier, to the cent", () => {
     assert.equal(topupUsage(200, 1.25), 2.5);
     assert.equal(topupUsage(2000, 1.25), 25);
@@ -223,7 +235,7 @@ describe("dollar top-ups", () => {
   it("holds requests in flight against the balance, like the dollar caps", async () => {
     const { svc, account } = await holder();
     const now = svc.clock.now;
-    const spent: Limits = { ...LIMITS, weeklyUsd: 0 };
+    const spent = await spentWeek(account, now);
     await account.grantCredit({ id: "cs_1", usd: 2.5, createdAt: now, expiresAt: now + 90 * 86_400_000 });
     const results = await Promise.all(
       Array.from({ length: 30 }, () => account.reserve({ pool: "sol", promptEstimate: 100_000, requestedMaxTokens: undefined, limits: spent, now, model: "gpt-6.1-sol" })),
@@ -255,7 +267,7 @@ describe("dollar top-ups", () => {
   it("uses old token top-ups before dollar ones, exactly as bought", async () => {
     const { svc, account } = await holder();
     const now = svc.clock.now;
-    const spent: Limits = { ...LIMITS, weeklyUsd: 0 };
+    const spent = await spentWeek(account, now);
     await account.grantTopup({ id: "cs_old", tokens: 50_000_000, createdAt: now, expiresAt: now + 30 * 86_400_000 });
     await account.grantCredit({ id: "cs_new", usd: 2.5, createdAt: now, expiresAt: now + 90 * 86_400_000 });
     const held = await account.reserve({ promptEstimate: 1_000, requestedMaxTokens: 1_000, limits: spent, now, model: MODEL });

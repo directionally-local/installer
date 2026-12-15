@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.87.0](https://github.com/directionally-local/installer/compare/v0.86.0...v0.87.0) (2026-12-15)
+
+
+### Features
+
+* **free:** campaign readout by first and last touch (ENG-609) ([#805](https://github.com/directionally-local/installer/issues/805)) ([4fec23b](https://github.com/directionally-local/installer/commit/4fec23b128c84dcce056ad4888f4e92925d8696e))
+* **free:** low-cache warning email, a 50/50 holdout, dark behind a flag (ENG-495) ([#809](https://github.com/directionally-local/installer/issues/809)) ([aa00d2f](https://github.com/directionally-local/installer/commit/aa00d2f5f04c726bef7875ca012e8b2875dd9a2f))
+
+
+### Bug Fixes
+
+* **cli:** the first-run self-test shows the service's refusal, not a connection hint (ENG-481) ([#811](https://github.com/directionally-local/installer/issues/811)) ([9a32113](https://github.com/directionally-local/installer/commit/9a321132dc4ace02292d8e7896ed8c0f9859f84d))
+* **deps:** install Autopilot 3.38.1 ([#798](https://github.com/directionally-local/installer/issues/798)) ([f3df2eb](https://github.com/directionally-local/installer/commit/f3df2ebc3ae7d2764d279a04900e1718abd335d7))
+* **free:** a cancelled subscription stops at its period end, with no grace (ENG-470) ([#818](https://github.com/directionally-local/installer/issues/818)) ([8b0db19](https://github.com/directionally-local/installer/commit/8b0db197be7a656cd78b276e189cd9cbc9ddbf04))
+* **free:** a family cap of zero blocks top-up and credit in reserve() (ENG-52) ([#810](https://github.com/directionally-local/installer/issues/810)) ([0c2aa92](https://github.com/directionally-local/installer/commit/0c2aa92f15ed363184f72a774a4ffd695698c02f))
+* **free:** a top-up pack serves to its expiry after the plan ends (ENG-651) ([#821](https://github.com/directionally-local/installer/issues/821)) ([7077bab](https://github.com/directionally-local/installer/commit/7077babf9626db3b2f64315588e9e02251873321))
+* **free:** keep the portability check passing on main (comment wording) ([#814](https://github.com/directionally-local/installer/issues/814)) ([e8db96c](https://github.com/directionally-local/installer/commit/e8db96cd1bc1357da5666fdd5cdec7f64e1bd7a4))
+* **free:** no launch coupon on a trial switched to Lite or Fast (ENG-581) ([#819](https://github.com/directionally-local/installer/issues/819)) ([a8f61d1](https://github.com/directionally-local/installer/commit/a8f61d11028811674651e7150860b3cacf9c9c66))
+* **free:** no second moderation email for an already-blocked account (ENG-628) ([#807](https://github.com/directionally-local/installer/issues/807)) ([bfcf774](https://github.com/directionally-local/installer/commit/bfcf77489869e6cba78fd7e3e418430805a06c49))
+* **free:** write a Checkout's touches only after the claim lands (ENG-607) ([#820](https://github.com/directionally-local/installer/issues/820)) ([a1896b8](https://github.com/directionally-local/installer/commit/a1896b87f26988bd8c329580fc46c694ca9c06ab))
+
 ## [0.86.0](https://github.com/directionally-local/installer/compare/v0.85.0...v0.86.0) (2026-12-14)
 
 

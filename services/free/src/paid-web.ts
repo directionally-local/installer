@@ -564,15 +564,17 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
   }
   const dir = directory(c);
   await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}) });
+  const claimed = await dir.claimPaidCheckout(checkout.sessionId, accountNumber, c.now());
+  if (claimed !== "claimed") return apiError(409, "checkout_claimed", "This payment is already linked to another dl.new account. Sign in with that one.");
   // ENG-607: the Checkout's touches, backfilling a first touch and moving the last one forward.
-  // Attribution only: a touch write never fails the claim.
+  // After the claim, never before: a Checkout claimed by another account on a race must not leave
+  // its touch (or a first-touch backfill) on the account that didn't get it. A touch write never
+  // fails the claim.
   try {
     await dir.noteTouches({ account: accountNumber, firstTouch: checkout.firstTouch ?? undefined, lastTouch: checkout.lastTouch ?? undefined, now: c.now() });
   } catch (error) {
     console.error("touches: claim", error instanceof Error ? error.name : "error");
   }
-  const claimed = await dir.claimPaidCheckout(checkout.sessionId, accountNumber, c.now());
-  if (claimed !== "claimed") return apiError(409, "checkout_claimed", "This payment is already linked to another dl.new account. Sign in with that one.");
   // The funnel rows written before the claim (the Checkout as it started, the payment from its
   // webhook) had no account yet: the same ids now know theirs. A first payment whose webhook
   // hasn't come yet is written here too; the webhook's later write keeps one row.

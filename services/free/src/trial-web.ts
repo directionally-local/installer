@@ -17,9 +17,9 @@ import { account, alert, countRefusal, directory, grantLaunchBonus, networkHash,
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { apiError } from "./errors.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
-import { PLANS, isPlanId, planBudgetLines, type PlanId } from "./plan-prices.js";
+import { PLANS, isPlanId, planBudgetLines, planOfPrice, promoPlan, type PlanId } from "./plan-prices.js";
 import { approxTokens, isLitePlan, type PlanSettingsConfig } from "./plans.js";
-import { attachCoupon, cancelsAtPeriodEnd, endTrialNow, invoiceDiscountPercent, isCouponRefusal, periodEnd, planState, promoEligible, StripeError, subscriptionTrial } from "./stripe.js";
+import { attachCoupon, cancelsAtPeriodEnd, endTrialNow, invoiceDiscountPercent, isCouponRefusal, periodEnd, planState, promoEligible, StripeError, subscriptionPrice, subscriptionTrial } from "./stripe.js";
 import {
   countedText,
   dayText,
@@ -280,6 +280,11 @@ export async function trialFromInvoice(c: Ctx, accountNumber: number, invoice: R
 export async function trialWillEnd(c: Ctx, subscription: Record<string, any>): Promise<string> {
   const coupon = promoEligible(subscription);
   if (subscription.status !== "trialing" || !coupon || typeof subscription.id !== "string") return "trial_will_end";
+  // The launch offer never covers Lite or a Fast plan, and the Checkout's `promo_eligible` stays on
+  // the subscription's metadata, so a Customer Portal switch to one of those prices mid-trial would
+  // otherwise put the coupon on a $3 charge (ENG-581). The price it is on now decides.
+  const plan = planOfPrice(c.config.stripe.prices ?? {}, subscriptionPrice(subscription));
+  if (plan !== undefined && !promoPlan(plan)) return "trial_offer_not_covered";
   const discounted = (Array.isArray(subscription.discounts) && subscription.discounts.length > 0) || (subscription.discount !== null && subscription.discount !== undefined);
   if (discounted) return "trial_coupon_present";
   const key = c.config.stripe.secretKey;
