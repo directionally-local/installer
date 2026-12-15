@@ -27,7 +27,7 @@ import { addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertPro
 import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 import { DEEPSEEK_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
-import { autoPauseDecisions, isUpstreamFailure, POOR_MODEL_WINDOW_MS, ROUTING_SAFETY_SCHEMA, type AutoPauseDecision, type PoorModelDecision } from "./routing-safety.js";
+import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
 import { applyOverrides, readOverrides, type Overrides, type SettingChange } from "./runtime-config.js";
@@ -282,6 +282,12 @@ export interface RequestRecord {
   ttftMs?: number | null;
   /** The upstream failed the request (429, 5xx, a timeout, a network error or a failed stream). */
   upstreamError?: boolean;
+  /**
+   * ENG-571: the client was handed this failure — no later attempt served the request. Only set on
+   * a final exit (the transient helpers without a retry, a provider refusal of our key, a degenerate
+   * or empty answer with no retry left); the user-visible error signal counts these, not attempts.
+   */
+  visibleError?: boolean;
   /**
    * What the upstream gave, for the slow-down alert: a 429 apart from errors and timeouts.
    * Unset: "error" with `upstreamError`, else "ok".
@@ -4696,6 +4702,19 @@ export class DirectoryObject extends DurableObject {
           failed,
         );
         this.ctx.storage.sql.exec("DELETE FROM upstream_failure_minutes WHERE minute < ?", minute - 60);
+        // ENG-571: the user-visible signal. A request the client answered counts once, and one that
+        // ended in an error the client saw counts as a failure too: a request the router served
+        // after a failover is not an error. Admin traffic and abandoned requests never count.
+        if (!record.isAdmin && (record.status === "ok" || record.visibleError === true)) {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO user_error_minutes (minute, model, requests, failures) VALUES (?, ?, 1, ?)
+             ON CONFLICT (minute, model) DO UPDATE SET requests = requests + 1, failures = failures + excluded.failures`,
+            minute,
+            record.model,
+            record.visibleError === true ? 1 : 0,
+          );
+          this.ctx.storage.sql.exec("DELETE FROM user_error_minutes WHERE minute < ?", minute - 60);
+        }
         if (failed === 0) {
           this.ctx.storage.sql.exec(
             `INSERT INTO upstream_last_ok (upstream, model, at) VALUES (?, ?, ?)
@@ -4782,7 +4801,7 @@ export class DirectoryObject extends DurableObject {
    * apply; a poor model is alerted at most once in five minutes. `recentlyOk` is the last 24h's
    * successful upstreams, for the canary cap.
    */
-  async checkUpstreamSafety(now: number, windowMinutes = 2): Promise<{ decisions: AutoPauseDecision[]; poorModels: PoorModelDecision[]; recentlyOk: Array<{ upstream: string; model: string }> }> {
+  async checkUpstreamSafety(now: number, windowMinutes = 2): Promise<{ decisions: AutoPauseDecision[]; userErrors: UserErrorDecision[]; recentlyOk: Array<{ upstream: string; model: string }> }> {
     // Read before the transaction: an instance lookup may return a promise.
     const lifts = new Map((await this.liftRows()).map((row) => [`${row.upstream}|${row.model}`, row.lifted_at]));
     return this.ctx.storage.transactionSync(() => {
@@ -4795,14 +4814,16 @@ export class DirectoryObject extends DurableObject {
         )
         .toArray();
       const entryCounts = new Map(entryRows.map((row) => [`${row.upstream}|${row.model}`, { requests: row.requests, failures: row.failures }]));
-      const modelRows = sql
+      // ENG-571: the user-visible signal over the longer window, not the upstream attempts: a
+      // request the router retried elsewhere is not a user problem.
+      const userErrorRows = sql
         .exec<{ model: string; requests: number; failures: number }>(
-          "SELECT model, SUM(requests) AS requests, SUM(failures) AS failures FROM upstream_failure_minutes WHERE minute > ? GROUP BY model",
-          minute - 5,
+          "SELECT model, SUM(requests) AS requests, SUM(failures) AS failures FROM user_error_minutes WHERE minute > ? GROUP BY model",
+          minute - USER_ERROR_WINDOW_MS / 60_000,
         )
         .toArray();
-      const modelCounts = new Map(modelRows.map((row) => [row.model, { requests: row.requests, failures: row.failures }]));
-      const { decisions, poorModels } = autoPauseDecisions(entryCounts, modelCounts);
+      const userErrorCounts = new Map(userErrorRows.map((row) => [row.model, { requests: row.requests, failures: row.failures }]));
+      const decisions = autoPauseDecisions(entryCounts);
       const written: AutoPauseDecision[] = [];
       for (const decision of decisions) {
         // Only queue a pause while the failure is still true now (the window may have moved on).
@@ -4826,18 +4847,45 @@ export class DirectoryObject extends DurableObject {
         );
         written.push(decision);
       }
-      const poor: PoorModelDecision[] = [];
-      for (const decision of poorModels) {
+      const userErrors: UserErrorDecision[] = [];
+      for (const decision of userErrorDecisions(userErrorCounts)) {
         const existing = sql.exec<{ at: number }>("SELECT at FROM poor_model_alert WHERE model = ?", decision.model).toArray()[0];
-        if (existing && now - existing.at < POOR_MODEL_WINDOW_MS) continue;
+        if (existing && now - existing.at < USER_ERROR_NOTICE_THROTTLE_MS) continue;
         sql.exec("INSERT INTO poor_model_alert (model, at) VALUES (?, ?) ON CONFLICT(model) DO UPDATE SET at = excluded.at", decision.model, now);
-        poor.push(decision);
+        // One row per notice, for the daily roll-up (pruned to 7 days by the roll-up read).
+        sql.exec(
+          "INSERT INTO user_error_notices (model, at, requests, failures, rate) VALUES (?, ?, ?, ?, ?)",
+          decision.model,
+          now,
+          decision.requests,
+          decision.failures,
+          decision.rate,
+        );
+        userErrors.push(decision);
       }
       const recentlyOk = sql
         .exec<{ upstream: string; model: string }>("SELECT upstream, model FROM upstream_last_ok WHERE at >= ?", now - DAY_MS)
         .toArray()
         .filter((row) => (modelById(row.model)?.firstChoice ?? []).some((upstream) => upstream.provider === row.upstream));
-      return { decisions: written, poorModels: poor, recentlyOk };
+      return { decisions: written, userErrors, recentlyOk };
+    });
+  }
+
+  /**
+   * ENG-571: the last 24 hours' user-error notices, per model, for the once-a-day roll-up line.
+   * Also drops notices older than a week, so the table stays small.
+   */
+  async userErrorRollupRows(now: number): Promise<Array<{ model: string; notices: number; worstRate: number }>> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec("DELETE FROM user_error_notices WHERE at < ?", now - 7 * DAY_MS);
+      return sql
+        .exec<{ model: string; notices: number; worst_rate: number }>(
+          "SELECT model, COUNT(*) AS notices, MAX(rate) AS worst_rate FROM user_error_notices WHERE at >= ? GROUP BY model ORDER BY COUNT(*) DESC, model",
+          now - DAY_MS,
+        )
+        .toArray()
+        .map((row) => ({ model: row.model, notices: row.notices, worstRate: row.worst_rate }));
     });
   }
 

@@ -27,8 +27,8 @@ import { ConfigError, luminalFirstByteTimeoutForPrompt, readFreeConfig, type Fre
 import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, SpendSummary, UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
-import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, poorModelAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
-import { modelsLeftDark } from "./routing-safety.js";
+import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
+import { modelsLeftDark, userErrorRollup } from "./routing-safety.js";
 import { policyOf, waitText } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { networkOf, rateLimitNetwork } from "./network.js";
@@ -3755,8 +3755,23 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
       await send(autoPauseAlert(decision), decision.slack);
     }
   }
-  for (const decision of result.poorModels) {
-    await send(poorModelAlert(decision), decision.slack);
+  // ENG-571: a notice means users are seeing errors now (sustained, 15 minutes, at least 15%,
+  // once per model per hour), so it stays immediate: email plus one line to #product-eng. Never
+  // #dl-feedback: without that webhook only the email goes, which is the point of the change.
+  const productEng = env.PRODUCT_ENG_WEBHOOK_URL;
+  for (const decision of result.userErrors) {
+    await deliver(target, [userErrorAlert(decision)]);
+    if (productEng) void postSlackText(productEng, decision.slack, fetcher, 5000, "user errors");
+  }
+  // One roll-up line a day (09:00 SGT), silent when nothing fired. A claim, not a clock check
+  // alone, so a duplicated cron can't post it twice.
+  try {
+    if (new Date(at).getUTCHours() === 1 && productEng && (await directoryStub.claimGuardAlert("user-error-rollup", at, 20 * 3_600_000))) {
+      const line = userErrorRollup(await directoryStub.userErrorRollupRows(at));
+      if (line) void postSlackText(productEng, line, fetcher, 5000, "user errors roll-up");
+    }
+  } catch (error) {
+    console.error("upstream safety: user-error roll-up failed", error instanceof Error ? error.name : "error");
   }
 }
 
@@ -6130,7 +6145,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     reservationId: string,
     usage: Usage | undefined,
     status: string,
-    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string } } = {},
+    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean } = {},
     stopLoss?: { id: string },
   ) => {
     const { chargeNothing = false, host, failure } = options;
@@ -6162,6 +6177,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       ttftMs: options.ttftMs ?? null,
       ...(options.upstreamError ? { upstreamError: true } : {}),
       ...(options.outcome ? { upstreamOutcome: options.outcome } : {}),
+      ...(options.visibleError ? { visibleError: true } : {}),
       ...(failover ? { failover: true } : {}),
       ...(identity.via === "key" ? { viaKey: true } : {}),
       ...(recordedClient ? { harness: recordedClient } : {}),
@@ -6844,7 +6860,7 @@ async function openRouterChat(
       }
     }
   } catch {
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, upstreamError: true });
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, upstreamError: true, visibleError: true });
     return apiError(502, "upstream_error", "The model provider couldn't be reached. Try again.", {}, quotaHeaders(allowance));
   }
   const ttfbMs = c.now() - started;
@@ -6858,7 +6874,7 @@ async function openRouterChat(
     const host = response.status >= 500 ? hostOf(parseJson(text)) : undefined;
     const failure: HostFailure | undefined = host ? { kind: "http_5xx", upstreamStatus: response.status } : undefined;
     const upstreamError = response.status === 429 || response.status >= 500;
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError, ...(response.status === 429 ? { outcome: "rate_limited" as const } : {}), ...(host ? { host } : {}), ...(failure ? { failure } : {}), ...(refusalRecord ? { refusal: refusalRecord } : {}) });
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError, ...(upstreamError || response.status === 402 ? { visibleError: true } : {}), ...(response.status === 429 ? { outcome: "rate_limited" as const } : {}), ...(host ? { host } : {}), ...(failure ? { failure } : {}), ...(refusalRecord ? { refusal: refusalRecord } : {}) });
     const quota = quotaHeaders(allowance);
     if (response.status === 429) {
       const retryAfter = Math.max(1, Number(response.headers.get("retry-after")) || 10);
@@ -6879,6 +6895,7 @@ async function openRouterChat(
           outputTokens,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
+          ...(errored ? { visibleError: true } : {}),
           ...(host ? { host } : {}),
           ...(upstreamFailed ? { failure: { kind: "stream", upstreamStatus: null } as HostFailure } : {}),
         });
@@ -6913,7 +6930,7 @@ async function openRouterChat(
 type Settle = (
   usage: Usage | undefined,
   status: string,
-  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string } },
+  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean },
 ) => Promise<Allowance>;
 
 /** One more place to send a request that failed before any bytes: the model as `provider` serves it, and whether it is another model (the fallback). */
@@ -7115,7 +7132,8 @@ async function compatibleChat(
   const { payload } = target;
 
   const transient = async (status: 429 | 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number }) => {
-    const allowance = await settle(undefined, record.status, { chargeNothing: true, upstreamError: true, outcome: record.outcome, ...(record.ttfbMs !== undefined ? { ttfbMs: record.ttfbMs } : {}) });
+    // ENG-571: with no retry left this failure reaches the client, so it counts as user-visible.
+    const allowance = await settle(undefined, record.status, { chargeNothing: true, upstreamError: true, outcome: record.outcome, visibleError: !input.retry, ...(record.ttfbMs !== undefined ? { ttfbMs: record.ttfbMs } : {}) });
     if (input.retry) return input.retry();
     const retryAfter = Math.max(1, Math.ceil(Number(retryAfterHeader)) || DEFAULT_RETRY_AFTER_S);
     return apiError(status, code, message, { retryAfter, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(retryAfter) });
@@ -7179,7 +7197,7 @@ async function compatibleChat(
       await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError: true, refusal: refusalRecord });
       return input.retry();
     }
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, ...(ours ? { upstreamError: true } : {}), refusal: refusalRecord });
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, ...(ours ? { upstreamError: true, visibleError: true } : {}), refusal: refusalRecord });
     return apiError(ours ? 502 : 400, "upstream_error", ours ? "The model provider refused the service's key. Try again later." : refusal.message, ours ? { upstreamStatus: response.status } : upstreamDetails(response.status, text), quotaHeaders(allowance));
   }
 
@@ -7189,7 +7207,7 @@ async function compatibleChat(
   // reaches the client, settled as nothing charged, and the turn goes to the next upstream once.
   const degenerateHead = async (info: DegenerateInfo, stage: "head" | "response") => {
     logDegenerate({ upstream: target.upstream, model, stage, info, retried: input.retry !== undefined });
-    const allowance = await settle(undefined, "degenerate_stream", { chargeNothing: true, upstreamError: true, outcome: "error", ttfbMs });
+    const allowance = await settle(undefined, "degenerate_stream", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs });
     if (input.retry) return input.retry();
     return apiError(503, "upstream_degenerate", DEGENERATE_ERROR_MESSAGE, { retryAfter: 1, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": "1" });
   };
@@ -7208,7 +7226,7 @@ async function compatibleChat(
     });
     if ("degenerate" in guarded) return degenerateHead(guarded.degenerate, "head");
     if ("empty" in guarded) {
-      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", ttfbMs });
+      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs });
       if (input.retry) return input.retry();
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
     }
@@ -7234,6 +7252,7 @@ async function compatibleChat(
           outputTokens,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
+          ...(errored ? { visibleError: true } : {}),
           ...(chargeUsd !== undefined ? { creditUsd: chargeUsd } : {}),
         });
       },
@@ -7254,6 +7273,7 @@ async function compatibleChat(
       ttfbMs,
       upstreamError: true,
       outcome: "error",
+      visibleError: true,
       outputTokens: streamedOutputTokens(text.length, 0),
     });
     return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: target.upstream }, quotaHeaders(allowance));
@@ -7272,7 +7292,7 @@ async function compatibleChat(
     const noContent = content === undefined || content === null || (typeof content === "string" && content.trim() === "");
     const reasoning = [message.reasoning, message.reasoning_content, message.reasoningContent].some((value) => value !== undefined && value !== null && (typeof value !== "string" || value.trim() !== ""));
     if (noToolCalls && noContent && !reasoning) {
-      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", ttfbMs });
+      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs });
       if (input.retry) return input.retry();
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
     }
@@ -7320,7 +7340,8 @@ async function openaiChat(
   const payload = toResponsesRequest(body, { model: input.model.upstreamModel, maxTokens: input.maxTokens, user: input.user, stream });
 
   const transient = async (status: 429 | 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number }) => {
-    const allowance = await settle(undefined, record.status, { chargeNothing: true, upstreamError: true, outcome: record.outcome, ...(record.ttfbMs !== undefined ? { ttfbMs: record.ttfbMs } : {}) });
+    // ENG-571: with no retry left this failure reaches the client, so it counts as user-visible.
+    const allowance = await settle(undefined, record.status, { chargeNothing: true, upstreamError: true, outcome: record.outcome, visibleError: !input.retry, ...(record.ttfbMs !== undefined ? { ttfbMs: record.ttfbMs } : {}) });
     if (input.retry) return input.retry();
     const retryAfter = Math.max(1, Math.ceil(Number(retryAfterHeader)) || DEFAULT_RETRY_AFTER_S);
     return apiError(status, code, message, { retryAfter, retryable: true, upstream: "openai" }, { ...quotaHeaders(allowance), "retry-after": String(retryAfter) });
@@ -7353,7 +7374,7 @@ async function openaiChat(
     if (response.status === 402) return transient(503, "upstream_credit_exhausted", CREDIT_EXHAUSTED_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs });
     // 401/403: the service's key or account.
     const ours = response.status === 401 || response.status === 403;
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, ...(ours ? { upstreamError: true } : {}) });
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, ...(ours ? { upstreamError: true, visibleError: true } : {}) });
     return apiError(ours ? 502 : 400, "upstream_error", ours ? "The model provider refused the service's key. Try again later." : upstreamRefusal(text).message, ours ? { upstreamStatus: response.status } : upstreamDetails(response.status, text), quotaHeaders(allowance));
   }
 
@@ -7367,6 +7388,7 @@ async function openaiChat(
           outputTokens,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
+          ...(errored ? { visibleError: true } : {}),
         });
       },
       c.now,
@@ -7389,6 +7411,7 @@ async function openaiChat(
       ttfbMs,
       upstreamError: true,
       outcome: "error",
+      visibleError: true,
       outputTokens: streamedOutputTokens(text.length, 0),
     });
     return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: "openai" }, quotaHeaders(allowance));

@@ -8,13 +8,14 @@ import { isUpstreamFailure } from "../src/routing-safety.js";
 import { applyOverrides } from "../src/runtime-config.js";
 import { adminCookie } from "./admin-web.js";
 import { FIRST_CHOICE_CANARY_PERCENT, firstChoicePercent, firstChoicePercentCapped, splitBucket, type ProviderId } from "../src/providers.js";
-import { autoPauseDecisions, modelFailureCounts, upstreamFailureCounts, type UpstreamFailureRow } from "../src/routing-safety.js";
+import { autoPauseDecisions, upstreamFailureCounts, userErrorDecisions, userErrorRollup, type UpstreamFailureRow } from "../src/routing-safety.js";
 
 /**
  * ENG-385 routing safety: the canary cap on a first-choice upstream's share, empty 200s and
  * broken streams counted as failures and retried on the next upstream, the 2-minute per-upstream
- * auto-rollback ("auto: error rate") and the alerts for it and for a model failing 5% over
- * 5 minutes. After the 7 Dec outage, one config change must not be able to take a model down.
+ * auto-rollback ("auto: error rate") and the alert for it. ENG-571: the model alert counts only
+ * requests where the client got an error, not upstream failures a failover covered. After the
+ * 7 Dec outage, one config change must not be able to take a model down.
  */
 
 // After the harness, which stubs the cloudflare: modules app.ts imports.
@@ -196,23 +197,13 @@ describe("ENG-385 empty 200s and broken streams", () => {
 describe("ENG-385 auto-pause decisions", () => {
   it("pauses above 20% with at least 20 requests, strictly", () => {
     const counts = (requests: number, failures: number) => new Map([["openrelay|m", { requests, failures }]]);
-    const decided = autoPauseDecisions(counts(20, 5), new Map());
-    assert.equal(decided.decisions.length, 1);
-    assert.equal(decided.decisions[0]!.subject, "dl free tier: auto-paused openrelay for m");
-    assert.equal(decided.decisions[0]!.text, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%). It is paused for that model now (auto: error rate); requests go to the model's other upstreams.");
-    assert.equal(decided.decisions[0]!.slack, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%).");
-    assert.equal(autoPauseDecisions(counts(19, 19), new Map()).decisions.length, 0, "under 20 requests");
-    assert.equal(autoPauseDecisions(counts(20, 4), new Map()).decisions.length, 0, "exactly 20%");
-  });
-
-  it("alerts on a poor model above 5%, with a provider-free Slack line", () => {
-    const poor = autoPauseDecisions(new Map(), new Map([["m", { requests: 20, failures: 2 }]]));
-    assert.equal(poor.poorModels.length, 1);
-    assert.equal(poor.poorModels[0]!.subject, "dl free tier: m failing (10%)");
-    assert.equal(poor.poorModels[0]!.text, "dl free tier: m failed 2 of 20 requests in the last 5 minutes (10%).");
-    assert.equal(poor.poorModels[0]!.slack, "dl free tier: m failing (10%) — 2 of 20 requests in the last 5 minutes");
-    assert.doesNotMatch(poor.poorModels[0]!.slack, /openrelay|luminal|deepinfra|openai|fireworks|liquid|autoloops/i);
-    assert.equal(autoPauseDecisions(new Map(), new Map([["m", { requests: 20, failures: 1 }]])).poorModels.length, 0, "exactly 5%");
+    const decided = autoPauseDecisions(counts(20, 5));
+    assert.equal(decided.length, 1);
+    assert.equal(decided[0]!.subject, "dl free tier: auto-paused openrelay for m");
+    assert.equal(decided[0]!.text, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%). It is paused for that model now (auto: error rate); requests go to the model's other upstreams.");
+    assert.equal(decided[0]!.slack, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%).");
+    assert.equal(autoPauseDecisions(counts(19, 19)).length, 0, "under 20 requests");
+    assert.equal(autoPauseDecisions(counts(20, 4)).length, 0, "exactly 20%");
   });
 
   it("counts a timeout, an error and a rate limit as a failure, not a clamped stream or an abandonment", () => {
@@ -235,8 +226,79 @@ describe("ENG-385 auto-pause decisions", () => {
     assert.deepEqual(entries.get(`luminal|${MODEL}`), { requests: 1, failures: 1 });
     assert.deepEqual(entries.get(`fireworks|${MODEL}`), { requests: 1, failures: 1 }, "the legacy row counts to every upstream");
     assert.equal(upstreamFailureCounts(rows, 2_000).size, 0, "outside the window");
-    assert.deepEqual(modelFailureCounts(rows, 0).get(MODEL), { requests: 3, failures: 2 });
-    assert.equal(modelFailureCounts(rows, 2_000).size, 0);
+  });
+});
+
+describe("ENG-571 user-visible errors, not upstream failures", () => {
+  const counts = (requests: number, failures: number) => new Map([["m", { requests, failures }]]);
+
+  it("a 5%-for-5-minute wobble on the old upstream signal produces nothing", () => {
+    assert.deepEqual(userErrorDecisions(counts(100, 5)), []);
+  });
+
+  it("a sustained user-visible error rate is one decision for the model", () => {
+    const decisions = userErrorDecisions(counts(100, 18));
+    assert.equal(decisions.length, 1);
+    assert.equal(decisions[0]!.model, "m");
+    assert.equal(decisions[0]!.requests, 100);
+    assert.equal(decisions[0]!.failures, 18);
+    assert.equal(decisions[0]!.rate, 0.18);
+    assert.equal(decisions[0]!.subject, "dl free tier: m failing for users (18%)");
+    assert.equal(decisions[0]!.text, "dl free tier: m failed 18 of 100 user requests in the last 15 minutes (18%). Requests the router retried on another upstream are not counted.");
+    assert.equal(decisions[0]!.slack, "dl free tier: m failing for users (18%) — 18 of 100 requests in the last 15 minutes");
+  });
+
+  it("failover-covered failures are silent: only served requests are counted", () => {
+    assert.deepEqual(userErrorDecisions(counts(400, 0)), []);
+  });
+
+  it("under the minimum request count is silent", () => {
+    assert.deepEqual(userErrorDecisions(counts(19, 19)), []);
+  });
+
+  it("exactly at the rate line is silent, above it fires", () => {
+    assert.deepEqual(userErrorDecisions(counts(100, 15)), []);
+    assert.equal(userErrorDecisions(counts(100, 16)).length, 1);
+  });
+
+  it("rolls the day's notices into one line, and nothing for no rows", () => {
+    assert.equal(userErrorRollup([]), "");
+    assert.equal(
+      userErrorRollup([
+        { model: "GLM 5.3 Flash", notices: 1, worstRate: 0.225 },
+        { model: "DeepSeek V4.1 Flash", notices: 1, worstRate: 0.181 },
+      ]),
+      "dl free tier: 2 user-error notices in the last 24h — GLM 5.3 Flash 1 (worst 22.5%), DeepSeek V4.1 Flash 1 (worst 18.1%)",
+    );
+  });
+
+  it("records a served request once a client-visible failure (not a retried attempt, an admin row or an abandoned one)", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV });
+    const directory = service.directory();
+    const base = { githubId: 101, isAdmin: false, at: NOW, model: MODEL, promptTokens: 1, completionTokens: 1, cachedTokens: 0, chargedTokens: 2, costUsd: 0, latencyMs: 1, upstream: "openrelay" };
+    await directory.recordRequest({ ...base, status: "ok" });
+    await directory.recordRequest({ ...base, at: NOW + 1000, status: "upstream_timeout", upstreamError: true, visibleError: true });
+    await directory.recordRequest({ ...base, at: NOW + 2000, status: "upstream_error", upstreamError: true });
+    await directory.recordRequest({ ...base, at: NOW + 3000, status: "ok", isAdmin: true });
+    await directory.recordRequest({ ...base, at: NOW + 4000, status: "abandoned" });
+    const counts = db(service).prepare("SELECT SUM(requests) AS requests, SUM(failures) AS failures FROM user_error_minutes").get() as { requests: number; failures: number };
+    assert.deepEqual({ requests: counts.requests, failures: counts.failures }, { requests: 2, failures: 1 });
+  });
+
+  it("notices once an hour per model and the roll-up reads the notices", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV });
+    const insert = (at: number) => db(service).prepare("INSERT INTO user_error_minutes (minute, model, requests, failures) VALUES (?, ?, ?, ?)").run(Math.floor(at / 60_000), MODEL, 100, 18);
+    insert(NOW);
+    assert.equal((await service.directory().checkUpstreamSafety(NOW)).userErrors.length, 1, "fires");
+    insert(NOW + 10 * 60_000);
+    assert.equal((await service.directory().checkUpstreamSafety(NOW + 10 * 60_000)).userErrors.length, 0, "throttled to one an hour");
+    insert(NOW + 61 * 60_000);
+    assert.equal((await service.directory().checkUpstreamSafety(NOW + 61 * 60_000)).userErrors.length, 1, "and again an hour later");
+    const rollup = await service.directory().userErrorRollupRows(NOW + 61 * 60_000);
+    assert.equal(rollup.length, 1);
+    assert.equal(rollup[0]!.model, MODEL);
+    assert.equal(rollup[0]!.notices, 2);
+    assert.equal(rollup[0]!.worstRate, 0.18);
   });
 });
 
@@ -279,14 +341,6 @@ describe("ENG-385 Directory auto-rollback", () => {
     assert.equal((await service.directory().checkUpstreamSafety(NOW, 10)).decisions.length, 1, "inside a pinned 10-minute window");
   });
 
-  it("alerts a poor model once in five minutes", async () => {
-    const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV });
-    const minute = Math.floor(NOW / 60_000);
-    insertMinutes(service, minute, "openrelay", MODEL, 20, 2);
-    assert.equal((await service.directory().checkUpstreamSafety(NOW)).poorModels.length, 1);
-    assert.equal((await service.directory().checkUpstreamSafety(NOW + 60_000)).poorModels.length, 0, "deduped within 5 minutes");
-  });
-
   it("a lift inside the incident holds; a new burst afterwards pauses again", async () => {
     const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV });
     const now = service.clock.now;
@@ -301,7 +355,7 @@ describe("ENG-385 Directory auto-rollback", () => {
     assert.equal((await service.directory().checkUpstreamSafety(now)).decisions.length, 1);
   });
 
-  it("posts the auto-pause and poor-model alerts to Slack", async () => {
+  it("posts the auto-pause alert to Slack", async () => {
     const service = await createService({ OPEN_ADMISSION: "true", ...BASE_ENV, SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/test" });
     const minute = Math.floor(NOW / 60_000);
     insertMinutes(service, minute, "openrelay", MODEL, 20, 5);
