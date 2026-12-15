@@ -318,31 +318,32 @@ sina`,
 sina here, i built dl.new. thanks for signing up. if you skipped the connect step it's 2 commands: curl -fsSL https://dl.new | sh then dl claude, and you're coding in claude code on deepseek. it also works with opencode, cline and other agents on the same key. you get {tokens} tokens a week (95.5% caching applied) and it resets every week. one favour: hit reply and tell me how you found dl and what you're building. i read every reply.`,
   },
 
-  // 3i. The Free plan at 80% of the week (once per week). {share} the percent, {used} "~8.1M",
-  // {tokens} "10M", {left} "~1.9M", {upgrade} the cheapest plan's line.
+  // 3i. The Free plan at 80% of the week (once per week), in the user's own real tokens and cache
+  // share (ENG-490): {realUsed} "1.21M", {cachePct} ", 59.5% cached" (the whole clause, so it can
+  // be empty), {tip} one value either way: below the plan mix the guide ("how to keep your cache
+  // rate high, with worked examples: https://dl.new/caching"), at or above it the plan's own
+  // sentence. With no cache share known {cachePct} is empty and the clause goes with it, as
+  // freePlanWarning and freePlanLimitMessage omit theirs: "8.02K real tokens." and never a made-up
+  // "95.5% cached".
   free_80: {
-    subject: "your free plan is {share}% used this week",
+    subject: "your free week is 80% used",
     body: `hey,
 
-your dl.new free plan: {share}% of this week used ({used} of {tokens} at 95.5% caching). {left} left until mon 00:00 utc.
-
-need more room every week? upgrade at https://dl.new
-{upgrade}
+you're at 80% of your free week: {realUsed} real tokens{cachePct}.
+{tip}
 
 your usage: https://dl.new/usage
 
 sina`,
   },
 
-  // 3j. The Free plan's week used up (once per week, at the first refused request).
+  // 3j. The Free plan's week used up (once per week, at the first refused request): {message} is the
+  // exact 402 text, so the email and the tool agree at the same cap hit (ENG-490).
   free_100: {
     subject: "your free plan tokens are used for this week",
     body: `hey,
 
-you've used this week's {tokens} free plan tokens (95.5% caching applied). they come back mon 00:00 utc.
-
-to keep going now, upgrade at https://dl.new
-{upgrade}
+{message}
 
 your usage: https://dl.new/usage
 
@@ -683,7 +684,7 @@ export interface PlanWelcomeValues {
 }
 
 /** The trial emails' values (paid-web.ts trialEmailValues): every placeholder they use, as text. */
-export type TrialEmailValues = Partial<Record<"plan" | "price" | "promo" | "tokens" | "ends" | "limits" | "share" | "used" | "left" | "reason" | "bonus" | "upgrade", string>>;
+export type TrialEmailValues = Partial<Record<"plan" | "price" | "promo" | "tokens" | "ends" | "limits" | "share" | "used" | "left" | "reason" | "bonus" | "upgrade" | "realUsed" | "cachePct" | "tip" | "message", string>>;
 
 /** plan_reset's values (plan-reset.ts planResetValues). */
 export interface PlanResetValues {
