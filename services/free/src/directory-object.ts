@@ -75,6 +75,7 @@ import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalB
 import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
 import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudget, type EmailBudget, type EmailClass, type EmailCounts } from "./email-budget.js";
+import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCheck, type EmailLogFilter, type EmailLogRow } from "./email-log.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
@@ -1451,7 +1452,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -7458,6 +7459,129 @@ export class DirectoryObject extends DurableObject {
       this.#log(`team_invite:${invite.id}`, { open: true }, { acceptedAccount: input.account }, input.actor);
       return { ok: true as const, team: { ...teamRow(team), updatedAt: input.now }, member: { teamId: team.id, account: input.account, seat, role: "member" as const, addedAt: input.now, removedAt: null }, invite: { ...teamInviteRow(invite), acceptedAt: input.now, acceptedAccount: input.account } };
     });
+  }
+
+  // ─── Email log (email-log.ts) ─────────────────────────────────────────────
+
+  /**
+   * Records outbound user emails in `email_log`, one row per (message_id, address). Invalid rows
+   * are skipped defensively; the route validates first. Returns how many rows were inserted.
+   */
+  async logEmailEntries(entries: readonly unknown[]): Promise<{ inserted: number }> {
+    if (!Array.isArray(entries)) return { inserted: 0 };
+    const sql = this.ctx.storage.sql;
+    let inserted = 0;
+    for (const raw of entries) {
+      const parsed = parseEmailLogEntry(raw);
+      if (!parsed.ok) continue;
+      const entry = parsed.value;
+      try {
+        const rows = sql
+          .exec<{ id: number }>(
+            `INSERT OR IGNORE INTO email_log (address, subject, purpose, sender, ts, message_id, source, agent, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+            entry.address,
+            entry.subject,
+            entry.purpose,
+            entry.sender,
+            entry.ts,
+            entry.messageId,
+            entry.source,
+            entry.agent ?? null,
+            entry.createdAt ?? entry.ts,
+          )
+          .toArray();
+        if (rows.length > 0) inserted++;
+      } catch {
+        // Skip a row the database refuses; the rest still go in.
+      }
+    }
+    return { inserted };
+  }
+
+  /** The email log, newest first, with exact filters and a limit clamped to 1..500 (default 100). */
+  async listEmailLog(filter: EmailLogFilter = {}): Promise<EmailLogRow[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filter.from !== undefined) {
+      where.push("ts >= ?");
+      params.push(filter.from);
+    }
+    if (filter.to !== undefined) {
+      where.push("ts <= ?");
+      params.push(filter.to);
+    }
+    if (filter.sender !== undefined) {
+      where.push("sender = ?");
+      params.push(normaliseAddress(filter.sender));
+    }
+    if (filter.address !== undefined) {
+      where.push("address = ?");
+      params.push(normaliseAddress(filter.address));
+    }
+    if (filter.purpose !== undefined) {
+      where.push("purpose = ?");
+      params.push(filter.purpose.trim().toLowerCase());
+    }
+    const rawLimit = filter.limit ?? 100;
+    const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.trunc(rawLimit))) : 100;
+    const rows = this.ctx.storage.sql
+      .exec<{ address: string; subject: string; purpose: string; sender: string; ts: number; message_id: string; source: EmailLogRow["source"]; agent: string | null }>(
+        `SELECT address, subject, purpose, sender, ts, message_id, source, agent FROM email_log
+         ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
+         ORDER BY ts DESC, id DESC LIMIT ?`,
+        ...params,
+        limit,
+      )
+      .toArray();
+    return rows.map((row) => ({
+      address: row.address,
+      subject: row.subject,
+      purpose: row.purpose,
+      sender: row.sender,
+      ts: row.ts,
+      messageId: row.message_id,
+      source: row.source,
+      agent: row.agent,
+    }));
+  }
+
+  /** Whether an address got an email of this purpose since `since` (and up to `until`), with the newest 20 rows. */
+  async checkEmailLog(input: { address: string; purpose: string; since: number; until?: number }): Promise<EmailLogCheck> {
+    const where = ["address = ?", "purpose = ?", "ts >= ?"];
+    const params: unknown[] = [normaliseAddress(input.address), input.purpose.trim().toLowerCase(), input.since];
+    if (input.until !== undefined) {
+      where.push("ts <= ?");
+      params.push(input.until);
+    }
+    const clause = where.join(" AND ");
+    const sql = this.ctx.storage.sql;
+    const summary = sql
+      .exec<{ count: number; last_ts: number | null }>(`SELECT COUNT(*) AS count, MAX(ts) AS last_ts FROM email_log WHERE ${clause}`, ...params)
+      .toArray()[0];
+    const rows = sql
+      .exec<{ address: string; subject: string; purpose: string; sender: string; ts: number; message_id: string; source: EmailLogRow["source"]; agent: string | null }>(
+        `SELECT address, subject, purpose, sender, ts, message_id, source, agent FROM email_log
+         WHERE ${clause} ORDER BY ts DESC, id DESC LIMIT 20`,
+        ...params,
+      )
+      .toArray();
+    const count = summary?.count ?? 0;
+    return {
+      found: count > 0,
+      count,
+      lastTs: summary?.last_ts ?? null,
+      entries: rows.map((row) => ({
+        address: row.address,
+        subject: row.subject,
+        purpose: row.purpose,
+        sender: row.sender,
+        ts: row.ts,
+        messageId: row.message_id,
+        source: row.source,
+        agent: row.agent,
+      })),
+    };
   }
 }
 
