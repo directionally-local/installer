@@ -22,7 +22,7 @@
  * paid-web.ts (sign-in, /web/plans, /web/account, /web/usage).
  */
 
-import { allowanceTokens, approxTokens, countedFactor, countedLimit, PLAN_CACHED_SHARE, PLAN_MIX_LABEL, WEEKS_PER_MONTH, type PlanSettingsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, countedFactor, countedLimit, PLAN_CACHED_SHARE, PLAN_MIX, PLAN_MIX_LABEL, WEEKS_PER_MONTH, type PlanSettingsConfig } from "./plans.js";
 import { DEEPSEEK_MODEL } from "./models.js";
 import { PLANS } from "./plan-prices.js";
 import { weekEnd, weekStart } from "./week.js";
@@ -114,11 +114,22 @@ export const FREE_PLAN_WARN_SHARE = 0.8;
 export const FREE_PLAN_URL = "https://dl.new";
 const CACHING = `(${PLAN_MIX_LABEL})`;
 /**
- * The guide that explains what a low cache rate costs and how to fix it (ENG-490, Sina 15 Dec:
- * "there should be a link to a guide… we want to educate the user"). One constant, so every low-cache
- * string points at the same page; dlnew-website#395 is that page.
+ * The guide that explains what a low cache rate costs and how to fix it, with worked examples
+ * (ENG-490, Sina 15 Dec: "there should be a link to a guide… we want to educate the user"). One
+ * constant on the Free side, and the paid copy imports it (plan-limits.ts) so both flip together:
+ * dl.new/caching the hour Joe's page is live, dl.new/pricing until then, so nothing links a 404.
  */
-export const FREE_PLAN_GUIDE_URL = "https://dl.new/caching";
+export const FREE_PLAN_GUIDE_URL = "https://dl.new/pricing";
+
+/**
+ * How much work the same plan loses at this cache share, as the copy writes it (ENG-490, Sina 15
+ * Dec 10:39: "about 6.5x less work"): the user's counted-per-real over the mix's, 0.4169 over 0.0641
+ * at 59.5% cached. One decimal; never below 1, which is the mix itself.
+ */
+export function cacheCostMultiple(cachedShare: number, cachedTokenWeight: number): string {
+  const multiple = countedPerReal(cachedShare, cachedTokenWeight) / countedFactor(cachedTokenWeight);
+  return (Math.round(Math.max(1, multiple) * 10) / 10).toFixed(1);
+}
 
 /** The Free plan's other models (ENG-287), by their setting name. Each has its own weekly cap. */
 export const FREE_PLAN_MODEL_KEYS = {
@@ -237,10 +248,11 @@ export function countedPerReal(cachedShare: number, cachedTokenWeight: number): 
 /**
  * Is the week's cache share below the plan mix the page's figures assume? Then a plan's own token
  * figure is not what this week really buys, and the copy must not quote it (ENG-490, Sina 15 Dec:
- * don't sell a bad deal as if normal). Compared at three decimals, the precision the copy prints.
+ * don't sell a bad deal as if normal): the mix is the page's own 95.5%, and at or above it the
+ * plan's own figure is true.
  */
 export function belowPlanMix(cachedShare: number | null | undefined): cachedShare is number {
-  return typeof cachedShare === "number" && Number.isFinite(cachedShare) && Math.round(cachedShare * 1000) / 1000 < Math.round(PLAN_CACHED_SHARE * 1000) / 1000;
+  return typeof cachedShare === "number" && Number.isFinite(cachedShare) && cachedShare < PLAN_MIX.cached;
 }
 
 /**
@@ -275,7 +287,7 @@ function cacheShareText(share: number): string {
  * mix, the plan's own sentence, which is true there. One template, one value.
  */
 export function freeEmailCacheLine(cachedShare: number | null, config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek">): string {
-  if (belowPlanMix(cachedShare)) return `how to keep your cache rate high, with worked examples: ${FREE_PLAN_GUIDE_URL}`;
+  if (belowPlanMix(cachedShare)) return `how to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`;
   // At or above the mix: the month's real tokens at the person's own cache rate (i.e. at least 62M).
   const month = realWorkAtShare(config["planTokens.starter.deepseek"] * WEEKS_PER_MONTH, cachedShare ?? PLAN_CACHED_SHARE, 0.02);
   return `starter is $${PLANS.starter.priceUsd} a month for ${realTokensText(month)} real tokens at your caching.`;
@@ -353,7 +365,9 @@ export function freePlanWarning(input: {
   const share = typeof input.cachedShare === "number" && Number.isFinite(input.cachedShare) ? input.cachedShare : null;
   const cached = share === null ? "" : `, ${cacheShareText(share)} cached`;
   const { ceiling, left } = weekLeft({ limit: input.limit, realUsed: input.realUsed, cachedShare: share, cachedTokenWeight: input.config.cachedTokenWeight });
-  const guide = belowPlanMix(share) ? ` How to keep your cache rate high: ${FREE_PLAN_GUIDE_URL}` : "";
+  const guide = belowPlanMix(share)
+    ? ` At ${cacheShareText(share)} cached the same plan does about ${cacheCostMultiple(share, input.config.cachedTokenWeight)}x less work: ${FREE_PLAN_GUIDE_URL}`
+    : "";
   return `Free plan: ${pct}% of this week used (${weekUsedText(input.realUsed, ceiling)} real tokens${cached}), ${approxTokens(left)} left until Mon 00:00 UTC.${guide}`;
 }
 
@@ -377,7 +391,7 @@ export function freePlanLimitMessage(input: {
   realUsed?: number;
   /** The user's own cache share this week (0..1). */
   cachedShare?: number | null;
-  config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek">;
+  config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek"> & { cachedTokenWeight: number };
   referralLine?: string;
 }): string {
   // ENG-490: a real usage of 0 means a missing meter row, not a user who ran nothing: fall back to
@@ -390,7 +404,9 @@ export function freePlanLimitMessage(input: {
   const share = typeof input.cachedShare === "number" && Number.isFinite(input.cachedShare) ? input.cachedShare : null;
   const cached = share === null ? "" : `, ${cacheShareText(share)} cached`;
   // Below the mix, why the week went so fast and where to read how to fix it (Sina, 15 Dec).
-  const guide = belowPlanMix(share) ? ` How to keep your cache rate high, with worked examples: ${FREE_PLAN_GUIDE_URL}` : "";
+  const guide = belowPlanMix(share)
+    ? ` At ${cacheShareText(share)} cached the same plan does about ${cacheCostMultiple(share, input.config.cachedTokenWeight)}x less work than at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`
+    : "";
   const base = `Your Free week is used up: ${realTokensText(input.realUsed)} real tokens${cached}. Your week resets Mon 00:00 UTC.${guide}`;
   return input.referralLine ? `${base} ${input.referralLine}` : base;
 }
@@ -466,7 +482,10 @@ export function freePlanView(input: {
   const { ceiling: weekHolds } = weekLeft({ limit, realUsed: own.realUsed, cachedShare: own.cachedShare, cachedTokenWeight: config.cachedTokenWeight });
   // Below the mix, /usage says when it comes back and points at the guide; the figures stay on the
   // bar beside it (Sina, 15 Dec: no plan pitch, no plan token figure on a low-cache week).
-  const okLine = `Free plan: ${weekUsedText(own.realUsed, weekHolds)} real tokens this week${cachedNote}. Resets Mon 00:00 UTC.${seePlans ? ` How to keep your cache rate high, with worked examples: ${FREE_PLAN_GUIDE_URL}` : ""}`;
+  const guide = seePlans && own.cachedShare !== null
+    ? ` At ${cacheShareText(own.cachedShare)} cached the same plan does about ${cacheCostMultiple(own.cachedShare, config.cachedTokenWeight)}x less work: ${FREE_PLAN_GUIDE_URL}`
+    : "";
+  const okLine = `Free plan: ${weekUsedText(own.realUsed, weekHolds)} real tokens this week${cachedNote}. Resets Mon 00:00 UTC.${guide}`;
   const upgrade = seePlans ? { url: `${FREE_PLAN_URL}/pricing`, line: `See the plans: ${FREE_PLAN_URL}/pricing` } : { url: FREE_PLAN_URL, line: starterLine(config) };
   return {
     plan: "free",
@@ -491,7 +510,7 @@ export function freePlanView(input: {
       state === "off"
         ? `The Free plan is paused. Pick a plan at ${FREE_PLAN_URL} to keep going.`
         : state === "used_up"
-          ? `Week resets Mon 00:00 UTC.${seePlans ? ` How to keep your cache rate high, with worked examples: ${FREE_PLAN_GUIDE_URL}` : ""}`
+          ? `Week resets Mon 00:00 UTC.${guide}`
           : okLine,
     upgrade,
   };
