@@ -151,6 +151,8 @@ describe("the DeepSeek top-up pack: Checkout", () => {
     assert.equal(params.success_url, "https://dl.new/billing/success?product=topup_pack");
     assert.equal(params.customer_creation, "always");
     assert.deepEqual(params.payment_intent_data, { metadata: params.metadata });
+    // USD is what dl.new/pricing quotes: Adaptive Pricing must not switch to the visitor's currency.
+    assert.deepEqual(params.adaptive_pricing, { enabled: false });
   });
 
   it("opens from POST /v1/topup/checkout for a paid plan, and refuses a free plan or an unknown pack", async () => {

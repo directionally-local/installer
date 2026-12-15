@@ -109,6 +109,9 @@ export function checkoutParams(input: {
     client_reference_id: String(input.githubId),
     metadata,
     automatic_tax: { enabled: true },
+    // USD is the presentment currency dl.new/pricing quotes; Adaptive Pricing would show the
+    // visitor's local currency instead.
+    adaptive_pricing: { enabled: false },
     // "auto": Checkout asks only for what tax and the card need (often just the country).
     // "required" asked for a full street address, and most people left at that step.
     billing_address_collection: "auto",
@@ -365,6 +368,9 @@ export function planCheckoutParams(input: { plan: string; price: string; success
       ...(input.coupon ? { discounts: [{ coupon: input.coupon }] } : { allow_promotion_codes: false }),
       payment_method_collection: "always",
       automatic_tax: { enabled: true },
+      // USD is the presentment currency dl.new/pricing quotes; Adaptive Pricing would show the
+      // visitor's local currency instead.
+      adaptive_pricing: { enabled: false },
       billing_address_collection: "auto",
       metadata: input.coupon ? { ...trialMeta, promo: input.coupon } : trialMeta,
       subscription_data: { metadata: trialMeta, trial_period_days: input.trial.days, trial_settings: { end_behavior: { missing_payment_method: "cancel" } } },
@@ -388,6 +394,9 @@ export function planCheckoutParams(input: { plan: string; price: string; success
     // Stripe takes either `discounts` or `allow_promotion_codes`, never both; codes stay off either way.
     ...(input.coupon ? { discounts: [{ coupon: input.coupon }] } : { allow_promotion_codes: false }),
     automatic_tax: { enabled: true },
+    // USD is the presentment currency dl.new/pricing quotes; Adaptive Pricing would show the
+    // visitor's local currency instead.
+    adaptive_pricing: { enabled: false },
     billing_address_collection: "auto",
     metadata: input.coupon ? { ...metadata, promo: input.coupon } : metadata,
     subscription_data: { metadata },

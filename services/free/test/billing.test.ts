@@ -171,6 +171,8 @@ describe("Checkout and the portal", () => {
       "metadata[github_login]": "user100",
       "metadata[product]": "pro",
       "automatic_tax[enabled]": "true",
+      // USD is what dl.new/pricing quotes: Adaptive Pricing must not switch to the visitor's currency.
+      "adaptive_pricing[enabled]": "false",
       billing_address_collection: "auto",
       "subscription_data[metadata][github_id]": "100",
       "subscription_data[metadata][github_login]": "user100",
@@ -196,7 +198,10 @@ describe("Checkout and the portal", () => {
     assert.equal(form.customer, "cus_100");
     assert.equal(form["customer_update[address]"], "auto");
     assert.equal(form.customer_creation, undefined);
-    assert.deepEqual(checkoutParams({ product: "pro", config: { secretKey: "k", webhookSecret: undefined, priceTopup: "price_t", successUrl: "https://s", cancelUrl: "https://c", portalReturnUrl: "https://r" }, githubId: 1, login: "a", customerId: null, proPriceCents: 700 }).automatic_tax, { enabled: true });
+    const proParams = checkoutParams({ product: "pro", config: { secretKey: "k", webhookSecret: undefined, priceTopup: "price_t", successUrl: "https://s", cancelUrl: "https://c", portalReturnUrl: "https://r" }, githubId: 1, login: "a", customerId: null, proPriceCents: 700 });
+    assert.deepEqual(proParams.automatic_tax, { enabled: true });
+    // USD is what dl.new/pricing quotes: Adaptive Pricing must not switch to the visitor's currency.
+    assert.deepEqual(proParams.adaptive_pricing, { enabled: false });
   });
 
   it("refuses bad requests, server keys, a second Pro, and says when billing isn't set up", async () => {
