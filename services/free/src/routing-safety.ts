@@ -17,12 +17,14 @@ export const AUTO_PAUSE_FAILURE_RATE = 0.2;
 export const AUTO_PAUSE_MIN_REQUESTS = 20;
 /** The window the upstream's failure rate is read over. */
 export const AUTO_PAUSE_WINDOW_MS = 120_000;
-/** A model's overall failure rate that is worth an alert… */
-export const POOR_MODEL_FAILURE_RATE = 0.05;
-/** …over this window. */
-export const POOR_MODEL_WINDOW_MS = 300_000;
-/** …with at least this many requests. */
-export const POOR_MODEL_MIN_REQUESTS = 20;
+/** A model's user-visible error rate that is an incident, not a wobble… */
+export const USER_ERROR_NOTICE_RATE = 0.15;
+/** …sustained over this window. */
+export const USER_ERROR_WINDOW_MS = 900_000;
+/** …with at least this many served requests. */
+export const USER_ERROR_MIN_REQUESTS = 20;
+/** At most one notice per model per hour. */
+export const USER_ERROR_NOTICE_THROTTLE_MS = 3_600_000;
 
 /** One request row as the counts read it: who served it, and whether the upstream failed. */
 export interface UpstreamFailureRow {
@@ -71,16 +73,6 @@ export function upstreamFailureCounts(rows: readonly UpstreamFailureRow[], since
   return out;
 }
 
-/** Requests and failures per model since `since`. */
-export function modelFailureCounts(rows: readonly UpstreamFailureRow[], since: number): Map<string, FailureCounts> {
-  const out = new Map<string, FailureCounts>();
-  for (const row of rows) {
-    if (row.at < since || row.status === "abandoned") continue;
-    bump(out, row.model, isUpstreamFailure(row));
-  }
-  return out;
-}
-
 export interface AutoPauseDecision {
   upstream: string;
   model: string;
@@ -92,7 +84,8 @@ export interface AutoPauseDecision {
   slack: string;
 }
 
-export interface PoorModelDecision {
+/** A model whose user-visible error rate is worth a notice (ENG-571). */
+export interface UserErrorDecision {
   model: string;
   requests: number;
   failures: number;
@@ -107,11 +100,8 @@ function percent(rate: number): string {
   return `${Math.round(rate * 1000) / 10}%`;
 }
 
-/** Which upstreams to pause and which models to alert on, from the counts. */
-export function autoPauseDecisions(
-  entryCounts: ReadonlyMap<string, FailureCounts>,
-  modelCounts: ReadonlyMap<string, FailureCounts>,
-): { decisions: AutoPauseDecision[]; poorModels: PoorModelDecision[] } {
+/** Which upstreams to pause, from the counts. */
+export function autoPauseDecisions(entryCounts: ReadonlyMap<string, FailureCounts>): AutoPauseDecision[] {
   const decisions: AutoPauseDecision[] = [];
   for (const [key, counts] of entryCounts) {
     if (counts.requests < AUTO_PAUSE_MIN_REQUESTS) continue;
@@ -132,22 +122,39 @@ export function autoPauseDecisions(
       slack: first,
     });
   }
-  const poorModels: PoorModelDecision[] = [];
-  for (const [model, counts] of modelCounts) {
-    if (counts.requests < POOR_MODEL_MIN_REQUESTS) continue;
-    const rate = counts.failures / counts.requests;
-    if (!(rate > POOR_MODEL_FAILURE_RATE)) continue;
-    poorModels.push({
+  return decisions;
+}
+
+/**
+ * ENG-571: the models whose users are seeing errors. A request the router served after a failover
+ * is not an error; only a request where the client got an error counts, so the counts read here
+ * are served requests and client-visible failures, not upstream failures.
+ */
+export function userErrorDecisions(counts: ReadonlyMap<string, FailureCounts>): UserErrorDecision[] {
+  const decisions: UserErrorDecision[] = [];
+  for (const [model, entry] of counts) {
+    if (entry.requests < USER_ERROR_MIN_REQUESTS) continue;
+    const rate = entry.failures / entry.requests;
+    if (!(rate > USER_ERROR_NOTICE_RATE)) continue;
+    decisions.push({
       model,
-      requests: counts.requests,
-      failures: counts.failures,
+      requests: entry.requests,
+      failures: entry.failures,
       rate,
-      subject: `dl free tier: ${model} failing (${percent(rate)})`,
-      text: `dl free tier: ${model} failed ${counts.failures} of ${counts.requests} requests in the last 5 minutes (${percent(rate)}).`,
-      slack: `dl free tier: ${model} failing (${percent(rate)}) — ${counts.failures} of ${counts.requests} requests in the last 5 minutes`,
+      subject: `dl free tier: ${model} failing for users (${percent(rate)})`,
+      text: `dl free tier: ${model} failed ${entry.failures} of ${entry.requests} user requests in the last 15 minutes (${percent(rate)}). Requests the router retried on another upstream are not counted.`,
+      slack: `dl free tier: ${model} failing for users (${percent(rate)}) — ${entry.failures} of ${entry.requests} requests in the last 15 minutes`,
     });
   }
-  return { decisions, poorModels };
+  return decisions;
+}
+
+/** The day's notices as one line for the daily roll-up; "" when there were none. */
+export function userErrorRollup(rows: ReadonlyArray<{ model: string; notices: number; worstRate: number }>): string {
+  if (rows.length === 0) return "";
+  const total = rows.reduce((sum, row) => sum + row.notices, 0);
+  const parts = rows.map((row) => `${row.model} ${row.notices} (worst ${percent(row.worstRate)})`);
+  return `dl free tier: ${total} user-error notices in the last 24h — ${parts.join(", ")}`;
 }
 
 /**
@@ -201,10 +208,27 @@ export const ROUTING_SAFETY_SCHEMA = [
      lifted_at INTEGER NOT NULL,
      PRIMARY KEY (upstream, model)
    ) WITHOUT ROWID`,
-  // The last poor-model alert per model: at most one in five minutes.
+  // The last poor-model alert per model: at most one notice per model per hour.
   `CREATE TABLE IF NOT EXISTS poor_model_alert (
      model TEXT NOT NULL PRIMARY KEY,
      at    INTEGER NOT NULL
+   )`,
+  // ENG-571: the 15-minute user-visible signal: one bump per served request, one per
+  // client-visible error. Admin and abandoned rows never count.
+  `CREATE TABLE IF NOT EXISTS user_error_minutes (
+     minute   INTEGER NOT NULL,
+     model    TEXT NOT NULL,
+     requests INTEGER NOT NULL,
+     failures INTEGER NOT NULL,
+     PRIMARY KEY (minute, model)
+   ) WITHOUT ROWID`,
+  // One row per notice sent, for the daily roll-up.
+  `CREATE TABLE IF NOT EXISTS user_error_notices (
+     model    TEXT NOT NULL,
+     at       INTEGER NOT NULL,
+     requests INTEGER NOT NULL,
+     failures INTEGER NOT NULL,
+     rate     REAL NOT NULL
    )`,
   // ENG-588: the last time each guard alert went out (last upstream, correlated failures), so a
   // failure that lasts isn't emailed every minute. One row per guard, not per occurrence.

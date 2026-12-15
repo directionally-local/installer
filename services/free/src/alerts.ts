@@ -1,7 +1,7 @@
 import type { AlertKind, FreeConfig } from "./config.js";
 import { accountIdOf, isPaidAccountNumber } from "./accounts.js";
 import type { ProviderBlock } from "./providers.js";
-import type { AutoPauseDecision, PoorModelDecision } from "./routing-safety.js";
+import type { AutoPauseDecision, UserErrorDecision } from "./routing-safety.js";
 
 /**
  * Alerts to the owner's chat: free spend crossing 50%, 80% and 100% of the weekly cap (once
@@ -266,8 +266,11 @@ export function autoPauseAlert(decision: AutoPauseDecision): Alert {
   return { subject: decision.subject, text: decision.text };
 }
 
-/** ENG-385: a model's overall failure rate is poor (the decision's own subject and text). */
-export function poorModelAlert(decision: PoorModelDecision): Alert {
+/**
+ * ENG-571: users are seeing errors on a model (the decision's own subject and text). Immediate,
+ * because the rule behind it is sustained and user-visible: quiet wobbles never get here.
+ */
+export function userErrorAlert(decision: UserErrorDecision): Alert {
   return { subject: decision.subject, text: decision.text };
 }
 
