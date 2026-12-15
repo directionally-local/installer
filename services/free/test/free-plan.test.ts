@@ -4,7 +4,7 @@ import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL,
 import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
-import { capacityFull, countedPerReal, freeCapacityFullMessage, FREE_PLAN_DEFAULTS, FREE_PLAN_PRICING_URL, freePlanCountedLimit, freePlanLimitMessage, freePlanLine, freePlanRealCeiling, freePlanView, freePlanWarning, oldEnough, ownCountedPerReal, starterLine } from "../src/free-plan.js";
+import { capacityFull, countedPerReal, freeCapacityFullMessage, FREE_PLAN_CACHING_URL, FREE_PLAN_DEFAULTS, freeLowCacheTip, freePlanCountedLimit, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, starterLine } from "../src/free-plan.js";
 import { renderUserEmail } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -120,54 +120,48 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(freePlanCountedLimit({ freePlanWeeklyRealTokens: 10_000_000, cachedTokenWeight: 1 }), 10_000_000);
   });
 
-  it("translates the counted cap at the user's own caching, the lower of the two figures (ENG-490)", () => {
+  it("translates the counted cap at the mix the plan is priced at (ENG-490)", () => {
     assert.ok(Math.abs(countedPerReal(0.955, 0.02) - 0.0641) < 1e-12);
     assert.ok(Math.abs(countedPerReal(0.595, 0.02) - 0.4169) < 1e-12);
-    // The user's own ratio is their measured counted over real (the ticket's is 748.5K / 1.77M,
-    // not the formula's 0.4169), so one number rule quotes a figure they can check at /cost.
-    assert.ok(Math.abs((ownCountedPerReal({ counted: 748_500, realUsed: 1_767_000, cachedShare: 0.595, cachedTokenWeight: 0.02 }) ?? 0) - 748_500 / 1_767_000) < 1e-12);
-    assert.ok(Math.abs(freePlanRealCeiling({ counted: 748_500, realUsed: 1_767_000, cachedShare: 0.595, realLimit: 10_000_000, countedLimit: 641_000, cachedTokenWeight: 0.02 }) - 1_513_222) <= 2);
-    // At the plan mix the two agree: the full 10M.
-    assert.equal(freePlanRealCeiling({ counted: 641_000, realUsed: 10_000_000, cachedShare: 0.955, realLimit: 10_000_000, countedLimit: 641_000, cachedTokenWeight: 0.02 }), 10_000_000);
-    // No meter row reads the plan's own figure.
-    assert.equal(freePlanRealCeiling({ counted: 0, realUsed: 0, cachedShare: null, realLimit: 10_000_000, countedLimit: 641_000, cachedTokenWeight: 0.02 }), 10_000_000);
+    // The tip is one line, and only for a week below the low-cache share: no tip at the mix.
+    assert.equal(freeLowCacheTip(0.955), "");
+    assert.equal(freeLowCacheTip(null), "");
+    assert.ok(freeLowCacheTip(0.595).includes(FREE_PLAN_CACHING_URL));
+    assert.ok(!freeLowCacheTip(0.595).includes("\n"), "one line");
   });
 
   it("says exactly what the owner wrote, with dl.new and the cheapest plan on every upgrade prompt", () => {
     assert.equal(starterLine(config), STARTER);
     assert.equal(freePlanLine(config), "Start free (no card) — 10M tokens/week (95.5% caching applied). Sign in with GitHub.");
-    // ENG-490 (copy as reviewed): the one number rule, quote whichever is lower, the plan's real
-    // figure or their own counted usage at their own counted-per-real. The ticket's case is 1.77M
-    // real / 748.5K counted / 59.5% cached, so the week runs out near 1.5M real tokens, not 10M,
-    // and Starter's 62M-at-the-mix is ~9.4M at their caching, roughly 6x that.
+    // ENG-490, display only (Sina, 15 Dec: no allowance change, educate instead): the 402 shows the
+    // user's own week — 1.77M real tokens at 59.5% cached — never the plan-mix "10M of 10M", and a
+    // low-cache week gets the one-line tip on longer sessions.
     const lowCache = freePlanLimitMessage({ counted: 748_500, limit: 641_000, realLimit: 10_000_000, realUsed: 1_767_000, cachedShare: 0.595, config });
     assert.equal(
       lowCache,
-      "Your Free week is used up: 1.77M real tokens, 59.5% cached. Caching sets how far the Free week goes. At 59.5% it runs out near 1.5M real tokens; a 95.5%-cached week reaches the full 10M. Starter is $7 a month for 62M real tokens a week at the standard mix, about 9.4M at your caching, roughly 6x this week. Your week resets Mon 00:00 UTC. https://dl.new/pricing",
+      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}. Tip: one longer session keeps context cached; many short start/stop ones don't. ${FREE_PLAN_CACHING_URL}`,
     );
     assert.ok(!lowCache.includes("10M of"), "never the plan-mix '10M of 10M'");
-    // A high-cache week reads sensibly, with no cache clause and no plan-mix figure.
+    assert.ok(!/caching sets how far|at your .* caching/i.test(lowCache), "no caching-ceiling or at-your-caching upsell");
+    // A high-cache week reads sensibly, with no cache clause, no tip and no plan-mix figure.
     const highCache = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realLimit: 10_000_000, realUsed: 9_900_000, cachedShare: 0.98, config });
-    assert.equal(highCache, "Your Free week is used up: 9.9M real tokens, 98% cached. Your week resets Mon 00:00 UTC. Starter is $7 a month for 62M real tokens a week: https://dl.new/pricing");
-    // A missing meter row (realUsed 0) falls back to the plan-mix line, with the same single CTA:
-    // Starter at /pricing, never a second Plus offer in the same 402.
+    assert.equal(highCache, `Your Free week is used up: 9.9M real tokens, 98% cached. Your week resets Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
+    assert.ok(!highCache.includes("Tip:"), highCache);
+    // A missing meter row (realUsed 0) falls back to the plan-mix line rather than "0 real tokens".
     const message = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realLimit: 10_000_000, config });
-    assert.equal(message, `You've used 10M of your 10M Free tokens this week (95.5% caching applied). They reset Mon 00:00 UTC. Starter $7/mo: ${FREE_PLAN_PRICING_URL}`);
-    assert.ok(message.includes(FREE_PLAN_PRICING_URL), "the one CTA is in the fallback message");
-    assert.ok(!/upgrade\?plan=plus/.test(message), "no Plus offer beside the Starter one");
-    // The 80% notice: their own real tokens against the cap their week reaches, Starter at their caching.
+    assert.equal(message, `You've used 10M of your 10M Free tokens this week (95.5% caching applied). They reset Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
+    // The 80% notice: the week's share used, then the user's own real tokens and cache share.
     assert.equal(
       freePlanWarning({ counted: 512_800, limit: 641_000, realUsed: 1_210_000, cachedShare: 0.595, config }),
-      "Free plan: 80% of this week used (1.21M of ~1.5M real tokens, 59.5% cached), ~303K left until Mon 00:00 UTC. Starter $7/mo gives ~9.4M real tokens/week at your 59.5% caching: https://dl.new/pricing",
+      `Free plan: 80% of this week used (1.21M real tokens, 59.5% cached). Resets Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}. Tip: one longer session keeps context cached; many short start/stop ones don't. ${FREE_PLAN_CACHING_URL}`,
     );
     assert.equal(freeCapacityFullMessage(config), `Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $7/mo: Upgrade at https://dl.new: ${STARTER}.`);
-    // The emails carry the same own numbers: 80% says what the week runs out near and what Starter
-    // buys at their caching; 100% is the exact 402 text, so the tool and the email agree.
-    const values = { realUsed: "1.21M", cachePct: "59.5", ownCapReal: "1.5M", ownStarterReal: "9.4M", freeTokens: "10M", starterPrice: "$7", message: lowCache };
+    // The emails carry the same own numbers: 80% their real tokens, cache share and the one-line tip;
+    // 100% is the exact 402 text, so the tool and the email agree.
+    const values = { realUsed: "1.21M", cachePct: "59.5", tip: freeLowCacheTip(0.595), message: lowCache };
     const email80 = renderUserEmail("free_80", { resets: "monday 30 nov", unsubscribeUrl: "https://x/stop", trial: values });
     assert.ok(email80.body.includes("you're at 80% of your free week: 1.21M real tokens, 59.5% cached."), email80.body);
-    assert.ok(email80.body.includes("at that caching rate the week runs out near 1.5M real tokens. a 95.5%-cached week gets the full 10M."), email80.body);
-    assert.ok(email80.body.includes("starter is $7 a month for 9.4M real tokens a week at your caching. https://dl.new/pricing"), email80.body);
+    assert.ok(email80.body.includes(freeLowCacheTip(0.595)), email80.body);
     const email100 = renderUserEmail("free_100", { resets: "monday 30 nov", unsubscribeUrl: "https://x/stop", trial: values });
     assert.ok(email100.body.includes(lowCache), email100.body);
     // welcome_free is Sina's own copy now (ENG-89): the live allowance, no upgrade pitch, no kimi.
@@ -178,37 +172,30 @@ describe("the Free plan: settings, math and copy", () => {
 
   });
 
-  it("draws /usage's Free bar from the user's own real tokens and cache share, not the plan-mix used (ENG-490)", () => {
+  it("shows the user's own real tokens and cache share on /usage, not the plan-mix used (ENG-490)", () => {
     // The ticket's case: 1.04M cached / 709K fresh / 18.7K out = 1.77M real, 748.5K counted, 59.5% cached.
     const lowMeters = { models: [{ model: MODEL, counted: 748_500, prompt: 1_749_000, cached: 1_040_000, output: 18_700, requests: 17, failovers: 0, costUsd: 0, trialCounted: 0 }] };
     const low = freePlanView({ on: true, counted: 748_500, config, meters: lowMeters, now: NOW });
     assert.equal(low.state, "used_up");
     assert.equal(low.realUsed, 1_767_700);
     assert.ok(Math.abs((low.cachingShare ?? 0) - 1_040_000 / 1_749_000) < 1e-9);
-    // The cap their own caching reaches, and a percentage in the same unit: 1.77M of ~1.5M is 100%,
-    // never "18% used" beside a full counted meter.
-    assert.ok(Math.abs(low.realCeiling - 1_513_822) <= 2, String(low.realCeiling));
+    // The bar is still the counted meter the service enforces; the own numbers are text beside it.
     assert.equal(low.percent, 100);
     assert.equal(
       low.line,
-      "The Free week is 10M real tokens at 95.5% caching, and at 59.5% cached it is used up near 1.5M real tokens. Starter $7 is about 6x that. Resets Mon 00:00 UTC. https://dl.new/pricing",
+      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}. Tip: one longer session keeps context cached; many short start/stop ones don't. ${FREE_PLAN_CACHING_URL}`,
     );
-    // ENG-490: the /usage upgrade line quotes Starter at their share too, so 1.77M used is not paired
-    // with the plan-mix 62M.
-    assert.deepEqual(low.upgrade, {
-      url: "https://dl.new",
-      line: "Starter $7/mo gives ~9.4M real tokens/week at your 59.5% caching: https://dl.new/pricing",
-    });
-    // A high-cache week: the short line, and still no plan-mix "10M of 10M".
+    // The upgrade line is the plan's own, the same one every other Free message carries.
+    assert.deepEqual(low.upgrade, { url: "https://dl.new", line: STARTER });
+    // A high-cache week: the short line, no tip, and still no plan-mix "10M of 10M".
     const highMeters = { models: [{ model: MODEL, counted: 641_000, prompt: 9_900_000, cached: 9_700_000, output: 50_000, requests: 40, failovers: 0, costUsd: 0, trialCounted: 0 }] };
     const high = freePlanView({ on: true, counted: 641_000, config, meters: highMeters, now: NOW });
     assert.equal(high.realUsed, 9_950_000);
     assert.ok((high.cachingShare ?? 0) > 0.9);
     assert.ok(!high.line.includes("10M of"), high.line);
-    assert.ok(high.line.startsWith("Week resets Mon 00:00 UTC. Starter is $7 a month for 62M real tokens a week: https://dl.new/pricing"), high.line);
-    assert.match(high.upgrade.line, /^Starter \$7\/mo gives ~\d+M real tokens\/week at your 9\d(\.\d)?% caching: https:\/\/dl\.new\/pricing$/, high.upgrade.line);
-    // No meter row: the own-usage fields read 0 / null (the bar leaves the cache share out) and the
-    // upgrade line keeps the plan's own figure, the only true one with no share to quote.
+    assert.ok(!high.line.includes("Tip:"), high.line);
+    assert.ok(high.line.startsWith("Your Free week is used up: 9.95M real tokens, 98% cached."), high.line);
+    // No meter row: the own-usage fields read 0 / null and the upgrade line stays the plan's.
     const empty = freePlanView({ on: true, counted: 1000, config, now: NOW });
     assert.equal(empty.realUsed, 0);
     assert.equal(empty.cachingShare, null);
@@ -316,9 +303,9 @@ describe("the Free plan: switched on", () => {
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.countedUsed, 286);
     assert.equal(usage.freePlan.label, "(95.5% caching applied)");
-    // Starter at this person's own 95% caching, not the plan mix (ENG-490): 56M, the same figure the
-    // 402's upgrade line quotes for the same share.
-    assert.deepEqual(usage.freePlan.upgrade, { url: "https://dl.new", line: "Starter $7/mo gives ~56M real tokens/week at your 95% caching: https://dl.new/pricing" });
+    // The plan's own Starter line, the one every Free message carries: display only, nothing quoted
+    // at this person's caching (ENG-490, Sina 15 Dec: no new upsell).
+    assert.deepEqual(usage.freePlan.upgrade, { url: "https://dl.new", line: STARTER });
     // Only DeepSeek served: Kimi's and GPT-6's meters stay at 0.
     assert.deepEqual(usage.models.map((m: any) => m.model), ["deepseek/deepseek-v4.1-flash-1017"]);
   });
@@ -368,7 +355,6 @@ describe("the Free plan: switched on", () => {
       leftAtMix: 9_995_538,
       realUsed: 4010,
       cachingShare: 0.95,
-      realCeiling: 8_987_448,
       label: "95.5% caching applied",
       resetsAt: "2026-11-30T00:00:00.000Z",
       packLeftAtMix: 0,
@@ -377,7 +363,6 @@ describe("the Free plan: switched on", () => {
     // The installed dl prints "usedAtMix of tokensPerWeek", so those two must stay in one frame:
     // the plan-mix used never runs past the cap (ENG-490 regression: 1.7M of 1.5M).
     assert.ok(me.week.usedAtMix <= me.week.tokensPerWeek, JSON.stringify(me.week));
-    assert.ok(me.week.realUsed <= me.week.realCeiling, JSON.stringify(me.week));
     assert.equal(me.week.leftAtMix, me.week.tokensPerWeek - me.week.usedAtMix);
   });
 
@@ -470,16 +455,16 @@ describe("the Free plan: switched on", () => {
     await service.settle();
     const second = await chat(service, key);
     assert.equal(second.status, 200);
-    // ENG-490: the notice is the user's own real tokens against the cap their own ratio reaches:
-    // 8.02K real of ~4.5K (321 counted at 0.0713 counted per real), Starter at their caching.
-    assert.equal(await content(second).then((text) => text.split("\n")[0]), "[dl.new] Free plan: 99% of this week used (8.02K of ~4.5K real tokens, 95% cached), ~0 left until Mon 00:00 UTC. Starter $7/mo gives ~56M real tokens/week at your 95% caching: https://dl.new/pricing");
+    // ENG-490: the notice carries the user's own week — 8.02K real tokens at 95% cached — beside the
+    // share of the cap used, and the plan's own Starter line. No cap-in-real-tokens, no new upsell.
+    assert.equal(await content(second).then((text) => text.split("\n")[0]), `[dl.new] Free plan: 99% of this week used (8.02K real tokens, 95% cached). Resets Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
     await service.settle();
     const third = await chat(service, key);
     assert.equal(third.status, 402);
     const error = ((await third.json()) as any).error;
     assert.equal(error.code, "free_plan_limit");
-    assert.equal(error.message, "Your Free week is used up: 8.02K real tokens, 95% cached. Your week resets Mon 00:00 UTC. Starter is $7 a month for 62M real tokens a week: https://dl.new/pricing");
-    assert.deepEqual(error.upgrade, { url: FREE_PLAN_PRICING_URL, line: "Starter $7/mo gives ~56M real tokens/week at your 95% caching: https://dl.new/pricing" });
+    assert.equal(error.message, `Your Free week is used up: 8.02K real tokens, 95% cached. Your week resets Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
+    assert.deepEqual(error.upgrade, { url: "https://dl.new", line: STARTER });
     assert.equal((await chat(service, key)).status, 402);
     await service.settle();
     const emails = emailsTo(service, "small@example.com");
@@ -487,16 +472,15 @@ describe("the Free plan: switched on", () => {
     const at100 = emails.filter((m) => m.subject === "your free plan tokens are used for this week");
     assert.equal(at80.length, 1, JSON.stringify(emails.map((m) => m.subject)));
     assert.equal(at100.length, 1);
-    for (const mail of at80) assert.ok(mail.text.includes("you're at 80% of your free week: 8.02K real tokens, 95% cached.") && mail.text.includes("at that caching rate the week runs out near 4.5K real tokens. a 95.5%-cached week gets the full 5K."), mail.text);
+    for (const mail of at80) assert.ok(mail.text.includes("you're at 80% of your free week: 8.02K real tokens, 95% cached.") && !mail.text.includes("starter is"), mail.text);
     for (const mail of at100) assert.ok(mail.text.includes("Your Free week is used up: 8.02K real tokens, 95% cached."), mail.text);
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.state, "used_up");
-    assert.equal(usage.freePlan.line, "Week resets Mon 00:00 UTC. Starter is $7 a month for 62M real tokens a week: https://dl.new/pricing");
+    assert.equal(usage.freePlan.line, `Your Free week is used up: 8.02K real tokens, 95% cached. Your week resets Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}.`);
     assert.equal(usage.freePlan.realUsed, 8_020);
-    assert.equal(usage.freePlan.realCeiling, 4_501);
     assert.equal(usage.freePlan.percent, 100);
     assert.ok(Math.abs(usage.freePlan.cachingShare - 0.95) < 1e-9);
-    assert.ok(usage.freePlan.line.includes("https://dl.new/pricing"));
+    assert.equal("realCeiling" in usage.freePlan, false, "no allowance field: the week is unchanged");
     // Next week: a fresh cap.
     service.clock.now = NOW + WEEK;
     assert.equal((await chat(service, key)).status, 200);
@@ -613,13 +597,13 @@ describe("the Free plan: the old free tier's accounts at freeEndsAt", () => {
     assert.match(kimi.headers.get("x-dl-notice") ?? "", /isn't on the Free plan\. Now using DeepSeek V4\.1 Flash\./);
     const second = await chat(service, full);
     assert.equal(second.status, 200);
-    assert.match(second.headers.get("x-dl-notice") ?? "", /Free plan: \d+% of this week used .* https:\/\/dl\.new\/pricing/);
+    assert.match(second.headers.get("x-dl-notice") ?? "", /Free plan: \d+% of this week used \(.* real tokens, 95% cached\)\..* https:\/\/dl\.new/);
     const third = await chat(service, full);
     assert.equal(third.status, 402);
     const error = ((await third.json()) as any).error;
     assert.equal(error.code, "free_plan_limit");
-    assert.equal(error.upgrade.line, "Starter $7/mo gives ~56M real tokens/week at your 95% caching: https://dl.new/pricing");
-    assert.equal(error.upgrade.url, FREE_PLAN_PRICING_URL);
+    assert.equal(error.upgrade.line, STARTER);
+    assert.equal(error.upgrade.url, "https://dl.new");
     assert.equal((await service.account(9001).planState(service.clock.now, [MODEL])).freePlan, true);
 
     // A Starter-level account with no free tokens gets the Free plan too, not below_bar.

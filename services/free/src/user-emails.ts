@@ -319,15 +319,14 @@ sina here, i built dl.new. thanks for signing up. if you skipped the connect ste
   },
 
   // 3i. The Free plan at 80% of the week (once per week), in the user's own real tokens and cache
-  // share (ENG-490): {realUsed} "1.21M", {cachePct} "59.5", {ownCapReal} "1.5M", {ownStarterReal}
-  // "9.4M", {plan} "10M", {price} "$7".
+  // share (ENG-490): {realUsed} "1.21M", {cachePct} "59.5", {tip} the one-line longer-sessions tip
+  // when their cache share is low (a plain line when it is not).
   free_80: {
     subject: "your free week is 80% used",
     body: `hey,
 
 you're at 80% of your free week: {realUsed} real tokens, {cachePct}% cached.
-at that caching rate the week runs out near {ownCapReal} real tokens. a 95.5%-cached week gets the full {freeTokens}.
-starter is {starterPrice} a month for {ownStarterReal} real tokens a week at your caching. https://dl.new/pricing
+{tip}
 
 your usage: https://dl.new/usage
 
@@ -681,7 +680,7 @@ export interface PlanWelcomeValues {
 }
 
 /** The trial emails' values (paid-web.ts trialEmailValues): every placeholder they use, as text. */
-export type TrialEmailValues = Partial<Record<"plan" | "price" | "promo" | "tokens" | "ends" | "limits" | "share" | "used" | "left" | "reason" | "bonus" | "upgrade" | "realUsed" | "cachePct" | "ownCapReal" | "ownStarterReal" | "freeTokens" | "starterPrice" | "message", string>>;
+export type TrialEmailValues = Partial<Record<"plan" | "price" | "promo" | "tokens" | "ends" | "limits" | "share" | "used" | "left" | "reason" | "bonus" | "upgrade" | "realUsed" | "cachePct" | "tip" | "message", string>>;
 
 /** plan_reset's values (plan-reset.ts planResetValues). */
 export interface PlanResetValues {
