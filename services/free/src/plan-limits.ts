@@ -108,7 +108,10 @@ function planWeekFigures(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra
  * at or above the mix (the plan's own figure is then true) or without the week's numbers.
  */
 function lowCacheNote(week: OwnWeek | undefined, planWeek: { counted: number; real: number }, usedCounted: number): string | undefined {
-  if (!week || week.share === null || !Number.isFinite(week.share) || week.share >= PLAN_MIX.cached) return undefined;
+  // The same threshold as the Free copy (free-plan.ts belowPlanMix): a 95.5%-cached week is the
+  // mix, and at or above it the plan's own figure is true and the copy is unchanged.
+  if (!week || week.share === null || !Number.isFinite(week.share)) return undefined;
+  if (week.share >= PLAN_MIX.cached) return undefined;
   if (!(week.realUsed > 0) || !(usedCounted > 0) || !(planWeek.counted > 0)) return undefined;
   const equivalent = Math.round(planWeek.counted / (usedCounted / week.realUsed));
   return `You've used your ${realText(planWeek.real)} week: ${realText(week.realUsed)} real tokens, ${cacheText(week.share)} cached. At this cache rate ${realText(planWeek.real)} is about ${realText(equivalent)} of real work.`;

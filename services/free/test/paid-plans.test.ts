@@ -213,9 +213,14 @@ describe("paid plans: the numbers", () => {
       "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). You've used your 40M week: 6.15M real tokens, 59.5% cached. At this cache rate 40M is about 6.15M of real work.",
     );
     // At or above the 95.5% mix the plan's own figure is true, so the copy is unchanged.
-    const atMix = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap }, week: { share: 0.96, realUsed: 290_000_000 } });
-    assert.match(atMix.kind === "refuse" ? atMix.message : "", /^Weekly budget used: 100%/);
-    assert.match(atMix.kind === "refuse" ? atMix.message : "", /Upgrade to Max for 1B DeepSeek a week/);
+    for (const share of [0.955, 0.96, 0.99]) {
+      const atMix = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap }, week: { share, realUsed: 290_000_000 } });
+      assert.match(atMix.kind === "refuse" ? atMix.message : "", /^Weekly budget used: 100%/, `${share}`);
+      assert.match(atMix.kind === "refuse" ? atMix.message : "", /Upgrade to Max for 1B DeepSeek a week/);
+    }
+    // Just below it, the explanation appears.
+    const under = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap }, week: { share: 0.95, realUsed: 290_000_000 } });
+    assert.match(under.kind === "refuse" ? under.message : "", /At this cache rate 300M is about 290M of real work/, under.kind === "refuse" ? under.message : "");
     // No week's numbers (an older caller): the line stays as it was.
     const noWeek = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap } });
     assert.match(noWeek.kind === "refuse" ? noWeek.message : "", /^Weekly budget used: 100%/);
