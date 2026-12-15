@@ -2693,11 +2693,13 @@ export class DirectoryObject extends DurableObject {
    * The c1_low_cache emails that went out for one week (user_emails, status 'sent', period the
    * week's start in ms as a string), oldest first. Read-only: the low-cache report's denominator.
    */
-  async lowCacheSends(period: string): Promise<Array<{ githubId: number; sentAt: number }>> {
+  async lowCacheSends(period: string, kinds: readonly string[] = ["c1_low_cache", "free_tip"]): Promise<Array<{ githubId: number; kind: string; sentAt: number }>> {
+    if (kinds.length === 0) return [];
+    const marks = kinds.map(() => "?").join(", ");
     return this.ctx.storage.sql
-      .exec<{ github_id: number; sent_at: number | null }>("SELECT github_id, sent_at FROM user_emails WHERE kind = 'c1_low_cache' AND status = 'sent' AND period = ? ORDER BY sent_at, github_id", period)
+      .exec<{ github_id: number; kind: string; sent_at: number | null }>(`SELECT github_id, kind, sent_at FROM user_emails WHERE kind IN (${marks}) AND status = 'sent' AND period = ? ORDER BY sent_at, github_id`, ...kinds, period)
       .toArray()
-      .map((row) => ({ githubId: row.github_id, sentAt: row.sent_at ?? 0 }));
+      .map((row) => ({ githubId: row.github_id, kind: row.kind, sentAt: row.sent_at ?? 0 }));
   }
 
   /**

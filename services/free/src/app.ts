@@ -2407,9 +2407,12 @@ async function adminLowCacheReport(c: Ctx, now: number): Promise<Response> {
   const week = weekStart(parsed);
   const end = weekEnd(week);
   const store = c.env.DIRECTORY.getByName("directory");
+  // The early alarm sends as free_tip from 15 Dec (Ash: c1_low_cache stops sending); earlier weeks
+  // sent as c1_low_cache, so both kinds count.
   const sends = await store.lowCacheSends(String(week));
   const accounts: Array<{
     githubId: number;
+    kind: string;
     sentAt: string;
     beforeShare: number | null;
     after10Share: number | null;
@@ -2430,6 +2433,7 @@ async function adminLowCacheReport(c: Ctx, now: number): Promise<Response> {
     const weekEndShare = shareOf(stats.weekEnd);
     accounts.push({
       githubId: send.githubId,
+      kind: send.kind,
       sentAt: new Date(send.sentAt).toISOString(),
       beforeShare,
       after10Share,
