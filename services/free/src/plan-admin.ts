@@ -64,7 +64,8 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
     // ENG-317: the plan's weekly real-token guard: its fixed cap, this week's real DeepSeek tokens
     // and their plan-mix dollar cost, and what the guard did (observe's would-stops, enforce's stops).
     cost: {
-      guardMode: config.planCostGuard,
+      // ENG-631: the mode this plan is actually held to (a per-plan override wins).
+      guardMode: ceiling?.mode ?? config.planCostGuard,
       limitRealTokens: ceiling?.limitRealTokens ?? null,
       usedTokens: state.costTokensUsed,
       usedUsd: state.costUsdUsed,

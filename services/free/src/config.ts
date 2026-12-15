@@ -10,7 +10,7 @@ import { DEFAULT_WEB_API_URL, DEFAULT_WEB_SIGNUP_URL } from "./web-signup.js";
 import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
 import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type DataCollection, type Quantization } from "./routing.js";
 
-import { PLAN_COST_DEFAULTS, PLAN_COST_ENV, PLAN_DEFAULTS, PLAN_SETTING_ENV, type PlanCostKey, type PlanSettingsConfig } from "./plans.js";
+import { PLAN_COST_DEFAULTS, PLAN_COST_ENV, PLAN_DEFAULTS, PLAN_SETTING_ENV, type PlanCostKey, type PlanSettingsConfig, type StandardPlan } from "./plans.js";
 import { GPT6_BONUS_DEFAULTS, type Gpt6BonusSettingsConfig } from "./gpt6-bonus.js";
 import { FREE_ENDS_AT } from "./plan-limits.js";
 import { PROMO_DEFAULTS, REFUND_WINDOW_HOURS, type PromoSettingsConfig } from "./plan-prices.js";
@@ -191,6 +191,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * cap itself is planCost.<plan>, real DeepSeek tokens a week.
    */
   planCostGuard: CostGuardMode;
+  /**
+   * ENG-631: a standard plan's own guard mode, overriding planCostGuard for that plan only. Empty
+   * by default, so every plan keeps the global mode. Set via /admin/config, e.g.
+   * {"lite": "enforce"}: Lite then refuses at planCost.lite whatever the cache share, and the
+   * other plans are untouched.
+   */
+  planCostGuardByPlan: Partial<Record<StandardPlan, CostGuardMode>>;
   /** ENG-514: the Plus/Max no-weekly-DeepSeek-cap test, on/off (runtime setting; default off). */
   deepseekUncappedTest: boolean;
   /**
@@ -657,6 +664,8 @@ export const DEFAULTS = {
   openAdmission: false,
   planBudgetOn: true,
   planCostGuard: "observe" as CostGuardMode,
+  // ENG-631: no per-plan override by default — every plan runs the global mode above.
+  planCostGuardByPlan: {} as Partial<Record<StandardPlan, CostGuardMode>>,
   deepseekUncappedTest: false,
   planStackedUntil: {} as Record<string, number>,
   requireGithubActivity: true,
@@ -841,6 +850,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     openAdmission: flag(env.OPEN_ADMISSION, DEFAULTS.openAdmission, "OPEN_ADMISSION"),
     planBudgetOn: flag(env.PLAN_BUDGET_ON, DEFAULTS.planBudgetOn, "PLAN_BUDGET_ON"),
     planCostGuard: costGuardMode(env.PLAN_COST_GUARD),
+    // ENG-631: per-plan override, runtime only (/admin/config); nothing in the environment sets it.
+    planCostGuardByPlan: {} as Partial<Record<StandardPlan, CostGuardMode>>,
     deepseekUncappedTest: flag(env.DEEPSEEK_UNCAPPED_TEST, DEFAULTS.deepseekUncappedTest, "DEEPSEEK_UNCAPPED_TEST"),
     planStackedUntil: stackedUntil(env.PLAN_STACKED_UNTIL),
     requireGithubActivity: flag(env.REQUIRE_GITHUB_ACTIVITY, DEFAULTS.requireGithubActivity, "REQUIRE_GITHUB_ACTIVITY"),
