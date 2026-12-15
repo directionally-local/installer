@@ -35,11 +35,10 @@ const VARS = { TOKEN_SIGNING_KEY: BASE.TOKEN_SIGNING_KEY, OPENROUTER_API_KEY: BA
 const COPY = `hello,
 hope you're well.
 
-this week {cache}% of what you sent was cached (most users are around 96%), so your tokens go about {x}x faster than the planned cache rate.
+this week {cache}% of what you sent was cached (across dl about 96% of tokens sent are cached), so your tokens go about {x}x faster than the planned cache rate.
 
-3 things that keep your week going:
-- Keep one long session per task.
-- Run /compact instead of starting a new chat.
+Joe's checklist:
+- Keep one long session per task, and /compact instead of starting a new chat.
 - Stay on one agent and one model until the task is done.
 
 how to fix it, with worked examples: https://dl.new/caching
@@ -141,7 +140,7 @@ function propsOf(row: Record<string, unknown>): Record<string, unknown> {
 }
 
 describe("c1_low_cache: who gets it", () => {
-  it("emails an eligible Free account once, with the guide's 3 actions word for word", async () => {
+  it("emails an eligible Free account once, with Joe's checklist and the guide link", async () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
     await week(s, id);
@@ -156,11 +155,12 @@ describe("c1_low_cache: who gets it", () => {
     const utm = "?utm_source=email&utm_medium=email&utm_campaign=c1_low_cache";
     const expected = COPY.replace("{cache}", "88").replace("{x}", "2.1").replace("https://dl.new/caching", `https://dl.new/caching${utm}`).replace("https://dl.new/usage", `https://dl.new/usage${utm}`);
     assert.ok(text.startsWith(expected), text.split("\n")[0]);
-    assert.match(text, /88% of what you sent was cached/);
+    assert.match(text, /88% of what you sent was cached \(across dl about 96% of tokens sent are cached\)/);
     assert.match(text, /about 2\.1x faster than the planned cache rate/);
     assert.match(text, /utm_campaign=c1_low_cache/);
-    // Joe's page (dlnew-website#395) opens with these exact 3 lines, and the same words go in the email.
-    for (const line of ["- Keep one long session per task.", "- Run /compact instead of starting a new chat.", "- Stay on one agent and one model until the task is done."]) assert.ok(text.includes(line), line);
+    // Joe's checklist as dlnew-website#395 has it (his two bullets), and no more than that.
+    for (const line of ["Joe's checklist:", "- Keep one long session per task, and /compact instead of starting a new chat.", "- Stay on one agent and one model until the task is done."]) assert.ok(text.includes(line), line);
+    assert.doesNotMatch(text, /3 things|[Rr]un \/compact instead of starting a new chat\./);
     assert.equal((text.match(/https:\/\/dl\.new\/caching/g) ?? []).length, 1, "one guide link");
     // No plan figure, no 7x in the email (Ash: the 7x line is NOT in the email).
     assert.doesNotMatch(text, /7x|\b(62M|46M|300M|1B|\$\d+)/);

@@ -61,8 +61,8 @@ function stopLink(s: Service, index = 0): string {
   return /^<(.+)>$/.exec(header)![1]!;
 }
 
-/** The guide's 3 actions as dlnew-website#395 opens with them. */
-const C1_ACTIONS = "- Keep one long session per task.\n- Run /compact instead of starting a new chat.\n- Stay on one agent and one model until the task is done.";
+/** Joe's checklist as dlnew-website#395 puts it. */
+const C1_CHECKLIST = "Joe's checklist:\n- Keep one long session per task, and /compact instead of starting a new chat.\n- Stay on one agent and one model until the task is done.";
 
 describe("emails to users: the copy", () => {
   it("is lowercase, has no em or en dash, never names the person, and ends with the stop link", () => {
@@ -73,9 +73,9 @@ describe("emails to users: the copy", () => {
         // Links keep their case (an invite code is case-sensitive), and so does the install
         // command's curl flags; the words around them don't. Placeholder names are not words
         // (plan_cap's {checkoutUrl} is camelCase by its values interface).
-        // c1_low_cache's 3 actions are word for word the lines dl.new/caching opens with (Joe, 15 Dec),
-        // capitalised on purpose, and only an exact match passes their page test: keep them as they are.
-        const actions = kind === "c1_low_cache" ? text.replace(C1_ACTIONS, "") : text;
+        // c1_low_cache carries Joe's checklist from dl.new/caching (Joe, 15 Dec 12:0x), capitalised
+        // as he has it and only an exact match passes the guide's test: keep it as it is.
+        const actions = kind === "c1_low_cache" ? text.replace(C1_CHECKLIST, "") : text;
         const words = actions.replace(/https?:\/\/\S+/g, "").replace("curl -fsSL", "").replace(/\{\w+\}/g, "");
         assert.equal(words, words.toLowerCase(), `${kind} isn't all lowercase`);
         assert.doesNotMatch(text, /[—–`]/, `${kind} has an em or en dash, or a backtick (plain text)`);

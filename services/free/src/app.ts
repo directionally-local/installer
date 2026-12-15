@@ -7945,7 +7945,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // Experiment C1: a dry run of the low-cache warning (sends nothing, records nothing).
   if (method === "GET" && rest === "emails/low-cache") return adminLowCachePreview(c, config);
   // ENG-665: run the low-cache warning now (sends, same claims and cooldown as the daily run).
-  if (method === "POST" && rest === "low-cache/run") return json(await scheduledLowCache(c.env, config, c.fetch, c.now(), 0));
+  if (method === "POST" && rest === "low-cache/run") return json(await scheduledLowCache(c.env, config, c.fetch, c.now(), c.emailGapMs));
   if (method === "POST" && rest === "emails/broadcast") return adminBroadcast(c, config);
   if (method === "POST" && rest === "grant") {
     const body = (await readJson(c)) ?? {};
