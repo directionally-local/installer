@@ -173,7 +173,7 @@ import {
 } from "./user-email-send.js";
 import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
-import { C1_COOLDOWN_DAYS, C1_MIN_DAYS_LEFT, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheBudget, lowCacheDue, lowCachePlan, lowCacheVariant, type LowCachePlan } from "./c1.js";
+import { C1_COOLDOWN_DAYS, C1_MIN_DAYS_LEFT, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -632,7 +632,7 @@ export function createHandler(options: HandlerOptions = {}): {
         console.error("user emails (daily): run failed", error instanceof Error ? error.name : "error");
       }
       // Experiment C1, the low-cache warning, off by default: nothing goes until
-      // lowCacheWarning is on, which waits for Sina's approval of the copy).
+      // lowCacheWarning is on, which waits for Sina's approval of the copy.
       try {
         await scheduledLowCache(env, config, fetcher, now(), emailGapMs);
       } catch (error) {
@@ -2207,12 +2207,26 @@ const LOW_CACHE_MODELS = BUDGET_MODELS.map((key) => PLAN_MODEL_KEYS[key]);
  * scope (Plus/Max are in the ENG-514 no-cap test; Lite, the Fast line, team seats and trials are
  * left out too).
  */
-async function lowCachePlanFor(env: Env, config: FreeConfig, githubId: number, now: number): Promise<{ plan: LowCachePlan; budgetCounted: number; usedCounted: number } | undefined> {
+async function lowCachePlanFor(env: Env, config: FreeConfig, githubId: number, now: number): Promise<{ plan: LowCachePlan; state: PlanState } | undefined> {
   const state = await env.ACCOUNT.getByName(accountObjectName(githubId)).planState(now, LOW_CACHE_MODELS, config);
-  const plan = lowCachePlan(state.tier, state.trial !== null);
-  if (plan === undefined) return undefined;
-  const { budgetCounted, usedCounted } = lowCacheBudget(plan, state.counted, state.budgetDrawnUnits, config, state.extra);
-  return { plan, budgetCounted, usedCounted };
+  // Only a trial that is still running is out of scope: a card trial that converted keeps a
+  // TrialMeter with active: false, and that account is on its paid plan now.
+  const plan = lowCachePlan(state.tier, state.trial?.active === true);
+  return plan === undefined ? undefined : { plan, state };
+}
+
+/**
+ * The candidate's budget numbers: its due-ness under its plan's own budget, the counted budget
+ * it is measured against, and this week's draw against that budget.
+ */
+function lowCacheBudgetFor(input: { plan: LowCachePlan; state: PlanState; usage: LowCacheUsage; config: FreeConfig; daysLeft: number }): { due: boolean; budgetCounted: number; usedCounted: number } {
+  const { plan, state, usage, config, daysLeft } = input;
+  if (plan === "free") {
+    const budget = lowCacheFreeBudget(usage, config);
+    return { due: lowCacheFreeDue(usage, config, daysLeft), budgetCounted: budget?.budgetCounted ?? 0, usedCounted: budget === undefined ? 0 : (state.counted[budget.model] ?? 0) };
+  }
+  const budget = lowCacheStarterBudget(state.counted, state.budgetDrawnUnits, config, state.extra);
+  return { due: lowCacheDue({ usage, budgetCounted: budget.budgetCounted, cachedTokenWeight: config.cachedTokenWeight, daysLeft }), budgetCounted: budget.budgetCounted, usedCounted: budget.usedCounted };
 }
 
 /**
@@ -2240,6 +2254,7 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
     weekTo: now + 1,
     cooldownDay: Math.floor(now / DAY_MS) - C1_COOLDOWN_DAYS,
     period: String(week),
+    models: LOW_CACHE_MODELS,
     adminIds: [...config.adminGithubIds],
     includeAdmins: config.userEmailsToAdmins,
   });
@@ -2253,14 +2268,15 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
     try {
       const planFor = await lowCachePlanFor(env, config, candidate.githubId, now);
       if (planFor === undefined) continue;
-      const usage = { promptTokens: candidate.promptTokens, cachedTokens: candidate.cachedTokens, completionTokens: candidate.completionTokens, days: candidate.days };
-      if (!lowCacheDue({ usage, budgetCounted: planFor.budgetCounted, cachedTokenWeight: config.cachedTokenWeight, daysLeft })) continue;
+      const usage = { promptTokens: candidate.promptTokens, cachedTokens: candidate.cachedTokens, completionTokens: candidate.completionTokens, days: candidate.days, models: candidate.models };
+      const budget = lowCacheBudgetFor({ plan: planFor.plan, state: planFor.state, usage, config, daysLeft });
+      if (!budget.due) continue;
       const share = cacheShare(candidate.promptTokens, candidate.cachedTokens)!;
       const variant = await lowCacheVariant(candidate.githubId);
       const assigned = {
         variant,
         cacheShare: Math.round(share * 10_000) / 10_000,
-        budgetUsedPct: planFor.budgetCounted > 0 ? Math.round((planFor.usedCounted / planFor.budgetCounted) * 1000) / 10 : 0,
+        budgetUsedPct: budget.budgetCounted > 0 ? Math.round((budget.usedCounted / budget.budgetCounted) * 1000) / 10 : 0,
       };
       if (variant === "control") {
         // Assigned but never emailed: the control arm's rows are the holdout's denominator.
@@ -2311,6 +2327,7 @@ async function adminLowCachePreview(c: Ctx, config: FreeConfig): Promise<Respons
     weekTo: now + 1,
     cooldownDay: Math.floor(now / DAY_MS) - C1_COOLDOWN_DAYS,
     period: String(week),
+    models: LOW_CACHE_MODELS,
     adminIds: [...config.adminGithubIds],
     includeAdmins: config.userEmailsToAdmins,
   });
@@ -2318,18 +2335,20 @@ async function adminLowCachePreview(c: Ctx, config: FreeConfig): Promise<Respons
   for (const row of rows) {
     const planFor = await lowCachePlanFor(c.env, config, row.githubId, now);
     if (planFor === undefined) continue;
-    const usage = { promptTokens: row.promptTokens, cachedTokens: row.cachedTokens, completionTokens: row.completionTokens, days: row.days };
-    if (!lowCacheDue({ usage, budgetCounted: planFor.budgetCounted, cachedTokenWeight: config.cachedTokenWeight, daysLeft })) continue;
+    const usage = { promptTokens: row.promptTokens, cachedTokens: row.cachedTokens, completionTokens: row.completionTokens, days: row.days, models: row.models };
+    const budget = lowCacheBudgetFor({ plan: planFor.plan, state: planFor.state, usage, config, daysLeft });
+    if (!budget.due) continue;
     const share = cacheShare(row.promptTokens, row.cachedTokens)!;
+    const freeBudget = planFor.plan === "free" ? lowCacheFreeBudget(usage, config) : undefined;
     candidates.push({
       githubId: row.githubId,
       login: row.login,
       plan: planFor.plan,
       variant: await lowCacheVariant(row.githubId),
       cacheSharePct: Math.round(share * 10_000) / 100,
-      cacheMissCounted: Math.round(cacheMissCounted(row.promptTokens, row.cachedTokens, config.cachedTokenWeight)),
-      budgetCounted: planFor.budgetCounted,
-      budgetUsedPct: planFor.budgetCounted > 0 ? Math.round((planFor.usedCounted / planFor.budgetCounted) * 1000) / 10 : 0,
+      cacheMissCounted: Math.round(freeBudget?.cacheMiss ?? cacheMissCounted(row.promptTokens, row.cachedTokens, config.cachedTokenWeight)),
+      budgetCounted: budget.budgetCounted,
+      budgetUsedPct: budget.budgetCounted > 0 ? Math.round((budget.usedCounted / budget.budgetCounted) * 1000) / 10 : 0,
     });
   }
   const email = candidates.filter((candidate) => candidate.variant === "email");

@@ -78,7 +78,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
-import { C1_MIN_DAYS, C1_MIN_REAL_TOKENS } from "./c1.js";
+import { C1_MIN_DAYS, C1_MIN_REAL_TOKENS, type LowCacheModelUsage } from "./c1.js";
 import { PLAN_MIX } from "./plans.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
@@ -2587,14 +2587,19 @@ export class DirectoryObject extends DurableObject {
    * `retry` so the claim can try it once more. Admins are left out here, not only at the claim, so
    * they never enter the experiment's denominator.
    */
-  async lowCacheCandidates(input: { weekFrom: number; weekTo: number; cooldownDay: number; period: string; adminIds: number[]; includeAdmins: boolean }): Promise<Array<{ githubId: number; login: string; admittedVia: string; promptTokens: number; cachedTokens: number; completionTokens: number; days: number; retry: boolean }>> {
+  async lowCacheCandidates(input: { weekFrom: number; weekTo: number; cooldownDay: number; period: string; models: readonly string[]; adminIds: number[]; includeAdmins: boolean }): Promise<Array<{ githubId: number; login: string; admittedVia: string; promptTokens: number; cachedTokens: number; completionTokens: number; days: number; models: LowCacheModelUsage[]; retry: boolean }>> {
+    // Free has a weekly cap per model, so the per-model prompt and cached tokens come back too
+    // (c1.ts lowCacheFreeDue); the totals cover Starter's one shared budget.
+    const perModel = input.models
+      .map((_, i) => `,\n                SUM(CASE WHEN r.model = ? THEN r.prompt_tokens ELSE 0 END) AS prompt_${i},\n                SUM(CASE WHEN r.model = ? THEN r.cached_tokens ELSE 0 END) AS cached_${i}`)
+      .join("");
     return this.ctx.storage.sql
-      .exec<{ github_id: number; login: string; admitted_via: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; days: number; retry: number }>(
+      .exec<{ github_id: number; login: string; admitted_via: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; days: number; retry: number; [key: string]: number | string }>(
         `SELECT p.github_id, p.login, p.admitted_via,
                 SUM(r.prompt_tokens) AS prompt_tokens,
                 SUM(r.cached_tokens) AS cached_tokens,
                 SUM(r.completion_tokens) AS completion_tokens,
-                COUNT(DISTINCT r.at / ${DAY_MS}) AS days,
+                COUNT(DISTINCT r.at / ${DAY_MS}) AS days${perModel},
                 EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.period = ? AND e.status = 'failed' AND e.attempts < 2) AS retry
            FROM people p
            JOIN requests r ON r.github_id = p.github_id AND r.at >= ? AND r.at < ?
@@ -2608,6 +2613,7 @@ export class DirectoryObject extends DurableObject {
             AND COUNT(DISTINCT r.at / ${DAY_MS}) >= ${C1_MIN_DAYS}
             AND SUM(r.cached_tokens) < ${PLAN_MIX.cached} * SUM(r.prompt_tokens)
           ORDER BY p.github_id`,
+        ...input.models.flatMap((model) => [model, model]),
         input.period,
         input.weekFrom,
         input.weekTo,
@@ -2623,6 +2629,7 @@ export class DirectoryObject extends DurableObject {
         cachedTokens: row.cached_tokens,
         completionTokens: row.completion_tokens,
         days: row.days,
+        models: input.models.map((model, i) => ({ model, promptTokens: Number(row[`prompt_${i}`]), cachedTokens: Number(row[`cached_${i}`]) })),
         retry: row.retry === 1,
       }));
   }

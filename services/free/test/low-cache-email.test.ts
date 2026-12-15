@@ -4,7 +4,8 @@ import { accountObjectName } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { policyOf } from "../src/queue.js";
 import { PLAN_DEFAULTS, PLAN_MODEL_KEYS, countedLimit } from "../src/plans.js";
-import { lowCacheBudget, lowCacheDue } from "../src/c1.js";
+import { lowCacheDue, lowCacheFreeDue, lowCacheStarterBudget } from "../src/c1.js";
+import { FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
 import { weekStart } from "../src/week.js";
 import { ADMIN_ID, MODEL, createService, type Service } from "./harness.js";
 import { PAID_VARS } from "./paid-fixtures.js";
@@ -351,16 +352,17 @@ describe("c1_low_cache: config", () => {
   });
 
   it("measures the draw and the budget in counted tokens", () => {
-    const config = { ...PLAN_DEFAULTS, freePlanWeeklyRealTokens: 10_000_000, cachedTokenWeight: 0.02 };
-    const free = lowCacheBudget("free", { [PLAN_MODEL_KEYS.deepseek]: 590_000 }, undefined, config);
-    assert.deepEqual(free, { budgetCounted: 641_000, usedCounted: 590_000 });
-    const starter = lowCacheBudget("starter", { [PLAN_MODEL_KEYS.deepseek]: 3_540_000 }, undefined, config);
-    assert.equal(starter.budgetCounted, 4_273_333);
-    assert.equal(starter.usedCounted, 3_540_000);
-    // 269.5K cache-miss clears 20% of Free's 641K budget, not of Starter's 4.27M.
+    const config = { ...PLAN_DEFAULTS, ...FREE_PLAN_DEFAULTS, cachedTokenWeight: 0.02 };
+    const starter = lowCacheStarterBudget({ [PLAN_MODEL_KEYS.deepseek]: 3_540_000 }, undefined, config);
+    assert.deepEqual(starter, { budgetCounted: 4_273_333, usedCounted: 3_540_000 });
+    // 269.5K cache-miss is under 20% of Starter's 4.27M shared budget.
     const usage = { promptTokens: 5_000_000, cachedTokens: 4_500_000, completionTokens: 0, days: 2 };
-    assert.equal(lowCacheDue({ usage, budgetCounted: free.budgetCounted, cachedTokenWeight: 0.02, daysLeft: 4 }), true);
     assert.equal(lowCacheDue({ usage, budgetCounted: starter.budgetCounted, cachedTokenWeight: 0.02, daysLeft: 4 }), false);
+    // Free is per model: 60.8K of cache-miss is over 20% of GLM's 192.3K cap, but under 20% of
+    // DeepSeek's 641K, so the model decides.
+    const miss = { promptTokens: 1_000_000, cachedTokens: 893_000, completionTokens: 0, days: 2 };
+    assert.equal(lowCacheFreeDue({ ...miss, models: [{ model: PLAN_MODEL_KEYS.glm, promptTokens: 1_000_000, cachedTokens: 893_000 }] }, config, 4), true);
+    assert.equal(lowCacheFreeDue({ ...miss, models: [{ model: PLAN_MODEL_KEYS.deepseek, promptTokens: 1_000_000, cachedTokens: 893_000 }] }, config, 4), false);
   });
 
   it("counts the counted budget at the live weight", () => {
