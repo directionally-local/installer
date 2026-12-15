@@ -78,7 +78,7 @@ import {
   type SignInRefusal,
 } from "./messages.js";
 import { codeAge, confirmPage, consentPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
-import { chargedTokens, costAtPrices, costOf, DEEPSEEK_MAX_OUTPUT_TOKENS, estimateCostUsd, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, realisticPromptTokens, streamedOutputTokens, type Usage } from "./quota.js";
+import { chargedTokens, costAtPrices, costOf, DEEPSEEK_MAX_OUTPUT_TOKENS, estimateCostUsd, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, streamedOutputTokens, type Usage } from "./quota.js";
 import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, attemptListPrices, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { EMAIL_CODE_TTL_MS } from "./paid-auth.js";
@@ -110,7 +110,7 @@ import type { StatusObject } from "./status-object.js";
 import { chooseUpstream, providerConfigured } from "./upstream-choice.js";
 import { GENERIC as GENERIC_REFUSAL, REJECTED_AFTER_REPAIR, upstreamRefusal } from "./upstream-errors.js";
 import { repairToolHistory } from "./tool-history.js";
-import { MAX_OPENRELAY_COOLDOWN_S, OPENRELAY_RULES, openRelayRetryAfterSeconds, restoreToolNamesInCompletion, restoreToolNamesInStream } from "./openrelay-shape.js";
+import { MAX_OPENRELAY_COOLDOWN_S, openRelayRetryAfterSeconds, restoreToolNamesInCompletion, restoreToolNamesInStream } from "./openrelay-shape.js";
 import { freeStatus, type FreeStatus } from "./status.js";
 import { HOSTS_OBJECT, hostOf, isNoHostError, providerPreferences } from "./routing.js";
 import { applyOverrides, parseSettingsUpdate, settingsView, type RuntimeKey } from "./runtime-config.js";
@@ -1495,36 +1495,6 @@ export function withoutCooledDown<S extends { model: FreeModel; provider: Upstre
 /** Whether `provider` is cooling down for `modelId`: a provider-wide wait ("deepinfra"), or one for that model ("deepinfra:tencent/hy4-flash"). */
 export function isCooledDown(cooled: readonly string[], provider: string, modelId: string): boolean {
   return cooled.includes(provider) || cooled.includes(`${provider}:${modelId}`);
-}
-
-/**
- * Whether an upstream can take a prompt of this many tokens (ENG-518). Only Open Relay publishes
- * a window smaller than the model's own (DeepSeek 393,216 against 1,048,576; Kimi 262,144), and
- * it is the one that costs a long prompt 30 s: it waits out its first-byte timeout, or answers
- * 400 context_length_exceeded, before the next upstream sees the request. DeepInfra's DeepSeek
- * page lists the model's own 1,048,576 (checked 15 Dec 2026), so it is never skipped. An
- * upstream whose window we don't know is never skipped either: the estimate errs low (a false
- * skip would hide a working upstream, while a false send is today's behaviour).
- */
-export function upstreamTakesPrompt(requested: FreeModel, provider: Upstream, promptTokens: number): boolean {
-  if (provider !== "openrelay") return true;
-  const window = OPENRELAY_RULES[onUpstream(requested, provider).upstreamModel]?.contextWindow;
-  return window === undefined || promptTokens <= window;
-}
-
-/**
- * `serving` without the upstreams whose window is too small for the prompt (ENG-518): a skipped
- * upstream gives way to the next one that can take it, and is left out of the backups. With no
- * upstream that can, the serving one is kept and answers for itself (its 400 is the honest one).
- */
-export function withoutTooSmallContext<S extends { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] }>(requested: FreeModel, serving: S | undefined, promptTokens: number): S | undefined {
-  if (!serving || promptTokens <= 0) return serving;
-  const takes = (provider: Upstream) => upstreamTakesPrompt(requested, provider, promptTokens);
-  const backups = (serving.backups ?? []).filter(takes);
-  if (takes(serving.provider)) return serving.backups ? { ...serving, backups } : serving;
-  const [next, ...rest] = backups;
-  if (!next) return serving;
-  return { ...serving, model: onUpstream(requested, next), provider: next, backups: rest };
 }
 
 /** servingModel before cooling-down upstreams are skipped. */
@@ -5894,12 +5864,6 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // The GPT-6 launch bonus caps output per request.
   const requestedMax = planServe?.maxOutputTokens !== undefined ? Math.min(askedMax ?? planServe.maxOutputTokens, planServe.maxOutputTokens) : askedMax;
   const promptEstimate = estimatePromptTokens(bodyBytes);
-  // ENG-518: a prompt past an upstream's window (Open Relay's 393,216 on DeepSeek) skips that
-  // upstream up front, instead of spending its first-byte timeout, or its 400, before the next
-  // hop even starts. The estimate is the realistic one (promptEstimate is a deliberate
-  // overestimate for reserving).
-  const promptTokens = realisticPromptTokens(promptEstimate);
-  serving = withoutTooSmallContext(effective, serving, promptTokens) ?? serving;
   // The requested model’s pool pays for the request, even when its fallback serves it: someone
   // who asks for Sol spends Sol’s allowance, not Luna’s.
   let pool = effective.pool;
@@ -6005,7 +5969,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // plan's own week. The reservation keeps its topup source; only the upstream changes.
   if (reservation.ok && fastPlan && reservation.source === "topup") {
     const standard = servingModel(effective, gate, gate.config, identity.githubId, false, planState?.team !== undefined);
-    if (standard) serving = withoutTooSmallContext(effective, standard, promptTokens) ?? standard;
+    if (standard) serving = standard;
   }
   // The trial filled up between the read and the reservation (requests in parallel).
   if (!reservation.ok && reservation.code === "plan_limit" && trialMeter) {
@@ -6041,7 +6005,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     planServe = next;
     requested = nextModel;
     effective = nextModel;
-    serving = withoutTooSmallContext(nextModel, nextServing, promptTokens) ?? nextServing;
+    serving = nextServing;
     pool = nextModel.pool;
     reservation = await reserveFor(pool, nextServing);
     if (!reservation.ok && reservation.code === "plan_limit") {
@@ -6314,10 +6278,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
 
   /** A retry on the first of `steps`, with a fresh reservation, and the rest after it; undefined with none. */
   const retryOn = (steps: readonly Step[]): (() => Promise<Response>) | undefined => {
-    // ENG-518: an upstream whose window the prompt is past is never started as a hop, whatever
-    // path put it in the chain; it is skipped the same way the first attempt skips it.
-    const fitting = steps.filter((step) => upstreamTakesPrompt(modelById(step.model.id)!, step.provider, promptTokens));
-    const [next, ...rest] = fitting;
+    const [next, ...rest] = steps;
     if (!next) return undefined;
     return async (): Promise<Response> => {
       // ENG-518: the request has already waited out the failover budget, so it fails once here
