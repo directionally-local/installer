@@ -122,9 +122,9 @@ const CACHING = `(${PLAN_MIX_LABEL})`;
 export const FREE_PLAN_GUIDE_URL = PLAN_GUIDE_URL;
 
 /**
- * How much work the same plan loses at this cache share, as the copy writes it (ENG-490, Sina 15
- * Dec 10:39: "about 6.5x less work"): the user's counted-per-real over the mix's, 0.4169 over 0.0641
- * at 59.5% cached. One decimal; never below 1, which is the mix itself.
+ * How many times the tokens this week's work cost, against the same work at the plan mix (ENG-490,
+ * Sina 15 Dec): the user's counted-per-real over the mix's, 0.4169 over 0.0641 at 59.5% cached, so
+ * ~6.5x the tokens. One decimal; never below 1, which is the mix itself.
  */
 export function cacheCostMultiple(cachedShare: number, cachedTokenWeight: number): string {
   const multiple = countedPerReal(cachedShare, cachedTokenWeight) / countedFactor(cachedTokenWeight);
@@ -250,9 +250,13 @@ export function countedPerReal(cachedShare: number, cachedTokenWeight: number): 
  * figure is not what this week really buys, and the copy must not quote it (ENG-490, Sina 15 Dec:
  * don't sell a bad deal as if normal): the mix is the page's own 95.5%, and at or above it the
  * plan's own figure is true.
+ *
+ * The share is compared at the same tenth-of-a-percent rounding the copy prints it (cacheShareText),
+ * so a week that reads "95.5% cached" is inside the 95.5% label and gets no below-mix sentence:
+ * 0.955, 0.9551 and 0.9549 are quiet, 0.95 and below are below.
  */
 export function belowPlanMix(cachedShare: number | null | undefined): cachedShare is number {
-  return typeof cachedShare === "number" && Number.isFinite(cachedShare) && cachedShare < PLAN_MIX.cached;
+  return typeof cachedShare === "number" && Number.isFinite(cachedShare) && Math.round(cachedShare * 1000) / 1000 < PLAN_MIX.cached;
 }
 
 /**
@@ -283,6 +287,19 @@ function cacheShareText(share: number): string {
 }
 
 /**
+ * The below-mix sentence (ENG-490, Sina 15 Dec), written the right way round: the multiplier is how
+ * many times the tokens the week cost, not how much work it lost. One sentence for every surface;
+ * either tail ends it.
+ *
+ *   At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%.
+ *   At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. How to fix it, with worked examples: https://dl.new/pricing
+ */
+function belowMixSentence(cachedShare: number, cachedTokenWeight: number, guide: "url" | "prompt"): string {
+  const sentence = `At ${cacheShareText(cachedShare)} cached the work you sent cost about ${cacheCostMultiple(cachedShare, cachedTokenWeight)}x the tokens it would at the usual 96%.`;
+  return guide === "url" ? `${sentence} ${FREE_PLAN_GUIDE_URL}` : `${sentence} How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`;
+}
+
+/**
  * The 80% email's one line (ENG-490, Sina 15 Dec): below the mix, the guide and nothing sold; at the
  * mix, the plan's own sentence, which is true there. One template, one value.
  */
@@ -291,6 +308,16 @@ export function freeEmailCacheLine(cachedShare: number | null, config: Pick<Plan
   // At or above the mix: the month's real tokens at the person's own cache rate (i.e. at least 62M).
   const month = realWorkAtShare(config["planTokens.starter.deepseek"] * WEEKS_PER_MONTH, cachedShare ?? PLAN_CACHED_SHARE, 0.02);
   return `starter is $${PLANS.starter.priceUsd} a month for ${realTokensText(month)} real tokens at your caching.`;
+}
+
+/**
+ * free_80's line (ENG-490, Sina 15 Dec: don't sell a bad deal as if normal): never a plan figure at
+ * the user's own caching on a below-mix week. Below (or with no) share, the guide as free_80 always
+ * wrote it; at or above the mix, freeEmailCacheLine's Starter line, unchanged.
+ */
+export function freeEmailTipLine(cachedShare: number | null, config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek">): string {
+  if (belowPlanMix(cachedShare) || cachedShare === null || !Number.isFinite(cachedShare)) return `how to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`;
+  return freeEmailCacheLine(cachedShare, config);
 }
 
 // ─── Copy ────────────────────────────────────────────────────────────────────
@@ -366,7 +393,7 @@ export function freePlanWarning(input: {
   const cached = share === null ? "" : `, ${cacheShareText(share)} cached`;
   const { ceiling, left } = weekLeft({ limit: input.limit, realUsed: input.realUsed, cachedShare: share, cachedTokenWeight: input.config.cachedTokenWeight });
   const guide = belowPlanMix(share)
-    ? ` At ${cacheShareText(share)} cached the same plan does about ${cacheCostMultiple(share, input.config.cachedTokenWeight)}x less work: ${FREE_PLAN_GUIDE_URL}`
+    ? ` ${belowMixSentence(share, input.config.cachedTokenWeight, "url")}`
     : "";
   return `Free plan: ${pct}% of this week used (${weekUsedText(input.realUsed, ceiling)} real tokens${cached}), ${approxTokens(left)} left until Mon 00:00 UTC.${guide}`;
 }
@@ -405,7 +432,7 @@ export function freePlanLimitMessage(input: {
   const cached = share === null ? "" : `, ${cacheShareText(share)} cached`;
   // Below the mix, why the week went so fast and where to read how to fix it (Sina, 15 Dec).
   const guide = belowPlanMix(share)
-    ? ` At ${cacheShareText(share)} cached the same plan does about ${cacheCostMultiple(share, input.config.cachedTokenWeight)}x less work than at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`
+    ? ` ${belowMixSentence(share, input.config.cachedTokenWeight, "prompt")}`
     : "";
   const base = `Your Free week is used up: ${realTokensText(input.realUsed)} real tokens${cached}. Your week resets Mon 00:00 UTC.${guide}`;
   return input.referralLine ? `${base} ${input.referralLine}` : base;
@@ -483,7 +510,7 @@ export function freePlanView(input: {
   // Below the mix, /usage says when it comes back and points at the guide; the figures stay on the
   // bar beside it (Sina, 15 Dec: no plan pitch, no plan token figure on a low-cache week).
   const guide = seePlans && own.cachedShare !== null
-    ? ` At ${cacheShareText(own.cachedShare)} cached the same plan does about ${cacheCostMultiple(own.cachedShare, config.cachedTokenWeight)}x less work: ${FREE_PLAN_GUIDE_URL}`
+    ? ` ${belowMixSentence(own.cachedShare, config.cachedTokenWeight, "url")}`
     : "";
   const okLine = `Free plan: ${weekUsedText(own.realUsed, weekHolds)} real tokens this week${cachedNote}. Resets Mon 00:00 UTC.${guide}`;
   const upgrade = seePlans ? { url: `${FREE_PLAN_URL}/pricing`, line: `See the plans: ${FREE_PLAN_URL}/pricing` } : { url: FREE_PLAN_URL, line: starterLine(config) };
@@ -537,7 +564,7 @@ export function freePlanEmailValues(input: {
   return {
     realUsed: realTokensText(realUsed),
     cachePct: share === null ? "" : `, ${cacheShareText(share)} cached`,
-    tip: freeEmailCacheLine(share, input.config),
+    tip: freeEmailTipLine(share, input.config),
     message: freePlanLimitMessage({ counted: input.counted, limit, realLimit, realUsed: input.realUsed ?? realUsed, cachedShare: share, config: input.config }),
   };
 }

@@ -33,17 +33,12 @@ const VARS = { TOKEN_SIGNING_KEY: BASE.TOKEN_SIGNING_KEY, OPENROUTER_API_KEY: BA
 
 /** The copy, verbatim (user-emails.ts c1_low_cache), before the utm tags. */
 const COPY = `hello,
-hope you're well.
 
-this week {cache}% of what you sent was cached (across dl about 96% of tokens sent are cached), so your tokens go about {x}x faster than the planned cache rate.
+here's a visual guide to caching and what we recommend: https://dl.new/caching
 
-Joe's checklist:
-- Keep one long session per task, and /compact instead of starting a new chat.
-- Stay on one agent and one model until the task is done.
+this week {cache}% of what you sent was cached (across dl about 96% of tokens sent are cached), so your tokens go about {x}x faster than they should.
 
-how to fix it, with worked examples: https://dl.new/caching
-
-your usage: https://dl.new/usage
+if you need help optimizing your prompt, just reply to this email.
 
 sina`;
 
@@ -156,11 +151,12 @@ describe("c1_low_cache: who gets it", () => {
     const expected = COPY.replace("{cache}", "88").replace("{x}", "2.1").replace("https://dl.new/caching", `https://dl.new/caching${utm}`).replace("https://dl.new/usage", `https://dl.new/usage${utm}`);
     assert.ok(text.startsWith(expected), text.split("\n")[0]);
     assert.match(text, /88% of what you sent was cached \(across dl about 96% of tokens sent are cached\)/);
-    assert.match(text, /about 2\.1x faster than the planned cache rate/);
+    assert.match(text, /about 2\.1x faster than they should/);
     assert.match(text, /utm_campaign=c1_low_cache/);
-    // Joe's checklist as dlnew-website#395 has it (his two bullets), and no more than that.
-    for (const line of ["Joe's checklist:", "- Keep one long session per task, and /compact instead of starting a new chat.", "- Stay on one agent and one model until the task is done."]) assert.ok(text.includes(line), line);
-    assert.doesNotMatch(text, /3 things|[Rr]un \/compact instead of starting a new chat\./);
+    // Short, not technical, leading with the guide and an offer of help (Sina, 15 Dec 12:21).
+    assert.ok(text.includes("here's a visual guide to caching and what we recommend: https://dl.new/caching?utm_source=email"), text);
+    assert.ok(text.includes("if you need help optimizing your prompt, just reply to this email."));
+    assert.doesNotMatch(text, /Joe|[Cc]hecklist|planned cache rate|\/compact|one agent and one model|other agents|hope you/);
     assert.equal((text.match(/https:\/\/dl\.new\/caching/g) ?? []).length, 1, "one guide link");
     // No plan figure, no 7x in the email (Ash: the 7x line is NOT in the email).
     assert.doesNotMatch(text, /7x|\b(62M|46M|300M|1B|\$\d+)/);

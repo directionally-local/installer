@@ -469,22 +469,18 @@ sina`,
   // 3m. The low-cache warning, partway through the week (app.ts scheduledLowCache, ENG-495/ENG-665).
   // {cache} is the person's cache share as a whole percent, truncated; {x} is how much faster than
   // the 95.5% plan mix their tokens burn, to 1 decimal. Points at the guide, no plan mention and no
-  // token gift, so the same text works on Free and any paid plan. The 2 lines are Joe's checklist
-  // from dl.new/caching (dlnew-website#395), as he puts them there.
+  // token gift, so the same text works on Free and any paid plan. Short and not technical, leading
+  // with the visual guide and an offer of help by reply (Sina, 15 Dec 12:21): no named checklist,
+  // no "planned cache rate", nothing a reader has to decode.
   c1_low_cache: {
     subject: "your tokens are going {x}x faster than they should",
     body: `hello,
-hope you're well.
 
-this week {cache}% of what you sent was cached (across dl about 96% of tokens sent are cached), so your tokens go about {x}x faster than the planned cache rate.
+here's a visual guide to caching and what we recommend: https://dl.new/caching
 
-Joe's checklist:
-- Keep one long session per task, and /compact instead of starting a new chat.
-- Stay on one agent and one model until the task is done.
+this week {cache}% of what you sent was cached (across dl about 96% of tokens sent are cached), so your tokens go about {x}x faster than they should.
 
-how to fix it, with worked examples: https://dl.new/caching
-
-your usage: https://dl.new/usage
+if you need help optimizing your prompt, just reply to this email.
 
 sina`,
   },
