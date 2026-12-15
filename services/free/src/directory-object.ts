@@ -1447,6 +1447,24 @@ function teamInviteRow(row: TeamInviteRowRaw): TeamInviteRow {
   return { id: row.id, teamId: row.team_id, emailNorm: row.email_norm, invitedBy: row.invited_by, createdAt: row.created_at, expiresAt: row.expires_at, acceptedAt: row.accepted_at, acceptedAccount: row.accepted_account, revokedAt: row.revoked_at };
 }
 
+/**
+ * ENG-676: the week's 10-request blocks as C1 judges them. `blocks` is one row per block that
+ * exists (b = 0 for requests 1-10, 1 for 11-20, ...; n = how many requests it holds); a block
+ * short of a full window becomes a zero-token placeholder so the list stays one entry per block
+ * index and adjacency means "the next 10 requests".
+ */
+function lowCacheWindowsOf(blocks: ReadonlyArray<{ b: number; n: number; p: number; c: number }>, window: number): LowCacheWindow[] {
+  const sorted = [...blocks].sort((a, z) => a.b - z.b);
+  const last = sorted.length > 0 ? sorted[sorted.length - 1]!.b : -1;
+  const byBlock = new Map(sorted.map((block) => [block.b, block]));
+  const windows: LowCacheWindow[] = [];
+  for (let b = 0; b <= last; b++) {
+    const block = byBlock.get(b);
+    windows.push(block && block.n === window ? { promptTokens: Number(block.p), cachedTokens: Number(block.c) } : { promptTokens: 0, cachedTokens: 0 });
+  }
+  return windows;
+}
+
 export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -2599,9 +2617,11 @@ export class DirectoryObject extends DurableObject {
   /**
    * Experiment C1's candidates (`c1_low_cache`): everyone whose week to date could qualify, from
    * the request log. The eligibility rule itself (30+ requests, 2+ UTC days, 2+ UTC days left, and
-   * the last 20 requests in two windows of 10 both under 80% cached) is applied once, by the
-   * caller (c1.ts lowCacheWindowsDue, app.ts scheduledLowCache); this returns the week's totals
-   * (the email's {cache} and {x}), the request count, the days, and the last two windows of 10.
+   * every 10-request boundary from request 30 on whose two adjacent windows of 10 are both under
+   * 80% cached) is applied once, by the caller (c1.ts lowCacheWindowsDue, app.ts
+   * scheduledLowCache); this returns the week's totals (the email's {cache} and {x}), the request
+   * count, the days, and every complete 10-request block of the week in order (windows; an
+   * incomplete block is a zero-token placeholder so adjacency is kept).
    *
    * Active, has an email, not unsubscribed, not an admin (unless `includeAdmins`) and not an
    * internal service account. No C1 email in `cooldownDay` days or since, and never assigned
@@ -2617,12 +2637,18 @@ export class DirectoryObject extends DurableObject {
       .join("");
     const window = C1_MIN_WINDOW_REQUESTS;
     return this.ctx.storage.sql
-      .exec<{ github_id: number; login: string; admitted_via: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; days: number; requests: number; recent_prompt: number; recent_cached: number; previous_prompt: number; previous_cached: number; retry: number; [key: string]: number | string }>(
+      .exec<{ github_id: number; login: string; admitted_via: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; days: number; requests: number; windows_json: string; retry: number; [key: string]: number | string }>(
         `WITH ranked AS (
            SELECT r.github_id, r.at, r.model, r.prompt_tokens, r.cached_tokens, r.completion_tokens,
-                  row_number() OVER (PARTITION BY r.github_id ORDER BY r.at DESC, r.id DESC) AS rn
+                  row_number() OVER (PARTITION BY r.github_id ORDER BY r.at, r.id) AS rn
              FROM requests r
             WHERE r.at >= ? AND r.at < ?
+         ),
+         blocks AS (
+           SELECT github_id, (rn - 1) / ${window} AS block, COUNT(*) AS cnt,
+                  SUM(prompt_tokens) AS prompt_tokens, SUM(cached_tokens) AS cached_tokens
+             FROM ranked
+            GROUP BY github_id, block
          )
          SELECT p.github_id, p.login, p.admitted_via,
                 SUM(r.prompt_tokens) AS prompt_tokens,
@@ -2630,10 +2656,8 @@ export class DirectoryObject extends DurableObject {
                 SUM(r.completion_tokens) AS completion_tokens,
                 COUNT(*) AS requests,
                 COUNT(DISTINCT r.at / ${DAY_MS}) AS days,
-                SUM(CASE WHEN r.rn <= ${window} THEN r.prompt_tokens ELSE 0 END) AS recent_prompt,
-                SUM(CASE WHEN r.rn <= ${window} THEN r.cached_tokens ELSE 0 END) AS recent_cached,
-                SUM(CASE WHEN r.rn > ${window} AND r.rn <= ${2 * window} THEN r.prompt_tokens ELSE 0 END) AS previous_prompt,
-                SUM(CASE WHEN r.rn > ${window} AND r.rn <= ${2 * window} THEN r.cached_tokens ELSE 0 END) AS previous_cached${perModel},
+                (SELECT json_group_array(json_object('b', b.block, 'n', b.cnt, 'p', b.prompt_tokens, 'c', b.cached_tokens))
+                   FROM blocks b WHERE b.github_id = p.github_id) AS windows_json${perModel},
                 EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.period = ? AND e.status = 'failed' AND e.attempts < 2) AS retry
            FROM people p
            JOIN ranked r ON r.github_id = p.github_id
@@ -2663,10 +2687,7 @@ export class DirectoryObject extends DurableObject {
         completionTokens: row.completion_tokens,
         days: row.days,
         requests: row.requests,
-        windows: [
-          { promptTokens: Number(row.previous_prompt), cachedTokens: Number(row.previous_cached) },
-          { promptTokens: Number(row.recent_prompt), cachedTokens: Number(row.recent_cached) },
-        ],
+        windows: lowCacheWindowsOf(JSON.parse(String(row.windows_json ?? "[]")) as Array<{ b: number; n: number; p: number; c: number }>, window),
         models: input.models.map((model, i) => ({ model, promptTokens: Number(row[`prompt_${i}`]), cachedTokens: Number(row[`cached_${i}`]) })),
         retry: row.retry === 1,
       }));

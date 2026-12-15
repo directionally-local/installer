@@ -2287,8 +2287,9 @@ export interface LowCacheRunCounts {
 /**
  * The low-cache warning email, c1_low_cache (c1.ts, user-emails.ts). Runs in the daily run and,
  * on demand, from POST /admin/low-cache/run. Earlier than the cap (Sina 15 Dec 10:36: "let's
- * fix it before you fail"), a Free or Starter account whose last 20 requests of the week are two
- * windows of 10 both under 80% cached, with 30+ requests on 2+ UTC days and 2+ UTC days left
+ * fix it before you fail"), a Free or Starter account with 30+ requests on 2+ UTC days and 2+ UTC
+ * days left whose week has a 10-request boundary from request 30 on where both adjacent windows
+ * of 10 are under 80% cached
  * (c1.ts lowCacheWindowsDue) is emailed, no holdout (ENG-665). The send is claimed and goes
  * through deliverUserEmail with a 4-week cooldown;
  * c1_sent is written only when the provider accepted it. Needs `userEmails` and
@@ -2323,8 +2324,8 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
   // claim's budget, so slicing here could let a run of out-of-scope plans hide eligible ones.
   for (const candidate of candidates) {
     // ENG-676: one check row per account the query returned, whatever the outcome. The windows
-    // are [the 10 before the most recent 10, the most recent 10]; a window with no prompt tokens
-    // has no share, so it is null.
+    // are the newest two 10-request blocks (the last complete pair at the top of the list); a
+    // window with no prompt tokens (an incomplete block) has no share, so it is null.
     const check = {
       index: candidate.requests,
       w1: lowCacheWindowShare(candidate.windows[candidate.windows.length - 1]),
