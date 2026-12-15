@@ -292,6 +292,10 @@ export interface RequestRecord {
    * Unset: "error" with `upstreamError`, else "ok".
    */
   upstreamOutcome?: UpstreamOutcome;
+  /** The upstream's own request id from its response headers (ENG-668); NULL when it sent none. */
+  upstreamId?: string | null;
+  /** The upstream's HTTP status when it answered (e.g. 429, 500, 200); NULL on a timeout/network error. */
+  upstreamStatus?: number | null;
   /** A backup provider or a fallback model served it (a plan fallback, or a provider failover). */
   failover?: boolean;
   /** Sent with a server key (dlk_, dl's server mode) rather than a sign-in's access token. */
@@ -613,6 +617,8 @@ export interface RequestLogRow {
   status: string;
   harness: string | null;
   sessionKey: string | null;
+  upstreamId: string | null;
+  upstreamStatus: number | null;
 }
 
 export interface ProviderReport {
@@ -647,6 +653,17 @@ export interface ProviderReport {
       week: string;
       harness: string;
       requests: number;
+    }[];
+    /** Up to 5 failed rows per upstream per week (newest first): ids and timings only, no content. */
+    failedSamples: {
+      week: string;
+      at: number;
+      model: string;
+      upstreamOutcome: string | null;
+      httpStatus: number | null;
+      ttftMs: number | null;
+      latencyMs: number | null;
+      upstreamId: string | null;
     }[];
   }[];
 }
@@ -1276,6 +1293,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["requests", "ttft_ms", "INTEGER"],
   ["requests", "upstream_error", "INTEGER NOT NULL DEFAULT 0"],
   ["requests", "upstream_outcome", "TEXT"],
+  ["requests", "upstream_id", "TEXT"],
+  ["requests", "upstream_status", "INTEGER"],
   // A backup provider or a fallback model served the request (plan fallback, provider failover).
   ["requests", "failover", "INTEGER NOT NULL DEFAULT 0"],
   // Whether the request succeeded, for the upstream p99 over successes only (ENG-351). Rows from
@@ -4026,8 +4045,8 @@ export class DirectoryObject extends DurableObject {
       values.push(input.cursor.at, input.cursor.at, input.cursor.id);
     }
     const rows = this.ctx.storage.sql
-      .exec<{ id: number; at: number; model: string; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null }>(
-        `SELECT id, at, model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key
+      .exec<{ id: number; at: number; model: string; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null; upstream_id: string | null; upstream_status: number | null }>(
+        `SELECT id, at, model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key, upstream_id, upstream_status
            FROM requests
           WHERE ${conditions.join(" AND ")}
           ORDER BY at DESC, id DESC
@@ -4051,6 +4070,8 @@ export class DirectoryObject extends DurableObject {
         status: row.status,
         harness: row.harness,
         sessionKey: row.session_key,
+        upstreamId: row.upstream_id,
+        upstreamStatus: row.upstream_status,
       })),
       nextCursor: hasMore && last !== undefined ? `${last.at}:${last.id}` : null,
     };
@@ -4214,6 +4235,35 @@ export class DirectoryObject extends DurableObject {
       )
       .toArray();
 
+    const failedRows = sql
+      .exec<{
+        upstream: string;
+        week_key: number;
+        at: number;
+        model: string;
+        upstream_outcome: string | null;
+        upstream_status: number | null;
+        ttft_ms: number | null;
+        latency_ms: number | null;
+        upstream_id: string | null;
+      }>(
+        `SELECT upstream, week_key, at, model, upstream_outcome, upstream_status, ttft_ms, latency_ms, upstream_id
+         FROM (
+           SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key, at, model, upstream_outcome, upstream_status, ttft_ms, latency_ms, upstream_id,
+             ROW_NUMBER() OVER (PARTITION BY upstream, CAST((at - 345600000) / 604800000 AS INTEGER) ORDER BY at DESC, id DESC) AS rn
+           FROM requests
+           WHERE at >= ? AND at < ? AND is_admin = 0
+             AND github_id NOT IN (SELECT account FROM internal_accounts)
+             AND github_id NOT IN (SELECT value FROM json_each(?))
+             AND upstream_outcome IN ('error', 'timeout', 'rate_limited')
+         ) WHERE rn <= 5
+         ORDER BY upstream, week_key, at DESC`,
+        since,
+        until,
+        excluded,
+      )
+      .toArray();
+
     const providers: ProviderReport["providers"] = [];
     for (const upstream of UPSTREAM_NAMES) {
       const upstreamAgg = aggRows.filter((r) => r.upstream === upstream);
@@ -4254,6 +4304,19 @@ export class DirectoryObject extends DurableObject {
         });
       }
 
+      const failedSamples: ProviderReport["providers"][0]["failedSamples"] = failedRows
+        .filter((r) => r.upstream === upstream)
+        .map((row) => ({
+          week: providerWeekStartUtc(row.week_key),
+          at: row.at,
+          model: row.model,
+          upstreamOutcome: row.upstream_outcome,
+          httpStatus: row.upstream_status,
+          ttftMs: row.ttft_ms,
+          latencyMs: row.latency_ms,
+          upstreamId: row.upstream_id,
+        }));
+
       providers.push({
         upstream,
         totals: {
@@ -4268,6 +4331,7 @@ export class DirectoryObject extends DurableObject {
         },
         weeks: weekData,
         harnesses: harnessData,
+        failedSamples,
       });
     }
 
@@ -4632,8 +4696,8 @@ export class DirectoryObject extends DurableObject {
       if (record.trustSession && !record.isAdmin && record.status !== "upstream_error") noteTrustSession(this.ctx.storage.sql, record.githubId, record.trustSession, record.at);
       this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
-                               upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                               upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         record.githubId,
         record.isAdmin ? 1 : 0,
         record.at,
@@ -4656,6 +4720,8 @@ export class DirectoryObject extends DurableObject {
         record.harness ?? null,
         record.sessionKey ?? null,
         record.failover ? 1 : 0,
+        record.upstreamId ?? null,
+        record.upstreamStatus ?? null,
       );
       // ENG-514: one row per provider attempt, in the same transaction as its request record.
       if (record.providerAttempt) recordProviderAttempt(this.ctx.storage.sql, record.providerAttempt);
