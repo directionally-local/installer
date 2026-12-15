@@ -7,7 +7,7 @@
  */
 
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { allowanceTokens, approxTokens, budgetRate, countedFactor, isBudgetModel, isFastPlan, planSharesBudget, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX_LABEL, type Plan, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, budgetRate, countedFactor, countedLimit, isBudgetModel, isFastPlan, planSharesBudget, PLAN_MODEL_KEYS, displayName, planBudget, planBudgetUsed, planLimitFor, planLimits, planName, upgradeFor, PLAN_MIX, PLAN_MIX_LABEL, type Plan, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
 import { timeLeft, weekEnd } from "./week.js";
 import { planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
@@ -63,20 +63,74 @@ export function warningNotice(name: string, usedReal: number, limitReal: number)
 }
 
 /**
+ * This week's own caching, for the copy that explains why a paid week ended early (ENG-490,
+ * Sina's rule of 15 Dec): the cache share and the real tokens the week actually processed.
+ */
+export interface OwnWeek {
+  /** Cached share of this week's prompt tokens (0..1), or null with no prompt tokens. */
+  share: number | null;
+  /** This week's real tokens processed (prompt with cached, plus output). */
+  realUsed: number;
+}
+
+/** Real tokens without a tilde: "24.1M", "1.6M", "32.1K", "1B". */
+function realText(tokens: number): string {
+  const v = Math.max(0, tokens);
+  if (v <= 0) return "0";
+  const [div, unit] = v >= 1e9 ? [1e9, "B"] : v >= 1e6 ? [1e6, "M"] : v >= 1e3 ? [1e3, "K"] : [1, ""];
+  if (!unit) return String(Math.round(v));
+  const x = v / div;
+  const s = x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2);
+  return (s.includes(".") ? s.replace(/\.?0+$/, "") : s) + unit;
+}
+
+/** A cache share as a person reads it: 0.595 → "59.5%", 0.98 → "98%". */
+function cacheText(share: number): string {
+  const pct = Math.round(Math.min(1, Math.max(0, share)) * 1000) / 10;
+  return `${pct}%`;
+}
+
+/**
+ * The plan's own week as dl.new/pricing writes it: its DeepSeek week in real tokens and the same
+ * in counted tokens. The sentence names this figure, never the internal budget-unit total (Starter
+ * is 62M on the page, 66.7M in budget units).
+ */
+function planWeekFigures(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): { counted: number; real: number } {
+  const real = planLimitFor(plan, DEEPSEEK_MODEL, config, extra)?.realTokens ?? 0;
+  return { counted: countedLimit(real, config.cachedTokenWeight), real };
+}
+
+/**
+ * The low-cache explanation (ENG-490, Sina 15 Dec): a paid week at a cache share below the plan
+ * mix ends early, and the plan's week buys less work than the page's figure assumes. State the
+ * user's own numbers, say caching is why, and never quote a bigger plan's (or this plan's own)
+ * token figure. The week's equivalent is the plan week at the user's own counted-per-real. Undefined
+ * at or above the mix (the plan's own figure is then true) or without the week's numbers.
+ */
+function lowCacheNote(week: OwnWeek | undefined, planWeek: { counted: number; real: number }, usedCounted: number): string | undefined {
+  if (!week || week.share === null || !Number.isFinite(week.share) || week.share >= PLAN_MIX.cached) return undefined;
+  if (!(week.realUsed > 0) || !(usedCounted > 0) || !(planWeek.counted > 0)) return undefined;
+  const equivalent = Math.round(planWeek.counted / (usedCounted / week.realUsed));
+  return `You've used your ${realText(planWeek.real)} week: ${realText(week.realUsed)} real tokens, ${cacheText(week.share)} cached. At this cache rate ${realText(planWeek.real)} is about ${realText(equivalent)} of real work.`;
+}
+
+/**
  * The 100% error. On a standard plan with the one budget on (`safetyCap`), a model's cap is a
  * ceiling inside that budget, not an allowance of its own: "Hy4 Flash safety cap reached for this
  * week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h). Your other models draw
  * on the same weekly budget." The week is not over, so the other models still serve. On the Fast
  * line the model IS the plan's allowance: "DeepSeek V4.1 Flash weekly limit reached, resumes Mon
  * 00:00 UTC (in 4d 12h)." Either way, the upgrade line follows when a bigger plan has more. No
- * upgrade line on the top plan.
+ * upgrade line on the top plan, and none on a below-mix cache week (`lowCache`, ENG-490): that
+ * week gets the user's own numbers and the cache explanation instead of a bigger plan's figure.
  */
-export function limitMessage(name: string, now: number, upgrade: { plan: Plan; realTokens: number } | undefined, safetyCap = false, available?: string): string {
+export function limitMessage(name: string, now: number, upgrade: { plan: Plan; realTokens: number } | undefined, safetyCap = false, available?: string, lowCache?: string): string {
   const reset = `${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))})`;
   const base = safetyCap
     ? `${name} safety cap reached for this week (inside your one weekly budget). Resets ${reset}.`
     : `${name} weekly limit reached, resumes ${reset}.`;
   const next = available ? ` ${available}.` : "";
+  if (lowCache) return `${base}${next} ${lowCache}`;
   return `${base}${next}${upgrade ? ` Upgrade to ${planName(upgrade.plan)} for ${approxTokens(upgrade.realTokens)}/week: ${UPGRADE_SHOWN}` : ""}`;
 }
 
@@ -176,6 +230,8 @@ export function decide(input: {
   uncappedDeepseek?: boolean;
   /** Budget used (counted units) that experimental DeepSeek drew: the effective meter leaves it out. */
   budgetExemptUnits?: number;
+  /** This week's own cache share and real tokens, for the below-mix copy (ENG-490). */
+  week?: OwnWeek;
   now: number;
 }): PlanDecision {
   const { plan, requested, config, now } = input;
@@ -215,7 +271,7 @@ export function decide(input: {
   };
   if (isBudgetModel(requested)) {
     const spent = budgetSpent();
-    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra);
+    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra, input.week);
   }
   if (meter.counted < meter.limit) return { kind: "serve", model: requested, meter, fellBack: false };
   // Used up: DeepSeek in its place when the person allows it and DeepSeek has room. DeepSeek
@@ -227,13 +283,13 @@ export function decide(input: {
         return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
       }
       const spent = budgetSpent();
-      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra);
+      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra, input.week);
       if (deepseek.counted < deepseek.limit) {
         return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
       }
     }
   }
-  return limitRefusal(plan, meter, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra);
+  return limitRefusal(plan, meter, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra, input.week);
 }
 
 /**
@@ -241,7 +297,9 @@ export function decide(input: {
  * allowances come from planAllowanceText(plan, config) - the same words as dl.new/pricing and
  * every other surface - so the message names only the models this plan includes.
  */
-export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: Plan, config: PlanDecisionConfig, upgrade?: { plan: Plan; realTokens: number; model: string }, available?: string, extra?: PlanExtra): string {
+export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: Plan, config: PlanDecisionConfig, upgrade?: { plan: Plan; realTokens: number; model: string }, available?: string, extra?: PlanExtra, lowCache?: string): string {
+  // ENG-490: a below-mix cache week gets its own numbers and no bigger plan's figure.
+  if (lowCache) return `${lowCache} Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).${available ? ` ${available}.` : ""}`;
   const share = limitReal > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / limitReal) * 100))) : 100;
   // The explanation comes before the terms so the numbers read first (ENG-428): the share, the
   // allowances, then why one model's bar can sit under 100% while this refuses.
@@ -264,15 +322,17 @@ export function budgetRefusal(
   counted?: Readonly<Record<string, number>>,
   drawn?: number,
   extra?: PlanExtra,
+  week?: OwnWeek,
 ): Extract<PlanDecision, { kind: "refuse" }> {
   const upgrade = upgradeFor(plan, meter.model, config);
   const usedReal = usedUnits / countedFactor(config.cachedTokenWeight);
   const available = counted ? stillAvailableLine(plan, counted, config, meter.model, drawn, extra) : undefined;
+  const lowCache = lowCacheNote(week, planWeekFigures(plan, config, extra), usedUnits);
   return {
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: budgetMessage(usedReal, budget.realUnits, now, plan, config, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens, model: meter.model } : undefined, available, extra),
+    message: budgetMessage(usedReal, budget.realUnits, now, plan, config, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens, model: meter.model } : undefined, available, extra, lowCache),
     details: {
       plan,
       model: meter.model,
@@ -289,7 +349,7 @@ export function budgetRefusal(
 }
 
 /** The 100% refusal for a meter, with the upgrade line when a bigger plan has more of the model. */
-export function limitRefusal(plan: Plan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true, counted?: Readonly<Record<string, number>>, drawn?: number, extra?: PlanExtra): Extract<PlanDecision, { kind: "refuse" }> {
+export function limitRefusal(plan: Plan, meter: ModelMeter, now: number, config: PlanDecisionConfig, fallback = true, counted?: Readonly<Record<string, number>>, drawn?: number, extra?: PlanExtra, week?: OwnWeek): Extract<PlanDecision, { kind: "refuse" }> {
   const upgrade = upgradeFor(plan, meter.model, config);
   const resetsAt = new Date(weekEnd(now)).toISOString();
   // On a standard plan with the budget on, a budget model's cap is a safety net inside the budget,
@@ -297,11 +357,18 @@ export function limitRefusal(plan: Plan, meter: ModelMeter, now: number, config:
   // Kimi's cap IS its own weekly allowance (ENG-310), so it reads as a weekly limit.
   const safetyCap = config.planBudgetOn !== false && !isFastPlan(plan) && isBudgetModel(meter.model);
   const available = counted ? stillAvailableLine(plan, counted, config, meter.model, drawn, extra) : undefined;
+  // ENG-490: only a budget model's week is explained by caching (Kimi's is its own allowance).
+  // On a plan with the one budget the week is the budget's, even when a model's safety cap fired
+  // first: its size and the week's draw are the budget's, at the user's own counted-per-real.
+  const onBudget = config.planBudgetOn !== false && !isFastPlan(plan);
+  const planWeek = planWeekFigures(plan, config, extra);
+  const usedCounted = onBudget && counted ? planBudgetUsed(plan, counted, config, drawn) : meter.counted;
+  const lowCache = isBudgetModel(meter.model) ? lowCacheNote(week, planWeek, usedCounted) : undefined;
   return {
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined, safetyCap, available),
+    message: limitMessage(meter.name, now, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens } : undefined, safetyCap, available, lowCache),
     details: {
       plan,
       model: meter.model,

@@ -126,7 +126,8 @@ export async function planRoute(input: {
       maxOutputTokens: config.gpt6BonusMaxOutputTokens,
     };
   }
-  const decision = decide({ plan, requested: requested.id, counted: state.counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, now, ...(uncapped ? { uncappedDeepseek: true, budgetExemptUnits: exemptUnits } : {}) });
+  const week = { share: state.cacheShare ?? null, realUsed: state.costTokensUsed };
+  const decision = decide({ plan, requested: requested.id, counted: state.counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, week, now, ...(uncapped ? { uncappedDeepseek: true, budgetExemptUnits: exemptUnits } : {}) });
   if (decision.kind === "refuse") {
     // ENG-514: an account under the test but capped by its guard gets the guard's line, whether
     // the shared budget or DeepSeek's own meter refused it.
@@ -170,7 +171,7 @@ export function afterMeterFull(input: { plan: Plan; state: PlanState; served: Pl
   }
   const counted = { ...state.counted, [served.model]: Number.MAX_SAFE_INTEGER };
   if (served.model !== DEEPSEEK_MODEL) {
-    const decision = decide({ plan, requested: served.model, counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, now, ...(uncapped ? { uncappedDeepseek: true, budgetExemptUnits: exemptUnits } : {}) });
+    const decision = decide({ plan, requested: served.model, counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, week: { share: state.cacheShare ?? null, realUsed: state.costTokensUsed }, now, ...(uncapped ? { uncappedDeepseek: true, budgetExemptUnits: exemptUnits } : {}) });
     if (decision.kind === "serve") {
       const servedUncapped = uncapped && decision.model === DEEPSEEK_MODEL;
       let budget = config.planBudgetOn === false ? undefined : planBudgetMeter(plan, config, state.extra);
@@ -189,9 +190,9 @@ export function afterMeterFull(input: { plan: Plan; state: PlanState; served: Pl
   // The shared budget was the thing that ran out (the per-model cap fills with it): say so.
   const budget = planBudget(plan, config, state.extra);
   if (config.planBudgetOn !== false && planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits) >= budget.countedUnits) {
-    return budgetRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits), budget, now, config, state.fallback, counted, state.budgetDrawnUnits, state.extra);
+    return budgetRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits), budget, now, config, state.fallback, counted, state.budgetDrawnUnits, state.extra, { share: state.cacheShare ?? null, realUsed: state.costTokensUsed });
   }
-  return limitRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, now, config, state.fallback, counted, state.budgetDrawnUnits, state.extra);
+  return limitRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, now, config, state.fallback, counted, state.budgetDrawnUnits, state.extra, { share: state.cacheShare ?? null, realUsed: state.costTokensUsed });
 }
 
 /** The 80% warning for the meter that serves, when it is due (whether it was shown this week is the caller's to claim). */
