@@ -173,7 +173,7 @@ import {
 } from "./user-email-send.js";
 import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
-import { C1_COOLDOWN_DAYS, C1_MIN_DAYS_LEFT, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage } from "./c1.js";
+import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS_LEFT, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -634,8 +634,7 @@ export function createHandler(options: HandlerOptions = {}): {
       } catch (error) {
         console.error("user emails (daily): run failed", error instanceof Error ? error.name : "error");
       }
-      // Experiment C1, the low-cache warning, off by default: nothing goes until
-      // lowCacheWarning is on, which waits for Sina's approval of the copy.
+      // The low-cache warning (ENG-665), off by default: nothing goes until lowCacheWarning is on.
       try {
         await scheduledLowCache(env, config, fetcher, now(), emailGapMs);
       } catch (error) {
@@ -2250,25 +2249,36 @@ function lowCacheBudgetFor(input: { plan: LowCachePlan; state: PlanState; usage:
   return { due: lowCacheDue({ usage, budgetCounted: budget.budgetCounted, cachedTokenWeight: config.cachedTokenWeight, daysLeft }), budgetCounted: budget.budgetCounted, usedCounted: budget.usedCounted };
 }
 
+/** What one run of the low-cache warning did, per outcome (POST /admin/low-cache/run replies with this). */
+export interface LowCacheRunCounts {
+  candidates: number;
+  sent: number;
+  failed: number;
+  skipped: number;
+  /** Checked and not due: the week is too small or young, the cache share is fine, or another email went today. */
+  notDue: number;
+  /** Worked out and left out: not on a plan the warning covers, or no email transport / flag off. */
+  notCovered: number;
+}
+
 /**
- * Experiment C1: the low-cache warning email, c1_low_cache (c1.ts, user-emails.ts), a 50/50
- * account holdout. Runs in the daily run: Free and Starter accounts whose week-to-date cache-miss
- * cost is at least a fifth of their weekly budget, with 1M+ real tokens on 2+ UTC days and 2+
- * UTC days left in the week (c1.ts lowCacheDue), are assigned an arm from their account number
- * (lowCacheVariant) and the assignment is recorded as c1_assigned {variant, cacheShare,
- * budgetUsedPct}. The email arm is claimed and sent through deliverUserEmail with a 4-week
- * cooldown; the control gets no email and no user_emails row, only the c1_assigned row. c1_sent
- * is written only when the provider accepted it. Needs `userEmails` and `lowCacheWarning` on.
- * Never throws for one bad account.
+ * The low-cache warning email, c1_low_cache (c1.ts, user-emails.ts). Runs in the daily run and,
+ * on demand, from POST /admin/low-cache/run. Earlier than the cap (Sina 15 Dec 10:36: "let's
+ * fix it before you fail"), a Free or Starter account whose week is below 90% cached with 1M+
+ * real tokens on 2+ UTC days and 2+ UTC days left (c1.ts lowCacheUsageDue) is emailed, no holdout
+ * (ENG-665). The send is claimed and goes through deliverUserEmail with a 4-week cooldown;
+ * c1_sent is written only when the provider accepted it. Needs `userEmails` and
+ * `lowCacheWarning` on. Never throws for one bad account.
  */
-async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
+async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<LowCacheRunCounts> {
+  const counts: LowCacheRunCounts = { candidates: 0, sent: 0, failed: 0, skipped: 0, notDue: 0, notCovered: 0 };
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
-  if (!transport) return;
+  if (!transport) return counts;
   const store = env.DIRECTORY.getByName("directory");
   const config = applyOverrides(envConfig, await store.overrides());
-  if (!userEmailsOn(config, transport) || !config.lowCacheWarning) return;
+  if (!userEmailsOn(config, transport) || !config.lowCacheWarning) return counts;
   const daysLeft = Math.floor((weekEnd(now) - now) / DAY_MS);
-  if (daysLeft < C1_MIN_DAYS_LEFT) return;
+  if (daysLeft < C1_MIN_DAYS_LEFT) return counts;
   const week = weekStart(now);
   const candidates = await store.lowCacheCandidates({
     weekFrom: week,
@@ -2279,7 +2289,8 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
     adminIds: [...config.adminGithubIds],
     includeAdmins: config.userEmailsToAdmins,
   });
-  if (candidates.length === 0) return;
+  counts.candidates = candidates.length;
+  if (candidates.length === 0) return counts;
   const key = await unsubscribeKey(config);
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
   const outcomes: Array<"sent" | "failed" | "skipped"> = [];
@@ -2288,12 +2299,19 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
   for (const candidate of candidates) {
     try {
       const planFor = await lowCachePlanFor(env, config, candidate.githubId, now);
-      if (planFor === undefined) continue;
+      if (planFor === undefined) {
+        counts.notCovered += 1;
+        continue;
+      }
       const usage = { promptTokens: candidate.promptTokens, cachedTokens: candidate.cachedTokens, completionTokens: candidate.completionTokens, days: candidate.days, models: candidate.models };
       const budget = lowCacheBudgetFor({ plan: planFor.plan, state: planFor.state, usage, config, daysLeft });
-      if (!budget.due) continue;
+      if (!budget.due) {
+        counts.notDue += 1;
+        continue;
+      }
       const share = cacheShare(candidate.promptTokens, candidate.cachedTokens)!;
-      const variant = await lowCacheVariant(candidate.githubId);
+      // ENG-665: no holdout, every account is emailed while the warning is Sina's early alarm.
+      const variant = await lowCacheVariant(candidate.githubId, false);
       const assigned = {
         variant,
         cacheShare: Math.round(share * 10_000) / 10_000,
@@ -2319,6 +2337,7 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
         lowCache: { cache: cachePercentText(share), x: burnText(burnMultiple(candidate.promptTokens, candidate.cachedTokens, config.cachedTokenWeight)) },
       });
       outcomes.push(outcome);
+      counts[outcome] += 1;
       // Assigned once: only a send (or the control) writes the assignment, so a claim refused by
       // the day's budget or another email can still be emailed tomorrow.
       if (outcome === "sent") {
@@ -2327,10 +2346,12 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
       }
       if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
     } catch (error) {
+      counts.failed += 1;
       console.error("user emails (c1_low_cache): candidate failed", error instanceof Error ? error.name : "error");
     }
   }
   logUserEmails("c1_low_cache", outcomes);
+  return counts;
 }
 
 /**
@@ -2365,7 +2386,7 @@ async function adminLowCachePreview(c: Ctx, config: FreeConfig): Promise<Respons
       githubId: row.githubId,
       login: row.login,
       plan: planFor.plan,
-      variant: await lowCacheVariant(row.githubId),
+      variant: await lowCacheVariant(row.githubId, false),
       cacheSharePct: Math.round(share * 10_000) / 100,
       cacheMissCounted: Math.round(freeBudget?.cacheMiss ?? cacheMissCounted(row.promptTokens, row.cachedTokens, config.cachedTokenWeight)),
       budgetCounted: budget.budgetCounted,
@@ -2378,7 +2399,7 @@ async function adminLowCachePreview(c: Ctx, config: FreeConfig): Promise<Respons
     emailsOn: config.userEmails,
     week: isoDay(week),
     daysLeft,
-    conditions: { minCacheMissShareOfBudget: 0.2, minRealTokens: 1_000_000, minDays: 2, minDaysLeft: C1_MIN_DAYS_LEFT, cooldownDays: C1_COOLDOWN_DAYS },
+    conditions: { maxCacheShare: C1_MAX_CACHE_SHARE, minRealTokens: 1_000_000, minDays: 2, minDaysLeft: C1_MIN_DAYS_LEFT, cooldownDays: C1_COOLDOWN_DAYS },
     count: candidates.length,
     emailCount: email.length,
     controlCount: candidates.length - email.length,
@@ -7986,6 +8007,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "GET" && rest === "emails/weekly-reset") return adminWeeklyResetPreview(c, config, identity.githubId);
   // Experiment C1: a dry run of the low-cache warning (sends nothing, records nothing).
   if (method === "GET" && rest === "emails/low-cache") return adminLowCachePreview(c, config);
+  // ENG-665: run the low-cache warning now (sends, same claims and cooldown as the daily run).
+  if (method === "POST" && rest === "low-cache/run") return json(await scheduledLowCache(c.env, config, c.fetch, c.now(), c.emailGapMs));
   if (method === "POST" && rest === "emails/broadcast") return adminBroadcast(c, config);
   if (method === "POST" && rest === "grant") {
     const body = (await readJson(c)) ?? {};

@@ -466,22 +466,23 @@ or just reply with what happened. one line helps a lot.
 sina`,
   },
 
-  // 3m. Experiment C1: the low-cache warning, partway through the week (app.ts scheduledLowCache),
-  // a 50/50 account holdout. Nicole's copy (ENG-495, 14 Dec), pending Sina's approval; the flag is
-  // off until he approves it. {cache} is the person's cache share as a whole percent, truncated;
-  // {x} is how much faster than the 95.5% plan mix their tokens burn, to 1 decimal. 1 CTA, no
-  // token gift and no plan mention, so the same text works on Free and Starter.
+  // 3m. The low-cache warning, partway through the week (app.ts scheduledLowCache, ENG-495/ENG-665).
+  // {cache} is the person's cache share as a whole percent, truncated; {x} is how much faster than
+  // the 95.5% plan mix their tokens burn, to 1 decimal. Points at the guide, no plan mention and no
+  // token gift, so the same text works on Free and any paid plan. The 2 lines are Joe's checklist
+  // from dl.new/caching (dlnew-website#395), as he puts them there.
   c1_low_cache: {
     subject: "your tokens are going {x}x faster than they should",
     body: `hello,
 hope you're well.
 
-this week {cache}% of what you sent was cached (most users are around 96%), so your weekly tokens go about {x}x faster than planned.
+this week {cache}% of what you sent was cached (across dl about 96% of tokens sent are cached), so your tokens go about {x}x faster than the planned cache rate.
 
-3 things that help:
-- keep to 1 session per task instead of starting a new one each time
-- run /compact sooner, and keep each message lean
-- in scripts, keep the start of the prompt the same and put the changing part at the end
+Joe's checklist:
+- Keep one long session per task, and /compact instead of starting a new chat.
+- Stay on one agent and one model until the task is done.
+
+how to fix it, with worked examples: https://dl.new/caching
 
 your usage: https://dl.new/usage
 

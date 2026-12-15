@@ -15,11 +15,9 @@ import { adminCookie } from "./admin-web.js";
 const { DIGEST_CRON } = await import("../src/app.js");
 
 /**
- * Experiment C1: the low-cache warning email (c1_low_cache). Free and Starter accounts whose
- * week-to-date cache-miss cost is at least 20% of their weekly budget, with 1M+ real tokens on
- * 2+ UTC days and 2+ UTC days left, are assigned 50/50 from sha256("c1:"+id); the email arm gets
- * Nicole's email (pending Sina's approval), the control gets no email. Dark until the
- * lowCacheWarning setting is on.
+ * The low-cache warning email (c1_low_cache, ENG-495 / ENG-665). Free and Starter accounts whose
+ * week is below 90% cached, with 1M+ real tokens on 2+ UTC days and 2+ UTC days left, are emailed
+ * with no holdout. Dark until the lowCacheWarning setting is on.
  */
 
 const DAY = 86_400_000;
@@ -33,16 +31,17 @@ const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHU
 // No GITHUB_CLIENT_SECRET: with one set, the admin sign-in tries a real GitHub exchange.
 const VARS = { TOKEN_SIGNING_KEY: BASE.TOKEN_SIGNING_KEY, OPENROUTER_API_KEY: BASE.OPENROUTER_API_KEY, GITHUB_CLIENT_ID: BASE.GITHUB_CLIENT_ID, ...PAID_VARS, PAID_PLANS: "true", RESEND_API_KEY: "re_test_key", FREE_PLAN: "on", SPEED_PROBES: "false" };
 
-/** Nicole's copy, verbatim (user-emails.ts c1_low_cache), before the utm tags. */
+/** The copy, verbatim (user-emails.ts c1_low_cache), before the utm tags. */
 const COPY = `hello,
 hope you're well.
 
-this week {cache}% of what you sent was cached (most users are around 96%), so your weekly tokens go about {x}x faster than planned.
+this week {cache}% of what you sent was cached (across dl about 96% of tokens sent are cached), so your tokens go about {x}x faster than the planned cache rate.
 
-3 things that help:
-- keep to 1 session per task instead of starting a new one each time
-- run /compact sooner, and keep each message lean
-- in scripts, keep the start of the prompt the same and put the changing part at the end
+Joe's checklist:
+- Keep one long session per task, and /compact instead of starting a new chat.
+- Stay on one agent and one model until the task is done.
+
+how to fix it, with worked examples: https://dl.new/caching
 
 your usage: https://dl.new/usage
 
@@ -81,10 +80,9 @@ async function usage(s: Service, githubId: number, at: number, prompt: number, c
 
 /**
  * A week of usage at `share` cache: 5M prompt tokens for the default, split over two UTC days
- * (Tuesday and Wednesday), so it clears the 2-day rule. 5M at 90% costs 269.5K counted in
- * cache-miss, over Free's 20% of 641K; Starter's budget (4.27M counted) needs more.
+ * (Tuesday and Wednesday), so it clears the 2-day rule. 0.88 is under the 90% warning line.
  */
-async function week(s: Service, githubId: number, prompt = 5_000_000, share = 0.9): Promise<void> {
+async function week(s: Service, githubId: number, prompt = 5_000_000, share = 0.88): Promise<void> {
   const first = Math.round(prompt * 0.6);
   await usage(s, githubId, RUN - DAY, first, Math.round(first * share));
   await usage(s, githubId, RUN - 3_600_000, prompt - first, Math.round((prompt - first) * share));
@@ -142,7 +140,7 @@ function propsOf(row: Record<string, unknown>): Record<string, unknown> {
 }
 
 describe("c1_low_cache: who gets it", () => {
-  it("emails an eligible Free account once, with Nicole's copy filled in", async () => {
+  it("emails an eligible Free account once, with Joe's checklist and the guide link", async () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
     await week(s, id);
@@ -152,13 +150,20 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(c1Sent(s).length, 1, "one email");
     const call = c1Sent(s)[0]!;
     assert.equal(String((call.body.to as string[])[0]), `u${id}@example.com`);
-    assert.equal(String(call.body.subject), "your tokens are going 1.8x faster than they should");
+    assert.equal(String(call.body.subject), "your tokens are going 2.1x faster than they should");
     const text = String(call.body.text);
-    const expected = COPY.replace("{cache}", "90").replace("{x}", "1.8").replace("https://dl.new/usage", "https://dl.new/usage?utm_source=email&utm_medium=email&utm_campaign=c1_low_cache");
+    const utm = "?utm_source=email&utm_medium=email&utm_campaign=c1_low_cache";
+    const expected = COPY.replace("{cache}", "88").replace("{x}", "2.1").replace("https://dl.new/caching", `https://dl.new/caching${utm}`).replace("https://dl.new/usage", `https://dl.new/usage${utm}`);
     assert.ok(text.startsWith(expected), text.split("\n")[0]);
-    assert.match(text, /90% of what you sent was cached/);
-    assert.match(text, /about 1\.8x faster than planned/);
+    assert.match(text, /88% of what you sent was cached \(across dl about 96% of tokens sent are cached\)/);
+    assert.match(text, /about 2\.1x faster than the planned cache rate/);
     assert.match(text, /utm_campaign=c1_low_cache/);
+    // Joe's checklist as dlnew-website#395 has it (his two bullets), and no more than that.
+    for (const line of ["Joe's checklist:", "- Keep one long session per task, and /compact instead of starting a new chat.", "- Stay on one agent and one model until the task is done."]) assert.ok(text.includes(line), line);
+    assert.doesNotMatch(text, /3 things|[Rr]un \/compact instead of starting a new chat\./);
+    assert.equal((text.match(/https:\/\/dl\.new\/caching/g) ?? []).length, 1, "one guide link");
+    // No plan figure, no 7x in the email (Ash: the 7x line is NOT in the email).
+    assert.doesNotMatch(text, /7x|\b(62M|46M|300M|1B|\$\d+)/);
     assert.equal(String(call.body.reply_to), "sina.m@directionallylocal.com");
 
     assert.equal(c1Rows(s).length, 1, "one user_emails row");
@@ -167,22 +172,19 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(assigned.length, 1);
     // budgetUsedPct reads the account meter; these requests went into the Directory log directly,
     // so it is 0 here (lowCacheBudget is unit-tested below on the real numbers).
-    assert.deepEqual(propsOf(assigned[0]!), { variant: "email", cacheShare: 0.9, budgetUsedPct: 0 });
+    assert.deepEqual(propsOf(assigned[0]!), { variant: "email", cacheShare: 0.88, budgetUsedPct: 0 });
     assert.equal(events(s, "c1_sent").length, 1);
   });
 
-  it("gives the control no email and no user_emails row, only the assignment", async () => {
+  it("has no holdout: the account sha256 puts in the old control arm is emailed too (ENG-665)", async () => {
     const s = await world();
     const id = await idWithVariant(s, "control", 5000);
     await week(s, id);
 
     await daily(s);
 
-    assert.equal(c1Sent(s).length, 0, "no email");
-    assert.equal(c1Rows(s).length, 0, "no row");
-    const assigned = events(s, "c1_assigned");
-    assert.equal(assigned.length, 1);
-    assert.equal(propsOf(assigned[0]!).variant, "control");
+    assert.equal(c1Sent(s).length, 1, "every account is emailed");
+    assert.deepEqual(propsOf(events(s, "c1_assigned")[0]!), { variant: "email", cacheShare: 0.88, budgetUsedPct: 0 });
   });
 
   it("sends and records nothing while the flag is off", async () => {
@@ -197,14 +199,25 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(events(s, "c1_assigned").length, 0);
   });
 
-  it("doesn't count a user already at the 95.5% plan mix", async () => {
+  it("counts a week at 92% cached (under the 90% line is not needed: fire early)", async () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
-    await week(s, id, 5_000_000, 0.955);
+    await week(s, id, 5_000_000, 0.92);
 
     await daily(s);
 
-    assert.equal(c1Sent(s).length, 0, "cache-miss cost is zero at the plan mix");
+    assert.equal(c1Sent(s).length, 0, "92% is at or above the 90% line");
+  });
+
+  it("leaves out a week at or above 90% cached, at any volume", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    await week(s, id, 50_000_000, 0.955);
+
+    await daily(s);
+
+    assert.equal(c1Sent(s).length, 0, "at the plan mix");
+    assert.equal(c1Rows(s).length, 0);
   });
 
   it("leaves out a week under 1M real tokens, even with a large cache-miss cost", async () => {
@@ -239,28 +252,14 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(c1Sent(s).length, 0);
   });
 
-  it("measures the cache-miss cost against the plan's own budget", async () => {
-    const freeWorld = await world();
-    const freeId = await idWithVariant(freeWorld, "email", 6000);
-    await week(freeWorld, freeId);
-    await daily(freeWorld);
-    assert.equal(c1Sent(freeWorld).length, 1, "Free: 269.5K is over 20% of ~641K");
-
-    // The same 10M week is only 13% of Starter's ~4.27M counted budget: no email.
-    const starterSmall = await world();
-    const starterSmallId = await idWithVariant(starterSmall, "email", 6000);
-    await subscribe(starterSmall, starterSmallId, "starter");
-    await week(starterSmall, starterSmallId);
-    await daily(starterSmall);
-    assert.equal(c1Sent(starterSmall).length, 0, "Starter: under 20% of its budget");
-
-    // Four times the volume clears Starter's 20%, and the arm is a Starter arm.
-    const starterBig = await world();
-    const starterBigId = await idWithVariant(starterBig, "email", 6000);
-    await subscribe(starterBig, starterBigId, "starter");
-    await week(starterBig, starterBigId, 30_000_000);
-    await daily(starterBig);
-    assert.equal(c1Sent(starterBig).length, 1, "Starter: 1.6M is over 20% of ~4.27M");
+  it("fires on the cache share alone, not on a fraction of the plan's budget (ENG-665)", async () => {
+    // 5M real at 88% burned ~13% of Starter's budget under the old rule and was never emailed.
+    const s = await world();
+    const id = await idWithVariant(s, "email", 6000);
+    await subscribe(s, id, "starter");
+    await week(s, id);
+    await daily(s);
+    assert.equal(c1Sent(s).length, 1, "Starter at 88%: early, not at the end of the week");
   });
 
   it("leaves Plus and Max out while the ENG-514 no-cap test runs", async () => {
@@ -333,15 +332,52 @@ describe("c1_low_cache: the dry run", () => {
     const body = (await response.json()) as { on: boolean; count: number; emailCount: number; controlCount: number; candidates: Array<{ githubId: number; variant: string; cacheSharePct: number }> };
     assert.equal(body.on, false);
     assert.equal(body.count, 2);
-    assert.equal(body.emailCount, 1);
-    assert.equal(body.controlCount, 1);
+    assert.equal(body.emailCount, 2, "no holdout");
+    assert.equal(body.controlCount, 0);
     assert.deepEqual(body.candidates.map((row) => row.githubId).sort(), [emailId, controlId].sort());
-    assert.equal(body.candidates.find((row) => row.githubId === emailId)!.variant, "email");
-    assert.equal(body.candidates.find((row) => row.githubId === emailId)!.cacheSharePct, 90);
+    assert.equal(body.candidates.find((row) => row.githubId === controlId)!.variant, "email");
+    assert.equal(body.candidates.find((row) => row.githubId === emailId)!.cacheSharePct, 88);
 
     assert.equal(s.calls.resend.length, 0, "nothing sent");
     assert.equal(c1Rows(s).length, 0, "nothing recorded");
     assert.equal(events(s, "c1_assigned").length, 0);
+  });
+});
+
+describe("c1_low_cache: POST /admin/low-cache/run (ENG-665)", () => {
+  it("sends now, replies with counts, and never claims the same account twice", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    const paid = await idWithVariant(s, "email", 7000);
+    await subscribe(s, paid, "plus");
+    await week(s, id);
+    await week(s, paid, 30_000_000);
+    // Not signed in as an admin without the cookie.
+    const refused = await s.request("POST", "/admin/low-cache/run");
+    assert.notEqual(refused.status, 200, "admin only");
+    assert.equal(c1Sent(s).length, 0);
+
+    const first = await s.request("POST", "/admin/low-cache/run", { headers: { cookie: await adminCookie(s) } });
+    assert.equal(first.status, 200, await first.clone().text());
+    const body = (await first.json()) as Record<string, number>;
+    assert.equal(body.sent, 1, "Free emailed now, no wait for 01:00 UTC");
+    assert.equal(body.notCovered, 1, "Plus is out of scope");
+    assert.equal(c1Sent(s).length, 1);
+    assert.equal(c1Rows(s).length, 1);
+
+    const second = await s.request("POST", "/admin/low-cache/run", { headers: { cookie: await adminCookie(s) } });
+    const again = (await second.json()) as Record<string, number>;
+    assert.equal(again.sent, 0, "claimed once: the 4-week cooldown holds inside the same run too");
+    assert.equal(c1Sent(s).length, 1);
+  });
+
+  it("sends nothing while the flag is off", async () => {
+    const s = await world({ LOW_CACHE_WARNING: "false" });
+    const id = await idWithVariant(s, "email", 5000);
+    await week(s, id);
+    const response = await s.request("POST", "/admin/low-cache/run", { headers: { cookie: await adminCookie(s) } });
+    assert.equal(response.status, 200);
+    assert.equal(c1Sent(s).length, 0);
   });
 });
 
@@ -351,18 +387,21 @@ describe("c1_low_cache: config", () => {
     assert.equal(readFreeConfig({ ...BASE, LOW_CACHE_WARNING: "true" }).lowCacheWarning, true);
   });
 
-  it("measures the draw and the budget in counted tokens", () => {
+  it("due on a cache share under 90% over 1M+ real tokens, at 88% and 92%, 900K and 1.1M (ENG-665)", () => {
     const config = { ...PLAN_DEFAULTS, ...FREE_PLAN_DEFAULTS, cachedTokenWeight: 0.02 };
     const starter = lowCacheStarterBudget({ [PLAN_MODEL_KEYS.deepseek]: 3_540_000 }, undefined, config);
     assert.deepEqual(starter, { budgetCounted: 4_273_333, usedCounted: 3_540_000 });
-    // 269.5K cache-miss is under 20% of Starter's 4.27M shared budget.
-    const usage = { promptTokens: 5_000_000, cachedTokens: 4_500_000, completionTokens: 0, days: 2 };
-    assert.equal(lowCacheDue({ usage, budgetCounted: starter.budgetCounted, cachedTokenWeight: 0.02, daysLeft: 4 }), false);
-    // Free is per model: 60.8K of cache-miss is over 20% of GLM's 192.3K cap, but under 20% of
-    // DeepSeek's 641K, so the model decides.
-    const miss = { promptTokens: 1_000_000, cachedTokens: 893_000, completionTokens: 0, days: 2 };
-    assert.equal(lowCacheFreeDue({ ...miss, models: [{ model: PLAN_MODEL_KEYS.glm, promptTokens: 1_000_000, cachedTokens: 893_000 }] }, config, 4), true);
-    assert.equal(lowCacheFreeDue({ ...miss, models: [{ model: PLAN_MODEL_KEYS.deepseek, promptTokens: 1_000_000, cachedTokens: 893_000 }] }, config, 4), false);
+    const due = (real: number, share: number): boolean => lowCacheDue({ usage: { promptTokens: real, cachedTokens: Math.round(real * share), completionTokens: 0, days: 2 }, budgetCounted: starter.budgetCounted, cachedTokenWeight: 0.02, daysLeft: 4 });
+    assert.equal(due(1_100_000, 0.88), true, "88% over 1.1M: due");
+    assert.equal(due(1_100_000, 0.92), false, "92%: at or above the line");
+    assert.equal(due(900_000, 0.88), false, "under 1M real tokens: too young to call");
+    assert.equal(due(1_100_000, 0.8999), true, "just under 90%");
+    assert.equal(due(1_100_000, 0.9), false, "exactly 90% is at the line");
+    // Free uses the same rule on the account's own week, and needs a model it has a Free cap for.
+    const free = (cached: number, models: Array<{ model: string; promptTokens: number; cachedTokens: number }> = [{ model: PLAN_MODEL_KEYS.deepseek, promptTokens: 1_100_000, cachedTokens: cached }]): boolean => lowCacheFreeDue({ promptTokens: 1_100_000, cachedTokens: cached, completionTokens: 0, days: 2, models }, config, 4);
+    assert.equal(free(968_000), true, "88%");
+    assert.equal(free(1_012_000), false, "92%");
+    assert.equal(free(968_000, [{ model: "some/other-model", promptTokens: 1_100_000, cachedTokens: 968_000 }]), false);
   });
 
   it("counts the counted budget at the live weight", () => {
