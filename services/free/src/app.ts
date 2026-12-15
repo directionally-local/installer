@@ -133,7 +133,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_PRICING_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanRealCeiling, freePlanRequestTooBigMessage, freePlanView, freePlanWarning, freePlanWeekUsedUp, notOnFreeNotice, ownCountedPerReal, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, starterAtShare, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_PRICING_URL, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanRealCeiling, freePlanRequestTooBigMessage, freePlanView, freePlanWarning, freePlanWeekUsedUp, freePlanUpgradeLine, notOnFreeNotice, ownCountedPerReal, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
@@ -5425,7 +5425,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (c.background) c.background(task);
       else await task;
     }
-    return apiError(402, "free_plan_limit", message, { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_PRICING_URL, line: starterAtShare(gate.config, own.cachedShare, { counted, realUsed: own.realUsed }) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, extraHeaders);
+    return apiError(402, "free_plan_limit", message, { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_PRICING_URL, line: freePlanUpgradeLine({ config: gate.config, counted, limit, realUsed: own.realUsed, cachedShare: own.cachedShare }) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, extraHeaders);
   };
   let freeMeter:
     | {
@@ -5982,7 +5982,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // request is bigger than the real allowance left, so say that (and send no free_100: smaller
       // requests still fit).
       if (!freeMeter.usedUp) {
-        return apiError(402, "free_plan_limit", freePlanRequestTooBigMessage({ realUsed: freeMeter.realUsed, realLimit: gate.config.freePlanWeeklyRealTokens, cachedShare: freeMeter.cachedShare, config: gate.config }), { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_PRICING_URL, line: starterAtShare(gate.config, freeMeter.cachedShare) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, quota);
+        return apiError(402, "free_plan_limit", freePlanRequestTooBigMessage({ counted: freeMeter.counted, limit: freeMeter.limit, realUsed: freeMeter.realUsed, realLimit: gate.config.freePlanWeeklyRealTokens, cachedShare: freeMeter.cachedShare, config: gate.config }), { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_PRICING_URL, line: freePlanUpgradeLine({ config: gate.config, counted: freeMeter.counted, limit: freeMeter.limit, realUsed: freeMeter.realUsed, cachedShare: freeMeter.cachedShare }) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, quota);
       }
       return freeRefusal(quota, freeMeter.counted, freeMeter.limit);
     }
@@ -6020,7 +6020,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // ENG-653: same split as planLimitError: while the week is short of its floor a refused request
     // is "too big for what is left", not "used up".
     if (!freeMeter.usedUp) {
-      return apiError(402, "free_plan_limit", freePlanRequestTooBigMessage({ realUsed: freeMeter.realUsed, realLimit: gate.config.freePlanWeeklyRealTokens, cachedShare: freeMeter.cachedShare, config: gate.config }), { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_PRICING_URL, line: starterAtShare(gate.config, freeMeter.cachedShare) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, quotaHeaders(reservation.allowance));
+      return apiError(402, "free_plan_limit", freePlanRequestTooBigMessage({ counted: freeMeter.counted, limit: freeMeter.limit, realUsed: freeMeter.realUsed, realLimit: gate.config.freePlanWeeklyRealTokens, cachedShare: freeMeter.cachedShare, config: gate.config }), { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_PRICING_URL, line: freePlanUpgradeLine({ config: gate.config, counted: freeMeter.counted, limit: freeMeter.limit, realUsed: freeMeter.realUsed, cachedShare: freeMeter.cachedShare }) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, quotaHeaders(reservation.allowance));
     }
     return freeRefusal(quotaHeaders(reservation.allowance), freeMeter.counted, freeMeter.limit);
   }
