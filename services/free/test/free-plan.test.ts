@@ -144,6 +144,10 @@ describe("the Free plan: settings, math and copy", () => {
     // below-mix rate the same work buys proportionally less (300M at 59.5% is about 46M).
     assert.equal(belowPlanMix(0.98), false);
     assert.equal(belowPlanMix(0.955), false);
+    // ENG-665: inside the 95.5% label means quiet, at the copy's own rounding.
+    assert.equal(belowPlanMix(0.9551), false);
+    assert.equal(belowPlanMix(0.9549), false);
+    assert.equal(belowPlanMix(0.9544), true);
     assert.equal(belowPlanMix(0.95), true);
     assert.equal(belowPlanMix(null), false);
     assert.equal(belowPlanMix(0.595), true);
@@ -151,6 +155,41 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(cacheCostMultiple(0.595, 0.02), "6.5");
     assert.equal(realWorkAtShare(300_000_000, 0.595, 0.02), 46_126_169);
     assert.equal(realWorkAtShare(10_000_000, 0.98, 0.02), 16_186_868);
+  });
+
+  it("keeps the below-mix sentence quiet at and above the page's 95.5% label, and loud below it", () => {
+    // ENG-665: a week that reads 95.5% cached is inside the label; only a week that reads below it
+    // gets the "your work cost more tokens" sentence. The share is compared at the same one-decimal
+    // percentage the copy prints, so 0.9549 shows "95.5% cached" and stays quiet.
+    const limit = 641_000;
+    const at = (share: number) => ({
+      warning: freePlanWarning({ counted: 512_800, limit, realUsed: 9_900_000, cachedShare: share, config }),
+      message: freePlanLimitMessage({ counted: limit, limit, realUsed: 9_900_000, cachedShare: share, config }),
+      line: freePlanView({ on: true, counted: 247_000, config, now: NOW, meters: { models: [{ model: MODEL, counted: 247_000, prompt: 10_000_000, cached: Math.round(10_000_000 * share), output: 60_000 }] } }).line,
+      tip: freePlanEmailValues({ counted: 512_800, realUsed: 9_900_000, cachedShare: share, config }).tip,
+    });
+    // 0.95 reads 95.0%: below the label, the sentence carries (and the offer is the plans page).
+    for (const share of [0.95, 0.5949]) {
+      const copy = at(share);
+      for (const text of [copy.warning, copy.message]) assert.ok(text.includes("the work you sent cost about"), `${share}: ${text}`);
+      assert.ok(copy.warning.includes(FREE_PLAN_GUIDE_URL) && copy.message.includes(FREE_PLAN_GUIDE_URL), `${share}`);
+    }
+    const low = at(0.5949);
+    assert.ok(low.line.includes(`At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`), low.line);
+    assert.ok(low.message.includes(`At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`), low.message);
+    // 0.9549 and 0.955 itself print "95.5% cached" and get no caveat.
+    for (const share of [0.9549, 0.955, 0.9551]) {
+      const copy = at(share);
+      for (const text of [copy.warning, copy.message, copy.line, copy.tip]) {
+        assert.ok(!text.includes("the work you sent cost"), `${share}: ${text}`);
+        assert.ok(!text.includes(FREE_PLAN_GUIDE_URL), `${share}: ${text}`);
+      }
+    }
+    assert.ok(at(0.9549).warning.includes("95.5% cached"), at(0.9549).warning);
+    assert.equal(at(0.955).line, "Free plan: 10.1M real tokens this week, 95.5% cached. Resets Mon 00:00 UTC.");
+    assert.equal(at(0.9551).tip, "starter is $7 a month for 269M real tokens at your caching.");
+    // free_80 at a below-mix week: the guide line, and never the Starter pitch.
+    assert.equal(at(0.595).tip, `how to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`);
   });
 
   it("says exactly what the owner wrote, with dl.new and the cheapest plan on every upgrade prompt", () => {
@@ -161,7 +200,7 @@ describe("the Free plan: settings, math and copy", () => {
     const lowCache = freePlanLimitMessage({ counted: 748_500, limit: 641_000, realUsed: 1_767_000, cachedShare: 0.595, config });
     assert.equal(
       lowCache,
-      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At 59.5% cached the same plan does about 6.5x less work than at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`,
+      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`,
     );
     // The guide is dl.new/pricing until Joe's page is live; Ash flips this one constant.
     assert.equal(FREE_PLAN_GUIDE_URL, "https://dl.new/pricing");
@@ -178,7 +217,7 @@ describe("the Free plan: settings, math and copy", () => {
     // their cache rate (641K counted at 59.5% is ~1.54M real), what is left, and the guide.
     assert.equal(
       freePlanWarning({ counted: 512_800, limit: 641_000, realUsed: 1_210_000, cachedShare: 0.595, config }),
-      `Free plan: 80% of this week used (1.21M of ~1.5M real tokens, 59.5% cached), ~328K left until Mon 00:00 UTC. At 59.5% cached the same plan does about 6.5x less work: ${FREE_PLAN_GUIDE_URL}`,
+      `Free plan: 80% of this week used (1.21M of ~1.5M real tokens, 59.5% cached), ~328K left until Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`,
     );
     // At the mix there is nothing to explain: the same line, no guide.
     assert.equal(
@@ -214,7 +253,7 @@ describe("the Free plan: settings, math and copy", () => {
     // The bar is still the counted meter the service enforces; the own numbers are text beside it.
     assert.equal(low.percent, 100);
     // /usage says when it comes back; the numbers stay on the bar beside it (Sina, 15 Dec).
-    assert.equal(low.line, `Week resets Mon 00:00 UTC. At 59.5% cached the same plan does about 6.5x less work: ${FREE_PLAN_GUIDE_URL}`);
+    assert.equal(low.line, `Week resets Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`);
     // Mode (Sina, 15 Dec): a below-mix week's offer names no plan figure, just the plans page.
     assert.deepEqual(low.upgrade, { url: "https://dl.new/pricing", line: "See the plans: https://dl.new/pricing" });
     assertNoPlanFigure(low.line);
@@ -235,7 +274,7 @@ describe("the Free plan: settings, math and copy", () => {
     // An ok week below the mix says what the week holds at that share and carries no plan figure;
     // the offer beside it is the plans page (checked with the wording above).
     const okLow = freePlanView({ on: true, counted: 247_000, config, meters: { models: [{ model: MODEL, counted: 247_000, prompt: 590_000, cached: 351_000, output: 20_000 }] }, now: NOW });
-    assert.equal(okLow.line, `Free plan: 610K of ~1.5M real tokens this week, 59.5% cached. Resets Mon 00:00 UTC. At 59.5% cached the same plan does about 6.5x less work: ${FREE_PLAN_GUIDE_URL}`);
+    assert.equal(okLow.line, `Free plan: 610K of ~1.5M real tokens this week, 59.5% cached. Resets Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`);
     assertNoPlanFigure(okLow.line);
     assert.deepEqual(okLow.upgrade, { url: "https://dl.new/pricing", line: "See the plans: https://dl.new/pricing" });
     // No meter row: the own-usage fields read 0 / null and the upgrade line stays the plan's.
@@ -374,7 +413,7 @@ describe("the Free plan: switched on", () => {
     assert.equal(usage.freePlan.label, "(95.5% caching applied)");
     // This week's own numbers on the ok line: what it ran, the share cached, and what the week holds
     // at that share. 286 counted is ~4.6M real at 95%, so no plan figure here (ENG-490).
-    assert.equal(usage.freePlan.line, `Free plan: 4.01K of ~9.3M real tokens this week, 95% cached. Resets Mon 00:00 UTC. At 95% cached the same plan does about 1.1x less work: ${FREE_PLAN_GUIDE_URL}`);
+    assert.equal(usage.freePlan.line, `Free plan: 4.01K of ~9.3M real tokens this week, 95% cached. Resets Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`);
     assertNoPlanFigure(usage.freePlan.line);
     // Below the mix the offer is the plans page, with no token figure on it (ENG-490, Sina 15 Dec).
     assert.deepEqual(usage.freePlan.upgrade, { url: "https://dl.new/pricing", line: "See the plans: https://dl.new/pricing" });
@@ -529,13 +568,13 @@ describe("the Free plan: switched on", () => {
     assert.equal(second.status, 200);
     // ENG-490: the notice carries the user's own week — 8.02K real tokens at 95% cached — and what is
     // left. No plan token figure: 95% is below the mix, so Starter's 62M is not what this week buys.
-    assert.equal(await content(second).then((text) => text.split("\n")[0]), `[dl.new] Free plan: 99% of this week used (8.02K real tokens, 95% cached), ~0 left until Mon 00:00 UTC. At 95% cached the same plan does about 1.1x less work: ${FREE_PLAN_GUIDE_URL}`);
+    assert.equal(await content(second).then((text) => text.split("\n")[0]), `[dl.new] Free plan: 99% of this week used (8.02K real tokens, 95% cached), ~0 left until Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`);
     await service.settle();
     const third = await chat(service, key);
     assert.equal(third.status, 402);
     const error = ((await third.json()) as any).error;
     assert.equal(error.code, "free_plan_limit");
-    assert.equal(error.message, `Your Free week is used up: 8.02K real tokens, 95% cached. Your week resets Mon 00:00 UTC. At 95% cached the same plan does about 1.1x less work than at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`);
+    assert.equal(error.message, `Your Free week is used up: 8.02K real tokens, 95% cached. Your week resets Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`);
     assertNoPlanFigure(error.message);
     // Below the mix the offer is the plans page, with no token figure on it.
     assert.deepEqual(error.upgrade, { url: "https://dl.new/pricing", line: "See the plans: https://dl.new/pricing" });
@@ -550,7 +589,7 @@ describe("the Free plan: switched on", () => {
     for (const mail of at100) assert.ok(mail.text.includes("Your Free week is used up: 8.02K real tokens, 95% cached."), mail.text);
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.state, "used_up");
-    assert.equal(usage.freePlan.line, `Week resets Mon 00:00 UTC. At 95% cached the same plan does about 1.1x less work: ${FREE_PLAN_GUIDE_URL}`);
+    assert.equal(usage.freePlan.line, `Week resets Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`);
     assert.equal(usage.freePlan.realUsed, 8_020);
     assert.equal(usage.freePlan.percent, 100);
     assert.ok(Math.abs(usage.freePlan.cachingShare - 0.95) < 1e-9);
@@ -581,7 +620,7 @@ describe("the Free plan: switched on", () => {
     // token figure on a below-mix week, and the offer is the plans page.
     assert.equal(
       error.message,
-      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At 59.5% cached the same plan does about 6.5x less work than at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`,
+      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`,
     );
     assertNoPlanFigure(error.message);
     assert.deepEqual(error.upgrade, { url: "https://dl.new/pricing", line: "See the plans: https://dl.new/pricing" });
