@@ -45,7 +45,7 @@ import { PROVIDER_INQUIRY_MAX_BYTES, parseProviderInquiry, providerInquiriesJson
 import { NO_GITHUB_PATH, noGithubBody, noGithubClickAlert, noGithubJson, noGithubLeadAlert, noGithubSource, parseNoGithubLead } from "./no-github.js";
 import { ACCESS_REQUEST_MAX_BYTES, ACCESS_REQUEST_USAGE, ACCESS_REQUESTS_PER_DAY, parseAccessRequest } from "./access-request.js";
 import { cleanBatch, cleanGpuTelemetry, earlyAccessEmail, type GpuCount } from "./events.js";
-import { cleanDownload, cleanInstall, cleanWebEvent, MAX_TELEMETRY_BYTES } from "./telemetry.js";
+import { cleanCheckoutEvent, cleanDownload, cleanInstall, cleanWebEvent, MAX_TELEMETRY_BYTES } from "./telemetry.js";
 import {
   BLOCKED_MESSAGE,
   DEVICE_TAKEN_MESSAGE,
@@ -313,6 +313,9 @@ const LIMITS = {
   // (de-duped per visitor per UTC day).
   telemetryVisitIp: perMinute(120),
   telemetryCopyIp: perMinute(60),
+  // The plan page's checkout steps (ENG-658): a click and its redirect, generous because an
+  // office shares an address.
+  telemetryCheckoutIp: perMinute(60),
   // A GPU first run sends a handful of counts (detected, prompt, option, result) per machine.
   telemetryGpuIp: { capacity: 60, perHour: 60 },
   // Feedback is an email to the owner: a few at a time is plenty.
@@ -711,6 +714,7 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "POST" && path === "/v1/telemetry/install") return telemetry(c, "install");
   if (method === "POST" && path === "/v1/telemetry/visit") return websiteTelemetry(c, "visit");
   if (method === "POST" && path === "/v1/telemetry/install-copied") return websiteTelemetry(c, "copy");
+  if (method === "POST" && path === "/v1/telemetry/checkout") return checkoutTelemetry(c);
   if (method === "POST" && path === "/v1/telemetry/gpu") return telemetry(c, "gpu");
   if (method === "POST" && path === "/v1/telemetry/web") return webTelemetry(c);
   if (method === "POST" && path === "/v1/install-code/exchange") return installCodeExchange(c);
@@ -5231,6 +5235,36 @@ async function websiteTelemetry(c: Ctx, kind: "visit" | "copy"): Promise<Respons
 }
 
 /**
+ * POST /v1/telemetry/checkout {phase: "clicked" | "redirected", plan, signedIn, referrer?, ua?,
+ * session?} (ENG-658): the dl.new plan page's own two checkout steps, one funnel row each. The
+ * service already records `checkout_started` when it creates the Checkout (one row per Session);
+ * these say whether the click reached the API and whether the browser then navigated to Stripe's
+ * URL, which is where yesterday's 13 sessions and 0 payments went wrong. Anonymous like the other
+ * telemetry: no IP (the rate-limit key is a salted hash), no login, no email. A random id per
+ * report, so two clicks are two rows.
+ */
+async function checkoutTelemetry(c: Ctx): Promise<Response> {
+  const day = Math.floor(c.now() / DAY_MS);
+  const ipKey = await hashNetwork(c.config, `telemetry:${day}`, c.ipNet);
+  const retry = await limited(c, `telemetry:checkout:${ipKey}`, LIMITS.telemetryCheckoutIp);
+  if (retry !== undefined) return rateLimited(retry);
+  if (Number(c.request.headers.get("content-length") ?? 0) > MAX_TELEMETRY_BYTES) return apiError(413, "too_large", "A telemetry body is under 1 KB.");
+  const text = await c.request.text();
+  if (text.length > MAX_TELEMETRY_BYTES) return apiError(413, "too_large", "A telemetry body is under 1 KB.");
+  const event = cleanCheckoutEvent(parseJson(text));
+  if (typeof event === "string") return apiError(400, "invalid_request", event);
+  const { phase, plan, signedIn, referrer, ua, session } = event;
+  // The row is the point of the request, so it is awaited rather than left to c.background.
+  await recordFunnel(c, {
+    id: `checkout-${phase}:${crypto.randomUUID()}`,
+    at: c.now(),
+    event: phase === "clicked" ? "checkout_clicked" : "checkout_redirected",
+    props: { plan, signedIn, ...(referrer ? { referrer } : {}), ...(ua ? { ua } : {}), ...(session ? { session } : {}) },
+  });
+  return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+}
+
+/**
  * A "yes" to GPU early access may carry an email address (events.ts earlyAccessEmail): kept, apart from
  * the anonymous count, in early_access_leads, one row per inbox and vendor. A malformed or
  * blocked (blockedEmails) address is dropped silently; the count above stands either way. The
@@ -7655,6 +7689,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ from, to, reason, dryRun, deleted, log: dryRun ? null : { key: "status_void" } }, 200);
   }
   if (method === "GET" && rest === "funnel/copies") return adminFunnelCopies(c);
+  if (method === "GET" && rest === "funnel/checkout") return adminFunnelCheckout(c);
   if (method === "GET" && rest === "funnel/refused") return adminFunnelRefused(c);
   if (method === "GET" && rest === "no-github") {
     // "Don't have GitHub?" clicks per day and source over ?days= (1 to 366, default 30), and the answers.
@@ -8949,6 +8984,22 @@ async function adminFunnelCopies(c: Ctx): Promise<Response> {
   const until = untilRaw === null ? now : Number(untilRaw);
   if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
   return json({ since, until, ...(await directory(c).copyMethods(since, until)) });
+}
+
+/** GET /admin/funnel/checkout?since=<ms>&until=<ms>: the page's checkout_clicked/checkout_redirected rows in the window (ENG-658). */
+async function adminFunnelCheckout(c: Ctx): Promise<Response> {
+  const now = c.now();
+  const sinceRaw = c.url.searchParams.get("since");
+  const untilRaw = c.url.searchParams.get("until");
+  const since = sinceRaw === null ? now - DAY_MS : Number(sinceRaw);
+  const until = untilRaw === null ? now : Number(untilRaw);
+  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
+  const [rows, sessions] = await Promise.all([directory(c).checkoutRows({ since, until }), directory(c).checkoutSessions({ since, until })]);
+  // The join the issue asks for: of the sessions the service created, how many tabs reported
+  // reaching Stripe (checkout_redirected) and how many never did. A pair a minute apart looks
+  // like a session created, no redirect, then a retry.
+  const summary = { sessions: sessions.length, redirected: sessions.filter((session) => session.redirectedAt !== null).length, clicked: rows.filter((row) => row.event === "checkout_clicked").length };
+  return json({ since, until, summary, sessions, rows });
 }
 
 async function adminMetrics(c: Ctx): Promise<Response> {

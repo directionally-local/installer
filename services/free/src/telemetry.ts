@@ -1,10 +1,18 @@
 /**
  * Anonymous install counts: one count per install script served (from the dl.new and
  * directionallylocal.run Workers) and one per install that finished (from install.sh itself).
- * Each body is a handful of allowlisted words; anything else is refused before storage. Only
- * per-day totals are kept: no IP address, user agent, invite code, account or device id, so
- * these counts can't be joined to people or to each other.
+ * Each body is a handful of allowlisted words; anything else is refused before storage. The
+ * counts keep only per-day totals: no IP address, user agent, invite code, account or device id,
+ * so they can't be joined to people or to each other.
+ *
+ * The dl.new plan page's two checkout steps (ENG-658) are the exception to "no user agent": a
+ * checkout_clicked / checkout_redirected row keeps the browser's own user-agent string (control
+ * characters stripped, at most 180 characters) and, on a redirect, Stripe's opaque Checkout
+ * session id (cs_live_… / cs_test_…), so the row joins to the service's own checkout_started
+ * row. Still anonymous: no IP, no login, no email, and the session id is Stripe's, not a person's.
  */
+
+import { isPlanId, PLAN_IDS, type PlanId } from "./plan-prices.js";
 
 /**
  * Where a script was served. `run` is directionallylocal.run itself: a laptop and a server get
@@ -160,5 +168,52 @@ export function cleanWebEvent(input: unknown): WebEventInput | string {
   if ((VISIT_VARIANTS as readonly string[]).includes(variant)) event.variant = variant as WebEventInput["variant"];
   const method = oneOf(INSTALL_METHODS, raw.method);
   if (method) event.method = method;
+  return event;
+}
+
+/** The dl.new plan page's two checkout steps (ENG-658): the click reached the API, then the browser navigated to Stripe. */
+export const CHECKOUT_PHASES = ["clicked", "redirected"] as const;
+export type CheckoutPhase = (typeof CHECKOUT_PHASES)[number];
+/** Stripe's own Checkout session id: opaque, and the same id the service's checkout_started row is keyed by. */
+const CHECKOUT_SESSION = /^cs_(live|test)_[A-Za-z0-9]{10,}$/;
+/** Control characters a user agent may carry; stripped before the string is kept. */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+
+export interface CheckoutEventInput {
+  phase: CheckoutPhase;
+  plan: PlanId;
+  /** The page had a dl.new session; never the session or the person. */
+  signedIn: boolean;
+  /** The referring site's hostname (news.ycombinator.com); the page's own host is left out. */
+  referrer?: string;
+  /** The browser's own user-agent string, control characters stripped and at most 180 characters. */
+  ua?: string;
+  /** The Checkout session id (redirected only): Stripe's opaque id, so the row joins to checkout_started. */
+  session?: string;
+}
+
+/**
+ * One checkout step, every field allowlisted, or a reason it was refused. Anonymous: no IP, no
+ * login, no email. The UA is the browser's own string, truncated; the session id is Stripe's
+ * opaque id, so the row joins to the service's own checkout_started row. A bad optional field is
+ * only left out, so the step still counts without it.
+ */
+export function cleanCheckoutEvent(input: unknown): CheckoutEventInput | string {
+  const raw = object(input);
+  if (!raw) return "Send {phase, plan, signedIn, referrer?, ua?, session?}.";
+  const phase = oneOf(CHECKOUT_PHASES, raw.phase);
+  if (!phase) return `phase is one of ${CHECKOUT_PHASES.join(", ")}.`;
+  if (!isPlanId(raw.plan)) return `plan is one of ${PLAN_IDS.join(", ")}.`;
+  const event: CheckoutEventInput = { phase, plan: raw.plan, signedIn: raw.signedIn === true };
+  const value = (name: string) => (typeof raw[name] === "string" ? (raw[name] as string).trim() : "");
+  let host = "";
+  try { host = new URL(value("referrer")).hostname.toLowerCase(); } catch { /* no referrer, or not a URL */ }
+  if (host && host !== "dl.new" && host !== "www.dl.new" && REFERRER_HOST.test(host)) event.referrer = host;
+  const ua = typeof raw.ua === "string" ? raw.ua.replace(CONTROL_CHARS, "").trim().slice(0, 180) : "";
+  if (ua) event.ua = ua;
+  if (phase === "redirected") {
+    const session = value("session");
+    if (CHECKOUT_SESSION.test(session)) event.session = session;
+  }
   return event;
 }
