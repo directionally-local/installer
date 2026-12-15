@@ -13,6 +13,7 @@ import { adminCookie } from "./admin-web.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
+const { PROBE_CRON } = await import("../src/probes.js");
 
 /**
  * The low-cache warning email (c1_low_cache, ENG-495 / ENG-665). Free and Starter accounts whose
@@ -110,6 +111,12 @@ async function daily(s: Service, at = RUN): Promise<void> {
   await (s.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron: DIGEST_CRON, scheduledTime: at }, s.env as never);
 }
 
+/** One 10-minute PROBE_CRON tick: the path that also runs tips and nudge. */
+async function tick(s: Service, at: number): Promise<void> {
+  s.clock.now = at;
+  await (s.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron: PROBE_CRON, scheduledTime: at }, s.env as never);
+}
+
 /** The arm the experiment gives an account: sha256("c1:" + id), first byte even = email. */
 async function variantOfId(id: number): Promise<"email" | "control"> {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`c1:${id}`)));
@@ -182,6 +189,48 @@ describe("c1_low_cache: who gets it", () => {
     // so it is 0 here (lowCacheBudget is unit-tested below on the real numbers).
     assert.deepEqual(propsOf(assigned[0]!), { variant: "email", cacheShare: 0.75, budgetUsedPct: 0 });
     assert.equal(events(s, "c1_sent").length, 1);
+  });
+
+  it("judges an account on the 10-minute tick, not only on the daily run (ENG-676)", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    // 30 requests at 75% cached over two UTC days, the 30th at RUN - 1 min: request 30 is crossed
+    // a minute before the tick, so the tick is the first run that can see the finished windows.
+    for (let i = 0; i < 30; i++) {
+      const at = i < 15 ? RUN - DAY + i * 60_000 : RUN - 15 * 60_000 + (i - 15) * 30_000;
+      await usage(s, id, at, 166_667, Math.round(166_667 * 0.75));
+    }
+    await tick(s, RUN);
+    assert.equal(c1Sent(s).length, 1, "the tick emailed it, with no daily run");
+    assert.equal(c1Rows(s).length, 1);
+    // A second tick in the same week sends nothing more (c1_assigned excludes it, cooldown holds).
+    await tick(s, RUN + 10 * 60_000);
+    assert.equal(c1Sent(s).length, 1);
+  });
+
+  it("catches a cold stretch already followed by warm requests on the tick (ENG-676, Amos)", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5400);
+    // 50 requests over two UTC days ending 8 minutes before the tick: 11-20 and 21-30 cold at
+    // 70%, the rest warm at 96%. The latest 20 (31-50) are warm; boundary 30 is the cold pair.
+    for (let i = 0; i < 50; i++) {
+      // 25 requests at 22:00 UTC the day before, then 25 ending 8 minutes before the tick.
+      const at = i < 25 ? RUN - 3 * 3_600_000 + i * 30_000 : RUN - 20 * 60_000 + (i - 25) * 30_000;
+      const share = i >= 10 && i < 30 ? 0.7 : 0.96;
+      await usage(s, id, at, 100_000, Math.round(100_000 * share));
+    }
+    await tick(s, RUN);
+    assert.equal(c1Sent(s).length, 1, "the cold boundary fires even though the last 20 are warm");
+  });
+
+  it("scans only accounts with a request in the last 15 minutes on the tick; the daily run still catches the rest (ENG-676)", async () => {
+    const s = await world();
+    const quiet = await idWithVariant(s, "email", 5200);
+    await week(s, quiet); // last request ~46 min before RUN
+    await tick(s, RUN);
+    assert.equal(c1Sent(s).length, 0, "no request in the tick window: not scanned");
+    await daily(s);
+    assert.equal(c1Sent(s).length, 1, "the daily run still catches it");
   });
 
   it("has no holdout: the account sha256 puts in the old control arm is emailed too (ENG-665)", async () => {
@@ -532,7 +581,7 @@ describe("c1_low_cache: config", () => {
     assert.equal(readFreeConfig({ ...BASE, LOW_CACHE_WARNING: "true" }).lowCacheWarning, true);
   });
 
-  it("due when the last 20 requests are two windows of 10 both under 80%, with 30+ requests (ENG-665)", () => {
+  it("due when a 10-request boundary has both adjacent windows of 10 under 80%, with 30+ requests (ENG-665/676)", () => {
     const config = { ...PLAN_DEFAULTS, ...FREE_PLAN_DEFAULTS, cachedTokenWeight: 0.02 };
     const starter = lowCacheStarterBudget({ [PLAN_MODEL_KEYS.deepseek]: 3_540_000 }, undefined, config);
     assert.deepEqual(starter, { budgetCounted: 4_273_333, usedCounted: 3_540_000 });
@@ -543,6 +592,7 @@ describe("c1_low_cache: config", () => {
       days,
       requests,
       windows: [
+        { promptTokens: 0, cachedTokens: 0 }, // block 0 (requests 1-10): never judged alone
         { promptTokens: 1_000_000, cachedTokens: Math.round(1_000_000 * previous) },
         { promptTokens: 1_000_000, cachedTokens: Math.round(1_000_000 * recent) },
       ],
@@ -554,8 +604,17 @@ describe("c1_low_cache: config", () => {
     assert.equal(due(30, 0.8, 0.7), false, "recent window at 80% is at the line");
     assert.equal(due(29, 0.7, 0.7), false, "under 30 requests");
     assert.equal(due(30, 0.7, 0.7, 1), false, "fewer than 2 whole UTC days left");
-    assert.equal(lowCacheWindowsDue({ requests: 30, windows: [{ promptTokens: 100, cachedTokens: 70 }, { promptTokens: 100, cachedTokens: 78 }], days: 2, daysLeft: 4 }), true);
-    assert.equal(lowCacheWindowsDue({ requests: 30, windows: [{ promptTokens: 100, cachedTokens: 70 }, { promptTokens: 100, cachedTokens: 78 }], days: 1, daysLeft: 4 }), false, "one UTC day");
+    const w = (share: number) => ({ promptTokens: 100, cachedTokens: Math.round(100 * share) });
+    const zero = { promptTokens: 0, cachedTokens: 0 };
+    assert.equal(lowCacheWindowsDue({ requests: 30, windows: [zero, w(0.7), w(0.78)], days: 2, daysLeft: 4 }), true);
+    assert.equal(lowCacheWindowsDue({ requests: 30, windows: [zero, w(0.7), w(0.78)], days: 1, daysLeft: 4 }), false, "one UTC day");
+    // ENG-676 (Amos): every boundary from request 30 counts, not just the latest 20. Cold at
+    // 11-20 + 21-30, then warm 31-50: the earlier boundary still fires.
+    assert.equal(lowCacheWindowsDue({ requests: 50, windows: [zero, w(0.7), w(0.78), w(0.96), w(0.97)], days: 2, daysLeft: 4 }), true, "cold stretch then warm requests");
+    // Only 1-20 (boundary 20) cold is not enough: request 1-10 are cold for everyone.
+    assert.equal(lowCacheWindowsDue({ requests: 40, windows: [w(0.6), w(0.7), w(0.9), w(0.96)], days: 2, daysLeft: 4 }), false, "boundary 20 is not judged");
+    // A gap (incomplete block placeholder) breaks the pair: blocks 1 and 3 are not adjacent windows.
+    assert.equal(lowCacheWindowsDue({ requests: 35, windows: [zero, w(0.7), zero, w(0.7)], days: 2, daysLeft: 4 }), false, "incomplete block breaks the pair");
     // Free uses the same rule on the account's own week, and needs a model it has a Free cap for.
     const free = (recent: number, previous: number, models: Array<{ model: string; promptTokens: number; cachedTokens: number }> = [{ model: PLAN_MODEL_KEYS.deepseek, promptTokens: 1_000_000, cachedTokens: 700_000 }]): boolean => lowCacheFreeDue({ ...usage(30, recent, previous), models }, config, 4);
     assert.equal(free(0.7, 0.7), true, "70%");
