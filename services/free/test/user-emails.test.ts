@@ -61,6 +61,9 @@ function stopLink(s: Service, index = 0): string {
   return /^<(.+)>$/.exec(header)![1]!;
 }
 
+/** The guide's 3 actions as dlnew-website#395 opens with them. */
+const C1_ACTIONS = "- Keep one long session per task.\n- Run /compact instead of starting a new chat.\n- Stay on one agent and one model until the task is done.";
+
 describe("emails to users: the copy", () => {
   it("is lowercase, has no em or en dash, never names the person, and ends with the stop link", () => {
     for (const [kind, copy] of Object.entries(USER_EMAILS)) {
@@ -70,13 +73,16 @@ describe("emails to users: the copy", () => {
         // Links keep their case (an invite code is case-sensitive), and so does the install
         // command's curl flags; the words around them don't. Placeholder names are not words
         // (plan_cap's {checkoutUrl} is camelCase by its values interface).
-        const words = text.replace(/https?:\/\/\S+/g, "").replace("curl -fsSL", "").replace(/\{\w+\}/g, "");
+        // c1_low_cache's 3 actions are word for word the lines dl.new/caching opens with (Joe, 15 Dec),
+        // capitalised on purpose, and only an exact match passes their page test: keep them as they are.
+        const actions = kind === "c1_low_cache" ? text.replace(C1_ACTIONS, "") : text;
+        const words = actions.replace(/https?:\/\/\S+/g, "").replace("curl -fsSL", "").replace(/\{\w+\}/g, "");
         assert.equal(words, words.toLowerCase(), `${kind} isn't all lowercase`);
         assert.doesNotMatch(text, /[—–`]/, `${kind} has an em or en dash, or a backtick (plain text)`);
         // Only weekly_reset's invite link carries the login, inside the URL.
         assert.doesNotMatch(text.replace("https://dl.new/r/{login}", ""), /\{login\}/, `${kind} uses the login`);
       }
-      // c1_low_cache is Nicole's copy (ENG-495) and opens "hello,"; every other email is "hey,".
+      // c1_low_cache opens "hello," (ENG-495); every other email is "hey,".
       assert.match(copy.body, kind === "c1_low_cache" ? /^hello,\n/ : /^hey,\n/, `${kind} has the wrong greeting`);
       const rendered = renderUserEmail(kind as keyof typeof USER_EMAILS, {
         resets: "monday 10 nov",

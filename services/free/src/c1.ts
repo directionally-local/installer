@@ -32,6 +32,16 @@ export type LowCacheVariant = "email" | "control";
 
 /** The cache-miss cost that qualifies, as a share of the plan's weekly budget (Sina, 14 Dec). */
 export const C1_MIN_CACHE_MISS_SHARE = 0.2;
+
+/**
+ * ENG-665 (Sina 15 Dec 10:36, Ash 10:38): the warning fires early, on a cache share below this,
+ * once the week has 1M+ real tokens on 2+ UTC days with 2+ UTC days left. The old rule (cache-miss
+ * cost >= 20% of the week's budget) only fired near the end of a bad week, which is "you failed".
+ */
+export const C1_MAX_CACHE_SHARE = 0.9;
+
+/** The guide the warning email and the cap copy point at (Joe's page, dl.new/caching). */
+export const CACHING_GUIDE_URL = "https://dl.new/caching";
 /** Real tokens (prompt + completion) this week that qualify: one-off API tests can't cache. */
 export const C1_MIN_REAL_TOKENS = 1_000_000;
 /** Usage on at least this many different UTC days: one bad session doesn't count. */
@@ -41,7 +51,10 @@ export const C1_MIN_DAYS_LEFT = 2;
 /** At most one C1 email per account in this many days: 4 weeks, the experiment's length. */
 export const C1_COOLDOWN_DAYS = 28;
 
-export async function lowCacheVariant(accountId: number): Promise<LowCacheVariant> {
+export async function lowCacheVariant(accountId: number, holdout = true): Promise<LowCacheVariant> {
+  // ENG-665: while the warning is Sina's early alarm rather than an experiment there is no control
+  // arm, so every account is emailed.
+  if (!holdout) return "email";
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`c1:${accountId}`)));
   return bytes[0]! % 2 === 0 ? "email" : "control";
 }
@@ -136,35 +149,35 @@ export function lowCacheStarterBudget(
 
 /**
  * The plan-independent conditions: usage on 2+ UTC days, 1M+ real tokens, and a cache share
- * under the 95.5% plan mix (at or above it, bad caching costs nothing extra).
+ * under C1_MAX_CACHE_SHARE (ENG-665: fire early, not at the end of the week).
  */
 export function lowCacheUsageDue(usage: LowCacheUsage, daysLeft: number): boolean {
   if (usage.days < C1_MIN_DAYS) return false;
   if (daysLeft < C1_MIN_DAYS_LEFT) return false;
   if (usage.promptTokens + usage.completionTokens < C1_MIN_REAL_TOKENS) return false;
   const share = cacheShare(usage.promptTokens, usage.cachedTokens);
-  return share !== null && share < PLAN_MIX.cached;
+  return share !== null && share < C1_MAX_CACHE_SHARE;
 }
 
 /**
- * Starter: its one shared budget, so the week's whole cache-miss cost is measured against it.
+ * Starter: since ENG-665 the rule is the cache share alone (a paid week below 90% cached burns the
+ * shared budget faster than planned whichever model it is spent on), so it is the same plan-independent
+ * test Free's model caps used to refine.
  */
 export function lowCacheDue(input: { usage: LowCacheUsage; budgetCounted: number; cachedTokenWeight: number; daysLeft: number }): boolean {
   if (!lowCacheUsageDue(input.usage, input.daysLeft)) return false;
-  if (input.budgetCounted <= 0) return false;
-  return cacheMissCounted(input.usage.promptTokens, input.usage.cachedTokens, input.cachedTokenWeight) >= input.budgetCounted * C1_MIN_CACHE_MISS_SHARE;
+  return input.budgetCounted > 0;
 }
 
 /**
- * Free's weekly budget is one cap per model (10M DeepSeek, 16M Hy4, 3M GLM), so each model's own
- * cache-miss cost is measured against that model's cap: a GLM-heavy account is not judged by
- * DeepSeek's much larger one.
+ * Free: the same plan-independent rule since ENG-665 (the share, not a per-model cap fraction),
+ * and only for an account with a Free model it can actually use.
  */
 export function lowCacheFreeDue(usage: LowCacheUsage, config: LowCacheBudgetConfig, daysLeft: number): boolean {
   if (!lowCacheUsageDue(usage, daysLeft)) return false;
   return (usage.models ?? []).some((model) => {
     const cap = freePlanCountedLimitFor(config, model.model);
-    return cap !== undefined && cap > 0 && cacheMissCounted(model.promptTokens, model.cachedTokens, config.cachedTokenWeight) >= cap * C1_MIN_CACHE_MISS_SHARE;
+    return cap !== undefined && cap > 0;
   });
 }
 
