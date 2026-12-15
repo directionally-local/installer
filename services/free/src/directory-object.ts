@@ -1,6 +1,6 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { exportTable, isRawTelemetryTable, tableNames } from "../../shared/src/do-export.js";
-import { countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
+import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, dlVersionWeek, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport, type DlVersionShare } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
@@ -4502,6 +4502,16 @@ export class DirectoryObject extends DurableObject {
   /** GET /admin/funnel/refused: the free_refused rows in the window, by GitHub id and gate (ENG-561). */
   async refusalRows(window: { since: number; until: number; account?: number }, limit?: number): Promise<FunnelRefusalRow[]> {
     return readRefusalRows(this.ctx.storage.sql, window, limit);
+  }
+
+  /** GET /admin/funnel/checkout: the page's checkout_clicked/checkout_redirected rows in the window. */
+  async checkoutRows(window: { since: number; until: number }, limit?: number): Promise<FunnelCheckoutRow[]> {
+    return readCheckoutRows(this.ctx.storage.sql, window, limit);
+  }
+
+  /** GET /admin/funnel/checkout: Checkout sessions in the window, each with whether its tab redirected. */
+  async checkoutSessions(window: { since: number; until: number }, limit?: number): Promise<FunnelCheckoutSession[]> {
+    return readCheckoutSessions(this.ctx.storage.sql, window, limit);
   }
 
   /** GET /admin/funnel/copies: the install_copied rows in the window, by the copy button's method. */
