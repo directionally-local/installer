@@ -462,6 +462,7 @@ Polling, every 2 seconds (no SSE: one cheap Directory read; works through every 
   applies within 14 days of a Checkout without the terms consent (the withdrawal right, as
   above). 404 `no_subscription`; 409 `already_refunded`.
 - **GET /admin/paid/refund-requests** → `{"requests": [{"accountId", "email", "reason", "at", "eligible", "notEligible", "refundedAt"}]}`; `notEligible` as the refund request answered it.
+- **GET /admin/low-cache/report?week=<ISO date>** → how the `c1_low_cache` emails of one week (default this week) did; read-only, writes nothing. `{"week", "sends", "accounts": [{"githubId", "sentAt", "beforeShare", "after10Share", "after20Share", "weekShareAtSend", "weekEndShare", "improved", "endedBelow90", "endedBelow80"}], "summary": {"sends", "improvedAtLeast10Pct", "endedBelow90", "endedBelow80", "noRequestsAfter"}}`. Shares are cached/prompt tokens over the 10 requests before the send, the first 10 and first 20 after it, the week to the send and the week to its end (`null` with no prompt tokens). `improved` = after10Share − beforeShare ≥ 0.10; `endedBelow90`/`endedBelow80` = weekEndShare < 0.90 / < 0.80; `noRequestsAfter` = no requests after the send.
 
 ## 9. Stripe webhooks (POST /v1/billing/webhook, existing endpoint)
 

@@ -2386,6 +2386,75 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
   return counts;
 }
 
+/** A cache share from raw counts: cachedTokens / promptTokens, null when there were no prompt tokens. */
+function shareOf(totals: { promptTokens: number; cachedTokens: number }): number | null {
+  return totals.promptTokens > 0 ? Math.round((totals.cachedTokens / totals.promptTokens) * 10_000) / 10_000 : null;
+}
+
+/**
+ * GET /admin/low-cache/report?week=<ISO date>: how the c1_low_cache emails of one week (default
+ * this week) did, so the early warning can be judged 7 days after it first sent (Sina 15 Dec:
+ * "lets try and measure it so we can re-evaluate in a week after it goes live"). Read-only: it
+ * reads user_emails and the request log and writes nothing. Per account: the cache share of the
+ * 10 requests before the send, of the first 10 and first 20 after it, and of the week up to the
+ * send and to the week's end. `improved` is after10Share - beforeShare >= 0.10; endedBelow90 /
+ * endedBelow80 are weekEndShare under 0.90 / 0.80; noRequestsAfter is a null after10Share.
+ */
+async function adminLowCacheReport(c: Ctx, now: number): Promise<Response> {
+  const raw = c.url.searchParams.get("week");
+  const parsed = raw === null || raw === "" ? now : Date.parse(raw);
+  if (!Number.isFinite(parsed)) return apiError(400, "invalid_request", "Use ?week=<ISO date>, e.g. 2026-12-14.");
+  const week = weekStart(parsed);
+  const end = weekEnd(week);
+  const store = c.env.DIRECTORY.getByName("directory");
+  const sends = await store.lowCacheSends(String(week));
+  const accounts: Array<{
+    githubId: number;
+    sentAt: string;
+    beforeShare: number | null;
+    after10Share: number | null;
+    after20Share: number | null;
+    weekShareAtSend: number | null;
+    weekEndShare: number | null;
+    improved: boolean;
+    endedBelow90: boolean;
+    endedBelow80: boolean;
+  }> = [];
+  for (const send of sends) {
+    const stats = await store.lowCacheReportFor({ githubId: send.githubId, sentAt: send.sentAt, weekStart: week, weekEnd: end });
+    const sum = (rows: Array<{ promptTokens: number; cachedTokens: number }>) => rows.reduce((acc, row) => ({ promptTokens: acc.promptTokens + row.promptTokens, cachedTokens: acc.cachedTokens + row.cachedTokens }), { promptTokens: 0, cachedTokens: 0 });
+    const beforeShare = shareOf(sum(stats.before));
+    const after10Share = shareOf(sum(stats.after10));
+    const after20Share = shareOf(sum(stats.after20));
+    const weekShareAtSend = shareOf(stats.week);
+    const weekEndShare = shareOf(stats.weekEnd);
+    accounts.push({
+      githubId: send.githubId,
+      sentAt: new Date(send.sentAt).toISOString(),
+      beforeShare,
+      after10Share,
+      after20Share,
+      weekShareAtSend,
+      weekEndShare,
+      improved: after10Share !== null && beforeShare !== null && after10Share - beforeShare >= 0.1,
+      endedBelow90: weekEndShare !== null && weekEndShare < 0.9,
+      endedBelow80: weekEndShare !== null && weekEndShare < 0.8,
+    });
+  }
+  return json({
+    week: new Date(week).toISOString(),
+    sends: accounts.length,
+    accounts,
+    summary: {
+      sends: accounts.length,
+      improvedAtLeast10Pct: accounts.filter((account) => account.improved).length,
+      endedBelow90: accounts.filter((account) => account.endedBelow90).length,
+      endedBelow80: accounts.filter((account) => account.endedBelow80).length,
+      noRequestsAfter: accounts.filter((account) => account.after10Share === null).length,
+    },
+  });
+}
+
 /**
  * GET /admin/emails/low-cache: a dry run of C1. Sends nothing and records nothing: who would
  * get the email today (`emailCount`), who is in the control arm (`controlCount`), and every
@@ -8055,6 +8124,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // ENG-665: run the low-cache warning now (sends, same claims and cooldown as the daily run).
   if (method === "POST" && rest === "low-cache/run") return json(await scheduledLowCache(c.env, config, c.fetch, c.now(), c.emailGapMs));
   // ENG-490: how the week's c1_low_cache emails did, per account, from the request log. Read-only.
+  if (method === "GET" && rest === "low-cache/report") return adminLowCacheReport(c, now);
   if (method === "POST" && rest === "emails/broadcast") return adminBroadcast(c, config);
   if (method === "POST" && rest === "grant") {
     const body = (await readJson(c)) ?? {};
