@@ -6,22 +6,27 @@
  *
  * Plans assume 95.5% of prompt tokens are cached. A cache-light user's weekly budget runs out
  * days early and nothing tells them why; this email does, partway through the week, while they
- * can still change how they work. Who qualifies (Sina, 14 Dec; the eligibility replaces the
- * earlier flat "under 90%" rule):
+ * can still change how they work. Who qualifies (Amos measured it, Sina approved it on 15 Dec
+ * 13:04; this replaces the flat "under 90% over the week" rule):
  *
- *   - the week-to-date cache-miss cost is at least a fifth of the plan's weekly budget, where
- *     cache-miss cost (counted tokens) = promptCounted − promptTokens at the 95.5% plan mix
- *     = prompt × 0.98 × (0.955 − cacheShare). Prompt tokens only: output doesn't depend on cache.
- *     Starter has one shared budget; Free has a cap per model, so each model's miss is measured
- *     against that model's own cap.
- *   - at least 1M real tokens this week (one-off curl/API tests can't cache anyway)
+ *   - the account's LAST 20 requests of the week, in two windows of 10 (the most recent 10, and
+ *     the 10 before those), are BOTH under 80% cached (C1_MAX_CACHE_SHARE). The week-to-date
+ *     share is not the test: requests 1-10 are cold for everyone (good cachers reach about 70%
+ *     by request 5 and 85% by request 10), and good and bad weeks only separate around requests
+ *     15-20 (good 95-97%, bad 71-80% over their last 10). A 90% bar on the week also flags 35%
+ *     of good weeks; this rule emails 74% of real bad weeks and only 1.4% of good ones, catching
+ *     54% of bad weeks (Amos, 15 Dec, 368 user-weeks with 20+ requests).
+ *   - at least 30 requests this week (C1_MIN_REQUESTS): below that the last 20 are the first 20,
+ *     which are cold for everyone. There is no real-token floor: a 1M one would cut the catch
+ *     rate from 54% to 28% (Amos).
  *   - usage on 2 or more different UTC days (one bad session doesn't count)
  *   - at least 2 whole UTC days left in the week, so it runs Monday to Friday only
  *   - Free and Starter plans only: Plus and Max are in the ENG-514 no-cap test until 11 Jan
  *
  * The candidate query (directory-object.ts lowCacheCandidates) checks the rest: active, has an
  * email, not unsubscribed, not an admin or internal service account, no C1 email in 4 weeks and
- * never assigned before.
+ * never assigned before. It returns the week's totals (the email's {cache} and {x}) and the last
+ * two windows; lowCacheWindowsDue is the one place the rule above is applied.
  */
 
 import { PLAN_MIX, countedFactor, planBudget, planBudgetUsed, type PlanExtra, type PlanLimitsConfig, type PlanTier } from "./plans.js";
@@ -30,20 +35,19 @@ import { freePlanCountedLimitFor, type FreePlanSettingsConfig } from "./free-pla
 /** The account's arm: sha256("c1:" + accountId), first byte even = email, odd = control. */
 export type LowCacheVariant = "email" | "control";
 
-/** The cache-miss cost that qualifies, as a share of the plan's weekly budget (Sina, 14 Dec). */
-export const C1_MIN_CACHE_MISS_SHARE = 0.2;
-
 /**
- * ENG-665 (Sina 15 Dec 10:36, Ash 10:38): the warning fires early, on a cache share below this,
- * once the week has 1M+ real tokens on 2+ UTC days with 2+ UTC days left. The old rule (cache-miss
- * cost >= 20% of the week's budget) only fired near the end of a bad week, which is "you failed".
+ * ENG-665 (Amos 15 Dec, Sina 15 Dec 13:04): the warning fires early, when the account's last 20
+ * requests of the week are BOTH windows of 10 under this cache share. 90% would also flag 35% of
+ * good weeks; 80% flags 1.4% of them and 74% of real bad ones.
  */
-export const C1_MAX_CACHE_SHARE = 0.9;
+export const C1_MAX_CACHE_SHARE = 0.8;
 
 /** The guide the warning email and the cap copy point at (Joe's page, dl.new/caching). */
 export const CACHING_GUIDE_URL = "https://dl.new/caching";
-/** Real tokens (prompt + completion) this week that qualify: one-off API tests can't cache. */
-export const C1_MIN_REAL_TOKENS = 1_000_000;
+/** Requests this week before the rule judges at all: the first 20 are cold for everyone. */
+export const C1_MIN_REQUESTS = 30;
+/** Requests in each of the two windows the rule judges: the last 10, and the 10 before those. */
+export const C1_MIN_WINDOW_REQUESTS = 10;
 /** Usage on at least this many different UTC days: one bad session doesn't count. */
 export const C1_MIN_DAYS = 2;
 /** Whole UTC days the week must still have: nothing on the wire (Saturday, Sunday, late Friday). */
@@ -67,6 +71,12 @@ export interface LowCacheModelUsage {
   cachedTokens: number;
 }
 
+/** One window of the account's last requests: prompt tokens, and the ones served from the cache. */
+export interface LowCacheWindow {
+  promptTokens: number;
+  cachedTokens: number;
+}
+
 /** One account's week to date, from the request log. */
 export interface LowCacheUsage {
   /** Prompt tokens, cached ones included. */
@@ -76,6 +86,13 @@ export interface LowCacheUsage {
   completionTokens: number;
   /** Different UTC days in the week with at least one request. */
   days: number;
+  /** Requests this week (C1_MIN_REQUESTS). */
+  requests: number;
+  /**
+   * The account's last 20 requests of the week, oldest window first: [the 10 before the most
+   * recent 10, the most recent 10]. Fewer than 20 requests means fewer than two full windows.
+   */
+  windows: readonly LowCacheWindow[];
   /** The same prompt and cached tokens by model (Free has a weekly cap per model). */
   models?: readonly LowCacheModelUsage[];
 }
@@ -148,33 +165,36 @@ export function lowCacheStarterBudget(
 }
 
 /**
- * The plan-independent conditions: usage on 2+ UTC days, 1M+ real tokens, and a cache share
- * under C1_MAX_CACHE_SHARE (ENG-665: fire early, not at the end of the week).
+ * The plan-independent rule (Amos 15 Dec, Sina 15 Dec 13:04), the one place it is applied: the
+ * week has 30+ requests, usage on 2+ UTC days, 2+ whole UTC days left, and the account's last 20
+ * requests are two full windows of 10 that are BOTH under C1_MAX_CACHE_SHARE cached. A window
+ * with no prompt tokens has no share to judge, so it is not under the line.
  */
-export function lowCacheUsageDue(usage: LowCacheUsage, daysLeft: number): boolean {
-  if (usage.days < C1_MIN_DAYS) return false;
-  if (daysLeft < C1_MIN_DAYS_LEFT) return false;
-  if (usage.promptTokens + usage.completionTokens < C1_MIN_REAL_TOKENS) return false;
-  const share = cacheShare(usage.promptTokens, usage.cachedTokens);
-  return share !== null && share < C1_MAX_CACHE_SHARE;
+export function lowCacheWindowsDue(input: { requests: number; windows: readonly LowCacheWindow[]; days: number; daysLeft: number }): boolean {
+  if (input.requests < C1_MIN_REQUESTS) return false;
+  if (input.days < C1_MIN_DAYS) return false;
+  if (input.daysLeft < C1_MIN_DAYS_LEFT) return false;
+  if (input.windows.length < 2) return false;
+  return input.windows.slice(-2).every((window) => {
+    if (window.promptTokens <= 0) return false;
+    return window.cachedTokens / window.promptTokens < C1_MAX_CACHE_SHARE;
+  });
 }
 
 /**
- * Starter: since ENG-665 the rule is the cache share alone (a paid week below 90% cached burns the
- * shared budget faster than planned whichever model it is spent on), so it is the same plan-independent
- * test Free's model caps used to refine.
+ * Starter: the plan-independent rule, and a shared budget to measure against (a paid week whose
+ * last 20 requests are cache-light burns it faster than planned, whichever model it is spent on).
  */
-export function lowCacheDue(input: { usage: LowCacheUsage; budgetCounted: number; cachedTokenWeight: number; daysLeft: number }): boolean {
-  if (!lowCacheUsageDue(input.usage, input.daysLeft)) return false;
+export function lowCacheDue(input: { usage: LowCacheUsage; budgetCounted: number; daysLeft: number }): boolean {
+  if (!lowCacheWindowsDue({ requests: input.usage.requests, windows: input.usage.windows, days: input.usage.days, daysLeft: input.daysLeft })) return false;
   return input.budgetCounted > 0;
 }
 
 /**
- * Free: the same plan-independent rule since ENG-665 (the share, not a per-model cap fraction),
- * and only for an account with a Free model it can actually use.
+ * Free: the same rule, and only for an account with a Free model it can actually use.
  */
 export function lowCacheFreeDue(usage: LowCacheUsage, config: LowCacheBudgetConfig, daysLeft: number): boolean {
-  if (!lowCacheUsageDue(usage, daysLeft)) return false;
+  if (!lowCacheWindowsDue({ ...usage, daysLeft })) return false;
   return (usage.models ?? []).some((model) => {
     const cap = freePlanCountedLimitFor(config, model.model);
     return cap !== undefined && cap > 0;

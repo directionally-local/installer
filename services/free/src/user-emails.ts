@@ -3,8 +3,8 @@
  * easy to edit. Keep it lowercase everywhere (subjects too), and use no em or en dashes and no
  * other dashes as punctuation: a test checks this file.
  *
- * Never use the person's login or any name: every greeting is just "hey," (c1_low_cache opens
- * "hello,": it is Nicole's copy, ENG-495). The one exception is weekly_reset's invite link,
+ * Never use the person's login or any name: every greeting is just "hey,". The one exception is
+ * weekly_reset's invite link,
  * https://dl.new/r/{login}, which carries the person's invite code (their GitHub login, as the
  * referral link has it) inside the URL. Placeholders: {resets} is the day the week resets, like
  * "monday 10 nov"; weekly_reset's {tokens} is the person's own weekly allowance and {grows} the
@@ -83,6 +83,24 @@ three things worth trying first:
 - ask it to write tests for one file
 
 if anything breaks or feels off, just reply to this. it comes straight to me and i read every one.
+
+sina`;
+
+/**
+ * The low-cache tip's body, shared by free_tip (the Free plan's 80% notice, ENG-666) and
+ * c1_low_cache (the mid-week warning, ENG-495/ENG-676): one copy, so the two can never drift.
+ * {cache} is the week's cache share as a whole percent, truncated; {x} is how much faster than the
+ * 95.5% plan mix their tokens burn, to 1 decimal. Sina's final shape (15 Dec 12:4x): the guide
+ * first, their own number once, an offer to help. No name, no checklist, no "planned cache rate",
+ * no plan name or price.
+ */
+const LOW_CACHE_TIP_BODY = `hey,
+
+here's a visual guide and what we recommend: https://dl.new/caching
+
+this week {cache}% of what you sent was cached. if you need help optimizing your prompt, just reply to this email.
+
+your usage: https://dl.new/usage
 
 sina`;
 
@@ -342,18 +360,10 @@ sina`,
   // this week), in place of free_80, once per week. {cache} the week's cache share as a whole
   // percent, {x} how much faster than the 95.5% mix their tokens burn (one decimal). Sina's final
   // shape (15 Dec 12:4x): shorter, the guide link first, their own number once, an offer to help.
-  // No checklist, no plan name, no price, no upgrade pitch.
+  // No checklist, no plan name, no price, no upgrade pitch. The same body as c1_low_cache.
   free_tip: {
     subject: "your tokens are going {x}x faster than they should",
-    body: `hey,
-
-here's a visual guide and what we recommend: https://dl.new/caching
-
-this week {cache}% of what you sent was cached. if you need help optimizing your prompt, just reply to this email.
-
-your usage: https://dl.new/usage
-
-sina`,
+    body: LOW_CACHE_TIP_BODY,
   },
 
   // 3j. The Free plan's week used up (once per week, at the first refused request): {message} is the
@@ -487,25 +497,13 @@ sina`,
 
   // 3m. The low-cache warning, partway through the week (app.ts scheduledLowCache, ENG-495/ENG-665).
   // {cache} is the person's cache share as a whole percent, truncated; {x} is how much faster than
-  // the 95.5% plan mix their tokens burn, to 1 decimal. Points at the guide, no plan mention and no
-  // token gift, so the same text works on Free and any paid plan. The 2 lines are Joe's checklist
-  // from dl.new/caching (dlnew-website#395), as he puts them there.
+  // the 95.5% plan mix their tokens burn, to 1 decimal. ENG-676: Sina's approved copy, the same
+  // body as free_tip (LOW_CACHE_TIP_BODY): the guide first, their own number once, an offer to
+  // help. No name, no checklist, no "planned cache rate", no plan name or price, so the same text
+  // works on Free and any paid plan.
   c1_low_cache: {
     subject: "your tokens are going {x}x faster than they should",
-    body: `hello,
-hope you're well.
-
-this week {cache}% of what you sent was cached (across dl about 96% of tokens sent are cached), so your tokens go about {x}x faster than the planned cache rate.
-
-Joe's checklist:
-- Keep one long session per task, and /compact instead of starting a new chat.
-- Stay on one agent and one model until the task is done.
-
-how to fix it, with worked examples: https://dl.new/caching
-
-your usage: https://dl.new/usage
-
-sina`,
+    body: LOW_CACHE_TIP_BODY,
   },
 
   // 5b. dl.new: every Monday, to paying accounts only, once free tokens have ended (freeEndsAt)

@@ -58,6 +58,10 @@ export const FUNNEL_EVENTS = [
   // (once, ever) and the email arm's send. Branch events, not path steps.
   "c1_assigned",
   "c1_sent",
+  // ENG-676: one row per account the low-cache rule evaluated, with the week's request count and
+  // the two windows' cache shares (props.index, w1, w2) and whether the email went (props.sent).
+  // A branch event, not a path step.
+  "low_cache_check",
   // Experiment R1's branch events (ENG-478): their own counts are what's read.
   "r1_assigned",
   "r1_shown",
@@ -77,7 +81,7 @@ export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
  * checkout steps' (ENG-658): the browser's own user-agent string, whether the page had a dl.new
  * session, and Stripe's opaque Checkout session id.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "status", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct", "ua", "signedIn", "session"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "status", "amountCents", "promo", "limit", "path", "utm_source", "utm_campaign", "referrer", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct", "index", "w1", "w2", "sent", "ua", "signedIn", "session"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 
@@ -114,10 +118,12 @@ export interface FunnelEventInput {
 
 function propsJson(props: FunnelProps | undefined): string | null {
   if (!props) return null;
-  const kept: Record<string, string | number | boolean> = {};
+  // null is kept: low_cache_check's w1/w2 are null when a window has no prompt tokens, and that
+  // absence is the fact being recorded.
+  const kept: Record<string, string | number | boolean | null> = {};
   for (const key of FUNNEL_PROP_KEYS) {
     const value = props[key];
-    if (value !== undefined && value !== null) kept[key] = value;
+    if (value !== undefined) kept[key] = value;
   }
   if (Object.keys(kept).length === 0) return null;
   const json = JSON.stringify(kept);

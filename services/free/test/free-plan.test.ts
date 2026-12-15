@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL, type Service } from "./harness.js";
 import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
@@ -683,6 +684,32 @@ describe("the Free plan: switched on", () => {
     assert.ok([200, 402].includes((await chat(service, key)).status));
     await service.settle();
     assert.equal(emailsTo(service, "cold@example.com").filter((m) => m.subject === subject).length, 1);
+  });
+
+  it("skips free_tip when c1_low_cache is pending or went out in the last 4 weeks (ENG-676)", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    // Nothing cached: the week's share is 0%, under the 90% tip bar, and the second 286-counted
+    // request crosses 80% of the 321-counted week.
+    service.setLuminal(() => completion(luminalUsage(276, 10, 0)));
+    const { body, key } = await freeAccount(service, { id: 8032, login: "warned", email: "warned@example.com" });
+    const accountId = parseAccountId(body.account.accountId)!;
+    // The mid-week warning already went to this account: the same copy, so the 80% notice stays quiet.
+    const db = (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } } }).state.db;
+    db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, 'c1_low_cache', ?, 'sent', 1, ?, ?, ?)").run(accountId, "week", Math.floor(NOW / 86_400_000), NOW - 86_400_000, NOW - 86_400_000);
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const second = await chat(service, key);
+    assert.equal(second.status, 200, await second.clone().text());
+    // No tip line and no plan line: the notice is skipped quietly, not claimed.
+    const lines = (await content(second)).split("\n");
+    assert.equal(lines.some((text) => text.startsWith("[dl.new] Tip:")), false, lines.join("\n"));
+    assert.equal(lines.some((text) => text.startsWith("[dl.new] Free plan:")), false, lines.join("\n"));
+    await service.settle();
+    const emails = emailsTo(service, "warned@example.com");
+    const subjects = emails.map((m) => m.subject);
+    assert.equal(emails.filter((m) => m.subject === "your tokens are going 15.6x faster than they should").length, 0, JSON.stringify(subjects));
+    assert.equal(emails.filter((m) => m.subject === "your free week is 80% used").length, 0, JSON.stringify(subjects));
   });
 
   it("refuses new Free requests once Free accounts together reach the weekly dollar cap, and /web/plans says so", async () => {
