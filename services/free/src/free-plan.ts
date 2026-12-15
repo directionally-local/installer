@@ -496,7 +496,13 @@ export function freePlanView(input: {
             ? `The Free week is ${exact(realLimit)} real tokens at 95.5% caching, and at ${cacheShareText(own.cachedShare)} cached it is used up near ${approxRealTokens(realCeiling)} real tokens. Starter $${PLANS.starter.priceUsd} is about ${times}x that. Resets Mon 00:00 UTC. ${FREE_PLAN_PRICING_URL}`
             : `Week resets Mon 00:00 UTC. Starter is $${PLANS.starter.priceUsd} a month for ${exact(config["planTokens.starter.deepseek"])} real tokens a week: ${FREE_PLAN_PRICING_URL}`
           : `Free plan: ${realTokensText(own.realUsed)} of ~${approxRealTokens(realCeiling)} real tokens this week${cachedNote}. Resets Mon 00:00 UTC.${state === "warning" ? ` ${starterAtShare(config, own.cachedShare)}` : ""}`,
-    upgrade: { url: FREE_PLAN_URL, line: starterLine(config) },
+    // ENG-490: Starter's 62M/week is the plan mix; at the user's own caching it buys something else
+    // (9.4M at 59.5%), so quote it at their share, on the same measured ratio as the 402 text. With
+    // no meter row there is no share to quote, and the plan's own line is the only true one.
+    upgrade: {
+      url: FREE_PLAN_URL,
+      line: own.cachedShare === null ? starterLine(config) : starterAtShare(config, own.cachedShare, { counted: input.counted, realUsed: own.realUsed }),
+    },
   };
 }
 

@@ -4086,6 +4086,10 @@ async function me(c: Ctx): Promise<Response> {
  * `leftAtMix` too, the same rule as plan-limits.ts stillAvailableLine (ENG-478).
  * A paid plan with no DeepSeek limit (ENG-514/U1's no-weekly-cap state) gets `{uncapped: true}`
  * instead of a week: there is no finite number to report.
+ * On the Free plan the three week fields are the same plan-mix figures, and the user's own week is
+ * added beside them: `realUsed` (prompt with cached, plus output), `cachingShare` (0..1, or null
+ * with no meter row) and `realCeiling` (the real-token cap their own counted-per-real reaches). An
+ * existing client that only reads the week fields is unaffected (ENG-490).
  */
 async function planWeek(c: Ctx, githubId: number) {
   const [{ config }, bars, packs] = await Promise.all([runtime(c), planAccountFor(c, githubId), account(c, githubId).packsActive(c.now())]);
@@ -4140,10 +4144,22 @@ async function planWeek(c: Ctx, githubId: number) {
   // path (`onFree` below), so the line shows exactly when requests would be served.
   if (bars.state.tier === "none" && bars.state.freePlan && freePlanOn(config)) {
     const free = freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, meters: bars.meters, now: c.now() });
-    // ENG-490: report the week in the user's own real tokens against the real-token cap it reaches,
-    // so the line and the /usage bar show one unit.
-    const ceiling = Math.round(free.realCeiling);
-    return { tokensPerWeek: ceiling, usedAtMix: free.realUsed, leftAtMix: Math.max(0, ceiling - free.realUsed), label: PLAN_MIX_LABEL, resetsAt: free.resetsAt, packLeftAtMix, kimiLeftAtMix: null };
+    // `tokensPerWeek` / `usedAtMix` / `leftAtMix` stay the plan-mix week an installed dl already
+    // prints (real tokens at 95.5% caching, clamped to the cap), so its line keeps its own frame and
+    // never reads "1.7M of 1.5M". The user's own numbers are additive (ENG-490): `realUsed`, their
+    // `cachingShare`, and the `realCeiling` their own counted-per-real reaches.
+    return {
+      tokensPerWeek: free.tokensPerWeek,
+      usedAtMix: free.usedAtMix,
+      leftAtMix: free.leftAtMix,
+      realUsed: free.realUsed,
+      cachingShare: free.cachingShare,
+      realCeiling: Math.round(free.realCeiling),
+      label: PLAN_MIX_LABEL,
+      resetsAt: free.resetsAt,
+      packLeftAtMix,
+      kimiLeftAtMix: null,
+    };
   }
   // A paid plan with no DeepSeek limit: the no-weekly-cap state ENG-514 (U1) would create. There
   // is no finite number to report, so the client is told that rather than shown nothing.

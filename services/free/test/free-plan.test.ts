@@ -193,6 +193,12 @@ describe("the Free plan: settings, math and copy", () => {
       low.line,
       "The Free week is 10M real tokens at 95.5% caching, and at 59.5% cached it is used up near 1.5M real tokens. Starter $7 is about 6x that. Resets Mon 00:00 UTC. https://dl.new/pricing",
     );
+    // ENG-490: the /usage upgrade line quotes Starter at their share too, so 1.77M used is not paired
+    // with the plan-mix 62M.
+    assert.deepEqual(low.upgrade, {
+      url: "https://dl.new",
+      line: "Starter $7/mo gives ~9.4M real tokens/week at your 59.5% caching: https://dl.new/pricing",
+    });
     // A high-cache week: the short line, and still no plan-mix "10M of 10M".
     const highMeters = { models: [{ model: MODEL, counted: 641_000, prompt: 9_900_000, cached: 9_700_000, output: 50_000, requests: 40, failovers: 0, costUsd: 0, trialCounted: 0 }] };
     const high = freePlanView({ on: true, counted: 641_000, config, meters: highMeters, now: NOW });
@@ -200,10 +206,13 @@ describe("the Free plan: settings, math and copy", () => {
     assert.ok((high.cachingShare ?? 0) > 0.9);
     assert.ok(!high.line.includes("10M of"), high.line);
     assert.ok(high.line.startsWith("Week resets Mon 00:00 UTC. Starter is $7 a month for 62M real tokens a week: https://dl.new/pricing"), high.line);
-    // No meter row: the own-usage fields read 0 / null (the bar leaves the cache share out).
+    assert.match(high.upgrade.line, /^Starter \$7\/mo gives ~\d+M real tokens\/week at your 9\d(\.\d)?% caching: https:\/\/dl\.new\/pricing$/, high.upgrade.line);
+    // No meter row: the own-usage fields read 0 / null (the bar leaves the cache share out) and the
+    // upgrade line keeps the plan's own figure, the only true one with no share to quote.
     const empty = freePlanView({ on: true, counted: 1000, config, now: NOW });
     assert.equal(empty.realUsed, 0);
     assert.equal(empty.cachingShare, null);
+    assert.deepEqual(empty.upgrade, { url: "https://dl.new", line: STARTER });
   });
 
   it("checks the GitHub account's age and the global cap", () => {
@@ -307,7 +316,9 @@ describe("the Free plan: switched on", () => {
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.countedUsed, 286);
     assert.equal(usage.freePlan.label, "(95.5% caching applied)");
-    assert.deepEqual(usage.freePlan.upgrade, { url: "https://dl.new", line: STARTER });
+    // Starter at this person's own 95% caching, not the plan mix (ENG-490): 56M, the same figure the
+    // 402's upgrade line quotes for the same share.
+    assert.deepEqual(usage.freePlan.upgrade, { url: "https://dl.new", line: "Starter $7/mo gives ~56M real tokens/week at your 95% caching: https://dl.new/pricing" });
     // Only DeepSeek served: Kimi's and GPT-6's meters stay at 0.
     assert.deepEqual(usage.models.map((m: any) => m.model), ["deepseek/deepseek-v4.1-flash-1017"]);
   });
@@ -346,12 +357,28 @@ describe("the Free plan: switched on", () => {
     assert.equal(got.email, "fromcli@example.com");
     assert.equal((await chat(service, got.key)).status, 200);
     await service.settle();
-    // dl's first-tokens line: the Free plan's week in the user's own real tokens against the cap
-    // their own counted-per-real reaches (ENG-490), only when asked for.
+    // dl's first-tokens line: the Free plan's week in the plan-mix frame an installed dl already
+    // prints, with the user's own numbers added beside it (ENG-490), only when asked for.
     const plain = (await (await service.request("GET", "/v1/me", { token: got.key })).json()) as any;
     assert.equal("week" in plain, false);
     const me = (await (await service.request("GET", "/v1/me?week=1", { token: got.key })).json()) as any;
-    assert.deepEqual(me.week, { tokensPerWeek: 8_987_448, usedAtMix: 4010, leftAtMix: 8_983_438, label: "95.5% caching applied", resetsAt: "2026-11-30T00:00:00.000Z", packLeftAtMix: 0, kimiLeftAtMix: null });
+    assert.deepEqual(me.week, {
+      tokensPerWeek: 10_000_000,
+      usedAtMix: 4462,
+      leftAtMix: 9_995_538,
+      realUsed: 4010,
+      cachingShare: 0.95,
+      realCeiling: 8_987_448,
+      label: "95.5% caching applied",
+      resetsAt: "2026-11-30T00:00:00.000Z",
+      packLeftAtMix: 0,
+      kimiLeftAtMix: null,
+    });
+    // The installed dl prints "usedAtMix of tokensPerWeek", so those two must stay in one frame:
+    // the plan-mix used never runs past the cap (ENG-490 regression: 1.7M of 1.5M).
+    assert.ok(me.week.usedAtMix <= me.week.tokensPerWeek, JSON.stringify(me.week));
+    assert.ok(me.week.realUsed <= me.week.realCeiling, JSON.stringify(me.week));
+    assert.equal(me.week.leftAtMix, me.week.tokensPerWeek - me.week.usedAtMix);
   });
 
   it("signs an existing account in as usual, and keeps Google and email sign-ins on pick a plan", async () => {
