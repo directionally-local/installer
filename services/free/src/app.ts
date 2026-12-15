@@ -6001,7 +6001,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!paidPlan || !planState || failed.meter.kind !== "tokens") return undefined;
     const view = meterFor(paidPlan, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config, planState.extra);
     if (!view) return undefined;
-    const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra);
+    const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra, { share: planState.cacheShare ?? null, realUsed: planState.costTokensUsed });
     await countLimitHit(`plan_limit:${failed.meter.model}`);
     return planRefusalResponse(refusal, quota);
   };
@@ -6058,7 +6058,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quotaHeaders(reservation.allowance));
       }
       const view = meterFor(paidPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config, planState.extra);
-      const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra) : undefined;
+      const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra, { share: planState.cacheShare ?? null, realUsed: planState.costTokensUsed }) : undefined;
       if (refusal) return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
     }
   }

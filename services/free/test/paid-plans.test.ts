@@ -193,6 +193,37 @@ describe("paid plans: the numbers", () => {
     assert.ok(message.length < 520, `${message.length}: ${message}`);
   });
 
+  it("ENG-490: a below-mix cache week gets its own numbers, never a bigger plan's figure", () => {
+    const cfg = config();
+    const plus = { plan: "plus" as const, fallback: false, deepseekAvailable: true, config: cfg, now: NOW };
+    const cap = countedLimit(300_000_000, cfg.cachedTokenWeight);
+    // Sina's rule (15 Dec): a 59.5%-cached week that spent Plus's week reads its own real tokens and
+    // cache share, then what the week is worth at that rate. No "Upgrade to Max for 1B/week".
+    const low = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap }, week: { share: 0.595, realUsed: 46_000_000 } });
+    assert.equal(low.kind, "refuse");
+    const lowMessage = low.kind === "refuse" ? low.message : "";
+    assert.ok(lowMessage.startsWith("You've used your 300M week: 46M real tokens, 59.5% cached. At this cache rate 300M is about 46M of real work. Resets Mon 00:00 UTC (in 4d 12h)."), lowMessage);
+    assert.doesNotMatch(lowMessage, /Upgrade to Max|\b1B\b|Weekly budget used/, lowMessage);
+    assert.doesNotMatch(lowMessage, /450M|90M/, lowMessage);
+    // The Fast line's single model is its whole week, and gets the same sentence.
+    const fastCap = countedLimit(40_000_000, cfg.cachedTokenWeight);
+    const fast = decide({ plan: "fast20", requested: MODEL, counted: { [MODEL]: fastCap }, fallback: false, deepseekAvailable: true, config: cfg, now: NOW, week: { share: 0.595, realUsed: 6_150_000 } });
+    assert.equal(
+      fast.kind === "refuse" ? fast.message : "",
+      "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). You've used your 40M week: 6.15M real tokens, 59.5% cached. At this cache rate 40M is about 6.15M of real work.",
+    );
+    // At or above the 95.5% mix the plan's own figure is true, so the copy is unchanged.
+    const atMix = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap }, week: { share: 0.96, realUsed: 290_000_000 } });
+    assert.match(atMix.kind === "refuse" ? atMix.message : "", /^Weekly budget used: 100%/);
+    assert.match(atMix.kind === "refuse" ? atMix.message : "", /Upgrade to Max for 1B DeepSeek a week/);
+    // No week's numbers (an older caller): the line stays as it was.
+    const noWeek = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap } });
+    assert.match(noWeek.kind === "refuse" ? noWeek.message : "", /^Weekly budget used: 100%/);
+    // Kimi's allowance is its own (ENG-310): no cache explanation on it, even on a low-cache week.
+    const kimi = decide({ ...plus, requested: KIMI, counted: { [KIMI]: 96_150 }, week: { share: 0.595, realUsed: 46_000_000 } });
+    assert.doesNotMatch(kimi.kind === "refuse" ? kimi.message : "", /At this cache rate/, kimi.kind === "refuse" ? kimi.message : "");
+  });
+
   it("ENG-369: a cap-hit refusal names the model that hit its cap and what is still served", () => {
     const cfg = config();
     const max = { plan: "max" as const, fallback: false, deepseekAvailable: true, config: cfg, now: NOW };
@@ -287,8 +318,9 @@ describe("paid plans: through the API", () => {
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
-    // Starter has no Kimi, so the rates name only its three models (the old message listed all four).
-    assert.equal(error.message, "Weekly budget used: 100%. 62M DeepSeek, or 100M Hy4, or 20M GLM a week. DeepSeek, Hy4 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for 300M DeepSeek a week: dl.new/upgrade");
+    // ENG-490 (Sina, 15 Dec): this week cached at 47.5%, below the 95.5% mix, so the refusal is the
+    // user's own numbers and the cache explanation, never Starter's 62M or Plus's 300M.
+    assert.equal(error.message, "You've used your 62M week: 8M real tokens, 47.5% cached. At this cache rate 62M is about 7.44M of real work. Resets Mon 00:00 UTC (in 4d 12h).");
     assert.equal(error.upgradeUrl, "https://dl.new/upgrade");
     // Monday 00:00 UTC: a new week.
     service.clock.now = Date.UTC(2026, 10, 9);
