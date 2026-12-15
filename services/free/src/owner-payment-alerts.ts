@@ -10,6 +10,7 @@ import { checkoutPromo, idOf, invoiceAmount, invoiceChargedPrices, invoiceSubscr
  *
  *   checkout.session.completed, card trial       → "dl.new: card trial started (Starter)"
  *   checkout.session.completed, paid             → "dl.new: new Plus subscription ($10 first month)"
+ *     (checkout.session.async_payment_succeeded, a delayed payment settling, is the same email)
  *   invoice.paid, money taken, not the first     → "dl.new: payment ($20, Plus renewal)"
  *     (the first invoice of a paid Checkout is the Checkout's email)
  *   customer.subscription.updated, price change  → "dl.new: upgraded (Plus to Max)" / "downgraded"
@@ -41,7 +42,9 @@ export function ownerPaymentAlert(event: StripeEvent, prices: Partial<Record<Pla
   const who = [`Customer: ${clean(facts.email) ?? "unknown"}`, `Account: ${accountLabel(facts.account)}`];
 
   switch (event.type) {
-    case "checkout.session.completed": {
+    case "checkout.session.completed":
+    // A delayed payment method (Pay by Bank, Pix, some SEPA) settles later: the same email.
+    case "checkout.session.async_payment_succeeded": {
       if (object.metadata?.product !== "plan" || !isPlanId(object.metadata?.plan)) return undefined;
       const plan: PlanId = object.metadata.plan;
       const name = shortName(plan);

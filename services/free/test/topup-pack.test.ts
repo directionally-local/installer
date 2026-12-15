@@ -330,6 +330,19 @@ describe("the DeepSeek top-up pack: the webhook's grant", () => {
     assert.equal(await service.account(100).packsGrantedSince(weekStart(service.clock.now)), 1, "this week's count is the new pack");
   });
 
+  it("grants a pack that pays asynchronously, once per event id (ENG-633)", async () => {
+    const { service } = await world();
+    await subscribe(service, "starter");
+    const first = await signed(service, "checkout.session.async_payment_succeeded", session("cs_pack_async"), "evt_pack_async");
+    assert.equal(((await first.json()) as { outcome: string }).outcome, "topup_pack_granted");
+    assert.equal((await activePacks(service)).length, 1);
+    // A retried delivery under the same event id grants nothing more.
+    const retry = await signed(service, "checkout.session.async_payment_succeeded", session("cs_pack_async"), "evt_pack_async");
+    assert.equal(retry.status, 200);
+    assert.equal(((await retry.json()) as { duplicate?: boolean }).duplicate, true);
+    assert.equal((await activePacks(service)).length, 1);
+  });
+
   it("grants nothing for an unpaid session", async () => {
     const { service } = await world();
     await subscribe(service, "starter");

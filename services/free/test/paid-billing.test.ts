@@ -135,6 +135,28 @@ describe("plan webhooks", () => {
     assert.equal((await service.request("GET", "/admin/paid/checkouts", { token: (await service.signIn({ id: 77, login: "someone" })).access_token })).status, 401, "ENG-410: a device-flow token is never an admin one");
   });
 
+  it("grants a delayed payment method's plan when checkout.session.async_payment_succeeded settles it (ENG-633)", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe, "plus", "delayed@example.com");
+    // A delayed method (Pay by Bank, Pix, some SEPA): the Checkout completes with the money unpaid.
+    session.status = "complete";
+    session.payment_status = "unpaid";
+    const unpaid = stripe.sessionObject(session, false);
+    assert.equal((await webhook(service, "checkout.session.completed", unpaid, "evt_async_1")).body.outcome, "plan_unpaid");
+    assert.equal(service.calls.userEmail.filter((message) => message.subject === "Finish setting up dl.new").length, 0, "no claim email before the money arrives");
+    // The payment settles: the same Checkout, now paid, arrives as the async event.
+    const settled = stripe.sessionObject({ ...session, payment_status: "paid" }, false);
+    assert.equal((await webhook(service, "checkout.session.async_payment_succeeded", settled, "evt_async_2")).body.outcome, "plan_unclaimed");
+    const claimEmails = service.calls.userEmail.filter((message) => message.subject === "Finish setting up dl.new");
+    assert.equal(claimEmails.length, 1);
+    assert.equal(claimEmails[0]!.to, "delayed@example.com");
+    // The payment is kept for the claim, like a paid Checkout's (the admin list is the browser session's, ENG-410).
+    const unclaimed = (await (await service.request("GET", "/admin/paid/checkouts", { headers: { cookie: await adminCookie(service) } })).json()) as { checkouts: Array<Record<string, unknown>> };
+    assert.equal(unclaimed.checkouts.length, 1);
+    assert.equal(unclaimed.checkouts[0]!.sessionId, session.id);
+    assert.equal(unclaimed.checkouts[0]!.claimedBy, null);
+  });
+
   it("follows the subscription: plan changes, a failed renewal keeps the plan, cancellation ends it", async () => {
     const { service, stripe } = await world();
     const { session, account, token } = await paidAccount(service, stripe);

@@ -4382,7 +4382,8 @@ async function billingPortal(c: Ctx): Promise<Response> {
 
 /**
  * POST /v1/billing/webhook: Stripe's events, verified with STRIPE_WEBHOOK_SECRET and handled
- * once per event id. Handled: checkout.session.completed, invoice.paid,
+ * once per event id. Handled: checkout.session.completed,
+ * checkout.session.async_payment_succeeded (a delayed payment method settling), invoice.paid,
  * invoice.payment_failed, customer.subscription.updated and customer.subscription.deleted;
  * anything else is acknowledged and ignored.
  */
@@ -4431,7 +4432,10 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
   };
 
   switch (event.type) {
-    case "checkout.session.completed": {
+    case "checkout.session.completed":
+    // A delayed payment method (Pay by Bank, Pix, some SEPA) completes the Checkout unpaid and
+    // settles later: the same grant, and the payment_status guards below keep the unpaid one out.
+    case "checkout.session.async_payment_succeeded": {
       const githubId = githubIdFrom(object.client_reference_id, object.metadata?.github_id);
       if (githubId === undefined) return "ignored";
       if (customerId) {
