@@ -2452,7 +2452,9 @@ async function adminRefund(c: Ctx): Promise<Response> {
 function isPlanEvent(c: Ctx, event: StripeEvent): boolean {
   const object = event.data.object;
   const prices = Object.values(c.config.stripe.prices ?? {});
-  if (event.type === "checkout.session.completed") return object.metadata?.product === "plan";
+  // A delayed payment method (Pay by Bank, Pix, some SEPA) completes the Checkout unpaid and
+  // settles later as checkout.session.async_payment_succeeded: both are the same plan purchase.
+  if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") return object.metadata?.product === "plan";
   if (event.type === "invoice.paid" || event.type === "invoice.payment_failed") {
     return invoiceSubscription(object).metadata.product === "plan" || invoicePrices(object).some((price) => prices.includes(price));
   }
@@ -2543,6 +2545,11 @@ async function sendCancelEmail(c: Ctx, owner: number, subscription: Record<strin
  * A plan event's handling, or undefined for any other event (app.ts handles those as before).
  * The account is found from the customer, which a claim maps; before the claim there is none, and
  * the claim reads the subscription from Stripe itself.
+ *
+ * checkout.session.completed and checkout.session.async_payment_succeeded share one block: a
+ * delayed payment method (Pay by Bank, Pix, some SEPA) completes the Checkout with
+ * payment_status "unpaid" and settles later, so the completed event is a no-op ("plan_unpaid")
+ * and the async event grants. The payment_status guard below is what keeps that safe.
  */
 export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string | undefined> {
   if (!isPlanEvent(c, event)) return undefined;
@@ -2552,7 +2559,8 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
   const owner = customerId ? await dir.customerOwner(customerId) : undefined;
   const prices = c.config.stripe.prices ?? {};
   switch (event.type) {
-    case "checkout.session.completed": {
+    case "checkout.session.completed":
+    case "checkout.session.async_payment_succeeded": {
       const trialCheckout = isTrialCheckout(object);
       if (object.payment_status !== "paid" && !trialCheckout) return "plan_unpaid";
       const plan: PlanId | undefined = isPlanId(object.metadata?.plan) ? object.metadata.plan : undefined;

@@ -46,7 +46,9 @@ export function growthPayment(event: StripeEvent, prices: Partial<Record<PlanId,
       const kind = object.billing_reason === "subscription_create" ? "new" : object.billing_reason === "subscription_cycle" ? "renewal" : "change";
       return { kind, plan, chargedCents, listCents: PLANS[plan].priceUsd * 100, currency };
     }
-    case "checkout.session.completed": {
+    case "checkout.session.completed":
+    // A delayed payment method (Pay by Bank, Pix, some SEPA) settles later: the same post.
+    case "checkout.session.async_payment_succeeded": {
       // Plan Checkouts do NOT post here: their first invoice.paid already posts the "new"
       // message, and two posts for one purchase is the bug we must avoid. Only top-ups and the
       // DeepSeek top-up pack here; the pack keeps the "topup" kind so the text path is shared.
