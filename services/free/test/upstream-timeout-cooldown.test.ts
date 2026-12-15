@@ -1,0 +1,153 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { DatabaseSync } from "node:sqlite";
+import { ADMIN_ID, createService, luminalUsage, MODEL, servedRecently, type Service } from "./harness.js";
+
+/**
+ * ENG-662: a first-byte timeout is remembered per (provider, model), so the next request for that
+ * model starts on a backup instead of paying the same wait again. A 429 already cools the upstream
+ * down (ENG-618); a timeout is weaker evidence (a cold, very long prompt looks the same as a
+ * stall), so its window is shorter.
+ */
+
+const KIMI = "moonshotai/kimi-k3.1-pro";
+const KEY = "or_test_secret";
+/** Open Relay first for DeepSeek, on for DeepSeek and Kimi, and quick to time out. */
+const FIRST = {
+  OPENRELAY_API_KEY: KEY,
+  OPENRELAY_STATUS: "on",
+  OPENRELAY_MODELS: `${MODEL},${KIMI}`,
+  OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100",
+  OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "0.05",
+};
+
+let ips = 0;
+const ip = () => `10.41.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
+
+async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string }> {
+  const service = await createService({ OPEN_ADMISSION: "true", LUMINAL_API_KEY: "lum_test_secret", ...FIRST, ...vars });
+  const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+  // ENG-385: a share above 10 routes as written only once the upstream has served in the last 24h.
+  servedRecently(service, "openrelay");
+  return { service, token };
+}
+
+const chat = (service: Service, token: string, model: string = MODEL) =>
+  service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model, messages: [{ role: "user", content: "hello" }] } });
+
+/** A completion as Luminal answers it. */
+const answered = () =>
+  Response.json({ id: "x", object: "chat.completion", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "hi" } }], usage: luminalUsage(100, 10) });
+
+/** A fetcher that never sends a first byte. */
+const stalled = () => new Promise<Response>(() => undefined);
+
+function db(service: Service): DatabaseSync {
+  service.directory();
+  return (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
+}
+
+function rows(service: Service): Array<{ model: string; upstream: string; status: string }> {
+  return db(service).prepare("SELECT model, upstream, status FROM requests ORDER BY id").all() as Array<{ model: string; upstream: string; status: string }>;
+}
+
+/** The cooldown rows the Directory holds: "provider" or "provider:model". */
+function cooldowns(service: Service): string[] {
+  return (db(service).prepare("SELECT key FROM settings WHERE key LIKE 'cooldown:%' ORDER BY key").all() as Array<{ key: string }>).map((row) => row.key.replace("cooldown:", ""));
+}
+
+describe("ENG-662: a first-byte timeout cools the upstream for that model", () => {
+  it("skips Open Relay for DeepSeek after it stalls, so the next request starts on Luminal", async () => {
+    const { service, token } = await member();
+    service.setOpenRelay(stalled);
+    service.setLuminal(answered);
+
+    const first = await chat(service, token);
+    assert.equal(first.status, 200);
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.luminal.length, 1);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"], ["luminal", "ok"]]);
+    assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`]);
+
+    const second = await chat(service, token);
+    assert.equal(second.status, 200);
+    assert.equal(service.calls.openrelay.length, 1, "Open Relay is not tried while cooled");
+    assert.equal(service.calls.luminal.length, 2);
+    assert.deepEqual(rows(service).slice(2).map((row) => [row.upstream, row.status]), [["luminal", "ok"]]);
+  });
+
+  it("leaves Open Relay serving the other models", async () => {
+    const { service, token } = await member();
+    service.setOpenRelay((body) => (body.model === "openrelay/deepseek-v4.1-flash" ? stalled() : answered()));
+    service.setLuminal(answered);
+
+    assert.equal((await chat(service, token, MODEL)).status, 200);
+    assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`], "no provider-wide wait");
+
+    // Kimi is a dl Pro perk: an admin reaches it without a plan (openrelay-first.test.ts).
+    const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    const kimi = await chat(service, admin, KIMI);
+    assert.equal(kimi.status, 200);
+    assert.equal(service.calls.openrelay.length, 2, "Kimi still tries Open Relay first");
+    assert.equal(service.calls.openrelay[1]!.body.model, "openrelay/kimi-k3.1-pro");
+    assert.deepEqual({ ...rows(service).at(-1) }, { model: KIMI, upstream: "openrelay", status: "ok" });
+    assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`], "never a bare openrelay");
+  });
+
+  it("tries Open Relay first again once the window ends", async () => {
+    const { service, token } = await member();
+    let stall = true;
+    service.setOpenRelay(() => (stall ? stalled() : answered()));
+    service.setLuminal(answered);
+
+    assert.equal((await chat(service, token)).status, 200);
+    assert.equal((await chat(service, token)).status, 200);
+    assert.equal(service.calls.openrelay.length, 1, "still cooled");
+
+    stall = false;
+    service.clock.now += 31_000;
+    assert.equal((await chat(service, token)).status, 200);
+    assert.equal(service.calls.openrelay.length, 2, "the wait is over: Open Relay is tried first again");
+    assert.deepEqual({ ...rows(service).at(-1) }, { model: MODEL, upstream: "openrelay", status: "ok" });
+  });
+
+  it("still serves from a cooled upstream when it is the model's only one", async () => {
+    // No Luminal key and no OpenRouter key: Open Relay is DeepSeek's only upstream.
+    const { service, token } = await member({ LUMINAL_API_KEY: "", OPENROUTER_API_KEY: "" });
+    let stall = true;
+    service.setOpenRelay(() => (stall ? stalled() : answered()));
+
+    assert.equal((await chat(service, token)).status, 503);
+    assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`]);
+
+    stall = false;
+    const served = await chat(service, token);
+    assert.equal(served.status, 200, "a cooled upstream with no other is still tried, never refused");
+    assert.equal(service.calls.openrelay.length, 2);
+  });
+
+  it("a failed cooldown write never fails the request", async () => {
+    const { service, token } = await member();
+    const directory = service.directory();
+    directory.coolDownProvider = async () => {
+      throw new Error("storage down");
+    };
+    service.setOpenRelay(stalled);
+    service.setLuminal(answered);
+    const response = await chat(service, token);
+    assert.equal(response.status, 200);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"], ["luminal", "ok"]]);
+  });
+
+  it("answers 503 upstream_timeout when the only upstream stalls", async () => {
+    const { service, token } = await member({ LUMINAL_API_KEY: "", OPENROUTER_API_KEY: "" });
+    service.setOpenRelay(stalled);
+    const started = Date.now();
+    const response = await chat(service, token);
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as any;
+    assert.equal(body.error.code, "upstream_timeout");
+    assert.ok(Date.now() - started < 5_000, "gave up at the first-byte timeout, not a hang");
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"]]);
+  });
+});
