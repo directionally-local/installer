@@ -433,6 +433,10 @@ Device-code style; the CLI never sees a password or pastes a key.
   this week and the four before it: older weeks answer 400 `week_unavailable`; `?week=` must be
   a Monday (400 `invalid_week`). The request log feeds only `/web/usage/live`. `days[]` has no
   request count (the meters count requests per model and per tool, not per day).
+- ENG-689: `totals`, `days` and `tools` (and the display usage fields on `models[]`) also include
+  requests paid from a bonus grant or top-up pack, recorded in separate display-only meters
+  (`topup_usage*`). `countedUsed`/`models[].limit`, the Free plan bar and all caps read only the
+  plan meter.
 
 ### GET /web/usage/live?after=<id> (web token): the connect page's live box
 

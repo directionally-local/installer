@@ -116,13 +116,20 @@ export function planUsageView(input: {
   const plan: PlanTier = state.tier;
   const limits = plan === "none" ? [] : planLimits(plan, config, state.extra);
   const rowOf = (model: string) => meters.models.find((row) => row.model === model);
+  // ENG-689: grants and top-up packs pay requests the plan meter never sees; their separate
+  // display-only meters are merged into the totals, days, tools and model usage below, never
+  // into countedUsed or any limit (the bars and cap math stay plan-only).
+  const topup = meters.topup ?? { models: [], days: [], tools: [] };
+  const topupRowOf = (model: string) => topup.models.find((row) => row.model === model);
   const modelView = (model: string, name: string, limit?: { realTokens: number; countedTokens: number }) => {
     const row = rowOf(model);
+    const topupRow = topupRowOf(model);
     // The plan's bar leaves out what a free trial used this week (trials.ts): it never counts against the plan.
     const counted = Math.max(0, (row?.counted ?? 0) - (limit ? (row?.trialCounted ?? 0) : 0));
-    const cached = row?.cached ?? 0;
-    const prompt = row?.prompt ?? 0;
-    const output = row?.output ?? 0;
+    // Display fields include what grants and top-up packs paid (ENG-689); the bar stays plan-only.
+    const cached = (row?.cached ?? 0) + (topupRow?.cached ?? 0);
+    const prompt = (row?.prompt ?? 0) + (topupRow?.prompt ?? 0);
+    const output = (row?.output ?? 0) + (topupRow?.output ?? 0);
     // ENG-514: while the test serves this account uncapped, DeepSeek has no bar (there is no cap).
     const noCap = input.deepseekTest?.uncapped === true && model === DEEPSEEK_MODEL;
     return {
@@ -140,15 +147,21 @@ export function planUsageView(input: {
       output,
       /** This person's caching on the model ("at your caching rate (95.7%)"). */
       cachingPct: pct(cached, prompt),
-      requests: row?.requests ?? 0,
-      failovers: row?.failovers ?? 0,
+      requests: (row?.requests ?? 0) + (topupRow?.requests ?? 0),
+      failovers: (row?.failovers ?? 0) + (topupRow?.failovers ?? 0),
     };
   };
   const models = limits.map((limit) => modelView(limit.model, limit.name, limit));
   for (const row of meters.models) {
     if (!limits.some((limit) => limit.model === row.model) && row.model !== "gpt-6.1-sol") models.push(modelView(row.model, row.model));
   }
-  const sum = (pick: (row: MeterSnapshot["models"][number]) => number) => meters.models.reduce((total, row) => total + pick(row), 0);
+  for (const row of topup.models) {
+    if (!limits.some((limit) => limit.model === row.model) && !meters.models.some((entry) => entry.model === row.model) && row.model !== "gpt-6.1-sol") {
+      models.push(modelView(row.model, row.model));
+    }
+  }
+  const allRows = [...meters.models, ...topup.models];
+  const sum = (pick: (row: MeterSnapshot["models"][number]) => number) => allRows.reduce((total, row) => total + pick(row), 0);
   const cachedInput = sum((row) => row.cached);
   const promptTokens = sum((row) => row.prompt);
   const output = sum((row) => row.output);
@@ -190,8 +203,31 @@ export function planUsageView(input: {
       requests: sum((row) => row.requests),
       failovers: sum((row) => row.failovers),
     },
-    days: meters.days.map((day) => ({ date: isoDay(day.day), counted: day.counted, real: day.real, byModel: day.byModel })),
-    tools: meters.tools,
+    days: meters.days.map((day) => {
+      const topupDay = topup.days.find((entry) => entry.day === day.day);
+      const byModel: Record<string, number> = { ...day.byModel };
+      for (const [model, counted] of Object.entries(topupDay?.byModel ?? {})) byModel[model] = (byModel[model] ?? 0) + counted;
+      return {
+        date: isoDay(day.day),
+        counted: day.counted + (topupDay?.counted ?? 0),
+        real: day.real + (topupDay?.real ?? 0),
+        byModel,
+      };
+    }),
+    tools: (() => {
+      const merged = new Map<string, { tool: string; counted: number; real: number; requests: number }>();
+      for (const tool of [...meters.tools, ...topup.tools]) {
+        const existing = merged.get(tool.tool);
+        if (existing) {
+          existing.counted += tool.counted;
+          existing.real += tool.real;
+          existing.requests += tool.requests;
+        } else {
+          merged.set(tool.tool, { ...tool });
+        }
+      }
+      return [...merged.values()].sort((a, b) => b.counted - a.counted);
+    })(),
     /**
      * The DeepSeek top-up packs still spendable (ENG-366): each one's left in real tokens at the
      * plan mix (what a person reads) and counted (what is enforced), and when it expires. Oldest
