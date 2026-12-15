@@ -13,6 +13,7 @@ import { adminCookie } from "./admin-web.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
+const { PROBE_CRON } = await import("../src/probes.js");
 
 /**
  * The low-cache warning email (c1_low_cache, ENG-495 / ENG-665). Free and Starter accounts whose
@@ -110,6 +111,12 @@ async function daily(s: Service, at = RUN): Promise<void> {
   await (s.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron: DIGEST_CRON, scheduledTime: at }, s.env as never);
 }
 
+/** One 10-minute PROBE_CRON tick: the path that also runs tips and nudge. */
+async function tick(s: Service, at: number): Promise<void> {
+  s.clock.now = at;
+  await (s.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron: PROBE_CRON, scheduledTime: at }, s.env as never);
+}
+
 /** The arm the experiment gives an account: sha256("c1:" + id), first byte even = email. */
 async function variantOfId(id: number): Promise<"email" | "control"> {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`c1:${id}`)));
@@ -182,6 +189,33 @@ describe("c1_low_cache: who gets it", () => {
     // so it is 0 here (lowCacheBudget is unit-tested below on the real numbers).
     assert.deepEqual(propsOf(assigned[0]!), { variant: "email", cacheShare: 0.75, budgetUsedPct: 0 });
     assert.equal(events(s, "c1_sent").length, 1);
+  });
+
+  it("judges an account on the 10-minute tick, not only on the daily run (ENG-676)", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    // 30 requests at 75% cached over two UTC days, the 30th at RUN - 1 min: request 30 is crossed
+    // a minute before the tick, so the tick is the first run that can see the finished windows.
+    for (let i = 0; i < 30; i++) {
+      const at = i < 15 ? RUN - DAY + i * 60_000 : RUN - 15 * 60_000 + (i - 15) * 30_000;
+      await usage(s, id, at, 166_667, Math.round(166_667 * 0.75));
+    }
+    await tick(s, RUN);
+    assert.equal(c1Sent(s).length, 1, "the tick emailed it, with no daily run");
+    assert.equal(c1Rows(s).length, 1);
+    // A second tick in the same week sends nothing more (c1_assigned excludes it, cooldown holds).
+    await tick(s, RUN + 10 * 60_000);
+    assert.equal(c1Sent(s).length, 1);
+  });
+
+  it("scans only accounts with a request in the last 15 minutes on the tick; the daily run still catches the rest (ENG-676)", async () => {
+    const s = await world();
+    const quiet = await idWithVariant(s, "email", 5200);
+    await week(s, quiet); // last request ~46 min before RUN
+    await tick(s, RUN);
+    assert.equal(c1Sent(s).length, 0, "no request in the tick window: not scanned");
+    await daily(s);
+    assert.equal(c1Sent(s).length, 1, "the daily run still catches it");
   });
 
   it("has no holdout: the account sha256 puts in the old control arm is emailed too (ENG-665)", async () => {

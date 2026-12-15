@@ -533,6 +533,8 @@ export interface ScheduledController {
  * publishes no per-second rate (only a daily quota that grows), so the same pace is used for it.
  */
 const EMAIL_GAP_MS = 600;
+/** ENG-676: how recent a request must be for the 10-minute tick to scan that account (tick + 5 min margin). */
+const LOW_CACHE_TICK_ACTIVE_MS = 15 * 60_000;
 
 export function createHandler(options: HandlerOptions = {}): {
   fetch(request: Request, env: Env, execution?: BackgroundContext): Promise<Response>;
@@ -609,6 +611,18 @@ export function createHandler(options: HandlerOptions = {}): {
           await scheduledNudge(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
         } catch (error) {
           console.error("user emails (nudge_30): run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-676 (Sina's rule: judged soon after crossing request 30, not up to a day late): the
+        // low-cache warning runs on this 10-minute tick too, not only on the 01:00 UTC daily run.
+        // Only accounts with a request in the last 15 minutes are scanned, so the week's request
+        // log is not re-read for every active account 144 times a day; the daily run stays as the
+        // backstop for an account that crossed the rule and then went quiet. Flag-gated inside
+        // scheduledLowCache, and the claim + 4-week cooldown stop a double send with the daily run.
+        try {
+          const at = now();
+          await scheduledLowCache(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, at, emailGapMs, { activeSince: at - LOW_CACHE_TICK_ACTIVE_MS });
+        } catch (error) {
+          console.error("user emails (c1_low_cache): tick failed", error instanceof Error ? error.name : "error");
         }
         return;
       }
@@ -2280,7 +2294,7 @@ export interface LowCacheRunCounts {
  * c1_sent is written only when the provider accepted it. Needs `userEmails` and
  * `lowCacheWarning` on. Never throws for one bad account.
  */
-async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<LowCacheRunCounts> {
+async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number, options: { activeSince?: number } = {}): Promise<LowCacheRunCounts> {
   const counts: LowCacheRunCounts = { candidates: 0, sent: 0, failed: 0, skipped: 0, notDue: 0, notCovered: 0 };
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return counts;
@@ -2298,6 +2312,7 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
     models: LOW_CACHE_MODELS,
     adminIds: [...config.adminGithubIds],
     includeAdmins: config.userEmailsToAdmins,
+    ...(options.activeSince === undefined ? {} : { activeSince: options.activeSince }),
   });
   counts.candidates = candidates.length;
   if (candidates.length === 0) return counts;

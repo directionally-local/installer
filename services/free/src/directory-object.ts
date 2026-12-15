@@ -2609,7 +2609,7 @@ export class DirectoryObject extends DurableObject {
    * with `retry` so the claim can try it once more. Admins are left out here, not only at the
    * claim, so they never enter the experiment's denominator.
    */
-  async lowCacheCandidates(input: { weekFrom: number; weekTo: number; cooldownDay: number; period: string; models: readonly string[]; adminIds: number[]; includeAdmins: boolean }): Promise<Array<{ githubId: number; login: string; admittedVia: string; promptTokens: number; cachedTokens: number; completionTokens: number; days: number; requests: number; windows: LowCacheWindow[]; models: LowCacheModelUsage[]; retry: boolean }>> {
+  async lowCacheCandidates(input: { weekFrom: number; weekTo: number; cooldownDay: number; period: string; models: readonly string[]; adminIds: number[]; includeAdmins: boolean; activeSince?: number }): Promise<Array<{ githubId: number; login: string; admittedVia: string; promptTokens: number; cachedTokens: number; completionTokens: number; days: number; requests: number; windows: LowCacheWindow[]; models: LowCacheModelUsage[]; retry: boolean }>> {
     // Free has a weekly cap per model, so the per-model prompt and cached tokens come back too
     // (c1.ts lowCacheFreeDue); the totals cover Starter's one shared budget.
     const perModel = input.models
@@ -2641,6 +2641,7 @@ export class DirectoryObject extends DurableObject {
             AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
             AND NOT EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.day >= ? AND e.status IN ('pending', 'sent'))
             AND NOT EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'c1_assigned' AND f.account = p.github_id)
+            ${input.activeSince === undefined ? "" : "AND EXISTS (SELECT 1 FROM requests a WHERE a.github_id = p.github_id AND a.at >= ?)"}
           GROUP BY p.github_id
          HAVING SUM(r.prompt_tokens) > 0
           ORDER BY p.github_id`,
@@ -2649,6 +2650,7 @@ export class DirectoryObject extends DurableObject {
         ...input.models.flatMap((model) => [model, model]),
         input.period,
         input.cooldownDay,
+        ...(input.activeSince === undefined ? [] : [input.activeSince]),
       )
       .toArray()
       .filter((row) => input.includeAdmins || (row.admitted_via !== "admin" && !input.adminIds.includes(row.github_id)))
