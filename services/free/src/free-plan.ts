@@ -345,6 +345,43 @@ function weekUsedText(realUsed: number, ceiling: number): string {
   return realUsed >= ceiling ? used : `${used} of ${approxTokens(ceiling)}`;
 }
 
+/** ENG-666: the week's cache share under which the 80% notice and email carry the caching tip. */
+export const FREE_TIP_MAX_SHARE = 0.9;
+
+/** Whether the Free plan's early caching tip goes out: the week's cache share is below FREE_TIP_MAX_SHARE. */
+export function freeTipDue(share: number | null): boolean {
+  return share !== null && Number.isFinite(share) && share < FREE_TIP_MAX_SHARE;
+}
+
+/** A whole percent, truncated (0.959 never reads as 96%), for the tip's copy. */
+function wholePercent(value: number): number {
+  return Math.floor(Math.min(1, Math.max(0, value)) * 100);
+}
+
+/**
+ * ENG-666: the one-line tip added to the Free plan's 80% notice in the tool: the week's own cache
+ * share, then one thing that fixes it (longer sessions keep the context cached), then the caching
+ * section on dl.new/pricing.
+ */
+export function freeCacheTipText(share: number): string {
+  return `Tip: ${wholePercent(share)}% of this week's input came from the cache. One long session keeps more context cached than many short start-stop ones, so the week goes further: https://dl.new/pricing#caching`;
+}
+
+/**
+ * free_tip's values (user-emails.ts): {share} how much of the week is used as a whole percent, exact
+ * at the 80% where it is sent (a big request can carry the week to 100% before it is refused);
+ * {cache} the week's cache share as a whole percent. {x} is how much faster than the planned 95.5%
+ * mix that share burns tokens, to one decimal: 0.595 → "2.1".
+ */
+export function freeTipEmailValues(input: { counted: number; limit: number; cachedShare: number; cachedTokenWeight: number }): Record<"share" | "cache" | "x", string> {
+  const ratio = countedPerReal(input.cachedShare, input.cachedTokenWeight) / countedFactor(input.cachedTokenWeight);
+  return {
+    share: String(Math.min(100, Math.max(80, Math.floor((input.counted / Math.max(1, input.limit)) * 100)))),
+    cache: String(wholePercent(input.cachedShare)),
+    x: (Math.round(ratio * 10) / 10).toFixed(1),
+  };
+}
+
 /**
  * The 80% notice in the tool (ENG-490, Sina 15 Dec): the share of the week used, their own real
  * tokens out of what the week really holds at their cache rate, and what is left before the reset.
