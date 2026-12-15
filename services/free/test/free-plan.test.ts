@@ -4,7 +4,7 @@ import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL,
 import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
-import { capacityFull, countedPerReal, freeCapacityFullMessage, FREE_PLAN_CACHING_URL, FREE_PLAN_DEFAULTS, freeLowCacheTip, freePlanCountedLimit, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, starterLine } from "../src/free-plan.js";
+import { capacityFull, countedPerReal, freeCapacityFullMessage, FREE_PLAN_CACHING_URL, FREE_PLAN_DEFAULTS, freeLowCacheTip, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, starterLine } from "../src/free-plan.js";
 import { renderUserEmail } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -118,6 +118,10 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(freePlanCountedLimit(config), 641_000);
     assert.equal(freePlanCountedLimit({ freePlanWeeklyRealTokens: 20_000_000, cachedTokenWeight: 0.02 }), 1_282_000);
     assert.equal(freePlanCountedLimit({ freePlanWeeklyRealTokens: 10_000_000, cachedTokenWeight: 1 }), 10_000_000);
+    // Display only (ENG-490, Sina 15 Dec): the cap is the plan mix and nothing else. A user's own
+    // cache share never reaches it, so a 59.5%-cached week is enforced at the same 641,000 counted.
+    assert.equal(freePlanCountedLimit({ freePlanWeeklyRealTokens: 10_000_000, cachedTokenWeight: 0.02 }), 641_000);
+    assert.equal(freePlanCountedLimit.length, 1, "one argument: the real config, no cache-share override");
   });
 
   it("translates the counted cap at the mix the plan is priced at (ENG-490)", () => {
@@ -128,6 +132,9 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(freeLowCacheTip(null), "");
     assert.ok(freeLowCacheTip(0.595).includes(FREE_PLAN_CACHING_URL));
     assert.ok(!freeLowCacheTip(0.595).includes("\n"), "one line");
+    // The tip's link is a section that exists on the live pricing page: its heading id is
+    // `caching-title`; `#caching` is not on the page (ENG-490).
+    assert.equal(FREE_PLAN_CACHING_URL, "https://dl.new/pricing#caching-title");
   });
 
   it("says exactly what the owner wrote, with dl.new and the cheapest plan on every upgrade prompt", () => {
@@ -158,7 +165,7 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(freeCapacityFullMessage(config), `Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $7/mo: Upgrade at https://dl.new: ${STARTER}.`);
     // The emails carry the same own numbers: 80% their real tokens, cache share and the one-line tip;
     // 100% is the exact 402 text, so the tool and the email agree.
-    const values = { realUsed: "1.21M", cachePct: "59.5", tip: freeLowCacheTip(0.595), message: lowCache };
+    const values = { realUsed: "1.21M", cachePct: ", 59.5% cached", tip: freeLowCacheTip(0.595), message: lowCache };
     const email80 = renderUserEmail("free_80", { resets: "monday 30 nov", unsubscribeUrl: "https://x/stop", trial: values });
     assert.ok(email80.body.includes("you're at 80% of your free week: 1.21M real tokens, 59.5% cached."), email80.body);
     assert.ok(email80.body.includes(freeLowCacheTip(0.595)), email80.body);
@@ -200,6 +207,31 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(empty.realUsed, 0);
     assert.equal(empty.cachingShare, null);
     assert.deepEqual(empty.upgrade, { url: "https://dl.new", line: STARTER });
+  });
+
+  it("writes the free_80 email in the user's own numbers, and drops the cache clause when the share is unknown (ENG-490)", () => {
+    const render = (values: Record<string, string>) => renderUserEmail("free_80", { resets: "monday 30 nov", unsubscribeUrl: "https://x/stop", trial: values }).body;
+    // A known share: the same ", 59.5% cached" clause freePlanWarning writes, and the one-line tip.
+    const low = freePlanEmailValues({ counted: 512_800, realUsed: 1_210_000, cachedShare: 0.595, config });
+    assert.equal(low.cachePct, ", 59.5% cached");
+    assert.equal(low.realUsed, "1.21M");
+    assert.equal(low.tip, freeLowCacheTip(0.595));
+    assert.ok(render(low).includes("you're at 80% of your free week: 1.21M real tokens, 59.5% cached."), render(low));
+    // A high share: no tip, the plain line.
+    const high = freePlanEmailValues({ counted: 512_800, realUsed: 9_900_000, cachedShare: 0.98, config });
+    assert.equal(high.cachePct, ", 98% cached");
+    assert.ok(render(high).includes("you're at 80% of your free week: 9.9M real tokens, 98% cached."), render(high));
+    // No share known (a missing meter row): no cache clause at all, never a made-up "95.5% cached",
+    // the same way freePlanWarning and freePlanLimitMessage omit theirs.
+    const unknown = freePlanEmailValues({ counted: 512_800, config });
+    assert.equal(unknown.cachePct, "");
+    assert.equal(unknown.realUsed, "8M", "the plan-mix real tokens, as the 402 falls back to");
+    const body = render(unknown);
+    assert.ok(body.includes("you're at 80% of your free week: 8M real tokens.\n"), body);
+    assert.doesNotMatch(body, /\d% cached|95\.5/, body);
+    // The 402 the same values carry omits its cache clause too, so the two agree.
+    assert.equal(unknown.message, freePlanLimitMessage({ counted: 512_800, limit: 641_000, realLimit: 10_000_000, realUsed: 8_000_000, config }));
+    assert.doesNotMatch(unknown.message, /cached/);
   });
 
   it("checks the GitHub account's age and the global cap", () => {
@@ -481,9 +513,43 @@ describe("the Free plan: switched on", () => {
     assert.equal(usage.freePlan.percent, 100);
     assert.ok(Math.abs(usage.freePlan.cachingShare - 0.95) < 1e-9);
     assert.equal("realCeiling" in usage.freePlan, false, "no allowance field: the week is unchanged");
+    assert.equal(usage.freePlan.tokensPerWeek, 5_000, "the configured week, never raised for this person's caching");
     // Next week: a fresh cap.
     service.clock.now = NOW + WEEK;
     assert.equal((await chat(service, key)).status, 200);
+  });
+
+  it("still refuses at the 95.5% counted cap for a 59.5%-cached week: the allowance never moves (ENG-490)", async () => {
+    // The ticket's week: 1.04M cached / 709K fresh / 18.7K out = 1.77M real, 748.5K counted, 59.5%
+    // cached. The cap is the plan mix (5,000 real = 321 counted), so this week is over it: the same
+    // 402 point as before, and only the message text and the reported realUsed changed.
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    service.setLuminal(() => completion(luminalUsage(1_749_000, 18_700, 1_040_000)));
+    const { token, key } = await freeAccount(service, { id: 8035, login: "lowcache", email: "lowcache@example.com" });
+    // The first request is served (the gate reads 0 counted before it), and it alone puts the week
+    // over the 321 counted cap: the next one is refused at the same point as any other week.
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const refused = await chat(service, key);
+    assert.equal(refused.status, 402, await refused.clone().text());
+    const error = ((await refused.json()) as any).error;
+    assert.equal(error.code, "free_plan_limit");
+    // The user's own week, not the plan-mix "5K of 5K", and the one-line tip at 59.5% cached.
+    assert.equal(
+      error.message,
+      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. Upgrade at https://dl.new: ${STARTER}. Tip: one longer session keeps context cached; many short start/stop ones don't. ${FREE_PLAN_CACHING_URL}`,
+    );
+    assert.deepEqual(error.upgrade, { url: "https://dl.new", line: STARTER });
+    // The week itself is unchanged: the configured 5,000 real tokens, enforced at 321 counted.
+    const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
+    assert.equal(usage.freePlan.tokensPerWeek, 5_000);
+    assert.equal(usage.freePlan.countedLimit, 321);
+    assert.equal(usage.freePlan.state, "used_up");
+    assert.equal(usage.freePlan.realUsed, 1_767_700);
+    assert.equal("realCeiling" in usage.freePlan, false);
+    // The next request is refused at the same point, not served off a raised cap.
+    assert.equal((await chat(service, key)).status, 402);
   });
 
   it("refuses new Free requests once Free accounts together reach the weekly dollar cap, and /web/plans says so", async () => {

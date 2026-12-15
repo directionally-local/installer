@@ -115,8 +115,11 @@ export const FREE_PLAN_URL = "https://dl.new";
 const CACHING = `(${PLAN_MIX_LABEL})`;
 /** Below this cache share, the cap-hit line carries the one-line tip on longer sessions (ENG-490). */
 export const FREE_PLAN_LOW_CACHE_SHARE = 0.8;
-/** dl.new's caching section: where the tip sends a person to read how caching works (ENG-490). */
-export const FREE_PLAN_CACHING_URL = "https://dl.new/pricing#caching";
+/**
+ * dl.new's caching section: where the tip sends a person to read how caching works (ENG-490). The
+ * live pricing page's heading id is `caching-title`; `#caching` is not on the page.
+ */
+export const FREE_PLAN_CACHING_URL = "https://dl.new/pricing#caching-title";
 
 /** The Free plan's other models (ENG-287), by their setting name. Each has its own weekly cap. */
 export const FREE_PLAN_MODEL_KEYS = {
@@ -438,6 +441,10 @@ export function freePlanView(input: {
 /**
  * free_80 / free_100 email values (user-emails.ts), in the user's own real tokens and cache share
  * (ENG-490). `message` is the exact 402 text, so free_100 and the tool agree at the same cap hit.
+ *
+ * `cachePct` is free_80's whole cache clause, written as freePlanWarning and freePlanLimitMessage
+ * write it (", 59.5% cached"), and it is empty when the share is unknown: the clause goes with it,
+ * the same way the two messages omit theirs, rather than printing a made-up plan-mix number.
  */
 export function freePlanEmailValues(input: {
   counted: number;
@@ -451,7 +458,7 @@ export function freePlanEmailValues(input: {
   const realUsed = input.realUsed !== undefined && input.realUsed > 0 ? input.realUsed : freePlanRealUsed(input.counted, limit, realLimit);
   return {
     realUsed: realTokensText(realUsed),
-    cachePct: share === null ? "95.5" : cacheShareText(share).replace(/%$/, ""),
+    cachePct: share === null ? "" : `, ${cacheShareText(share)} cached`,
     tip: freeLowCacheTip(share) || "most of it is cached, so it should last the rest of the week.",
     message: freePlanLimitMessage({ counted: input.counted, limit, realLimit, realUsed: input.realUsed ?? realUsed, cachedShare: share, config: input.config }),
   };

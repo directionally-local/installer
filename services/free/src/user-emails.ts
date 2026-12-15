@@ -319,13 +319,16 @@ sina here, i built dl.new. thanks for signing up. if you skipped the connect ste
   },
 
   // 3i. The Free plan at 80% of the week (once per week), in the user's own real tokens and cache
-  // share (ENG-490): {realUsed} "1.21M", {cachePct} "59.5", {tip} the one-line longer-sessions tip
-  // when their cache share is low (a plain line when it is not).
+  // share (ENG-490): {realUsed} "1.21M", {cachePct} ", 59.5% cached" (the whole clause, so it can
+  // be empty), {tip} the one-line longer-sessions tip when their cache share is low (a plain line
+  // when it is not). With no cache share known {cachePct} is empty and the clause goes with it, as
+  // freePlanWarning and freePlanLimitMessage omit theirs: "8.02K real tokens." and never a made-up
+  // "95.5% cached".
   free_80: {
     subject: "your free week is 80% used",
     body: `hey,
 
-you're at 80% of your free week: {realUsed} real tokens, {cachePct}% cached.
+you're at 80% of your free week: {realUsed} real tokens{cachePct}.
 {tip}
 
 your usage: https://dl.new/usage

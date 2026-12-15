@@ -4087,9 +4087,9 @@ async function me(c: Ctx): Promise<Response> {
  * A paid plan with no DeepSeek limit (ENG-514/U1's no-weekly-cap state) gets `{uncapped: true}`
  * instead of a week: there is no finite number to report.
  * On the Free plan the three week fields are the same plan-mix figures, and the user's own week is
- * added beside them: `realUsed` (prompt with cached, plus output), `cachingShare` (0..1, or null
- * with no meter row) and `realCeiling` (the real-token cap their own counted-per-real reaches). An
- * existing client that only reads the week fields is unaffected (ENG-490).
+ * added beside them: `realUsed` (prompt with cached, plus output) and `cachingShare` (0..1, or
+ * null with no meter row). An existing client that only reads the week fields is unaffected, and
+ * the week's allowance is unchanged (ENG-490, display only).
  */
 async function planWeek(c: Ctx, githubId: number) {
   const [{ config }, bars, packs] = await Promise.all([runtime(c), planAccountFor(c, githubId), account(c, githubId).packsActive(c.now())]);
