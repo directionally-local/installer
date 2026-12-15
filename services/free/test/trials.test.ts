@@ -171,6 +171,8 @@ describe("trials: the card trial's Checkout", () => {
     const params = planCheckoutParams({ plan: "starter", price: "price_x", successUrl: "https://dl.new/account", cancelUrl: "https://dl.new/", trial: { days: 30 } }) as any;
     assert.equal(params.subscription_data.metadata.promo_eligible, undefined);
     assert.equal(params.discounts, undefined);
+    // USD is what dl.new/pricing quotes: Adaptive Pricing must not switch to the visitor's currency.
+    assert.deepEqual(params.adaptive_pricing, { enabled: false });
   });
 
   it("is a plain paid Checkout (coupon on it in the window) once the card trial budget is fully claimed", async () => {

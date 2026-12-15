@@ -39,6 +39,11 @@ describe("link campaigns at Checkout", () => {
     const params = planCheckoutParams({ plan: "starter", price: "price_x", successUrl: "https://dl.new/account", cancelUrl: "https://dl.new/", attribution: { product: "evil", plan: "max", campaign: "sina" } }) as any;
     assert.deepEqual(params.metadata, { campaign: "sina", product: "plan", plan: "starter" });
     assert.deepEqual(params.subscription_data.metadata, params.metadata);
+    // USD is what dl.new/pricing quotes: Adaptive Pricing must not switch to the visitor's currency.
+    for (const plan of ["lite", "starter", "plus"]) {
+      const planParams = planCheckoutParams({ plan, price: "price_x", successUrl: "https://dl.new/account", cancelUrl: "https://dl.new/" }) as any;
+      assert.deepEqual(planParams.adaptive_pricing, { enabled: false }, plan);
+    }
   });
 
   it("tags the Checkout and counts checkout started, then paid once per subscription", async () => {
