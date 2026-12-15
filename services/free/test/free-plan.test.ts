@@ -155,18 +155,18 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(freeTipDue(0.89), true);
     assert.equal(freeTipDue(0.9), false);
     assert.equal(freeTipDue(null), false);
-    assert.equal(freeCacheTipText(0.6), "Tip: 60% of this week's input came from the cache. One long session keeps more context cached than many short start-stop ones, so the week goes further: https://dl.new/pricing#caching");
+    assert.equal(freeCacheTipText(0.6), "Tip: this week 60% of what you sent was cached. Here's a visual guide and what we recommend: https://dl.new/caching");
     // Their own share and the multiple, from the same arithmetic: 0.0641 / 0.4169 = 6.5 at 59.5%.
     assert.deepEqual(freeTipEmailValues({ counted: 512_800, limit: 641_000, cachedShare: 0.595, cachedTokenWeight: 0.02 }), { share: "80", cache: "59", x: "6.5" });
     assert.deepEqual(freeTipEmailValues({ counted: 512_800, limit: 641_000, cachedShare: 0.88, cachedTokenWeight: 0.02 }), { share: "80", cache: "88", x: "2.1" });
-    // The email Sina asked for (15 Dec 12:21): their number, the guide, an offer to help. No checklist,
-    // no plan name or price, and the old broken #caching anchor is gone.
+    // The email Sina asked for (15 Dec 12:4x): short, the guide first, their number once, an offer to
+    // help. No checklist, no plan name or price, and the old broken #caching anchor is gone.
     const tipEmail = renderUserEmail("free_tip", { resets: "monday 30 nov", unsubscribeUrl: "https://x/stop", trial: { cache: "60", x: "2.1" } });
     assert.equal(tipEmail.subject, "your tokens are going 2.1x faster than they should");
-    assert.ok(tipEmail.body.includes("this week 60% of what you sent was cached. across dl it's about 96%, so your tokens go about 2.1x faster than planned."), tipEmail.body);
-    assert.ok(tipEmail.body.includes("here's a visual guide and what we recommend: https://dl.new/caching"), tipEmail.body);
+    assert.ok(tipEmail.body.startsWith("hey,\n\nhere's a visual guide and what we recommend: https://dl.new/caching\n"), tipEmail.body);
+    assert.ok(tipEmail.body.includes("this week 60% of what you sent was cached."), tipEmail.body);
     assert.ok(tipEmail.body.includes("if you need help optimizing your prompt, just reply to this email."), tipEmail.body);
-    for (const gone of ["joe", "checklist", "/compact", "$7", "free plan", "/pricing#caching"]) assert.ok(!tipEmail.body.toLowerCase().includes(gone), `no ${gone} in the tip`);
+    for (const gone of ["joe", "checklist", "/compact", "$7", "free plan", "/pricing#caching", "across dl"]) assert.ok(!tipEmail.body.toLowerCase().includes(gone), `no ${gone} in the tip`);
   });
 
   it("says exactly what the owner wrote, with dl.new and the cheapest plan on every upgrade prompt", () => {
@@ -626,8 +626,8 @@ describe("the Free plan: switched on", () => {
     const lines = (await content(second)).split("\n");
     assert.match(lines[0]!, /^\[dl\.new\] Free plan: \d+% of this week used/);
     const tipLine = lines.find((text) => text.startsWith("[dl.new] Tip:")) ?? "";
-    assert.ok(tipLine.includes("0% of this week's input came from the cache"), tipLine);
-    assert.ok(tipLine.includes("One long session keeps more context cached"), tipLine);
+    assert.ok(tipLine.includes("this week 0% of what you sent was cached"), tipLine);
+    assert.ok(tipLine.includes("Here's a visual guide and what we recommend: https://dl.new/caching"), tipLine);
     await service.settle();
     const emails = emailsTo(service, "cold@example.com");
     const subjects = emails.map((m) => m.subject);

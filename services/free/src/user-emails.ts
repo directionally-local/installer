@@ -340,19 +340,18 @@ sina`,
 
   // 3i-b. ENG-666: the Free plan at 80% of the week for an account caching badly (under 90% cached
   // this week), in place of free_80, once per week. {cache} the week's cache share as a whole
-  // percent, {x} how much faster than the 95.5% mix their tokens burn (one decimal). Short on
-  // purpose (Sina, 15 Dec 12:21): their own number, the guide, an offer to help. No checklist, no
-  // plan name, no price, no upgrade pitch.
+  // percent, {x} how much faster than the 95.5% mix their tokens burn (one decimal). Sina's final
+  // shape (15 Dec 12:4x): shorter, the guide link first, their own number once, an offer to help.
+  // No checklist, no plan name, no price, no upgrade pitch.
   free_tip: {
     subject: "your tokens are going {x}x faster than they should",
     body: `hey,
-hope you're well.
-
-this week {cache}% of what you sent was cached. across dl it's about 96%, so your tokens go about {x}x faster than planned.
 
 here's a visual guide and what we recommend: https://dl.new/caching
 
-if you need help optimizing your prompt, just reply to this email.
+this week {cache}% of what you sent was cached. if you need help optimizing your prompt, just reply to this email.
+
+your usage: https://dl.new/usage
 
 sina`,
   },

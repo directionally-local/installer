@@ -359,12 +359,14 @@ function wholePercent(value: number): number {
 }
 
 /**
- * ENG-666: the one-line tip added to the Free plan's 80% notice in the tool: the week's own cache
- * share, then one thing that fixes it (longer sessions keep the context cached), then the caching
- * section on dl.new/pricing.
+ * ENG-666: the one-line tip added to the Free plan's 80% notice in the tool. Two beats only, in
+ * Sina's words (15 Dec 12:4x): the week's own cache share, then the guide, which carries what we
+ * recommend. No checklist and no lecture in the message itself. The guide is named literally
+ * because he asked for that link by name, and dl.new/caching is live (200, verified 15 Dec).
  */
+export const FREE_TIP_GUIDE_URL = "https://dl.new/caching";
 export function freeCacheTipText(share: number): string {
-  return `Tip: ${wholePercent(share)}% of this week's input came from the cache. One long session keeps more context cached than many short start-stop ones, so the week goes further: https://dl.new/pricing#caching`;
+  return `Tip: this week ${wholePercent(share)}% of what you sent was cached. Here's a visual guide and what we recommend: ${FREE_TIP_GUIDE_URL}`;
 }
 
 /**
