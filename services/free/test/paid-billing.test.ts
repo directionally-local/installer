@@ -157,6 +157,18 @@ describe("plan webhooks", () => {
     assert.equal(unclaimed.checkouts[0]!.claimedBy, null);
   });
 
+  it("refuses to claim a delayed payment's Checkout before the money arrives (ENG-633)", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe, "plus", "unsettled@example.com");
+    // The Checkout completes with the money unpaid (a delayed method that hasn't settled): its
+    // claim link refuses, so nothing is granted until checkout.session.async_payment_succeeded.
+    session.status = "complete";
+    session.payment_status = "unpaid";
+    const start = await service.request("POST", "/web/auth/email/start", { body: { email: "unsettled@example.com", sessionId: session.id }, headers: DL });
+    assert.equal(start.status, 402);
+    assert.equal(((await start.json()) as { error: { code: string } }).error.code, "checkout_unpaid");
+  });
+
   it("follows the subscription: plan changes, a failed renewal keeps the plan, cancellation ends it", async () => {
     const { service, stripe } = await world();
     const { session, account, token } = await paidAccount(service, stripe);
