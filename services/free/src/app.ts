@@ -173,7 +173,7 @@ import {
 } from "./user-email-send.js";
 import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
-import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS_LEFT, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage } from "./c1.js";
+import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -2246,7 +2246,7 @@ function lowCacheBudgetFor(input: { plan: LowCachePlan; state: PlanState; usage:
     return { due: lowCacheFreeDue(usage, config, daysLeft), budgetCounted: budget?.budgetCounted ?? 0, usedCounted: budget === undefined ? 0 : (state.counted[budget.model] ?? 0) };
   }
   const budget = lowCacheStarterBudget(state.counted, state.budgetDrawnUnits, config, state.extra);
-  return { due: lowCacheDue({ usage, budgetCounted: budget.budgetCounted, cachedTokenWeight: config.cachedTokenWeight, daysLeft }), budgetCounted: budget.budgetCounted, usedCounted: budget.usedCounted };
+  return { due: lowCacheDue({ usage, budgetCounted: budget.budgetCounted, daysLeft }), budgetCounted: budget.budgetCounted, usedCounted: budget.usedCounted };
 }
 
 /** What one run of the low-cache warning did, per outcome (POST /admin/low-cache/run replies with this). */
@@ -2264,9 +2264,10 @@ export interface LowCacheRunCounts {
 /**
  * The low-cache warning email, c1_low_cache (c1.ts, user-emails.ts). Runs in the daily run and,
  * on demand, from POST /admin/low-cache/run. Earlier than the cap (Sina 15 Dec 10:36: "let's
- * fix it before you fail"), a Free or Starter account whose week is below 90% cached with 1M+
- * real tokens on 2+ UTC days and 2+ UTC days left (c1.ts lowCacheUsageDue) is emailed, no holdout
- * (ENG-665). The send is claimed and goes through deliverUserEmail with a 4-week cooldown;
+ * fix it before you fail"), a Free or Starter account whose last 20 requests of the week are two
+ * windows of 10 both under 80% cached, with 30+ requests on 2+ UTC days and 2+ UTC days left
+ * (c1.ts lowCacheWindowsDue) is emailed, no holdout (ENG-665). The send is claimed and goes
+ * through deliverUserEmail with a 4-week cooldown;
  * c1_sent is written only when the provider accepted it. Needs `userEmails` and
  * `lowCacheWarning` on. Never throws for one bad account.
  */
@@ -2303,7 +2304,7 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
         counts.notCovered += 1;
         continue;
       }
-      const usage = { promptTokens: candidate.promptTokens, cachedTokens: candidate.cachedTokens, completionTokens: candidate.completionTokens, days: candidate.days, models: candidate.models };
+      const usage = { promptTokens: candidate.promptTokens, cachedTokens: candidate.cachedTokens, completionTokens: candidate.completionTokens, days: candidate.days, requests: candidate.requests, windows: candidate.windows, models: candidate.models };
       const budget = lowCacheBudgetFor({ plan: planFor.plan, state: planFor.state, usage, config, daysLeft });
       if (!budget.due) {
         counts.notDue += 1;
@@ -2377,7 +2378,7 @@ async function adminLowCachePreview(c: Ctx, config: FreeConfig): Promise<Respons
   for (const row of rows) {
     const planFor = await lowCachePlanFor(c.env, config, row.githubId, now);
     if (planFor === undefined) continue;
-    const usage = { promptTokens: row.promptTokens, cachedTokens: row.cachedTokens, completionTokens: row.completionTokens, days: row.days, models: row.models };
+    const usage = { promptTokens: row.promptTokens, cachedTokens: row.cachedTokens, completionTokens: row.completionTokens, days: row.days, requests: row.requests, windows: row.windows, models: row.models };
     const budget = lowCacheBudgetFor({ plan: planFor.plan, state: planFor.state, usage, config, daysLeft });
     if (!budget.due) continue;
     const share = cacheShare(row.promptTokens, row.cachedTokens)!;
@@ -2399,7 +2400,7 @@ async function adminLowCachePreview(c: Ctx, config: FreeConfig): Promise<Respons
     emailsOn: config.userEmails,
     week: isoDay(week),
     daysLeft,
-    conditions: { maxCacheShare: C1_MAX_CACHE_SHARE, minRealTokens: 1_000_000, minDays: 2, minDaysLeft: C1_MIN_DAYS_LEFT, cooldownDays: C1_COOLDOWN_DAYS },
+    conditions: { maxCacheShare: C1_MAX_CACHE_SHARE, minRequests: C1_MIN_REQUESTS, windowRequests: C1_MIN_WINDOW_REQUESTS, minDays: C1_MIN_DAYS, minDaysLeft: C1_MIN_DAYS_LEFT, cooldownDays: C1_COOLDOWN_DAYS },
     count: candidates.length,
     emailCount: email.length,
     controlCount: candidates.length - email.length,
@@ -8016,6 +8017,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "GET" && rest === "emails/low-cache") return adminLowCachePreview(c, config);
   // ENG-665: run the low-cache warning now (sends, same claims and cooldown as the daily run).
   if (method === "POST" && rest === "low-cache/run") return json(await scheduledLowCache(c.env, config, c.fetch, c.now(), c.emailGapMs));
+  // ENG-490: how the week's c1_low_cache emails did, per account, from the request log. Read-only.
   if (method === "POST" && rest === "emails/broadcast") return adminBroadcast(c, config);
   if (method === "POST" && rest === "grant") {
     const body = (await readJson(c)) ?? {};

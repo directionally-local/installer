@@ -4,7 +4,7 @@ import { accountObjectName } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { policyOf } from "../src/queue.js";
 import { PLAN_DEFAULTS, PLAN_MODEL_KEYS, countedLimit } from "../src/plans.js";
-import { lowCacheDue, lowCacheFreeDue, lowCacheStarterBudget } from "../src/c1.js";
+import { lowCacheDue, lowCacheFreeDue, lowCacheStarterBudget, lowCacheWindowsDue } from "../src/c1.js";
 import { FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
 import { weekStart } from "../src/week.js";
 import { ADMIN_ID, MODEL, createService, type Service } from "./harness.js";
@@ -16,8 +16,9 @@ const { DIGEST_CRON } = await import("../src/app.js");
 
 /**
  * The low-cache warning email (c1_low_cache, ENG-495 / ENG-665). Free and Starter accounts whose
- * week is below 90% cached, with 1M+ real tokens on 2+ UTC days and 2+ UTC days left, are emailed
- * with no holdout. Dark until the lowCacheWarning setting is on.
+ * last 20 requests of the week are two windows of 10 both under 80% cached, with 30+ requests on
+ * 2+ UTC days and 2+ UTC days left, are emailed with no holdout. Dark until the lowCacheWarning
+ * setting is on.
  */
 
 const DAY = 86_400_000;
@@ -78,14 +79,26 @@ async function usage(s: Service, githubId: number, at: number, prompt: number, c
   await s.directory().recordRequest({ githubId, isAdmin: githubId === ADMIN_ID, at, model: MODEL, promptTokens: prompt, completionTokens: completion, cachedTokens: cached, chargedTokens: prompt, costUsd: 0, status: "ok", latencyMs: 1 });
 }
 
+/** Records `count` requests at `share` cache, one minute apart from `startAt`, each `prompt` tokens. */
+async function requestsAt(s: Service, githubId: number, count: number, share: number, startAt: number, prompt = 100_000): Promise<void> {
+  for (let i = 0; i < count; i++) {
+    await usage(s, githubId, startAt + i * 60_000, prompt, Math.round(prompt * share));
+  }
+}
+
 /**
- * A week of usage at `share` cache: 5M prompt tokens for the default, split over two UTC days
- * (Tuesday and Wednesday), so it clears the 2-day rule. 0.88 is under the 90% warning line.
+ * A week of usage at `share` cache: 30 requests (the default) over two UTC days (Tuesday and
+ * Wednesday), so it clears the 30-request and 2-day rules. 0.75 is under the 80% warning line.
  */
-async function week(s: Service, githubId: number, prompt = 5_000_000, share = 0.88): Promise<void> {
-  const first = Math.round(prompt * 0.6);
-  await usage(s, githubId, RUN - DAY, first, Math.round(first * share));
-  await usage(s, githubId, RUN - 3_600_000, prompt - first, Math.round((prompt - first) * share));
+async function week(s: Service, githubId: number, prompt = 5_000_000, share = 0.75, count = 30): Promise<void> {
+  const each = Math.floor(prompt / count);
+  const remainder = prompt - each * count;
+  const firstDay = Math.ceil(count / 2);
+  for (let i = 0; i < count; i++) {
+    const p = each + (i === count - 1 ? remainder : 0);
+    const at = i < firstDay ? RUN - DAY + i * 60_000 : RUN - 3_600_000 + (i - firstDay) * 60_000;
+    await usage(s, githubId, at, p, Math.round(p * share));
+  }
 }
 
 /** Makes the account a paying subscriber on `tier`. */
@@ -150,13 +163,13 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(c1Sent(s).length, 1, "one email");
     const call = c1Sent(s)[0]!;
     assert.equal(String((call.body.to as string[])[0]), `u${id}@example.com`);
-    assert.equal(String(call.body.subject), "your tokens are going 2.1x faster than they should");
+    assert.equal(String(call.body.subject), "your tokens are going 4.1x faster than they should");
     const text = String(call.body.text);
     const utm = "?utm_source=email&utm_medium=email&utm_campaign=c1_low_cache";
-    const expected = COPY.replace("{cache}", "88").replace("{x}", "2.1").replace("https://dl.new/caching", `https://dl.new/caching${utm}`).replace("https://dl.new/usage", `https://dl.new/usage${utm}`);
+    const expected = COPY.replace("{cache}", "75").replace("{x}", "4.1").replace("https://dl.new/caching", `https://dl.new/caching${utm}`).replace("https://dl.new/usage", `https://dl.new/usage${utm}`);
     assert.ok(text.startsWith(expected), text.split("\n")[0]);
-    assert.match(text, /88% of what you sent was cached \(across dl about 96% of tokens sent are cached\)/);
-    assert.match(text, /about 2\.1x faster than the planned cache rate/);
+    assert.match(text, /75% of what you sent was cached \(across dl about 96% of tokens sent are cached\)/);
+    assert.match(text, /about 4\.1x faster than the planned cache rate/);
     assert.match(text, /utm_campaign=c1_low_cache/);
     // Joe's checklist as dlnew-website#395 has it (his two bullets), and no more than that.
     for (const line of ["Joe's checklist:", "- Keep one long session per task, and /compact instead of starting a new chat.", "- Stay on one agent and one model until the task is done."]) assert.ok(text.includes(line), line);
@@ -172,7 +185,7 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(assigned.length, 1);
     // budgetUsedPct reads the account meter; these requests went into the Directory log directly,
     // so it is 0 here (lowCacheBudget is unit-tested below on the real numbers).
-    assert.deepEqual(propsOf(assigned[0]!), { variant: "email", cacheShare: 0.88, budgetUsedPct: 0 });
+    assert.deepEqual(propsOf(assigned[0]!), { variant: "email", cacheShare: 0.75, budgetUsedPct: 0 });
     assert.equal(events(s, "c1_sent").length, 1);
   });
 
@@ -184,7 +197,7 @@ describe("c1_low_cache: who gets it", () => {
     await daily(s);
 
     assert.equal(c1Sent(s).length, 1, "every account is emailed");
-    assert.deepEqual(propsOf(events(s, "c1_assigned")[0]!), { variant: "email", cacheShare: 0.88, budgetUsedPct: 0 });
+    assert.deepEqual(propsOf(events(s, "c1_assigned")[0]!), { variant: "email", cacheShare: 0.75, budgetUsedPct: 0 });
   });
 
   it("sends and records nothing while the flag is off", async () => {
@@ -199,17 +212,17 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(events(s, "c1_assigned").length, 0);
   });
 
-  it("counts a week at 92% cached (under the 90% line is not needed: fire early)", async () => {
+  it("leaves out a week whose last 20 requests are at or above 80% cached", async () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
-    await week(s, id, 5_000_000, 0.92);
+    await week(s, id, 5_000_000, 0.8);
 
     await daily(s);
 
-    assert.equal(c1Sent(s).length, 0, "92% is at or above the 90% line");
+    assert.equal(c1Sent(s).length, 0, "80% is at the line");
   });
 
-  it("leaves out a week at or above 90% cached, at any volume", async () => {
+  it("leaves out a week at or above 80% cached, at any volume", async () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
     await week(s, id, 50_000_000, 0.955);
@@ -220,24 +233,78 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(c1Rows(s).length, 0);
   });
 
-  it("leaves out a week under 1M real tokens, even with a large cache-miss cost", async () => {
+  it("emails a small week with 30+ requests: there is no real-token floor (ENG-665)", async () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
-    await week(s, id, 500_000, 0.2);
+    await week(s, id, 3_000, 0.5);
+
+    await daily(s);
+
+    assert.equal(c1Sent(s).length, 1);
+  });
+
+  it("leaves out usage that all landed on one UTC day", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    // All 30 requests on Wednesday, not Tuesday and Wednesday.
+    await requestsAt(s, id, 30, 0.5, RUN - 3_600_000);
 
     await daily(s);
 
     assert.equal(c1Sent(s).length, 0);
   });
 
-  it("leaves out usage that all landed on one UTC day", async () => {
+  it("sends nothing when the first 20 requests are cold and the last 20 are at 96% cached", async () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
-    // Both records on Wednesday, not Tuesday and Wednesday.
-    await usage(s, id, RUN - 30 * 60_000, 3_000_000, 2_700_000);
-    await usage(s, id, RUN - 10 * 60_000, 2_000_000, 1_800_000);
+    await requestsAt(s, id, 20, 0, RUN - DAY);
+    await requestsAt(s, id, 20, 0.96, RUN - 3_600_000);
 
     await daily(s);
+
+    assert.equal(c1Sent(s).length, 0);
+  });
+
+  it("sends exactly one email when the last 10 are 70% and the 10 before are 78%", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    await requestsAt(s, id, 20, 0.5, RUN - DAY);
+    await requestsAt(s, id, 10, 0.78, RUN - 3_600_000);
+    await requestsAt(s, id, 10, 0.7, RUN - 3_600_000 + 20 * 60_000);
+
+    await daily(s);
+
+    assert.equal(c1Sent(s).length, 1);
+  });
+
+  it("sends nothing when the older window is at 84% (both windows must be under 80%)", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    await requestsAt(s, id, 20, 0.5, RUN - DAY);
+    await requestsAt(s, id, 10, 0.84, RUN - 3_600_000);
+    await requestsAt(s, id, 10, 0.7, RUN - 3_600_000 + 20 * 60_000);
+
+    await daily(s);
+
+    assert.equal(c1Sent(s).length, 0);
+  });
+
+  it("sends nothing with 25 requests all at 50% cached (under 30 requests)", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    await week(s, id, 2_500_000, 0.5, 25);
+
+    await daily(s);
+
+    assert.equal(c1Sent(s).length, 0);
+  });
+
+  it("sends nothing with 30 requests and both windows under 80% when only 1 whole UTC day is left", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    await week(s, id);
+
+    await daily(s, SATURDAY);
 
     assert.equal(c1Sent(s).length, 0);
   });
@@ -252,14 +319,14 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(c1Sent(s).length, 0);
   });
 
-  it("fires on the cache share alone, not on a fraction of the plan's budget (ENG-665)", async () => {
-    // 5M real at 88% burned ~13% of Starter's budget under the old rule and was never emailed.
+  it("fires on the last-20 windows alone, not on a fraction of the plan's budget (ENG-665)", async () => {
+    // 5M real at 75% burned ~13% of Starter's budget under the old rule and was never emailed.
     const s = await world();
     const id = await idWithVariant(s, "email", 6000);
     await subscribe(s, id, "starter");
     await week(s, id);
     await daily(s);
-    assert.equal(c1Sent(s).length, 1, "Starter at 88%: early, not at the end of the week");
+    assert.equal(c1Sent(s).length, 1, "Starter at 75%: early, not at the end of the week");
   });
 
   it("leaves Plus and Max out while the ENG-514 no-cap test runs", async () => {
@@ -307,7 +374,7 @@ describe("c1_low_cache: who gets it", () => {
     }
   });
 
-  it("emails an account once, even across two daily runs", async () => {
+  it("a second run on the same account sends nothing more (one email per account ever)", async () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
     await week(s, id);
@@ -316,6 +383,8 @@ describe("c1_low_cache: who gets it", () => {
     await daily(s, RUN + 60_000);
 
     assert.equal(c1Sent(s).length, 1);
+    assert.equal(c1Rows(s).length, 1);
+    assert.equal(events(s, "c1_assigned").length, 1);
   });
 });
 
@@ -336,7 +405,7 @@ describe("c1_low_cache: the dry run", () => {
     assert.equal(body.controlCount, 0);
     assert.deepEqual(body.candidates.map((row) => row.githubId).sort(), [emailId, controlId].sort());
     assert.equal(body.candidates.find((row) => row.githubId === controlId)!.variant, "email");
-    assert.equal(body.candidates.find((row) => row.githubId === emailId)!.cacheSharePct, 88);
+    assert.equal(body.candidates.find((row) => row.githubId === emailId)!.cacheSharePct, 75);
 
     assert.equal(s.calls.resend.length, 0, "nothing sent");
     assert.equal(c1Rows(s).length, 0, "nothing recorded");
@@ -387,21 +456,35 @@ describe("c1_low_cache: config", () => {
     assert.equal(readFreeConfig({ ...BASE, LOW_CACHE_WARNING: "true" }).lowCacheWarning, true);
   });
 
-  it("due on a cache share under 90% over 1M+ real tokens, at 88% and 92%, 900K and 1.1M (ENG-665)", () => {
+  it("due when the last 20 requests are two windows of 10 both under 80%, with 30+ requests (ENG-665)", () => {
     const config = { ...PLAN_DEFAULTS, ...FREE_PLAN_DEFAULTS, cachedTokenWeight: 0.02 };
     const starter = lowCacheStarterBudget({ [PLAN_MODEL_KEYS.deepseek]: 3_540_000 }, undefined, config);
     assert.deepEqual(starter, { budgetCounted: 4_273_333, usedCounted: 3_540_000 });
-    const due = (real: number, share: number): boolean => lowCacheDue({ usage: { promptTokens: real, cachedTokens: Math.round(real * share), completionTokens: 0, days: 2 }, budgetCounted: starter.budgetCounted, cachedTokenWeight: 0.02, daysLeft: 4 });
-    assert.equal(due(1_100_000, 0.88), true, "88% over 1.1M: due");
-    assert.equal(due(1_100_000, 0.92), false, "92%: at or above the line");
-    assert.equal(due(900_000, 0.88), false, "under 1M real tokens: too young to call");
-    assert.equal(due(1_100_000, 0.8999), true, "just under 90%");
-    assert.equal(due(1_100_000, 0.9), false, "exactly 90% is at the line");
+    const usage = (requests: number, recent: number, previous: number, days = 2) => ({
+      promptTokens: 3_000_000,
+      cachedTokens: 2_250_000,
+      completionTokens: 0,
+      days,
+      requests,
+      windows: [
+        { promptTokens: 1_000_000, cachedTokens: Math.round(1_000_000 * previous) },
+        { promptTokens: 1_000_000, cachedTokens: Math.round(1_000_000 * recent) },
+      ],
+    });
+    const due = (requests: number, recent: number, previous: number, daysLeft = 4): boolean => lowCacheDue({ usage: usage(requests, recent, previous), budgetCounted: starter.budgetCounted, daysLeft });
+    assert.equal(due(30, 0.7, 0.78), true, "both windows under 80%");
+    assert.equal(due(30, 0.7, 0.7999), true, "just under 80%");
+    assert.equal(due(30, 0.7, 0.8), false, "older window at 80% is at the line");
+    assert.equal(due(30, 0.8, 0.7), false, "recent window at 80% is at the line");
+    assert.equal(due(29, 0.7, 0.7), false, "under 30 requests");
+    assert.equal(due(30, 0.7, 0.7, 1), false, "fewer than 2 whole UTC days left");
+    assert.equal(lowCacheWindowsDue({ requests: 30, windows: [{ promptTokens: 100, cachedTokens: 70 }, { promptTokens: 100, cachedTokens: 78 }], days: 2, daysLeft: 4 }), true);
+    assert.equal(lowCacheWindowsDue({ requests: 30, windows: [{ promptTokens: 100, cachedTokens: 70 }, { promptTokens: 100, cachedTokens: 78 }], days: 1, daysLeft: 4 }), false, "one UTC day");
     // Free uses the same rule on the account's own week, and needs a model it has a Free cap for.
-    const free = (cached: number, models: Array<{ model: string; promptTokens: number; cachedTokens: number }> = [{ model: PLAN_MODEL_KEYS.deepseek, promptTokens: 1_100_000, cachedTokens: cached }]): boolean => lowCacheFreeDue({ promptTokens: 1_100_000, cachedTokens: cached, completionTokens: 0, days: 2, models }, config, 4);
-    assert.equal(free(968_000), true, "88%");
-    assert.equal(free(1_012_000), false, "92%");
-    assert.equal(free(968_000, [{ model: "some/other-model", promptTokens: 1_100_000, cachedTokens: 968_000 }]), false);
+    const free = (recent: number, previous: number, models: Array<{ model: string; promptTokens: number; cachedTokens: number }> = [{ model: PLAN_MODEL_KEYS.deepseek, promptTokens: 1_000_000, cachedTokens: 700_000 }]): boolean => lowCacheFreeDue({ ...usage(30, recent, previous), models }, config, 4);
+    assert.equal(free(0.7, 0.7), true, "70%");
+    assert.equal(free(0.8, 0.7), false, "80%");
+    assert.equal(free(0.7, 0.7, [{ model: "some/other-model", promptTokens: 1_000_000, cachedTokens: 700_000 }]), false);
   });
 
   it("counts the counted budget at the live weight", () => {

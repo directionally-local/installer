@@ -78,8 +78,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
-import { C1_MIN_DAYS, C1_MIN_REAL_TOKENS, type LowCacheModelUsage } from "./c1.js";
-import { PLAN_MIX } from "./plans.js";
+import { C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
   endTrialRow,
@@ -2581,48 +2580,56 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * Experiment C1's candidates (`c1_low_cache`): everyone whose week to date could qualify, from
-   * the request log. The plan-independent conditions are here; the plan's own budget (Free or
-   * Starter, and the 20% of it) is checked by the caller (c1.ts, app.ts scheduledLowCache),
-   * because it lives in the account object.
+   * the request log. The eligibility rule itself (30+ requests, 2+ UTC days, 2+ UTC days left, and
+   * the last 20 requests in two windows of 10 both under 80% cached) is applied once, by the
+   * caller (c1.ts lowCacheWindowsDue, app.ts scheduledLowCache); this returns the week's totals
+   * (the email's {cache} and {x}), the request count, the days, and the last two windows of 10.
    *
    * Active, has an email, not unsubscribed, not an admin (unless `includeAdmins`) and not an
-   * internal service account. Usage this week (from `weekFrom` to `weekTo`) on 2 or more UTC days,
-   * at least 1M real tokens, cache share under the 95.5% plan mix, and prompt tokens only for the
-   * cache side. No C1 email in `cooldownDay` days or since, and never assigned before
-   * (`c1_assigned`), so the 50/50 arm is drawn once. A failed attempt this week comes back with
-   * `retry` so the claim can try it once more. Admins are left out here, not only at the claim, so
-   * they never enter the experiment's denominator.
+   * internal service account. No C1 email in `cooldownDay` days or since, and never assigned
+   * before (`c1_assigned`), so the 50/50 arm is drawn once. A failed attempt this week comes back
+   * with `retry` so the claim can try it once more. Admins are left out here, not only at the
+   * claim, so they never enter the experiment's denominator.
    */
-  async lowCacheCandidates(input: { weekFrom: number; weekTo: number; cooldownDay: number; period: string; models: readonly string[]; adminIds: number[]; includeAdmins: boolean }): Promise<Array<{ githubId: number; login: string; admittedVia: string; promptTokens: number; cachedTokens: number; completionTokens: number; days: number; models: LowCacheModelUsage[]; retry: boolean }>> {
+  async lowCacheCandidates(input: { weekFrom: number; weekTo: number; cooldownDay: number; period: string; models: readonly string[]; adminIds: number[]; includeAdmins: boolean }): Promise<Array<{ githubId: number; login: string; admittedVia: string; promptTokens: number; cachedTokens: number; completionTokens: number; days: number; requests: number; windows: LowCacheWindow[]; models: LowCacheModelUsage[]; retry: boolean }>> {
     // Free has a weekly cap per model, so the per-model prompt and cached tokens come back too
     // (c1.ts lowCacheFreeDue); the totals cover Starter's one shared budget.
     const perModel = input.models
       .map((_, i) => `,\n                SUM(CASE WHEN r.model = ? THEN r.prompt_tokens ELSE 0 END) AS prompt_${i},\n                SUM(CASE WHEN r.model = ? THEN r.cached_tokens ELSE 0 END) AS cached_${i}`)
       .join("");
+    const window = C1_MIN_WINDOW_REQUESTS;
     return this.ctx.storage.sql
-      .exec<{ github_id: number; login: string; admitted_via: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; days: number; retry: number; [key: string]: number | string }>(
-        `SELECT p.github_id, p.login, p.admitted_via,
+      .exec<{ github_id: number; login: string; admitted_via: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; days: number; requests: number; recent_prompt: number; recent_cached: number; previous_prompt: number; previous_cached: number; retry: number; [key: string]: number | string }>(
+        `WITH ranked AS (
+           SELECT r.github_id, r.at, r.model, r.prompt_tokens, r.cached_tokens, r.completion_tokens,
+                  row_number() OVER (PARTITION BY r.github_id ORDER BY r.at DESC, r.id DESC) AS rn
+             FROM requests r
+            WHERE r.at >= ? AND r.at < ?
+         )
+         SELECT p.github_id, p.login, p.admitted_via,
                 SUM(r.prompt_tokens) AS prompt_tokens,
                 SUM(r.cached_tokens) AS cached_tokens,
                 SUM(r.completion_tokens) AS completion_tokens,
-                COUNT(DISTINCT r.at / ${DAY_MS}) AS days${perModel},
+                COUNT(*) AS requests,
+                COUNT(DISTINCT r.at / ${DAY_MS}) AS days,
+                SUM(CASE WHEN r.rn <= ${window} THEN r.prompt_tokens ELSE 0 END) AS recent_prompt,
+                SUM(CASE WHEN r.rn <= ${window} THEN r.cached_tokens ELSE 0 END) AS recent_cached,
+                SUM(CASE WHEN r.rn > ${window} AND r.rn <= ${2 * window} THEN r.prompt_tokens ELSE 0 END) AS previous_prompt,
+                SUM(CASE WHEN r.rn > ${window} AND r.rn <= ${2 * window} THEN r.cached_tokens ELSE 0 END) AS previous_cached${perModel},
                 EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.period = ? AND e.status = 'failed' AND e.attempts < 2) AS retry
            FROM people p
-           JOIN requests r ON r.github_id = p.github_id AND r.at >= ? AND r.at < ?
+           JOIN ranked r ON r.github_id = p.github_id
           WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
             AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
             AND NOT EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.day >= ? AND e.status IN ('pending', 'sent'))
             AND NOT EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'c1_assigned' AND f.account = p.github_id)
           GROUP BY p.github_id
          HAVING SUM(r.prompt_tokens) > 0
-            AND SUM(r.prompt_tokens + r.completion_tokens) >= ${C1_MIN_REAL_TOKENS}
-            AND COUNT(DISTINCT r.at / ${DAY_MS}) >= ${C1_MIN_DAYS}
-            AND SUM(r.cached_tokens) < ${PLAN_MIX.cached} * SUM(r.prompt_tokens)
           ORDER BY p.github_id`,
-        ...input.models.flatMap((model) => [model, model]),
-        input.period,
         input.weekFrom,
         input.weekTo,
+        ...input.models.flatMap((model) => [model, model]),
+        input.period,
         input.cooldownDay,
       )
       .toArray()
@@ -2635,6 +2642,11 @@ export class DirectoryObject extends DurableObject {
         cachedTokens: row.cached_tokens,
         completionTokens: row.completion_tokens,
         days: row.days,
+        requests: row.requests,
+        windows: [
+          { promptTokens: Number(row.previous_prompt), cachedTokens: Number(row.previous_cached) },
+          { promptTokens: Number(row.recent_prompt), cachedTokens: Number(row.recent_cached) },
+        ],
         models: input.models.map((model, i) => ({ model, promptTokens: Number(row[`prompt_${i}`]), cachedTokens: Number(row[`cached_${i}`]) })),
         retry: row.retry === 1,
       }));
