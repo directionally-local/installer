@@ -4,7 +4,7 @@ import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL,
 import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
-import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCapacityFullMessage, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
+import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
 import { renderUserEmail } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -155,6 +155,22 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(cacheCostMultiple(0.595, 0.02), "6.5");
     assert.equal(realWorkAtShare(300_000_000, 0.595, 0.02), 46_126_169);
     assert.equal(realWorkAtShare(10_000_000, 0.98, 0.02), 16_186_868);
+    // ENG-666: the tip goes to a week caching under 90%, never at or above it, and never without one.
+    assert.equal(freeTipDue(0.89), true);
+    assert.equal(freeTipDue(0.9), false);
+    assert.equal(freeTipDue(null), false);
+    assert.equal(freeCacheTipText(0.6), "Tip: this week 60% of what you sent was cached. Here's a visual guide and what we recommend: https://dl.new/caching");
+    // Their own share and the multiple, from the same arithmetic: 0.0641 / 0.4169 = 6.5 at 59.5%.
+    assert.deepEqual(freeTipEmailValues({ counted: 512_800, limit: 641_000, cachedShare: 0.595, cachedTokenWeight: 0.02 }), { share: "80", cache: "59", x: "6.5" });
+    assert.deepEqual(freeTipEmailValues({ counted: 512_800, limit: 641_000, cachedShare: 0.88, cachedTokenWeight: 0.02 }), { share: "80", cache: "88", x: "2.1" });
+    // The email Sina asked for (15 Dec 12:4x): short, the guide first, their number once, an offer to
+    // help. No checklist, no plan name or price, and the old broken #caching anchor is gone.
+    const tipEmail = renderUserEmail("free_tip", { resets: "monday 30 nov", unsubscribeUrl: "https://x/stop", trial: { cache: "60", x: "2.1" } });
+    assert.equal(tipEmail.subject, "your tokens are going 2.1x faster than they should");
+    assert.ok(tipEmail.body.startsWith("hey,\n\nhere's a visual guide and what we recommend: https://dl.new/caching\n"), tipEmail.body);
+    assert.ok(tipEmail.body.includes("this week 60% of what you sent was cached."), tipEmail.body);
+    assert.ok(tipEmail.body.includes("if you need help optimizing your prompt, just reply to this email."), tipEmail.body);
+    for (const gone of ["joe", "checklist", "/compact", "$7", "free plan", "/pricing#caching", "across dl"]) assert.ok(!tipEmail.body.toLowerCase().includes(gone), `no ${gone} in the tip`);
   });
 
   it("keeps the below-mix sentence quiet at and above the page's 95.5% label, and loud below it", () => {
@@ -633,6 +649,40 @@ describe("the Free plan: switched on", () => {
     assert.equal("realCeiling" in usage.freePlan, false);
     // The next request is refused at the same point, not served off a raised cap.
     assert.equal((await chat(service, key)).status, 402);
+  });
+
+  it("gives a bad-caching Free account the short tip at 80% instead of free_80, once a week (ENG-666)", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    // Nothing cached: the week's share is 0%, under the 90% tip bar, and the second 286-counted
+    // request crosses 80% of the 321-counted week.
+    service.setLuminal(() => completion(luminalUsage(276, 10, 0)));
+    const { key } = await freeAccount(service, { id: 8031, login: "cold", email: "cold@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const second = await chat(service, key);
+    assert.equal(second.status, 200, await second.clone().text());
+    const lines = (await content(second)).split("\n");
+    assert.match(lines[0]!, /^\[dl\.new\] Free plan: \d+% of this week used/);
+    const tipLine = lines.find((text) => text.startsWith("[dl.new] Tip:")) ?? "";
+    assert.ok(tipLine.includes("this week 0% of what you sent was cached"), tipLine);
+    assert.ok(tipLine.includes("Here's a visual guide and what we recommend: https://dl.new/caching"), tipLine);
+    await service.settle();
+    const emails = emailsTo(service, "cold@example.com");
+    const subjects = emails.map((m) => m.subject);
+    // 0% cached against the mix is 15.6x, from the same helper the email renders with.
+    const { x } = freeTipEmailValues({ counted: 1, limit: 1, cachedShare: 0, cachedTokenWeight: 0.02 });
+    const subject = `your tokens are going ${x}x faster than they should`;
+    assert.equal(x, "15.6");
+    const sent = emails.filter((m) => m.subject === subject);
+    assert.equal(sent.length, 1, JSON.stringify(subjects));
+    // free_80 is replaced by the tip, not sent as well: one email, one per-week claim.
+    assert.equal(emails.filter((m) => m.subject === "your free week is 80% used").length, 0, JSON.stringify(subjects));
+    assert.ok(sent[0]!.text.includes("https://dl.new/caching"), sent[0]!.text);
+    // The week goes on (here straight to the cap): no second tip and no free_80 later in the week.
+    assert.ok([200, 402].includes((await chat(service, key)).status));
+    await service.settle();
+    assert.equal(emailsTo(service, "cold@example.com").filter((m) => m.subject === subject).length, 1);
   });
 
   it("refuses new Free requests once Free accounts together reach the weekly dollar cap, and /web/plans says so", async () => {

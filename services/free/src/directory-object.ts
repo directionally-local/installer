@@ -246,7 +246,7 @@ export interface PersonRow {
  * tips email comes an hour in whatever went before it. cancel_why: someone who got plan_80 that
  * morning must still get the founder's follow-up on the day they cancel.
  */
-const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "plan_cap", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "tips_d0", "nudge_30", "cancel_why"];
+const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "plan_cap", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_tip", "free_100", "tips_d0", "nudge_30", "cancel_why"];
 
 export interface RequestRecord {
   githubId: number;
@@ -2638,6 +2638,25 @@ export class DirectoryObject extends DurableObject {
         models: input.models.map((model, i) => ({ model, promptTokens: Number(row[`prompt_${i}`]), cachedTokens: Number(row[`cached_${i}`]) })),
         retry: row.retry === 1,
       }));
+  }
+
+  /**
+   * ENG-666: one account's cache share this week, from the request log: the prompt tokens it was
+   * served and how many of those came from the cache. null when the week has no prompt tokens yet
+   * (nothing to judge).
+   */
+  async weekCache(input: { githubId: number; from: number; to: number }): Promise<number | null> {
+    const row = this.ctx.storage.sql
+      .exec<{ prompt_tokens: number | null; cached_tokens: number | null }>(
+        "SELECT SUM(prompt_tokens) AS prompt_tokens, SUM(cached_tokens) AS cached_tokens FROM requests WHERE github_id = ? AND at >= ? AND at < ?",
+        input.githubId,
+        input.from,
+        input.to,
+      )
+      .toArray()[0];
+    const promptTokens = row?.prompt_tokens ?? 0;
+    if (promptTokens <= 0) return null;
+    return Math.min(1, Math.max(0, (row?.cached_tokens ?? 0) / promptTokens));
   }
 
   /** The account's first served request (people.first_request_at), or null when it hasn't made one. */

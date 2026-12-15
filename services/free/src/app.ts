@@ -133,7 +133,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
@@ -6524,9 +6524,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       else await task;
     }
   }
-  // The Free plan's 80% notice in the tool and free_80, once per week, each with the upgrade line.
-  // ENG-490: the numbers are the user's own real tokens and cache share, against the real-token cap
-  // their week reaches, so one message agrees with itself and with the /usage bar.
+  // The Free plan's 80% notice in the tool and its email, once per week. ENG-490: the numbers are
+  // the user's own real tokens and cache share from one meter row, against the real-token cap their
+  // week reaches, so the message agrees with itself and with the /usage bar. ENG-666: an account
+  // caching badly this week (under 90%) gets one short tip instead of the plan line, as free_tip in
+  // place of free_80, while it can still change how it works; at or above 90% cached free_80 is
+  // exactly as it was. One branch, one email, one per-week claim.
   if (freeMeter && answered.status === 200 && freeMeter.counted >= freeMeter.limit * FREE_PLAN_WARN_SHARE && freeMeter.counted < freeMeter.limit && (await person.claimPlanNotice("free:80", c.now()))) {
     // One snapshot for every number in the message: the row's counted and real tokens, so the
     // ratio is the user's own and the 80% reading agrees with the /usage bar.
@@ -6534,7 +6537,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const own = freePlanOwnUsage(row);
     const counted = row?.counted ?? freeMeter.counted;
     notices.push(freePlanWarning({ counted, limit: freeMeter.limit, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }));
-    const task = userEmail(c, gate.config, "free_80", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }) }).catch(() => "failed");
+    const tip = own.cachedShare;
+    if (tip !== null && freeTipDue(tip)) notices.push(freeCacheTipText(tip));
+    const task = tip !== null && freeTipDue(tip)
+      ? userEmail(c, gate.config, "free_tip", identity.githubId, String(weekStart(c.now())), { trial: freeTipEmailValues({ counted, limit: freeMeter.limit, cachedShare: tip, cachedTokenWeight: gate.config.cachedTokenWeight }) }).catch(() => "failed")
+      : userEmail(c, gate.config, "free_80", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }) }).catch(() => "failed");
     if (c.background) c.background(task);
     else await task;
   }

@@ -49,6 +49,7 @@ export type UserEmailKind =
   | "trial_converted"
   | "welcome_free"
   | "free_80"
+  | "free_tip"
   | "free_100"
   | "tips_d0"
   | "nudge_30"
@@ -331,6 +332,24 @@ sina here, i built dl.new. thanks for signing up. if you skipped the connect ste
 
 you're at 80% of your free week: {realUsed} real tokens{cachePct}.
 {tip}
+
+your usage: https://dl.new/usage
+
+sina`,
+  },
+
+  // 3i-b. ENG-666: the Free plan at 80% of the week for an account caching badly (under 90% cached
+  // this week), in place of free_80, once per week. {cache} the week's cache share as a whole
+  // percent, {x} how much faster than the 95.5% mix their tokens burn (one decimal). Sina's final
+  // shape (15 Dec 12:4x): shorter, the guide link first, their own number once, an offer to help.
+  // No checklist, no plan name, no price, no upgrade pitch.
+  free_tip: {
+    subject: "your tokens are going {x}x faster than they should",
+    body: `hey,
+
+here's a visual guide and what we recommend: https://dl.new/caching
+
+this week {cache}% of what you sent was cached. if you need help optimizing your prompt, just reply to this email.
 
 your usage: https://dl.new/usage
 
@@ -685,7 +704,7 @@ export interface PlanWelcomeValues {
 }
 
 /** The trial emails' values (paid-web.ts trialEmailValues): every placeholder they use, as text. */
-export type TrialEmailValues = Partial<Record<"plan" | "price" | "promo" | "tokens" | "ends" | "limits" | "share" | "used" | "left" | "reason" | "bonus" | "upgrade" | "realUsed" | "cachePct" | "tip" | "message", string>>;
+export type TrialEmailValues = Partial<Record<"x" | "cache" | "plan" | "price" | "promo" | "tokens" | "ends" | "limits" | "share" | "used" | "left" | "reason" | "bonus" | "upgrade" | "realUsed" | "cachePct" | "tip" | "message", string>>;
 
 /** plan_reset's values (plan-reset.ts planResetValues). */
 export interface PlanResetValues {
