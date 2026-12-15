@@ -2520,6 +2520,24 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-676: whether a c1_low_cache email to this account is pending or was sent since `since`.
+   * The Free plan's 80% notice reads it, so free_tip (the same copy) never follows the mid-week
+   * warning. Keyed on the primary key's (github_id, kind) and parameterised, like the claim's own
+   * cooldown read.
+   */
+  async lowCacheEmailSince(githubId: number, since: number): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND kind = 'c1_low_cache' AND status IN ('pending', 'sent') AND day >= ? LIMIT 1", githubId, Math.floor(since / DAY_MS)).toArray().length > 0;
+  }
+
+  /**
+   * ENG-676: whether a free_tip email to this account is pending or was sent since `since` (the
+   * week's Monday). The low-cache run reads it, so c1_low_cache never follows free_tip.
+   */
+  async freeTipSince(githubId: number, since: number): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND kind = 'free_tip' AND status IN ('pending', 'sent') AND day >= ? LIMIT 1", githubId, Math.floor(since / DAY_MS)).toArray().length > 0;
+  }
+
+  /**
    * The accounts the 10-minute tick may send tips_d0 to: dl.new accounts (account numbers from
    * PAID_ACCOUNT_BASE) made between `from` and `to` (people.admitted_at), active, with an email,
    * not stopped, not an internal service account, and with no tips_d0 row yet or one failed

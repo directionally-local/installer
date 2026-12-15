@@ -173,7 +173,7 @@ import {
 } from "./user-email-send.js";
 import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
-import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage } from "./c1.js";
+import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage, type LowCacheWindow } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -2249,6 +2249,15 @@ function lowCacheBudgetFor(input: { plan: LowCachePlan; state: PlanState; usage:
   return { due: lowCacheDue({ usage, budgetCounted: budget.budgetCounted, daysLeft }), budgetCounted: budget.budgetCounted, usedCounted: budget.usedCounted };
 }
 
+/**
+ * ENG-676: one window's cache share to 4 decimal places, or null when it has no prompt tokens (no
+ * share to judge). The low_cache_check row records both windows this way.
+ */
+function lowCacheWindowShare(window: LowCacheWindow | undefined): number | null {
+  if (window === undefined || window.promptTokens <= 0) return null;
+  return Math.round((window.cachedTokens / window.promptTokens) * 10_000) / 10_000;
+}
+
 /** What one run of the low-cache warning did, per outcome (POST /admin/low-cache/run replies with this). */
 export interface LowCacheRunCounts {
   candidates: number;
@@ -2298,57 +2307,79 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
   // Every candidate is checked against its own plan: the daily email max is enforced by the
   // claim's budget, so slicing here could let a run of out-of-scope plans hide eligible ones.
   for (const candidate of candidates) {
+    // ENG-676: one check row per account the query returned, whatever the outcome. The windows
+    // are [the 10 before the most recent 10, the most recent 10]; a window with no prompt tokens
+    // has no share, so it is null.
+    const check = {
+      index: candidate.requests,
+      w1: lowCacheWindowShare(candidate.windows[candidate.windows.length - 1]),
+      w2: lowCacheWindowShare(candidate.windows[candidate.windows.length - 2]),
+    };
+    let sent = false;
     try {
-      const planFor = await lowCachePlanFor(env, config, candidate.githubId, now);
-      if (planFor === undefined) {
-        counts.notCovered += 1;
-        continue;
+      // ENG-676: free_tip and c1_low_cache are the same copy, so never both in one week.
+      if (await store.freeTipSince(candidate.githubId, week)) {
+        counts.skipped += 1;
+      } else {
+        const planFor = await lowCachePlanFor(env, config, candidate.githubId, now);
+        if (planFor === undefined) {
+          counts.notCovered += 1;
+        } else {
+          const usage = { promptTokens: candidate.promptTokens, cachedTokens: candidate.cachedTokens, completionTokens: candidate.completionTokens, days: candidate.days, requests: candidate.requests, windows: candidate.windows, models: candidate.models };
+          const budget = lowCacheBudgetFor({ plan: planFor.plan, state: planFor.state, usage, config, daysLeft });
+          if (!budget.due) {
+            counts.notDue += 1;
+          } else {
+            const share = cacheShare(candidate.promptTokens, candidate.cachedTokens)!;
+            // ENG-665: no holdout, every account is emailed while the warning is Sina's early alarm.
+            const variant = await lowCacheVariant(candidate.githubId, false);
+            const assigned = {
+              variant,
+              cacheShare: Math.round(share * 10_000) / 10_000,
+              budgetUsedPct: budget.budgetCounted > 0 ? Math.round((budget.usedCounted / budget.budgetCounted) * 1000) / 10 : 0,
+            };
+            if (variant === "control") {
+              // Assigned but never emailed: the control arm's rows are the holdout's denominator.
+              await store.funnelEventOnce({ id: `c1_assigned:${candidate.githubId}`, at: now, event: "c1_assigned", account: candidate.githubId, props: assigned });
+            } else {
+              const outcome = await deliverUserEmail({
+                store: store as unknown as UserEmailStore,
+                routes,
+                config,
+                unsubscribeKey: key,
+                base: config.publicUrl ?? EMAIL_STOP_BASE,
+                kind: "c1_low_cache",
+                githubId: candidate.githubId,
+                period: String(week),
+                now,
+                ...(candidate.retry ? { retry: true } : {}),
+                cooldownDays: C1_COOLDOWN_DAYS,
+                lowCache: { cache: cachePercentText(share), x: burnText(burnMultiple(candidate.promptTokens, candidate.cachedTokens, config.cachedTokenWeight)) },
+              });
+              outcomes.push(outcome);
+              counts[outcome] += 1;
+              sent = outcome === "sent";
+              // Assigned once: only a send (or the control) writes the assignment, so a claim refused
+              // by the day's budget or another email can still be emailed tomorrow.
+              if (sent) {
+                await store.funnelEventOnce({ id: `c1_assigned:${candidate.githubId}`, at: now, event: "c1_assigned", account: candidate.githubId, props: assigned });
+                await store.funnelEvent({ id: `c1_sent:${candidate.githubId}`, at: now, event: "c1_sent", account: candidate.githubId, props: { variant: "email" } });
+              }
+              if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
+            }
+          }
+        }
       }
-      const usage = { promptTokens: candidate.promptTokens, cachedTokens: candidate.cachedTokens, completionTokens: candidate.completionTokens, days: candidate.days, requests: candidate.requests, windows: candidate.windows, models: candidate.models };
-      const budget = lowCacheBudgetFor({ plan: planFor.plan, state: planFor.state, usage, config, daysLeft });
-      if (!budget.due) {
-        counts.notDue += 1;
-        continue;
-      }
-      const share = cacheShare(candidate.promptTokens, candidate.cachedTokens)!;
-      // ENG-665: no holdout, every account is emailed while the warning is Sina's early alarm.
-      const variant = await lowCacheVariant(candidate.githubId, false);
-      const assigned = {
-        variant,
-        cacheShare: Math.round(share * 10_000) / 10_000,
-        budgetUsedPct: budget.budgetCounted > 0 ? Math.round((budget.usedCounted / budget.budgetCounted) * 1000) / 10 : 0,
-      };
-      if (variant === "control") {
-        // Assigned but never emailed: the control arm's rows are the holdout's denominator.
-        await store.funnelEventOnce({ id: `c1_assigned:${candidate.githubId}`, at: now, event: "c1_assigned", account: candidate.githubId, props: assigned });
-        continue;
-      }
-      const outcome = await deliverUserEmail({
-        store: store as unknown as UserEmailStore,
-        routes,
-        config,
-        unsubscribeKey: key,
-        base: config.publicUrl ?? EMAIL_STOP_BASE,
-        kind: "c1_low_cache",
-        githubId: candidate.githubId,
-        period: String(week),
-        now,
-        ...(candidate.retry ? { retry: true } : {}),
-        cooldownDays: C1_COOLDOWN_DAYS,
-        lowCache: { cache: cachePercentText(share), x: burnText(burnMultiple(candidate.promptTokens, candidate.cachedTokens, config.cachedTokenWeight)) },
-      });
-      outcomes.push(outcome);
-      counts[outcome] += 1;
-      // Assigned once: only a send (or the control) writes the assignment, so a claim refused by
-      // the day's budget or another email can still be emailed tomorrow.
-      if (outcome === "sent") {
-        await store.funnelEventOnce({ id: `c1_assigned:${candidate.githubId}`, at: now, event: "c1_assigned", account: candidate.githubId, props: assigned });
-        await store.funnelEvent({ id: `c1_sent:${candidate.githubId}`, at: now, event: "c1_sent", account: candidate.githubId, props: { variant: "email" } });
-      }
-      if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
     } catch (error) {
       counts.failed += 1;
       console.error("user emails (c1_low_cache): candidate failed", error instanceof Error ? error.name : "error");
+    }
+    // ENG-676: the check row, one per evaluation. Never let a failed write break the run: a lost
+    // check is better than a lost email.
+    try {
+      await store.funnelEvent({ id: `low_cache_check:${candidate.githubId}:${now}`, at: now, event: "low_cache_check", account: candidate.githubId, props: { ...check, sent } });
+    } catch (error) {
+      console.error("user emails (c1_low_cache): check not recorded", error instanceof Error ? error.name : "error");
     }
   }
   logUserEmails("c1_low_cache", outcomes);
@@ -6530,21 +6561,27 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // week reaches, so the message agrees with itself and with the /usage bar. ENG-666: an account
   // caching badly this week (under 90%) gets one short tip instead of the plan line, as free_tip in
   // place of free_80, while it can still change how it works; at or above 90% cached free_80 is
-  // exactly as it was. One branch, one email, one per-week claim.
-  if (freeMeter && answered.status === 200 && freeMeter.counted >= freeMeter.limit * FREE_PLAN_WARN_SHARE && freeMeter.counted < freeMeter.limit && (await person.claimPlanNotice("free:80", c.now()))) {
+  // exactly as it was. One branch, one email, one per-week claim. ENG-676: free_tip and
+  // c1_low_cache are the same copy, so a mid-week warning pending or sent in the last 4 weeks
+  // skips the notice quietly and leaves the week's claim unclaimed.
+  if (freeMeter && answered.status === 200 && freeMeter.counted >= freeMeter.limit * FREE_PLAN_WARN_SHARE && freeMeter.counted < freeMeter.limit) {
     // One snapshot for every number in the message: the row's counted and real tokens, so the
     // ratio is the user's own and the 80% reading agrees with the /usage bar.
     const row = (await person.meters(c.now())).models.find((entry) => entry.model === DEEPSEEK_MODEL);
     const own = freePlanOwnUsage(row);
     const counted = row?.counted ?? freeMeter.counted;
-    notices.push(freePlanWarning({ counted, limit: freeMeter.limit, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }));
-    const tip = own.cachedShare;
-    if (tip !== null && freeTipDue(tip)) notices.push(freeCacheTipText(tip));
-    const task = tip !== null && freeTipDue(tip)
-      ? userEmail(c, gate.config, "free_tip", identity.githubId, String(weekStart(c.now())), { trial: freeTipEmailValues({ counted, limit: freeMeter.limit, cachedShare: tip, cachedTokenWeight: gate.config.cachedTokenWeight }) }).catch(() => "failed")
-      : userEmail(c, gate.config, "free_80", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }) }).catch(() => "failed");
-    if (c.background) c.background(task);
-    else await task;
+    const tip = own.cachedShare !== null && freeTipDue(own.cachedShare) ? own.cachedShare : null;
+    if (tip !== null && (await directory(c).lowCacheEmailSince(identity.githubId, c.now() - C1_COOLDOWN_DAYS * DAY_MS))) {
+      // They already have this email: send nothing and claim nothing.
+    } else if (await person.claimPlanNotice("free:80", c.now())) {
+      notices.push(freePlanWarning({ counted, limit: freeMeter.limit, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }));
+      if (tip !== null) notices.push(freeCacheTipText(tip));
+      const task = tip !== null
+        ? userEmail(c, gate.config, "free_tip", identity.githubId, String(weekStart(c.now())), { trial: freeTipEmailValues({ counted, limit: freeMeter.limit, cachedShare: tip, cachedTokenWeight: gate.config.cachedTokenWeight }) }).catch(() => "failed")
+        : userEmail(c, gate.config, "free_80", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }) }).catch(() => "failed");
+      if (c.background) c.background(task);
+      else await task;
+    }
   }
   // A personal notice (personal-notice.ts), at most once a UTC day: out of band, in x-dl-notice.
   // Its text only: the claim URL is a bearer link, so it never enters the answer or the header.

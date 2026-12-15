@@ -214,6 +214,7 @@ describe("funnel-events: the rows", () => {
       // Experiment C1's branch events: their own counts are what's read.
       c1_assigned: null,
       c1_sent: null,
+      low_cache_check: null, // ENG-676: one row per account the rule evaluated
       r1_assigned: null, // a branch event (ENG-478): its own count is what's read
       r1_shown: null, // a branch event (ENG-478): its own count is what's read
       invite_shown: null, // a branch event (ENG-479): its own count is what's read

@@ -32,17 +32,12 @@ const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHU
 // No GITHUB_CLIENT_SECRET: with one set, the admin sign-in tries a real GitHub exchange.
 const VARS = { TOKEN_SIGNING_KEY: BASE.TOKEN_SIGNING_KEY, OPENROUTER_API_KEY: BASE.OPENROUTER_API_KEY, GITHUB_CLIENT_ID: BASE.GITHUB_CLIENT_ID, ...PAID_VARS, PAID_PLANS: "true", RESEND_API_KEY: "re_test_key", FREE_PLAN: "on", SPEED_PROBES: "false" };
 
-/** The copy, verbatim (user-emails.ts c1_low_cache), before the utm tags. */
-const COPY = `hello,
-hope you're well.
+/** The copy, verbatim (user-emails.ts c1_low_cache, the same body as free_tip), before the utm tags. */
+const COPY = `hey,
 
-this week {cache}% of what you sent was cached (across dl about 96% of tokens sent are cached), so your tokens go about {x}x faster than the planned cache rate.
+here's a visual guide and what we recommend: https://dl.new/caching
 
-Joe's checklist:
-- Keep one long session per task, and /compact instead of starting a new chat.
-- Stay on one agent and one model until the task is done.
-
-how to fix it, with worked examples: https://dl.new/caching
+this week {cache}% of what you sent was cached. if you need help optimizing your prompt, just reply to this email.
 
 your usage: https://dl.new/usage
 
@@ -153,7 +148,7 @@ function propsOf(row: Record<string, unknown>): Record<string, unknown> {
 }
 
 describe("c1_low_cache: who gets it", () => {
-  it("emails an eligible Free account once, with Joe's checklist and the guide link", async () => {
+  it("emails an eligible Free account once, with the approved copy and the guide link", async () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
     await week(s, id);
@@ -168,12 +163,12 @@ describe("c1_low_cache: who gets it", () => {
     const utm = "?utm_source=email&utm_medium=email&utm_campaign=c1_low_cache";
     const expected = COPY.replace("{cache}", "75").replace("{x}", "4.1").replace("https://dl.new/caching", `https://dl.new/caching${utm}`).replace("https://dl.new/usage", `https://dl.new/usage${utm}`);
     assert.ok(text.startsWith(expected), text.split("\n")[0]);
-    assert.match(text, /75% of what you sent was cached \(across dl about 96% of tokens sent are cached\)/);
-    assert.match(text, /about 4\.1x faster than the planned cache rate/);
+    assert.match(text, /75% of what you sent was cached\./);
+    assert.match(text, /if you need help optimizing your prompt, just reply to this email\./);
     assert.match(text, /utm_campaign=c1_low_cache/);
-    // Joe's checklist as dlnew-website#395 has it (his two bullets), and no more than that.
-    for (const line of ["Joe's checklist:", "- Keep one long session per task, and /compact instead of starting a new chat.", "- Stay on one agent and one model until the task is done."]) assert.ok(text.includes(line), line);
-    assert.doesNotMatch(text, /3 things|[Rr]un \/compact instead of starting a new chat\./);
+    // ENG-676: Sina's approved copy, the same body as free_tip. No name, no checklist, no
+    // "planned cache rate", no plan name or price.
+    for (const gone of ["joe", "checklist", "planned cache rate", "across dl", "/compact", "$7", "free plan"]) assert.ok(!text.toLowerCase().includes(gone), `no ${gone} in the email`);
     assert.equal((text.match(/https:\/\/dl\.new\/caching/g) ?? []).length, 1, "one guide link");
     // No plan figure, no 7x in the email (Ash: the 7x line is NOT in the email).
     assert.doesNotMatch(text, /7x|\b(62M|46M|300M|1B|\$\d+)/);
@@ -210,6 +205,7 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(c1Sent(s).length, 0);
     assert.equal(c1Rows(s).length, 0);
     assert.equal(events(s, "c1_assigned").length, 0);
+    assert.equal(events(s, "low_cache_check").length, 0, "the run never evaluated anyone");
   });
 
   it("leaves out a week whose last 20 requests are at or above 80% cached", async () => {
@@ -263,6 +259,15 @@ describe("c1_low_cache: who gets it", () => {
     await daily(s);
 
     assert.equal(c1Sent(s).length, 0);
+    // ENG-676: the check records both windows, so a week that looks bad over the whole week but
+    // is caching well now is visible as such.
+    const rows = events(s, "low_cache_check");
+    assert.equal(rows.length, 1);
+    const props = propsOf(rows[0]!);
+    assert.equal(props.index, 40);
+    assert.equal(props.w1, 0.96, "the most recent window");
+    assert.equal(props.w2, 0.96, "the window before it");
+    assert.equal(props.sent, false);
   });
 
   it("sends exactly one email when the last 10 are 70% and the 10 before are 78%", async () => {
@@ -353,6 +358,7 @@ describe("c1_low_cache: who gets it", () => {
 
     assert.equal(c1Sent(s).length, 0);
     assert.equal(events(s, "c1_assigned").length, 0, "not assigned again");
+    assert.equal(events(s, "low_cache_check").length, 0, "the query never returned it");
   });
 
   it("leaves out admins, internal service accounts, unsubscribed people and people with no email", async () => {
@@ -385,6 +391,76 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(c1Sent(s).length, 1);
     assert.equal(c1Rows(s).length, 1);
     assert.equal(events(s, "c1_assigned").length, 1);
+  });
+
+  it("writes one low_cache_check per evaluated account, with index, w1, w2 and sent (ENG-676)", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    await week(s, id);
+
+    await daily(s);
+
+    const rows = events(s, "low_cache_check");
+    assert.equal(rows.length, 1, "one check for the one account the query returned");
+    assert.equal(rows[0]!.account, id);
+    assert.deepEqual(propsOf(rows[0]!), { index: 30, w1: 0.75, w2: 0.75, sent: true });
+  });
+
+  it("records sent=false for a week that does not qualify", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    await week(s, id, 5_000_000, 0.8);
+
+    await daily(s);
+
+    assert.equal(c1Sent(s).length, 0, "80% is at the line");
+    const rows = events(s, "low_cache_check");
+    assert.equal(rows.length, 1);
+    assert.deepEqual(propsOf(rows[0]!), { index: 30, w1: 0.8, w2: 0.8, sent: false });
+  });
+
+  it("sends at 79% in both windows and not at 81%", async () => {
+    const low = await world();
+    const lowId = await idWithVariant(low, "email", 5000);
+    await week(low, lowId, 5_000_000, 0.79);
+    await daily(low);
+    assert.equal(c1Sent(low).length, 1, "79% is under the line");
+    assert.equal(propsOf(events(low, "low_cache_check")[0]!).sent, true);
+
+    const high = await world();
+    const highId = await idWithVariant(high, "email", 5000);
+    await week(high, highId, 5_000_000, 0.81);
+    await daily(high);
+    assert.equal(c1Sent(high).length, 0, "81% is over the line");
+    assert.equal(propsOf(events(high, "low_cache_check")[0]!).sent, false);
+  });
+
+  it("sends a 300K-token week with two low windows: there is no token floor", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    await week(s, id, 300_000, 0.5);
+
+    await daily(s);
+
+    assert.equal(c1Sent(s).length, 1);
+    assert.equal(propsOf(events(s, "low_cache_check")[0]!).index, 30);
+  });
+
+  it("skips an account that already got free_tip this week (ENG-676)", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 5000);
+    await week(s, id);
+    await s.namespaces.DIRECTORY!.instances.get("directory")!.state.db.prepare(
+      "INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, 'free_tip', ?, 'sent', 1, ?, ?, ?)",
+    ).run(id, String(WEEK), Math.floor(RUN / DAY), RUN - 3_600_000, RUN - 3_600_000);
+
+    await daily(s);
+
+    assert.equal(c1Sent(s).length, 0, "free_tip already went this week");
+    assert.equal(c1Rows(s).length, 0);
+    const rows = events(s, "low_cache_check");
+    assert.equal(rows.length, 1, "still evaluated, and recorded");
+    assert.equal(propsOf(rows[0]!).sent, false);
   });
 });
 
