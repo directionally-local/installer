@@ -203,10 +203,12 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // Fireworks Ultra-fast (ENG-266): a per-person pilot for the GitHub ids in
       // `providerAllowlist.fireworks`, and nobody else (providers.ts providerAllows). It is a
       // first-choice upstream, not a fallback: for everyone off its list it never appears in
-      // routing. Orders first so an allowlisted person always starts here. Fireworks list prices
-      // for the 1214 Ultra-fast router, USD per million tokens (input / cache read / output),
-      // 2026-12-16 (ENG-686).
-      { provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 0.375, cached: 0.0075, output: 1.5 } },
+      // routing. Orders first so an allowlisted person always starts here. Fireworks prices for
+      // the 1214 Ultra-fast router, USD per million tokens (input / cache read / output),
+      // 2026-12-16 (ENG-686), from the account's live billing summary: the "DeepSeek V4.1 Flash
+      // 1214 (Ultrafast)" bucket is billed at 1.2e-6 / 2.4e-8 / 4.8e-6 per token ($1.20 / $0.024
+      // / $4.80 per Mtok), the same as 1017 Ultra-fast, not models.dev's 0.375 / 0.0075 / 1.50.
+      { provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 1.2, cached: 0.024, output: 4.8 } },
       // Open Relay, before Luminal while `providerModels.openrelay` lists it, for the people in
       // `firstChoicePercent.openrelay.deepseek-v4.1-flash-1017` (providers.ts firstChoiceFor). Its prices
       // (https://openrelay.inc/models/deepseek-v4.1-flash, matched against `cost_nano_usd` on
@@ -456,7 +458,7 @@ export function creditPrices(model: FreeModel): Prices {
  * The version of the price table. Bump it in the same change whenever any model's `prices` or
  * `creditPrices` change, so a ledger row says which rates it was costed at.
  */
-export const RATE_VERSION = "2026-12-16";
+export const RATE_VERSION = "2026-12-16b";
 
 /**
  * What one provider attempt costs at list rate: OpenRouter is billed at the model's own list
