@@ -225,6 +225,13 @@ export type RegistrySettingsConfig = {
    * get Luminal first. Only while `providerModels.openrelay` lists DeepSeek and Open Relay can serve.
    */
   "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": number;
+  /**
+   * ENG-709: the share of people, 0 to 100, whose DeepSeek requests with an estimated real
+   * prompt under `LUMINAL_SHORT_PROMPT_TOKENS` are served by Luminal first (sticky split on
+   * `splitBucket(personId, "luminal", model.id)`). 0 (the default): nobody. Long prompts keep
+   * the normal routing (Open Relay first when its share is set).
+   */
+  "luminalShortPromptPercent.deepseek-v4.1-flash-1017": number;
   "providerStatus.deepinfra": ProviderStatus;
   "providerCredit.deepinfra": number;
   "providerWeeklyCredit.deepinfra": number | undefined;
@@ -331,6 +338,7 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "modelWeeklyCredit.openrelay.kimi-k3.1-pro": undefined,
   // Nobody is sent to Open Relay first until a share is set.
   "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 0,
+  "luminalShortPromptPercent.deepseek-v4.1-flash-1017": 0,
   "providerStatus.deepinfra": "paused",
   "providerCredit.deepinfra": 1000,
   "providerWeeklyCredit.deepinfra": 25,
@@ -667,6 +675,28 @@ export function splitBucket(personId: string | number, provider: string, modelId
     hash = Math.imul(hash, 0x01000193);
   }
   return (hash >>> 0) % 100;
+}
+
+/** ENG-709: the estimated real prompt-token cutoff for the short-prompt Luminal share; the cut is exclusive (under it). */
+export const LUMINAL_SHORT_PROMPT_TOKENS = 50_000;
+
+/** ENG-709: the share of people, 0 to 100, whose short DeepSeek prompts go to Luminal first; 0 when unset. */
+export function luminalShortPromptPercent(config: Partial<RegistrySettingsConfig>, model: FreeModel): number {
+  const value = (config as Record<string, unknown>)[`luminalShortPromptPercent.${modelKey(model)}`];
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
+}
+
+/**
+ * ENG-709: whether Luminal is tried first for this request: the person's sticky place in the
+ * Luminal split (`splitBucket`) is under `luminalShortPromptPercent`, and the estimated real
+ * prompt tokens are under `LUMINAL_SHORT_PROMPT_TOKENS`. A caller without an id or a prompt size
+ * is outside the split. Not canary-capped: Luminal is DeepSeek's own provider.
+ */
+export function luminalShortPromptFor(config: Partial<RegistrySettingsConfig>, model: FreeModel, personId: string | number | undefined, promptTokens: number | undefined): boolean {
+  const percent = luminalShortPromptPercent(config, model);
+  if (percent <= 0 || personId === undefined || promptTokens === undefined || !(promptTokens < LUMINAL_SHORT_PROMPT_TOKENS)) return false;
+  if (percent >= 100) return true;
+  return splitBucket(personId, "luminal", model.id) < percent;
 }
 
 /**

@@ -1122,6 +1122,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": usd(env.OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017"]!, "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
     "modelWeeklyCredit.openrelay.kimi-k3.1-pro": usd(env.OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.openrelay.kimi-k3.1-pro"]!, "OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
     "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": share("OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.openrelay.deepseek-v4.1-flash-1017"]),
+    "luminalShortPromptPercent.deepseek-v4.1-flash-1017": share("LUMINAL_SHORT_PROMPT_PERCENT_DEEPSEEK_V4_1_FLASH", d["luminalShortPromptPercent.deepseek-v4.1-flash-1017"]),
     // ENG-385: the canary cap's force is a runtime setting only (no env name).
     "percent.force.openrelay.deepseek-v4.1-flash-1017": d["percent.force.openrelay.deepseek-v4.1-flash-1017"],
     "providerStatus.deepinfra": status("DEEPINFRA_STATUS", d["providerStatus.deepinfra"]),

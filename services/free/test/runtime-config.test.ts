@@ -141,6 +141,7 @@ describe("runtime settings (units)", () => {
       "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": null,
       "modelWeeklyCredit.openrelay.kimi-k3.1-pro": null,
       "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 0,
+      "luminalShortPromptPercent.deepseek-v4.1-flash-1017": 0,
       "percent.force.openrelay.deepseek-v4.1-flash-1017": null,
       "providerStatus.deepinfra": "paused",
       "providerCredit.deepinfra": 1000,

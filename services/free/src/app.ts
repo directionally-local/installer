@@ -78,7 +78,7 @@ import {
   type SignInRefusal,
 } from "./messages.js";
 import { codeAge, confirmPage, consentPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
-import { chargedTokens, costAtPrices, costOf, DEEPSEEK_MAX_OUTPUT_TOKENS, estimateCostUsd, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, streamedOutputTokens, type Usage } from "./quota.js";
+import { chargedTokens, costAtPrices, costOf, DEEPSEEK_MAX_OUTPUT_TOKENS, estimateCostUsd, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, realisticPromptTokens, streamedOutputTokens, type Usage } from "./quota.js";
 import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, attemptListPrices, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { EMAIL_CODE_TTL_MS } from "./paid-auth.js";
@@ -118,7 +118,7 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, configuredUpstreams, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, configuredUpstreams, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { sendDueClaimEmails } from "./claim-backfill.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
@@ -1540,10 +1540,11 @@ function servingModel(
   personId?: number,
   fast = false,
   team = false,
+  promptTokens?: number,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
   const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team), gate.cooledDown ?? []);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens), gate.cooledDown ?? []);
 }
 
 /**
@@ -1574,6 +1575,7 @@ export function routeServing(
   fast = false,
   recentlyOk?: readonly ProviderId[],
   team = false,
+  promptTokens?: number,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   // ENG-189: a team seat's DeepSeek is costed on Luminal and Autoloops, so its traffic must not
   // ride the global split (or the owner's `primaryUpstream` pin) to Open Relay or DeepInfra.
@@ -1597,9 +1599,14 @@ export function routeServing(
     // budgets), split into the ones this person is sent to first and the rest. A Fast plan
     // (`fast`) reaches the gated Ultra-fast upstream; a standard plan never does.
     const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId, fast);
+    const usual = usualServing(requested, gate, config);
+    // ENG-709: a short prompt from a person in Luminal's sticky share goes to Luminal first, with
+    // the ready first-choice upstreams (Open Relay, DeepInfra, ...) as its backups.
+    if (!fast && usual && !usual.fallback && usual.provider === "luminal" && luminalShortPromptFor(config, requested, personId, promptTokens)) {
+      return { model: onUpstream(requested, "luminal"), provider: "luminal", fallback: false, backups: ready };
+    }
     const chosen = ready.filter((provider) => firstChoiceServing(config, requested, provider, personId, fast, recentlyOk));
     const rest = ready.filter((provider) => !chosen.includes(provider));
-    const usual = usualServing(requested, gate, config);
     // The usual provider is a backup only when it serves the same model (not the model's fallback),
     // and it goes last: after the other ready first-choice upstreams (ENG-353), so DeepSeek's own
     // provider (Luminal) is the last backup behind Open Relay and DeepInfra.
@@ -6390,9 +6397,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
 
   if (gate.paused) return pausedError(await headers());
+  const promptEstimate = estimatePromptTokens(bodyBytes);
+  const promptTokens = realisticPromptTokens(promptEstimate);
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId, fastPlan, planState?.team !== undefined);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, fastPlan, planState?.team !== undefined, promptTokens);
   if (!serving) {
     if (providerExhausted(requested.provider, gate.config, gate)) {
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
@@ -6439,7 +6448,6 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const askedMax = numberOrUndefined(body.max_tokens) ?? numberOrUndefined(body.max_completion_tokens);
   // The GPT-6 launch bonus caps output per request.
   const requestedMax = planServe?.maxOutputTokens !== undefined ? Math.min(askedMax ?? planServe.maxOutputTokens, planServe.maxOutputTokens) : askedMax;
-  const promptEstimate = estimatePromptTokens(bodyBytes);
   // The requested model’s pool pays for the request, even when its fallback serves it: someone
   // who asks for Sol spends Sol’s allowance, not Luna’s.
   let pool = effective.pool;
@@ -6544,7 +6552,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // over the Standard route, never the Ultra-fast upstream (ENG-274): that upstream is for the
   // plan's own week. The reservation keeps its topup source; only the upstream changes.
   if (reservation.ok && fastPlan && reservation.source === "topup") {
-    const standard = servingModel(effective, gate, gate.config, identity.githubId, false, planState?.team !== undefined);
+    const standard = servingModel(effective, gate, gate.config, identity.githubId, false, planState?.team !== undefined, promptTokens);
     if (standard) serving = standard;
   }
   // The trial filled up between the read and the reservation (requests in parallel).
@@ -6576,7 +6584,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return planRefusalResponse(next, quotaHeaders(reservation.allowance));
     }
     const nextModel = modelById(next.model)!;
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, fastPlan, planState?.team !== undefined);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, fastPlan, planState?.team !== undefined, promptTokens);
     if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     planServe = next;
     requested = nextModel;
