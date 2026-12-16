@@ -218,8 +218,8 @@ describe("admin dashboard numbers", () => {
     await admit(100, "alice", "2026-10-12");
     await admit(101, "bob", "2026-10-13");
     await admit(102, "carol", "2026-10-26");
-    // Bob has paid (Pro), so his cap hit counts as paid rather than free.
-    await directory.recordPayment({ id: "in_bob", githubId: 101, kind: "pro", amountCents: 500, at: NOW });
+    // Bob pays inside the week of 10-12, so his cap hit that week counts as paid.
+    await directory.recordPayment({ id: "in_bob", githubId: 101, kind: "pro", amountCents: 500, at: at("2026-10-13") });
     // GPT-6 requests: the limits table holds them to the GPT-6 budget.
     const request = (githubId: number, when: string, costUsd: number, chargedTokens = 1000) =>
       directory.recordRequest({
@@ -245,8 +245,10 @@ describe("admin dashboard numbers", () => {
     await event(100, "2026-10-14");
     await request(101, "2026-10-13", 6);
     await event(101, "2026-10-13");
-    // Week of 10-19: alice once.
-    await request(100, "2026-10-20", 0.2);
+    // Week of 10-19: alice reaches the $5 cap. She only pays in the current week (below), so
+    // that earlier week still counts as a free cap hit.
+    await request(100, "2026-10-20", 5.5);
+    await directory.recordPayment({ id: "in_alice", githubId: 100, kind: "pro", amountCents: 500, at: NOW });
     // Week of 10-26: bob once; carol on three days (two things on the 26th count once).
     await request(101, "2026-10-27", 0.1);
     await request(102, "2026-10-26", 0.2);
@@ -346,14 +348,16 @@ describe("admin dashboard numbers", () => {
     const byWeek = Object.fromEntries(rows.map((row) => [row.week_start, [Number(row.capped_free), Number(row.capped_paid)]]));
     assert.deepEqual(byWeek["2026-09-14"], [0, 0]);
     assert.deepEqual(byWeek["2026-10-12"], [0, 1]);
-    assert.deepEqual(byWeek["2026-11-02"], [2, 0]);
+    assert.deepEqual(byWeek["2026-10-19"], [1, 0]);
+    assert.deepEqual(byWeek["2026-11-02"], [1, 1]);
     const response = await service.request("GET", "/admin/people/plan-week", { headers: { cookie } });
     assert.equal(response.status, 200);
     const body = (await response.json()) as { people: unknown[]; total: number; capHits: Array<{ weekStart: string; cappedFree: number; cappedPaid: number }> };
     assert.equal(body.capHits.length, 8);
     const week = (start: string) => body.capHits.find((entry) => entry.weekStart === start);
     assert.deepEqual(week("2026-10-12"), { weekStart: "2026-10-12", cappedFree: 0, cappedPaid: 1 });
-    assert.deepEqual(week("2026-11-02"), { weekStart: "2026-11-02", cappedFree: 2, cappedPaid: 0 });
+    assert.deepEqual(week("2026-10-19"), { weekStart: "2026-10-19", cappedFree: 1, cappedPaid: 0 });
+    assert.deepEqual(week("2026-11-02"), { weekStart: "2026-11-02", cappedFree: 1, cappedPaid: 1 });
   });
 
   it("shows global spend against the caps, with admins kept apart", async () => {

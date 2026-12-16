@@ -182,7 +182,7 @@ export interface LimitHit {
   usdLimit: number | null;
 }
 
-/** One week of the cap-hit history: distinct people who reached a weekly cap, split by whether they ever paid. */
+/** One week of the cap-hit history: distinct people who reached a weekly cap, split by whether they had paid by the end of that week. */
 export interface CapHitWeek {
   weekStart: number;
   cappedFree: number;
@@ -666,7 +666,7 @@ function limitHitRows(sql: Sql, input: { now: number; adminIds: readonly number[
               MIN(CASE WHEN l.token_limit > 0 AND l.tokens >= l.token_limit * ${TOKEN_LIMIT_SHARE} THEN l.day END) AS token_day,
               MIN(CASE WHEN l.cost >= l.usd_limit THEN l.day END) AS usd_day,
               MAX(l.tokens) AS tokens, MAX(l.cost) AS cost, MAX(l.token_limit) AS token_limit, MAX(l.usd_limit) AS usd_limit,
-              MAX(EXISTS (SELECT 1 FROM payments pay WHERE pay.github_id = l.github_id AND pay.amount_cents > 0)) AS paid
+              MAX(EXISTS (SELECT 1 FROM payments pay WHERE pay.github_id = l.github_id AND pay.amount_cents > 0 AND pay.at < (l.week + 7) * ${DAY_MS})) AS paid
        FROM limited l LEFT JOIN people p ON p.github_id = l.github_id
        GROUP BY l.week, l.github_id
        HAVING token_day IS NOT NULL OR usd_day IS NOT NULL`,
