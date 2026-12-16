@@ -182,6 +182,7 @@ const ROUTES: Record<string, PaidRoute> = {
   "/web/account/notice/claim": { POST: claimAccountNotice },
   "/web/account/email": { POST: contactEmailStart },
   "/web/account/email/verify": { POST: contactEmailVerify },
+  "/web/account/heard-from": { POST: heardFrom },
   "/web/settings": { GET: getSettings, PUT: putSettings },
   "/web/api-keys": { GET: listApiKeys, POST: createApiKey },
   "/web/billing/portal": { POST: billingPortal },
@@ -1334,6 +1335,12 @@ function packCatalog(
   });
 }
 
+/**
+ * ENG-697: the allowed answers to "How did you hear about dl?". "skipped" is an answer too: it
+ * lets the readout show the response rate. Stored as heard_from on people.
+ */
+export const HEARD_FROM = ["x", "reddit", "hackernews", "producthunt", "youtube", "friend", "community", "search", "ai", "github", "other", "skipped"] as const;
+
 /** GET /web/account's body (also in every session response). */
 export async function accountView(c: Ctx, accountNumber: number) {
   const { config } = await runtime(c);
@@ -1411,6 +1418,8 @@ export async function accountView(c: Ctx, accountNumber: number) {
   return {
     accountId: accountIdOf(accountNumber),
     email: stored?.email ?? null,
+    // ENG-697: the sign-up answer, or null while the account hasn't answered (the question is asked once).
+    heardFrom: stored?.heard_from ?? null,
     identities: identities.map((identity) =>
       identity.kind === "github"
         ? { kind: "github", login: identity.label ?? (identity.subject === String(accountNumber) ? (stored?.login ?? null) : null) }
@@ -1489,6 +1498,25 @@ async function claimAccountNotice(c: Ctx): Promise<Response> {
   await directory(c).personalNoticeClaimed(notice.token, now, undefined);
   await account(c, caller.account).stopPersonalNotice(notice.token);
   return json(await accountView(c, caller.account));
+}
+
+/**
+ * POST /web/account/heard-from {heardFrom, heardFromText?}: ENG-697. Records the optional
+ * "How did you hear about dl?" answer once (the first answer wins; "skipped" is an answer).
+ * "other" needs 1 to 100 characters of text; text is ignored for the other choices. Nothing about
+ * the plan, tokens or keys changes here.
+ */
+async function heardFrom(c: Ctx): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  const body = (await readJson(c)) ?? {};
+  const value = typeof body.heardFrom === "string" ? body.heardFrom.trim().toLowerCase() : "";
+  if (!(HEARD_FROM as readonly string[]).includes(value)) return apiError(400, "invalid_heard_from", `Send heardFrom: one of ${HEARD_FROM.join(", ")}.`);
+  const raw = typeof body.heardFromText === "string" ? body.heardFromText.trim() : "";
+  if (value === "other" && (raw.length < 1 || raw.length > 100)) return apiError(400, "invalid_heard_from_text", "Say how in 1 to 100 characters.");
+  const text = value === "other" ? raw : null;
+  if (!(await directory(c).setHeardFrom(caller.account, value, text, c.now()))) return apiError(404, "not_found", "No such account.");
+  return json({ ok: true, heardFrom: value, heardFromText: text });
 }
 
 /** POST /web/account/email {email}: a code to the new contact address. */

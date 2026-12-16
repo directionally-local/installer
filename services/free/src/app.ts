@@ -8461,6 +8461,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         checks: checks.get(person.github_id),
         // The contact email from the sign-in step, and whether they asked for product updates.
         contact: { address: person.email ?? null, updates: person.email_updates === null ? null : person.email_updates === 1, stopped: person.email_stop === 1 },
+        // ENG-697: the optional "How did you hear about dl?" answer ("skipped" when passed).
+        heardFrom: person.heard_from ?? null,
+        heardFromText: person.heard_from_text ?? null,
+        heardFromAt: person.heard_from_at === null ? null : new Date(person.heard_from_at).toISOString(),
         networks: networks.get(person.github_id) ?? 0,
         allowance: allowanceView(allowance),
         // An admin's own weekly caps for this person (a grant, or POST /admin/people/:id/grant); null: the level's.
