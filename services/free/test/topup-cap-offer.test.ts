@@ -84,6 +84,30 @@ describe("the cap-hit pack line: a paid plan's 402", () => {
     assert.match(text, /1\. add 1B DeepSeek tokens for \$20: https:\/\/dl\.new\/usage\?buy=ds-1b/);
   });
 
+  it("a cost-guard refusal names the real-token cap, carries the pack line and sends the plan_cap email (ENG-512)", async () => {
+    const { service, token } = await world({ PLAN_COST_GUARD: "enforce", PLAN_COST_PLUS: "1000" });
+    await subscribe(service, "plus");
+    service.setLuminal(() => big());
+    assert.equal((await chat(service, token, MODEL)).status, 200);
+    await service.settle();
+    const refused = await chat(service, token, MODEL);
+    assert.equal(refused.status, 402, await refused.clone().text());
+    await service.settle();
+    const error = ((await refused.json()) as Record<string, any>).error;
+    assert.equal(error.reason, "cost");
+    assert.equal(error.realLimit, 1000);
+    assert.ok(
+      String(error.message).endsWith(`Need more now? $20 of DeepSeek, 1B tokens (95.5% caching applied), good until ${untilText(service.clock.now)}: https://dl.new/usage?buy=ds-1b`),
+      String(error.message),
+    );
+    assert.match(String(error.message), /^You've used this week's ~1K DeepSeek tokens on Plus\. Resets Mon 00:00 UTC/);
+    assert.equal(error.topup.pack, "ds-1b");
+    const emails = capEmails(service);
+    assert.equal(emails.length, 1, "one plan_cap email");
+    assert.match(String(emails[0]!.text), /you've used this week's ~1K DeepSeek tokens on your Plus plan \(95\.5% caching applied\)\./);
+    assert.match(String(emails[0]!.text), /1\. add 1B DeepSeek tokens for \$20: https:\/\/dl\.new\/usage\?buy=ds-1b/);
+  });
+
   it("a second capped request still carries the line but sends no second email (once a week)", async () => {
     const { service, token } = await world({ PLAN_TOKENS_PLUS_DEEPSEEK: "1000" });
     await subscribe(service, "plus");

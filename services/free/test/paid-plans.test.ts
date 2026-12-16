@@ -883,10 +883,14 @@ describe("the dashboard's plan data (CONTRACT.md part B)", () => {
         usedAtPlanMix: 49_921_997,
         cachingShare: 0.956,
         percent: 80,
+        costGuard: { limitRealTokens: 120_000_000, usedRealTokens: 0, mode: "observe", binds: false },
         resetsAt: "2026-11-09T00:00:00.000Z",
         state: "warning",
       },
     );
+    // ENG-512: the ENG-317 guard's week rides on the DeepSeek bar; binds once real tokens pass the cap.
+    const over = planLimitsView({ state: { ...state, tier: "plus", costTokensUsed: 343_000_000 }, meters, config: config(), now: NOW })![0]!;
+    assert.deepEqual(over.costGuard, { limitRealTokens: 343_000_000, usedRealTokens: 343_000_000, mode: "observe", binds: true });
     assert.equal(planLimitsView({ state: { ...state, tier: "none" }, meters, config: config(), now: NOW }), null);
   });
   it("shows the bonus only while it is on and granted", () => {

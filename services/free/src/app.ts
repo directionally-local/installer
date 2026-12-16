@@ -6259,12 +6259,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const model = modelById(modelId);
     const modelName = model ? planDisplayName(model) : modelId;
     const limitReal =
-      planLimitFor(paidPlan, modelId, gate.config)?.realTokens ??
-      realFromCounted(Number(refusal.details.countedLimit ?? 0), gate.config.cachedTokenWeight);
+      refusal.details.reason === "cost" && typeof refusal.details.realLimit === "number"
+        ? refusal.details.realLimit
+        : (planLimitFor(paidPlan, modelId, gate.config)?.realTokens ??
+          realFromCounted(Number(refusal.details.countedLimit ?? 0), gate.config.cachedTokenWeight));
     const used =
       refusal.details.reason === "budget"
         ? `you've used this week's budget on your ${planTitle(paidPlan)} plan`
-        : `you've used all ${planApproxTokens(limitReal)} ${modelName} tokens on your ${planTitle(paidPlan)} plan`;
+        : refusal.details.reason === "cost"
+          ? `you've used this week's ${planApproxTokens(limitReal)} DeepSeek tokens on your ${planTitle(paidPlan)} plan`
+          : `you've used all ${planApproxTokens(limitReal)} ${modelName} tokens on your ${planTitle(paidPlan)} plan`;
     const values: PlanCapValues = {
       used,
       pack: `${packTokenLabel(pack.realDeepseekTokens)} DeepSeek tokens for $${pack.usd}`,
@@ -6659,7 +6663,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (failed.cost && paidPlan && isPaidPlan(paidPlan)) {
       const refusal = costRefusal(paidPlan, gate.config, c.now());
       await countLimitHit("plan_limit:cost");
-      return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quota);
+      return planRefusalResponse(refusal, quota);
     }
     if (freeMeter) return freeRefusal(quota, freeMeter.counted, freeMeter.limit);
     if (trialMeter?.kind === "nocard") {
@@ -6697,7 +6701,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (!reservation.ok && reservation.code === "plan_limit" && reservation.cost && paidPlan && isPaidPlan(paidPlan)) {
     const refusal = costRefusal(paidPlan, gate.config, c.now());
     await countLimitHit("plan_limit:cost");
-    return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quotaHeaders(reservation.allowance));
+    return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
   }
   // The meter filled up between the plan's read and the reservation (requests in parallel):
   // DeepSeek in its place when allowed, else the plan's refusal.
@@ -6722,7 +6726,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (reservation.cost && isPaidPlan(paidPlan)) {
         const refusal = costRefusal(paidPlan, gate.config, c.now());
         await countLimitHit("plan_limit:cost");
-        return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quotaHeaders(reservation.allowance));
+        return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
       }
       const meterPlan = (capacity !== undefined ? planForModel(capacity, next.model) : undefined) ?? paidPlan;
       const view = meterFor(meterPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config, servingState.extra);

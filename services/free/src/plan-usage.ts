@@ -10,10 +10,11 @@ import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6
 import type { MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planCostCeiling, planLimits, planName, rateDisplay, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
+import type { CostGuardMode } from "./config.js";
 import { isoDay, weekEnd } from "./week.js";
 
-type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
+type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean; planCostGuard?: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> };
 
 /** How the numbers are converted, for "how we get ~62M" and the real-to-counted line. */
 export function mixView(cachedTokenWeight: number) {
@@ -288,6 +289,14 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
     const percent = limit.countedTokens > 0 ? Math.min(100, Math.floor((countedUsed / limit.countedTokens) * 100)) : 100;
     // ENG-514: no bar while the test serves this account uncapped.
     const noCap = input.deepseekTest?.uncapped === true && limit.model === DEEPSEEK_MODEL;
+    // ENG-512: the ENG-317 real-token guard's week, next to the bar, so /usage can say why a bar
+    // with room is refusing. `binds` is true once the week's real tokens reach the guard's cap.
+    const ceiling = limit.model === DEEPSEEK_MODEL && state.tier !== "none"
+      ? planCostCeiling(state.tier, { ...config, planCostGuard: config.planCostGuard ?? "off" })
+      : undefined;
+    const costGuard = ceiling && !noCap
+      ? { limitRealTokens: ceiling.limitRealTokens, usedRealTokens: state.costTokensUsed, mode: ceiling.mode, binds: state.costTokensUsed >= ceiling.limitRealTokens }
+      : null;
     return {
       model: limit.model,
       name: limit.name,
@@ -300,6 +309,7 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
       usedAtPlanMix: noCap ? null : limit.countedTokens > 0 ? Math.round((countedUsed / limit.countedTokens) * limit.realTokens) : 0,
       cachingShare: row && row.prompt > 0 ? Math.round((row.cached / row.prompt) * 1000) / 1000 : null,
       percent: noCap ? 0 : percent,
+      costGuard,
       resetsAt,
       state: noCap ? ("ok" as const) : countedUsed >= limit.countedTokens ? ("used_up" as const) : countedUsed >= limit.countedTokens * 0.8 ? ("warning" as const) : ("ok" as const),
     };
