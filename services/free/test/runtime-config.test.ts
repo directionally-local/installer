@@ -216,7 +216,7 @@ describe("runtime settings (units)", () => {
       paidPlans: false,
       refundWindowHours: 24,
       checkoutTermsConsent: true,
-      topupPacks: [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }],
+      topupPacks: [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90, plans: ["starter", "plus", "max", "fast20", "fast60", "fast129", "fast500"] }],
       "planTokens.lite.deepseek": 25_000_000,
       "planTokens.starter.deepseek": 62_000_000,
       "planTokens.starter.hy4": 100_000_000,

@@ -5,7 +5,7 @@ import { DL, githubRoundTrip, PAGE_STATE } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { checkoutParams, signatureHeader } from "../src/stripe.js";
 import { countedFactor, countedLimit } from "../src/plans.js";
-import { isTopupPack, packById, packCounted, packEligibility, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, TOPUP_PACK_DEFAULTS } from "../src/topup-pack.js";
+import { isTopupPack, LITE_TOPUP_PACK, packById, packCounted, packEligibility, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, TOPUP_PACK_DEFAULTS } from "../src/topup-pack.js";
 import { weekStart } from "../src/week.js";
 
 /**
@@ -89,10 +89,12 @@ async function usageOf(service: Service, token: string): Promise<Record<string, 
 }
 
 describe("the DeepSeek top-up pack: config and copy", () => {
-  it("ships one pack, the $20 ds-1b: 1B real DeepSeek tokens, 90 days", () => {
-    assert.deepEqual(TOPUP_PACK_DEFAULTS, [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }]);
+  it("ships the $20 ds-1b pack; the Lite pack is a config switch (ENG-454 slice 2)", () => {
+    assert.deepEqual(TOPUP_PACK_DEFAULTS, [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90, plans: ["starter", "plus", "max", "fast20", "fast60", "fast129", "fast500"] }]);
     assert.equal(config().topupPacks.length, 1);
     assert.equal(packById(config().topupPacks, "ds-1b")?.usd, 20);
+    assert.equal(packById(config().topupPacks, "ds-50m"), undefined, "not live until the owner adds it");
+    assert.deepEqual(LITE_TOPUP_PACK, { id: "ds-50m", usd: 2, realDeepseekTokens: 50_000_000, days: 90, plans: ["lite"], unlimited: true });
   });
 
   it("reads sizes from TOPUP_PACKS, so a $5 pack is a config change; refuses bad JSON and duplicate ids", () => {

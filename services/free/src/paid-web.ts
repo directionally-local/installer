@@ -54,7 +54,7 @@ import { countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, plan
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription, createCheckout } from "./stripe.js";
-import { packById, packEligibility, packRefusalMessage, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
+import { packById, packCanBuyNow, packEligibility, packRefusalMessage, packSellsTo, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { claimable, type CheckoutPromo, type PaidCheckoutRow, type UsageRow } from "./paid-store.js";
 import { RECONCILE_SINCE_MS, reconcilePayments, stripePaidCheckout, type StripePaidCheckout } from "./paid-reconcile.js";
 import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from "./paid-auth.js";
@@ -1289,13 +1289,16 @@ function planView(billing: BillingState, config: PlanSettingsConfig & { cachedTo
  * show (`message`, when used). The card's markup lives in another repo; this is its data.
  */
 function packCatalog(
-  packs: ReadonlyArray<{ id: string; usd: number; realDeepseekTokens: number; days: number; perWeek?: number }>,
+  packs: ReadonlyArray<{ id: string; usd: number; realDeepseekTokens: number; days: number; perWeek?: number; unlimited?: boolean }>,
   grantedThisWeek: number,
   now: number,
 ): Array<{ id: string; usd: number; realTokens: number; days: number; perWeek: number; usedThisWeek: boolean; nextAvailableAt: string | null; message: string | null }> {
   return packs.map((pack) => {
-    const perWeek = packsPerWeek(pack);
-    const usedThisWeek = grantedThisWeek >= perWeek;
+    // ENG-454 slice 2: `perWeek: 0` is no weekly ceiling (Lite's pack can be bought any number
+    // of times), so it is never "used this week" and has no next-opening date.
+    const unlimited = pack.unlimited === true;
+    const perWeek = unlimited ? 0 : packsPerWeek(pack);
+    const usedThisWeek = !unlimited && grantedThisWeek >= perWeek;
     return {
       id: pack.id,
       usd: pack.usd,
@@ -1418,7 +1421,9 @@ export async function accountView(c: Ctx, accountNumber: number) {
     // list; the page decides who may buy (paid, non-trial), and checkout enforces eligibility.
     // ENG-471: each says whether this week's pack is used, and when the next one opens.
     // ENG-514: none while the test has this account uncapped — a pack would top up nothing.
-    topupPacks: uncapped ? [] : packCatalog(config.topupPacks, packsThisWeek, c.now()),
+    // ENG-454 slice 2: the packs sold to this account's plan (Lite: $2/50M; Starter and up:
+    // $20/1B), so a Lite card never offers the $20 pack. No plan: none to buy, an empty list.
+    topupPacks: uncapped ? [] : packCatalog(config.topupPacks.filter((pack) => packSellsTo(pack, bars.state.tier)), packsThisWeek, c.now()),
     // This week's pro-rata upgrade extra (ENG-416), or null: the bigger plan's share unlocked by
     // an upgrade within the billing period, in real tokens.
     planExtra: planExtraView(bars.state.extra),
@@ -1582,7 +1587,8 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack), uncapped: test?.uncapped === true });
   if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
   // ENG-471: one pack a week (Monday 00:00 UTC), counted before any Stripe session is made.
-  if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(eligibility.pack)) {
+  // ENG-454 slice 2: Lite's pack has no weekly ceiling (`unlimited`), so it never hits this.
+  if (!packCanBuyNow(eligibility.pack, await person.packsGrantedSince(weekStart(c.now())))) {
     return apiError(402, "topup_limit", packWeekLimitMessage(c.now()), {
       reason: "pack_week",
       nextAvailableAt: new Date(packWeekOpensAt(c.now())).toISOString(),

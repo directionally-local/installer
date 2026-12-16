@@ -131,7 +131,7 @@ import { adminPersonPlan } from "./plan-admin.js";
 import { adminTeams } from "./team-admin.js";
 import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
-import { packById, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
+import { packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
@@ -4436,7 +4436,8 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   const eligibility = packEligibility({ plan: state.tier, trial: state.trial?.active === true, pack: packById(config.topupPacks, body.pack), uncapped: test?.uncapped === true });
   if (!eligibility.available) return apiError(403, "pack_not_available", packRefusalMessage(eligibility.reason), { reason: eligibility.reason });
   // ENG-471: one pack a week (Monday 00:00 UTC), counted before any Stripe session is made.
-  if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(eligibility.pack)) {
+  // ENG-454 slice 2: Lite's pack has no weekly ceiling (`unlimited`), so it never hits this.
+  if (!packCanBuyNow(eligibility.pack, await person.packsGrantedSince(weekStart(c.now())))) {
     return apiError(402, "topup_limit", packWeekLimitMessage(c.now()), {
       reason: "pack_week",
       nextAvailableAt: new Date(packWeekOpensAt(c.now())).toISOString(),
@@ -5724,13 +5725,15 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       paidPlan && planState && testAppliesNow
         ? deepseekTestEffective({ plan: paidPlan, on: true, latchGuardUsd: planState.deepseekTestLatchGuardUsd ?? 0, spendUsd: planState.deepseekTestSpendUsd ?? 0, now: c.now(), coordinator: await stopLossState(c.env, c.now()) })?.uncapped === true
         : false;
+    // ENG-454 slice 2: the account's own plan's pack (Lite: $2/50M; Starter and up: $20/1B).
+    const forPlan = gate.config.topupPacks.filter((candidate) => packSellsTo(candidate, paidPlan));
     const pack =
-      !uncappedNow && paidPlan && planState && planState.trial?.active !== true && gate.config.stripe.secretKey !== undefined && gate.config.topupPacks.length > 0 && fixable
-        ? gate.config.topupPacks.reduce((best, next) => (next.realDeepseekTokens > best.realDeepseekTokens ? next : best))
+      !uncappedNow && paidPlan && planState && planState.trial?.active !== true && gate.config.stripe.secretKey !== undefined && forPlan.length > 0 && fixable
+        ? forPlan.reduce((best, next) => (next.realDeepseekTokens > best.realDeepseekTokens ? next : best))
         : undefined;
     if (!pack || !paidPlan || !planState) return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, headers);
     // ENG-471: this week's pack is already bought: no offer, no email, just when the next one opens.
-    if ((await person.packsGrantedSince(weekStart(c.now()))) >= packsPerWeek(pack)) {
+    if (!packCanBuyNow(pack, await person.packsGrantedSince(weekStart(c.now())))) {
       // No details.topup: there is nothing to buy until the week turns (docs/web-api-paid.md).
       return apiError(refusal.status, refusal.code, `${refusal.message} ${packWeekLimitMessage(c.now())}`, refusal.details, headers);
     }

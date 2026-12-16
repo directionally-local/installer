@@ -12,7 +12,7 @@
  */
 
 import { DEEPSEEK_MODEL } from "./models.js";
-import { countedLimit, isPlan, PLAN_MIX_LABEL, type PlanTier } from "./plans.js";
+import { countedLimit, isPlan, isPaidPlan, LITE_PLAN, PLAN_MIX_LABEL, type Plan, type PlanTier } from "./plans.js";
 import { WEEK_MS, weekStart } from "./week.js";
 
 /** One pack as config sells it. */
@@ -27,10 +27,31 @@ export interface TopupPack {
   days: number;
   /** How many packs one account may buy in a week (Monday 00:00 UTC). Unset: one (packsPerWeek). */
   perWeek?: number;
+  /**
+   * The plans that may buy it (plans.ts). Unset: every paid plan except Lite — Lite has its own
+   * pack (ENG-454 slice 2), so a config pack without `plans` is never sold to a Lite account.
+   */
+  plans?: readonly Plan[];
+  /**
+   * True: no weekly ceiling — it may be bought any number of times (Lite's $2/50M pack). Unset:
+   * `perWeek` applies.
+   */
+  unlimited?: boolean;
 }
 
-/** The packs on sale unless config says otherwise: the $20 DeepSeek pack Sina priced on 7 Dec. */
-export const TOPUP_PACK_DEFAULTS: readonly TopupPack[] = [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }];
+/** The $20 pack's plans (ENG-366): every paid plan but Lite, which tops up with `ds-50m` instead. */
+const DS_1B_PLANS: readonly Plan[] = ["starter", "plus", "max", "fast20", "fast60", "fast129", "fast500"];
+
+/** The pack on sale unless config says otherwise: the $20 DeepSeek pack Sina priced on 7 Dec. */
+export const TOPUP_PACK_DEFAULTS: readonly TopupPack[] = [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90, plans: DS_1B_PLANS }];
+
+/**
+ * ENG-454 slice 2's Lite pack: $2 for 50M real DeepSeek, 90 days, any number of times. It is not
+ * in the defaults: the live switch is the owner adding it to `topupPacks` (POST /admin/config),
+ * `[TOPUP_PACK_DEFAULTS[0], LITE_TOPUP_PACK]`, after Sina's approval. The Stripe price is created
+ * inline from `usd` (createCheckout's price_data), so no Stripe Price has to exist first.
+ */
+export const LITE_TOPUP_PACK: TopupPack = { id: "ds-50m", usd: 2, realDeepseekTokens: 50_000_000, days: 90, plans: [LITE_PLAN], unlimited: true };
 
 /**
  * A pack as config may state it: every field present, whole and positive; the id short and safe.
@@ -41,12 +62,32 @@ export function isTopupPack(value: unknown): value is TopupPack {
   const pack = value as Record<string, unknown>;
   const whole = (field: unknown): field is number => typeof field === "number" && Number.isSafeInteger(field) && field > 0;
   const perWeek = pack.perWeek === undefined || whole(pack.perWeek);
-  return typeof pack.id === "string" && pack.id.length > 0 && pack.id.length <= 40 && /^[a-z0-9-]+$/.test(pack.id) && whole(pack.usd) && whole(pack.realDeepseekTokens) && whole(pack.days) && perWeek;
+  const plans = pack.plans === undefined || (Array.isArray(pack.plans) && pack.plans.length > 0 && pack.plans.length <= 16 && pack.plans.every((plan) => isPaidPlan(plan)));
+  const unlimited = pack.unlimited === undefined || typeof pack.unlimited === "boolean";
+  return typeof pack.id === "string" && pack.id.length > 0 && pack.id.length <= 40 && /^[a-z0-9-]+$/.test(pack.id) && whole(pack.usd) && whole(pack.realDeepseekTokens) && whole(pack.days) && perWeek && plans && unlimited;
 }
 
 /** How many packs one account may buy in a week: the pack's `perWeek`, or one when config leaves it unset. */
 export function packsPerWeek(pack: TopupPack): number {
   return pack.perWeek ?? 1;
+}
+
+/**
+ * Whether this pack is sold to this plan: Lite has its own pack, and a pack without `plans` is
+ * never sold to Lite (ENG-454 slice 2). A team tier buys neither.
+ */
+export function packSellsTo(pack: TopupPack, plan: PlanTier | null | undefined): boolean {
+  if (!isPlan(plan)) return false;
+  if (pack.plans) return pack.plans.includes(plan);
+  return plan !== LITE_PLAN;
+}
+
+/**
+ * Whether this account may buy this pack right now given the packs it already bought this week:
+ * an unlimited pack (Lite's) never runs out, the others follow `perWeek`.
+ */
+export function packCanBuyNow(pack: TopupPack, grantedThisWeek: number): boolean {
+  return pack.unlimited === true || grantedThisWeek < packsPerWeek(pack);
 }
 
 /** When the next pack opens: the next Monday 00:00 UTC after `now` (the week's end). */
@@ -75,8 +116,8 @@ export function packCounted(pack: TopupPack, cachedTokenWeight: number): number 
   return countedLimit(pack.realDeepseekTokens, cachedTokenWeight);
 }
 
-/** Why a pack can't be bought: not a paid plan (or a trial), no such pack, or no cap to top up. */
-export type PackUnavailableReason = "not_paid" | "unknown_pack" | "uncapped_test";
+/** Why a pack can't be bought: not a paid plan (or a trial), no such pack, the wrong pack for the plan, or no cap to top up. */
+export type PackUnavailableReason = "not_paid" | "unknown_pack" | "not_for_plan" | "uncapped_test";
 
 /** Whether this account may buy a pack now, and which one. */
 export type PackEligibility = { available: true; pack: TopupPack } | { available: false; reason: PackUnavailableReason };
@@ -91,6 +132,7 @@ export type PackEligibility = { available: true; pack: TopupPack } | { available
 export function packEligibility(input: { plan: PlanTier | undefined; trial: boolean; pack: TopupPack | undefined; uncapped?: boolean }): PackEligibility {
   if (!isPlan(input.plan) || input.trial) return { available: false, reason: "not_paid" };
   if (!input.pack) return { available: false, reason: "unknown_pack" };
+  if (!packSellsTo(input.pack, input.plan)) return { available: false, reason: "not_for_plan" };
   if (input.uncapped === true) return { available: false, reason: "uncapped_test" };
   return { available: true, pack: input.pack };
 }
@@ -98,6 +140,7 @@ export function packEligibility(input: { plan: PlanTier | undefined; trial: bool
 /** The 403's message for a refused pack, in the house voice. */
 export function packRefusalMessage(reason: PackUnavailableReason): string {
   if (reason === "not_paid") return "The DeepSeek top-up pack is for paid plans. Pick a plan at dl.new to buy one.";
+  if (reason === "not_for_plan") return "That top-up pack isn't sold on your plan.";
   if (reason === "uncapped_test") return "deepseek packs are off during the test: you're not capped, so a pack would buy nothing. they're back if the test ends or your account goes back to the standard cap.";
   return "There's no DeepSeek top-up pack with that id.";
 }
