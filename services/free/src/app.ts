@@ -149,6 +149,7 @@ import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
 import { healthWindow } from "./health-data.js";
 import {
+  bindingSender,
   deliverUserEmail,
   EMAIL_STOP_BASE,
   logUserEmails,
@@ -176,6 +177,7 @@ import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
 import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage, type LowCacheWindow } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
+import { adminEmailLog, emailLogRoute, normaliseAddress } from "./email-log.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
 import { PROVIDER_REFUSAL_TOP_ACCOUNTS } from "./provider-refusals.js";
@@ -464,6 +466,8 @@ export interface Env {
   STATUS_READ_KEY?: string;
   /** ENG-574: the bearer token the nightly backup puller sends. A Worker secret; never logged. */
   DL_EXPORT_TOKEN?: string;
+  /** ENG-674: the bearer token for the machine email log routes (/email-log). A Worker secret; never logged. */
+  EMAIL_LOG_TOKEN?: string;
 }
 
 export interface HandlerOptions {
@@ -775,6 +779,8 @@ async function route(c: Ctx): Promise<Response> {
   // The refresh-token → admin JWT exchange, for scripts and timers (no browser session needed).
   if (method === "POST" && path === "/admin/session") return adminSessionExchange(c);
   if (path === "/admin" || path === "/admin/signin" || path === "/admin/signout" || path.startsWith("/admin/dashboard/")) return adminWeb(c, path, method);
+
+  if (path === "/email-log" || path.startsWith("/email-log/")) return emailLogRoute(c, method, path);
 
   const adminPath = path.startsWith("/v1/admin/") ? path.slice(3) : path;
   if (adminPath.startsWith("/admin/")) return admin(c, adminPath.slice("/admin/".length), method);
@@ -7867,6 +7873,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // manual rollback/end. Works with no chat request; the coordinator does the notifying.
   if (rest === "deepseek-test" || rest === "deepseek-test/rollback" || rest === "deepseek-test/end" || rest === "deepseek-test/activate") return adminDeepseekTest(c, rest, method, now, config);
 
+  if (method === "GET" && rest === "emails/log") return adminEmailLog(c, config);
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
   // ENG-609: sign-ups and paid subscriptions by campaign (first and last touch), full list, and
   // one campaign's last 7 days for the link's owner. Counts only, never an identity.
@@ -8858,8 +8865,28 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
       idempotencyKey: `dl-broadcast-${id}-${claim.githubId}`,
     });
     await directory(c).finishUserEmail({ githubId: claim.githubId, kind: "broadcast", period: id, ok: outcome.ok, now: c.now() });
-    if (outcome.ok) sent++;
-    else failedCount++;
+    if (outcome.ok) {
+      sent++;
+      try {
+        const from = bindingSender(c.config.emailFrom);
+        const sender = normaliseAddress(typeof from === "string" ? from : from.email);
+        await directory(c).logEmailEntries([
+          {
+            address: normaliseAddress(claim.email),
+            subject: request.subject,
+            purpose: `broadcast.${id}`,
+            sender,
+            ts: c.now(),
+            messageId: outcome.messageId ?? `local-broadcast-${id}-${claim.githubId}`,
+            source: "broadcast",
+            agent: null,
+          },
+        ]);
+      } catch (error) {
+        // Best effort: a log failure never changes the send or the response. Never log an address.
+        console.error(`email log write failed: ${error instanceof Error ? error.name : "error"}`);
+      }
+    } else failedCount++;
     // The provider's rate or daily limit: stop here; the rest go on a later call.
     if (outcome.code === "E_RATE_LIMIT_EXCEEDED" || outcome.code === "E_DAILY_LIMIT_EXCEEDED" || outcome.code === "http_429") {
       stoppedBy = outcome.code;
