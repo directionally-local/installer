@@ -5980,11 +5980,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // "10M of 10M". The meter row is this week's settled usage; a missing one falls back to the mix.
     const own = freePlanOwnUsage((await person.meters(c.now())).models.find((row) => row.model === DEEPSEEK_MODEL));
     const message = freePlanLimitMessage({ counted, limit, realLimit: gate.config.freePlanWeeklyRealTokens, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config, referralLine });
-    const firstCap = await person.claimPlanNotice("free:100", c.now());
-    // A cap hit suppresses this week's 80% warning, so the warning can never land after the cap
-    // mail (ENG-702): an in-flight or retried 80% check finds its claim taken.
-    await person.claimPlanNotice("free:80", c.now());
-    if (firstCap) {
+    // ENG-702: the cap claim also takes the week's 80% warning slot, atomically, so a warning
+    // can neither follow the cap nor be claimed by an in-flight request after it.
+    if (await person.claimFreeNotice("free_100", c.now())) {
       const values = { ...freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }), message };
       const task = userEmail(c, gate.config, "free_100", identity.githubId, String(weekStart(c.now())), { trial: values, cooldownDays: 1 }).catch(() => "failed");
       if (c.background) c.background(task);
@@ -7004,7 +7002,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       const tip = own.cachedShare !== null && freeTipDue(own.cachedShare) ? own.cachedShare : null;
       if (tip !== null && (await directory(c).lowCacheEmailSince(identity.githubId, c.now() - C1_COOLDOWN_DAYS * DAY_MS))) {
         // They already got the low-cache mail: send nothing and claim nothing.
-      } else if (await person.claimPlanNotice("free:80", c.now())) {
+      } else if (await person.claimFreeNotice("free_80", c.now())) {
         notices.push(freePlanWarning({ counted, limit: freeMeter.limit, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }));
         if (tip !== null) notices.push(freeCacheTipText(tip));
         const task = tip !== null

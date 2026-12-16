@@ -5,6 +5,7 @@ import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fix
 import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
+import { weekStart } from "../src/week.js";
 import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
 import { renderUserEmail } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
@@ -770,6 +771,43 @@ describe("the Free plan: switched on", () => {
     const subjects = emails.map((m) => m.subject);
     assert.equal(emails.filter((m) => m.subject === "your free plan tokens are used for this week").length, 1, JSON.stringify(subjects));
     assert.equal(emails.filter((m) => m.subject === "your free week is 80% used" || m.subject.startsWith("your tokens are going")).length, 0, JSON.stringify(subjects));
+  });
+
+  it("refuses the Free plan's warning in a week whose cap email already went out (ENG-702)", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    const { key } = await freeAccount(service, { id: 8037, login: "cappedfirst", email: "cappedfirst@example.com" });
+    const person = service.account(8037);
+    // The cap claim also takes the week's warning slot, so a warning can never follow it.
+    assert.equal(await person.claimFreeNotice("free_100", NOW), true);
+    assert.equal(await person.claimFreeNotice("free_80", NOW), false);
+    assert.equal(await person.claimFreeNotice("free_100", NOW), false);
+    // Even with the warning slot free (a cap claimed before this fix), free_80 stays refused
+    // while the week's free:100 claim stands.
+    const db = (service.namespaces.ACCOUNT!.instances.get("gh:8037") as { state: { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } } }).state.db;
+    db.prepare("DELETE FROM plan_notices WHERE week_start = ? AND key = 'free:80'").run(weekStart(NOW));
+    assert.equal(await person.claimFreeNotice("free_80", NOW), false);
+    // A served request in the 80-100% band sends no warning email and shows no notice.
+    db.prepare("INSERT OR REPLACE INTO model_usage (week_start, model, counted, prompt, cached, output) VALUES (?, ?, ?, ?, ?, ?)").run(weekStart(NOW), MODEL, 250, 0, 0, 0);
+    service.setLuminal(() => completion(luminalUsage(500, 10, 476)));
+    const response = await chat(service, key);
+    assert.equal(response.status, 200, await response.clone().text());
+    const lines = (await content(response)).split("\n");
+    assert.equal(lines.some((text) => text.startsWith("[dl.new] Free plan:")), false, lines.join("\n"));
+    await service.settle();
+    const subjects = emailsTo(service, "cappedfirst@example.com").map((m) => m.subject);
+    assert.equal(subjects.filter((subject) => subject === "your free week is 80% used" || subject.startsWith("your tokens are going") || subject === "your free plan tokens are used for this week").length, 0, JSON.stringify(subjects));
+  });
+
+  it("claims the Free plan's 80% warning then still allows the cap in the same week (ENG-702)", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    await freeAccount(service, { id: 8038, login: "warnfirst", email: "warnfirst@example.com" });
+    const person = service.account(8038);
+    assert.equal(await person.claimFreeNotice("free_80", NOW), true);
+    assert.equal(await person.claimFreeNotice("free_80", NOW), false);
+    assert.equal(await person.claimFreeNotice("free_100", NOW), true);
+    assert.equal(await person.claimFreeNotice("free_100", NOW), false);
   });
 
   it("does not repeat a Free plan email on the next UTC day across the week reset (ENG-702)", async () => {

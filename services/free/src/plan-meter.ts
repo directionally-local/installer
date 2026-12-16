@@ -410,6 +410,31 @@ export function claimNotice(sql: MeterSql, key: string, now: number): boolean {
   return true;
 }
 
+/**
+ * ENG-702: the Free plan's two weekly prompt emails, claimed as one unit so a cap hit always wins.
+ * free_80 is the 80% warning (free_80 or free_tip); free_100 is the week-used-up email. Both live
+ * in plan_notices under the week's own keys, "free:80" and "free:100".
+ * - "free_80" is refused when the cap was already claimed this week, so a warning can never be
+ *   sent in a week whose cap email already went out.
+ * - "free_100" also takes the week's "free:80" key, so a warning that has not been claimed by the
+ *   time the cap is claimed can never be claimed later (and never lands after the cap).
+ * A claimed notice is never released: a skipped warning stays skipped for the week.
+ */
+export function claimFreeNotice(sql: MeterSql, notice: "free_80" | "free_100", now: number): boolean {
+  const week = weekStart(now);
+  const has = (key: string) => sql.exec("SELECT 1 FROM plan_notices WHERE week_start = ? AND key = ?", week, key).toArray().length > 0;
+  const take = (key: string) => sql.exec("INSERT OR IGNORE INTO plan_notices (week_start, key) VALUES (?, ?)", week, key);
+  if (notice === "free_100") {
+    if (has("free:100")) return false;
+    take("free:100");
+    take("free:80");
+    return true;
+  }
+  if (has("free:100") || has("free:80")) return false;
+  take("free:80");
+  return true;
+}
+
 // ─── Plan state (meta) ───────────────────────────────────────────────────────
 
 /** Meta keys the plan state lives under. */
