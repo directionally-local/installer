@@ -5,8 +5,9 @@ import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentSpawn } from "./executable.js";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
-import { DEFAULT_MODEL, freeTierModels, type FreeTierModel } from "./opencode.js";
+import { DEFAULT_MODEL, FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { planModelName, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
+import { deepseekOnly } from "./try-key.js";
 
 /**
  * `dl codex [codex args...]`: the person's own Codex CLI (github.com/openai/codex, npm
@@ -250,8 +251,13 @@ export function codexLaunch(deps: CodexDeps = {}): HarnessLaunch {
     sessionPrefix: "dl-codex",
     missing: CODEX_INSTALL,
     binaries: { posix: ["codex"], win32: ["codex.cmd", "codex.exe", "codex"] },
-    prepare: async ({ env, args, origin, key, binary, plan: planPromise }) => {
-      const [models, plan] = await Promise.all([freeTierModels(call, origin, key), planPromise()]);
+    prepare: async ({ env, args, origin, key, binary, plan: planPromise, tryKey }) => {
+      const [listed, plan] = await Promise.all([freeTierModels(call, origin, key), planPromise()]);
+      // A try key serves DeepSeek alone (402 try_model_limited for any other model).
+      const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
+      const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
+      // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash (Free)"): no paid-plan copy.
+      const effectivePlan = tryKey ? null : plan;
       const picked = choices(args);
       let catalog: { path: string; cleanup: () => Promise<void> } | undefined;
       if (!picked.provider) {
@@ -272,7 +278,7 @@ export function codexLaunch(deps: CodexDeps = {}): HarnessLaunch {
           catalog = undefined;
         }
       }
-      return { env: codexEnv(env, key), args: codexArgs(args, origin, models, plan, catalog?.path), removed: [], models: codexModelsLine(models, catalog !== undefined), cleanup: catalog?.cleanup };
+      return { env: codexEnv(env, key), args: codexArgs(args, origin, models, effectivePlan, catalog?.path), removed: [], models: codexModelsLine(models, catalog !== undefined), cleanup: catalog?.cleanup };
     },
   };
 }

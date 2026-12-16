@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { FREE_TIER_MODELS, type FreeTierModel } from "./opencode.js";
+import { GLM_MODEL, HY4_MODEL } from "./plan-models.js";
 import {
   DL_TABLE_MARKER,
   GROK_INSTALL,
@@ -148,6 +149,32 @@ describe("dl grok", () => {
     assert.ok(text.includes('name = "dl / DeepSeek V4.1 Flash (Plus)"'));
     assert.ok(text.includes('name = "dl / Kimi K3.1 (Plus)"'));
     assert.deepEqual(spawned.started[0]!.args, ["-m", "dl-deepseek"]);
+  });
+
+  it("a try key gets DeepSeek only, even when /v1/models lists every plan model", async (t) => {
+    const { dir, path } = await tempConfig();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const all: FreeTierModel[] = [
+      FREE_TIER_MODELS[0]!,
+      KIMI,
+      { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+    ];
+    const service = fakeService({ models: all });
+    const spawned = fakeSpawn({ code: 0 }, path);
+    const code = await grokCommand([], capture().io, deps({
+      fetch: service.fetch,
+      spawn: spawned.spawn,
+      grokConfig: path,
+      dlKey: async () => ({ key: "dl_try_abc", plan: "try", unclaimed: true, realTokens: 1_000_000, expiresAt: "2099-01-01T00:00:00.000Z", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      tryKeyOver: async () => false,
+    }));
+    assert.equal(code, 0);
+    const text = spawned.started[0]!.configText!;
+    assert.equal(text.match(/^\[model\./gm)?.length, 1);
+    assert.match(text, /^\[model\.dl-deepseek\]$/m);
+    assert.deepEqual(spawned.started[0]!.args, ["-m", "dl-deepseek"]);
+    for (const id of [KIMI.id, HY4_MODEL, GLM_MODEL]) assert.ok(!text.includes(id), id);
   });
 
   it("keeps the person's tables and default byte for byte, and a re-run replaces dl's tables", () => {

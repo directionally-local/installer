@@ -42,6 +42,7 @@ import { openSession, startHere, type SessionInput } from "./laptop/session.js";
 import { AUTOPILOT_ID, detectAgents, type DetectedAgent } from "./laptop/agent-catalog.js";
 import { ensureAutopilot } from "./laptop/autopilot-install.js";
 import { browserSignIn, dlKeyOrSignIn, forgetDlKey, maskKey, planName, readDlKey, reportAgentRequest, type AgentRequest, type DlKey } from "./laptop/dl-key.js";
+import { tryKeyOver } from "./laptop/try-key.js";
 import { firstTokens } from "./laptop/onboarding.js";
 import { weekStatus } from "./laptop/week-status.js";
 import { runSelfTest } from "./laptop/selftest.js";
@@ -359,6 +360,8 @@ export interface MainOptions {
   claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"];
   /** The daily check for a newer dl before an agent starts (autoUpdateBeforeAgent); the real one unless replaced. */
   autoUpdate?: typeof autoUpdate;
+  /** Whether an unclaimed try key is over (router.ts); try-key.ts tryKeyOver unless replaced. */
+  tryKeyOver?: (key: DlKey) => Promise<boolean>;
 }
 
 /** The commands that start an agent: a newer dl is installed before one of these runs. */
@@ -1291,6 +1294,8 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
     // The first run's setup check: with the agents found replaced (tests), nothing goes out.
     selfTest: options.selfTest ?? (options.detectAgents ? () => Promise.resolve({ ok: true }) : (key) => runSelfTest(key, { color: io.color === true })),
     models: options.agentModels ?? (async (key) => (await freeTierModels((url, init) => fetch(url, init), key.baseUrl, key.key)).map((model) => model.id)),
+    // With the agents found replaced (tests), never hit the network for a try key's expiry check.
+    tryKeyOver: options.tryKeyOver ?? (options.detectAgents ? async () => false : (key) => tryKeyOver(key)),
   };
 }
 

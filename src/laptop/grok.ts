@@ -3,8 +3,9 @@ import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
-import { DEFAULT_MODEL, freeTierModels, type FreeTierModel } from "./opencode.js";
+import { DEFAULT_MODEL, FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { KIMI_MODEL, planModelLabel, planModelsLine, planOrder } from "./plan-models.js";
+import { deepseekOnly } from "./try-key.js";
 
 /**
  * `dl grok [grok args...]`: the person's own Grok Build (xAI's `grok` CLI) on their dl plan. The
@@ -423,16 +424,21 @@ export function grokLaunch(deps: GrokDeps = {}): HarnessLaunch {
     sessionPrefix: "dl-grok",
     missing: `${GROK_INSTALL}\n\n  or on Windows (PowerShell): ${GROK_INSTALL_POWERSHELL}`,
     binaries: { posix: ["grok"], win32: ["grok.exe", "grok.cmd", "grok"] },
-    prepare: async ({ env, args, origin, key, plan: planPromise }) => {
-      const [models, plan] = await Promise.all([freeTierModels(call, origin, key), planPromise()]);
+    prepare: async ({ env, args, origin, key, plan: planPromise, tryKey }) => {
+      const [listed, plan] = await Promise.all([freeTierModels(call, origin, key), planPromise()]);
+      // A try key serves DeepSeek alone (402 try_model_limited for any other model).
+      const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
+      const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
+      // A try key reads Free-like ("dl / DeepSeek V4.1 Flash (Free)"): no paid-plan copy.
+      const effectivePlan = tryKey ? null : plan;
       const path = deps.grokConfig ?? grokConfigPath(env);
-      const written = await setGrokModels(path, { origin, models, plan });
+      const written = await setGrokModels(path, { origin, models, plan: effectivePlan });
       if ("error" in written) return { error: written.error };
       return {
         env: grokEnv(env, key),
         args: grokArgs(args, models),
         removed: [],
-        models: grokModelsLine(models, plan),
+        models: grokModelsLine(models, effectivePlan),
         ...(written.cleanup ? { cleanup: written.cleanup, notes: [`Wrote dl's model tables to ${path} for this run; they're removed when dl grok exits.`] } : {}),
       };
     },

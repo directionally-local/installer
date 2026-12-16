@@ -5,8 +5,9 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL, SAME_AS_OPUS_PREFIX } from "./claude.js";
 import { browserSignIn, dlKeyPath, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
-import { freeTierModels } from "./opencode.js";
+import { FREE_TIER_MODELS, freeTierModels } from "./opencode.js";
 import { claudePlanRoles, planModelLabel, planModelName, planOrder } from "./plan-models.js";
+import { deepseekOnly } from "./try-key.js";
 
 /**
  * `dl t3` / `dl t3 setup` / `dl t3 remove`: a "dl claude" provider in T3 Code with nothing pasted.
@@ -98,6 +99,8 @@ export interface T3SetupDeps {
   terminal?: boolean;
   /** The models the key may use (GET /v1/models); freeTierModels unless replaced. */
   models?: (key: DlKey) => Promise<readonly { id: string }[]>;
+  /** The DeepSeek-only filter for a try key; try-key.ts deepseekOnly unless replaced (tests). */
+  deepseekOnly?: typeof deepseekOnly;
   /** Whether a pid is alive; process.kill(pid, 0) unless replaced. */
   pidAlive?: (pid: number) => boolean;
   /** process.platform unless replaced. */
@@ -644,8 +647,11 @@ export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3Setu
     });
     if (!key) return 1;
   }
-  const models = await (deps.models ?? defaultModels)(key);
-  const input = { instance: dlClaudeInstance({ key: key.key, origin: key.baseUrl, models, plan: key.plan ?? null }), preferences: dlClaudePreferences(models), path: r.path };
+  const listed = await (deps.models ?? defaultModels)(key);
+  // A try key serves DeepSeek alone (402 try_model_limited for any other model), and reads Free-like.
+  const only = key.unclaimed === true ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
+  const models = key.unclaimed === true && only.length === 0 ? FREE_TIER_MODELS : only;
+  const input = { instance: dlClaudeInstance({ key: key.key, origin: key.baseUrl, models, plan: key.unclaimed === true ? null : key.plan ?? null }), preferences: dlClaudePreferences(models), path: r.path };
 
   if (!applySetup(first.settings, input).changed) {
     // Already set up: write nothing and leave a running app alone. `dl t3` then just focuses it.

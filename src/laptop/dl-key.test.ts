@@ -193,6 +193,202 @@ describe("dl's own sign-in", () => {
   });
 });
 
+describe("try keys and claiming", () => {
+  const TRY: DlKey = {
+    key: "dl_try_abc",
+    keyId: "tk1",
+    plan: "try",
+    unclaimed: true,
+    expiresAt: "2026-12-17T00:00:00.000Z",
+    realTokens: 1_000_000,
+    baseUrl: "https://api.dl.new",
+    anthropicBaseUrl: "https://api.dl.new/anthropic",
+    savedAt: "2026-12-16T00:00:00.000Z",
+  };
+  const ACCOUNT: DlKey = { key: "dl_sk_account", keyId: "k2", accountId: "a2", plan: null, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "2026-12-16T00:00:00.000Z" };
+  const NOW = () => Date.parse("2026-12-16T12:00:00.000Z");
+  const start = () => json(200, { loginId: "L".repeat(32), userCode: "TRY-CODE", verificationUri: "https://dl.new/cli-login?code=TRY-CODE", interval: 2, expiresIn: 600 });
+  const approved = () => json(200, { key: ACCOUNT.key, keyId: ACCOUNT.keyId, accountId: ACCOUNT.accountId, plan: null, baseUrl: ACCOUNT.baseUrl, anthropicBaseUrl: ACCOUNT.anthropicBaseUrl, login: "sina", email: "s@example.com" });
+
+  it("round-trips unclaimed, expiresAt and realTokens, and leaves them off an account key", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+    const tryPath = join(dir, "try.json");
+    await saveDlKey(TRY, {}, tryPath);
+    const readTry = await readDlKey({}, tryPath);
+    assert.equal(readTry?.unclaimed, true);
+    assert.equal(readTry?.expiresAt, TRY.expiresAt);
+    assert.equal(readTry?.realTokens, TRY.realTokens);
+    const accountPath = join(dir, "account.json");
+    await saveDlKey(ACCOUNT, {}, accountPath);
+    const readAccount = await readDlKey({}, accountPath);
+    assert.equal(readAccount && "unclaimed" in readAccount, false);
+    assert.equal(readAccount && "expiresAt" in readAccount, false);
+    assert.equal(readAccount && "realTokens" in readAccount, false);
+  });
+
+  it("first run with no saved key: uses an unclaimed try key, saves it, prints nothing itself, and never signs in", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+    const path = join(dir, "dl-key.json");
+    const io = capture();
+    const key = await dlKeyOrSignIn(io, {
+      env: {}, path, now: NOW,
+      requestTryKey: async () => TRY,
+      fetch: async () => { throw new Error("no browser sign-in on a try key"); },
+    });
+    assert.equal(key?.key, TRY.key);
+    assert.equal(key?.unclaimed, true);
+    assert.equal(io.text(), "", "the caller says the try key's line (router/harness), not dlKeyOrSignIn");
+    const saved = await readDlKey({}, path);
+    assert.equal(saved?.unclaimed, true);
+    assert.equal(saved?.expiresAt, TRY.expiresAt);
+    assert.equal(saved?.key, TRY.key);
+  });
+
+  it("a refused try key falls back to the browser sign-in exactly as before", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+    const path = join(dir, "dl-key.json");
+    const calls: Array<{ url: string; body: any }> = [];
+    const answers = [start(), approved()];
+    const io = capture();
+    const key = await dlKeyOrSignIn(io, {
+      env: {}, path, deviceName: "mac", headless: false, image: null, now: () => 0,
+      requestTryKey: async () => undefined,
+      fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
+      open: () => false,
+      sleep: async () => {},
+    });
+    assert.equal(key?.key, ACCOUNT.key);
+    assert.deepEqual(calls[0], { url: "https://api.dl.new/v1/cli-login/start", body: { tool: "dl", deviceName: "mac" } });
+    assert.equal((await readDlKey({}, path))?.key, ACCOUNT.key);
+  });
+
+  it("a saved account key is returned without asking for a try key", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+    const path = join(dir, "dl-key.json");
+    await saveDlKey(ACCOUNT, {}, path);
+    const key = await dlKeyOrSignIn(capture(), {
+      env: {}, path,
+      requestTryKey: async () => assert.fail("asked for a try key"),
+      fetch: async () => assert.fail("signed in"),
+    });
+    assert.equal(key?.key, ACCOUNT.key);
+  });
+
+  it("a saved unclaimed key that is still valid is returned without a try key or sign-in", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+    const path = join(dir, "dl-key.json");
+    await saveDlKey(TRY, {}, path);
+    const key = await dlKeyOrSignIn(capture(), {
+      env: {}, path, now: NOW,
+      requestTryKey: async () => assert.fail("asked for a try key"),
+      fetch: async (url) => {
+        assert.equal(url, "https://api.dl.new/v1/me");
+        return json(200, { plan: "try", try: { state: "live", expiresAt: TRY.expiresAt, realTokens: 1000000, usedRealTokens: 0 } });
+      },
+    });
+    assert.equal(key?.key, TRY.key);
+    assert.equal(key?.unclaimed, true);
+  });
+
+  it("a saved unclaimed key whose /v1/me says spent is claimed through the browser sign-in and replaced by the account key", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+    const path = join(dir, "dl-key.json");
+    await saveDlKey(TRY, {}, path);
+    const calls: Array<{ url: string; body: any }> = [];
+    const key = await dlKeyOrSignIn(capture(), {
+      env: {}, path, deviceName: "mac", headless: false, image: null, now: NOW,
+      requestTryKey: async () => assert.fail("asked for a new try key"),
+      fetch: async (url, init) => {
+        if (url.endsWith("/v1/me")) return json(200, { plan: "try", try: { state: "spent", expiresAt: TRY.expiresAt, realTokens: 1000000, usedRealTokens: 1000000 } });
+        calls.push({ url, body: JSON.parse(String(init.body)) });
+        if (url.endsWith("/v1/cli-login/start")) return start();
+        if (url.endsWith("/v1/cli-login/poll")) return approved();
+        return json(404, {});
+      },
+      open: () => false,
+      sleep: async () => {},
+    });
+    assert.equal(key?.key, ACCOUNT.key);
+    assert.deepEqual(calls[0], { url: "https://api.dl.new/v1/cli-login/start", body: { tool: "dl", deviceName: "mac", tryKey: TRY.key } });
+    const saved = await readDlKey({}, path);
+    assert.equal(saved?.key, ACCOUNT.key);
+    assert.equal(saved && "unclaimed" in saved, false);
+    assert.equal(saved && "expiresAt" in saved, false);
+  });
+
+  it("a saved unclaimed key that has expired is claimed through the browser sign-in and replaced by the account key", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+    const path = join(dir, "dl-key.json");
+    await saveDlKey({ ...TRY, expiresAt: "2026-12-16T00:00:00.000Z" }, {}, path);
+    const calls: Array<{ url: string; body: any }> = [];
+    const answers = [start(), approved()];
+    const key = await dlKeyOrSignIn(capture(), {
+      env: {}, path, deviceName: "mac", headless: false, image: null, now: NOW,
+      requestTryKey: async () => assert.fail("asked for a new try key"),
+      fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
+      open: () => false,
+      sleep: async () => {},
+    });
+    assert.equal(key?.key, ACCOUNT.key);
+    assert.deepEqual(calls[0], { url: "https://api.dl.new/v1/cli-login/start", body: { tool: "dl", deviceName: "mac", tryKey: TRY.key } });
+    const saved = await readDlKey({}, path);
+    assert.equal(saved?.key, ACCOUNT.key);
+    assert.equal(saved && "unclaimed" in saved, false);
+    assert.equal(saved && "expiresAt" in saved, false);
+  });
+
+  it("dl login claims a saved try key, and a denied sign-in leaves the try key file as it was", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+    const path = join(dir, "dl-key.json");
+    await saveDlKey(TRY, {}, path);
+    const calls: Array<{ url: string; body: any }> = [];
+    const answers = [start(), approved()];
+    const key = await browserSignIn(capture(), {
+      env: {}, path, deviceName: "mac", headless: false, image: null, now: NOW,
+      fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
+      open: () => false,
+      sleep: async () => {},
+    });
+    assert.equal(key?.key, ACCOUNT.key);
+    assert.deepEqual(calls[0]!.body, { tool: "dl", deviceName: "mac", tryKey: TRY.key });
+    const saved = await readDlKey({}, path);
+    assert.equal(saved?.key, ACCOUNT.key);
+    assert.equal(saved && "unclaimed" in saved, false);
+    assert.equal(saved && "expiresAt" in saved, false);
+
+    // Denied: the saved try key stays as it was.
+    const deniedPath = join(dir, "denied.json");
+    await saveDlKey(TRY, {}, deniedPath);
+    const deniedAnswers = [start(), json(403, { error: { code: "access_denied" } })];
+    const denied = await browserSignIn(capture(), {
+      env: {}, path: deniedPath, deviceName: "mac", headless: false, image: null, now: NOW,
+      fetch: async () => deniedAnswers.shift()!,
+      open: () => false,
+      sleep: async () => {},
+    });
+    assert.equal(denied, undefined);
+    const kept = await readDlKey({}, deniedPath);
+    assert.equal(kept?.key, TRY.key);
+    assert.equal(kept?.unclaimed, true);
+    assert.equal(kept?.expiresAt, TRY.expiresAt);
+  });
+
+  it("browserSignIn with a saved account key sends no tryKey", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+    const path = join(dir, "dl-key.json");
+    await saveDlKey(ACCOUNT, {}, path);
+    const calls: Array<{ url: string; body: any }> = [];
+    const answers = [start(), approved()];
+    await browserSignIn(capture(), {
+      env: {}, path, deviceName: "mac", headless: false, image: null, now: NOW,
+      fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
+      open: () => false,
+      sleep: async () => {},
+    });
+    assert.deepEqual(calls[0]!.body, { tool: "dl", deviceName: "mac" });
+  });
+});
+
 describe("reporting an agent dl doesn't know", () => {
   it("posts the agent's name with the os, arch, dl version and found agents, with the key as Bearer", async () => {
     const sent: Array<{ url: string; init: RequestInit }> = [];

@@ -2,8 +2,9 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
-import { DEFAULT_MODEL, freeTierModels, type FreeTierModel } from "./opencode.js";
+import { DEFAULT_MODEL, FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { planModelLabel, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
+import { deepseekOnly } from "./try-key.js";
 
 /**
  * `dl pi [pi args...]`: the person's own Pi (github.com/earendil-works/pi, npm
@@ -141,16 +142,21 @@ export function piLaunch(deps: PiDeps = {}): HarnessLaunch {
     sessionPrefix: "dl-pi",
     missing: `${PI_INSTALL_NPM}\n\n  or: ${PI_INSTALL}`,
     binaries: { posix: ["pi"], win32: ["pi.cmd", "pi.exe", "pi"] },
-    prepare: async ({ env, args, origin, key, plan: planPromise }) => {
-      const [models, plan] = await Promise.all([freeTierModels(call, origin, key), planPromise()]);
+    prepare: async ({ env, args, origin, key, plan: planPromise, tryKey }) => {
+      const [listed, plan] = await Promise.all([freeTierModels(call, origin, key), planPromise()]);
+      // A try key serves DeepSeek alone (402 try_model_limited for any other model).
+      const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
+      const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
+      // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash (Free)"): no paid-plan copy.
+      const effectivePlan = tryKey ? null : plan;
       const dir = await mkdtemp(join(deps.tmp ?? tmpdir(), "dl-pi-"));
       const file = join(dir, EXTENSION_FILE);
-      await writeFile(file, piExtension({ origin, models, plan }), { mode: 0o600 });
+      await writeFile(file, piExtension({ origin, models, plan: effectivePlan }), { mode: 0o600 });
       return {
         env: piEnv(env, key),
         args: piArgs(args, file, models),
         removed: [],
-        models: piModelsLine(models, plan),
+        models: piModelsLine(models, effectivePlan),
         cleanup: () => rm(dir, { recursive: true, force: true }),
       };
     },

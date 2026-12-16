@@ -576,6 +576,37 @@ describe("claudeEnv", () => {
     assert.equal(down.env.ANTHROPIC_DEFAULT_OPUS_MODEL, CLAUDE_MODEL);
   });
 
+  it("a try key gets DeepSeek only, even when /v1/models lists every plan model, and reads Free-like", async () => {
+    const child = fakeSpawn({ code: 0 });
+    const fetch = async (url: string): Promise<Response> =>
+      url.endsWith("/v1/me")
+        ? Response.json({ plan: "plus" })
+        : url.endsWith("/v1/models")
+          ? Response.json({ data: [
+              { id: CLAUDE_MODEL, name: "DeepSeek V4.1 Flash 1017", context_window: 1_048_576, max_output_tokens: 65_536 },
+              { id: CLAUDE_OPUS_KIMI, name: "Kimi K3.1 Pro", context_window: 1_048_576, max_output_tokens: 131_072, vision: true },
+              { id: HY4_MODEL, name: "Hy4 Flash", context_window: 1_048_576, max_output_tokens: 65_536 },
+              { id: GLM_MODEL, name: "GLM 5.3 Flash", context_window: 1_048_576, max_output_tokens: 65_536 },
+            ] })
+          : Response.json({ ok: true });
+    const code = await claudeCommand([], capture().io, deps({
+      env: { PATH: "/usr/bin", NO_COLOR: "1" },
+      dlKey: async () => ({ key: "dl_try_abc", plan: "try", unclaimed: true, realTokens: 1_000_000, expiresAt: "2099-01-01T00:00:00.000Z", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      tryKeyOver: async () => false,
+      fetch,
+      spawn: child.spawn,
+      terminal: false,
+    }));
+    assert.equal(code, 0);
+    const env = child.started[0]!.options.env as Record<string, string>;
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, CLAUDE_MODEL);
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, CLAUDE_MODEL);
+    assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL, CLAUDE_MODEL);
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Free)");
+    const all = JSON.stringify(env);
+    for (const id of [CLAUDE_OPUS_KIMI, HY4_MODEL, GLM_MODEL]) assert.ok(!all.includes(id), id);
+  });
+
   it("names the plan /v1/me reports now, not the one saved at sign-in", async () => {
     const child = fakeSpawn({ code: 0 });
     const fetch = async (url: string): Promise<Response> =>

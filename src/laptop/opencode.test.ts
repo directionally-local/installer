@@ -19,7 +19,7 @@ import {
   type OpencodeDeps,
 } from "./opencode.js";
 import { main } from "../cli.js";
-import { KIMI_MODEL } from "./plan-models.js";
+import { GLM_MODEL, HY4_MODEL, KIMI_MODEL } from "./plan-models.js";
 
 const ORIGIN = "https://free.test";
 const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
@@ -184,6 +184,37 @@ describe("dl opencode", () => {
     assert.equal(config.provider.dl.models[FREE_TIER_MODELS[0]!.id].name, "dl / DeepSeek V4.1 Flash (Plus)");
     assert.equal(config.provider.dl.models[KIMI_MODEL].name, "dl / Kimi K3.1 (Plus)");
     assert.equal(config.model, `dl/${FREE_TIER_MODELS[0]!.id}`);
+  });
+
+  it("a try key gets DeepSeek only, even when /v1/models lists every plan model", async () => {
+    const child = fakeSpawn();
+    const all = [
+      { id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: KIMI_MODEL, name: "Kimi K3.1 Pro", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
+      { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+    ];
+    const fetch = async (url: string): Promise<Response> =>
+      url.endsWith("/v1/models")
+        ? Response.json({ object: "list", data: all.map((m) => ({ id: m.id, object: "model", name: m.name, context_window: m.contextWindow, max_output_tokens: m.maxOutputTokens, vision: m.vision })) })
+        : url.endsWith("/v1/me")
+          ? Response.json({ plan: "plus" })
+          : Response.json({ ok: true });
+    const code = await opencodeCommand([], capture().io, deps({
+      dlKey: async () => ({ key: "dl_try_abc", plan: "try", unclaimed: true, realTokens: 1_000_000, expiresAt: "2099-01-01T00:00:00.000Z", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      tryKeyOver: async () => false,
+      fetch,
+      spawn: child.spawn,
+    }));
+    assert.equal(code, 0);
+    const config = configOf(child.started[0]!.options);
+    assert.deepEqual(Object.keys(config.provider.dl.models), ["deepseek/deepseek-v4.1-flash-1017"]);
+    assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(config.provider.dl.name, " dl", "a try key reads Free-like");
+    assert.equal(config.provider.dl.models["deepseek/deepseek-v4.1-flash-1017"].name, "dl / DeepSeek V4.1 Flash (Free)");
+    const text = JSON.stringify(config);
+    for (const id of [KIMI_MODEL, HY4_MODEL, GLM_MODEL]) assert.ok(!text.includes(id), id);
+    assert.ok(!text.includes("(Try)"), "no paid-plan copy on a try key");
   });
 
   it("prints the official install command and stops when opencode isn't on PATH", async () => {

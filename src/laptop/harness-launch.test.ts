@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { describe, it } from "node:test";
 import type { ChildProcess } from "node:child_process";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { launchHarness, type HarnessLaunch } from "./harness-launch.js";
+import type { DlKey } from "./dl-key.js";
+import { tryKeyLine } from "./try-key.js";
 
 /** A fake agent process: records nothing, exits with `code` on the next tick. */
 function fakeChild(code = 0): ChildProcess {
@@ -108,6 +113,162 @@ describe("launchHarness: experiment R1's line (ENG-478)", () => {
     assert.equal(code, 0);
     assert.deepEqual(seen, ["prepare", "week", "spawn"], "the read overlaps prepare and the agent starts last");
     assert.match(errAtSpawn, /~240M DeepSeek tokens left this week/, "the line is printed before the agent starts");
+  });
+});
+
+describe("launchHarness: unclaimed try keys", () => {
+  const TRY: DlKey = {
+    key: "dl_try_abc",
+    plan: "try",
+    unclaimed: true,
+    expiresAt: "2026-12-17T00:00:00.000Z",
+    realTokens: 1_000_000,
+    baseUrl: "https://api.dl.new",
+    anthropicBaseUrl: "https://api.dl.new/anthropic",
+    savedAt: "2026-12-16T00:00:00.000Z",
+  };
+  const ACCOUNT: DlKey = { key: "dl_sk_account", plan: null, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "2026-12-16T00:00:00.000Z" };
+
+  async function baseDeps(overrides: Record<string, unknown> = {}) {
+    const dir = await mkdtemp(join(tmpdir(), "dl-harness-"));
+    return {
+      env: { PATH: "/x", XDG_CONFIG_HOME: dir, HOME: dir },
+      platform: "linux" as const,
+      find: async () => "/bin/stub",
+      spawn: () => fakeChild(0),
+      onSignal: () => () => {},
+      setInterval: () => ({ unref: () => {} }),
+      clearInterval: () => {},
+      terminal: false,
+      stdoutIsTerminal: false,
+      ...overrides,
+    };
+  }
+
+  it("no key: uses an unclaimed try key, passes it to prepare with tryKey, prints the line from its numbers to stderr, and never signs in", async () => {
+    let preparedKey = "";
+    let preparedTryKey: boolean | undefined;
+    const spec: HarnessLaunch = { ...SPEC, prepare: async ({ key, tryKey }) => { preparedKey = key; preparedTryKey = tryKey; return { env: { PATH: "/x" }, args: [], removed: [] }; } };
+    let out = "";
+    let err = "";
+    const now = () => Date.parse("2026-12-16T00:00:00.000Z");
+    const deps = await baseDeps({
+      dlKey: async () => undefined,
+      requestTryKey: async () => TRY,
+      signIn: async () => assert.fail("signed in on a try key"),
+      now,
+    });
+    const code = await launchHarness(spec, [], { out: (text) => { out += text; }, err: (text) => { err += text; } }, deps);
+    assert.equal(code, 0);
+    assert.equal(preparedKey, TRY.key);
+    assert.equal(preparedTryKey, true);
+    assert.ok(err.includes(`  ${tryKeyLine(TRY, now())}\n`), err);
+    assert.match(err, /trying dl free, 1M tokens for 24h, run `dl login` to keep going\./);
+    assert.doesNotMatch(out, /uses your dl sign-in/);
+    assert.doesNotMatch(err, /uses your dl sign-in/);
+  });
+
+  it("a try key is used directly: no harness key is minted, and prepare gets tryKey: true", async () => {
+    let prepared: { key: string; tryKey?: boolean } | undefined;
+    const spec: HarnessLaunch = { ...SPEC, prepare: async ({ key, tryKey }) => { prepared = { key, tryKey }; return { env: { PATH: "/x" }, args: [], removed: [] }; } };
+    const urls: string[] = [];
+    const deps = await baseDeps({
+      dlKey: async () => TRY,
+      tryKeyOver: async () => false,
+      fetch: async (url: string) => {
+        urls.push(url);
+        return Response.json({ ok: true });
+      },
+    });
+    const code = await launchHarness(spec, [], { out: () => {}, err: () => {} }, deps);
+    assert.equal(code, 0);
+    assert.equal(prepared?.key, TRY.key);
+    assert.equal(prepared?.tryKey, true);
+    assert.ok(!urls.some((url) => url.includes("/v1/harness-keys")), "a try key is used directly: no harness key minted");
+  });
+
+  it("no key and a refused try key: falls back to the sign-in and passes the key it yields to prepare", async () => {
+    let preparedKey = "";
+    const spec: HarnessLaunch = { ...SPEC, prepare: async ({ key }) => { preparedKey = key; return { env: { PATH: "/x" }, args: [], removed: [] }; } };
+    let current: DlKey | undefined;
+    let signedIn = 0;
+    const deps = await baseDeps({
+      dlKey: async () => current,
+      requestTryKey: async () => undefined,
+      signIn: async () => { signedIn++; current = ACCOUNT; return true; },
+    });
+    const code = await launchHarness(spec, [], { out: () => {}, err: () => {} }, deps);
+    assert.equal(code, 0);
+    assert.equal(signedIn, 1);
+    assert.equal(preparedKey, ACCOUNT.key);
+  });
+
+  it("a saved expired try key signs in to claim it before launch, and prepare gets the account key", async () => {
+    let preparedKey = "";
+    const spec: HarnessLaunch = { ...SPEC, prepare: async ({ key }) => { preparedKey = key; return { env: { PATH: "/x" }, args: [], removed: [] }; } };
+    let current: DlKey | undefined = { ...TRY, expiresAt: "2026-12-16T00:00:00.000Z" };
+    let signedIn = 0;
+    let out = "";
+    const deps = await baseDeps({
+      dlKey: async () => current,
+      tryKeyOver: async () => true,
+      signIn: async () => { signedIn++; current = ACCOUNT; return true; },
+    });
+    const code = await launchHarness(spec, [], { out: (text) => { out += text; }, err: () => {} }, deps);
+    assert.equal(code, 0);
+    assert.equal(signedIn, 1);
+    assert.equal(preparedKey, ACCOUNT.key);
+    assert.match(out, /Your free try tokens have run out/);
+  });
+
+  it("after a run with a try key that ran out, a terminal signs in once and says so", async () => {
+    let preparedKey = "";
+    const spec: HarnessLaunch = { ...SPEC, prepare: async ({ key }) => { preparedKey = key; return { env: { PATH: "/x" }, args: [], removed: [] }; } };
+    let checks = 0;
+    let signedIn = 0;
+    let out = "";
+    const deps = await baseDeps({
+      dlKey: async () => TRY,
+      tryKeyOver: async () => ++checks > 1,
+      signIn: async () => { signedIn++; return true; },
+      terminal: true,
+      spawn: () => fakeChild(1),
+    });
+    const code = await launchHarness(spec, [], { out: (text) => { out += text; }, err: () => {} }, deps);
+    assert.equal(code, 1);
+    assert.equal(preparedKey, TRY.key);
+    assert.equal(signedIn, 1);
+    assert.match(out, /Signed in\. Run dl claude again to keep going\./);
+  });
+
+  it("after a run with a try key that ran out, a non-terminal run never signs in", async () => {
+    let checks = 0;
+    let signedIn = 0;
+    const deps = await baseDeps({
+      dlKey: async () => TRY,
+      tryKeyOver: async () => ++checks > 1,
+      signIn: async () => { signedIn++; return true; },
+      terminal: false,
+      spawn: () => fakeChild(1),
+    });
+    const code = await launchHarness(SPEC, [], { out: () => {}, err: () => {} }, deps);
+    assert.equal(code, 1);
+    assert.equal(signedIn, 0);
+  });
+
+  it("a run that exited 0 checks the try key only before launch: no second check and no post-run sign-in", async () => {
+    let checks = 0;
+    let signedIn = 0;
+    const deps = await baseDeps({
+      dlKey: async () => TRY,
+      tryKeyOver: async () => ++checks > 1,
+      signIn: async () => { signedIn++; return true; },
+      terminal: true,
+    });
+    const code = await launchHarness(SPEC, [], { out: () => {}, err: () => {} }, deps);
+    assert.equal(code, 0);
+    assert.equal(checks, 1, "only the pre-launch check");
+    assert.equal(signedIn, 0);
   });
 });
 
