@@ -48,6 +48,8 @@ import type { BroadcastAudience } from "./broadcast.js";
 import {
   TRY_KEY_SCHEMA,
   tryClaimKey as claimTryKeyRow,
+  pendingTryCarries as pendingTryCarriesRows,
+  markTryCarried as markTryCarriedRow,
   tryIssueKey as issueTryKeyRow,
   tryKeyById,
   tryKeyReport as readTryKeyReport,
@@ -55,7 +57,7 @@ import {
   tryReserve as reserveTryRow,
   trySettle as settleTryRow,
   noteTryExpired as noteTryExpiredRow,
-  type TryClaimResult, type TryIssueInput, type TryIssueResult, type TryKeyReport, type TryKeyRow, type TryKeySettingsConfig, type TryKeyState,
+  type TryClaimResult, type TryIssueInput, type TryIssueResult, type TryKeyReport, type TryKeyRow, type TryKeySettingsConfig, type TryKeyState, type PendingTryCarry,
   type TryReserveInput, type TryReserveResult, type TrySettleInput, type TrySettleResult,
 } from "./try-key.js";
 import {
@@ -1516,6 +1518,9 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["paid_checkouts", "campaign", "TEXT"],
   // Error events per person per day (the metrics' errorEvents), so they outlive the raw events.
   ["daily_activity", "error_events", "INTEGER NOT NULL DEFAULT 0"],
+  // ENG-706 follow-up: when a claimed try key's usage was moved into the account's week
+  // (NULL until then, so a carry that failed after the claim is retried).
+  ["try_keys", "carried_at", "INTEGER"],
 ];
 
 /** Days of `daily_activity` whose DeepSeek cost is filled in from the request log when the column is added. */
@@ -1630,6 +1635,10 @@ export class DirectoryObject extends DurableObject {
       // from the claim-email backfill (the column is new once).
       if (added.has("paid_checkouts.claim_email_failed_at")) {
         this.ctx.storage.sql.exec("UPDATE paid_checkouts SET claim_email_sent_at = NULL WHERE claimed_by IS NULL");
+      }
+      // ENG-706 follow-up: keys claimed before `carried_at` existed already had their usage moved.
+      if (added.has("try_keys.carried_at")) {
+        this.ctx.storage.sql.exec("UPDATE try_keys SET carried_at = claimed_at WHERE claimed_by IS NOT NULL AND carried_at IS NULL");
       }
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
       // ENG-88: the first request's time, taken from the same `first_request` funnel rows the
@@ -8074,6 +8083,18 @@ export class DirectoryObject extends DurableObject {
   async claimTry(input: { keyHash: string; account: number; eligible: boolean; settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number }): Promise<TryClaimResult> {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => claimTryKeyRow(sql, input));
+  }
+
+  /** ENG-706 follow-up: keys claimed by `account` whose usage is not in its meter yet. */
+  async pendingTryCarries(account: number): Promise<PendingTryCarry[]> {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => pendingTryCarriesRows(sql, account));
+  }
+
+  /** ENG-706 follow-up: records that a claimed key's usage is now in the account's meter. */
+  async markTryCarried(id: string, now: number): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => markTryCarriedRow(sql, id, now));
   }
 
   /** GET /admin/try-keys: the day's spend against the cap, live keys, and the newest keys. */

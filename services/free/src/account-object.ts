@@ -565,6 +565,12 @@ const SCHEMA = [
      created_at INTEGER NOT NULL,
      expires_at INTEGER NOT NULL
    )`,
+  // ENG-706 follow-up: try keys whose usage this account already took over (one row per key, so
+  // a retried carry adds nothing twice).
+  `CREATE TABLE IF NOT EXISTS try_carries (
+     try_key_id TEXT PRIMARY KEY,
+     at         INTEGER NOT NULL
+   ) WITHOUT ROWID`,
 ];
 
 export class AccountObject extends DurableObject<AccountEnv> {
@@ -1135,17 +1141,20 @@ export class AccountObject extends DurableObject<AccountEnv> {
 
   /**
    * ENG-706: a try key claimed by this account adds its usage to this week's meters, so the Free
-   * week really starts where the try's 1M ended. Called once per claimed key (the caller reads the
-   * key's `carried_week` first and hands it over once); the rows below are that key's usage, not
-   * the account's, so a claim never changes the account's cache share. `week` is not used for the
-   * placement: everything lands in the current week (`now`), per the frozen contract (Ash, 16 Dec:
-   * carry-over goes into the current week).
+   * week really starts where the try's 1M ended. Once per key id (`try_carries`, so a retried
+   * carry adds nothing twice); the rows below are that key's usage, not the account's, so a claim
+   * never changes the account's cache share. `week` is not used for the placement: everything
+   * lands in the current week (`now`), per the frozen contract (Ash, 16 Dec: carry-over goes into
+   * the current week). Returns whether this call moved anything (false when the key was already
+   * carried, or has no usage).
    */
-  async carryTryUsage(input: { counted: number; prompt: number; cached: number; output: number; now: number }): Promise<void> {
+  async carryTryUsage(input: { keyId: string; counted: number; prompt: number; cached: number; output: number; now: number }): Promise<boolean> {
     const counted = Math.max(0, Math.round(input.counted));
-    if (counted <= 0 && input.prompt <= 0 && input.output <= 0) return;
+    if (counted <= 0 && input.prompt <= 0 && input.output <= 0) return false;
     const sql = this.ctx.storage.sql;
-    this.ctx.storage.transactionSync(() => {
+    return this.ctx.storage.transactionSync(() => {
+      if (sql.exec("SELECT 1 FROM try_carries WHERE try_key_id = ?", input.keyId).toArray().length > 0) return false;
+      sql.exec("INSERT INTO try_carries (try_key_id, at) VALUES (?, ?)", input.keyId, input.now);
       recordMeter(sql, {
         model: DEEPSEEK_MODEL,
         counted,
@@ -1161,6 +1170,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // made on this account: the raw tokens, no dollar spend of its own.
       this.#addTokens("luna", Math.max(0, input.prompt) + Math.max(0, input.output), input.now);
       addPlanCost(sql, input.now, Math.max(0, input.prompt) + Math.max(0, input.output), 0);
+      return true;
     });
   }
 

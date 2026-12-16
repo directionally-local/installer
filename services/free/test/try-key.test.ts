@@ -111,6 +111,12 @@ describe("try keys: the key itself", () => {
     assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Hetzner Online GmbH" }, []), "datacenter");
     assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Amazon.com, Inc." }, []), "datacenter");
     assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "DIGITALOCEAN-ASN" }, []), "datacenter");
+    // Home connections whose AS name carries a cloud keyword (Ash, 16 Dec) are not datacenters;
+    // the clouds themselves stay refused.
+    assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Google Fiber Inc." }, []), undefined);
+    assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Cloudflare WARP" }, []), undefined);
+    assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Google Cloud" }, []), "datacenter");
+    assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Cloudflare, Inc." }, []), "datacenter");
     assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Comcast Cable Communications, LLC" }, []), undefined);
     assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Colombia Telecomunicaciones" }, []), undefined, "a name containing 'colo' isn't a datacenter");
     assert.equal(tryNetworkRefusal("203.0.113.7", undefined, []), undefined, "no cf (not on Workers): not refused here");
@@ -406,6 +412,66 @@ describe("try keys: claiming at sign-in", () => {
     const claimed = await tryRow(service, key.keyId);
     assert.equal(claimed.claimed_by, accountNumber);
     assert.equal(claimed.carried_counted, trialRow.counted);
+  });
+
+  it("retries a carry that failed after the claim on the next poll, once (Ash follow-up)", async () => {
+    const service = await world();
+    const key = await issued(service);
+    service.setLuminal(() => completion(luminalUsage(300_000, 200, 290_000)));
+    assert.equal((await chat(service, key.key)).status, 200);
+    const trialRow = await tryRow(service, key.keyId);
+    // The browser approves while the account's meter can't be reached: the key is claimed, the
+    // carry fails and is left for the next poll.
+    const started = await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", deviceName: "laptop", tryKey: key.key } });
+    assert.equal(started.status, 200, await started.clone().text());
+    const start = (await started.json()) as any;
+    const session = await github(service, { id: 9107, login: "retry" });
+    assert.equal(session.status, 200, await session.clone().text());
+    const sessionBody = (await session.json()) as any;
+    const token = sessionBody.token as string;
+    const accountNumber = parseAccountId(sessionBody.account.accountId)!;
+    const stub = service.account(accountNumber);
+    const originalCarry = stub.carryTryUsage;
+    stub.carryTryUsage = async () => {
+      throw new Error("carry failed");
+    };
+    try {
+      const approved = await service.request("POST", `/web/cli-login/${start.userCode}/approve`, { token, headers: DL });
+      assert.equal(approved.status, 200, await approved.clone().text());
+      const polled = await service.request("POST", "/v1/cli-login/poll", { body: { loginId: start.loginId } });
+      assert.equal(polled.status, 200, await polled.clone().text());
+      const poll = (await polled.json()) as any;
+      assert.equal(poll.tryClaim, "claimed", "the login succeeds and the key is claimed");
+    } finally {
+      stub.carryTryUsage = originalCarry;
+    }
+    const claimed = await tryRow(service, key.keyId);
+    assert.equal(claimed.claimed_by, accountNumber, "the key is claimed");
+    assert.equal(claimed.carried_at, null, "the carry is still pending");
+    const countedOf = async () => {
+      const meters = await service.account(accountNumber).meters(service.clock.now);
+      return (meters.models.find((row: { model: string }) => row.model === MODEL)?.counted ?? 0) as number;
+    };
+    assert.equal(await countedOf(), 0, "nothing moved while the carry was failing");
+    // The next cli-login poll for the same account retries the pending carry and moves the usage in.
+    const plain = await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl" } });
+    const plainStart = (await plain.json()) as any;
+    assert.equal((await service.request("POST", `/web/cli-login/${plainStart.userCode}/approve`, { token, headers: DL })).status, 200);
+    const retried = await service.request("POST", "/v1/cli-login/poll", { body: { loginId: plainStart.loginId } });
+    assert.equal(retried.status, 200, await retried.clone().text());
+    const meters = await service.account(accountNumber).meters(service.clock.now);
+    const deepseek = meters.models.find((row: { model: string }) => row.model === MODEL)!;
+    assert.equal(deepseek.counted, trialRow.counted, "the usage landed after the retry");
+    assert.equal(deepseek.prompt, 300_000);
+    assert.equal(deepseek.output, 200);
+    assert.ok((await tryRow(service, key.keyId)).carried_at !== null, "the carry is marked done");
+    // A further poll, and a direct second carry of the same key, add nothing.
+    const again = await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl" } });
+    const againStart = (await again.json()) as any;
+    assert.equal((await service.request("POST", `/web/cli-login/${againStart.userCode}/approve`, { token, headers: DL })).status, 200);
+    assert.equal((await service.request("POST", "/v1/cli-login/poll", { body: { loginId: againStart.loginId } })).status, 200);
+    assert.equal(await service.account(accountNumber).carryTryUsage({ keyId: key.keyId, counted: trialRow.counted, prompt: 300_000, cached: 290_000, output: 200, now: service.clock.now }), false, "same key id: no-op");
+    assert.equal(await countedOf(), trialRow.counted, "one carry only");
   });
 
   it("adds nothing on a second claim of the same key, and a login that carried no try key gets no tryClaim", async () => {
