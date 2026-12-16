@@ -56,7 +56,7 @@ export const HEAD_WAIT_MS = 3_000;
  * turn can fail fast and retry elsewhere. A normal reasoning response that reaches visible
  * content within the window is left alone.
  */
-export const EMPTY_VISIBLE_WAIT_MS = 20_000;
+export const EMPTY_VISIBLE_WAIT_MS = 60_000;
 
 /** Why `text` (recent output) is degenerate, or undefined when it isn't. */
 export function degenerate(text: string): DegenerateReason | undefined {
