@@ -221,6 +221,14 @@ export function referralInviteLine(link: string, realTokens: number, days?: numb
   return `invite a friend: ${link}. you both get ${exact(realTokens)} tokens${days === undefined ? "" : `, valid for ${days} days`}.`;
 }
 
+/**
+ * ENG-172: what an invitee is told their side of the reward is (no link), for the named landing:
+ * "you both get 100M tokens, valid for 30 days." The amount and days come from the config/code.
+ */
+export function referralRewardTerms(realTokens: number, days: number = REFERRAL_REWARD_DAYS): string {
+  return `you both get ${exact(realTokens)} tokens, valid for ${days} days.`;
+}
+
 /** Counted tokens used as real tokens at the plan mix, scaled to the week's real cap. */
 export function freePlanRealUsed(counted: number, limit: number, realLimit: number): number {
   return limit > 0 ? Math.round((Math.min(Math.max(0, counted), limit) / limit) * realLimit) : 0;

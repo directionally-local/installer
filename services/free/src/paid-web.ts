@@ -1361,9 +1361,22 @@ export async function accountView(c: Ctx, accountNumber: number) {
     person.packsGrantedSince(weekStart(c.now())),
   ]);
   // ENG-479: the /usage page's invite line, for any account with a code while the reward is on.
+  // ENG-172: alongside it, the /invite page's referral history: who joined with the code, whether
+  // each friend's first-request reward is credited, and the real tokens earned as a referrer.
   const referralCode = await directory(c).referralCode(accountNumber);
   const referralUrl = referralCode && referralRewardOn(gate.config) ? referralLink(gate.config.referralLinkBase, referralCode) : null;
-  const referralLine = referralUrl ? { link: referralUrl, line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS) } : null;
+  const referralLine = referralUrl
+    ? {
+        link: referralUrl,
+        line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS),
+        joined: (await directory(c).referralJoined(accountNumber)).map((friend) => ({
+          login: friend.login,
+          joinedAt: new Date(friend.at).toISOString(),
+          rewarded: friend.rewarded,
+        })),
+        earnedRealTokens: Math.round((await person.referralRewardEarned()) / countedFactor(gate.config.cachedTokenWeight)),
+      }
+    : null;
   const trial = trialView(bars.state.trial, gate.config, c.now());
   // ENG-514: the effective state is the account's guard AND the global coordinator (activated,
   // inside the window, not tripped). Ask the coordinator only when the flag is on and the plan is
