@@ -375,6 +375,7 @@ export interface Env {
   REFERRAL_BONUS_CAP?: string;
   REFERRAL_REWARD_REAL_TOKENS?: string;
   REFERRAL_REWARD_MAX?: string;
+  REFERRAL_MONTHS_MAX?: string;
   REFERRAL_LINK_BASE?: string;
   PRO_PRICE_USD_MONTHLY?: string;
   PRO_TOKENS_PER_WEEK?: string;
@@ -7891,7 +7892,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if (Number.isNaN(to) || Number.isNaN(from) || from >= to || to - from > 366 * DAY_MS || !Number.isInteger(limit) || limit < 1 || limit > 100) {
       return apiError(400, "invalid_request", "Use ?from=&to= ISO dates with from < to (at most 366 days), and ?limit=1 to 100.");
     }
-    return json({ from: new Date(from).toISOString(), to: new Date(to).toISOString(), ...(await directory(c).referralsReport({ from, to, recentLimit: limit })) });
+    // ENG-695: the paid referrals whose free months were credited (or capped), with the latest.
+    return json({ from: new Date(from).toISOString(), to: new Date(to).toISOString(), ...(await directory(c).referralsReport({ from, to, recentLimit: limit })), freeMonths: await directory(c).referralMonthView() });
   }
   if (method === "GET" && rest === "status/uptime") {
     // The status page's uptime (status-probe.ts): each target's probes and how many worked, per

@@ -2196,6 +2196,86 @@ export class DirectoryObject extends DurableObject {
     return won;
   }
 
+  /**
+   * ENG-695 (GROWTH-265): records that `referred`'s first paid plan invoice was taken and earns
+   * its free months, once. The cap is checked and the row written in one statement. Returns
+   * `credited` only for the call that recorded it under the cap: the Stripe credits happen then,
+   * after this returned, so a replay neither records nor credits again. `capped` is a paid
+   * referral the inviter's `max` left uncredited (no row, it never counts); `already` is a replay
+   * or a second invoice for the same person.
+   */
+  async referralMonthCredit(input: { referred: number; referrer: number; invoiceId: string; tier: string; inviteeCents: number; inviterCents: number; max: number; now: number }): Promise<"credited" | "capped" | "already"> {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM referral_months WHERE referred_id = ?", input.referred).toArray().length > 0) return "already";
+    return sql
+      .exec<{ outcome: string }>(
+        `INSERT INTO referral_months (referred_id, referrer_id, invoice_id, tier, invitee_cents, inviter_cents, outcome, at)
+         SELECT ?, ?, ?, ?, ?, ?, 'credited', ?
+          WHERE ? > 0 AND (SELECT COUNT(*) FROM referral_months WHERE referrer_id = ? AND outcome = 'credited') < ?
+         ON CONFLICT(referred_id) DO NOTHING RETURNING outcome`,
+        input.referred,
+        input.referrer,
+        input.invoiceId,
+        input.tier,
+        input.inviteeCents,
+        input.inviterCents,
+        input.now,
+        input.max,
+        input.referrer,
+        input.max,
+      )
+      .toArray()[0]?.outcome === "credited"
+      ? "credited"
+      : "capped";
+  }
+
+  /**
+   * ENG-695: how many paid plan payments (amount > 0) this account has under ids other than
+   * `except`: 0 until its first one is recorded. A Checkout's claim records its invoice already
+   * (claimCheckout), under the Session's id, so both are left out of "earlier".
+   */
+  async paidPlanPayments(githubId: number, except: readonly string[] = []): Promise<number> {
+    return this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM payments WHERE github_id = ? AND kind = 'pro' AND amount_cents > 0 AND id NOT IN (SELECT value FROM json_each(?))", githubId, JSON.stringify([...except])).toArray()[0]?.n ?? 0;
+  }
+
+  /** ENG-695: whether the account is one of our internal service accounts (`internal_accounts`). */
+  async isInternalAccount(githubId: number): Promise<boolean> {
+    return internalAmong(this.ctx.storage.sql, [githubId]).length > 0;
+  }
+
+  /**
+   * ENG-695: who invited `referred` (the `ok` outcome only: not a self-referral, an unknown code
+   * or the same network) and whether that inviter is internal. Undefined without such a pair.
+   * Rows are keyed on the account number, as the people table is.
+   */
+  async referralInviter(referred: number): Promise<{ referrerId: number; referrerInternal: boolean } | undefined> {
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec<{ referrer_id: number }>("SELECT referrer_id FROM referrals WHERE referred_id = ? AND outcome = 'ok' AND referrer_id IS NOT NULL", referred).toArray()[0];
+    if (!row) return undefined;
+    return { referrerId: row.referrer_id, referrerInternal: internalAmong(sql, [row.referrer_id]).length > 0 };
+  }
+
+  /** ENG-695 (called from GET /admin/referrals): how many referral free months were credited, the cents each side, and the latest. */
+  async referralMonthView(): Promise<{ credited: number; centsInvitee: number; centsInviter: number; recent: Array<{ referred: string | null; referrer: string | null; invoiceId: string; tier: string; inviteeCents: number; inviterCents: number; at: number }> }> {
+    const sql = this.ctx.storage.sql;
+    const totals = sql.exec<{ credited: number; invitee: number; inviter: number }>(
+      `SELECT COUNT(*) AS credited, COALESCE(SUM(invitee_cents), 0) AS invitee, COALESCE(SUM(inviter_cents), 0) AS inviter FROM referral_months`,
+    ).toArray()[0];
+    const recent = sql
+      .exec<{ referred: string | null; referrer: string | null; invoice_id: string; tier: string; invitee_cents: number; inviter_cents: number; at: number }>(
+        `SELECT p.login AS referred, q.login AS referrer, m.invoice_id, m.tier, m.invitee_cents, m.inviter_cents, m.at
+           FROM referral_months m LEFT JOIN people p ON p.github_id = m.referred_id LEFT JOIN people q ON q.github_id = m.referrer_id
+          ORDER BY m.at DESC, m.referred_id DESC LIMIT 20`,
+      )
+      .toArray();
+    return {
+      credited: totals?.credited ?? 0,
+      centsInvitee: totals?.invitee ?? 0,
+      centsInviter: totals?.inviter ?? 0,
+      recent: recent.map((row) => ({ referred: row.referred, referrer: row.referrer, invoiceId: row.invoice_id, tier: row.tier, inviteeCents: row.invitee_cents, inviterCents: row.inviter_cents, at: row.at })),
+    };
+  }
+
   // ─── The queue ────────────────────────────────────────────────────────────
 
   #waitingCount(): number {
@@ -4482,12 +4562,14 @@ export class DirectoryObject extends DurableObject {
    * The identity's account, made now if there is none: a dl.new account (paid-store.ts
    * createPaidAccount). `created` is false when the identity already had one (a race).
    */
-  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; now: number; via: "paid" | "web" }): Promise<{ account: number; created: boolean }> {
+  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; now: number; via: "paid" | "web"; referralCode?: string }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { ...input, login: paidLogin, admittedVia: input.via });
+      // A GitHub sign-up on an invite link (ENG-695, ENG-99): the pair, as the CLI's admit records it.
+      if (input.kind === "github" && input.referralCode) this.#recordReferral(account, input.label ?? "", input.referralCode, input.now);
       // ENG-607: the sign-in's touch, on the new account.
       writeTouch(sql, account, input.touch);
       recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: input.via } });

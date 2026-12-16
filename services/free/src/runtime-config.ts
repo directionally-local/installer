@@ -504,6 +504,8 @@ export const RUNTIME_SETTINGS = {
   referralRewardRealTokens: { kind: "tokens", env: "REFERRAL_REWARD_REAL_TOKENS" },
   /** The most referral rewards one referrer gets (default 10). */
   referralRewardMax: { kind: "count", env: "REFERRAL_REWARD_MAX" },
+  /** Referral free months (ENG-695): a referred person's first paid invoice gives them their 2nd month and the inviter 1 month free, at most this many paid referrals per inviter (default 3). */
+  referralMonthsMax: { kind: "count", env: "REFERRAL_MONTHS_MAX" },
   /** The GPT-6 launch bonus for paying accounts (gpt6-bonus.ts); default off. */
   gpt6Bonus: { kind: "flag", env: "GPT6_BONUS" },
   /** The bonus a paying account gets a week, USD of GPT-6.1 Sol usage (default 2). */
