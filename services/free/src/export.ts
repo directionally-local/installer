@@ -2,13 +2,14 @@ import type { Ctx } from "./app.js";
 import { accountObjectName } from "./accounts.js";
 import { sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { sgtDate } from "../../shared/src/backup-codec.js";
-import { exportResponse, type ExportHeader, type ExportObject } from "../../shared/src/do-export.js";
+import { exportResponse, type ExportChunk, type ExportChunkCursor, type ExportHeader, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { json } from "../../shared/src/problem.js";
 
 /**
- * The free service's export endpoint (ENG-574): `POST /admin/export/durable-objects` streams
- * every Durable Object's tables as gzipped NDJSON, one line per object, so the nightly backup
- * puller can seal and upload it. Nothing is buffered: the response streams as it reads.
+ * The free service's export endpoint (ENG-574, chunked by ENG-691): `POST /admin/export/durable-objects`
+ * streams every Durable Object's tables as gzipped NDJSON, one line per object, so the nightly backup
+ * puller can seal and upload it. Nothing is buffered: the response streams as it reads, and every
+ * Durable Object RPC returns at most a bounded page (well under Cloudflare's 32 MiB RPC limit).
  *
  * The route is bearer-token only (`DL_EXPORT_TOKEN`, a Worker secret) and fails closed when the
  * secret is unset. `RateLimiterObject` is excluded on purpose: it holds throwaway token buckets
@@ -54,21 +55,56 @@ export async function exportDurableObjects(c: Ctx): Promise<Response> {
     ],
   };
 
-  return exportResponse(exportHeader, async function* (): AsyncGenerator<ExportObject> {
-    // The Directory one table per call: no single table can sink the whole object's export, and
-    // the raw telemetry is never read (its tables are listed in the header's `excluded`).
-    const directoryTables: Record<string, unknown[]> = {};
-    for (const table of await directory.exportTableNames()) {
-      directoryTables[table] = (await directory.exportTableData(table)).rows;
-    }
-    yield { type: "object", kind: "directory", name: "directory", tables: directoryTables };
+  return exportResponse(exportHeader, async function* (): AsyncGenerator<string> {
+    // Every object (and the Directory, whose raw telemetry stays out) streams table rows page by
+    // page: no single RPC return and no single buffered string carries a whole big table.
+    yield* streamExportObject("directory", "directory", directory);
     for (const id of ids) {
       const name = accountObjectName(id);
-      yield { type: "object", kind: "account", name, tables: (await c.env.ACCOUNT.getByName(name).exportData()).tables };
+      yield* streamExportObject("account", name, c.env.ACCOUNT.getByName(name));
     }
-    yield { type: "object", kind: "auth", name: "auth", tables: (await c.env.AUTH.getByName("auth").exportData()).tables };
-    yield { type: "object", kind: "status", name: "status", tables: (await c.env.STATUS.getByName("status").exportData()).tables };
+    yield* streamExportObject("auth", "auth", c.env.AUTH.getByName("auth"));
+    yield* streamExportObject("status", "status", c.env.STATUS.getByName("status"));
   });
+}
+
+/** A Durable Object that hands out its tables in bounded chunks (ENG-691). */
+export interface ChunkedExportSource {
+  exportChunk(cursor: ExportChunkCursor | null, limits: ExportPageLimits): Promise<ExportChunk>;
+}
+
+/**
+ * Serializes one object as raw JSON fragments, in the exact shape `JSON.stringify({ type: "object",
+ * kind, name, tables })` produced before: `{"type":"object","kind":…,"name":…,"tables":{…}}` plus a
+ * trailing newline. Rows arrive chunk by chunk from `source.exportChunk`, so the Worker never holds
+ * a whole table (or a whole big object line) in memory, and the wire format is unchanged.
+ */
+export async function* streamExportObject(kind: string, name: string, source: ChunkedExportSource, limits: ExportPageLimits = {}): AsyncGenerator<string> {
+  yield `{"type":"object","kind":${JSON.stringify(kind)},"name":${JSON.stringify(name)},"tables":{`;
+  let cursor: ExportChunkCursor | null = null;
+  let currentTable: string | null = null;
+  let rowsInTable = 0;
+  let tablesOpened = 0;
+  for (;;) {
+    const chunk = await source.exportChunk(cursor, limits);
+    for (const entry of chunk.entries) {
+      if (entry.table !== currentTable) {
+        if (currentTable !== null) yield "]";
+        yield `${tablesOpened > 0 ? "," : ""}${JSON.stringify(entry.table)}:[`;
+        tablesOpened++;
+        currentTable = entry.table;
+        rowsInTable = 0;
+      }
+      for (const row of entry.rows) {
+        yield `${rowsInTable > 0 ? "," : ""}${JSON.stringify(row)}`;
+        rowsInTable++;
+      }
+    }
+    if (chunk.next === null) break;
+    cursor = chunk.next;
+  }
+  if (currentTable !== null) yield "]";
+  yield "}}\n";
 }
 
 /** A refusal: `{error}` as JSON, never cached. */

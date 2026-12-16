@@ -1,5 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { exportTables, type TableDump } from "../../shared/src/do-export.js";
+import { buildExportChunk, exportTables, tableNames, type ExportChunk, type ExportChunkCursor, type ExportPageLimits, type TableDump } from "../../shared/src/do-export.js";
 
 /**
  * The status page's uptime counts (status-probe.ts), one object named "status": every minute's
@@ -144,6 +144,14 @@ export class StatusObject extends DurableObject {
   /** Every table's rows, for the export (ENG-574). Read-only. */
   async exportData(): Promise<{ tables: TableDump }> {
     return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
+  /**
+   * One chunk of this object's tables, for the export (ENG-691): rows paged so no single RPC
+   * return can grow past Cloudflare's 32 MiB limit. Read-only.
+   */
+  async exportChunk(cursor: ExportChunkCursor | null = null, limits: ExportPageLimits = {}): Promise<ExportChunk> {
+    return buildExportChunk(this.ctx.storage.sql, tableNames(this.ctx.storage.sql), cursor, limits);
   }
 
 
