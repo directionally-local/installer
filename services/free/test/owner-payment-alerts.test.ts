@@ -62,6 +62,18 @@ describe("owner payment alerts: which events and what they say", () => {
     assert.match(message.text, /Stripe: event evt_checkout\.session\.completed, checkout cs_1, subscription sub_1, customer cus_1/);
   });
 
+  it("names the customer and their country when Stripe has them (name optional)", () => {
+    const checkout = event("checkout.session.completed", { id: "cs_1", customer: "cus_1", subscription: "sub_1", payment_status: "paid", currency: "usd", amount_subtotal: 2000, amount_total: 2000, metadata: { product: "plan", plan: "plus" } });
+    const full = ownerPaymentAlert(checkout, PRICE_MAP, { email: "sina.m@example.com", name: "Sina Meraji", country: "SG", account: 2 ** 50 + 7 })!;
+    assert.match(full.text, /Customer: Sina Meraji <sina\.m@example\.com> \(SG\)\n/);
+    const noName = ownerPaymentAlert(checkout, PRICE_MAP, { email: "pat@example.com", country: "SG", account: undefined })!;
+    assert.match(noName.text, /Customer: pat@example\.com \(SG\)\n/);
+    const noCountry = ownerPaymentAlert(checkout, PRICE_MAP, { email: "pat@example.com", name: "Pat Example", account: undefined })!;
+    assert.match(noCountry.text, /Customer: Pat Example <pat@example\.com>\n/);
+    const lower = ownerPaymentAlert(checkout, PRICE_MAP, { email: "pat@example.com", country: "us", account: undefined })!;
+    assert.match(lower.text, /Customer: pat@example\.com \(US\)\n/);
+  });
+
   it("a card trial Checkout, an unpaid Checkout and other products", () => {
     const trial = ownerPaymentAlert(event("checkout.session.completed", { id: "cs_2", payment_status: "no_payment_required", amount_total: 0, metadata: { product: "plan", plan: "starter", trial: "card", promo_eligible: "dlnew-bf-2026" } }), PRICE_MAP, { email: null, account: 2 ** 50 + 7 })!;
     assert.equal(trial.subject, "dl.new: card trial started (Starter)");
@@ -150,6 +162,27 @@ describe("owner payment alerts: through the webhook", () => {
     assert.equal((await send(service, "checkout.session.completed", stripe.sessionObject(session, false), "evt_trial_1")).status, 200);
     assert.deepEqual(mails(service).map((mail) => mail.subject), ["dl.new: card trial started (Starter)"]);
     assert.match(mails(service)[0]!.body, /Customer: tri@example\.com/);
+  });
+
+  it("the Checkout alert shows the customer's name and billing country from customer_details", async () => {
+    const { service, stripe } = await world({ CARD_TRIAL: "false" });
+    const session = await buy(service, stripe, "plus", "pat@example.com");
+    const object = { ...stripe.sessionObject(session, false), customer_details: { email: "pat@example.com", name: "Pat Example", address: { country: "SG" } } };
+    assert.equal((await send(service, "checkout.session.completed", object, "evt_cs_name_1")).body.outcome, "plan_unclaimed");
+    assert.match(mails(service)[0]!.body, /Customer: Pat Example <pat@example\.com> \(SG\)/);
+  });
+
+  it("falls back to the Stripe customer for name and country on subscription events", async () => {
+    const { service, stripe } = await world({ CARD_TRIAL: "false" });
+    const session = await buy(service, stripe, "plus", "pat@example.com");
+    stripe.customers.set(session.customer!, { name: "Pat Example", address: { country: "SG" } });
+    await send(service, "checkout.session.completed", stripe.sessionObject(session, false), "evt_cs_ret_1");
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    subscription.price = PRICES.max;
+    await send(service, "customer.subscription.updated", stripe.subscriptionObject(subscription), "evt_up_ret_1", { items: { data: [{ price: { id: PRICES.plus } }] } });
+    const upgrade = mails(service)[1]!;
+    assert.equal(upgrade.subject, "dl.new: upgraded (Plus to Max)");
+    assert.match(upgrade.body, /Customer: Pat Example <pat@example\.com> \(SG\)/);
   });
 
   it("a failed email never fails the webhook, and logs only the error's name", async () => {

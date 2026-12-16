@@ -90,7 +90,7 @@ export class FakeStripe {
   sessions = new Map<string, FakeSession>();
   subscriptions = new Map<string, FakeSubscription>();
   invoices = new Map<string, FakeInvoice>();
-  customers = new Map<string, Record<string, string>>();
+  customers = new Map<string, Record<string, unknown>>();
   refunds: URLSearchParams[] = [];
   /** Refunds as the list endpoint returns them (the POST forms stay in `refunds`). */
   refundRecords: Array<{ id: string; amount: number; created: number }> = [];
@@ -250,6 +250,11 @@ export class FakeStripe {
       for (const [key, value] of form) customer[key] = value;
       this.customers.set(match[1]!, customer);
       return Response.json({ id: match[1], ...customer });
+    }
+    if (method === "GET" && match) {
+      const customer = this.customers.get(match[1]!);
+      if (!customer) return Response.json({ error: { message: "No such customer", code: "resource_missing" } }, { status: 404 });
+      return Response.json({ id: match[1], object: "customer", ...customer });
     }
     match = /^\/v1\/invoices\/(.+)$/.exec(path);
     if (method === "GET" && match) {
