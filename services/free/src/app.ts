@@ -8898,8 +8898,11 @@ async function adminBroadcast(c: Ctx, config: FreeConfig): Promise<Response> {
   return "status" in result ? failed(result) : json(result);
 }
 
+/** ENG-704: the dry run reads each ready person's cap facts up to this many people, then stops counting. */
+const DRY_RUN_CAP_READ_MAX = 2000;
+
 type BroadcastOutcome =
-  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; hasCapitals: boolean; hasHtml: boolean; sample: Array<{ githubId: number; login: string; address: string }> }
+  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; cappedThisWeek: number; cappedThisWeekKnown: boolean; hasCapitals: boolean; hasHtml: boolean; sample: Array<{ githubId: number; login: string; address: string }> }
   | { dryRun: false; id: string; provider: string; sent: number; failed: number; skipped: number; remaining: number; waitingForTomorrow: number; stoppedBy: string | null };
 
 async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastRequest): Promise<BroadcastOutcome | AdminFailure> {
@@ -8915,12 +8918,25 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
   const ready = audience.filter((person) => !person.emailedToday);
   const waiting = audience.length - ready.length;
   if (request.dryRun) {
+    // ENG-704: how many of the ready audience are already at the weekly cap. One read per person,
+    // so a big audience is not walked: past DRY_RUN_CAP_READ_MAX the count is left unknown.
+    let cappedThisWeek = 0;
+    let cappedThisWeekKnown = true;
+    if (ready.length > DRY_RUN_CAP_READ_MAX) cappedThisWeekKnown = false;
+    else {
+      for (const person of ready) {
+        const facts = await directory(c).emailCapFacts(person.githubId, c.now());
+        if (facts.plannedThisWeek + facts.automaticThisWeek >= 2) cappedThisWeek++;
+      }
+    }
     return {
       dryRun: true,
       id,
       provider: transport?.provider ?? null,
       count: ready.length,
       waitingForTomorrow: waiting,
+      cappedThisWeek,
+      cappedThisWeekKnown,
       hasCapitals: hasCapitals(request.subject, request.text),
       hasHtml: request.html !== undefined,
       sample: ready.slice(0, 3).map((person) => ({ githubId: person.githubId, login: person.login, address: person.email })),

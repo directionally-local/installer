@@ -251,6 +251,80 @@ export interface PersonRow {
  */
 const ANY_DAY_KINDS: readonly UserEmailKind[] = ["access_granted", "plan_80", "plan_cap", "welcome_paid", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_tip", "free_100", "tips_d0", "nudge_30", "cancel_why"];
 
+/**
+ * ENG-704: the user-email kinds under the per-person frequency cap. Exempt kinds (access
+ * grants, plan/trial/free-plan notices, cancel_why, tips_d0, nudge_30) are counted in nothing
+ * and keep their own rules. Broadcasts are capped separately: one per window, and one per
+ * fortnight for paid accounts.
+ */
+const CAPPED_LIFECYCLE_KINDS: readonly UserEmailKind[] = [
+  "welcome",
+  "welcome_basic",
+  "welcome_starter",
+  "welcome_starter_small",
+  "welcome_trial",
+  "didnt_start",
+  "week_80",
+  "trial_80",
+  "gone_quiet",
+  "weekly_reset",
+  "plan_reset",
+  "c1_low_cache",
+];
+
+export const EMAIL_CAPPED_KINDS: readonly (UserEmailKind | "broadcast")[] = [...CAPPED_LIFECYCLE_KINDS, "broadcast"];
+
+export function isEmailCapped(kind: string): boolean {
+  return (EMAIL_CAPPED_KINDS as readonly string[]).includes(kind);
+}
+
+const CAPPED_LIFECYCLE_MARKS = CAPPED_LIFECYCLE_KINDS.map(() => "?").join(", ");
+
+export interface EmailCapFacts {
+  plannedThisWeek: number;
+  automaticThisWeek: number;
+  plannedThisFortnight: number;
+}
+
+/**
+ * ENG-704: the capped emails a person has in the current window (Monday of last week 00:00 UTC
+ * to now) and, for broadcasts, the fortnight window (two Mondays back to now). Exempt kinds and
+ * codes are not counted. `excludeBroadcastId` leaves out one broadcast's own row so a retry of
+ * the same broadcast is not blocked by itself.
+ */
+function emailCapFactsSql(sql: Sql, githubId: number, now: number, excludeBroadcastId?: string): EmailCapFacts {
+  const weekStartDay = Math.floor(weekStart(now) / DAY_MS);
+  const windowStartDay = weekStartDay - 7;
+  const fortnightStartDay = weekStartDay - 14;
+  const exclude = excludeBroadcastId === undefined ? "" : " AND period <> ?";
+  const excludeBindings = excludeBroadcastId === undefined ? [] : [excludeBroadcastId];
+  const row = sql
+    .exec<{ planned_week: number; automatic_week: number; planned_fortnight: number }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN kind = 'broadcast' AND day > ?${exclude} THEN 1 ELSE 0 END), 0) AS planned_week,
+         COALESCE(SUM(CASE WHEN kind <> 'broadcast' AND day > ? THEN 1 ELSE 0 END), 0) AS automatic_week,
+         COALESCE(SUM(CASE WHEN kind = 'broadcast'${exclude} THEN 1 ELSE 0 END), 0) AS planned_fortnight
+       FROM user_emails
+       WHERE github_id = ?
+         AND status IN ('pending', 'sent')
+         AND day > ?
+         AND (kind = 'broadcast' OR kind IN (${CAPPED_LIFECYCLE_MARKS}))`,
+      windowStartDay,
+      ...excludeBindings,
+      windowStartDay,
+      ...excludeBindings,
+      githubId,
+      fortnightStartDay,
+      ...CAPPED_LIFECYCLE_KINDS,
+    )
+    .toArray()[0];
+  return {
+    plannedThisWeek: Number(row?.planned_week ?? 0),
+    automaticThisWeek: Number(row?.automatic_week ?? 0),
+    plannedThisFortnight: Number(row?.planned_fortnight ?? 0),
+  };
+}
+
 export interface RequestRecord {
   githubId: number;
   /** Admin usage is kept apart from the global caps. */
@@ -2576,7 +2650,7 @@ export class DirectoryObject extends DurableObject {
    * low-cache warning), it refuses when this kind went to the person in the last that many days.
    * Atomic, so two runs can't both claim it.
    */
-  async claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean; cooldownDays?: number }): Promise<UserEmailClaim | undefined> {
+  async claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean; cooldownDays?: number; allowWhenCapped?: boolean }): Promise<UserEmailClaim | undefined> {
     const sql = this.ctx.storage.sql;
     const day = Math.floor(input.now / DAY_MS);
     return this.ctx.storage.transactionSync((): UserEmailClaim | undefined => {
@@ -2609,11 +2683,21 @@ export class DirectoryObject extends DurableObject {
       // plan_80 too: a paying account's limit warning, at most once per model a week; and the
       // paid welcome, which carries where the key is.
       if (today.length > 0 && !ANY_DAY_KINDS.includes(input.kind)) return undefined;
+      // ENG-704: at most one capped lifecycle email per person per window (Monday of last week
+      // 00:00 UTC to now). Broadcasts are capped separately in claimBroadcast; exempt kinds are
+      // not counted.
+      const capOk = !isEmailCapped(input.kind) || input.allowWhenCapped || emailCapFactsSql(sql, input.githubId, input.now).automaticThisWeek < 1;
       // `dailyLimit` (the weekly_reset run): at most this many emails to users claimed today, every kind.
       if (input.dailyLimit !== undefined && this.#userEmailsToday(day) >= input.dailyLimit) return undefined;
       // The day's email budget (email-budget.ts): bulk mail never takes the transactional reserve;
       // bulk mail through Resend (budgetClass "resend_bulk") has its own ceiling instead.
       if (input.budget && !takeEmailBudget(sql, input.budgetClass ?? classOfKind(input.kind), day, input.budget)) return undefined;
+      // ENG-704: the caps above decide whether it goes; a refused send takes nothing from the
+      // day's budget, so a cap-blocked claim never counts against it.
+      if (!capOk) {
+        sql.exec("UPDATE email_budget_daily SET n = MAX(n - 1, 0) WHERE day = ? AND class = ?", day, input.budgetClass ?? classOfKind(input.kind));
+        return undefined;
+      }
       sql.exec(
         `INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at) VALUES (?, ?, ?, 'pending', 1, ?, ?)
          ON CONFLICT (github_id, kind, period) DO UPDATE SET status = 'pending', attempts = attempts + 1, day = excluded.day, claimed_at = excluded.claimed_at`,
@@ -2625,6 +2709,11 @@ export class DirectoryObject extends DurableObject {
       );
       return { githubId: input.githubId, email: person.email, kind: input.kind, period: input.period };
     });
+  }
+
+  /** ENG-704: the capped emails this person has in the current window, for tests and the broadcast dry run. */
+  async emailCapFacts(githubId: number, now: number): Promise<EmailCapFacts> {
+    return emailCapFactsSql(this.ctx.storage.sql, githubId, now);
   }
 
   /** Marks a claimed email sent, or failed (retried once by the next daily run). */
@@ -3130,6 +3219,11 @@ export class DirectoryObject extends DurableObject {
       if (existing && (existing.status === "sent" || existing.attempts >= 3 || (existing.status === "pending" && existing.claimed_at > input.now - 3_600_000))) return undefined;
       if (input.skipIfSent && sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND kind = 'broadcast' AND period = ? AND status = 'sent' LIMIT 1", input.githubId, input.skipIfSent).toArray().length > 0) return undefined;
       if (sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND day = ? AND status IN ('pending', 'sent') LIMIT 1", input.githubId, day).toArray().length > 0) return undefined;
+      // ENG-704: at most one broadcast per person per window, and for paid accounts at most one
+      // per fortnight. A retry of this same broadcast id is not blocked by its own row.
+      const cap = emailCapFactsSql(sql, input.githubId, input.now, input.id);
+      if (cap.plannedThisWeek >= 1) return undefined;
+      if (input.githubId >= PAID_ACCOUNT_BASE && cap.plannedThisFortnight >= 1) return undefined;
       if (input.budget && !takeEmailBudget(sql, input.budgetClass ?? "bulk", day, input.budget)) return undefined;
       sql.exec(
         `INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at) VALUES (?, 'broadcast', ?, 'pending', 1, ?, ?)

@@ -252,7 +252,8 @@ describe("weekly reset email: once a week", () => {
   it("waits a day for someone who already had another email on Monday", async () => {
     const s = await service();
     await person(s, 851, "fay");
-    db(s).prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (851, 'gone_quiet', '', 'sent', 1, ?, ?, ?)").run(MONDAY / DAY, MONDAY + 10 * MINUTE, MONDAY + 10 * MINUTE);
+    // ENG-704: an exempt email, so it holds weekly_reset for a day without counting toward the cap.
+    db(s).prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (851, 'access_granted', '', 'sent', 1, ?, ?, ?)").run(MONDAY / DAY, MONDAY + 10 * MINUTE, MONDAY + 10 * MINUTE);
     await scheduled(s, RUN);
     await scheduled(s, MONDAY + 2 * HOUR, PROBE_CRON);
     assert.deepEqual(resets(s), []);
