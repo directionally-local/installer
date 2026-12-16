@@ -135,6 +135,60 @@ describe("degenerate output: the check", () => {
   });
 });
 
+describe("empty-completion guard timeout (ENG-378)", () => {
+  const encoder = new TextEncoder();
+  const line = (delta: Record<string, unknown>) => encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`);
+
+  it("times out a reasoning-only stream instead of waiting forever", async () => {
+    let cancelled = "";
+    let n = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        n += 1;
+        controller.enqueue(line({ reasoning_content: `considering option ${n}; ` }));
+      },
+      cancel(reason) {
+        cancelled = String(reason);
+      },
+    });
+    const started = Date.now();
+    const guarded = await guardStream(body, { emptyOnTruncated: true, emptyWaitMs: 50, onDegenerate: () => assert.fail("not junk") });
+    assert.deepEqual(guarded, { empty: true, timedOut: true });
+    assert.ok(Date.now() - started < 1_000);
+    assert.equal(cancelled, "empty-timeout");
+  });
+
+  it("times out a stream that stalls after reasoning deltas", async () => {
+    let release: () => void = () => undefined;
+    const stall = new Promise<void>((resolve) => (release = resolve));
+    let reads = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        reads += 1;
+        if (reads <= 2) return controller.enqueue(line({ reasoning_content: "still thinking" }));
+        await stall;
+      },
+    });
+    const started = Date.now();
+    const guarded = await guardStream(body, { emptyOnTruncated: true, emptyWaitMs: 50, onDegenerate: () => assert.fail("not junk") });
+    assert.deepEqual(guarded, { empty: true, timedOut: true });
+    assert.ok(Date.now() - started < 1_000);
+    release();
+  });
+
+  it("leaves a normal reasoning response alone when visible content arrives in time", async () => {
+    const pieces = ["thinking...", "more thinking..."];
+    const original = await reasoningStream(pieces, [{ choices: [{ index: 0, delta: { content: "answer" }, finish_reason: "stop" }] }]).text();
+    const guarded = await guardStream(reasoningStream(pieces, [{ choices: [{ index: 0, delta: { content: "answer" }, finish_reason: "stop" }] }]).body!, {
+      emptyOnTruncated: true,
+      emptyWaitMs: 5_000,
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    assert.equal(await new Response(guarded.stream).text(), original);
+  });
+});
+
 describe("degenerate output: the service", () => {
   it("drops a junk stream from Open Relay, charges nothing for it, and Luminal answers the turn", async () => {
     const { service, token } = await member(FIRST);
