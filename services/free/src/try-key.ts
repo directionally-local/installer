@@ -1,0 +1,714 @@
+/**
+ * Try dl with no sign-in (ENG-706, Sina's decision 16 Dec 2026, 16:41 SGT): a new install can
+ * start coding before signing in. `curl -fsSL https://dl.new | sh` then `dl` asks for an *unclaimed* try
+ * key; signing in with GitHub later *claims* it.
+ *
+ * Owner's numbers (Sina, 16 Dec — do not change without him):
+ *   - DeepSeek V4.1 Flash only, standard speed. A try key is refused every other model, and
+ *     /v1/models lists DeepSeek alone for it.
+ *   - 1M REAL tokens in total (95.5% caching applied), or the counted-token equivalent (~64K) at
+ *     the plan mix, whichever it reaches first, so a no-cache farm can't burn more than that.
+ *   - 24h from issue; past that the key is dead unless it has been claimed.
+ *   - $20 of provider cost a UTC day across all unclaimed keys. Past it new keys are refused (the
+ *     CLI falls back to today's GitHub sign-in) and keys already out stop serving; each key's
+ *     part of the day is kept in `try_day_spend`.
+ *
+ * Claim: the CLI sends the try key with `POST /v1/cli-login/start` (`tryKey`); when the browser
+ * approves, the approving account takes the key's usage over into this week's meter (once: a
+ * second claim adds nothing), the try key is revoked, and the account has its normal Free
+ * 10M/week. An account the Free plan would refuse leaves the key unclaimed to die at 24h, and
+ * the login still succeeds.
+ *
+ * Storage lives in the Directory (one SQLite database, one row per key): the secret is kept as
+ * its SHA-256 only, and the client's address as the network prefix `rateLimitNetwork` already
+ * uses for rate limits (never the full address). The functions here are the SQL; the Durable
+ * Object only calls them (like plan-meter.ts). Provider routing is the normal DeepSeek route
+ * (providers.ts), so a try request spends from the provider credit pools like everyone else;
+ * this module adds the caps and the accounting read by the $20/day cap.
+ */
+
+import { formatTokens } from "./admission.js";
+import { recordFunnelEvent, type FunnelProps } from "./funnel-events.js";
+import { DEEPSEEK_MODEL } from "./models.js";
+import { expectedCounted } from "./plan-meter.js";
+import { PLAN_CACHED_SHARE, countedLimit } from "./plans.js";
+import { chargedTokens, estimateCostUsd, realisticPromptTokens, type TokenPrices, type Usage } from "./quota.js";
+import { DAY_MS, dayStart, weekStart } from "./week.js";
+
+/** The free-try settings (runtime settings, see runtime-config.ts): the owner flips them without a release. */
+export interface TryKeySettingsConfig {
+  /** The master switch (default false): POST /v1/try-keys answers 403 try_disabled and no try key works. */
+  tryKeyOn: boolean;
+  /** Real tokens (95.5% caching applied) one unclaimed key may use in total (default 1M). */
+  tryKeyRealTokens: number;
+  /** How long an unclaimed key lives, hours (default 24). */
+  tryKeyHours: number;
+  /** Provider cost, USD, across every unclaimed key in one UTC day (default 20). */
+  tryKeyDailyUsd: number;
+  /** Unclaimed keys one network (IP) may be issued in a rolling 24h (default 5). */
+  tryKeyPerIp: number;
+  /** Unclaimed keys one device id may be issued in a rolling 24h (default 2). */
+  tryKeyPerDevice: number;
+  /** Networks refused the free try, on top of the built-in datacenter check (CIDR or address, comma-separated). */
+  tryKeyBlockedIps: readonly string[];
+}
+
+export const TRY_KEY_DEFAULTS: TryKeySettingsConfig = {
+  tryKeyOn: false,
+  tryKeyRealTokens: 1_000_000,
+  tryKeyHours: 24,
+  tryKeyDailyUsd: 20,
+  tryKeyPerIp: 5,
+  tryKeyPerDevice: 2,
+  tryKeyBlockedIps: [] as string[],
+};
+
+/** How long a request's counted-token hold lives before it stops counting (as AccountObject's reservations). */
+export const TRY_RESERVATION_TTL_MS = 30 * 60_000;
+
+/** Just the try settings from a full config (what the Directory methods take over RPC). */
+export function trySettingsOf(config: TryKeySettingsConfig): TryKeySettingsConfig {
+  return {
+    tryKeyOn: config.tryKeyOn,
+    tryKeyRealTokens: config.tryKeyRealTokens,
+    tryKeyHours: config.tryKeyHours,
+    tryKeyDailyUsd: config.tryKeyDailyUsd,
+    tryKeyPerIp: config.tryKeyPerIp,
+    tryKeyPerDevice: config.tryKeyPerDevice,
+    tryKeyBlockedIps: [...config.tryKeyBlockedIps],
+  };
+}
+
+// ─── The key ─────────────────────────────────────────────────────────────────
+
+/** `dl_try_<id>_<secret>`, laid out like `dl_sk_` (id 12 chars [a-z0-9], secret 43 base64url). */
+const TRY_KEY = /^dl_try_([a-z0-9]{12})_([A-Za-z0-9_-]{43})$/;
+export const TRY_KEY_PREFIX = "dl_try_";
+
+/** `deviceId`: 8–64 characters, [A-Za-z0-9._-] (the frozen contract's rule). */
+const DEVICE_ID = /^[A-Za-z0-9._-]{8,64}$/;
+
+export function isDeviceId(value: unknown): value is string {
+  return typeof value === "string" && DEVICE_ID.test(value);
+}
+
+export function parseTryKey(key: string): { id: string; secret: string } | undefined {
+  const match = TRY_KEY.exec(key);
+  return match ? { id: match[1]!, secret: match[2]! } : undefined;
+}
+
+export function formatTryKey(id: string, secret: string): string {
+  return `${TRY_KEY_PREFIX}${id}_${secret}`;
+}
+
+function randomChars(length: number, alphabet: string): string {
+  const out: string[] = [];
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  for (let index = 0; index < length; index++) out.push(alphabet[bytes[index]! % alphabet.length]!);
+  return out.join("");
+}
+
+/** A fresh key: id, secret, and the bearer string the CLI keeps. */
+export function newTryKey(): { id: string; secret: string; key: string } {
+  const id = randomChars(12, "abcdefghijklmnopqrstuvwxyz0123456789");
+  const secret = randomChars(43, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+  return { id, secret, key: formatTryKey(id, secret) };
+}
+
+export async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Constant-time compare of two hex digests: a wrong secret never says where it differs. */
+export function sameDigest(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let index = 0; index < a.length; index++) diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
+  return diff === 0;
+}
+
+/** Admin view of a key: the prefix and the secret's last four characters ("dl_try_…a1b2"). */
+export function tryKeyHint(lastFour: string | null | undefined): string {
+  return lastFour ? `${TRY_KEY_PREFIX}…${lastFour}` : `${TRY_KEY_PREFIX}…`;
+}
+
+// ─── Networks: datacenter and blocked ranges ─────────────────────────────────
+
+/**
+ * Cloud and datacenter network names as Cloudflare's `request.cf.asOrganization` reports them
+ * (matched as whole words, case-insensitive). A VPS or CI box in one of these clouds is how a
+ * farm would try the free tier, and a real person trying dl at home is not on one of these
+ * autonomous systems. Only the name is read; no lookup leaves the Worker.
+ */
+const DATACENTER_ORGS: readonly string[] = [
+  "amazon",
+  "aws",
+  "google",
+  "microsoft",
+  "azure",
+  "digitalocean",
+  "hetzner",
+  "ovh",
+  "oracle",
+  "linode",
+  "akamai",
+  "vultr",
+  "choopa",
+  "scaleway",
+  "contabo",
+  "leaseweb",
+  "equinix",
+  "tencent",
+  "alibaba",
+  "aliyun",
+  "cloudflare",
+  "hostinger",
+  "ionos",
+  "upcloud",
+  "cloudsigma",
+  "g-core",
+  "kamatera",
+  "netcup",
+  "racknerd",
+  "m247",
+  "datacamp",
+  "datacentre",
+  "data center",
+];
+
+/** Cloudflare's `IncomingRequestCfProperties` fields the datacenter check reads (absent outside Workers). */
+export interface RequestCf {
+  asn?: number;
+  asOrganization?: string;
+}
+
+function ipv4Parts(ip: string): number | undefined {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip.trim());
+  if (!match) return undefined;
+  let value = 0;
+  for (let index = 1; index <= 4; index++) {
+    const part = Number(match[index]);
+    if (!Number.isInteger(part) || part > 255) return undefined;
+    value = value * 256 + part;
+  }
+  return value;
+}
+
+/** Whether `ip` (IPv4) is inside `cidr` ("203.0.113.0/24") or equal to a bare address. */
+function ipv4InRule(ip: number, rule: string): boolean {
+  const [base, bitsText] = rule.trim().split("/");
+  const network = base ? ipv4Parts(base) : undefined;
+  if (network === undefined) return false;
+  const bits = bitsText === undefined ? 32 : Number(bitsText);
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  if (bits === 0) return true;
+  const mask = bits === 32 ? 0xffffffff : (0xffffffff << (32 - bits)) >>> 0;
+  return ((ip >>> 0) & mask) === ((network >>> 0) & mask);
+}
+
+/** Validates one rule of `tryKeyBlockedIps`: a CIDR ("10.0.0.0/8") or a single IPv4 address. */
+export function isIpRule(rule: string): boolean {
+  const [base, bitsText, extra] = rule.trim().split("/");
+  if (extra !== undefined || !base || ipv4Parts(base) === undefined) return false;
+  if (bitsText === undefined) return true;
+  const bits = Number(bitsText);
+  return Number.isInteger(bits) && bits >= 0 && bits <= 32;
+}
+
+/** Parse a list of CIDR rules (each already trimmed); throws on a bad one. */
+export function parseIpRules(raw: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const entry of raw) {
+    const rule = entry.trim();
+    if (!rule) continue;
+    if (!isIpRule(rule)) throw new Error(`not an IPv4 address or /0-/32 prefix: "${rule}"`);
+    out.push(rule);
+  }
+  return out;
+}
+
+export type TryNetworkRefusal = "datacenter" | "blocked";
+
+/**
+ * Whether the client's network may not use the free try: a datacenter/cloud network (by the AS
+ * name Cloudflare reports), or a range the owner blocked at runtime. Unknown address ("unknown",
+ * no Cloudflare header): not refused here; the per-IP and per-device limits and rate limits still
+ * hold.
+ */
+export function tryNetworkRefusal(ip: string, cf: RequestCf | undefined, blocked: readonly string[]): TryNetworkRefusal | undefined {
+  const org = cf?.asOrganization?.toLowerCase() ?? "";
+  // Word-prefix check over the AS name ("Amazon.com, Inc." → amazon; "DIGITALOCEAN-ASN" →
+  // digitalocean-…): a vendor name as a whole word (or a hyphenated part starting with it), so
+  // ordinary ISPs that merely contain a substring ("colo" in "colombia") aren't caught.
+  if (org) {
+    const words = org.split(/[^a-z0-9-]+/).filter(Boolean);
+    for (const keyword of DATACENTER_ORGS) {
+      if (keyword.includes(" ")) {
+        if (org.includes(keyword)) return "datacenter";
+      } else if (words.some((word) => word === keyword || word.startsWith(`${keyword}-`))) {
+        return "datacenter";
+      }
+    }
+  }
+  const numeric = ipv4Parts(ip);
+  if (numeric !== undefined) {
+    for (const rule of blocked) if (ipv4InRule(numeric, rule)) return "blocked";
+  }
+  return undefined;
+}
+
+// ─── Schema ──────────────────────────────────────────────────────────────────
+
+export const TRY_KEY_SCHEMA = [
+  // One row per unclaimed key ever issued. `counted` and `real` are what the key used in total.
+  `CREATE TABLE IF NOT EXISTS try_keys (
+     id            TEXT PRIMARY KEY,
+     key_hash      TEXT NOT NULL,
+     hint          TEXT NOT NULL,
+     device_id     TEXT NOT NULL,
+     device_name   TEXT,
+     tool          TEXT NOT NULL,
+     ip_net        TEXT NOT NULL,
+     created_at    INTEGER NOT NULL,
+     expires_at    INTEGER NOT NULL,
+     counted       INTEGER NOT NULL DEFAULT 0,
+     real          INTEGER NOT NULL DEFAULT 0,
+     prompt        INTEGER NOT NULL DEFAULT 0,
+     cached        INTEGER NOT NULL DEFAULT 0,
+     output        INTEGER NOT NULL DEFAULT 0,
+     usd           REAL NOT NULL DEFAULT 0,
+     requests      INTEGER NOT NULL DEFAULT 0,
+     first_request_at INTEGER,
+     cap_hit_at    INTEGER,
+     expired_at    INTEGER,
+     claimed_by    INTEGER,
+     claimed_at    INTEGER,
+     carried_week  INTEGER,
+     carried_counted INTEGER,
+     carried_prompt  INTEGER,
+     carried_cached  INTEGER,
+     carried_output  INTEGER
+   )`,
+  `CREATE INDEX IF NOT EXISTS try_keys_ip ON try_keys (ip_net, created_at)`,
+  `CREATE INDEX IF NOT EXISTS try_keys_device ON try_keys (device_id, created_at)`,
+  // Requests in flight against a key: their worst-case counted/real tokens and cost estimate, so
+  // parallel requests can't pass a cap together. Expired rows stop counting at `expires_at`.
+  `CREATE TABLE IF NOT EXISTS try_reservations (
+     id           TEXT PRIMARY KEY,
+     key_id       TEXT NOT NULL,
+     counted      INTEGER NOT NULL,
+     real         INTEGER NOT NULL,
+     usd_estimate REAL NOT NULL,
+     created_at   INTEGER NOT NULL,
+     expires_at   INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS try_reservations_key ON try_reservations (key_id, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS try_reservations_expires ON try_reservations (expires_at)`,
+  // Provider cost a key spent on one UTC day (USD, real list/credit prices): the $20/day cap sums
+  // this day's rows plus the day's in-flight estimates.
+  `CREATE TABLE IF NOT EXISTS try_spend (
+     day    INTEGER NOT NULL,
+     key_id TEXT NOT NULL,
+     usd    REAL NOT NULL DEFAULT 0,
+     PRIMARY KEY (day, key_id)
+   ) WITHOUT ROWID`,
+];
+
+// ─── Rows and state ──────────────────────────────────────────────────────────
+
+/** The part of Durable Object SQL storage these functions use. */
+export interface TryKeySql {
+  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): { toArray(): T[] };
+}
+
+export interface TryKeyRow {
+  id: string;
+  key_hash: string;
+  hint: string;
+  device_id: string;
+  device_name: string | null;
+  tool: string;
+  ip_net: string;
+  created_at: number;
+  expires_at: number;
+  counted: number;
+  real: number;
+  prompt: number;
+  cached: number;
+  output: number;
+  usd: number;
+  requests: number;
+  first_request_at: number | null;
+  cap_hit_at: number | null;
+  expired_at: number | null;
+  claimed_by: number | null;
+  claimed_at: number | null;
+  carried_week: number | null;
+  carried_counted: number | null;
+  carried_prompt: number | null;
+  carried_cached: number | null;
+  carried_output: number | null;
+}
+
+export type TryKeyState = "live" | "spent" | "expired" | "claimed";
+
+/** The key's state at `now`, from its stored numbers and the live settings. */
+export function tryKeyState(row: Pick<TryKeyRow, "expires_at" | "claimed_by" | "counted" | "real">, realTokens: number, cachedTokenWeight: number, now: number): TryKeyState {
+  if (row.claimed_by !== null) return "claimed";
+  if (row.expires_at <= now) return "expired";
+  if (row.counted >= countedLimit(realTokens, cachedTokenWeight) || row.real >= realTokens) return "spent";
+  return "live";
+}
+
+/** The counted tokens a claimed key carries over: what it used, at most the cap it was held to. */
+export function carryCounted(row: Pick<TryKeyRow, "counted">, realTokens: number, cachedTokenWeight: number): number {
+  return Math.min(Math.max(0, row.counted), countedLimit(realTokens, cachedTokenWeight));
+}
+
+export function tryKeyById(sql: TryKeySql, id: string): TryKeyRow | undefined {
+  return sql.exec<TryKeyRow>("SELECT * FROM try_keys WHERE id = ?", id).toArray()[0];
+}
+
+/** Records the key's first observed expiry in the funnel (once: deterministic id). */
+export function noteTryExpired(sql: TryKeySql, row: TryKeyRow, now: number): void {
+  if (row.claimed_by !== null || row.expired_at !== null || row.expires_at > now) return;
+  sql.exec("UPDATE try_keys SET expired_at = ? WHERE id = ? AND expired_at IS NULL", now, row.id);
+  recordFunnelEvent(sql, { id: `try_expire:${row.id}`, at: now, event: "try_expired", props: { tool: row.tool } as FunnelProps });
+}
+
+/** Records the key hitting its 1M-real / counted cap in the funnel (once). */
+function noteTryCap(sql: TryKeySql, keyId: string, tool: string, counted: number, real: number, settings: TryKeySettingsConfig, cachedTokenWeight: number, now: number): void {
+  if (counted < countedLimit(settings.tryKeyRealTokens, cachedTokenWeight) && real < settings.tryKeyRealTokens) return;
+  sql.exec("UPDATE try_keys SET cap_hit_at = COALESCE(cap_hit_at, ?) WHERE id = ?", now, keyId);
+  recordFunnelEvent(sql, { id: `try_cap:${keyId}`, at: now, event: "try_hit_cap", props: { tool } as FunnelProps });
+}
+
+// ─── Issue: POST /v1/try-keys ────────────────────────────────────────────────
+
+export interface TryIssueInput {
+  id: string;
+  keyHash: string;
+  hint: string;
+  deviceId: string;
+  deviceName: string | null;
+  tool: string;
+  ipNet: string;
+  now: number;
+  settings: TryKeySettingsConfig;
+  cachedTokenWeight: number;
+}
+
+export type TryIssueResult =
+  | { ok: true; expiresAt: number }
+  | { ok: false; code: "try_daily_cap"; resetsAt: number }
+  | { ok: false; code: "try_source_limit" };
+
+/** The provider cost of the UTC day so far: settled, plus what requests in flight may still spend. */
+export function tryDaySpend(sql: TryKeySql, now: number): number {
+  const day = dayStart(now);
+  const settled = sql.exec<{ usd: number }>("SELECT COALESCE(SUM(usd), 0) AS usd FROM try_spend WHERE day = ?", day).toArray()[0]?.usd ?? 0;
+  const pending = sql.exec<{ usd: number }>("SELECT COALESCE(SUM(usd_estimate), 0) AS usd FROM try_reservations WHERE expires_at > ? AND created_at >= ?", now, day).toArray()[0]?.usd ?? 0;
+  return settled + pending;
+}
+
+/**
+ * Issues one key, or says why not: the day's $20 provider-cost cap (with when it resets, the
+ * next UTC midnight), or the per-network / per-device rolling-24h limits. Caller checks the
+ * flag first and the datacenter check before this.
+ */
+export function tryIssueKey(sql: TryKeySql, input: TryIssueInput): TryIssueResult {
+  const now = input.now;
+  sql.exec("DELETE FROM try_reservations WHERE expires_at <= ?", now);
+  const { settings } = input;
+  const day = dayStart(now);
+  if (settings.tryKeyDailyUsd <= 0 || tryDaySpend(sql, now) >= settings.tryKeyDailyUsd) return { ok: false, code: "try_daily_cap", resetsAt: day + DAY_MS };
+  const since = now - DAY_MS;
+  const fromIp = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM try_keys WHERE ip_net = ? AND created_at > ?", input.ipNet, since).toArray()[0]?.n ?? 0;
+  const fromDevice = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM try_keys WHERE device_id = ? AND created_at > ?", input.deviceId, since).toArray()[0]?.n ?? 0;
+  if (fromIp >= settings.tryKeyPerIp || fromDevice >= settings.tryKeyPerDevice) return { ok: false, code: "try_source_limit" };
+  const expiresAt = now + Math.max(1, settings.tryKeyHours) * 3_600_000;
+  sql.exec(
+    `INSERT INTO try_keys (id, key_hash, hint, device_id, device_name, tool, ip_net, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    input.id,
+    input.keyHash,
+    input.hint,
+    input.deviceId,
+    input.deviceName,
+    input.tool,
+    input.ipNet,
+    now,
+    expiresAt,
+  );
+  recordFunnelEvent(sql, { id: `try_issue:${input.id}`, at: now, event: "try_issued", props: { tool: input.tool } as FunnelProps });
+  return { ok: true, expiresAt };
+}
+
+// ─── Reserve and settle: one request on a key ────────────────────────────────
+
+export interface TryReserveInput {
+  keyId: string;
+  now: number;
+  promptEstimate: number;
+  requestedMaxTokens: number | undefined;
+  outputCap: number;
+  prices: TokenPrices;
+  settings: TryKeySettingsConfig;
+  cachedTokenWeight: number;
+}
+
+export type TryReserveResult =
+  | { ok: true; reservationId: string; maxTokens: number; countedLimit: number; realLimit: number; remainingCounted: number; expiresAt: number }
+  | { ok: false; reason: "unknown" | "claimed" | "expired" | "spent" | "daily_cap"; resetsAt?: number };
+
+/**
+ * Holds a request's worst-case counted and real tokens and its cost estimate against the key's
+ * caps and the day's $20. One request may start while any room is left (the week/cap ends at the
+ * limit, overshooting by at most one request, as every cap here does); with others in flight it
+ * must fit next to them. Counted estimates assume the plan's cache mix (95.5%).
+ */
+export function tryReserve(sql: TryKeySql, input: TryReserveInput): TryReserveResult {
+  const { keyId, now, settings, cachedTokenWeight } = input;
+  sql.exec("DELETE FROM try_reservations WHERE expires_at <= ?", now);
+  const row = tryKeyById(sql, keyId);
+  if (!row) return { ok: false, reason: "unknown" };
+  if (row.claimed_by !== null) return { ok: false, reason: "claimed" };
+  if (row.expires_at <= now) return { ok: false, reason: "expired" };
+  const countedMax = countedLimit(settings.tryKeyRealTokens, cachedTokenWeight);
+  const realMax = settings.tryKeyRealTokens;
+  if (row.counted >= countedMax || row.real >= realMax) return { ok: false, reason: "spent" };
+  const day = dayStart(now);
+  if (settings.tryKeyDailyUsd <= 0 || tryDaySpend(sql, now) >= settings.tryKeyDailyUsd) return { ok: false, reason: "daily_cap", resetsAt: day + DAY_MS };
+  const flight = sql.exec<{ n: number; counted: number; real: number }>("SELECT COUNT(*) AS n, COALESCE(SUM(counted), 0) AS counted, COALESCE(SUM(real), 0) AS real FROM try_reservations WHERE key_id = ? AND expires_at > ?", keyId, now).toArray()[0]!;
+  const maxTokens = Math.max(0, Math.min(input.outputCap, input.requestedMaxTokens !== undefined && input.requestedMaxTokens > 0 ? Math.floor(input.requestedMaxTokens) : input.outputCap));
+  if (flight.n > 0) {
+    const ownCounted = expectedCounted(input.promptEstimate, PLAN_CACHED_SHARE, cachedTokenWeight) + maxTokens;
+    const ownReal = input.promptEstimate + maxTokens;
+    if (row.counted + flight.counted + ownCounted > countedMax || row.real + flight.real + ownReal > realMax) return { ok: false, reason: "spent" };
+  }
+  const reservationId = crypto.randomUUID();
+  // Worst case for the count: every prompt token uncached and the whole output allowance (what
+  // plan-meter.ts holds a plan's meter against); the fit check above uses the plan-mix estimate.
+  const reserved = input.promptEstimate + maxTokens;
+  const usdEstimate = estimateCostUsd(input.promptEstimate, maxTokens, input.prices);
+  const expiresAt = now + TRY_RESERVATION_TTL_MS;
+  sql.exec(
+    "INSERT INTO try_reservations (id, key_id, counted, real, usd_estimate, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    reservationId,
+    keyId,
+    reserved,
+    reserved,
+    usdEstimate,
+    now,
+    expiresAt,
+  );
+  return {
+    ok: true,
+    reservationId,
+    maxTokens,
+    countedLimit: countedMax,
+    realLimit: realMax,
+    remainingCounted: Math.max(0, countedMax - row.counted),
+    expiresAt: row.expires_at,
+  };
+}
+
+export interface TrySettleInput {
+  keyId: string;
+  reservationId: string;
+  now: number;
+  /** The usage the provider reported; absent: the request streamed `outputTokens` with nothing reported. */
+  usage: Usage | undefined;
+  outputTokens: number;
+  promptEstimate: number;
+  /** USD of provider cost this attempt spent (0 when the attempt charged nothing). */
+  usd: number;
+  chargeNothing: boolean;
+  settings: TryKeySettingsConfig;
+  cachedTokenWeight: number;
+}
+
+export interface TrySettleResult {
+  counted: number;
+  real: number;
+  usd: number;
+  countedLimit: number;
+  remainingCounted: number;
+  expiresAt: number;
+}
+
+/**
+ * Settles one attempt against the key: releases its reservation, adds what it really used (or,
+ * with no reported usage and streamed output, a prompt-plus-output estimate; an attempt that
+ * charged nothing adds nothing), adds the provider cost to the day's spend, and writes the
+ * funnel rows the first request and the cap hit each happen once. Returns the key's new totals
+ * for the quota headers.
+ */
+export function trySettle(sql: TryKeySql, input: TrySettleInput): TrySettleResult {
+  const { keyId, settings, cachedTokenWeight, now } = input;
+  sql.exec("DELETE FROM try_reservations WHERE id = ?", input.reservationId);
+  const row = tryKeyById(sql, keyId);
+  const countedMax = countedLimit(settings.tryKeyRealTokens, cachedTokenWeight);
+  if (!row) return { counted: 0, real: 0, usd: 0, countedLimit: countedMax, remainingCounted: 0, expiresAt: now };
+  let counted = 0;
+  let real = 0;
+  let prompt = 0;
+  let cached = 0;
+  let output = 0;
+  if (!input.chargeNothing) {
+    if (input.usage) {
+      prompt = Math.max(0, input.usage.promptTokens);
+      cached = Math.min(prompt, Math.max(0, input.usage.cachedTokens));
+      output = Math.max(0, input.usage.completionTokens);
+      counted = chargedTokens(input.usage, cachedTokenWeight);
+      real = prompt + output;
+    } else if (input.outputTokens > 0) {
+      prompt = Math.max(0, realisticPromptTokens(input.promptEstimate));
+      output = Math.max(0, input.outputTokens);
+      counted = prompt + output;
+      real = prompt + output;
+    }
+  }
+  const usd = input.chargeNothing ? 0 : Math.max(0, input.usd);
+  const first = !input.chargeNothing && row.first_request_at === null && (counted > 0 || real > 0);
+  const newCounted = row.counted + counted;
+  const newReal = row.real + real;
+  sql.exec(
+    `UPDATE try_keys SET counted = counted + ?, real = real + ?, prompt = prompt + ?, cached = cached + ?, output = output + ?, usd = usd + ?,
+       requests = requests + ?, first_request_at = COALESCE(first_request_at, ?) WHERE id = ?`,
+    counted,
+    real,
+    prompt,
+    cached,
+    output,
+    usd,
+    input.chargeNothing ? 0 : 1,
+    first ? now : null,
+    keyId,
+  );
+  if (usd > 0) {
+    sql.exec("INSERT INTO try_spend (day, key_id, usd) VALUES (?, ?, ?) ON CONFLICT(day, key_id) DO UPDATE SET usd = usd + excluded.usd", dayStart(now), keyId, usd);
+  }
+  if (first) recordFunnelEvent(sql, { id: `try_first:${keyId}`, at: now, event: "try_first_request", props: { tool: row.tool } as FunnelProps });
+  noteTryCap(sql, keyId, row.tool, newCounted, newReal, settings, cachedTokenWeight, now);
+  return { counted: newCounted, real: newReal, usd: row.usd + usd, countedLimit: countedMax, remainingCounted: Math.max(0, countedMax - newCounted), expiresAt: row.expires_at };
+}
+
+// ─── Claim: carried over by cli-login ────────────────────────────────────────
+
+export type TryClaimResult =
+  | { claimed: true; account: number; counted: number; prompt: number; cached: number; output: number; week: number }
+  | { claimed: false; reason: "unknown" | "claimed" | "expired" | "ineligible" };
+
+/**
+ * Marks a key claimed by `account` (an eligible account, checked by the caller) and returns the
+ * usage to add to the account's meter for this week. Claiming a key that is already claimed, is
+ * unknown, or is past its 24h returns `claimed: false` and changes nothing. The carried counted
+ * tokens are capped at the key's own cap (an unclaimed key never pays past it); the prompt,
+ * cached and output counts ride along so the account's usage page shows the same tokens.
+ */
+export function tryClaimKey(sql: TryKeySql, input: { keyHash: string; account: number; eligible: boolean; settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number }): TryClaimResult {
+  const row = sql.exec<TryKeyRow>("SELECT * FROM try_keys WHERE key_hash = ?", input.keyHash).toArray()[0];
+  if (!row) return { claimed: false, reason: "unknown" };
+  if (row.claimed_by !== null) return { claimed: false, reason: "claimed" };
+  if (row.expires_at <= input.now) {
+    noteTryExpired(sql, row, input.now);
+    return { claimed: false, reason: "expired" };
+  }
+  if (!input.eligible) return { claimed: false, reason: "ineligible" };
+  const counted = carryCounted(row, input.settings.tryKeyRealTokens, input.cachedTokenWeight);
+  const week = weekStart(input.now);
+  sql.exec(
+    "UPDATE try_keys SET claimed_by = ?, claimed_at = ?, carried_week = ?, carried_counted = ?, carried_prompt = ?, carried_cached = ?, carried_output = ? WHERE id = ? AND claimed_by IS NULL",
+    input.account,
+    input.now,
+    week,
+    counted,
+    row.prompt,
+    row.cached,
+    row.output,
+    row.id,
+  );
+  recordFunnelEvent(sql, { id: `try_claim:${row.id}`, at: input.now, event: "try_claimed", props: { tool: row.tool } as FunnelProps });
+  return { claimed: true, account: input.account, counted, prompt: row.prompt, cached: row.cached, output: row.output, week };
+}
+
+// ─── Admin report ────────────────────────────────────────────────────────────
+
+export interface TryKeyReport {
+  day: string;
+  daySpendUsd: number;
+  dailyUsdCap: number;
+  issuedToday: number;
+  liveKeys: number;
+  keys: { id: string; hint: string; state: TryKeyState; tool: string; createdAt: string; expiresAt: string; requests: number; counted: number; realUsed: number; usd: number; claimedBy: string | null }[];
+}
+
+/** GET /admin/try-keys: the day's provider cost against the $20 cap, live key count and recent keys. */
+export function tryKeyReport(sql: TryKeySql, input: { settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number; limit?: number }): TryKeyReport {
+  const { settings, now } = input;
+  const day = dayStart(now);
+  sql.exec("DELETE FROM try_reservations WHERE expires_at <= ?", now);
+  const rows = sql.exec<TryKeyRow>("SELECT * FROM try_keys ORDER BY created_at DESC LIMIT ?", Math.min(200, Math.max(1, input.limit ?? 50))).toArray();
+  const live = sql.exec<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM try_keys WHERE claimed_by IS NULL AND expires_at > ? AND counted < ? AND real < ?",
+    now,
+    countedLimit(settings.tryKeyRealTokens, input.cachedTokenWeight),
+    settings.tryKeyRealTokens,
+  ).toArray()[0]?.n ?? 0;
+  const issuedToday = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM try_keys WHERE created_at >= ?", day).toArray()[0]?.n ?? 0;
+  return {
+    day: new Date(day).toISOString().slice(0, 10),
+    daySpendUsd: tryDaySpend(sql, now),
+    dailyUsdCap: settings.tryKeyDailyUsd,
+    issuedToday,
+    liveKeys: live,
+    keys: rows.map((row) => ({
+      id: row.id,
+      hint: row.hint,
+      state: tryKeyState(row, settings.tryKeyRealTokens, input.cachedTokenWeight, now),
+      tool: row.tool,
+      createdAt: new Date(row.created_at).toISOString(),
+      expiresAt: new Date(row.expires_at).toISOString(),
+      requests: row.requests,
+      counted: row.counted,
+      realUsed: row.real,
+      usd: row.usd,
+      claimedBy: row.claimed_by === null ? null : `acct_${row.claimed_by.toString(36)}`,
+    })),
+  };
+}
+
+// ─── Copy (the sign-in / claim lines) ────────────────────────────────────────
+
+/** `try_model_limited`: any model but DeepSeek V4.1 Flash on a try key. */
+export function tryModelLimitedMessage(modelName: string): string {
+  return `Try dl works with DeepSeek V4.1 Flash only. Run \`dl login\` to use ${modelName} and keep going.`;
+}
+
+export type TryLimitReason = "try_spent" | "try_expired" | "try_daily_cap";
+
+/** `try_limited`: the 402 at a key's cap, its 24h, or the day's shared cap. Same style as the Free cap-hit line. */
+export function tryLimitedMessage(reason: TryLimitReason, settings: Pick<TryKeySettingsConfig, "tryKeyRealTokens" | "tryKeyHours"> & { freePlanWeeklyRealTokens: number }): string {
+  const free = formatTokens(settings.freePlanWeeklyRealTokens).replace(/k$/, "K");
+  const carry = `Run \`dl login\` to keep going: your usage carries over and you get the Free plan's ${free} tokens a week.`;
+  if (reason === "try_spent") return `You've used all ${formatTokens(settings.tryKeyRealTokens)} try tokens. ${carry}`;
+  if (reason === "try_expired") return `Your ${settings.tryKeyHours}-hour dl trial has ended. ${carry}`;
+  return `That's all the free try for today. ${carry}`;
+}
+
+export const TRY_CLAIMED_MESSAGE = "this trial key moved to your account, restart dl to keep going";
+export const TRY_UNSUPPORTED_MESSAGE = "Try keys are used directly by dl: they don't make harness keys. Run `dl login` to use dl claude and the other agents.";
+export const TRY_DISABLED_MESSAGE = "Try dl with no sign-in isn't available right now. Sign in to use dl.";
+export const TRY_SOURCE_LIMIT_MESSAGE = "Too many free tries from this network or device. Sign in to use dl.";
+export const TRY_DATACENTER_MESSAGE = "This network can't use the free try. Sign in to use dl.";
+export const TRY_DAILY_CAP_MESSAGE = "That's all the free tries for today. Sign in to use dl.";
+export const TRY_DAILY_CAP_SERVING_MESSAGE = "That's all the free try for today. Run `dl login` to keep going: your usage carries over.";
+
+/** The 401 on a revoked (claimed) try key (Ash, 16 Dec): the user is told what to do, no sign-in hint. */
+export function tryClaimedError(): Response {
+  return Response.json(
+    { error: { code: "try_claimed", message: TRY_CLAIMED_MESSAGE, signIn: false } },
+    { status: 401, headers: { "content-type": "application/json; charset=utf-8", "www-authenticate": 'Bearer error="invalid_token"', "cache-control": "no-store" } },
+  );
+}

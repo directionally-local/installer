@@ -221,6 +221,12 @@ describe("funnel-events: the rows", () => {
       // ENG-658's checkout steps: branch/diagnostic events, their own counts are what's read.
       checkout_clicked: null,
       checkout_redirected: null,
+      // ENG-706's try keys: branch events on unclaimed keys, their own counts are what's read.
+      try_issued: null,
+      try_first_request: null,
+      try_hit_cap: null,
+      try_expired: null,
+      try_claimed: null,
     });
   });
 });

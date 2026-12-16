@@ -138,6 +138,7 @@ import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCach
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
+import { isDeviceId, newTryKey, parseTryKey, sameDigest, tryClaimedError, tryKeyHint, tryLimitedMessage, tryModelLimitedMessage, tryNetworkRefusal, trySettingsOf, TRY_CLAIMED_MESSAGE, TRY_DATACENTER_MESSAGE, TRY_DAILY_CAP_MESSAGE, TRY_DISABLED_MESSAGE, TRY_KEY_PREFIX, TRY_SOURCE_LIMIT_MESSAGE, TRY_UNSUPPORTED_MESSAGE, type RequestCf, type TryKeyRow, type TryKeyState, type TryLimitReason } from "./try-key.js";
 import type { ReserveMeter } from "./account-object.js";
 import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
 import { DEEPSEEK_TEST_ENDED_LINE, deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
@@ -331,6 +332,9 @@ const LIMITS = {
   installCodePerson: { capacity: 10, perHour: 10 },
   installExchangeIp: { capacity: 20, perHour: 20 },
   telemetryWebIp: perMinute(600),
+  // ENG-706: POST /v1/try-keys issues at most a few keys a minute per network; the per-network
+  // and per-device rolling limits are the real gate and live in try-key.ts.
+  tryIssueIp: { capacity: 10, perHour: 10 },
   // "Don't have GitHub?" (no-github.ts): each counted click and answer emails the owner.
   noGithubClickIp: { capacity: 20, perHour: 20 },
   noGithubLeadIp: { capacity: 5, perHour: 5 },
@@ -730,6 +734,7 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "POST" && path === "/v1/plan/fallback") return planFallback(c);
   if (method === "GET" && path === "/v1/models") return models(c);
   if (method === "POST" && path === "/v1/chat/completions") return chatCompletions(c);
+  if (method === "POST" && path === "/v1/try-keys") return tryKeysIssue(c);
   if (path === "/v1/responses" || path.startsWith("/v1/responses/")) return responses(c, path, method);
   if (method === "POST" && path === "/v1/events") return events(c);
   if (method === "POST" && path === "/v1/invite/shown") return inviteShown(c);
@@ -1118,7 +1123,7 @@ interface Caller extends Identity {
    * "harness": a harness key from `dl claude` or `dl opencode` (see HARNESS_KEY in account-object.ts).
    * "autopilot": an Autopilot key (`dl_ak_`, accounts.ts) dl minted for the Autopilot it launched.
    */
-  via: "access" | "key" | "harness" | "autopilot";
+  via: "access" | "key" | "harness" | "autopilot" | "try";
   /** With an Autopilot key: its id, and the dl key that minted it (when one did). */
   autopilotKeyId?: string;
   autopilotParent?: string;
@@ -1130,6 +1135,10 @@ interface Caller extends Identity {
   keyId?: string;
   /** The sign-in session, for access tokens issued since sessions were tracked. */
   sid?: string;
+  /** ENG-706: an unclaimed try key (`dl_try_`), its id, row and state at authentication. */
+  tryKeyId?: string;
+  tryKeyRow?: TryKeyRow;
+  tryKeyState?: TryKeyState;
 }
 
 /**
@@ -1138,12 +1147,13 @@ interface Caller extends Identity {
  * any account (only /request, so a server with an old key can ask for a grant). With `toolKeys`,
  * a tool key too (tool-keys.ts), while the `toolKeys` setting is on. With `harness`,
  * a harness key: any (true), or only one minted for one of the listed agents. With
- * `autopilotKeys`, an Autopilot key (`dl_ak_`): counted as Autopilot. An access token from a
+ * `autopilotKeys`, an Autopilot key (`dl_ak_`): counted as Autopilot. With `tryKeys`, a try
+ * key (`dl_try_`, ENG-706): an unclaimed key from before sign-in. An access token from a
  * revoked session is refused like an expired one.
  */
 async function authenticate(
   c: Ctx,
-  options: { keys?: boolean; ungrantedKeys?: boolean; toolKeys?: boolean; harness?: boolean | readonly Harness[]; autopilotKeys?: boolean; apiKeyHeader?: boolean } = {},
+  options: { keys?: boolean; ungrantedKeys?: boolean; toolKeys?: boolean; harness?: boolean | readonly Harness[]; autopilotKeys?: boolean; apiKeyHeader?: boolean; tryKeys?: boolean } = {},
 ): Promise<Caller | Response> {
   // Anthropic clients may send the key as `x-api-key` instead (apiKeyHeader: the Anthropic endpoint).
   const apiKey = options.apiKeyHeader ? c.request.headers.get("x-api-key")?.trim() : undefined;
@@ -1157,6 +1167,21 @@ async function authenticate(
   const invalid = () =>
     apiError(401, "invalid_token", apiKeyCaller ? API_KEY_MISSING_MESSAGE : "Sign in again: the access token is missing, invalid or expired.", {}, { "www-authenticate": 'Bearer error="invalid_token"' });
   if (!match) return invalid();
+  if (bearer.startsWith(TRY_KEY_PREFIX)) {
+    // ENG-706: an unclaimed try key from before sign-in. Only the routes that accept one ask for
+    // it (chat, the Anthropic endpoint, Responses, /v1/models, /v1/me, and /v1/harness-keys only
+    // to refuse it). The flag off turns every try key off at once; a claimed key is dead (401
+    // try_claimed, telling the user to restart dl).
+    const invalidTry = () => apiError(401, "invalid_token", API_KEY_MISSING_MESSAGE, {}, { "www-authenticate": 'Bearer error="invalid_token"' });
+    const parsed = parseTryKey(bearer);
+    if (!options.tryKeys || !parsed) return invalidTry();
+    const gate = await runtime(c);
+    if (!gate.config.tryKeyOn) return apiError(403, "try_disabled", TRY_DISABLED_MESSAGE, { signIn: true });
+    const found = await directory(c).tryKeyStatus(parsed.id, gate.config, gate.config.cachedTokenWeight, c.now());
+    if (!found || !sameDigest(found.row.key_hash, await sha256Hex(bearer))) return invalidTry();
+    if (found.state === "claimed") return tryClaimedError();
+    return { githubId: 0, login: "try", via: "try", tryKeyId: parsed.id, tryKeyRow: found.row, tryKeyState: found.state };
+  }
   if (bearer.startsWith("dlh_")) {
     // A harness key works only where `harness` allows it, and only for the agents it lists:
     // Claude Code's on the Anthropic endpoint, OpenCode's on chat completions; never on keys.
@@ -4108,8 +4133,26 @@ async function planFallback(c: Ctx): Promise<Response> {
 }
 
 async function me(c: Ctx): Promise<Response> {
-  const identity = await authenticate(c, { keys: true, toolKeys: true, autopilotKeys: true });
+  const identity = await authenticate(c, { keys: true, toolKeys: true, autopilotKeys: true, tryKeys: true });
   if (identity instanceof Response) return identity;
+  // ENG-706: a try key's state, as the frozen contract reads it: minimal shape, 200 even when
+  // spent or expired (so the CLI can read it and start the sign-in that claims it).
+  if (identity.via === "try") {
+    const { config } = await runtime(c);
+    const found = await directory(c).tryKeyStatus(identity.tryKeyId!, config, config.cachedTokenWeight, c.now());
+    if (!found) return apiError(401, "invalid_token", API_KEY_MISSING_MESSAGE);
+    if (found.state === "claimed") return tryClaimedError();
+    return json({
+      plan: "try",
+      try: {
+        state: found.state,
+        expiresAt: new Date(found.row.expires_at).toISOString(),
+        realTokens: config.tryKeyRealTokens,
+        usedRealTokens: found.row.real,
+      },
+      models: [DEEPSEEK_MODEL],
+    });
+  }
   const guarded = await apiGuard(c, identity);
   if (guarded) return guarded;
   c.callerId = identity.githubId;
@@ -4825,15 +4868,72 @@ function modelEntry(config: FreeConfig, model: FreeModel, weekUsd: Partial<Recor
 
 async function models(c: Ctx): Promise<Response> {
   // OpenCode's and Grok Build's harness keys may list them too (dl opencode and dl grok read the list to configure themselves).
-  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "codex", "grok"], autopilotKeys: true });
+  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "codex", "grok"], autopilotKeys: true, tryKeys: true });
   if (identity instanceof Response) return identity;
+  // ENG-706: a try key sees DeepSeek V4.1 Flash only: no client ever offers a model it would refuse.
+  if (identity.via === "try") {
+    const { config } = await runtime(c);
+    return json({ object: "list", data: [modelEntry(config, modelById(DEEPSEEK_MODEL)!, undefined, c.now())] });
+  }
   const list = await modelList(c, identity);
   if (list instanceof Response) return list;
   return json({ object: "list", data: list.listed.map((model) => modelEntry(list.config, model, list.weekUsd, c.now())) });
 }
 
-async function events(c: Ctx): Promise<Response> {
-  // An Autopilot key too: the Autopilot dl launched sends its session events with it.
+/**
+ * ENG-706: POST /v1/try-keys (no auth) issues an unclaimed try key for a first-run CLI with no
+ * sign-in. Frozen contract (16 Dec 18:01 SGT): request {deviceId, deviceName?, tool?}; 200
+ * {key, keyId, expiresAt, realTokens, model, baseUrl, anthropicBaseUrl}; every refusal is
+ * {error: {code, message, signIn: true}} (any non-200 = fall back to today's GitHub sign-in):
+ * 403 try_disabled, 429 try_daily_cap (+resetsAt), 429 try_source_limit, 403 try_datacenter_ip,
+ * 429 rate_limited, 400 invalid_request.
+ */
+async function tryKeysIssue(c: Ctx): Promise<Response> {
+  const gate = await runtime(c);
+  const config = gate.config;
+  if (!config.tryKeyOn) return apiError(403, "try_disabled", TRY_DISABLED_MESSAGE, { signIn: true });
+  const retry = await limited(c, `try:ip:${c.ipNet}`, LIMITS.tryIssueIp);
+  if (retry !== undefined) return apiError(429, "rate_limited", `Too many requests. Try again in ${retry} seconds.`, { retryAfter: retry, retryable: true, signIn: true }, { "retry-after": String(retry) });
+  const body = (await readJson(c)) ?? {};
+  if (!isDeviceId(body.deviceId)) return apiError(400, "invalid_request", "Send {deviceId}: 8 to 64 characters of letters, digits, '.', '_' or '-'.", { signIn: true });
+  const deviceName = typeof body.deviceName === "string" && /^[\x20-\x7e]{1,64}$/.test(body.deviceName.trim()) ? body.deviceName.trim() : null;
+  if (body.tool !== undefined && (typeof body.tool !== "string" || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(body.tool))) {
+    return apiError(400, "invalid_request", "Send {deviceId, deviceName?, tool?}.", { signIn: true });
+  }
+  const tool = typeof body.tool === "string" ? body.tool : "dl";
+  const cf = (c.request as Request & { cf?: RequestCf }).cf;
+  const network = tryNetworkRefusal(c.ip, cf, config.tryKeyBlockedIps);
+  if (network !== undefined) return apiError(403, "try_datacenter_ip", TRY_DATACENTER_MESSAGE, { signIn: true, reason: network });
+  const fresh = newTryKey();
+  const issued = await directory(c).issueTryKey({
+    id: fresh.id,
+    keyHash: await sha256Hex(fresh.key),
+    hint: fresh.secret.slice(-4),
+    deviceId: body.deviceId,
+    deviceName,
+    tool,
+    ipNet: c.ipNet,
+    now: c.now(),
+    settings: trySettingsOf(config),
+    cachedTokenWeight: config.cachedTokenWeight,
+  });
+  if (!issued.ok) {
+    if (issued.code === "try_daily_cap") return apiError(429, "try_daily_cap", TRY_DAILY_CAP_MESSAGE, { signIn: true, resetsAt: new Date(issued.resetsAt).toISOString() });
+    return apiError(429, "try_source_limit", TRY_SOURCE_LIMIT_MESSAGE, { signIn: true });
+  }
+  const apiBase = new URL(config.webApiUrl).origin;
+  return json({
+    key: fresh.key,
+    keyId: fresh.id,
+    expiresAt: new Date(issued.expiresAt).toISOString(),
+    realTokens: config.tryKeyRealTokens,
+    model: DEEPSEEK_MODEL,
+    baseUrl: apiBase,
+    anthropicBaseUrl: `${apiBase}/anthropic`,
+  });
+}
+
+async function events(c: Ctx): Promise<Response> {  // An Autopilot key too: the Autopilot dl launched sends its session events with it.
   const identity = await authenticate(c, { keys: true, harness: true, autopilotKeys: true });
   if (identity instanceof Response) return identity;
   const guarded = await apiGuard(c, identity);
@@ -4955,8 +5055,11 @@ async function autopilotKeys(c: Ctx, rest: string, method: string): Promise<Resp
  * MAX_HARNESS_KEYS running at once.
  */
 async function harnessKeys(c: Ctx, rest: string, method: string): Promise<Response> {
-  const identity = await authenticate(c, { harness: rest !== "" });
+  const identity = await authenticate(c, { harness: rest !== "", tryKeys: true });
   if (identity instanceof Response) return identity;
+  // ENG-706 (Ash, 16 Dec): a try key is used directly by dl, which puts it into the agent's env;
+  // it never mints harness keys. 403 try_unsupported with the sign-in hint, so the CLI falls back.
+  if (identity.via === "try") return apiError(403, "try_unsupported", TRY_UNSUPPORTED_MESSAGE, { signIn: true });
   const guarded = await apiGuard(c, identity);
   if (guarded) return guarded;
   const person = account(c, identity.githubId);
@@ -5026,7 +5129,7 @@ async function toAnthropicErrorResponse(response: Response, tool = false): Promi
   const message = typeof error.message === "string" ? (tool ? forTool(error.message) : forHarness(error.message)) : "The request was refused.";
   const status = errorStatus(response.status, error.retryable === true, code);
   const extra: Record<string, unknown> = {};
-  for (const key of ["resetsAt", "retryAfter", "trial", "share"]) if (error[key] !== undefined) extra[key] = error[key];
+  for (const key of ["resetsAt", "retryAfter", "trial", "share", "signIn", "model", "reason"]) if (error[key] !== undefined) extra[key] = error[key];
   return anthropicErrorResponse(status, message, code, passHeaders(response), extra);
 }
 
@@ -5044,10 +5147,17 @@ async function anthropic(c: Ctx, path: string, method: string): Promise<Response
   if (!list && (method !== "POST" || (path !== "/v1/messages" && path !== "/v1/messages/count_tokens"))) {
     return anthropicErrorResponse(404, `${method} /anthropic${path} isn't a route: send POST /anthropic/v1/messages.`, "not_found");
   }
-  const identity = await authenticate(c, { harness: ["claude-code"], apiKeyHeader: true, keys: true, toolKeys: true });
+  const identity = await authenticate(c, { harness: ["claude-code"], apiKeyHeader: true, keys: true, toolKeys: true, tryKeys: true });
   if (identity instanceof Response) return toAnthropicErrorResponse(identity);
   const tool = identity.keyKind === "tool";
-  if (identity.via !== "harness" && !tool) return anthropicErrorResponse(401, "Use the key dl claude sets (run dl claude), or an API key from dl api-key.", "invalid_token");
+  const tryKey = identity.via === "try";
+  if (identity.via !== "harness" && !tool && !tryKey) return anthropicErrorResponse(401, "Use the key dl claude sets (run dl claude), or an API key from dl api-key.", "invalid_token");
+  // ENG-706: a try key's Anthropic model list is DeepSeek V4.1 Flash alone.
+  if (list && tryKey) {
+    const { config } = await runtime(c);
+    const entry = { type: "model", ...modelEntry(config, modelById(DEEPSEEK_MODEL)!, undefined, c.now()) };
+    return json({ data: [entry], has_more: false, first_id: entry.id, last_id: entry.id });
+  }
   if (list) {
     const listed = await modelList(c, identity);
     if (listed instanceof Response) return toAnthropicErrorResponse(listed, tool);
@@ -5061,14 +5171,21 @@ async function anthropic(c: Ctx, path: string, method: string): Promise<Response
   if (!input || typeof input !== "object" || Array.isArray(input)) return anthropicErrorResponse(400, "The body must be one JSON object.", "invalid_request");
   const request = input as Record<string, unknown>;
   if (path === "/v1/messages/count_tokens") {
-    const guarded = await apiGuard(c, identity);
-    if (guarded) return toAnthropicErrorResponse(guarded, tool);
+    if (!tryKey) {
+      const guarded = await apiGuard(c, identity);
+      if (guarded) return toAnthropicErrorResponse(guarded, tool);
+    }
     return json({ input_tokens: estimateInputTokens(request) });
   }
   // Claude Code's own model names (claude-*) are served by DeepSeek; an open-model id it names
   // exactly (Kimi K3.1 Pro, which dl claude maps Opus to on Plus and Max) goes through the plan
   // like any other request (anthropicModelFor), so a plan without Kimi refuses it (#387).
   const model = anthropicModelFor(request.model);
+  // ENG-706 (Ash, 16 Dec): the try key's model scope is checked on the MAPPED model: claude-* names
+  // became DeepSeek above (served); a Kimi id stays Kimi and is refused.
+  if (tryKey && model.id !== DEEPSEEK_MODEL) {
+    return anthropicErrorResponse(402, tryModelLimitedMessage(model.name), "try_model_limited", {}, { signIn: true, model: model.id });
+  }
   // Neither model reads PDFs: their text goes instead (pdf-text.ts).
   await inlineAnthropicPdfs(request);
   const translated = toChatRequest(request, { model: model.id, vision: model.vision });
@@ -5126,7 +5243,7 @@ async function responses(c: Ctx, path: string, method: string): Promise<Response
     return responsesErrorResponse(404, `${method} ${path} isn't a route: dl keeps no responses, so only POST /v1/responses is served (send the whole conversation each time).`, "not_found");
   }
   const createdAt = Math.floor(c.now() / 1000);
-  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["codex"] });
+  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["codex"], tryKeys: true });
   if (identity instanceof Response) {
     const refusal = await refusalOf(identity, (message) => message);
     return responsesErrorResponse(identity.status, refusal.message, refusal.code, passHeaders(identity), refusal.extra);
@@ -5524,7 +5641,7 @@ interface TranslatedChat {
  * are reworded for them (`forHarness`): dl's slash commands are typed in dl.
  */
 async function chatCompletions(c: Ctx): Promise<Response> {
-  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "grok"], autopilotKeys: true });
+  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "grok"], autopilotKeys: true, tryKeys: true });
   if (identity instanceof Response) {
     identity.headers.set("x-dl-quota-resets-at", new Date(weekEnd(c.now())).toISOString());
     return identity;
@@ -5568,8 +5685,197 @@ const HARNESS_FAMILIES: Readonly<Record<Harness, readonly Family[]>> = {
   grok: FAMILIES,
 };
 
+/**
+ * An `Allowance`-shaped view of a try key for the provider helpers' quota headers (they read only
+ * `resetsAt` and `remaining`, quotaHeaders). The try key's resets point at its own `expiresAt`.
+ */
+function tryAllowance(remaining: number, expiresAt: number): Allowance {
+  return {
+    exists: true,
+    plan: "free",
+    topupTokensLeft: 0,
+    topupTokensExpiresAt: null,
+    topupUsdLeft: 0,
+    topupUsdExpiresAt: null,
+    proPeriodEnd: null,
+    proCancelAtPeriodEnd: false,
+    status: "active",
+    isAdmin: false,
+    tokensPerWeek: null,
+    usedThisWeek: 0,
+    reserved: 0,
+    remaining,
+    family: "deepseek",
+    usdPerWeek: null,
+    spentUsdThisWeek: 0,
+    resetsAt: expiresAt,
+    pools: {} as Allowance["pools"],
+    budgets: {} as Allowance["budgets"],
+    trial: null,
+  };
+}
+
+/**
+ * ENG-706: one request served on an unclaimed try key (`dl_try_`). DeepSeek V4.1 Flash only, on
+ * the normal DeepSeek route (the same upstreams, keys, credits and failover as everyone else),
+ * held to the key's 1M real / counted cap, its 24h and the $20/day shared cap (try-key.ts). No
+ * account is touched: the key's own numbers are the allowance, and settling writes them; the
+ * funnel rows are written with the key's rows. Claiming happens at sign-in, not here.
+ */
+async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, unknown>; bodyBytes?: number; sessionHint?: string }): Promise<Response> {
+  const { identity } = input;
+  const tryKeyId = identity.tryKeyId!;
+  const translated = input.body ? (input as TranslatedChat) : undefined;
+  const gate = await runtime(c);
+  const config = gate.config;
+  const dir = directory(c);
+  const now = c.now();
+  let found = await dir.tryKeyStatus(tryKeyId, config, config.cachedTokenWeight, now);
+  if (!found) return apiError(401, "invalid_token", API_KEY_MISSING_MESSAGE);
+  if (found.state === "claimed") return tryClaimedError();
+  let row = found.row;
+  const countedCap = countedLimit(config.tryKeyRealTokens, config.cachedTokenWeight);
+  const quota = (remaining: number = Math.max(0, countedCap - row.counted)): Record<string, string> => ({ "x-dl-quota-resets-at": new Date(row.expires_at).toISOString(), "x-dl-tokens-remaining": String(remaining) });
+  const limitedRefusal = (reason: TryLimitReason): Response => apiError(402, "try_limited", tryLimitedMessage(reason, config), { signIn: true, reason }, quota());
+  if (found.state === "expired") return limitedRefusal("try_expired");
+  if (found.state === "spent") return limitedRefusal("try_spent");
+  if (gate.paused) return pausedError(quota());
+  const retry = (await limited(c, `api:try:${tryKeyId}`, LIMITS.apiPerson)) ?? (await limited(c, `api:ip:${c.ipNet}`, LIMITS.apiIp));
+  if (retry !== undefined) return rateLimited(retry, quota());
+  let body: Record<string, unknown>;
+  let bodyBytes: number;
+  if (translated) {
+    body = translated.body;
+    bodyBytes = translated.bodyBytes;
+  } else {
+    const raw = await c.request.text();
+    bodyBytes = new TextEncoder().encode(raw).length;
+    if (bodyBytes > MAX_BODY_BYTES) return apiError(413, "request_too_large", "The request body is larger than 8 MB.", {}, quota());
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return apiError(400, "invalid_request", "The body must be one JSON object.", {}, quota());
+    }
+  }
+  if (body.stream !== undefined && typeof body.stream !== "boolean") return apiError(400, "invalid_request", "`stream` must be true or false.", {}, quota());
+  // The key's model scope: DeepSeek V4.1 Flash and nothing else (the frozen contract).
+  const askedId = typeof body.model === "string" ? body.model : undefined;
+  if (askedId !== DEEPSEEK_MODEL) {
+    const askedModel = askedId !== undefined ? modelById(askedId) : undefined;
+    return apiError(402, "try_model_limited", tryModelLimitedMessage(askedModel?.name ?? askedId ?? "That model"), { signIn: true, model: askedId ?? null }, quota());
+  }
+  const requested = modelById(DEEPSEEK_MODEL)!;
+  const serving = servingModel(requested, gate, config, undefined, false, false);
+  if (!serving) return apiError(503, "upstream_unavailable", "Our model provider isn't available right now. Try again later, or use your own key: /provider.", { reason: "no_upstream" }, quota());
+  const stream = body.stream === true;
+  body.stream = stream;
+  const requestedMax = numberOrUndefined(body.max_tokens) ?? numberOrUndefined(body.max_completion_tokens);
+  const promptEstimate = estimatePromptTokens(bodyBytes);
+  const outputCap = Math.min(requested.maxOutputTokens, DEEPSEEK_MAX_OUTPUT_TOKENS);
+  const sessionId = c.request.headers.get("x-session-id") ?? (typeof body.session_id === "string" ? body.session_id : undefined);
+  const sessionKey = sessionKeyOf(c.request.headers, body, input.sessionHint);
+  const user = `dl-${(await sha256Hex(`try:${tryKeyId}`)).slice(0, 32)}`;
+  const started = now;
+  const settings = trySettingsOf(config);
+  const attempts: Array<{ model: FreeModel; provider: Upstream }> = [];
+  void attempts;
+  const reserveTry = async (model: FreeModel, provider: Upstream): Promise<{ reservationId: string; maxTokens: number; remainingCounted: number; expiresAt: number } | Response> => {
+    const out = await dir.reserveTry({
+      keyId: tryKeyId,
+      now: c.now(),
+      promptEstimate,
+      requestedMaxTokens: requestedMax,
+      outputCap,
+      prices: attemptListPrices(model, provider),
+      settings,
+      cachedTokenWeight: config.cachedTokenWeight,
+    });
+    if (out.ok) return out;
+    if (out.reason === "daily_cap") return limitedRefusal("try_daily_cap");
+    if (out.reason === "expired") return limitedRefusal("try_expired");
+    if (out.reason === "spent") return limitedRefusal("try_spent");
+    if (out.reason === "claimed") return tryClaimedError();
+    return apiError(401, "invalid_token", API_KEY_MISSING_MESSAGE, {}, quota());
+  };
+  const settleForAttempt = (model: FreeModel, provider: Upstream, reservationId: string): Settle => async (usage, _status, options = {}) => {
+    const chargeNothing = options.chargeNothing === true;
+    const prices = attemptListPrices(model, provider);
+    const usd = chargeNothing
+      ? 0
+      : options.creditUsd !== undefined
+        ? Math.max(0, options.creditUsd)
+        : usage
+          ? costAtPrices(usage, prices)
+          : (options.outputTokens ?? 0) > 0
+            ? estimateCostUsd(promptEstimate, options.outputTokens ?? 0, prices)
+            : 0;
+    const settled = await dir.settleTry({ keyId: tryKeyId, reservationId, now: c.now(), usage, outputTokens: options.outputTokens ?? 0, promptEstimate, usd, chargeNothing, settings, cachedTokenWeight: config.cachedTokenWeight });
+    row = { ...row, counted: settled.counted, real: settled.real, usd: settled.usd };
+    return tryAllowance(settled.remainingCounted, settled.expiresAt);
+  };
+  const nextSteps = (model: FreeModel, backups: readonly Upstream[]): Step[] => backups.map((provider) => ({ model: onUpstream(modelById(model.id)!, provider), provider, fallback: false }));
+  const retryOn = (steps: readonly Step[]): (() => Promise<Response>) | undefined => {
+    const [next, ...rest] = steps;
+    if (!next) return undefined;
+    return async (): Promise<Response> => {
+      if (c.now() - started >= FAILOVER_BUDGET_MS) {
+        return apiError(503, "upstream_timeout", "The model provider took too long. Try again.", { retryable: true, reason: "failover_budget" }, quota());
+      }
+      const again = await reserveTry(next.model, next.provider);
+      if (again instanceof Response) return again;
+      return attempt(next.model, next.provider, again, rest);
+    };
+  };
+  const cooldownMs = config.openRouterHostCooldownMinutes * 60_000;
+  const failingHosts = await (async () => (cooldownMs > 0 && serving.provider === "openrouter" ? hosts(c).failingHosts(now - cooldownMs) : []))();
+  const attempt = (model: FreeModel, provider: Upstream, res: { reservationId: string; maxTokens: number; remainingCounted: number; expiresAt: number }, then: readonly Step[] = []): Promise<Response> => {
+    const settleFor = settleForAttempt(model, provider, res.reservationId);
+    const retryNext = retryOn(then);
+    const reservedAllowance = tryAllowance(res.remainingCounted, res.expiresAt);
+    if (provider === "openai") {
+      return openaiChat(c, { model, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, timeoutSeconds: config.openaiFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    }
+    if (provider === "openrelay") {
+      const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey ?? `day:${dayStart(c.now())}`) : undefined;
+      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.openrelayFirstByteTimeoutSeconds, reservedAllowance, ...(cacheKey ? { cacheKey } : {}), ...(retryNext ? { retry: retryNext } : {}) });
+    }
+    if (provider === "deepinfra") return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "autoloops") return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "fireworks") return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.fireworksFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "liquid") return liquidChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId: sessionId ?? sessionKey ?? undefined, started, settle: settleFor, timeoutSeconds: config.liquidFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "luminal") return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance, failingHosts });
+  };
+  const first = await reserveTry(serving.model, serving.provider);
+  if (first instanceof Response) return first;
+  // A history left broken by an interrupted tool call is made valid before any upstream sees it.
+  let historyRepair: { added: number; dropped: number } | undefined;
+  if (Array.isArray(body.messages)) {
+    const repaired = repairToolHistory(body.messages);
+    if (repaired.messages !== body.messages) {
+      body = { ...body, messages: repaired.messages };
+      historyRepair = { added: repaired.added, dropped: repaired.dropped };
+    }
+  }
+  const retries =
+    serving.provider === "openai" || isRegistryProvider(serving.provider)
+      ? nextSteps(serving.model, serving.backups ?? [])
+      : serving.provider === "luminal"
+        ? (serving.backups ?? []).map((provider) => ({ model: onUpstream(modelById(serving.model.id)!, provider), provider, fallback: false }))
+        : [];
+  const answered = await unknownRefusalAfterRepair(
+    await attempt(serving.model, serving.provider, first, retries),
+    { model: serving.model.id, provider: serving.provider, messages: Array.isArray(body.messages) ? body.messages.length : 0, repair: historyRepair },
+  );
+  return answered;
+}
+
 async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unknown>; bodyBytes?: number; sessionHint?: string }): Promise<Response> {
   const { identity } = input;
+  // ENG-706: an unclaimed try key is served on its own path (no account), never the account flow.
+  if (identity.via === "try") return tryChat(c, input);
   const translated = input.body ? (input as TranslatedChat) : undefined;
   const person = account(c, identity.githubId);
   const isAdmin = c.config.adminGithubIds.has(identity.githubId);
@@ -7955,6 +8261,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return adminCampaigns(c, rest === "campaigns" ? undefined : rest.slice("campaigns/".length));
   }
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
+  if (method === "GET" && rest === "try-keys") return adminTryKeys(c);
   if (method === "GET" && rest === "referrals") {
     // ENG-477: referrals per UTC week in ?from=&to= (ISO dates, default the last 28 days), and the
     // latest rows for a hand check. Logins only. An 'ok' row is a sign-up that arrived on another
@@ -9331,6 +9638,25 @@ async function adminFunnel(c: Ctx): Promise<Response> {
 }
 
 /**
+ * GET /admin/try-keys (ENG-706): the day's provider cost on unclaimed try keys against the
+ * $20/day cap, how many keys were issued today and how many are live, and the newest keys (with
+ * the cap's live numbers). The funnel counts (issued, first request, hit cap, expired, claimed)
+ * are the try_* events on GET /admin/funnel.
+ */
+async function adminTryKeys(c: Ctx): Promise<Response> {
+  const gate = await runtime(c);
+  const settings = trySettingsOf(gate.config);
+  const limitRaw = c.url.searchParams.get("limit");
+  const limit = limitRaw === null ? 50 : Number(limitRaw);
+  if (!Number.isSafeInteger(limit) || limit < 1) return apiError(400, "invalid_request", "limit must be a positive integer.");
+  const report = await directory(c).tryKeyReport({ settings, cachedTokenWeight: gate.config.cachedTokenWeight, now: c.now(), limit });
+  return json({
+    ...report,
+    settings: { ...settings, countedTokens: countedLimit(settings.tryKeyRealTokens, gate.config.cachedTokenWeight) },
+  });
+}
+
+/**
  * GET /admin/funnel/refused?since=<ms>&until=<ms>&account=<githubId>: the Free plan refusals in
  * the window, newest first, each with the gate that refused it (ENG-561). Support reads this to
  * tell which gate fired for one account; the counts in /admin/funnel can't be attributed.
@@ -10073,7 +10399,7 @@ async function countedChat(c: Ctx, identity: Caller, response: Response): Promis
   const body = parseJson(await response.clone().text()) as { error?: { code?: unknown; reason?: unknown } } | undefined;
   const reason = requestRefusalReason(response.status, body?.error);
   // A tool key's refusals count under the tool that met them (`tool:<name>`, tool-keys.ts).
-  if (reason) await countRefusal(c, reason, identity.githubId, identity.keyKind === "tool" ? toolClient(c.request.headers) : requestClient(otherAgent(identity), reason));
+  if (reason) await countRefusal(c, reason, identity.via === "try" ? undefined : identity.githubId, identity.keyKind === "tool" ? toolClient(c.request.headers) : requestClient(otherAgent(identity), reason));
   return response;
 }
 

@@ -76,9 +76,18 @@ export const PAID_AUTH_SCHEMA = [
      account      INTEGER,
      created_at   INTEGER NOT NULL,
      expires_at   INTEGER NOT NULL,
-     last_poll_at INTEGER
+     last_poll_at INTEGER,
+     try_key_hash TEXT,
+     try_claim    TEXT
    )`,
 ];
+
+/** ENG-706: `cli_logins.try_key_hash` / `try_claim` on a table created before try keys. */
+export function migrateCliLoginTryKey(sql: Sql): void {
+  const columns = sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('cli_logins')").toArray().map((column) => column.name);
+  if (!columns.includes("try_key_hash")) sql.exec("ALTER TABLE cli_logins ADD COLUMN try_key_hash TEXT");
+  if (!columns.includes("try_claim")) sql.exec("ALTER TABLE cli_logins ADD COLUMN try_claim TEXT");
+}
 
 /** Every expired row goes (the AuthObject's hourly alarm). */
 export function prunePaidAuth(sql: Sql, now: number): void {
@@ -319,9 +328,11 @@ interface CliLoginRow {
   created_at: number;
   expires_at: number;
   last_poll_at: number | null;
+  try_key_hash: string | null;
+  try_claim: string | null;
 }
 
-export async function startCliLogin(sql: Sql, input: { tool: string; deviceName: string | null; now: number }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
+export async function startCliLogin(sql: Sql, input: { tool: string; deviceName: string | null; now: number; tryKeyHash?: string | null }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
   const loginId = randomToken();
   const expiresAt = input.now + CLI_LOGIN_TTL_MS;
   for (let attempt = 0; ; attempt++) {
@@ -331,13 +342,14 @@ export async function startCliLogin(sql: Sql, input: { tool: string; deviceName:
       continue;
     }
     sql.exec(
-      "INSERT INTO cli_logins (login_hash, user_code, tool, device_name, status, created_at, expires_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+      "INSERT INTO cli_logins (login_hash, user_code, tool, device_name, status, created_at, expires_at, try_key_hash) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
       await sha256Hex(loginId),
       userCode,
       input.tool,
       input.deviceName,
       input.now,
       expiresAt,
+      input.tryKeyHash ?? null,
     );
     return { loginId, userCode, expiresAt };
   }
@@ -362,7 +374,7 @@ export function decideCliLogin(sql: Sql, input: { userCode: string; account: num
 
 export type CliPoll =
   | { status: "pending" | "slow_down" | "denied" | "expired" }
-  | { status: "approved"; account: number; tool: string; deviceName: string | null };
+  | { status: "approved"; account: number; tool: string; deviceName: string | null; tryClaim: "claimed" | "refused" | null };
 
 /** The CLI's poll. An approved login is handed over once and then gone. */
 export async function pollCliLogin(sql: Sql, input: { loginId: string; now: number }): Promise<CliPoll> {
@@ -375,7 +387,8 @@ export async function pollCliLogin(sql: Sql, input: { loginId: string; now: numb
   }
   if (row.status === "approved" && row.account !== null) {
     sql.exec("DELETE FROM cli_logins WHERE login_hash = ?", loginHash);
-    return { status: "approved", account: row.account, tool: row.tool, deviceName: row.device_name };
+    const tryClaim = row.try_key_hash === null ? null : row.try_claim === "claimed" ? "claimed" : "refused";
+    return { status: "approved", account: row.account, tool: row.tool, deviceName: row.device_name, tryClaim };
   }
   const tooSoon = row.last_poll_at !== null && input.now - row.last_poll_at < CLI_LOGIN_INTERVAL_S * 1000 - 250;
   sql.exec("UPDATE cli_logins SET last_poll_at = ? WHERE login_hash = ?", input.now, loginHash);

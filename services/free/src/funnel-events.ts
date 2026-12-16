@@ -70,6 +70,14 @@ export const FUNNEL_EVENTS = [
   // ENG-658: the plan page's own two checkout steps. Branch/diagnostic events, not path steps.
   "checkout_clicked",
   "checkout_redirected",
+  // ENG-706: try dl with no sign-in. Branch events on unclaimed try keys (anonymous: no account,
+  // keyed by the key's id in the row id): a key issued, its first served request, its cap hit, its
+  // expiry seen, and a claim that attached it to an account. Props: tool.
+  "try_issued",
+  "try_first_request",
+  "try_hit_cap",
+  "try_expired",
+  "try_claimed",
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 

@@ -238,7 +238,7 @@ export interface Service {
   /** Answers the status probe's calls to the public chat completions (default: a completion saying "ok"). */
   setStatusProbe(handler: OpenRouterHandler): void;
   /** `origin`: the request's own scheme and host (default https://free.test), e.g. https://api.dl.new. */
-  request(method: string, path: string, options?: { body?: unknown; token?: string; headers?: Record<string, string>; form?: Record<string, string>; ip?: string; origin?: string }): Promise<Response>;
+  request(method: string, path: string, options?: { body?: unknown; token?: string; headers?: Record<string, string>; form?: Record<string, string>; ip?: string; origin?: string; cf?: Record<string, unknown> }): Promise<Response>;
   signIn(user: GitHubUserFixture, options?: { invite?: string; deviceId?: string }): Promise<Tokens>;
   directory(): any;
   account(githubId: number): any;
@@ -661,7 +661,11 @@ export async function createService(vars: Record<string, string> = {}, options: 
       headers.set("content-type", "application/json");
       body = typeof options.body === "string" ? options.body : JSON.stringify(options.body);
     }
-    return handler.fetch(new Request(`${options.origin ?? "https://free.test"}${path}`, { method, headers, body }), envRef.env as never, execution);
+    const built = new Request(`${options.origin ?? "https://free.test"}${path}`, { method, headers, body });
+    // Workers put Cloudflare's request metadata on `request.cf` (the AS name, country …); tests
+    // that read it pass `cf` (e.g. a datacenter network for the try keys, ENG-706).
+    if (options.cf !== undefined) Object.defineProperty(built, "cf", { value: options.cf, enumerable: false });
+    return handler.fetch(built, envRef.env as never, execution);
   };
 
   const signIn: Service["signIn"] = async (user, options = {}) => {

@@ -19,6 +19,7 @@ import {
   issueGoogleHandoff,
   migrateAccountHandoffs,
   migrateAccountOAuth,
+  migrateCliLoginTryKey,
   PAID_AUTH_SCHEMA,
   pendingPaidAuth,
   pollCliLogin,
@@ -201,6 +202,7 @@ export class AuthObject extends DurableObject {
       this.#migrateWeb();
       migrateAccountOAuth(this.ctx.storage.sql);
       migrateAccountHandoffs(this.ctx.storage.sql);
+      migrateCliLoginTryKey(this.ctx.storage.sql);
     });
   }
 
@@ -763,10 +765,32 @@ export class AuthObject extends DurableObject {
     return claimGoogleHandoff(this.ctx.storage.sql, input);
   }
 
-  async startCliLogin(input: { tool: string; deviceName: string | null; now: number }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
+  async startCliLogin(input: { tool: string; deviceName: string | null; now: number; tryKeyHash?: string | null }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
     const started = await startCliLogin(this.ctx.storage.sql, input);
     await this.#scheduleCleanup(input.now);
     return started;
+  }
+
+  /**
+   * ENG-706: the outcome of claiming the try key this login carried (`cli_logins.try_claim`), read
+   * by the poll. Set once, by whatever answers the browser's approval first; null when the login
+   * carried no try key.
+   */
+  async cliLoginTryClaim(userCode: string): Promise<"claimed" | "refused" | null> {
+    const row = this.ctx.storage.sql.exec<{ try_key_hash: string | null; try_claim: string | null }>("SELECT try_key_hash, try_claim FROM cli_logins WHERE user_code = ?", userCode).toArray()[0];
+    if (!row || row.try_key_hash === null) return null;
+    return row.try_claim === "claimed" ? "claimed" : "refused";
+  }
+
+  /** Records that the login's carried try key was (or was not) claimed; the first answer wins (never overwrites). */
+  async noteCliLoginTryClaim(userCode: string, outcome: "claimed" | "refused"): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE cli_logins SET try_claim = ? WHERE user_code = ? AND try_key_hash IS NOT NULL AND try_claim IS NULL", outcome, userCode);
+  }
+
+  /** The hash of the try key the login carried, for the claim at approval; null when it carried none. */
+  async cliLoginTryKeyHash(userCode: string): Promise<string | null> {
+    const row = this.ctx.storage.sql.exec<{ try_key_hash: string | null }>("SELECT try_key_hash FROM cli_logins WHERE user_code = ?", userCode).toArray()[0];
+    return row?.try_key_hash ?? null;
   }
 
   async cliLogin(userCode: string, now: number): Promise<CliLoginView | undefined> {

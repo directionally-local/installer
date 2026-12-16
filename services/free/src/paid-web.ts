@@ -11,7 +11,7 @@
 import type { FreeConfig } from "./config.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubSignInFromCode } from "../../shared/src/github.js";
 import { signJwt, verifyJwt } from "../../shared/src/jwt.js";
-import { randomToken } from "../../shared/src/auth.js";
+import { randomToken, sha256Hex } from "../../shared/src/auth.js";
 import { GOOGLE_CALLBACK_PATH, googleAuthorizeUrl, googleSignInFromCode, pkcePair } from "./google.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
 import {
@@ -73,6 +73,7 @@ import { campaignFromMetadata, campaignMetadata, parseCampaign, parseTouch, touc
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
 import { DAY_MS, weekEnd, weekStart, WEEK_MS } from "./week.js";
 import { DEFAULT_CLAIM_GRANT_MS } from "./personal-notice.js";
+import { trySettingsOf } from "./try-key.js";
 import { sendGrowthRefundNotice } from "./growth-payments.js";
 
 const HOUR_MS = 3_600_000;
@@ -1766,7 +1767,11 @@ async function cliStart(c: Ctx): Promise<Response> {
   const tool = body.tool === undefined ? "claude-code" : body.tool;
   if (typeof tool !== "string" || !TOOL.test(tool)) return apiError(400, "invalid_request", 'Send {tool?: "claude-code", deviceName?: "<host name>"}.');
   const deviceName = typeof body.deviceName === "string" && DEVICE_NAME.test(body.deviceName.trim()) ? body.deviceName.trim() : null;
-  const started = await auth(c).startCliLogin({ tool, deviceName, now: c.now() });
+  // ENG-706: a saved try key rides along to be claimed when the browser approves. Unknown or
+  // stale keys are simply ignored at approval; an invalid shape is ignored here too (the login
+  // still succeeds): the contract says a claim refusal never fails the sign-in.
+  const tryKeyHash = typeof body.tryKey === "string" && body.tryKey.trim() !== "" ? await sha256Hex(body.tryKey.trim()) : null;
+  const started = await auth(c).startCliLogin({ tool, deviceName, now: c.now(), tryKeyHash });
   // The first step a new install takes: `dl` (or an agent command) asking to sign in. No account
   // yet: it is known only when the browser approves, so this row has none.
   await recordFunnel(c, { id: `cli:${started.userCode}`, at: c.now(), event: "cli_started", props: { tool } });
@@ -1815,7 +1820,7 @@ async function cliPoll(c: Ctx): Promise<Response> {
   // Who signed in, for dl's welcome line: the GitHub login when the account has one, and the email.
   const github = identities.find((identity) => identity.kind === "github");
   const login = github ? (github.label ?? (github.subject === String(polled.account) ? (person?.login ?? null) : null)) : null;
-  return json({ key: key.key, keyId: key.id, accountId: accountIdOf(polled.account), plan, baseUrl: apiBase, anthropicBaseUrl: `${apiBase}/anthropic`, login, email: person?.email ?? null });
+  return json({ key: key.key, keyId: key.id, accountId: accountIdOf(polled.account), plan, baseUrl: apiBase, anthropicBaseUrl: `${apiBase}/anthropic`, login, email: person?.email ?? null, ...(polled.tryClaim !== null ? { tryClaim: polled.tryClaim } : {}) });
 }
 
 async function cliView(c: Ctx, raw: string): Promise<Response> {
@@ -1839,7 +1844,37 @@ async function cliDecide(c: Ctx, raw: string, approve: boolean): Promise<Respons
   const decided = await auth(c).decideCliLogin({ userCode, account: caller.account, approve, now: c.now() });
   if (decided === "missing" || decided === "expired") return apiError(404, "cli_login_not_found", "That code is unknown or expired. Run the command again.");
   if (decided === "decided") return apiError(409, "cli_login_decided", "This sign-in was already answered.");
+  if (decided === "approved") {
+    // ENG-706: the browser approved, so the account is known: claim the try key the CLI carried.
+    // Never fails the login (a claim refusal is only a line in the poll's `tryClaim`).
+    try {
+      const outcome = await claimTryOnApprove(c, caller.account, userCode);
+      if (outcome !== null) await auth(c).noteCliLoginTryClaim(userCode, outcome);
+    } catch (error) {
+      console.error("try key claim on approval failed", error instanceof Error ? error.name : "error");
+      await auth(c).noteCliLoginTryClaim(userCode, "refused").catch(() => undefined);
+    }
+  }
   return json({ status: decided });
+}
+
+/**
+ * ENG-706: attaches the try key the login carried to the approving account, once. The account
+ * takes the key's usage over into this week's meter (AccountObject.carryTryUsage), the key is
+ * revoked and counted in the funnel, and the poll says "claimed". An inactive account (blocked or
+ * suspended) leaves the key unclaimed: "refused", and the login still succeeds. Null when the
+ * login carried no try key at all.
+ */
+async function claimTryOnApprove(c: Ctx, accountNumber: number, userCode: string): Promise<"claimed" | "refused" | null> {
+  const keyHash = await auth(c).cliLoginTryKeyHash(userCode);
+  if (keyHash === null) return null;
+  const { config } = await runtime(c);
+  const person = await directory(c).getPerson(accountNumber);
+  const eligible = person !== undefined && person.status === "active";
+  const claimed = await directory(c).claimTry({ keyHash, account: accountNumber, eligible, settings: trySettingsOf(config), cachedTokenWeight: config.cachedTokenWeight, now: c.now() });
+  if (!claimed.claimed) return "refused";
+  await account(c, accountNumber).carryTryUsage({ counted: claimed.counted, prompt: claimed.prompt, cached: claimed.cached, output: claimed.output, now: c.now() });
+  return "claimed";
 }
 
 // ─── Usage ──────────────────────────────────────────────────────────────────
