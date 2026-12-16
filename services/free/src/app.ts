@@ -1958,7 +1958,7 @@ export async function userEmail(
   kind: UserEmailKind,
   githubId: number,
   period: string,
-  values: { planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues; cancelWhy?: CancelWhyValues } = {},
+  values: { planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues; cancelWhy?: CancelWhyValues; cooldownDays?: number } = {},
 ): Promise<"sent" | "failed" | "skipped"> {
   const routes = userEmailRoutesVia(c, config);
   if (!userEmailsOn(config, userEmailRoute(routes, kind).transport)) return "skipped";
@@ -1977,6 +1977,7 @@ export async function userEmail(
     ...(values.planWelcome ? { planWelcome: values.planWelcome } : {}),
     ...(values.trial ? { trial: values.trial } : {}),
     ...(values.cancelWhy ? { cancelWhy: values.cancelWhy } : {}),
+    ...(values.cooldownDays !== undefined ? { cooldownDays: values.cooldownDays } : {}),
   });
   logUserEmails(kind, [outcome]);
   return outcome;
@@ -5979,9 +5980,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // "10M of 10M". The meter row is this week's settled usage; a missing one falls back to the mix.
     const own = freePlanOwnUsage((await person.meters(c.now())).models.find((row) => row.model === DEEPSEEK_MODEL));
     const message = freePlanLimitMessage({ counted, limit, realLimit: gate.config.freePlanWeeklyRealTokens, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config, referralLine });
-    if (await person.claimPlanNotice("free:100", c.now())) {
+    // ENG-702: the cap claim also takes the week's 80% warning slot, atomically, so a warning
+    // can neither follow the cap nor be claimed by an in-flight request after it.
+    if (await person.claimFreeNotice("free_100", c.now())) {
       const values = { ...freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }), message };
-      const task = userEmail(c, gate.config, "free_100", identity.githubId, String(weekStart(c.now())), { trial: values }).catch(() => "failed");
+      const task = userEmail(c, gate.config, "free_100", identity.githubId, String(weekStart(c.now())), { trial: values, cooldownDays: 1 }).catch(() => "failed");
       if (c.background) c.background(task);
       else await task;
     }
@@ -6987,23 +6990,27 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // exactly as it was. One branch, one email, one per-week claim. ENG-676: free_tip and
   // c1_low_cache are the same copy, so a mid-week warning pending or sent in the last 4 weeks
   // skips the notice quietly and leaves the week's claim unclaimed.
-  if (freeMeter && answered.status === 200 && freeMeter.counted >= freeMeter.limit * FREE_PLAN_WARN_SHARE && freeMeter.counted < freeMeter.limit) {
+  if (freeMeter && answered.status === 200) {
     // One snapshot for every number in the message: the row's counted and real tokens, so the
-    // ratio is the user's own and the 80% reading agrees with the /usage bar.
+    // ratio is the user's own and the 80% reading agrees with the /usage bar. Decided on the
+    // POST-settlement count (ENG-702): a request that itself reaches the cap sends no 80% warning,
+    // so a warning can't land right before the cap mail; the first crossing of 80% still warns.
     const row = (await person.meters(c.now())).models.find((entry) => entry.model === DEEPSEEK_MODEL);
     const own = freePlanOwnUsage(row);
     const counted = row?.counted ?? freeMeter.counted;
-    const tip = own.cachedShare !== null && freeTipDue(own.cachedShare) ? own.cachedShare : null;
-    if (tip !== null && (await directory(c).lowCacheEmailSince(identity.githubId, c.now() - C1_COOLDOWN_DAYS * DAY_MS))) {
-      // They already got the low-cache mail: send nothing and claim nothing.
-    } else if (await person.claimPlanNotice("free:80", c.now())) {
-      notices.push(freePlanWarning({ counted, limit: freeMeter.limit, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }));
-      if (tip !== null) notices.push(freeCacheTipText(tip));
-      const task = tip !== null
-        ? userEmail(c, gate.config, "free_tip", identity.githubId, String(weekStart(c.now())), { trial: freeTipEmailValues({ counted, limit: freeMeter.limit, cachedShare: tip, cachedTokenWeight: gate.config.cachedTokenWeight }) }).catch(() => "failed")
-        : userEmail(c, gate.config, "free_80", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }) }).catch(() => "failed");
-      if (c.background) c.background(task);
-      else await task;
+    if (counted >= freeMeter.limit * FREE_PLAN_WARN_SHARE && counted < freeMeter.limit) {
+      const tip = own.cachedShare !== null && freeTipDue(own.cachedShare) ? own.cachedShare : null;
+      if (tip !== null && (await directory(c).lowCacheEmailSince(identity.githubId, c.now() - C1_COOLDOWN_DAYS * DAY_MS))) {
+        // They already got the low-cache mail: send nothing and claim nothing.
+      } else if (await person.claimFreeNotice("free_80", c.now())) {
+        notices.push(freePlanWarning({ counted, limit: freeMeter.limit, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }));
+        if (tip !== null) notices.push(freeCacheTipText(tip));
+        const task = tip !== null
+          ? userEmail(c, gate.config, "free_tip", identity.githubId, String(weekStart(c.now())), { trial: freeTipEmailValues({ counted, limit: freeMeter.limit, cachedShare: tip, cachedTokenWeight: gate.config.cachedTokenWeight }), cooldownDays: 1 }).catch(() => "failed")
+          : userEmail(c, gate.config, "free_80", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }), cooldownDays: 1 }).catch(() => "failed");
+        if (c.background) c.background(task);
+        else await task;
+      }
     }
   }
   // ENG-687: old dl clients never call POST /v1/invite/shown, so the router puts the invite

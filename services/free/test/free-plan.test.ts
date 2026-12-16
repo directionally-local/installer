@@ -5,6 +5,7 @@ import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fix
 import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
+import { weekStart } from "../src/week.js";
 import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
 import { renderUserEmail } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
@@ -584,13 +585,18 @@ describe("the Free plan: switched on", () => {
     const service = await world(SMALL);
     await setConfig(service, { freePlan: "on" });
     const { token, key } = await freeAccount(service, { id: 8030, login: "small", email: "small@example.com" });
-    assert.equal((await chat(service, key)).status, 200);
+    const first = await chat(service, key);
+    assert.equal(first.status, 200);
+    // ENG-490/ENG-702: the notice carries the user's own week — 4.01K real tokens at 95% cached —
+    // and what is left, decided on the post-settlement count so the request that reaches the cap
+    // sends no 80% warning. No plan token figure: 95% is below the mix, so Starter's 62M is not
+    // what this week buys.
+    const limit = freePlanCountedLimit({ ...config, freePlanWeeklyRealTokens: 5000 });
+    const expected80 = freePlanWarning({ counted: 286, limit, realUsed: 4_010, cachedShare: 0.95, config: { ...config, freePlanWeeklyRealTokens: 5000 } });
+    assert.equal(await content(first).then((text) => text.split("\n")[0]), `[dl.new] ${expected80}`);
     await service.settle();
     const second = await chat(service, key);
     assert.equal(second.status, 200);
-    // ENG-490: the notice carries the user's own week — 8.02K real tokens at 95% cached — and what is
-    // left. No plan token figure: 95% is below the mix, so Starter's 62M is not what this week buys.
-    assert.equal(await content(second).then((text) => text.split("\n")[0]), `[dl.new] Free plan: 99% of this week used (8.02K real tokens, 95% cached), ~0 left until Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`);
     await service.settle();
     const third = await chat(service, key);
     assert.equal(third.status, 402);
@@ -608,7 +614,7 @@ describe("the Free plan: switched on", () => {
     assert.equal(at80.length, 1, JSON.stringify(emails.map((m) => m.subject)));
     // ENG-704: free_80 took the rolling week's one automatic slot, so free_100 is held back.
     assert.equal(at100.length, 0, JSON.stringify(emails.map((m) => m.subject)));
-    for (const mail of at80) assert.ok(mail.text.includes("you're at 80% of your free week: 8.02K real tokens, 95% cached.") && !mail.text.includes("starter is"), mail.text);
+    for (const mail of at80) assert.ok(mail.text.includes("you're at 80% of your free week: 4.01K real tokens, 95% cached.") && !mail.text.includes("starter is"), mail.text);
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.state, "used_up");
     assert.equal(usage.freePlan.line, `Week resets Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`);
@@ -679,15 +685,19 @@ describe("the Free plan: switched on", () => {
     // request crosses 80% of the 321-counted week.
     service.setLuminal(() => completion(luminalUsage(276, 10, 0)));
     const { key } = await freeAccount(service, { id: 8031, login: "cold", email: "cold@example.com" });
-    assert.equal((await chat(service, key)).status, 200);
-    await service.settle();
-    const second = await chat(service, key);
-    assert.equal(second.status, 200, await second.clone().text());
-    const lines = (await content(second)).split("\n");
+    const first = await chat(service, key);
+    assert.equal(first.status, 200);
+    const lines = (await content(first)).split("\n");
     assert.match(lines[0]!, /^\[dl\.new\] Free plan: \d+% of this week used/);
     const tipLine = lines.find((text) => text.startsWith("[dl.new] Tip:")) ?? "";
     assert.ok(tipLine.includes("this week 0% of what you sent was cached"), tipLine);
     assert.ok(tipLine.includes("Here's a visual guide and what we recommend: https://dl.new/caching"), tipLine);
+    await service.settle();
+    // The next request crosses the cap: no second warning, and no free_80 in place of the tip.
+    const second = await chat(service, key);
+    assert.equal(second.status, 200, await second.clone().text());
+    await service.settle();
+    assert.equal((await chat(service, key)).status, 402);
     await service.settle();
     const emails = emailsTo(service, "cold@example.com");
     const subjects = emails.map((m) => m.subject);
@@ -716,7 +726,8 @@ describe("the Free plan: switched on", () => {
     const accountId = parseAccountId(body.account.accountId)!;
     // The mid-week warning already went to this account: the same copy, so the 80% notice stays quiet.
     const db = (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } } }).state.db;
-    db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, 'c1_low_cache', ?, 'sent', 1, ?, ?, ?)").run(accountId, "week", Math.floor(NOW / 86_400_000), NOW - 86_400_000, NOW - 86_400_000);
+    // 8 days ago: inside the 28-day low-cache cooldown, outside ENG-704's rolling 7-day automatic cap.
+    db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, 'c1_low_cache', ?, 'sent', 1, ?, ?, ?)").run(accountId, "week", Math.floor((NOW - 8 * 86_400_000) / 86_400_000), NOW - 8 * 86_400_000, NOW - 8 * 86_400_000);
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
     const second = await chat(service, key);
@@ -730,6 +741,110 @@ describe("the Free plan: switched on", () => {
     const subjects = emails.map((m) => m.subject);
     assert.equal(emails.filter((m) => m.subject === "your tokens are going 15.6x faster than they should").length, 0, JSON.stringify(subjects));
     assert.equal(emails.filter((m) => m.subject === "your free week is 80% used").length, 0, JSON.stringify(subjects));
+  });
+
+  it("sends no 80% warning on a request that reaches the cap (ENG-702)", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    service.setLuminal(() => completion(luminalUsage(276, 10, 0)));
+    const { body, key } = await freeAccount(service, { id: 8033, login: "capwarn", email: "capwarn@example.com" });
+    const accountId = parseAccountId(body.account.accountId)!;
+    // The mid-week low-cache alarm already went out, so the first request's 80% notice is skipped
+    // and leaves the week's free:80 claim unclaimed (as in the ENG-676 test above).
+    const db = (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } } }).state.db;
+    // 8 days ago: inside the 28-day low-cache cooldown, outside ENG-704's rolling 7-day automatic cap.
+    db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, 'c1_low_cache', ?, 'sent', 1, ?, ?, ?)").run(accountId, "week", Math.floor((NOW - 8 * 86_400_000) / 86_400_000), NOW - 8 * 86_400_000, NOW - 8 * 86_400_000);
+    // First 286-counted request: 89% of the 321-counted week, warning skipped, claim still open.
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    // Second request is served (89% before it) and takes the week over its cap: it must send no
+    // 80% warning, even though free:80 is unclaimed and the pre-request count was in the band.
+    const second = await chat(service, key);
+    assert.equal(second.status, 200, await second.clone().text());
+    const lines = (await content(second)).split("\n");
+    assert.equal(lines.some((text) => text.startsWith("[dl.new] Free plan:")), false, lines.join("\n"));
+    await service.settle();
+    // The next request hits the cap: free_100 once, and no 80% email ever went out.
+    assert.equal((await chat(service, key)).status, 402);
+    await service.settle();
+    assert.equal((await chat(service, key)).status, 402);
+    await service.settle();
+    const emails = emailsTo(service, "capwarn@example.com");
+    const subjects = emails.map((m) => m.subject);
+    assert.equal(emails.filter((m) => m.subject === "your free plan tokens are used for this week").length, 1, JSON.stringify(subjects));
+    assert.equal(emails.filter((m) => m.subject === "your free week is 80% used" || m.subject.startsWith("your tokens are going")).length, 0, JSON.stringify(subjects));
+  });
+
+  it("refuses the Free plan's warning in a week whose cap email already went out (ENG-702)", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    const { key } = await freeAccount(service, { id: 8037, login: "cappedfirst", email: "cappedfirst@example.com" });
+    const person = service.account(8037);
+    // The cap claim also takes the week's warning slot, so a warning can never follow it.
+    assert.equal(await person.claimFreeNotice("free_100", NOW), true);
+    assert.equal(await person.claimFreeNotice("free_80", NOW), false);
+    assert.equal(await person.claimFreeNotice("free_100", NOW), false);
+    // Even with the warning slot free (a cap claimed before this fix), free_80 stays refused
+    // while the week's free:100 claim stands.
+    const db = (service.namespaces.ACCOUNT!.instances.get("gh:8037") as { state: { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } } }).state.db;
+    db.prepare("DELETE FROM plan_notices WHERE week_start = ? AND key = 'free:80'").run(weekStart(NOW));
+    assert.equal(await person.claimFreeNotice("free_80", NOW), false);
+    // A served request in the 80-100% band sends no warning email and shows no notice.
+    db.prepare("INSERT OR REPLACE INTO model_usage (week_start, model, counted, prompt, cached, output) VALUES (?, ?, ?, ?, ?, ?)").run(weekStart(NOW), MODEL, 250, 0, 0, 0);
+    service.setLuminal(() => completion(luminalUsage(500, 10, 476)));
+    const response = await chat(service, key);
+    assert.equal(response.status, 200, await response.clone().text());
+    const lines = (await content(response)).split("\n");
+    assert.equal(lines.some((text) => text.startsWith("[dl.new] Free plan:")), false, lines.join("\n"));
+    await service.settle();
+    const subjects = emailsTo(service, "cappedfirst@example.com").map((m) => m.subject);
+    assert.equal(subjects.filter((subject) => subject === "your free week is 80% used" || subject.startsWith("your tokens are going") || subject === "your free plan tokens are used for this week").length, 0, JSON.stringify(subjects));
+  });
+
+  it("claims the Free plan's 80% warning then still allows the cap in the same week (ENG-702)", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    await freeAccount(service, { id: 8038, login: "warnfirst", email: "warnfirst@example.com" });
+    const person = service.account(8038);
+    assert.equal(await person.claimFreeNotice("free_80", NOW), true);
+    assert.equal(await person.claimFreeNotice("free_80", NOW), false);
+    assert.equal(await person.claimFreeNotice("free_100", NOW), true);
+    assert.equal(await person.claimFreeNotice("free_100", NOW), false);
+  });
+
+  it("does not repeat a Free plan email on the next UTC day across the week reset (ENG-702)", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    // Sunday 29 Nov 23:00 UTC: the last hour of this UTC week. One request crosses 80%.
+    service.clock.now = Date.UTC(2026, 10, 29, 23);
+    const { key } = await freeAccount(service, { id: 8034, login: "sunday", email: "sunday@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const at80 = () => emailsTo(service, "sunday@example.com").filter((m) => m.subject === "your free week is 80% used");
+    assert.equal(at80().length, 1);
+    // Monday 30 Nov 00:30 UTC: the new week resets the meter, and the same request crosses 80%
+    // again. The same subject must not follow within a day of the Sunday one.
+    service.clock.now = Date.UTC(2026, 10, 30, 0, 30);
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    assert.equal(at80().length, 1, JSON.stringify(emailsTo(service, "sunday@example.com").map((m) => m.subject)));
+  });
+
+  it("never retries the Free plan's request-time emails (ENG-702)", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    const { body } = await freeAccount(service, { id: 8036, login: "noretry", email: "noretry@example.com" });
+    const accountId = parseAccountId(body.account.accountId)!;
+    const db = (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } } }).state.db;
+    const insert = (kind: string, period: string) =>
+      db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, ?, ?, 'failed', 1, ?, ?, NULL)").run(accountId, kind, period, Math.floor(NOW / 86_400_000), NOW);
+    insert("free_80", String(Date.UTC(2026, 10, 23)));
+    insert("free_tip", String(Date.UTC(2026, 10, 23)));
+    insert("free_100", String(Date.UTC(2026, 10, 23)));
+    insert("welcome", "");
+    const candidates = await service.directory().userEmailCandidates(NOW);
+    const kinds = candidates.retries.filter((row: { githubId: number }) => row.githubId === accountId).map((row: { kind: string }) => row.kind);
+    assert.deepEqual(kinds, ["welcome"]);
   });
 
   it("refuses new Free requests once Free accounts together reach the weekly dollar cap, and /web/plans says so", async () => {
@@ -841,9 +956,10 @@ describe("the Free plan: the old free tier's accounts at freeEndsAt", () => {
     const kimi = await chat(service, full, KIMI);
     assert.equal(kimi.status, 200, await kimi.clone().text());
     assert.match(kimi.headers.get("x-dl-notice") ?? "", /isn't on the Free plan\. Now using DeepSeek V4\.1 Flash\./);
+    assert.match(await content(kimi), /Free plan: \d+% of this week used \(.* real tokens, 95% cached\), ~[\d.]+(K|M|B)? left until Mon 00:00 UTC\./);
     const second = await chat(service, full);
     assert.equal(second.status, 200);
-    assert.match(second.headers.get("x-dl-notice") ?? "", /Free plan: \d+% of this week used \(.* real tokens, 95% cached\), ~[\d.]+(K|M|B)? left until Mon 00:00 UTC\./);
+    assert.doesNotMatch(second.headers.get("x-dl-notice") ?? "", /Free plan: \d+% of this week used/);
     const third = await chat(service, full);
     assert.equal(third.status, 402);
     const error = ((await third.json()) as any).error;

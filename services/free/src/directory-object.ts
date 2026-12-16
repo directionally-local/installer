@@ -3090,10 +3090,12 @@ export class DirectoryObject extends DurableObject {
     const retries = sql
       .exec<{ github_id: number; kind: UserEmailKind; period: string }>(
         // Broadcasts are retried only by the owner calling the endpoint again.
-        // The weekly ones (week_80, weekly_reset) only within their own week; plan_80 never (its numbers were the request's).
+        // The weekly ones (week_80, weekly_reset) only within their own week; plan_80 and the Free
+        // plan's request-time emails (free_80, free_tip, free_100) never: their numbers were that
+        // request's, and a retry would repeat the subject with stale or missing values (ENG-702).
         // tips_d0 retries inside its own window in the 10-minute tick (tipsCandidates), where its plan line is rebuilt.
         // nudge_30 too: its window is the 10-minute tick (nudgeCandidates), never the daily run.
-        "SELECT github_id, kind, period FROM user_emails WHERE status = 'failed' AND attempts < 2 AND kind NOT IN ('broadcast', 'plan_80', 'welcome_trial_card', 'welcome_trial_nocard', 'trial_card_80', 'trial_converted', 'tips_d0', 'nudge_30') AND (kind NOT IN ('week_80', 'weekly_reset') OR period = ?) ORDER BY claimed_at",
+        "SELECT github_id, kind, period FROM user_emails WHERE status = 'failed' AND attempts < 2 AND kind NOT IN ('broadcast', 'plan_80', 'free_80', 'free_tip', 'free_100', 'welcome_trial_card', 'welcome_trial_nocard', 'trial_card_80', 'trial_converted', 'tips_d0', 'nudge_30') AND (kind NOT IN ('week_80', 'weekly_reset') OR period = ?) ORDER BY claimed_at",
         week,
       )
       .toArray()
