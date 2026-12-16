@@ -18,8 +18,7 @@ import { adminCookie } from "./admin-web.js";
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const NOW = Date.UTC(2026, 10, 26, 9); // a Thursday
-const DAY = 86_400_000;
-const WEEK = 7 * DAY;
+const WEEK = 7 * 86_400_000;
 const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 // One request of luminalUsage(4000, 10, 3800) counts 200 x 1 + 3800 x 0.02 + 10 = 286. A 5,000
 // real-token week (95.5% caching applied) is 321 counted: the 2nd request crosses 80%, the 3rd is refused.
@@ -587,8 +586,6 @@ describe("the Free plan: switched on", () => {
     const { token, key } = await freeAccount(service, { id: 8030, login: "small", email: "small@example.com" });
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
-    // ENG-704: the welcome went today; the 80% email waits for a fresh UTC day.
-    service.clock.now = NOW + DAY;
     const second = await chat(service, key);
     assert.equal(second.status, 200);
     // ENG-490: the notice carries the user's own week — 8.02K real tokens at 95% cached — and what is
@@ -633,8 +630,6 @@ describe("the Free plan: switched on", () => {
     const { key } = await freeAccount(service, { id: 8033, login: "over", email: "over@example.com" });
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
-    // ENG-704: the welcome went today; free_100 waits for a fresh UTC day.
-    service.clock.now = NOW + DAY;
     assert.equal((await chat(service, key)).status, 402);
     await service.settle();
     const emails = emailsTo(service, "over@example.com");
@@ -686,8 +681,6 @@ describe("the Free plan: switched on", () => {
     const { key } = await freeAccount(service, { id: 8031, login: "cold", email: "cold@example.com" });
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
-    // ENG-704: the welcome went today; the 80% tip waits for a fresh UTC day.
-    service.clock.now = NOW + DAY;
     const second = await chat(service, key);
     assert.equal(second.status, 200, await second.clone().text());
     const lines = (await content(second)).split("\n");

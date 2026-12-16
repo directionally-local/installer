@@ -436,8 +436,6 @@ describe("paid plans: through the API", () => {
     const { service, token } = await world({ RESEND_API_KEY: "re_test" });
     await service.directory().setEmail(100, "alice@example.com", false, NOW);
     await subscribe(service, "starter");
-    // ENG-704: the welcome went on sign-up day; plan_80 is capped and waits for a day with no email yet.
-    (service.namespaces.DIRECTORY!.instances.get("directory")!.state as any).db.prepare("UPDATE user_emails SET day = day - 1, claimed_at = claimed_at - ? WHERE kind = 'welcome'").run(DAY);
     // 3,420,010 counted is 80% of the 4,273,333 budget: the 80% warning's threshold.
     service.setLuminal(() => completion(luminalUsage(3_420_000, 10)));
     const first = await chat(service, token, MODEL);

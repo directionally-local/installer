@@ -261,8 +261,6 @@ describe("trials: a card trial in use", () => {
   it("starts the plan when the trial is used up: trial_end=now with the launch coupon on the first real charge, the 80% notice and the emails", async () => {
     const { service, stripe } = await world(SMALL);
     const { token, key, subscriptionId } = await trialAccount(service, stripe, "plus");
-    // ENG-704: the trial welcome went on sign-up day; the 80% notice waits for the next UTC day.
-    service.clock.now += 86_400_000;
     assert.equal((await chat(service, key)).status, 200);
     const second = await chat(service, key);
     assert.equal(second.status, 200);

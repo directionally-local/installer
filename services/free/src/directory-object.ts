@@ -305,6 +305,17 @@ function recordEmailCapSkip(sql: Sql, day: number, kind: string): void {
 }
 
 /**
+ * ENG-704: whether this person already got a counted (non-exempt) email on UTC day `day`.
+ * Exempt kinds count for nothing, the same-day rule included: a warning may share a day with
+ * welcome_paid or a first-week welcome. Only counted emails (broadcasts and capped kinds) fill
+ * a day.
+ */
+function hasCountedEmailToday(sql: Sql, githubId: number, day: number, withinFirstWeek: boolean): boolean {
+  const rows = sql.exec<{ kind: string }>("SELECT kind FROM user_emails WHERE github_id = ? AND day = ? AND status IN ('pending', 'sent')", githubId, day).toArray();
+  return rows.some((row) => !isEmailExempt(row.kind, withinFirstWeek));
+}
+
+/**
  * ENG-704: the capped emails a person has in the rolling 7-day window and, for broadcasts, the
  * rolling 14-day window, by claimed_at. Exempt kinds and codes are not counted.
  * `excludeBroadcastId` leaves out one broadcast's own row so a retry of the same broadcast is
@@ -2668,7 +2679,7 @@ export class DirectoryObject extends DurableObject {
   /**
    * Reserves one email to a person, or undefined when it mustn't go: no such active person, no
    * email, stop pressed, an admin (unless `includeAdmins`), this kind and period already sent or
-   * being sent, one already sent or being sent today, or (with `retry` only) a failed attempt
+   * being sent, a counted (non-exempt) email already sent or being sent today, or (with `retry` only) a failed attempt
    * that may be tried once more. With `noFirstRequest` (experiment A1's nudge), also refuses when
    * the person has made a first request, re-read here so a request that lands between the
    * candidate query and the claim can't be nudged. With `cooldownDays` (experiment C1's
@@ -2703,14 +2714,13 @@ export class DirectoryObject extends DurableObject {
       if (input.cooldownDays !== undefined && sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND kind = ? AND day >= ? AND status IN ('pending', 'sent') LIMIT 1", input.githubId, input.kind, day - input.cooldownDays).toArray().length > 0) return undefined;
       // Welcome and "didn't start" wait while the person waits in the queue for free tokens.
       if ((WELCOME_KINDS.includes(input.kind) || input.kind === "didnt_start") && sql.exec("SELECT 1 FROM queue WHERE github_id = ? AND admitted_at IS NULL", input.githubId).toArray().length > 0) return undefined;
-      // ENG-704: exempt kinds (answers people wait for, and the first week's welcomes/tips) may
-      // share a day with anything and are not counted. Every other kind is capped: at most one
+      // ENG-704: exempt kinds (answers people wait for, and the first week's welcomes/tips) count
+      // for nothing, the same-day rule included. Every other kind is capped: at most one counted
       // email a UTC day, and at most one automatic capped email per rolling 7 days.
       const withinFirstWeek = person.admitted_at !== null && input.now - person.admitted_at <= 7 * DAY_MS;
       const exempt = isEmailExempt(input.kind, withinFirstWeek);
       if (!exempt && !input.allowWhenCapped) {
-        const today = sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND day = ? AND status IN ('pending', 'sent') LIMIT 1", input.githubId, day).toArray();
-        if (today.length > 0) {
+        if (hasCountedEmailToday(sql, input.githubId, day, withinFirstWeek)) {
           recordEmailCapSkip(sql, day, input.kind);
           return undefined;
         }
@@ -3256,7 +3266,7 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * Reserves broadcast `id` for one person, like `claimUserEmail`: re-checks that they are
-   * active, have an email, haven't pressed stop and had no email today, and that this broadcast
+   * active, have an email, haven't pressed stop and had no counted email today, and that this broadcast
    * hasn't gone to them (a failed one may be tried again, 3 attempts in all; a claim left
    * pending for an hour counts as failed). Atomic, so two calls can't both send it.
    */
@@ -3265,7 +3275,7 @@ export class DirectoryObject extends DurableObject {
     const day = Math.floor(input.now / DAY_MS);
     return this.ctx.storage.transactionSync((): BroadcastClaim | undefined => {
       const person = sql
-        .exec<{ email: string | null; email_stop: number; status: string; admitted_via: string }>("SELECT email, email_stop, status, admitted_via FROM people WHERE github_id = ?", input.githubId)
+        .exec<{ email: string | null; email_stop: number; status: string; admitted_via: string; admitted_at: number | null }>("SELECT email, email_stop, status, admitted_via, admitted_at FROM people WHERE github_id = ?", input.githubId)
         .toArray()[0];
       if (!person || person.status !== "active" || !person.email || person.email_stop === 1) return undefined;
       if (!input.includeAdmins && (person.admitted_via === "admin" || input.adminIds.includes(input.githubId))) return undefined;
@@ -3274,7 +3284,10 @@ export class DirectoryObject extends DurableObject {
         .toArray()[0];
       if (existing && (existing.status === "sent" || existing.attempts >= 3 || (existing.status === "pending" && existing.claimed_at > input.now - 3_600_000))) return undefined;
       if (input.skipIfSent && sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND kind = 'broadcast' AND period = ? AND status = 'sent' LIMIT 1", input.githubId, input.skipIfSent).toArray().length > 0) return undefined;
-      if (sql.exec("SELECT 1 FROM user_emails WHERE github_id = ? AND day = ? AND status IN ('pending', 'sent') LIMIT 1", input.githubId, day).toArray().length > 0) {
+      // ENG-704: exempt kinds count for nothing, the same-day rule included; a counted email
+      // today (another broadcast or a capped automatic one) holds this one for tomorrow.
+      const withinFirstWeek = person.admitted_at !== null && input.now - person.admitted_at <= 7 * DAY_MS;
+      if (hasCountedEmailToday(sql, input.githubId, day, withinFirstWeek)) {
         recordEmailCapSkip(sql, day, "broadcast");
         return undefined;
       }

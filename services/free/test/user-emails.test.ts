@@ -284,9 +284,11 @@ describe("emails to users: most of the week used", () => {
     const nora = { id: 500, login: "nora" };
     let token = (await s.signIn(nora)).access_token;
     assert.deepEqual(subjects(s), ["you're in"]);
+    // ENG-704: the welcome counts for nothing, the same-day rule included; a broadcast today holds week_80 for a day.
+    s.namespaces.DIRECTORY!.instances.get("directory")!.state.db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (500, 'broadcast', 'b0', 'sent', 1, ?, ?, ?)").run(Math.floor(NOW / DAY), NOW, NOW);
     assert.equal(await chat(s, token), 200); // 30%
     assert.equal(await chat(s, token), 200); // 60%
-    assert.equal(await chat(s, token), 200); // 90%: crossed, but the welcome went today
+    assert.equal(await chat(s, token), 200); // 90%: crossed, but a counted email (a broadcast) went today
     assert.equal(s.calls.resend.length, 1, "at most one email a day");
     s.clock.now = NOW + DAY;
     token = (await s.signIn(nora)).access_token;

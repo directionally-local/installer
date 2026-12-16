@@ -166,7 +166,7 @@ describe("ENG-704: per-person email frequency cap", () => {
     assert.ok(await broadcast(s, web, "b2", MON + 8 * DAY, { paid: false }), "free web account: weekly only");
   });
 
-  it("exempts the welcome and day-0 tips in the first 7 days, without counting them", async () => {
+  it("exempts the welcome and day-0 tips in the first 7 days, without counting them or blocking the day", async () => {
     const s = await service();
     await admit(s, 1004, "dana", MON - 2 * DAY);
     assert.ok(await claim(s, 1004, "welcome", "once", MON));
@@ -174,8 +174,8 @@ describe("ENG-704: per-person email frequency cap", () => {
     assert.ok(await claim(s, 1004, "tips_d0", "", MON + HOUR));
     await finish(s, 1004, "tips_d0", "", MON + HOUR);
     assert.deepEqual(await s.directory().emailCapFacts(1004, MON + HOUR), { plannedThisWeek: 0, automaticThisWeek: 0, plannedThisFortnight: 0 });
-    assert.ok(await claim(s, 1004, "free_80", "w1", TUE), "welcome and tips_d0 are not counted");
-    await finish(s, 1004, "free_80", "w1", TUE);
+    assert.ok(await claim(s, 1004, "free_80", "w1", MON + 2 * HOUR), "welcome and tips_d0 count for nothing, the same-day rule included");
+    await finish(s, 1004, "free_80", "w1", MON + 2 * HOUR);
     assert.equal(await claim(s, 1004, "week_80", "w2", WED), undefined, "one automatic email in the rolling week is the cap");
   });
 

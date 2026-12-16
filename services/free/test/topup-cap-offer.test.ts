@@ -25,8 +25,6 @@ const ip = () => `10.41.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", ...KEYS, ...BILLING, ...vars }, { userEmail: true });
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
-  // ENG-704: the welcome went on sign-up day; plan_cap is capped and waits for a day with no email yet.
-  (service.namespaces.DIRECTORY!.instances.get("directory")!.state as any).db.prepare("UPDATE user_emails SET day = day - 1, claimed_at = claimed_at - ? WHERE kind = 'welcome'").run(DAY);
   return { service, token };
 }
 
