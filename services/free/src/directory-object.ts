@@ -3990,9 +3990,10 @@ export class DirectoryObject extends DurableObject {
    * GET /admin/requests: rows of the raw request log, newest first, for one person, harness,
    * session or any combination of them, over an explicit window. Counts and routing only, no
    * content. A row's harness is NULL for Autopilot, so `harness: "autopilot"` selects those rows
-   * (the same mapping every report uses).
+   * (the same mapping every report uses). Keyset pagination on (at, id): pass the previous page's
+   * `nextCursor` as `cursor` to continue after its last row.
    */
-  async requestsLog(input: { githubId?: number; since: number; until: number; harness?: string; sessionKey?: string; limit: number }): Promise<RequestLogRow[]> {
+  async requestsLog(input: { githubId?: number; since: number; until: number; harness?: string; sessionKey?: string; limit: number; cursor?: { at: number; id: number } }): Promise<{ rows: RequestLogRow[]; nextCursor: string | null }> {
     const conditions: string[] = ["at >= ?", "at < ?"];
     const values: Array<number | string> = [input.since, input.until];
     if (input.githubId !== undefined) {
@@ -4010,29 +4011,39 @@ export class DirectoryObject extends DurableObject {
       conditions.push("session_key = ?");
       values.push(input.sessionKey);
     }
+    if (input.cursor !== undefined) {
+      conditions.push("(at < ? OR (at = ? AND id < ?))");
+      values.push(input.cursor.at, input.cursor.at, input.cursor.id);
+    }
     const rows = this.ctx.storage.sql
-      .exec<{ at: number; model: string; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null }>(
-        `SELECT at, model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key
+      .exec<{ id: number; at: number; model: string; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null }>(
+        `SELECT id, at, model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key
            FROM requests
           WHERE ${conditions.join(" AND ")}
           ORDER BY at DESC, id DESC
           LIMIT ?`,
         ...values,
-        input.limit,
+        input.limit + 1,
       )
       .toArray();
-    return rows.map((row) => ({
-      at: new Date(row.at).toISOString(),
-      model: row.model,
-      upstream: row.upstream,
-      promptTokens: row.prompt_tokens,
-      cachedTokens: row.cached_tokens,
-      completionTokens: row.completion_tokens,
-      failover: row.failover === 1,
-      status: row.status,
-      harness: row.harness,
-      sessionKey: row.session_key,
-    }));
+    const hasMore = rows.length > input.limit;
+    const page = hasMore ? rows.slice(0, input.limit) : rows;
+    const last = page[page.length - 1];
+    return {
+      rows: page.map((row) => ({
+        at: new Date(row.at).toISOString(),
+        model: row.model,
+        upstream: row.upstream,
+        promptTokens: row.prompt_tokens,
+        cachedTokens: row.cached_tokens,
+        completionTokens: row.completion_tokens,
+        failover: row.failover === 1,
+        status: row.status,
+        harness: row.harness,
+        sessionKey: row.session_key,
+      })),
+      nextCursor: hasMore && last !== undefined ? `${last.at}:${last.id}` : null,
+    };
   }
 
   /**
