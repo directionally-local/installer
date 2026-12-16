@@ -254,6 +254,11 @@ export interface PersonRow {
   first_touch: string | null;
   last_touch: string | null;
   last_touch_at: number | null;
+  /** ENG-697: how the person heard about dl (the optional sign-up question; "skipped" when passed) and its free text. */
+  heard_from: string | null;
+  heard_from_text: string | null;
+  /** When the heard-from answer was given (Unix ms). */
+  heard_from_at: number | null;
 }
 
 /**
@@ -1468,6 +1473,10 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["people", "email_norm", "TEXT"],
   // Set by the unsubscribe link in emails to users.
   ["people", "email_stop", "INTEGER NOT NULL DEFAULT 0"],
+  // ENG-697: the optional "How did you hear about dl?" answer at sign-up ("skipped" counts as an answer).
+  ["people", "heard_from", "TEXT"],
+  ["people", "heard_from_text", "TEXT"],
+  ["people", "heard_from_at", "INTEGER"],
   ["daily_activity", "credit_usd", "REAL NOT NULL DEFAULT 0"],
   // Requests sent with a server key (dl's server mode): the dl-only check leaves them out.
   ["requests", "via_key", "INTEGER NOT NULL DEFAULT 0"],
@@ -2661,6 +2670,18 @@ export class DirectoryObject extends DurableObject {
       now,
       githubId,
     );
+    return true;
+  }
+
+  /**
+   * ENG-697: stores how the person heard about dl once (the first answer wins, "skipped"
+   * included), with its free text and when. False when there is no such account.
+   */
+  async setHeardFrom(account: number, heardFrom: string, heardFromText: string | null, now: number): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec<{ heard_from: string | null }>("SELECT heard_from FROM people WHERE github_id = ?", account).toArray()[0];
+    if (!row) return false;
+    if (row.heard_from === null) sql.exec("UPDATE people SET heard_from = ?, heard_from_text = ?, heard_from_at = ? WHERE github_id = ?", heardFrom, heardFromText, now, account);
     return true;
   }
 
@@ -7652,6 +7673,10 @@ export class DirectoryObject extends DurableObject {
       admittedAt: new Date(person.admitted_at).toISOString(),
       admittedVia: person.admitted_via,
       contact: { address: person.email ?? null, updates: person.email_updates === null ? null : person.email_updates === 1, stopped: person.email_stop === 1 },
+      // ENG-697: the optional sign-up answer ("skipped" when passed), its free text and when.
+      heardFrom: person.heard_from ?? null,
+      heardFromText: person.heard_from_text ?? null,
+      heardFromAt: person.heard_from_at === null ? null : new Date(person.heard_from_at).toISOString(),
       referral,
       weekly,
       sessions: {
