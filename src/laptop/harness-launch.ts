@@ -5,7 +5,8 @@ import { spawnAgent, type TerminalProbe } from "./agent-stdio.js";
 import { agentSpawn, onPath } from "./executable.js";
 import { findAutopilot, type AutopilotCommand } from "./autopilot.js";
 import { freeTierAccessToken, type FreeTierToken } from "./free-tier-token.js";
-import { browserSignIn, dlKeyPlan, readDlKey, type DlKey } from "./dl-key.js";
+import { browserSignIn, dlKeyPlan, readDlKey, saveDlKey, type DlKey } from "./dl-key.js";
+import { requestTryKey, TRY_KEY_LINE, tryKeyOver } from "./try-key.js";
 import { palette } from "../ui.js";
 import { dlVersion } from "../versions.js";
 import { oneLine } from "./printable.js";
@@ -126,6 +127,10 @@ export interface LaunchDeps {
    * prints nothing and never blocks the launch.
    */
   weekStatus?: (key: DlKey) => Promise<string | undefined>;
+  /** Asks the service for an unclaimed try key on a first run; try-key.ts requestTryKey unless replaced. */
+  requestTryKey?: () => Promise<DlKey | undefined>;
+  /** Whether an unclaimed try key is over (expired or spent); try-key.ts tryKeyOver unless replaced. Never throws. */
+  tryKeyOver?: (key: DlKey) => Promise<boolean>;
 }
 
 /** How long dl waits, once the agent has exited, for the rest of its piped stdout (a process it left behind may hold it). */
@@ -237,16 +242,35 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   const getToken = deps.token ?? (() => freeTierAccessToken({ env }));
   let dlKey = await readKey();
   let token: FreeTierToken | undefined;
+  // A saved try key that has run out (expired or spent): claim it through the normal sign-in.
+  if (dlKey?.unclaimed === true && (await (deps.tryKeyOver ?? tryKeyOver)(dlKey).catch(() => false))) {
+    io.out(`  Your free try tokens have run out. Signing in keeps your usage and adds your Free plan's 10M tokens a week.\n`);
+    if (!(await (deps.signIn ?? (() => browserSignIn(io, { env, intro: false }).then(Boolean)))())) {
+      io.err(`  Not signed in, so ${command} can't start. Run ${command} again to retry.\n`);
+      return 1;
+    }
+    dlKey = await readKey();
+    if (!dlKey) token = await getToken();
+  }
   if (!dlKey) {
-    token = await getToken();
+    if (!token) token = await getToken();
     if (!token.ok && token.reason === "signed_out") {
-      io.out(`  ${command} uses your dl sign-in. Signing in first.\n`);
-      if (!(await (deps.signIn ?? (() => browserSignIn(io, { env, intro: false }).then(Boolean)))())) {
-        io.err(`  Not signed in, so ${command} can't start. Run ${command} again to retry.\n`);
-        return 1;
+      // First run: try an unclaimed try key (no browser sign-in); a refusal falls back to sign-in.
+      // A test that replaces `token` tests the older path alone, so it never asks for a try key.
+      const tried = deps.token ? undefined : await (deps.requestTryKey ?? (() => requestTryKey({ env })))().catch(() => undefined);
+      if (tried) {
+        await saveDlKey(tried, env);
+        io.err(`  ${TRY_KEY_LINE}\n`);
+        dlKey = tried;
+      } else {
+        io.out(`  ${command} uses your dl sign-in. Signing in first.\n`);
+        if (!(await (deps.signIn ?? (() => browserSignIn(io, { env, intro: false }).then(Boolean)))())) {
+          io.err(`  Not signed in, so ${command} can't start. Run ${command} again to retry.\n`);
+          return 1;
+        }
+        dlKey = await readKey();
+        if (!dlKey) token = await getToken();
       }
-      dlKey = await readKey();
-      if (!dlKey) token = await getToken();
     }
     if (!dlKey && token && !token.ok) {
       io.err(`  ${token.reason === "signed_out" ? `Not signed in. Run ${command} again to sign in.` : token.message}\n`);
@@ -259,7 +283,7 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   // only the agent's answer. Read now, alongside the agent's own setup (prepare), so it costs the
   // launch nothing; printed below once prepare has succeeded, before the agent starts. Silent on
   // failure, and never waited on past its own timeout.
-  const weekLine = deps.weekStatus && dlKey ? deps.weekStatus(dlKey).catch(() => undefined) : undefined;
+  const weekLine = deps.weekStatus && dlKey && !dlKey.unclaimed ? deps.weekStatus(dlKey).catch(() => undefined) : undefined;
 
   // dl's own key names its plan in every picker, read fresh from /v1/me so an upgrade is followed;
   // the saved plan is the fallback, and an older Autopilot free tier sign-in is Free. Asked for only
@@ -402,6 +426,18 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
     offerInvite({ origin, key, io, env, args, terminal: atTerminal, exitCode: outcome.code, ...(deps.fetch ? { fetch: deps.fetch } : {}) }),
     revokeAll(),
   ]));
+  // A try key that ran out during the session: offer the claim at a terminal, never in a pipe.
+  if (dlKey?.unclaimed === true && atTerminal && (await (deps.tryKeyOver ?? tryKeyOver)(dlKey).catch(() => false))) {
+    try {
+      const c = palette(!env.NO_COLOR && env.TERM !== "dumb");
+      io.out(`\n  ${c.dim("Your free try tokens have run out. Signing in keeps your usage and adds your Free plan's 10M tokens a week.")}\n`);
+      if (await (deps.signIn ?? (() => browserSignIn(io, { env, intro: false }).then(Boolean)))()) {
+        io.out(`\n  ${c.green("✓")} Signed in. Run ${command} again to keep going.\n`);
+      }
+    } catch {
+      // A failed claim never changes the agent's exit code.
+    }
+  }
   return outcome.code;
 }
 

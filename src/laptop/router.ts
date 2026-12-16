@@ -207,6 +207,8 @@ export interface RouterDeps {
    * whether to ask. Esc or Ctrl-C at its question ends dl (130); any other error is ignored.
    */
   claudeCodeLimitNote?: (claudeCodeInstalled: boolean) => Promise<unknown>;
+  /** Whether an unclaimed try key is over (expired or spent); try-key.ts tryKeyOver unless replaced. Never throws. */
+  tryKeyOver?: (key: DlKey) => Promise<boolean>;
 }
 
 /** `dl -c`: what continuing means for each CLI (its own latest session in this folder). */
@@ -220,16 +222,18 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
   const before = await readAgentHistory(deps.historyPath);
   const key = await deps.signIn();
   if (!key) return 1;
+  const isTryKey = key.unclaimed === true;
   // Experiment R1 (ENG-478): one line for treatment accounts, before anything else. Silent on
   // failure, and never waited on past its own timeout.
-  if (deps.weekStatus) {
+  if (deps.weekStatus && !isTryKey) {
     const line = await deps.weekStatus(key).catch(() => undefined);
     if (line) io.out(`  ${c.dim(line)}\n`);
   }
   // The first run here proves the setup before any agent opens (ENG-166): the key, a model, one
   // token and a temp file. A failure names the step and its fix and stops dl; a pass is marked, so
-  // later runs go straight to the picker.
-  if (!options.continue && !options.skipCheck && !before.selfTestDone && deps.selfTest) {
+  // later runs go straight to the picker. A try key skips it: the server already issued the key,
+  // and the check runs once after a claim.
+  if (!isTryKey && !options.continue && !options.skipCheck && !before.selfTestDone && deps.selfTest) {
     const check = await deps.selfTest(key);
     if (!check.ok) return 1;
     await markSelfTestDone(deps.historyPath, deps.now).catch(() => undefined);
@@ -240,7 +244,7 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
     readAgentHistory(deps.historyPath),
   ]);
   // Once, before the picker: whether Claude Code should say how to keep going on dl at its limit.
-  if (deps.claudeCodeLimitNote) {
+  if (deps.claudeCodeLimitNote && !isTryKey) {
     try {
       await deps.claudeCodeLimitNote(found.some((one) => one.id === "claude-code"));
     } catch (error) {
@@ -258,14 +262,28 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
     }
   };
 
-  // Back at the shell after an agent run: the first tokens served, once per install.
+  // Back at the shell after an agent run: the first tokens served, once per install; and for a
+  // try key that has run out (expired or spent), the claim through the normal sign-in.
   const afterRun = async (code: number): Promise<number> => {
-    if (code !== 0 || history.firstTokensShown || !deps.firstTokens) return code;
-    const result = await deps.firstTokens(key).catch(() => ({ done: false } as { text?: string; done: boolean }));
-    // Marked only once the line is printed: a `done` without a line isn't "shown".
-    if (!result.text) return code;
-    io.out(`\n  ${c.green("✓")} ${result.text}\n\n`);
-    await markFirstTokensShown(deps.historyPath, deps.now).catch(() => undefined);
+    if (!isTryKey && code === 0 && !history.firstTokensShown && deps.firstTokens) {
+      const result = await deps.firstTokens(key).catch(() => ({ done: false } as { text?: string; done: boolean }));
+      // Marked only once the line is printed: a `done` without a line isn't "shown".
+      if (result.text) {
+        io.out(`\n  ${c.green("✓")} ${result.text}\n\n`);
+        await markFirstTokensShown(deps.historyPath, deps.now).catch(() => undefined);
+      }
+    }
+    if (isTryKey && deps.tryKeyOver) {
+      try {
+        if (await deps.tryKeyOver(key)) {
+          io.out(`\n  ${c.dim("Your free try tokens have run out. Signing in keeps your usage and gives you your Free plan's 10M tokens a week.")}\n`);
+          const signed = await deps.signIn();
+          if (signed && signed.unclaimed !== true) io.out(`\n  ${c.green("✓")} Signed in. Run dl again to keep going.\n`);
+        }
+      } catch {
+        // A failed claim never changes the agent's exit code.
+      }
+    }
     return code;
   };
 

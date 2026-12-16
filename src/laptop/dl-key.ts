@@ -6,6 +6,7 @@ import { FREE_TIER_DEFAULT_URL } from "./free-tier.js";
 import { imageProtocol, introBlock, mascotPng, rockFrame, WAITING_TEXT, welcomeHandle, welcomeText, type ImageProtocol } from "./onboarding.js";
 import { isHeadless, openBrowser } from "./open-browser.js";
 import { oneLine } from "./printable.js";
+import { CLAIM_KEY_FIELD, requestTryKey, TRY_KEY_LINE, tryKeyOver } from "./try-key.js";
 
 /**
  * dl's own sign-in: a dl key (dl_sk_…) for the person's dl.new account, on whatever plan they
@@ -34,6 +35,10 @@ export interface DlKey {
   accountId?: string;
   /** The account's plan when it signed in ("starter", "pro", …); null is Free. */
   plan?: string | null;
+  /** True for an unclaimed try key (no account yet); absent on an account key. */
+  unclaimed?: boolean;
+  /** When an unclaimed try key stops working (ISO time); absent on an account key. */
+  expiresAt?: string;
   /** The API's origin, https://api.dl.new (no /v1). */
   baseUrl: string;
   /** https://api.dl.new/anthropic */
@@ -84,6 +89,8 @@ export async function readDlKey(env: Env = process.env, path: string = dlKeyPath
       ...(typeof value.keyId === "string" ? { keyId: value.keyId } : {}),
       ...(typeof value.accountId === "string" ? { accountId: value.accountId } : {}),
       plan: typeof value.plan === "string" ? value.plan : null,
+      ...(value.unclaimed === true ? { unclaimed: true } : {}),
+      ...(typeof value.expiresAt === "string" ? { expiresAt: value.expiresAt } : {}),
       baseUrl,
       anthropicBaseUrl: typeof value.anthropicBaseUrl === "string" && value.anthropicBaseUrl.startsWith("http") ? value.anthropicBaseUrl : `${baseUrl}/anthropic`,
       savedAt: typeof value.savedAt === "string" ? value.savedAt : "",
@@ -185,6 +192,10 @@ export interface SignInDeps {
   image?: { protocol: ImageProtocol; png: Buffer } | null;
   /** Animate the wait for the browser (a terminal); on with colour unless replaced. */
   spin?: boolean;
+  /** Asks the service for an unclaimed try key on a first run; requestTryKey unless replaced. */
+  requestTryKey?: () => Promise<DlKey | undefined>;
+  /** A saved try key to attach to the account on this sign-in, sent as tryKey (dlKeyOrSignIn passes it). */
+  claimKey?: string;
 }
 
 /** The mascot to draw beside the intro, when this terminal draws inline images. */
@@ -225,9 +236,15 @@ export async function browserSignIn(io: SignInIO, deps: SignInDeps = {}): Promis
   const service = dlSignInOrigin(env);
 
   if (deps.intro !== false) io.out(introBlock(c.bold(DL_PITCH), (deps.image === undefined ? detectImage(env) : deps.image) ?? undefined));
+  // A saved unclaimed try key is attached to the account on this sign-in, so its usage carries over.
+  let claimKey = deps.claimKey;
+  if (!claimKey) {
+    const saved = await readDlKey(env, deps.path ?? dlKeyPath(env));
+    if (saved?.unclaimed === true) claimKey = saved.key;
+  }
   let started: { status: number; body: Record<string, any> | undefined };
   try {
-    started = await post(call, `${service}/v1/cli-login/start`, { tool: "dl", deviceName: deps.deviceName ?? deviceName() });
+    started = await post(call, `${service}/v1/cli-login/start`, { tool: "dl", deviceName: deps.deviceName ?? deviceName(), ...(claimKey ? { [CLAIM_KEY_FIELD]: claimKey } : {}) });
   } catch (error) {
     io.err(`\n  ${c.red("✗")} Couldn't reach dl.new to sign in (${error instanceof Error ? error.message : String(error)}). Check your connection and run dl again.\n`);
     return undefined;
@@ -331,11 +348,26 @@ export async function browserSignIn(io: SignInIO, deps: SignInDeps = {}): Promis
  * doesn't sign anyone out); else (in a terminal) a browser sign-in now.
  */
 export async function dlKeyOrSignIn(io: SignInIO, deps: SignInDeps & { interactive?: boolean; read?: () => Promise<DlKey | undefined>; migrate?: () => Promise<DlKey | undefined> } = {}): Promise<DlKey | undefined> {
-  const saved = await (deps.read ?? (() => readDlKey(deps.env ?? process.env, deps.path)))();
-  if (saved) return saved;
+  const env = deps.env ?? process.env;
+  const saved = await (deps.read ?? (() => readDlKey(env, deps.path)))();
+  if (saved) {
+    // An expired or spent try key is claimed through the normal browser sign-in; no new try key.
+    if (saved.unclaimed === true && (await tryKeyOver(saved, { fetch: deps.fetch, now: deps.now }))) {
+      if (deps.interactive === false) return undefined;
+      return browserSignIn(io, { ...deps, claimKey: saved.key });
+    }
+    return saved;
+  }
   const migrated = await deps.migrate?.().catch(() => undefined);
   if (migrated) return migrated;
   if (deps.interactive === false) return undefined;
+  // First run: try an unclaimed try key (no browser sign-in); a refusal falls back to sign-in.
+  const tried = await (deps.requestTryKey ?? (() => requestTryKey({ env, fetch: deps.fetch, now: deps.now })))().catch(() => undefined);
+  if (tried) {
+    await saveDlKey(tried, env, deps.path);
+    io.out(`  ${TRY_KEY_LINE}\n`);
+    return tried;
+  }
   return browserSignIn(io, deps);
 }
 
