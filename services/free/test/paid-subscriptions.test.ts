@@ -149,4 +149,28 @@ describe("GET /admin/paid/subscriptions", () => {
     assert.equal(after.totals.mrrListUsd, 7);
     assert.equal(after.totals.nextMonthUsd, 7);
   });
+
+  it("does not 502 when the Stripe key cannot read coupons; the discount shows as null (ENG-638)", async () => {
+    const { service, stripe } = await world();
+    service.clock.now = INSIDE;
+    const plus = await claimed(service, stripe, "plus", "plus@example.com");
+    // The key lost coupon_read: GET /v1/coupons/<id> is forbidden. The invoice has no discount
+    // breakdown either, so the row's discount is unknown (null), never a guessed number.
+    stripe.invoices.get(plus.subscription.latest_invoice!)!.total_discount_amounts = [];
+    service.setStripe((path, form, method) =>
+      path.startsWith("/v1/coupons/")
+        ? Response.json({ error: { type: "invalid_request_error", code: "StripePermissionError", message: "Permission denied. The provided key does not have the required permissions for this endpoint. Enabling Coupons Read ('coupon_read')" } }, { status: 403 })
+        : stripe.handle(path, form, method),
+    );
+    const response = await service.request("GET", "/admin/paid/subscriptions", { headers: { cookie: await adminCookie(service) } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as any;
+    assert.equal(body.subscriptions.length, 1);
+    assert.equal(body.subscriptions[0].accountId, plus.subscription.metadata.account_id);
+    assert.equal(body.subscriptions[0].listPriceUsd, 20);
+    assert.equal(body.subscriptions[0].discountPercent, null);
+    assert.equal(body.subscriptions[0].nextAmountUsd, 20);
+    assert.equal(body.totals.mrrListUsd, 20);
+    assert.equal(body.totals.collectedThisMonthUsd, 10);
+  });
 });
