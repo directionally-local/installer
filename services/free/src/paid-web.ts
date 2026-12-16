@@ -65,7 +65,7 @@ import { capacityFull, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
-import { inviteeFreeMonth, inviterSkip } from "./referral-months.js";
+import { inviteeFreeMonth, inviterSkip, referralVisit } from "./referral-months.js";
 import type { FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { cancelPlanLine } from "./user-emails.js";
@@ -311,7 +311,9 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   // Standard plans only. The Fast plans are never discounted: their route costs about 10% of the
   // price at full use, so 50% off loses money (Sina, 6 Dec). Lite is excluded too (ENG-454): $3 is
   // already the low price the offer exists to beat.
-  let coupon = isFastPlan(plan) || isLitePlan(plan) ? undefined : activePromoCoupon(config, c.now());
+  // ENG-695: a referral visit already gets a free month, so the launch offer doesn't stack on it.
+  const referral = referralVisit(firstTouch ?? campaign);
+  let coupon = isFastPlan(plan) || isLitePlan(plan) || referral ? undefined : activePromoCoupon(config, c.now());
   // A card trial (trials.ts) while its budget has room: $0 now, and the offer's coupon goes on the
   // Checkout too (shown there, kept for the first paid invoice) and is recorded as promo_eligible
   // so trial end re-applies it if it's gone.
@@ -626,6 +628,9 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
       await person.noteFirstPayment({ invoiceId, at: checkout.paidAt });
       // Recorded for the revenue numbers; the owner was emailed at Checkout (owner-payment-alerts.ts).
       await dir.recordPayment({ id: invoiceId, githubId: accountNumber, kind: "pro", amountCents: checkout.amountCents, at: checkout.paidAt, product: PLANS[checkout.plan].name });
+      // ENG-695: a signed-out Checkout whose invoice.paid arrived before the claim was credited
+      // nowhere then; the ledger makes this a no-op when the webhook got there first.
+      await referralFreeMonth(c, invoiceId, accountNumber, checkout.plan, checkout.amountCents);
     }
   }
   // Stripe's customer gets the verified email; the subscription and customer carry the account id.
@@ -2586,17 +2591,17 @@ async function sendCancelEmail(c: Ctx, owner: number, subscription: Record<strin
  * reads as active. Never throws and never blocks the last step of the handler that records the
  * payment: a Stripe failure here is logged (counts and ids only) and the invoice stands unspent.
  */
-async function referralFreeMonth(c: Ctx, invoice: Record<string, any>, owner: number, tier: PlanId | undefined, amount: number): Promise<boolean> {
+async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: number, tier: PlanId | undefined, amount: number): Promise<boolean> {
   try {
     const { config } = await runtime(c);
     const key = c.config.stripe.secretKey;
     if (key === undefined) return false;
     const dir = directory(c);
-    const invoiceId = typeof invoice.id === "string" ? invoice.id : undefined;
-    // The subscription's first invoice (billing_reason subscription_create), and no earlier paid
-    // payment under another id. The Checkout's claim records this invoice as a payment before the
-    // webhook writes the rest, so the current one is left out.
-    const earlierPayment = invoice.billing_reason !== "subscription_create" || (await dir.paidPlanPayments(owner, [invoiceId ?? "", (await account(c, owner).billing()).firstInvoiceId ?? ""])) > 0;
+    // The first paid plan invoice only: no earlier paid payment under another id. The Checkout's
+    // claim records this invoice as a payment before the webhook writes the rest, and the claim
+    // and the webhook can each call this for the same invoice, so the current one is left out.
+    // A card trial's $0 start is not a payment (its first real charge still counts).
+    const earlierPayment = (await dir.paidPlanPayments(owner, [invoiceId ?? "", (await account(c, owner).billing()).firstInvoiceId ?? ""])) > 0;
     const decision = inviteeFreeMonth({ amountCents: amount, invoiceId, tier, earlierPayment }, config.referralMonthsMax);
     if (!decision.credit) return false;
     // The inviter must still count as an `ok` referral (not later turned same_network), as for ENG-99.
@@ -2783,7 +2788,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         ...(billed ? { product: PLANS[billed].name } : {}),
       });
       if (applied) await dir.mirrorSubscription({ githubId: owner, state: "active", periodEnd: end, eventAt: event.created });
-      const freeMonthly = await referralFreeMonth(c, object, owner, tier, amount);
+      const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount);
       return applied ? (freeMonthly ? "plan_active_referral_month" : "plan_active") : "stale";
     }
     case "customer.subscription.trial_will_end":
