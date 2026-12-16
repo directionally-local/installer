@@ -614,7 +614,7 @@ describe("the Free plan: switched on", () => {
     assert.equal(at80.length, 1, JSON.stringify(emails.map((m) => m.subject)));
     // ENG-704: free_80 took the rolling week's one automatic slot, so free_100 is held back.
     assert.equal(at100.length, 0, JSON.stringify(emails.map((m) => m.subject)));
-    for (const mail of at80) assert.ok(mail.text.includes("you're at 80% of your free week: 8.02K real tokens, 95% cached.") && !mail.text.includes("starter is"), mail.text);
+    for (const mail of at80) assert.ok(mail.text.includes("you're at 80% of your free week: 4.01K real tokens, 95% cached.") && !mail.text.includes("starter is"), mail.text);
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.state, "used_up");
     assert.equal(usage.freePlan.line, `Week resets Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`);
@@ -726,7 +726,8 @@ describe("the Free plan: switched on", () => {
     const accountId = parseAccountId(body.account.accountId)!;
     // The mid-week warning already went to this account: the same copy, so the 80% notice stays quiet.
     const db = (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } } }).state.db;
-    db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, 'c1_low_cache', ?, 'sent', 1, ?, ?, ?)").run(accountId, "week", Math.floor(NOW / 86_400_000), NOW - 86_400_000, NOW - 86_400_000);
+    // 8 days ago: inside the 28-day low-cache cooldown, outside ENG-704's rolling 7-day automatic cap.
+    db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, 'c1_low_cache', ?, 'sent', 1, ?, ?, ?)").run(accountId, "week", Math.floor((NOW - 8 * 86_400_000) / 86_400_000), NOW - 8 * 86_400_000, NOW - 8 * 86_400_000);
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
     const second = await chat(service, key);
@@ -751,7 +752,8 @@ describe("the Free plan: switched on", () => {
     // The mid-week low-cache alarm already went out, so the first request's 80% notice is skipped
     // and leaves the week's free:80 claim unclaimed (as in the ENG-676 test above).
     const db = (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } } }).state.db;
-    db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, 'c1_low_cache', ?, 'sent', 1, ?, ?, ?)").run(accountId, "week", Math.floor(NOW / 86_400_000), NOW - 86_400_000, NOW - 86_400_000);
+    // 8 days ago: inside the 28-day low-cache cooldown, outside ENG-704's rolling 7-day automatic cap.
+    db.prepare("INSERT INTO user_emails (github_id, kind, period, status, attempts, day, claimed_at, sent_at) VALUES (?, 'c1_low_cache', ?, 'sent', 1, ?, ?, ?)").run(accountId, "week", Math.floor((NOW - 8 * 86_400_000) / 86_400_000), NOW - 8 * 86_400_000, NOW - 8 * 86_400_000);
     // First 286-counted request: 89% of the 321-counted week, warning skipped, claim still open.
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
