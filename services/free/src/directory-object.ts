@@ -378,6 +378,8 @@ export interface RequestRecord {
   isAdmin: boolean;
   at: number;
   model: string;
+  /** The client's asked model (body.model) when it differs from the one that served (`model`), e.g. a Kimi ask served by DeepSeek. */
+  askedModel?: string;
   promptTokens: number;
   completionTokens: number;
   cachedTokens: number;
@@ -734,6 +736,7 @@ export type CacheShare = {
 export interface RequestLogRow {
   at: string;
   model: string;
+  askedModel: string | null;
   upstream: string;
   promptTokens: number;
   cachedTokens: number;
@@ -1431,6 +1434,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["requests", "upstream_status", "INTEGER"],
   // A backup provider or a fallback model served the request (plan fallback, provider failover).
   ["requests", "failover", "INTEGER NOT NULL DEFAULT 0"],
+  // The model the client asked for (ENG-509), so asked-vs-served is provable; NULL for older rows.
+  ["requests", "asked_model", "TEXT"],
   // Whether the request succeeded, for the upstream p99 over successes only (ENG-351). Rows from
   // before this column existed default to 0 and are left out of that p99.
   ["upstream_timings", "ok", "INTEGER NOT NULL DEFAULT 0"],
@@ -4389,8 +4394,8 @@ export class DirectoryObject extends DurableObject {
       values.push(input.cursor.at, input.cursor.at, input.cursor.id);
     }
     const rows = this.ctx.storage.sql
-      .exec<{ id: number; at: number; model: string; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null; upstream_id: string | null; upstream_status: number | null }>(
-        `SELECT id, at, model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key, upstream_id, upstream_status
+      .exec<{ id: number; at: number; model: string; asked_model: string | null; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null; upstream_id: string | null; upstream_status: number | null }>(
+        `SELECT id, at, model, asked_model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key, upstream_id, upstream_status
            FROM requests
           WHERE ${conditions.join(" AND ")}
           ORDER BY at DESC, id DESC
@@ -4406,6 +4411,7 @@ export class DirectoryObject extends DurableObject {
       rows: page.map((row) => ({
         at: new Date(row.at).toISOString(),
         model: row.model,
+        askedModel: row.asked_model,
         upstream: row.upstream,
         promptTokens: row.prompt_tokens,
         cachedTokens: row.cached_tokens,
@@ -5054,8 +5060,8 @@ export class DirectoryObject extends DurableObject {
       if (record.trustSession && !record.isAdmin && record.status !== "upstream_error") noteTrustSession(this.ctx.storage.sql, record.githubId, record.trustSession, record.at);
       this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
-                               upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                               upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         record.githubId,
         record.isAdmin ? 1 : 0,
         record.at,
@@ -5080,6 +5086,7 @@ export class DirectoryObject extends DurableObject {
         record.failover ? 1 : 0,
         record.upstreamId ?? null,
         record.upstreamStatus ?? null,
+        record.askedModel ?? null,
       );
       // ENG-514: one row per provider attempt, in the same transaction as its request record.
       if (record.providerAttempt) recordProviderAttempt(this.ctx.storage.sql, record.providerAttempt);
