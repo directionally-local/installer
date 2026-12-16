@@ -143,6 +143,17 @@ describe("the Autopilot key dl hands the Autopilot it launches", () => {
     assert.equal(service.calls.length, 0, "an Autopilot that can't read the key: nothing minted");
   });
 
+  it("an unclaimed try key is used directly: no Autopilot key is minted", async () => {
+    const service = fakeService();
+    const TRY: DlKey = { key: "dl_try_abc_0123456789ab_secretsecretsecretsecretsecretsecret0", plan: "try", unclaimed: true, expiresAt: "2026-12-17T00:00:00.000Z", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" };
+    const env: Record<string, string | undefined> = {};
+    await withAutopilotKey(TRY, AUTOPILOT_KEY_MIN_VERSION, env, async () => {
+      assert.equal(env.AUTOPILOT_DL_FREE_TOKEN, TRY.key);
+      assert.equal(env[AUTOPILOT_KEY_FILE_ENV], undefined);
+    }, { fetch: service.fetch });
+    assert.equal(service.calls.length, 0, "a try key never mints an Autopilot key");
+  });
+
   it("runs Autopilot with the Autopilot key, and revokes it after, even when Autopilot fails", async () => {
     const service = fakeService();
     const time = clock();

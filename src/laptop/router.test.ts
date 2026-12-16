@@ -33,7 +33,7 @@ class Recording implements Prompter {
   }
 }
 
-async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; key?: DlKey; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"]; claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"]; selfTest?: RouterDeps["selfTest"]; weekStatus?: RouterDeps["weekStatus"] } = {}) {
+async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; key?: DlKey; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"]; claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"]; selfTest?: RouterDeps["selfTest"]; weekStatus?: RouterDeps["weekStatus"]; autopilotCode?: number; signIn?: RouterDeps["signIn"]; tryKeyOver?: RouterDeps["tryKeyOver"] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "dl-router-"));
   let out = "";
   let err = "";
@@ -46,11 +46,11 @@ async function world(found: DetectedAgent[], answers: Record<string, string>, op
   const deps: RouterDeps = {
     io: { out: (text) => { out += text; }, err: (text) => { err += text; } },
     prompter,
-    signIn: async () => options.signedIn === false ? undefined : options.key ?? KEY,
+    signIn: options.signIn ?? (async () => options.signedIn === false ? undefined : options.key ?? KEY),
     detect: async () => found,
     autopilotInstalled: async () => false,
     launch: async (command, args) => (launched.push([command, args]), options.launchCode ?? 0),
-    autopilot: async (_key, run) => (autopilot.push(run), 0),
+    autopilot: async (_key, run) => (autopilot.push(run), options.autopilotCode ?? 0),
     report: async (request) => void reports.push(request),
     pick: options.pick ?? ((pick, key) => void picks.push({ ...pick, key: key.key })),
     dlVersion: "0.48.0",
@@ -60,6 +60,7 @@ async function world(found: DetectedAgent[], answers: Record<string, string>, op
     ...(options.claudeCodeLimitNote ? { claudeCodeLimitNote: options.claudeCodeLimitNote } : {}),
     ...(options.selfTest ? { selfTest: options.selfTest } : {}),
     ...(options.weekStatus ? { weekStatus: options.weekStatus } : {}),
+    ...(options.tryKeyOver ? { tryKeyOver: options.tryKeyOver } : {}),
   };
   return { deps, prompter, launched, autopilot, reports, picks, text: () => out + err, out: () => out, err: () => err, path: deps.historyPath! };
 }
@@ -538,5 +539,29 @@ describe("bare dl: an unclaimed try key", () => {
     const text = w.text();
     assert.ok(text.includes(DEEPSEEK_MODEL), "DeepSeek is listed");
     for (const id of [KIMI_MODEL, HY4_MODEL, GLM_MODEL]) assert.ok(!text.includes(id), id);
+  });
+
+  it("Autopilot on a spent try key signs in once after the failed run to claim it", async () => {
+    let signs = 0;
+    const w = await world([CLAUDE], { [FIRST_QUESTION]: "" }, {
+      autopilotCode: 1,
+      signIn: async () => (++signs === 1 ? TRY : KEY),
+      tryKeyOver: async () => true,
+    });
+    assert.equal(await routerHome(w.deps), 1);
+    assert.equal(signs, 2, "the start, then one claim");
+    assert.match(w.out(), /Your free try tokens have run out\. Signing in keeps your usage/);
+    assert.match(w.out(), /Signed in\. Run dl again to keep going\./);
+  });
+
+  it("a CLI dl starts on a spent try key: no sign-in from the router (launchHarness claims after its run)", async () => {
+    let signs = 0;
+    const w = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code" }, {
+      launchCode: 1,
+      signIn: async () => (++signs === 1 ? TRY : KEY),
+      tryKeyOver: async () => assert.fail("the router must not check or claim a launched CLI's try key"),
+    });
+    assert.equal(await routerHome(w.deps), 1);
+    assert.equal(signs, 1);
   });
 });

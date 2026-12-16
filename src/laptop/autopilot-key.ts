@@ -207,7 +207,9 @@ export async function withAutopilotKey<T>(
   run: () => Promise<T>,
   deps: AutopilotKeyDeps & { start?: typeof startAutopilotKey } = {},
 ): Promise<T> {
-  const session = autopilotReadsKey(autopilotVersion) ? await (deps.start ?? startAutopilotKey)(dlKey, deps) : undefined;
+  // An unclaimed try key is used directly, never traded for an Autopilot key (the service refuses
+  // try keys where a key is minted; the try key's own limits apply as they are).
+  const session = dlKey.unclaimed !== true && autopilotReadsKey(autopilotVersion) ? await (deps.start ?? startAutopilotKey)(dlKey, deps) : undefined;
   if (session) {
     Object.assign(env, session.env);
   } else {

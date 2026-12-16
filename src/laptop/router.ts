@@ -265,9 +265,11 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
     }
   };
 
-  // Back at the shell after an agent run: the first tokens served, once per install; and for a
-  // try key that has run out (expired or spent), the claim through the normal sign-in.
-  const afterRun = async (code: number): Promise<number> => {
+  // Back at the shell after an agent run: the first tokens served, once per install; and, for an
+  // Autopilot run on a try key that ran out, the claim through the normal sign-in. A CLI dl starts
+  // through launchHarness makes its own claim after its run, so the router leaves those to it
+  // (claimTryKey false there: a spent key never signs in twice).
+  const afterRun = async (code: number, claimTryKey: boolean): Promise<number> => {
     if (!isTryKey && code === 0 && !history.firstTokensShown && deps.firstTokens) {
       const result = await deps.firstTokens(key).catch(() => ({ done: false } as { text?: string; done: boolean }));
       // Marked only once the line is printed: a `done` without a line isn't "shown".
@@ -277,7 +279,7 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
       }
     }
     // Only a failed run: a run that exited 0 already checked the key before it started.
-    if (isTryKey && code !== 0 && deps.tryKeyOver) {
+    if (claimTryKey && isTryKey && code !== 0 && deps.tryKeyOver) {
       try {
         if (await deps.tryKeyOver(key)) {
           io.out(`\n  ${c.dim("Your free try tokens have run out. Signing in keeps your usage and gives you your Free plan's 10M tokens a week.")}\n`);
@@ -294,13 +296,13 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
   const open = async (id: string, args: string[] = [], resume = false): Promise<number> => {
     if (id === AUTOPILOT_ID) {
       await record(id);
-      return afterRun(await deps.autopilot(key, resume ? { continue: true } : {}));
+      return afterRun(await deps.autopilot(key, resume ? { continue: true } : {}), true);
     }
     const agent = found.find((one) => one.id === id);
     const spec = AGENT_CATALOG.find((one) => one.id === id);
     if (agent?.dl) {
       await record(id);
-      return afterRun(await deps.launch(agent.dl, args));
+      return afterRun(await deps.launch(agent.dl, args), false);
     }
     if (!spec) return 1;
     if (agent?.noCustomModels || spec.noCustomModels) {
