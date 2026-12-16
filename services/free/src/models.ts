@@ -185,7 +185,7 @@ export const FREE_MODELS: readonly FreeModel[] = [
     id: "deepseek/deepseek-v4.1-flash-1017",
     name: "DeepSeek V4.1 Flash 1017",
     provider: "luminal",
-    upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     pool: "deepseek",
     family: "deepseek",
     // What OpenRouter billed us for the same model: the person's allowance means the same
@@ -203,19 +203,21 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // Fireworks Ultra-fast (ENG-266): a per-person pilot for the GitHub ids in
       // `providerAllowlist.fireworks`, and nobody else (providers.ts providerAllows). It is a
       // first-choice upstream, not a fallback: for everyone off its list it never appears in
-      // routing. Orders first so an allowlisted person always starts here. Fireworks list prices,
-      // USD per million tokens (input / cache read / output), 2026-12-05.
-      { provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast", creditPrices: { input: 1.2, cached: 0.024, output: 4.8 } },
+      // routing. Orders first so an allowlisted person always starts here. Fireworks list prices
+      // for the 1214 Ultra-fast router, USD per million tokens (input / cache read / output),
+      // 2026-12-16 (ENG-686).
+      { provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 0.375, cached: 0.0075, output: 1.5 } },
       // Open Relay, before Luminal while `providerModels.openrelay` lists it, for the people in
       // `firstChoicePercent.openrelay.deepseek-v4.1-flash-1017` (providers.ts firstChoiceFor). Its prices
       // (https://openrelay.inc/models/deepseek-v4.1-flash, matched against `cost_nano_usd` on
       // live requests 2026-11-26); it reports its cost, these count only when it doesn't. Its
       // context is 384K: a longer prompt goes on to Luminal (a 400 context_length_exceeded).
+      // ENG-686: stays on 1017 until Open Relay serves 1214.
       { provider: "openrelay", upstreamModel: "openrelay/deepseek-v4.1-flash", creditPrices: { input: 0.035, cached: 0.01, output: 0.33 } },
       // DeepInfra, second (after Open Relay, before Luminal). OpenAI-compatible; ids from
-      // https://api.deepinfra.com/v1/openai/models on 2026-12-03. Its list prices, USD per
-      // million tokens: a 51% promo may apply, but the list price is the safe upper bound.
-      { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017", creditPrices: { input: 0.2, cached: 0.0059, output: 0.6 } },
+      // https://api.deepinfra.com/v1/openai/models on 2026-12-16 (ENG-686, 1214). Its list prices,
+      // USD per million tokens: a 51% promo may apply, but the list price is the safe upper bound.
+      { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.2, cached: 0.006, output: 0.6 } },
       // Last in firstChoice, and its firstChoicePercent stays 0, so it is never picked as the
       // primary — it becomes a fallback after the usual provider (Luminal).
       { provider: "autoloops", upstreamModel: "deepseek-v4.1-flash", creditPrices: { input: 0.141, cached: 0.00282, output: 0.564 } },
@@ -454,7 +456,7 @@ export function creditPrices(model: FreeModel): Prices {
  * The version of the price table. Bump it in the same change whenever any model's `prices` or
  * `creditPrices` change, so a ledger row says which rates it was costed at.
  */
-export const RATE_VERSION = "2026-12-05";
+export const RATE_VERSION = "2026-12-16";
 
 /**
  * What one provider attempt costs at list rate: OpenRouter is billed at the model's own list

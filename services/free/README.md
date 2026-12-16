@@ -1,7 +1,7 @@
 # Free managed tier service
 
 A portable Worker with Durable Objects (SQLite) that gives signed-in people a weekly allowance of
-GPT-6 Luna, GPT-6.1 Sol and GPT-6 Astra (OpenAI) and DeepSeek V4.1 Flash 1017 (Luminal). DeepSeek
+GPT-6 Luna, GPT-6.1 Sol and GPT-6 Astra (OpenAI) and DeepSeek V4.1 Flash (Luminal). DeepSeek
 is the automatic fallback for Luna and stays selectable by hand. Each provider has its own prepaid
 credit pool, and each model tier its own weekly token pool (see
 [Providers, models and pools](#providers-models-and-pools)). Sign-in is GitHub by device code. The
@@ -17,7 +17,7 @@ and sign in to GitHub there. The terminal polls every 5 seconds.
 | `gpt-6-luna` (default) | OpenAI | `gpt-6-luna` | GPT-6 | `luna`, 50M |
 | `gpt-6.1-sol` | OpenAI | `gpt-6.1-sol` | GPT-6 | `sol`, 10M |
 | `gpt-6-astra` | OpenAI | `gpt-6-astra` | GPT-6 | `astra`, 3M |
-| `deepseek/deepseek-v4.1-flash-1017` | Luminal | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | DeepSeek | `deepseek`, no token cap |
+| `deepseek/deepseek-v4.1-flash-1017` | Luminal | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | DeepSeek | `deepseek`, no token cap |
 | `moonshotai/kimi-k3.1-pro` (opt-in) | Liquid Inference | `kimi-k3.1-pro` | DeepSeek (open models) | `deepseek`, no token cap |
 | `z-ai/glm-5.3` (defined, off) | Liquid Inference | `glm-5.3` | DeepSeek (open models) | `deepseek`, no token cap |
 
@@ -93,7 +93,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `firstChoicePercent.deepinfra.<model key>` to send people to it first). It is OpenAI-compatible
   (`https://api.deepinfra.com/v1/openai`), ships switched off, and its models are listed on by
   default, so turning `providerStatus.deepinfra` on is enough. Its credit is charged at its list
-  prices (0.20 / 0.0059 / 0.60 per Mtok on DeepSeek, a promo may make the real bill lower).
+  prices (0.20 / 0.006 / 0.60 per Mtok on DeepSeek, a promo may make the real bill lower).
 - **Autoloops** is registered but paused by default, so it receives zero traffic. It is
   OpenAI-compatible (`https://api.autoloops.ai/v1`), and its DeepSeek entry
   (`deepseek-v4.1-flash`) is the last `firstChoice` upstream of DeepSeek V4.1 Flash. The secret
@@ -103,7 +103,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH` and
   `AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is set in live config.
 - **Fireworks** is a per-person pilot (ENG-266), not a public route: DeepSeek V4.1 Flash on its
-  Ultra-fast router (`accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast`, >1,000
+  Ultra-fast router (`accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast`, >1,000
   tok/s) for just the GitHub ids in `providerAllowlist.fireworks` (env `FIREWORKS_ALLOWLIST`),
   and nobody else. It is a `firstChoice` upstream of DeepSeek, so an allowlisted person keeps
   asking for DeepSeek and gets the fast route; everyone else keeps the normal DeepSeek upstreams
@@ -113,7 +113,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `FIREWORKS_STATUS`, `FIREWORKS_CREDIT_USD`, `FIREWORKS_WEEKLY_CREDIT_USD`,
   `FIREWORKS_PERSON_WEEKLY_USD`, `FIREWORKS_OPT_IN`, `FIREWORKS_PLANS`, `FIREWORKS_MODELS`,
   `FIREWORKS_ALLOWLIST` are the env names. Its credit is charged at its list prices
-  (1.20 / 0.024 / 4.80 per Mtok).
+  (0.375 / 0.0075 / 1.50 per Mtok).
 - **Kimi is a dl Pro perk** while `providerPlans.liquid` is `"pro"` (the default). The rule is
   per model (`modelPlans`): `providerPlans.<id>` applies to the provider's models that have no
   `plans` of their own, and GLM 5.3 Flash has `plans: "all"`, so it stays free for everyone on
@@ -2173,7 +2173,7 @@ old rule charged.
 Chat requests go to one upstream, the runtime setting `primaryUpstream`:
 
 - **`luminal`** (the default): `https://flash.luminal.cloud/v1/chat/completions` with
-  `LUMINAL_API_KEY`, model `deepseek-ai/DeepSeek-V4.1-Flash-1017`. The request is the client's,
+  `LUMINAL_API_KEY`, model `deepseek-ai/DeepSeek-V4.1-Flash-1214`. The request is the client's,
   with `max_completion_tokens` set to the reserved output cap, `stream_options.include_usage` on
   streams, OpenRouter's `reasoning: {effort}` sent as `reasoning_effort`, and OpenRouter-only
   fields (`provider`, `usage`, `models`, `route`, `transforms`, `plugins`, `session_id`,

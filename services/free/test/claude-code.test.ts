@@ -175,7 +175,7 @@ describe("POST /anthropic/v1/messages", () => {
       assert.deepEqual(body.usage, { input_tokens: 20, output_tokens: 4, cache_read_input_tokens: 100, cache_creation_input_tokens: 0 });
     }
     const sent = service.calls.luminal.at(-1)!.body;
-    assert.equal(sent.model, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    assert.equal(sent.model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
     assert.deepEqual(sent.messages, [{ role: "system", content: "Be brief." }, { role: "user", content: "hello" }]);
     assert.ok(!("thinking" in sent));
     // Recorded as Claude Code's, counts only.

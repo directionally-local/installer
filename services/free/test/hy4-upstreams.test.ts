@@ -20,7 +20,7 @@ import { adminCookie } from "./admin-web.js";
 const HY4 = "tencent/hy4-flash";
 const HY4_WIRE = "tencent/Hy4-flash";
 const FIREWORKS_HY4_WIRE = "accounts/fireworks/models/hy4-flash";
-const DEEPSEEK_FIREWORKS_WIRE = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+const DEEPSEEK_FIREWORKS_WIRE = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
 const DI_KEY = "di_test_secret";
 const FW_KEY = "fw_test_secret";
 const HOOK = "https://hooks.slack.com/services/test";

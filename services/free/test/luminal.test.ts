@@ -13,7 +13,7 @@ import { adminCookie } from "./admin-web.js";
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 const KEY = "lum-test-key";
-const LUMINAL_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+const LUMINAL_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
 const HOOK = "https://alerts.test/hook";
 
 /** 800k uncached + 200k cached prompt tokens, 100k completion tokens. */
