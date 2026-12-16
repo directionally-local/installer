@@ -224,9 +224,10 @@ account. Every argument after `claude` goes to it unchanged (`dl claude -p "fix 
   tokens from another tool's; no session end, OS or duration. Prompts and code go to the model, never into dl's logs. To prevent abuse, the free
   tier keeps a short automated description of each session and a safety label, made from your
   latest message and kept for 90 days.
-- **Not supported:** images and PDFs (DeepSeek can't read them; Claude Code is told they were left
-  out), Anthropic's server tools such as web search, and prompt caching controls (the provider
-  caches on its own).
+- **Images and PDFs:** DeepSeek V4.1 Flash reads images, and text PDFs are sent as their extracted
+  text. Scanned (image-only) PDFs aren't read.
+- **Not supported:** Anthropic's server tools such as web search, and prompt caching controls (the
+  provider caches on its own).
 
 ### Desktop apps with free tokens: dl proxy and dl conductor
 
