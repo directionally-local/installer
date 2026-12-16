@@ -6298,7 +6298,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     reservationId: string,
     usage: Usage | undefined,
     status: string,
-    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean } = {},
+    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null } = {},
     stopLoss?: { id: string },
   ) => {
     const { chargeNothing = false, host, failure } = options;
@@ -6330,6 +6330,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       ttftMs: options.ttftMs ?? null,
       ...(options.upstreamError ? { upstreamError: true } : {}),
       ...(options.outcome ? { upstreamOutcome: options.outcome } : {}),
+      ...(options.upstreamId !== undefined ? { upstreamId: options.upstreamId } : {}),
+      ...(options.upstreamStatus !== undefined ? { upstreamStatus: options.upstreamStatus } : {}),
       ...(options.visibleError ? { visibleError: true } : {}),
       ...(failover ? { failover: true } : {}),
       ...(identity.via === "key" ? { viaKey: true } : {}),
@@ -7049,6 +7051,8 @@ async function openRouterChat(
     return apiError(502, "upstream_error", "The model provider couldn't be reached. Try again.", {}, quotaHeaders(allowance));
   }
   const ttfbMs = c.now() - started;
+  const upstreamId = upstreamRequestId("openrouter", response);
+  const httpStatus = response.status;
 
   if (!response.ok) {
     const text = errorText ?? "";
@@ -7059,7 +7063,7 @@ async function openRouterChat(
     const host = response.status >= 500 ? hostOf(parseJson(text)) : undefined;
     const failure: HostFailure | undefined = host ? { kind: "http_5xx", upstreamStatus: response.status } : undefined;
     const upstreamError = response.status === 429 || response.status >= 500;
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError, ...(upstreamError || response.status === 402 ? { visibleError: true } : {}), ...(response.status === 429 ? { outcome: "rate_limited" as const } : {}), ...(host ? { host } : {}), ...(failure ? { failure } : {}), ...(refusalRecord ? { refusal: refusalRecord } : {}) });
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError, upstreamId, upstreamStatus: httpStatus, ...(upstreamError || response.status === 402 ? { visibleError: true } : {}), ...(response.status === 429 ? { outcome: "rate_limited" as const } : {}), ...(host ? { host } : {}), ...(failure ? { failure } : {}), ...(refusalRecord ? { refusal: refusalRecord } : {}) });
     const quota = quotaHeaders(allowance);
     if (response.status === 429) {
       const retryAfter = Math.max(1, Number(response.headers.get("retry-after")) || 10);
@@ -7077,6 +7081,8 @@ async function openRouterChat(
       async ({ usage, errored, upstreamFailed, host, firstContentAt, outputTokens }) => {
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
+          upstreamId,
+          upstreamStatus: httpStatus,
           outputTokens,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
@@ -7100,6 +7106,8 @@ async function openRouterChat(
   const failure: HostFailure | undefined = parsed?.error ? { kind: "error_body", upstreamStatus: null } : undefined;
   const allowance = await settle(usage, usage ? "ok" : "no_usage", {
     ttfbMs,
+    upstreamId,
+    upstreamStatus: httpStatus,
     ttftMs: c.now() - started,
     outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0),
     ...(failure ? { upstreamError: true } : {}),
@@ -7115,7 +7123,7 @@ async function openRouterChat(
 type Settle = (
   usage: Usage | undefined,
   status: string,
-  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean },
+  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null },
 ) => Promise<Allowance>;
 
 /** One more place to send a request that failed before any bytes: the model as `provider` serves it, and whether it is another model (the fallback). */
@@ -7302,6 +7310,18 @@ async function fireworksChat(
 }
 
 /**
+ * The upstream's own request id from its response headers (ENG-668): Luminal's
+ * `x-luminal-request-id`, everyone else's `x-request-id`. NULL when absent; never a failure.
+ */
+export function upstreamRequestId(upstream: string, response: Response): string | null {
+  const raw = upstream === "luminal"
+    ? (response.headers.get("x-luminal-request-id") ?? response.headers.get("x-request-id"))
+    : response.headers.get("x-request-id");
+  const value = raw?.trim();
+  return value ? value.slice(0, 200) : null;
+}
+
+/**
  * One chat completions request to Luminal, Liquid, Open Relay, DeepInfra or Fireworks, already in
  * its shape. With
  * `retry`, a failure before anything reaches the client (429, 5xx, a timeout or network error,
@@ -7316,9 +7336,9 @@ async function compatibleChat(
   const { stream, started, settle } = input;
   const { payload } = target;
 
-  const transient = async (status: 429 | 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number }) => {
+  const transient = async (status: 429 | 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number; upstreamId?: string | null; httpStatus?: number | null }) => {
     // ENG-571: with no retry left this failure reaches the client, so it counts as user-visible.
-    const allowance = await settle(undefined, record.status, { chargeNothing: true, upstreamError: true, outcome: record.outcome, visibleError: !input.retry, ...(record.ttfbMs !== undefined ? { ttfbMs: record.ttfbMs } : {}) });
+    const allowance = await settle(undefined, record.status, { chargeNothing: true, upstreamError: true, outcome: record.outcome, visibleError: !input.retry, upstreamId: record.upstreamId ?? null, upstreamStatus: record.httpStatus ?? null, ...(record.ttfbMs !== undefined ? { ttfbMs: record.ttfbMs } : {}) });
     if (input.retry) return input.retry();
     const retryAfter = Math.max(1, Math.ceil(Number(retryAfterHeader)) || DEFAULT_RETRY_AFTER_S);
     return apiError(status, code, message, { retryAfter, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(retryAfter) });
@@ -7347,6 +7367,8 @@ async function compatibleChat(
     return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
   }
   const ttfbMs = c.now() - started;
+  const httpStatus = response.status;
+  const upstreamId = upstreamRequestId(target.upstream, response);
 
   if (!response.ok) {
     const text = await response.text().catch(() => "");
@@ -7360,35 +7382,35 @@ async function compatibleChat(
       // Retry-After header): the next upstream serves now, and Open Relay is skipped until then.
       const seconds = openRelayRetryAfterSeconds(text, retryAfter);
       if (seconds !== undefined) await coolDownOpenRelay(c, seconds);
-      return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter ?? (seconds !== undefined ? String(seconds) : null), { status: "upstream_busy", outcome: "rate_limited", ttfbMs });
+      return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter ?? (seconds !== undefined ? String(seconds) : null), { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
     }
     if (response.status === 429) {
       await coolDownUpstream(c, target.upstream, input.model.id, upstreamCooldownSeconds(retryAfter));
-      return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs });
+      return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
     }
-    if (response.status >= 500) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs });
+    if (response.status >= 500) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
     // Liquid: no seller's offer passes the rules right now (live: 400, code `no_eligible_offer`).
-    if (target.upstream === "liquid" && noEligibleOffer(text)) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_no_offer", outcome: "error", ttfbMs });
+    if (target.upstream === "liquid" && noEligibleOffer(text)) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_no_offer", outcome: "error", ttfbMs, upstreamId, httpStatus });
     // Open Relay first for a model with a longer context elsewhere (DeepSeek: 384K there, 1M on
     // Luminal): a prompt it can't take goes on to the next upstream. Without one, the 400 goes back.
     if (target.upstream === "openrelay" && input.retry && contextTooLong(text)) {
-      await settle(undefined, "upstream_context", { chargeNothing: true, ttfbMs, refusal: refusalRecord });
+      await settle(undefined, "upstream_context", { chargeNothing: true, ttfbMs, upstreamId, upstreamStatus: httpStatus, refusal: refusalRecord });
       return input.retry();
     }
     // Open Relay refuses some requests other upstreams take (live: 400 invalid_request_error,
     // "the request was rejected by the model", for a message history it won't read) and never
     // says why: the request goes on to the next upstream, which answers or gives its own 400.
     if (target.upstream === "openrelay" && input.retry && response.status === 400) {
-      await settle(undefined, "upstream_rejected", { chargeNothing: true, ttfbMs, refusal: refusalRecord });
+      await settle(undefined, "upstream_rejected", { chargeNothing: true, ttfbMs, upstreamId, upstreamStatus: httpStatus, refusal: refusalRecord });
       return input.retry();
     }
     // A 4xx: the request itself (400), or the service's key or account (401, 402, 403).
     const ours = response.status === 401 || response.status === 402 || response.status === 403;
     if (ours && input.retry) {
-      await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError: true, refusal: refusalRecord });
+      await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamError: true, upstreamId, upstreamStatus: httpStatus, refusal: refusalRecord });
       return input.retry();
     }
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, ...(ours ? { upstreamError: true, visibleError: true } : {}), refusal: refusalRecord });
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamId, upstreamStatus: httpStatus, ...(ours ? { upstreamError: true, visibleError: true } : {}), refusal: refusalRecord });
     return apiError(ours ? 502 : 400, "upstream_error", ours ? "The model provider refused the service's key. Try again later." : refusal.message, ours ? { upstreamStatus: response.status } : upstreamDetails(response.status, text), quotaHeaders(allowance));
   }
 
@@ -7398,7 +7420,7 @@ async function compatibleChat(
   // reaches the client, settled as nothing charged, and the turn goes to the next upstream once.
   const degenerateHead = async (info: DegenerateInfo, stage: "head" | "response") => {
     logDegenerate({ upstream: target.upstream, model, stage, info, retried: input.retry !== undefined });
-    const allowance = await settle(undefined, "degenerate_stream", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs });
+    const allowance = await settle(undefined, "degenerate_stream", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs, upstreamId, upstreamStatus: httpStatus });
     if (input.retry) return input.retry();
     return apiError(503, "upstream_degenerate", DEGENERATE_ERROR_MESSAGE, { retryAfter: 1, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": "1" });
   };
@@ -7417,7 +7439,7 @@ async function compatibleChat(
     });
     if ("degenerate" in guarded) return degenerateHead(guarded.degenerate, "head");
     if ("empty" in guarded) {
-      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs });
+      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs, upstreamId, upstreamStatus: httpStatus });
       if (input.retry) return input.retry();
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
     }
@@ -7430,6 +7452,8 @@ async function compatibleChat(
           // no-usage estimate (the prompt plus the output that reached the client).
           await settle(usage, "degenerate_stream", {
             ttfbMs,
+            upstreamId,
+            upstreamStatus: httpStatus,
             outputTokens,
             upstreamError: true,
             outcome: "error",
@@ -7440,6 +7464,8 @@ async function compatibleChat(
         }
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
+          upstreamId,
+          upstreamStatus: httpStatus,
           outputTokens,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
@@ -7462,6 +7488,8 @@ async function compatibleChat(
     // A 2xx we cannot read is a provider error, not a free request: bill what came back.
     const allowance = await settle(undefined, "upstream_unreadable", {
       ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
       upstreamError: true,
       outcome: "error",
       visibleError: true,
@@ -7483,14 +7511,14 @@ async function compatibleChat(
     const noContent = content === undefined || content === null || (typeof content === "string" && content.trim() === "");
     const reasoning = [message.reasoning, message.reasoning_content, message.reasoningContent].some((value) => value !== undefined && value !== null && (typeof value !== "string" || value.trim() !== ""));
     if (noToolCalls && noContent && !reasoning) {
-      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs });
+      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs, upstreamId, upstreamStatus: httpStatus });
       if (input.retry) return input.retry();
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
     }
   }
   const usage = mergedUsage(parseUsage(parsed?.usage), exchangeUsage(parsed));
   const charge = reportedCharge(parsed, response.headers.get("openrelay-cost-nano-usd"));
-  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}), ...(charge !== undefined ? { creditUsd: charge } : {}) });
+  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}), ...(charge !== undefined ? { creditUsd: charge } : {}) });
   return new Response(text, {
     status: 200,
     headers: { "content-type": contentType || "application/json", "cache-control": "no-store", ...quotaHeaders(allowance) },
@@ -7530,9 +7558,9 @@ async function openaiChat(
   const { body, stream, started, settle } = input;
   const payload = toResponsesRequest(body, { model: input.model.upstreamModel, maxTokens: input.maxTokens, user: input.user, stream });
 
-  const transient = async (status: 429 | 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number }) => {
+  const transient = async (status: 429 | 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number; upstreamId?: string | null; httpStatus?: number | null }) => {
     // ENG-571: with no retry left this failure reaches the client, so it counts as user-visible.
-    const allowance = await settle(undefined, record.status, { chargeNothing: true, upstreamError: true, outcome: record.outcome, visibleError: !input.retry, ...(record.ttfbMs !== undefined ? { ttfbMs: record.ttfbMs } : {}) });
+    const allowance = await settle(undefined, record.status, { chargeNothing: true, upstreamError: true, outcome: record.outcome, visibleError: !input.retry, upstreamId: record.upstreamId ?? null, upstreamStatus: record.httpStatus ?? null, ...(record.ttfbMs !== undefined ? { ttfbMs: record.ttfbMs } : {}) });
     if (input.retry) return input.retry();
     const retryAfter = Math.max(1, Math.ceil(Number(retryAfterHeader)) || DEFAULT_RETRY_AFTER_S);
     return apiError(status, code, message, { retryAfter, retryable: true, upstream: "openai" }, { ...quotaHeaders(allowance), "retry-after": String(retryAfter) });
@@ -7555,17 +7583,19 @@ async function openaiChat(
   }
   if (response === "timeout") return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
   const ttfbMs = c.now() - started;
+  const upstreamId = upstreamRequestId("openai", response);
+  const httpStatus = response.status;
 
   if (!response.ok) {
     const text = await response.text().catch(() => "");
     const retryAfter = response.headers.get("retry-after");
-    if (response.status === 429) return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs });
-    if (response.status >= 500) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs });
+    if (response.status === 429) return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
+    if (response.status >= 500) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
     // 402 is OpenAI's "out of credit": the fallback is the whole point of it.
-    if (response.status === 402) return transient(503, "upstream_credit_exhausted", CREDIT_EXHAUSTED_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs });
+    if (response.status === 402) return transient(503, "upstream_credit_exhausted", CREDIT_EXHAUSTED_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
     // 401/403: the service's key or account.
     const ours = response.status === 401 || response.status === 403;
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, ...(ours ? { upstreamError: true, visibleError: true } : {}) });
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamId, upstreamStatus: httpStatus, ...(ours ? { upstreamError: true, visibleError: true } : {}) });
     return apiError(ours ? 502 : 400, "upstream_error", ours ? "The model provider refused the service's key. Try again later." : upstreamRefusal(text).message, ours ? { upstreamStatus: response.status } : upstreamDetails(response.status, text), quotaHeaders(allowance));
   }
 
@@ -7576,6 +7606,8 @@ async function openaiChat(
       async ({ usage, errored, upstreamFailed, firstContentAt, outputTokens }) => {
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
+          upstreamId,
+          upstreamStatus: httpStatus,
           outputTokens,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
@@ -7600,6 +7632,8 @@ async function openaiChat(
     // A 2xx we cannot read is a provider error, not a free request: bill what came back.
     const allowance = await settle(undefined, "upstream_unreadable", {
       ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
       upstreamError: true,
       outcome: "error",
       visibleError: true,
@@ -7608,7 +7642,7 @@ async function openaiChat(
     return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: "openai" }, quotaHeaders(allowance));
   }
   const usage = parseUsage(parsed?.usage);
-  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}) });
+  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}) });
   return new Response(text, {
     status: 200,
     headers: { "content-type": translated ? "application/json" : contentType || "application/json", "cache-control": "no-store", ...quotaHeaders(allowance) },

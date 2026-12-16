@@ -20,6 +20,8 @@ interface RequestRow {
   status: string;
   harness: string | null;
   sessionKey: string | null;
+  upstreamId: string | null;
+  upstreamStatus: number | null;
 }
 
 interface RequestsLog {
@@ -40,6 +42,8 @@ interface SeedRow {
   promptTokens?: number;
   cachedTokens?: number;
   completionTokens?: number;
+  upstreamId?: string | null;
+  upstreamStatus?: number | null;
 }
 
 const iso = (at: number) => new Date(at).toISOString();
@@ -47,8 +51,8 @@ const iso = (at: number) => new Date(at).toISOString();
 function seed(service: Service, rows: SeedRow[]): void {
   for (const row of rows) {
     service.directory().ctx.storage.sql.exec(
-      `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, status, upstream, failover, harness, session_key)
-       VALUES (?, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
+      `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, status, upstream, failover, harness, session_key, upstream_id, upstream_status)
+       VALUES (?, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)`,
       row.githubId,
       row.at,
       MODEL,
@@ -60,6 +64,8 @@ function seed(service: Service, rows: SeedRow[]): void {
       row.failover ?? 0,
       row.harness ?? null,
       row.sessionKey ?? null,
+      row.upstreamId ?? null,
+      row.upstreamStatus ?? null,
     );
   }
 }
@@ -82,8 +88,8 @@ describe("GET /admin/requests", () => {
     assert.equal(body.since, iso(NOW - 3_600_000));
     assert.equal(body.until, iso(NOW));
     assert.deepEqual(body.requests, [
-      { at: iso(at + 1_000), model: MODEL, upstream: "openrelay", promptTokens: 500, cachedTokens: 400, completionTokens: 42, failover: true, status: "ok", harness: "opencode", sessionKey: "ses_1" },
-      { at: iso(at), model: MODEL, upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, failover: false, status: "ok", harness: "opencode", sessionKey: "ses_1" },
+      { at: iso(at + 1_000), model: MODEL, upstream: "openrelay", promptTokens: 500, cachedTokens: 400, completionTokens: 42, failover: true, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
+      { at: iso(at), model: MODEL, upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, failover: false, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
     ]);
   });
 
