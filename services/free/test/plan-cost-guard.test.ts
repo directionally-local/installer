@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { MODEL, adminSignIn, completion, createService, luminalUsage, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
 import { readFreeConfig } from "../src/config.js";
 import { PLAN_COST_DEFAULTS, countedLimit, planBudgetMeter, planCostCeiling, planLimits, usdPerMillionReal, type Plan } from "../src/plans.js";
 import { PAID_VARS } from "./paid-fixtures.js";
@@ -44,7 +45,7 @@ async function errorOf(response: Response): Promise<Record<string, any>> {
 }
 
 /** Makes an account a paying subscriber on `tier`. */
-async function subscribe(service: Service, tier: "starter" | "plus" | "max", githubId = 100): Promise<void> {
+async function subscribe(service: Service, tier: "lite" | "starter" | "plus" | "max", githubId = 100): Promise<void> {
   await service.account(githubId).applySubscription({ subscriptionId: `sub_${githubId}`, state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1 });
   assert.equal(await service.account(githubId).setPlanTier(tier), true);
 }
@@ -353,5 +354,97 @@ describe("ENG-317: the guard on the admin views", () => {
     assert.equal(body.cost.stops, 0);
     // The diagnostic reservation meter carries the cap too.
     assert.equal(body.deepseek.reservation.meter.cost.limitRealTokens, 1_030_000_000);
+  });
+});
+
+describe("ENG-631: the guard's per-plan mode", () => {
+  it("gives one plan its own mode and leaves the others' ceilings exactly as they are", () => {
+    const base = config();
+    const lite = { ...base, planCostGuardByPlan: { lite: "enforce" as const } };
+    // Lite enforces at its own 25M real cap while the global mode stays "observe".
+    assert.deepEqual(planCostCeiling("lite", base), { limitRealTokens: 25_000_000, mode: "observe", plan: "lite" });
+    assert.deepEqual(planCostCeiling("lite", lite), { limitRealTokens: 25_000_000, mode: "enforce", plan: "lite" });
+    // The other three plans' decisions are byte-identical to today's.
+    for (const plan of ["starter", "plus", "max"] as const) assert.deepEqual(planCostCeiling(plan, lite), planCostCeiling(plan, base), plan);
+    // A per-plan "off" drops only that plan's ceiling; the global "off" still silences the rest.
+    const plusOff = { ...base, planCostGuardByPlan: { plus: "off" as const } };
+    assert.equal(planCostCeiling("plus", plusOff), undefined);
+    assert.equal(planCostCeiling("max", plusOff)?.mode, "observe");
+    // A per-plan entry still wins over a global "off": the switch is the plan's, not the other way round.
+    const globalOff = { ...config({ PLAN_COST_GUARD: "off" }), planCostGuardByPlan: { lite: "enforce" as const } };
+    assert.equal(planCostCeiling("max", globalOff), undefined);
+    assert.equal(planCostCeiling("lite", globalOff)?.mode, "enforce");
+    // The cap itself is untouched: a per-plan mode never changes a limit.
+    assert.equal(planCostCeiling("lite", lite)!.limitRealTokens, planCostCeiling("lite", base)!.limitRealTokens);
+  });
+
+  it("stops a Lite week at 25M real whatever the cache share, and only once Lite enforces", async () => {
+    const { service, token } = await world();
+    // A ~99.9%-cached request: 8M real tokens, 7,990,010 prompt+completion, 169,810 counted.
+    service.setLuminal(() => completion(luminalUsage(8_000_000, 10, 7_990_000)));
+    const liteChat = async (who: string) => {
+      const response = await chat(service, who);
+      if (response.ok) await service.settle();
+      return response;
+    };
+    // Today (no override): the counted meter binds, so the week runs to ~80M real, not 25M.
+    const bob = (await service.signIn({ id: 101, login: "bob" })).access_token;
+    await subscribe(service, "lite", 101);
+    for (let i = 0; i < 10; i++) assert.equal((await liteChat(bob)).status, 200, `bob request ${i + 1}`);
+    const bobState = await service.account(101).planState(service.clock.now, [MODEL]);
+    assert.equal(bobState.costTokensUsed, 80_000_100);
+    // 80M real is over 3x the 25M the plan advertises: the counted meter (1,602,500) was the guard
+    // that bound, not the real-token cap.
+    assert.ok(bobState.costTokensUsed > 3 * 25_000_000);
+    const bobRefused = await liteChat(bob);
+    assert.equal(bobRefused.status, 402);
+    // The counted budget is the reason today, not the real-token cap the plan advertises.
+    assert.equal((await errorOf(bobRefused)).reason, "budget");
+    const bobAfter = await service.account(101).planState(service.clock.now, [MODEL]);
+    assert.equal(bobAfter.costTokensUsed, 80_000_100, "nothing more was served");
+
+    // Lite enforces: the same request profile now stops at its 25M real cap.
+    const lite = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { planCostGuardByPlan: { lite: "enforce" } } });
+    assert.equal(lite.status, 200, await lite.clone().text());
+    await subscribe(service, "lite", 100);
+    for (let i = 0; i < 4; i++) assert.equal((await liteChat(token)).status, 200, `alice request ${i + 1}`);
+    const aliceState = await service.account(100).planState(service.clock.now, [MODEL]);
+    assert.equal(aliceState.costTokensUsed, 32_000_040);
+    assert.ok(aliceState.counted[MODEL]! < 1_602_500, "the counted meter was never the binding guard");
+    const callsBefore = service.calls.luminal.length;
+    const refused = await liteChat(token);
+    assert.equal(refused.status, 402);
+    const error = await errorOf(refused);
+    assert.equal(error.code, "plan_limit");
+    assert.equal(error.reason, "cost");
+    assert.equal(error.plan, "lite");
+    assert.match(error.message, /Weekly limit reached on your Lite plan/);
+    // No fallback: the cost refusal is the answer.
+    assert.equal(service.calls.luminal.length, callsBefore);
+    // The admin views read the per-plan mode.
+    const admin = await adminCookie(service);
+    const view = (await (await service.request("GET", "/admin/people/100/plan", { headers: { cookie: admin } })).json()) as Record<string, any>;
+    assert.equal(view.cost.guardMode, "enforce");
+    const spend = (await (await service.request("GET", "/v1/admin/spend", { headers: { cookie: admin } })).json()) as Record<string, any>;
+    assert.deepEqual(spend.costGuardByPlan, { lite: "enforce" });
+    assert.equal(spend.costGuard, "observe", "the global mode is untouched");
+  });
+
+  it("leaves a Max week in observe serving past its cap while Lite enforces", async () => {
+    const { service } = await world();
+    await subscribe(service, "max");
+    const cfg = { ...config({ PLAN_COST_GUARD: "observe" }), planCostGuardByPlan: { lite: "enforce" as const } };
+    const account = service.account(100);
+    const meter = maxMeter(cfg);
+    for (let i = 0; i < 52; i++) {
+      const reserved = await reserve(account, service, meter, DEEPINFRA, "deepinfra");
+      assert.equal(reserved.ok, true, `reservation ${i + 1}`);
+      await settle(account, service, reserved.reservationId);
+    }
+    // Past 1.03B real: still served, still a would-stop — the Lite override does not reach Max.
+    const next = await reserve(account, service, meter, DEEPINFRA, "deepinfra");
+    assert.equal(next.ok, true);
+    const counts = await account.costGuard(service.clock.now);
+    assert.deepEqual(counts.map((row: any) => [row.plan, row.wouldStop, row.stops]), [["max", 1, 0]]);
   });
 });

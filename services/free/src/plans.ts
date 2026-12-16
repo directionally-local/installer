@@ -624,12 +624,15 @@ export function worstLiveRoute(key: BudgetModelKey | "kimi", config: PlanSetting
  * the mode. Undefined for the Fast line, the Free plan, a plan with no positive cap, or "off".
  * The cap is a real-token count, so it is the same for every cache profile and upstream.
  */
-export function planCostCeiling(plan: Plan, config: PlanSettingsConfig & { planCostGuard: CostGuardMode }): { limitRealTokens: number; mode: CostGuardMode; plan: string } | undefined {
+export function planCostCeiling(plan: Plan, config: PlanSettingsConfig & { planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> }): { limitRealTokens: number; mode: CostGuardMode; plan: string } | undefined {
   if (!(STANDARD_PLANS as readonly string[]).includes(plan)) return undefined;
   const limitRealTokens = config[`planCost.${plan}` as PlanCostKey] as number | undefined;
   if (limitRealTokens === undefined || limitRealTokens <= 0) return undefined;
-  if (config.planCostGuard === "off") return undefined;
-  return { limitRealTokens, mode: config.planCostGuard, plan };
+  // ENG-631: a plan's own mode wins (e.g. Lite "enforce" while the rest stay "observe"); with no
+  // entry the global mode applies, so an empty map is exactly today's behaviour.
+  const mode = config.planCostGuardByPlan?.[plan as StandardPlan] ?? config.planCostGuard;
+  if (mode === "off") return undefined;
+  return { limitRealTokens, mode, plan };
 }
 
 /**

@@ -72,6 +72,7 @@ describe("runtime settings (units)", () => {
       "planCost.plus": 343_000_000,
       "planCost.max": 1_030_000_000,
       planCostGuard: "observe",
+      planCostGuardByPlan: {},
       deepseekUncappedTest: false,
       planStackedUntil: {},
       requireGithubActivity: true,
@@ -312,6 +313,30 @@ describe("runtime settings (units)", () => {
     const view = settingsView(next).planStackedUntil as Record<string, number>;
     view["999"] = 1;
     assert.deepEqual(next.planStackedUntil, { "1158749342438678": until });
+  });
+
+  it("parses planCostGuardByPlan: a standard plan to a mode, refusing other plans, modes and shapes (ENG-631)", () => {
+    assert.deepEqual(parseSettingsUpdate({ planCostGuardByPlan: { lite: "enforce" } }), { changes: [{ key: "planCostGuardByPlan", value: { lite: "enforce" } }] });
+    const all = { lite: "enforce", starter: "off", plus: "observe", max: "enforce" };
+    assert.deepEqual(parseSettingsUpdate({ planCostGuardByPlan: all }), { changes: [{ key: "planCostGuardByPlan", value: all }] });
+    for (const bad of [
+      { planCostGuardByPlan: { free: "enforce" } },
+      { planCostGuardByPlan: { fast20: "enforce" } },
+      { planCostGuardByPlan: { team: "enforce" } },
+      { planCostGuardByPlan: { lite: "on" } },
+      { planCostGuardByPlan: { lite: 1 } },
+      { planCostGuardByPlan: ["lite"] },
+      { planCostGuardByPlan: "lite" },
+    ]) {
+      assert.ok("error" in parseSettingsUpdate(bad), JSON.stringify(bad));
+    }
+    // null clears the override like every other setting.
+    assert.deepEqual(parseSettingsUpdate({ planCostGuardByPlan: null }), { changes: [{ key: "planCostGuardByPlan", value: undefined }] });
+    // The default is no override: every plan keeps the global mode, and an override replaces the map whole.
+    const config = readFreeConfig(BASE_ENV);
+    assert.deepEqual(config.planCostGuardByPlan, {});
+    assert.deepEqual(applyOverrides(config, { planCostGuardByPlan: { lite: "enforce" } }).planCostGuardByPlan, { lite: "enforce" });
+    assert.deepEqual(settingsView(config).planCostGuardByPlan, {});
   });
 
   it("ignores stored overrides that no longer validate", () => {

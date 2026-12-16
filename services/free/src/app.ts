@@ -8142,7 +8142,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       },
       // ENG-317: the weekly real-token guard and each standard plan's DeepSeek cap, with the
       // plan-mix cost it is checked against (a price change that moves it shows here first).
+      // ENG-631: the per-plan mode overrides (empty: every plan runs costGuard).
       costGuard: config.planCostGuard,
+      costGuardByPlan: config.planCostGuardByPlan,
       plans: STANDARD_PLANS.map((plan) => ({ plan, priceUsdPerMonth: PLANS[plan].priceUsd, ...planCostAtWorstRoute(plan, config) })),
       paused,
       pausedByEnv: c.config.paused,

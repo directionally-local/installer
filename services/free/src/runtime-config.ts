@@ -7,6 +7,7 @@ import { FREE_PLAN_MODES } from "./free-plan.js";
 import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES } from "./providers.js";
 import { isProviderSlugList, isQuantizationList } from "./routing.js";
 import { isTopupPack } from "./topup-pack.js";
+import { STANDARD_PLANS, type StandardPlan } from "./plans.js";
 
 /**
  * Settings the owner can change while the service runs, without a release. Each one starts
@@ -64,6 +65,11 @@ export const RUNTIME_SETTINGS = {
   "planCost.max": { kind: "tokens", env: "PLAN_COST_MAX" },
   /** ENG-317: the weekly real-token guard: "off", "observe" (serve and count would-stops; the default) or "enforce" (refuse). */
   planCostGuard: { kind: "costGuardMode", env: "PLAN_COST_GUARD" },
+  /**
+   * ENG-631: a standard plan's own guard mode, overriding planCostGuard for that plan only, e.g.
+   * {"lite": "enforce"}. Empty by default: every plan keeps the global mode. Set here, not from env.
+   */
+  planCostGuardByPlan: { kind: "guardModeByPlan" },
   /** ENG-514: the Plus/Max no-weekly-DeepSeek-cap test (default off). */
   deepseekUncappedTest: { kind: "flag", env: "DEEPSEEK_UNCAPPED_TEST" },
   /**
@@ -527,7 +533,7 @@ type Setting = (typeof RUNTIME_SETTINGS)[RuntimeKey];
 type Kind = Setting["kind"];
 
 /** A stored override: a number, a boolean, null for "no cap" (USD caps only), a list, a word or an object. */
-export type OverrideValue = number | boolean | null | string | string[] | number[] | Record<string, number> | Array<Record<string, number | string>>;
+export type OverrideValue = number | boolean | null | string | string[] | number[] | Record<string, number> | Record<string, string> | Array<Record<string, number | string>>;
 
 /**
  * Other names for settings: the generic provider names of OpenAI's and Luminal's credit settings.
@@ -607,6 +613,18 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       return typeof value === "string" && (ALLOCATOR_MODES as readonly string[]).includes(value) ? value : "invalid";
     case "costGuardMode":
       return typeof value === "string" && (COST_GUARD_MODES as readonly string[]).includes(value) ? value : "invalid";
+    case "guardModeByPlan": {
+      // ENG-631: a plain object of standard plan to mode, e.g. {"lite": "enforce"}; any other plan
+      // or mode is rejected rather than silently stored.
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return "invalid";
+      const out: Record<string, string> = {};
+      for (const [plan, mode] of Object.entries(value as Record<string, unknown>)) {
+        if (!(STANDARD_PLANS as readonly string[]).includes(plan)) return "invalid";
+        if (typeof mode !== "string" || !(COST_GUARD_MODES as readonly string[]).includes(mode)) return "invalid";
+        out[plan as StandardPlan] = mode;
+      }
+      return out;
+    }
     case "people":
       return Array.isArray(value) && value.length <= 500 && value.every(isAllowlistEntry) ? value.map((v) => v.trim().toLowerCase()) : "invalid";
     case "providerStatus":
@@ -682,6 +700,7 @@ const RULES: Record<Kind, string> = {
   moderationMode: '"enforce", "shadow" or "off"',
   allocatorMode: '"on" or "off"',
   costGuardMode: '"off", "observe" or "enforce"',
+  guardModeByPlan: 'an object of plan to mode, e.g. {"lite": "enforce"}, or {} for the global mode on every plan',
   freePlanMode: '"on" or "off"',
   emailProvider: '"resend" or "cloudflare"',
   people: 'a list of up to 500 GitHub logins or numeric ids, e.g. ["octocat", "12345"], or [] for none',
