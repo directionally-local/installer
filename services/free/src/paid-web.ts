@@ -2137,7 +2137,7 @@ interface SubscriptionAdminRow {
   listPriceUsd: number;
   amountThisPeriodUsd: number;
   nextAmountUsd: number;
-  discountPercent: number;
+  discountPercent: number | null;
   currentPeriodEnd: string | null;
   createdAt: string | null;
 }
@@ -2152,18 +2152,27 @@ function roundUsd(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-/** A coupon's percent off, fetched once per id (a subscription's discount may be only an id). */
-async function couponPercentOff(c: Ctx, key: string, couponId: string, cache: Map<string, number>): Promise<number> {
-  const cached = cache.get(couponId);
-  if (cached !== undefined) return cached;
-  const coupon = await stripeRequest(c.fetch, key, "GET", `/v1/coupons/${encodeURIComponent(couponId)}`);
-  const percent = typeof coupon.percent_off === "number" ? coupon.percent_off : 0;
-  cache.set(couponId, percent);
-  return percent;
+/** A coupon's percent off, fetched once per id (a subscription's discount may be only an id). Null when it can't be read. */
+async function couponPercentOff(c: Ctx, key: string, couponId: string, cache: Map<string, number | null>): Promise<number | null> {
+  if (cache.has(couponId)) return cache.get(couponId)!;
+  try {
+    const coupon = await stripeRequest(c.fetch, key, "GET", `/v1/coupons/${encodeURIComponent(couponId)}`);
+    const percent = typeof coupon.percent_off === "number" ? coupon.percent_off : 0;
+    cache.set(couponId, percent);
+    return percent;
+  } catch (error) {
+    // ENG-638: a restricted key without coupon_read must not 502 the whole list; the row shows
+    // its discount as unknown (null) and the rest of the money view still loads.
+    if (error instanceof StripeError) {
+      cache.set(couponId, null);
+      return null;
+    }
+    throw error;
+  }
 }
 
-/** A discount's percent off: the coupon embedded, or fetched by id. */
-async function discountPercentOff(c: Ctx, key: string, discount: unknown, cache: Map<string, number>): Promise<number | undefined> {
+/** A discount's percent off: the coupon embedded, or fetched by id. Undefined: no coupon; null: coupon unreadable. */
+async function discountPercentOff(c: Ctx, key: string, discount: unknown, cache: Map<string, number | null>): Promise<number | null | undefined> {
   if (typeof discount === "string") return couponPercentOff(c, key, discount, cache);
   if (!discount || typeof discount !== "object") return undefined;
   const record = discount as Record<string, any>;
@@ -2178,16 +2187,18 @@ async function discountPercentOff(c: Ctx, key: string, discount: unknown, cache:
   return id ? couponPercentOff(c, key, id, cache) : undefined;
 }
 
-/** The subscription's active discount percent, from `discount` and the newer `discounts` array. */
-async function subscriptionDiscountPercent(c: Ctx, key: string, subscription: Record<string, any>, cache: Map<string, number>): Promise<number | undefined> {
+/** The subscription's active discount percent, from `discount` and the newer `discounts` array. Null: a discount exists but couldn't be read. */
+async function subscriptionDiscountPercent(c: Ctx, key: string, subscription: Record<string, any>, cache: Map<string, number | null>): Promise<number | null | undefined> {
   const candidates: unknown[] = [];
   if (subscription.discount) candidates.push(subscription.discount);
   if (Array.isArray(subscription.discounts)) candidates.push(...subscription.discounts);
+  let unknown = false;
   for (const candidate of candidates) {
     const percent = await discountPercentOff(c, key, candidate, cache);
-    if (percent !== undefined && percent > 0) return percent;
+    if (percent === null) unknown = true;
+    else if (percent !== undefined && percent > 0) return percent;
   }
-  return undefined;
+  return unknown ? null : undefined;
 }
 
 /** The latest invoice, expanded or fetched by id. */
@@ -2229,10 +2240,11 @@ async function subscriptionAdminRow(c: Ctx, key: string, prices: Partial<Record<
 
   const activeDiscount = await subscriptionDiscountPercent(c, key, subscription, couponCache);
   const invoiceDiscount = invoice ? invoiceDiscountPercent(invoice) : 0;
-  const discountPercent = activeDiscount ?? invoiceDiscount;
+  const discountPercent = activeDiscount === null ? (invoiceDiscount > 0 ? invoiceDiscount : null) : (activeDiscount ?? invoiceDiscount);
   // A duration:"once" coupon is consumed by the first invoice: only a discount still on the
-  // subscription lowers the next invoice.
-  const nextAmountUsd = activeDiscount !== undefined && activeDiscount > 0 ? roundUsd(listPriceUsd * (1 - activeDiscount / 100)) : listPriceUsd;
+  // subscription lowers the next invoice. When the coupon couldn't be read (null), next month's
+  // amount stays at list price rather than guessing.
+  const nextAmountUsd = typeof activeDiscount === "number" && activeDiscount > 0 ? roundUsd(listPriceUsd * (1 - activeDiscount / 100)) : listPriceUsd;
 
   const end = periodEnd(subscription);
   return {
