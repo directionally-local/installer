@@ -732,8 +732,8 @@ describe("dashboard additions", () => {
     void referrer;
 
     const referrals = (await (await service.request("GET", "/admin/dashboard/referrals.csv", { headers: { cookie } })).text()).trim().split("\r\n");
-    assert.equal(referrals[0], "links_used,signups,blocked,became_active,bonus_tokens_this_week,people_with_bonus");
-    assert.equal(referrals[1], "1,1,0,1,20000000,2");
+    assert.equal(referrals[0], "links_used,signups,blocked,became_active,became_paid,became_paid_subscription,became_paid_topup,referrer_paid,bonus_tokens_this_week,people_with_bonus");
+    assert.equal(referrals[1], "1,1,0,1,0,0,0,0,20000000,2");
     const funnel = (await (await service.request("GET", "/admin/dashboard/funnel.csv", { headers: { cookie } })).text()).trim().split("\r\n");
     assert.equal(funnel[0], "signup_week,signed_up,first_request,weekly_active");
     assert.equal(funnel[1], "all,3,2,2");
