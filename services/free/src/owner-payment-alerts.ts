@@ -2,7 +2,7 @@ import { accountIdOf, isPaidAccountNumber } from "./accounts.js";
 import { emailBody, sendEmail, type Alert } from "./alerts.js";
 import { directory, type Ctx } from "./app.js";
 import { isPlanId, PLANS, planOfPrice, type PlanId } from "./plan-prices.js";
-import { checkoutPromo, idOf, invoiceAmount, invoiceChargedPrices, invoiceSubscription, isTrialCheckout, periodEnd, promoEligible, subscriptionPrice, type StripeEvent } from "./stripe.js";
+import { checkoutPromo, idOf, invoiceAmount, invoiceChargedPrices, invoiceSubscription, isTrialCheckout, periodEnd, promoEligible, stripeRequest, subscriptionPrice, type StripeEvent } from "./stripe.js";
 
 /**
  * The owner's email about dl.new plan money, one per Stripe event (webhooks retry; each event id
@@ -17,14 +17,19 @@ import { checkoutPromo, idOf, invoiceAmount, invoiceChargedPrices, invoiceSubscr
  *   customer.subscription.updated, set to end    → "dl.new: cancelled (Max)" / "cancellation undone"
  *   customer.subscription.deleted                → "dl.new: subscription ended (Max)"
  *
- * Plain text: plan, amount, currency, discount, the customer's email, the account and the Stripe
- * ids. Never a secret. Sent through the ALERT_EMAIL binding to ALERT_EMAIL_TO; a failure logs the
- * error's name only and never fails the webhook.
+ * Plain text: plan, amount, currency, discount, the customer's name, email and country, the
+ * account and the Stripe ids. Never a secret, never card details or a street address. Sent through
+ * the ALERT_EMAIL binding to ALERT_EMAIL_TO; a failure logs the error's name only and never fails
+ * the webhook.
  */
 
 export interface OwnerPaymentFacts {
   /** The customer's email: from the event, else the plan's Checkout. */
   email: string | null;
+  /** The customer's name as Stripe has it (Checkout `customer_details.name`, else the customer); null when not collected. */
+  name?: string | null;
+  /** The customer's billing country (ISO 3166-1 alpha-2, e.g. SG): Checkout `customer_details.address.country`, else the customer's `address.country`. */
+  country?: string | null;
   /** The dl.new account the Stripe customer belongs to; undefined before the claim. */
   account: number | undefined;
 }
@@ -39,7 +44,10 @@ export function ownerPaymentAlert(event: StripeEvent, prices: Partial<Record<Pla
       .map(([name, id]) => `${name} ${id}`);
     return `Stripe: ${parts.join(", ")}`;
   };
-  const who = [`Customer: ${clean(facts.email) ?? "unknown"}`, `Account: ${accountLabel(facts.account)}`];
+  const email = clean(facts.email) ?? "unknown";
+  const name = clean(facts.name);
+  const country = clean(facts.country)?.toUpperCase();
+  const who = [`Customer: ${name ? `${name} <${email}>` : email}${country ? ` (${country})` : ""}`, `Account: ${accountLabel(facts.account)}`];
 
   switch (event.type) {
     case "checkout.session.completed":
@@ -171,12 +179,25 @@ export async function sendOwnerPaymentAlert(c: Ctx, event: StripeEvent): Promise
     const object = event.data.object ?? {};
     const customerId = idOf(object.customer);
     const account = customerId ? await dir.customerOwner(customerId) : undefined;
-    let email = stringOr(object.customer_details?.email) ?? stringOr(object.customer_email);
+    const details = (object.customer_details ?? {}) as { email?: unknown; name?: unknown; address?: { country?: unknown } };
+    let email = stringOr(details.email) ?? stringOr(object.customer_email);
     if (!email) {
       const subscriptionId = event.type.startsWith("customer.subscription.") ? idOf(object.id) : invoiceSubscription(object).subscriptionId;
       if (subscriptionId) email = (await dir.paidCheckoutBySubscription(subscriptionId))?.email ?? null;
     }
-    const message = ownerPaymentAlert(event, prices, { email, account });
+    // Checkout carries the name and billing country on the session; other events (invoice,
+    // subscription) don't, so ask Stripe's customer when either is missing.
+    let name = stringOr(details.name);
+    let country = stringOr(details.address?.country);
+    if ((!name || !country) && customerId) {
+      const customer = await retrieveCustomer(c, customerId);
+      if (customer) {
+        name ??= stringOr(customer.name);
+        country ??= stringOr(customer.address?.country);
+        email ??= stringOr(customer.email);
+      }
+    }
+    const message = ownerPaymentAlert(event, prices, { email, name, country, account });
     if (!message) return false;
     if (!(await dir.markOwnerPaymentAlert(event.id, c.now()))) return false;
     await sendEmail(binding, { from: c.config.alertEmailFrom, to, subject: message.subject, body: emailBody(message, `${c.base}/admin`), now: c.now(), fromName: "dl.new" });
@@ -188,6 +209,18 @@ export async function sendOwnerPaymentAlert(c: Ctx, event: StripeEvent): Promise
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+/** The Stripe customer record (name, billing country, email), or undefined when it can't be read. */
+async function retrieveCustomer(c: Ctx, customerId: string): Promise<Record<string, any> | undefined> {
+  const key = c.config.stripe.secretKey;
+  if (!key) return undefined;
+  try {
+    return await stripeRequest(c.fetch, key, "GET", `/v1/customers/${encodeURIComponent(customerId)}`);
+  } catch {
+    // The alert still goes out with whatever the event carried.
+    return undefined;
+  }
+}
 
 const PLAN_ORDER: readonly PlanId[] = ["lite", "starter", "plus", "max"];
 
