@@ -392,7 +392,7 @@ describe("the Monday email to paying accounts (plan_reset)", () => {
   it("renders a model with no use last week", () => {
     const values = planResetValues({
       plan: "plus",
-      lastWeek: { weekStart: 0, models: [], days: [], tools: [], bonusUsd: 0 },
+      lastWeek: { weekStart: 0, models: [], days: [], tools: [], bonusUsd: 0, topup: { models: [], days: [], tools: [] } },
       config: { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 },
       sessions: 0,
     });

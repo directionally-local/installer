@@ -53,6 +53,35 @@ export const METER_SCHEMA = [
      requests   INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (week_start, tool)
    ) WITHOUT ROWID`,
+  // Display-only top-up meters (ENG-689): what grants and top-up packs paid, never read by cap math.
+  `CREATE TABLE IF NOT EXISTS topup_usage (
+     week_start INTEGER NOT NULL,
+     model      TEXT NOT NULL,
+     counted    INTEGER NOT NULL DEFAULT 0,
+     prompt     INTEGER NOT NULL DEFAULT 0,
+     cached     INTEGER NOT NULL DEFAULT 0,
+     output     INTEGER NOT NULL DEFAULT 0,
+     requests   INTEGER NOT NULL DEFAULT 0,
+     failovers  INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (week_start, model)
+   ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS topup_usage_daily (
+     day     INTEGER NOT NULL,
+     model   TEXT NOT NULL,
+     counted INTEGER NOT NULL DEFAULT 0,
+     prompt  INTEGER NOT NULL DEFAULT 0,
+     cached  INTEGER NOT NULL DEFAULT 0,
+     output  INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (day, model)
+   ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS topup_tool_usage (
+     week_start INTEGER NOT NULL,
+     tool       TEXT NOT NULL,
+     counted    INTEGER NOT NULL DEFAULT 0,
+     real       INTEGER NOT NULL DEFAULT 0,
+     requests   INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (week_start, tool)
+   ) WITHOUT ROWID`,
   // The shared weekly budget actually drawn, per week and per requested budget model (ENG-428):
   // counted tokens x the model's rate x BUDGET_UNITS, so the rates' fractions stay whole.
   `CREATE TABLE IF NOT EXISTS budget_usage (
@@ -171,6 +200,49 @@ export function recordMeter(sql: MeterSql, record: MeterRecord): void {
   }
 }
 
+/**
+ * Records a request paid from a bonus grant or top-up pack (ENG-689) in the display-only top-up
+ * meters: the same math and columns as recordMeter's first inserts, never the plan's meters.
+ */
+export function recordTopupMeter(sql: MeterSql, record: MeterRecord): void {
+  const week = weekStart(record.now);
+  const day = dayStart(record.now);
+  const prompt = record.usage?.promptTokens ?? 0;
+  const cached = record.usage?.cachedTokens ?? 0;
+  const output = record.usage?.completionTokens ?? 0;
+  const counted = Math.max(0, Math.round(record.counted));
+  sql.exec(
+    `INSERT INTO topup_usage (week_start, model, counted, prompt, cached, output, requests, failovers) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT (week_start, model) DO UPDATE SET counted = counted + excluded.counted, prompt = prompt + excluded.prompt, cached = cached + excluded.cached,
+       output = output + excluded.output, requests = requests + 1, failovers = failovers + excluded.failovers`,
+    week,
+    record.model,
+    counted,
+    prompt,
+    cached,
+    output,
+    record.failover ? 1 : 0,
+  );
+  sql.exec(
+    `INSERT INTO topup_usage_daily (day, model, counted, prompt, cached, output) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT (day, model) DO UPDATE SET counted = counted + excluded.counted, prompt = prompt + excluded.prompt, cached = cached + excluded.cached, output = output + excluded.output`,
+    day,
+    record.model,
+    counted,
+    prompt,
+    cached,
+    output,
+  );
+  sql.exec(
+    `INSERT INTO topup_tool_usage (week_start, tool, counted, real, requests) VALUES (?, ?, ?, ?, 1)
+     ON CONFLICT (week_start, tool) DO UPDATE SET counted = counted + excluded.counted, real = real + excluded.real, requests = requests + 1`,
+    week,
+    record.tool,
+    counted,
+    prompt + output,
+  );
+}
+
 /** Drops rows older than METER_KEEP_DAYS. */
 export function pruneMeters(sql: MeterSql, now: number): void {
   const cutoff = dayStart(now) - METER_KEEP_DAYS * DAY_MS;
@@ -178,6 +250,9 @@ export function pruneMeters(sql: MeterSql, now: number): void {
   sql.exec("DELETE FROM model_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM model_usage_daily WHERE day < ?", cutoff);
   sql.exec("DELETE FROM tool_usage WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM topup_usage WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM topup_usage_daily WHERE day < ?", cutoff);
+  sql.exec("DELETE FROM topup_tool_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM budget_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM bonus_usage WHERE week_start < ?", weekCutoff);
   // The week's pro-rata upgrade extra (ENG-416) is week-scoped too: old weeks are dropped.
@@ -396,6 +471,12 @@ export interface MeterSnapshot {
   days: Array<{ day: number; counted: number; real: number; byModel: Record<string, number> }>;
   tools: Array<{ tool: string; counted: number; real: number; requests: number }>;
   bonusUsd: number;
+  /** Display-only top-up meters (ENG-689): grants and packs paid, never read by cap math. */
+  topup: {
+    models: MeterWeekRow[];
+    days: Array<{ day: number; counted: number; real: number; byModel: Record<string, number> }>;
+    tools: Array<{ tool: string; counted: number; real: number; requests: number }>;
+  };
 }
 
 export function meterSnapshot(sql: MeterSql, now: number): MeterSnapshot {
@@ -424,5 +505,29 @@ export function meterSnapshot(sql: MeterSql, now: number): MeterSnapshot {
     .exec<{ tool: string; counted: number; real: number; requests: number }>("SELECT tool, counted, real, requests FROM tool_usage WHERE week_start = ? ORDER BY counted DESC", week)
     .toArray()
     .map((row) => ({ tool: row.tool, counted: row.counted, real: row.real, requests: row.requests }));
-  return { weekStart: week, models, days, tools, bonusUsd: bonusUsdThisWeek(sql, now) };
+  const topupModels = sql
+    .exec<{ model: string; counted: number; prompt: number; cached: number; output: number; requests: number; failovers: number }>(
+      "SELECT model, counted, prompt, cached, output, requests, failovers FROM topup_usage WHERE week_start = ? ORDER BY model",
+      week,
+    )
+    .toArray()
+    .map((row) => ({ model: row.model, counted: row.counted, prompt: row.prompt, cached: row.cached, output: row.output, requests: row.requests, failovers: row.failovers, costUsd: 0, trialCounted: 0 }));
+  const topupDaily = sql
+    .exec<{ day: number; model: string; counted: number; prompt: number; output: number }>("SELECT day, model, counted, prompt, output FROM topup_usage_daily WHERE day >= ? ORDER BY day", week)
+    .toArray();
+  const topupDays: MeterSnapshot["topup"]["days"] = [];
+  for (let day = week; day < week + 7 * DAY_MS && day <= now; day += DAY_MS) {
+    const rows = topupDaily.filter((row) => row.day === day);
+    topupDays.push({
+      day,
+      counted: rows.reduce((sum, row) => sum + row.counted, 0),
+      real: rows.reduce((sum, row) => sum + row.prompt + row.output, 0),
+      byModel: Object.fromEntries(rows.map((row) => [row.model, row.counted])),
+    });
+  }
+  const topupTools = sql
+    .exec<{ tool: string; counted: number; real: number; requests: number }>("SELECT tool, counted, real, requests FROM topup_tool_usage WHERE week_start = ? ORDER BY counted DESC", week)
+    .toArray()
+    .map((row) => ({ tool: row.tool, counted: row.counted, real: row.real, requests: row.requests }));
+  return { weekStart: week, models, days, tools, bonusUsd: bonusUsdThisWeek(sql, now), topup: { models: topupModels, days: topupDays, tools: topupTools } };
 }

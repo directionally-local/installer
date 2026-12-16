@@ -30,7 +30,7 @@ import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { InternalAccountError } from "./internal-accounts.js";
-import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
+import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, recordTopupMeter, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
@@ -1236,6 +1236,19 @@ export class AccountObject extends DurableObject<AccountEnv> {
           failover: input.meter.failover,
           bonus: input.meter.bonus,
           ...(input.meter.trial ? { trial: true } : {}),
+          budget: budgetRate(input.budgetModel),
+          now: input.now,
+        });
+      }
+      if (input.meter && reservation.model && reservation.source === "topup") {
+        recordTopupMeter(this.ctx.storage.sql, {
+          model: reservation.model,
+          counted: finalCharged,
+          usage: input.usage ?? estimate?.usage,
+          costUsd: finalCost,
+          tool: input.meter.tool,
+          failover: input.meter.failover,
+          bonus: input.meter.bonus,
           budget: budgetRate(input.budgetModel),
           now: input.now,
         });
