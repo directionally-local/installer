@@ -141,8 +141,8 @@ function origin(raw: string): string {
   return raw.replace(/\/+$/, "").replace(/\/v1$/, "");
 }
 
-/** The saved credential: dl's own key, else Autopilot's free tier sign-in. */
-async function credentials(deps: UsageDeps, env: Env, now: number): Promise<{ origin: string; token: string } | undefined> {
+/** The saved credential: dl's own key, else Autopilot's free tier sign-in. Shared with `dl invite`. */
+export async function credentials(deps: UsageDeps, env: Env, now: number): Promise<{ origin: string; token: string } | undefined> {
   const key = await (deps.dlKey ?? (() => readDlKey(env)))();
   if (key?.key) return { origin: origin(key.baseUrl), token: key.key };
   // Autopilot's saved sign-in (or the pre-rename kimiflare config): its token, when not expired.

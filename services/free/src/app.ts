@@ -4953,10 +4953,14 @@ async function events(c: Ctx): Promise<Response> {  // An Autopilot key too: the
 const INVITE_WEEKLY_MS = 7 * DAY_MS;
 const INVITE_REQUEST_WINDOW_MS = DAY_MS;
 /**
- * POST /v1/invite/shown (ENG-479): the CLI asks, once at the end of a session, whether to show its
- * invite line. {show:true, line, link} at most once per account in 7 days, and only when the reward
- * is on, the account has a code and it made a request since the last day began (the session that
- * just ended did work). Answering true writes the invite_shown funnel row (surface "cli").
+ * POST /v1/invite/shown (ENG-479, ENG-699): the CLI asks for the person's invite line or link.
+ * - No body (the after-session line): {show:true, line, link} at most once per account in 7 days,
+ *   and only when the reward is on, the account has a code and it made a request since the last
+ *   day began (the session that just ended did work). Answering true writes the invite_shown
+ *   funnel row (surface "cli").
+ * - Body {"surface":"cli-invite"} (`dl invite`, ENG-699): always answers {show:true, line, link}
+ *   while the reward is on and the account has a code (no 7-day throttle, no request needed), and
+ *   writes the invite_shown row with surface "cli-invite".
  * {show:false} otherwise; never a 4xx for a quiet no.
  *
  * A harness key is allowed: `dl claude` and the other agents run on one, and this answer is the
@@ -4969,13 +4973,20 @@ async function inviteShown(c: Ctx): Promise<Response> {
   if (guarded) return guarded;
   c.callerId = identity.githubId;
   const { config, person } = await runtime(c);
-  if (!referralRewardOn(config) || !person?.referral) return json({ show: false });
+  const body = await readJson(c);
+  const explicit = body?.surface === "cli-invite";
+  const code = person?.referral?.code ?? (await directory(c).referralCode(identity.githubId));
+  if (!referralRewardOn(config) || !code) return json({ show: false });
   const now = c.now();
-  if (!(await directory(c).requestedSince(identity.githubId, now - INVITE_REQUEST_WINDOW_MS))) return json({ show: false });
-  if (await directory(c).inviteShownSince(identity.githubId, now - INVITE_WEEKLY_MS, "cli")) return json({ show: false });
-  const link = referralLink(config.referralLinkBase, person.referral.code);
+  if (!explicit) {
+    if (!(await directory(c).requestedSince(identity.githubId, now - INVITE_REQUEST_WINDOW_MS))) return json({ show: false });
+    if (await directory(c).inviteShownSince(identity.githubId, now - INVITE_WEEKLY_MS, "cli")) return json({ show: false });
+  }
+  const link = referralLink(config.referralLinkBase, code);
   const line = referralInviteLine(link, config.referralRewardRealTokens, REFERRAL_REWARD_DAYS);
-  await recordFunnel(c, { id: `invite:cli:${identity.githubId}:${now}`, at: now, event: "invite_shown", account: identity.githubId, props: { surface: "cli" } });
+  const surface = explicit ? "cli-invite" : "cli";
+  const id = explicit ? `invite:${surface}:${identity.githubId}:${crypto.randomUUID()}` : `invite:${surface}:${identity.githubId}:${now}`;
+  await recordFunnel(c, { id, at: now, event: "invite_shown", account: identity.githubId, props: { surface } });
   return json({ show: true, line, link });
 }
 

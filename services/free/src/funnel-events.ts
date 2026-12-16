@@ -22,8 +22,9 @@
  * not in the path because not every run makes it (it is skippable, and a first `dl <agent>` skips
  * the router altogether), so it never becomes the denominator of the step after it.
  *
- * `invite_shown` (ENG-479) is a branch event: one row per time the invite line is put in front of
- * a person, with `props.surface` = "cli" or "usage". Never the link, the code or a token.
+ * `invite_shown` (ENG-479, ENG-699) is a branch event: one row per time the invite line is put in
+ * front of a person, with `props.surface` = "cli", "usage", "invite" (the /invite page) or
+ * "cli-invite" (`dl invite`). Never the link, the code or a token.
  *
  * `checkout_clicked` and `checkout_redirected` (ENG-658) are branch/diagnostic events, not path
  * steps: a check that the plan page's click reached the API, and that the browser then navigated
@@ -65,7 +66,7 @@ export const FUNNEL_EVENTS = [
   // Experiment R1's branch events (ENG-478): their own counts are what's read.
   "r1_assigned",
   "r1_shown",
-  // ENG-479: the invite line was put in front of a person (props.surface: "cli" or "usage").
+  // ENG-479: the invite line was put in front of a person (props.surface: "cli", "usage", "invite" or "cli-invite").
   "invite_shown",
   // ENG-658: the plan page's own two checkout steps. Branch/diagnostic events, not path steps.
   "checkout_clicked",

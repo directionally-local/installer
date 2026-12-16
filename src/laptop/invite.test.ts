@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { INVITE_TIMEOUT_MS, inviteWanted, offerInvite, type InviteOffer } from "./invite.js";
+import { INVITE_COMMAND_TIMEOUT_MS, INVITE_TIMEOUT_MS, INVITE_USAGE, inviteCommand, inviteWanted, offerInvite, type InviteOffer } from "./invite.js";
+import type { DlKey } from "./dl-key.js";
+import type { UsageDeps } from "./usage.js";
 
 /**
  * ENG-479: the invite line after a clean interactive session. Print mode and CI get nothing; the
@@ -97,5 +99,81 @@ describe("offerInvite", () => {
     }));
     assert.equal(line, undefined);
     assert.equal(called, false);
+  });
+});
+
+const INVITE_KEY: DlKey = { key: "dl_sk_test", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "2026-12-04T00:00:00.000Z" };
+const LINK = "https://dl.new/r/me";
+
+function runInvite(args: string[], deps: Partial<UsageDeps> = {}) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text) };
+  return inviteCommand(args, io, { env: { NO_COLOR: "1", XDG_CONFIG_HOME: "/nonexistent-dl-invite-test" }, dlKey: async () => INVITE_KEY, ...deps } as UsageDeps).then((code) => ({ code, out: out.join(""), err: err.join("") }));
+}
+
+describe("dl invite (ENG-699)", () => {
+  it("prints the link and the service's invite line, asking as surface cli-invite", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const result = await runInvite([], {
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return Response.json({ show: true, link: LINK, line: LINE });
+      },
+    });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /https:\/\/dl\.new\/r\/me/);
+    assert.ok(result.out.includes(LINE), "the service's line is printed as sent");
+    assert.ok(!result.out.includes("dl_sk_test"), "the key is never printed");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.url, "https://api.dl.new/v1/invite/shown");
+    assert.equal(calls[0]!.init.method, "POST");
+    assert.equal(new Headers(calls[0]!.init.headers).get("authorization"), "Bearer dl_sk_test");
+    assert.deepEqual(JSON.parse(String(calls[0]!.init.body)), { surface: "cli-invite" });
+    assert.ok(calls[0]!.init.signal instanceof AbortSignal);
+    assert.equal(INVITE_COMMAND_TIMEOUT_MS, 5_000);
+  });
+
+  it("--json prints {link, line} only", async () => {
+    const result = await runInvite(["--json"], { fetch: async () => Response.json({ show: true, link: LINK, line: LINE, extra: "no" }) });
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(JSON.parse(result.out), { link: LINK, line: LINE });
+    assert.equal(result.err, "");
+  });
+
+  it("answers --help, and a bad argument is an error", async () => {
+    const help = await runInvite(["--help"], { fetch: async () => Response.json({}) });
+    assert.equal(help.code, 0);
+    assert.equal(help.out, INVITE_USAGE);
+    const bad = await runInvite(["nonsense"], { fetch: async () => Response.json({}) });
+    assert.equal(bad.code, 2);
+    assert.equal(bad.err, INVITE_USAGE);
+  });
+
+  it("not signed in: prints the sign-in guidance and exits 1 without calling the service", async () => {
+    let called = false;
+    const result = await runInvite([], { dlKey: async () => undefined, fetch: async () => { called = true; return Response.json({}); } });
+    assert.equal(result.code, 1);
+    assert.match(result.err, /Not signed in\. Run `dl login`/);
+    assert.equal(called, false);
+  });
+
+  it("a refused key, a failed read or show:false each give a clean message and exit 1", async () => {
+    const refused = await runInvite([], { fetch: async () => new Response("{}", { status: 401 }) });
+    assert.equal(refused.code, 1);
+    assert.match(refused.err, /dl key was not accepted/);
+
+    const failed = await runInvite([], { fetch: async () => new Response("nope", { status: 500 }) });
+    assert.equal(failed.code, 1);
+    assert.match(failed.err, /HTTP 500/);
+
+    const offline = await runInvite([], { fetch: async () => { throw new Error("offline"); } });
+    assert.equal(offline.code, 1);
+    assert.match(offline.err, /Could not reach dl\.new/);
+
+    const none = await runInvite([], { fetch: async () => Response.json({ show: false }) });
+    assert.equal(none.code, 1);
+    assert.match(none.err, /No invite link is available/);
+    assert.equal(none.out, "");
   });
 });

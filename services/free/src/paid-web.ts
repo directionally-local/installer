@@ -2068,12 +2068,18 @@ async function usageLive(c: Ctx): Promise<Response> {
   return json({ connected: first !== undefined, firstRequestAt: first ? new Date(first.at).toISOString() : null, cursor: rows[0]?.id ?? after, requests, line });
 }
 
-/** POST /web/invite/shown (ENG-479): the /usage page says it showed the invite line. Logged, never fails the page. */
+/**
+ * POST /web/invite/shown (ENG-479, ENG-699): the /usage or /invite page says it showed the invite
+ * line. Body {surface:"invite"} for the /invite page; no body (or anything else) is "usage".
+ * Logged, never fails the page.
+ */
 async function inviteShownEvent(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);
   if (caller instanceof Response) return caller;
+  const body = await readJson(c);
+  const surface = body?.surface === "invite" ? "invite" : "usage";
   try {
-    await directory(c).funnelEvent({ id: `invite:usage:${caller.account}:${crypto.randomUUID()}`, at: c.now(), event: "invite_shown", account: caller.account, props: { surface: "usage" } });
+    await directory(c).funnelEvent({ id: `invite:${surface}:${caller.account}:${crypto.randomUUID()}`, at: c.now(), event: "invite_shown", account: caller.account, props: { surface } });
   } catch {
     // Best effort: a lost row never stops the page.
   }
