@@ -251,6 +251,7 @@ describe("runtime settings (units)", () => {
       autoTopupRealTokens: 50_000_000,
       referralRewardRealTokens: 0,
       referralRewardMax: 10,
+      referralMonthsMax: 3,
       promoCouponId: "dlnew-bf-2026",
       promoStartsAt: Date.UTC(2026, 10, 27),
       promoEndsAt: Date.UTC(2026, 11, 13, 7, 59, 59),

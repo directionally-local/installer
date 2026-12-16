@@ -74,6 +74,14 @@ export type FreePlanSettingsConfig = {
   referralRewardRealTokens: number;
   /** The most referral rewards one referrer gets (default 10). */
   referralRewardMax: number;
+  /**
+   * Paid referrals that earn free months (ENG-695, GROWTH-265; default 3). When a referred
+   * person's FIRST paid plan invoice is taken (amount > 0: $0 invoices and trials never count)
+   * and the inviter is an active renewing Standard-plan subscriber, the invitee's next invoice
+   * carries their plan's monthly price as a Stripe customer balance credit and the inviter's
+   * next invoice one month of their own plan; at most this many per inviter. 0 = off.
+   */
+  referralMonthsMax: number;
 };
 
 export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
@@ -91,6 +99,7 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   autoTopupRealTokens: 50_000_000,
   referralRewardRealTokens: 0,
   referralRewardMax: 10,
+  referralMonthsMax: 3,
 };
 
 export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig, string>> = {
@@ -107,6 +116,7 @@ export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig
   autoTopupRealTokens: "AUTO_TOPUP_REAL_TOKENS",
   referralRewardRealTokens: "REFERRAL_REWARD_REAL_TOKENS",
   referralRewardMax: "REFERRAL_REWARD_MAX",
+  referralMonthsMax: "REFERRAL_MONTHS_MAX",
 };
 
 /** The share of the week's cap that sends the 80% notice and email. */
@@ -626,6 +636,20 @@ export const FREE_PLAN_SCHEMA = [
      counted    INTEGER NOT NULL DEFAULT 0,
      requests   INTEGER NOT NULL DEFAULT 0
    )`,
+  // Referral free months (ENG-695): one row per referred person whose FIRST paid plan invoice was
+  // credited, so a retried or replayed webhook credits once (UNIQUE referred_id). The inviter's cap
+  // counts these rows (referral_months_referrer).
+  `CREATE TABLE IF NOT EXISTS referral_months (
+     referred_id INTEGER PRIMARY KEY,
+     referrer_id INTEGER NOT NULL,
+     invoice_id  TEXT NOT NULL,
+     tier        TEXT NOT NULL,
+     invitee_cents  INTEGER NOT NULL,
+     inviter_cents  INTEGER NOT NULL,
+     outcome     TEXT NOT NULL,
+     at          INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS referral_months_referrer ON referral_months (referrer_id)`,
 ];
 
 export function insertFreePlan(sql: FreePlanSql, input: { account: number; githubId: number; emailNorm: string; now: number }): void {

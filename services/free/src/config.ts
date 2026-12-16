@@ -966,6 +966,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     autoTopupRealTokens: whole(env.AUTO_TOPUP_REAL_TOKENS, FREE_PLAN_DEFAULTS.autoTopupRealTokens, "AUTO_TOPUP_REAL_TOKENS"),
     referralRewardRealTokens: whole(env.REFERRAL_REWARD_REAL_TOKENS, FREE_PLAN_DEFAULTS.referralRewardRealTokens, "REFERRAL_REWARD_REAL_TOKENS"),
     referralRewardMax: whole(env.REFERRAL_REWARD_MAX, FREE_PLAN_DEFAULTS.referralRewardMax, "REFERRAL_REWARD_MAX"),
+    referralMonthsMax: whole(env.REFERRAL_MONTHS_MAX, FREE_PLAN_DEFAULTS.referralMonthsMax, "REFERRAL_MONTHS_MAX"),
     paused: flag(env.PAUSED, false, "PAUSED"),
     publicUrl: text(env.PUBLIC_URL)?.replace(/\/+$/, ""),
     webSignupUrl: webSignupUrl(env.WEB_SIGNUP_URL),

@@ -565,3 +565,21 @@ export function invoiceAmount(invoice: Record<string, any>): number {
   const value = Number(invoice.amount_paid ?? invoice.total ?? 0);
   return Number.isFinite(value) ? Math.round(value) : 0;
 }
+
+/**
+ * Credits a Stripe customer's balance by `amountCents` (ENG-695's referral free month): a
+ * customer balance transaction with a negative amount, which Stripe applies to the next invoice.
+ * Nothing for an amount that isn't above zero. `idempotencyKey` makes a retried call a no-op.
+ */
+export async function creditCustomerBalance(fetcher: Fetch, secretKey: string, input: { customerId: string; amountCents: number; description: string; idempotencyKey: string }): Promise<void> {
+  const amount = Math.round(input.amountCents);
+  if (!Number.isFinite(amount) || amount <= 0) return;
+  await stripeRequest(
+    fetcher,
+    secretKey,
+    "POST",
+    `/v1/customers/${encodeURIComponent(input.customerId)}/balance_transactions`,
+    { amount: -amount, currency: "usd", description: input.description },
+    input.idempotencyKey,
+  );
+}
