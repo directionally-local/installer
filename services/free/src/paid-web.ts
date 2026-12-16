@@ -1829,6 +1829,9 @@ async function cliPoll(c: Ctx): Promise<Response> {
     case "expired":
       return apiError(410, "expired_token", "This sign-in expired. Run the command again.");
   }
+  // ENG-706 follow-up: retry any carry that failed after its claim (a no-op when the approval's
+  // carry landed or this login carried no try key).
+  await flushTryCarries(c, polled.account);
   // The key's name: "dl" for dl itself (tool "dl"), "dl claude" for dl claude (the default), else `dl <tool>`.
   const toolName = polled.tool === "claude-code" ? "dl claude" : polled.tool === "dl" ? "dl" : `dl ${polled.tool}`;
   const base = `${toolName}${polled.deviceName ? ` on ${polled.deviceName}` : ""}`.slice(0, 56);
@@ -1901,8 +1904,26 @@ async function claimTryOnApprove(c: Ctx, accountNumber: number, userCode: string
   const eligible = person !== undefined && person.status === "active";
   const claimed = await directory(c).claimTry({ keyHash, account: accountNumber, eligible, settings: trySettingsOf(config), cachedTokenWeight: config.cachedTokenWeight, now: c.now() });
   if (!claimed.claimed) return "refused";
-  await account(c, accountNumber).carryTryUsage({ counted: claimed.counted, prompt: claimed.prompt, cached: claimed.cached, output: claimed.output, now: c.now() });
+  await flushTryCarries(c, accountNumber);
   return "claimed";
+}
+
+/**
+ * ENG-706 follow-up (Ash, 16 Dec): moves every claimed try key's usage into the account's week,
+ * once per key. Safe to call whenever the account is seen: a carry that failed after the claim
+ * (the key is already marked claimed in the directory) stays listed with `carried_at` NULL and is
+ * picked up by the next poll instead of being lost. Never throws.
+ */
+async function flushTryCarries(c: Ctx, accountNumber: number): Promise<void> {
+  try {
+    const dir = directory(c);
+    for (const carry of await dir.pendingTryCarries(accountNumber)) {
+      await account(c, accountNumber).carryTryUsage({ keyId: carry.id, counted: carry.counted, prompt: carry.prompt, cached: carry.cached, output: carry.output, now: c.now() });
+      await dir.markTryCarried(carry.id, c.now());
+    }
+  } catch (error) {
+    console.error("try key carry failed", error instanceof Error ? error.name : "error");
+  }
 }
 
 // ─── Usage ──────────────────────────────────────────────────────────────────

@@ -177,6 +177,18 @@ const DATACENTER_ORGS: readonly string[] = [
   "data center",
 ];
 
+/**
+ * Home connections whose network name carries a cloud keyword, so the check above would refuse
+ * them (Ash, 16 Dec): Google Fiber ("Google Fiber Inc.") and Cloudflare WARP ("Cloudflare WARP").
+ * Matched first, as a whole phrase; a real Google Cloud or Cloudflare, Inc. datacenter stays
+ * refused.
+ */
+const CONSUMER_ORGS: readonly string[] = ["google fiber", "cloudflare warp"];
+
+function isConsumerOrg(org: string): boolean {
+  return CONSUMER_ORGS.some((keyword) => org.includes(keyword));
+}
+
 /** Cloudflare's `IncomingRequestCfProperties` fields the datacenter check reads (absent outside Workers). */
 export interface RequestCf {
   asn?: number;
@@ -241,7 +253,7 @@ export function tryNetworkRefusal(ip: string, cf: RequestCf | undefined, blocked
   // Word-prefix check over the AS name ("Amazon.com, Inc." → amazon; "DIGITALOCEAN-ASN" →
   // digitalocean-…): a vendor name as a whole word (or a hyphenated part starting with it), so
   // ordinary ISPs that merely contain a substring ("colo" in "colombia") aren't caught.
-  if (org) {
+  if (org && !isConsumerOrg(org)) {
     const words = org.split(/[^a-z0-9-]+/).filter(Boolean);
     for (const keyword of DATACENTER_ORGS) {
       if (keyword.includes(" ")) {
@@ -288,7 +300,8 @@ export const TRY_KEY_SCHEMA = [
      carried_counted INTEGER,
      carried_prompt  INTEGER,
      carried_cached  INTEGER,
-     carried_output  INTEGER
+     carried_output  INTEGER,
+     carried_at      INTEGER
    )`,
   `CREATE INDEX IF NOT EXISTS try_keys_ip ON try_keys (ip_net, created_at)`,
   `CREATE INDEX IF NOT EXISTS try_keys_device ON try_keys (device_id, created_at)`,
@@ -349,6 +362,7 @@ export interface TryKeyRow {
   carried_prompt: number | null;
   carried_cached: number | null;
   carried_output: number | null;
+  carried_at: number | null;
 }
 
 export type TryKeyState = "live" | "spent" | "expired" | "claimed";
@@ -631,6 +645,35 @@ export function tryClaimKey(sql: TryKeySql, input: { keyHash: string; account: n
   );
   recordFunnelEvent(sql, { id: `try_claim:${row.id}`, at: input.now, event: "try_claimed", props: { tool: row.tool } as FunnelProps });
   return { claimed: true, account: input.account, counted, prompt: row.prompt, cached: row.cached, output: row.output, week };
+}
+
+/** A claimed key's usage that has not yet been moved into the claiming account's week. */
+export interface PendingTryCarry {
+  id: string;
+  counted: number;
+  prompt: number;
+  cached: number;
+  output: number;
+}
+
+/**
+ * ENG-706 follow-up (Ash, 16 Dec): claimed keys whose carried usage is not in the account's meter
+ * yet. `carried_at` is set once the carry lands, so a carry that failed after the claim (the key
+ * is already marked claimed) is retried, never lost.
+ */
+export function pendingTryCarries(sql: TryKeySql, account: number): PendingTryCarry[] {
+  return sql
+    .exec<{ id: string; carried_counted: number | null; carried_prompt: number | null; carried_cached: number | null; carried_output: number | null }>(
+      "SELECT id, carried_counted, carried_prompt, carried_cached, carried_output FROM try_keys WHERE claimed_by = ? AND carried_at IS NULL",
+      account,
+    )
+    .toArray()
+    .map((row) => ({ id: row.id, counted: row.carried_counted ?? 0, prompt: row.carried_prompt ?? 0, cached: row.carried_cached ?? 0, output: row.carried_output ?? 0 }));
+}
+
+/** Marks a claimed key's carried usage as moved into the account's meter. */
+export function markTryCarried(sql: TryKeySql, id: string, now: number): void {
+  sql.exec("UPDATE try_keys SET carried_at = ? WHERE id = ? AND carried_at IS NULL", now, id);
 }
 
 // ─── Admin report ────────────────────────────────────────────────────────────

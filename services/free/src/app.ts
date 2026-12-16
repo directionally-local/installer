@@ -5791,8 +5791,6 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
   const user = `dl-${(await sha256Hex(`try:${tryKeyId}`)).slice(0, 32)}`;
   const started = now;
   const settings = trySettingsOf(config);
-  const attempts: Array<{ model: FreeModel; provider: Upstream }> = [];
-  void attempts;
   const reserveTry = async (model: FreeModel, provider: Upstream): Promise<{ reservationId: string; maxTokens: number; remainingCounted: number; expiresAt: number } | Response> => {
     const out = await dir.reserveTry({
       keyId: tryKeyId,
