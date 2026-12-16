@@ -1,9 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { gunzipSync } from "node:zlib";
 import { createService, type Service } from "./harness.js";
 import { accountObjectName } from "../src/accounts.js";
-import { EXPORT_PATH } from "../src/export.js";
+import { EXPORT_PATH, streamExportObject } from "../src/export.js";
+import { isRawTelemetryTable } from "../../shared/src/do-export.js";
 
 /** ENG-574: the free service's export endpoint, its auth and its rate limit. */
 
@@ -30,6 +32,67 @@ async function lines(response: Response): Promise<Line[]> {
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line) as Line);
+}
+
+/** The object's own SQLite database, read directly as an oracle for the export tests. */
+function rawDb(target: Service, namespace: "DIRECTORY" | "ACCOUNT" | "AUTH" | "STATUS", name: string): DatabaseSync {
+  const ns = target.namespaces[namespace] as unknown as { instances: Map<string, { state: { db: DatabaseSync } }> };
+  return ns.instances.get(name)!.state.db;
+}
+
+/** Every table's rows straight from SQLite, in SQLite's own table order. */
+function rawTables(db: DatabaseSync, options: { userDataOnly?: boolean } = {}): Record<string, unknown[]> {
+  const names = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 4) != '_cf_' ORDER BY name").all() as { name: string }[]).map((row) => row.name);
+  const dump: Record<string, unknown[]> = {};
+  for (const name of names) {
+    if (options.userDataOnly && isRawTelemetryTable(name)) continue;
+    dump[name] = (db.prepare(`SELECT * FROM "${name.replace(/"/g, '""')}"`).all() as Record<string, unknown>[]).map((row) => ({ ...row }));
+  }
+  return dump;
+}
+
+/** Counts each row JSON string so a duplicate or missing row is caught regardless of order. */
+function multiset(rows: unknown[]): string[] {
+  return rows.map((row) => JSON.stringify(row)).sort();
+}
+
+function assertSameTables(actual: Record<string, unknown[]>, expected: Record<string, unknown[]>): void {
+  assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), "table set matches");
+  for (const table of Object.keys(expected)) {
+    assert.deepEqual(multiset(actual[table] ?? []), multiset(expected[table]!), `${table}: every row exactly once`);
+  }
+}
+
+/** Walks exportChunk with the given limits until next is null, concatenating rows per table. */
+async function collectChunks(
+  source: { exportChunk(cursor: unknown, limits?: unknown): Promise<{ tables: string[]; entries: Array<{ table: string; rows: unknown[] }>; next: unknown }> },
+  limits: { maxRows?: number; maxBytes?: number },
+): Promise<{ tables: Record<string, unknown[]>; order: string[]; calls: number; maxRowsInChunk: number; tableOrder: string[] }> {
+  const tables: Record<string, unknown[]> = {};
+  const order: string[] = [];
+  let cursor: unknown = null;
+  let calls = 0;
+  let maxRowsInChunk = 0;
+  let tableOrder: string[] = [];
+  for (;;) {
+    const chunk = await source.exportChunk(cursor, limits);
+    calls++;
+    assert.ok(calls < 100_000, "chunk walk terminates");
+    tableOrder = chunk.tables;
+    let rowsInChunk = 0;
+    for (const entry of chunk.entries) {
+      if (!tables[entry.table]) {
+        tables[entry.table] = [];
+        order.push(entry.table);
+      }
+      tables[entry.table]!.push(...entry.rows);
+      rowsInChunk += entry.rows.length;
+    }
+    maxRowsInChunk = Math.max(maxRowsInChunk, rowsInChunk);
+    if (chunk.next === null) break;
+    cursor = chunk.next;
+  }
+  return { tables, order, calls, maxRowsInChunk, tableOrder };
 }
 
 describe("POST /admin/export/durable-objects", () => {
@@ -129,5 +192,72 @@ describe("POST /admin/export/durable-objects", () => {
     assert.equal(limited.status, 429);
     assert.ok(Number(limited.headers.get("retry-after")) > 0);
     assert.equal(limited.headers.get("cache-control"), "no-store");
+  });
+
+  it("pages the Directory export in tiny chunks without losing or duplicating a row (ENG-691)", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 502, login: "person502", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    const directory = target.directory();
+
+    const walked = await collectChunks(directory, { maxRows: 1, maxBytes: 64 });
+    assert.ok(walked.calls > 1, "tiny limits really split the export across RPCs");
+    assert.ok(walked.maxRowsInChunk <= 1, "row cap honoured");
+    assert.deepEqual(walked.order, walked.tableOrder, "tables stream in export order");
+    assertSameTables(walked.tables, rawTables(rawDb(target, "DIRECTORY", "directory"), { userDataOnly: true }));
+
+    await assert.rejects(() => directory.exportChunk({ table: "no_such_table", cursor: null }, {}), /table_not_exportable/);
+  });
+
+  it("chunks account, auth and status tables without losing or duplicating a row (ENG-691)", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 502, login: "person502", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    const auth = target.namespaces.AUTH!.getByName("auth") as { exportChunk(cursor: unknown, limits?: unknown): Promise<{ tables: string[]; entries: Array<{ table: string; rows: unknown[] }>; next: unknown }> };
+    const status = target.namespaces.STATUS!.getByName("status") as typeof auth;
+
+    for (const [id, name, object] of [
+      [501, accountObjectName(501), target.account(501)],
+      [502, accountObjectName(502), target.account(502)],
+    ] as const) {
+      const walked = await collectChunks(object, { maxRows: 1, maxBytes: 64 });
+      assert.ok(walked.calls > 1, `${name}: tiny limits split across RPCs`);
+      assert.ok(walked.maxRowsInChunk <= 1, `${name}: row cap honoured`);
+      assertSameTables(walked.tables, rawTables(rawDb(target, "ACCOUNT", name)));
+      assert.ok(id > 0);
+    }
+
+    for (const [name, object, namespace] of [
+      ["auth", auth, "AUTH"],
+      ["status", status, "STATUS"],
+    ] as const) {
+      const walked = await collectChunks(object, { maxRows: 1, maxBytes: 64 });
+      assertSameTables(walked.tables, rawTables(rawDb(target, namespace, name)));
+    }
+
+    const account = target.account(501);
+    await assert.rejects(() => account.exportChunk({ table: "no_such_table", cursor: null }, {}), /table_not_exportable/);
+  });
+
+  it("streams an object line as fragments in exactly the wire format the backup puller parses", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    const directory = target.directory();
+
+    const fragments: string[] = [];
+    for await (const fragment of streamExportObject("directory", "directory", directory, { maxRows: 1, maxBytes: 64 })) fragments.push(fragment);
+    assert.ok(fragments.length > 2, "the object line is emitted in several fragments");
+    const text = fragments.join("");
+
+    // Compact JSON, the old key order, and one trailing newline: byte-for-byte what JSON.stringify
+    // of the old whole-object line produced.
+    assert.ok(text.startsWith('{"type":"object","kind":"directory","name":"directory","tables":{'));
+    assert.ok(text.endsWith("}}\n"));
+    assert.equal(text.trimEnd(), JSON.stringify(JSON.parse(text)));
+    const parsed = JSON.parse(text) as { type: string; kind: string; name: string; tables: Record<string, unknown[]> };
+    assert.deepEqual(Object.keys(parsed), ["type", "kind", "name", "tables"]);
+    const expected = rawTables(rawDb(target, "DIRECTORY", "directory"), { userDataOnly: true });
+    assert.deepEqual(Object.keys(parsed.tables), Object.keys(expected), "table order unchanged");
+    assertSameTables(parsed.tables, expected);
   });
 });

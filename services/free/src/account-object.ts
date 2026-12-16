@@ -1,5 +1,5 @@
 import { DurableObject, type DurableObjectNamespace, type DurableObjectState } from "cloudflare:workers";
-import { exportTables, type TableDump } from "../../shared/src/do-export.js";
+import { buildExportChunk, exportTables, tableNames, type ExportChunk, type ExportChunkCursor, type ExportPageLimits, type TableDump } from "../../shared/src/do-export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import type { DirectoryObject, RequestRecord } from "./directory-object.js";
 import type { Policy } from "./queue.js";
@@ -643,6 +643,14 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /** Every table's rows, for the export (ENG-574). Read-only. */
   async exportData(): Promise<{ tables: TableDump }> {
     return { tables: exportTables(this.ctx.storage.sql) };
+  }
+
+  /**
+   * One chunk of this object's tables, for the export (ENG-691): rows paged so no single RPC
+   * return can grow past Cloudflare's 32 MiB limit. Read-only.
+   */
+  async exportChunk(cursor: ExportChunkCursor | null = null, limits: ExportPageLimits = {}): Promise<ExportChunk> {
+    return buildExportChunk(this.ctx.storage.sql, tableNames(this.ctx.storage.sql), cursor, limits);
   }
 
 
