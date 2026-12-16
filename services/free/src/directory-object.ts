@@ -252,6 +252,8 @@ export interface PersonRow {
   email_at: number | null;
   /** 1 once the person pressed stop on an email's unsubscribe link: no more user emails. */
   email_stop: number;
+  /** When the person pressed the unsubscribe link (Unix ms); NULL for older stops (not recorded before 2026-12-17) and for subscribed people. */
+  email_stop_at: number | null;
   /** ENG-607: the account's first and last touch (web-signup.ts Touch JSON), and when the last was taken. */
   first_touch: string | null;
   last_touch: string | null;
@@ -1480,6 +1482,7 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["people", "email_norm", "TEXT"],
   // Set by the unsubscribe link in emails to users.
   ["people", "email_stop", "INTEGER NOT NULL DEFAULT 0"],
+  ["people", "email_stop_at", "INTEGER"],
   // ENG-697: the optional "How did you hear about dl?" answer at sign-up ("skipped" counts as an answer).
   ["people", "heard_from", "TEXT"],
   ["people", "heard_from_text", "TEXT"],
@@ -2808,6 +2811,104 @@ export class DirectoryObject extends DurableObject {
     return out;
   }
 
+  /** ENG-703: unsubscribe counts and email volume since a time, counts only, never addresses. */
+  async emailStats(input: { since: number; weekStart: number }): Promise<{
+    unsubscribed: { allTime: number; thisWeek: number; dated: number; earliestAt: number | null };
+    volume: { emailsSent: number; recipients: number; recipients5plus: number; recipients10plus: number; byGroup: Array<{ group: string; emails: number; recipients: number }> };
+  }> {
+    const sql = this.ctx.storage.sql;
+    const unsub = sql
+      .exec<{ all_time: number; this_week: number; dated: number; earliest_at: number | null }>(
+        `SELECT COUNT(*) AS all_time,
+                COUNT(CASE WHEN email_stop_at >= ? THEN 1 END) AS this_week,
+                COUNT(email_stop_at) AS dated,
+                MIN(email_stop_at) AS earliest_at
+           FROM people
+          WHERE email_stop = 1`,
+        input.weekStart,
+      )
+      .toArray()[0];
+    const totals = sql
+      .exec<{ emails_sent: number; recipients: number }>(
+        `WITH sends AS (
+           SELECT COALESCE(NULLIF(p.email_norm, ''), NULLIF(p.email, ''), 'github:' || ue.github_id) AS recipient,
+                  CASE WHEN ue.kind = 'broadcast' THEN 'broadcast.' || ue.period ELSE ue.kind END AS grp
+             FROM user_emails ue
+             LEFT JOIN people p ON p.github_id = ue.github_id
+            WHERE ue.status = 'sent' AND COALESCE(ue.sent_at, ue.claimed_at) >= ?
+           UNION ALL
+           SELECT e.address AS recipient, e.purpose AS grp
+             FROM email_log e
+            WHERE e.ts >= ? AND e.source != 'broadcast'
+         )
+         SELECT COUNT(*) AS emails_sent, COUNT(DISTINCT recipient) AS recipients FROM sends`,
+        input.since,
+        input.since,
+      )
+      .toArray()[0];
+    let recipients5plus = 0;
+    let recipients10plus = 0;
+    for (const row of sql
+      .exec<{ recipient: string; n: number }>(
+        `WITH sends AS (
+           SELECT COALESCE(NULLIF(p.email_norm, ''), NULLIF(p.email, ''), 'github:' || ue.github_id) AS recipient
+             FROM user_emails ue
+             LEFT JOIN people p ON p.github_id = ue.github_id
+            WHERE ue.status = 'sent' AND COALESCE(ue.sent_at, ue.claimed_at) >= ?
+           UNION ALL
+           SELECT e.address AS recipient
+             FROM email_log e
+            WHERE e.ts >= ? AND e.source != 'broadcast'
+         )
+         SELECT recipient, COUNT(*) AS n FROM sends GROUP BY recipient`,
+        input.since,
+        input.since,
+      )
+      .toArray()) {
+      const n = Number(row.n);
+      if (n >= 5) recipients5plus += 1;
+      if (n >= 10) recipients10plus += 1;
+    }
+    const byGroup = sql
+      .exec<{ grp: string; emails: number; recipients: number }>(
+        `WITH sends AS (
+           SELECT COALESCE(NULLIF(p.email_norm, ''), NULLIF(p.email, ''), 'github:' || ue.github_id) AS recipient,
+                  CASE WHEN ue.kind = 'broadcast' THEN 'broadcast.' || ue.period ELSE ue.kind END AS grp
+             FROM user_emails ue
+             LEFT JOIN people p ON p.github_id = ue.github_id
+            WHERE ue.status = 'sent' AND COALESCE(ue.sent_at, ue.claimed_at) >= ?
+           UNION ALL
+           SELECT e.address AS recipient, e.purpose AS grp
+             FROM email_log e
+            WHERE e.ts >= ? AND e.source != 'broadcast'
+         )
+         SELECT grp AS grp, COUNT(*) AS emails, COUNT(DISTINCT recipient) AS recipients
+           FROM sends
+          GROUP BY grp
+          ORDER BY emails DESC, grp ASC
+          LIMIT 25`,
+        input.since,
+        input.since,
+      )
+      .toArray()
+      .map((row) => ({ group: row.grp, emails: Number(row.emails), recipients: Number(row.recipients) }));
+    return {
+      unsubscribed: {
+        allTime: Number(unsub?.all_time ?? 0),
+        thisWeek: Number(unsub?.this_week ?? 0),
+        dated: Number(unsub?.dated ?? 0),
+        earliestAt: unsub?.earliest_at === null || unsub?.earliest_at === undefined ? null : Number(unsub.earliest_at),
+      },
+      volume: {
+        emailsSent: Number(totals?.emails_sent ?? 0),
+        recipients: Number(totals?.recipients ?? 0),
+        recipients5plus,
+        recipients10plus,
+        byGroup,
+      },
+    };
+  }
+
   /** ENG-704: how many of these people are already at the weekly cap (2+ capped emails in 7 days). */
   async countAtCap(githubIds: number[], now: number): Promise<number> {
     if (githubIds.length === 0) return 0;
@@ -3367,10 +3468,10 @@ export class DirectoryObject extends DurableObject {
   }
 
   /** The unsubscribe link: no more emails to this person. False when there is no such person. */
-  async setEmailStop(githubId: number): Promise<boolean> {
+  async setEmailStop(githubId: number, now: number = Date.now()): Promise<boolean> {
     const sql = this.ctx.storage.sql;
     if (sql.exec("SELECT 1 FROM people WHERE github_id = ?", githubId).toArray().length === 0) return false;
-    sql.exec("UPDATE people SET email_stop = 1 WHERE github_id = ?", githubId);
+    sql.exec("UPDATE people SET email_stop = 1, email_stop_at = COALESCE(email_stop_at, ?) WHERE github_id = ?", now, githubId);
     return true;
   }
 

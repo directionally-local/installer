@@ -3,7 +3,7 @@ import type { FreeConfig } from "./config.js";
 import { json } from "./errors.js";
 import { plausibleEmail } from "./email-guard.js";
 import { timingSafeEqual } from "../../shared/src/auth.js";
-import { DAY_MS } from "./week.js";
+import { DAY_MS, weekStart } from "./week.js";
 
 /**
  * The shared email log (ENG-674): one queryable record of every outbound user email, written by
@@ -262,4 +262,19 @@ export async function adminEmailLog(c: Ctx, _config: FreeConfig): Promise<Respon
   const directory = c.env.DIRECTORY.getByName("directory");
   const [entries, capSkips] = await Promise.all([directory.listEmailLog(parsed.value), directory.emailCapSkips(c.now())]);
   return json({ entries, capSkips });
+}
+
+/** ENG-703: the admin read (GET /admin/emails/stats): unsubscribe counts and email volume, counts only. */
+export async function adminEmailStats(c: Ctx): Promise<Response> {
+  const daysRaw = c.url.searchParams.get("days");
+  let days = 7;
+  if (daysRaw !== null && daysRaw.trim() !== "") {
+    days = Number(daysRaw);
+    if (!Number.isInteger(days) || days < 1 || days > 90) return json({ error: "days must be an integer from 1 to 90." }, 400);
+  }
+  const now = c.now();
+  const since = now - days * DAY_MS;
+  const weekStartMs = weekStart(now);
+  const stats = await c.env.DIRECTORY.getByName("directory").emailStats({ since, weekStart: weekStartMs });
+  return json({ now, days, since, weekStart: weekStartMs, unsubscribed: stats.unsubscribed, volume: stats.volume });
 }
