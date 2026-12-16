@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { createService, luminalUsage, MODEL, openRelayUsage, servedRecently, sse, type Service } from "./harness.js";
@@ -132,6 +132,97 @@ describe("degenerate output: the check", () => {
     assert.equal(caught, "special_tokens");
     assert.ok(text.includes('"code":"degenerate_stream"'));
     assert.ok((text.match(/place_holder/g) ?? []).length < 20);
+  });
+});
+
+describe("empty-completion guard timeout (ENG-378)", () => {
+  const encoder = new TextEncoder();
+  const line = (delta: Record<string, unknown>) => encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`);
+
+  it("times out a reasoning-only stream instead of waiting forever", async () => {
+    let cancelled = "";
+    let n = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        n += 1;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        controller.enqueue(line({ reasoning_content: `considering option ${n}; ` }));
+      },
+      cancel(reason) {
+        cancelled = String(reason);
+      },
+    });
+    const started = Date.now();
+    const guarded = await guardStream(body, { emptyOnTruncated: true, emptyWaitMs: 50, onDegenerate: () => assert.fail("not junk") });
+    assert.deepEqual(guarded, { empty: true, timedOut: true });
+    assert.ok(Date.now() - started < 1_000);
+    assert.equal(cancelled, "empty-timeout");
+  });
+
+  it("times out a stream that stalls after reasoning deltas", async () => {
+    let release: () => void = () => undefined;
+    const stall = new Promise<void>((resolve) => (release = resolve));
+    let reads = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        reads += 1;
+        if (reads <= 2) return controller.enqueue(line({ reasoning_content: "still thinking" }));
+        await stall;
+      },
+    });
+    const started = Date.now();
+    const guarded = await guardStream(body, { emptyOnTruncated: true, emptyWaitMs: 50, onDegenerate: () => assert.fail("not junk") });
+    assert.deepEqual(guarded, { empty: true, timedOut: true });
+    assert.ok(Date.now() - started < 1_000);
+    release();
+  });
+
+  it("passes a reasoning response whose visible content arrives at 45s (inside the 60s deadline)", async () => {
+    const encoder = new TextEncoder();
+    const line = (delta: Record<string, unknown>) => encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`);
+    mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    try {
+      const reasoning = line({ reasoning_content: "thinking for a while" });
+      const content = line({ content: "the answer" });
+      let pulls = 0;
+      let secondPull: () => void = () => undefined;
+      const secondPullCalled = new Promise<void>((resolve) => (secondPull = resolve));
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) return controller.enqueue(reasoning);
+          // Visible content at 45s: past the old 20s limit, inside the 60s deadline.
+          setTimeout(() => {
+            controller.enqueue(content);
+            controller.close();
+          }, 45_000);
+          secondPull();
+        },
+      });
+      const pending = guardStream(body, { emptyOnTruncated: true, onDegenerate: () => assert.fail("not junk") });
+      await secondPullCalled;
+      mock.timers.tick(44_999);
+      mock.timers.tick(1);
+      const guarded = await pending;
+      assert.ok("stream" in guarded, JSON.stringify(guarded));
+      const text = await new Response(guarded.stream).text();
+      assert.equal(text, new TextDecoder().decode(reasoning) + new TextDecoder().decode(content));
+      assert.equal(Date.now(), 1_045_000);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("leaves a normal reasoning response alone when visible content arrives in time", async () => {
+    const pieces = ["thinking...", "more thinking..."];
+    const original = await reasoningStream(pieces, [{ choices: [{ index: 0, delta: { content: "answer" }, finish_reason: "stop" }] }]).text();
+    const guarded = await guardStream(reasoningStream(pieces, [{ choices: [{ index: 0, delta: { content: "answer" }, finish_reason: "stop" }] }]).body!, {
+      emptyOnTruncated: true,
+      emptyWaitMs: 5_000,
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    assert.equal(await new Response(guarded.stream).text(), original);
   });
 });
 

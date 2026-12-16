@@ -7861,9 +7861,26 @@ async function compatibleChat(
     });
     if ("degenerate" in guarded) return degenerateHead(guarded.degenerate, "head");
     if ("empty" in guarded) {
-      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !input.retry, ttfbMs, upstreamId, upstreamStatus: httpStatus });
+      // ENG-378: a reasoning-only or stalled head with no visible content in time fails fast with
+      // a timeout instead of holding the caller silent; it still settles as a failed attempt.
+      const timedOut = guarded.timedOut === true;
+      const allowance = await settle(undefined, timedOut ? "upstream_timeout" : "upstream_empty", {
+        chargeNothing: true,
+        upstreamError: true,
+        ...(timedOut ? { outcome: "timeout" as const } : { outcome: "error" as const }),
+        visibleError: !input.retry,
+        ttfbMs,
+        upstreamId,
+        upstreamStatus: httpStatus,
+      });
       if (input.retry) return input.retry();
-      return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+      return apiError(
+        503,
+        timedOut ? "upstream_timeout" : "upstream_unavailable",
+        timedOut ? UPSTREAM_TIMEOUT_MESSAGE : UPSTREAM_UNAVAILABLE_MESSAGE,
+        { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, ...(timedOut ? { reason: "empty_content_timeout" } : {}), upstream: target.upstream },
+        { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) },
+      );
     }
     const head = guarded.stream;
     const metered = meterStream(

@@ -48,6 +48,15 @@ const HEAD_MAX_BYTES = 256 * 1024;
  * cancel; that stream is watched as it passes instead (no retry, but cut on junk).
  */
 export const HEAD_WAIT_MS = 3_000;
+/**
+ * Autoloops only (ENG-378): the longest the head may wait for visible content (text or a tool
+ * call) after the caller asked for reasoning. It still buffers past HEAD_CHARS until visible
+ * content, finish_reason, `[DONE]`/end or the byte cap, but a stream that only sends reasoning
+ * deltas (or stalls after them) is cancelled at this deadline and reported as a timeout, so the
+ * turn can fail fast and retry elsewhere. A normal reasoning response that reaches visible
+ * content within the window is left alone.
+ */
+export const EMPTY_VISIBLE_WAIT_MS = 60_000;
 
 /** Why `text` (recent output) is degenerate, or undefined when it isn't. */
 export function degenerate(text: string): DegenerateReason | undefined {
@@ -159,7 +168,7 @@ export const DEGENERATE_ERROR_MESSAGE = "The model started repeating junk instea
 const cutEvent = (): Uint8Array =>
   new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: DEGENERATE_ERROR_MESSAGE, type: "upstream_error", code: "degenerate_stream" } })}\n\ndata: [DONE]\n\n`);
 
-export type GuardResult = { degenerate: DegenerateInfo } | { empty: true } | { stream: ReadableStream<Uint8Array> };
+export type GuardResult = { degenerate: DegenerateInfo } | { empty: true; timedOut?: boolean } | { stream: ReadableStream<Uint8Array> };
 
 /**
  * Reads the head of `body` (HEAD_CHARS of output, or the stream's end or finish, whichever is
@@ -169,8 +178,11 @@ export type GuardResult = { degenerate: DegenerateInfo } | { empty: true } | { s
  *
  * When `emptyOnTruncated` is true (Autoloops only), the head loop keeps buffering until it sees
  * visible assistant content, a finish_reason, `[DONE]`/end, or the byte cap — regardless of
- * HEAD_CHARS and without the one-shot HEAD_WAIT_MS deadline — so a stream that ends with
- * `finish_reason: "length"` and no visible content can be returned as `{ empty: true }`.
+ * HEAD_CHARS and the one-shot HEAD_WAIT_MS deadline — so a stream that ends with
+ * `finish_reason: "length"` and no visible content can be returned as `{ empty: true }`. ENG-378:
+ * that wait is bounded by `emptyWaitMs` (default EMPTY_VISIBLE_WAIT_MS); if no visible content /
+ * finish / end arrives in time, the upstream is cancelled and `{ empty: true, timedOut: true }`
+ * is returned (reasoning-only or stalled streams fail fast instead of holding the caller silent).
  *
  * `"no-visible"` (every upstream but OpenRouter, ENG-385) reads the same way, but also returns
  * `{ empty: true }` for a stream that ended with no visible content once its head is in (the
@@ -180,9 +192,10 @@ export type GuardResult = { degenerate: DegenerateInfo } | { empty: true } | { s
  * model that thinks silently for longer is passed through (its first byte reaches the client, and
  * a client that cancels is handled) rather than held with no response at all.
  */
-export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyOnTruncated?: boolean | "no-visible" }): Promise<GuardResult> {
+export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyWaitMs?: number; emptyOnTruncated?: boolean | "no-visible" }): Promise<GuardResult> {
   const headChars = options.headChars ?? HEAD_CHARS;
   const headWaitMs = options.headWaitMs ?? HEAD_WAIT_MS;
+  const emptyWaitMs = options.emptyWaitMs ?? EMPTY_VISIBLE_WAIT_MS;
   const emptyOnTruncated = options.emptyOnTruncated ?? false;
   // Both modes wait for visible content (or the stream's end) instead of HEAD_CHARS.
   const waitForContent = emptyOnTruncated !== false;
@@ -197,27 +210,41 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   let headBytes = 0;
   let ended = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let emptyTimer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"wait">((resolve) => {
     timer = setTimeout(() => resolve("wait"), headWaitMs);
   });
+  const emptyDeadline = new Promise<"empty-timeout">((resolve) => {
+    if (emptyOnTruncated === true) emptyTimer = setTimeout(() => resolve("empty-timeout"), emptyWaitMs);
+  });
   const guard = { sse, onCaught: () => caught, onDegenerate: options.onDegenerate };
+  const startedAt = Date.now();
   try {
     while (!caught && !sse.finished && (waitForContent ? !sse.hasVisibleContent : watch.chars < headChars) && headBytes < HEAD_MAX_BYTES) {
+      // ENG-378: the timer alone can be starved by a fast chunk flood; check the wall clock too.
+      if (emptyOnTruncated === true && Date.now() - startedAt >= emptyWaitMs) {
+        await reader.cancel("empty-timeout").catch(() => undefined);
+        return { empty: true, timedOut: true };
+      }
       const pending = reader.read();
-      let result: ReadableStreamReadResult<Uint8Array> | "wait";
+      let result: ReadableStreamReadResult<Uint8Array> | "wait" | "empty-timeout";
       try {
-        // Only Autoloops waits as long as it takes (`true`): every other mode puts the head wait
-        // first so a thinking model's first byte reaches the client and a cancel during the head
-        // is not a deadlock (a slow head is passed through, not judged).
-        const racing = emptyOnTruncated === true ? [pending] : [pending, deadline];
+        // Only Autoloops keeps buffering until visible content (`true`), bounded by emptyWaitMs;
+        // every other mode puts the shorter head wait first so a thinking model's first byte
+        // reaches the client and a cancel during the head is not a deadlock.
+        const racing = emptyOnTruncated === true ? [pending, emptyDeadline] : [pending, deadline];
         result = await Promise.race(racing);
       } catch (error) {
         // A failed read in the head: replay what came and let the failure surface as before.
         return { stream: replay(head, reader, undefined, { failure: error }) };
       }
+      if (result === "empty-timeout") {
+        // ENG-378: only reasoning deltas arrived (or the stream stalled) and no visible content in time.
+        await reader.cancel("empty-timeout").catch(() => undefined);
+        return { empty: true, timedOut: true };
+      }
       // Too slow to judge before answering: the read still under way is the stream's next chunk.
-      // This only applies when not in emptyOnTruncated mode (Autoloops), where we wait as long as
-      // it takes for visible content or finish_reason.
+      // This only applies when not in emptyOnTruncated mode (Autoloops).
       if (result === "wait") return { stream: replay(head, reader, guard, { pending }) };
       if (result.done) {
         sse.push(undefined);
@@ -230,6 +257,7 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
     }
   } finally {
     clearTimeout(timer);
+    clearTimeout(emptyTimer);
   }
   if (caught) {
     await reader.cancel("degenerate").catch(() => undefined);
