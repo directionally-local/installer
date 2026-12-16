@@ -113,7 +113,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `FIREWORKS_STATUS`, `FIREWORKS_CREDIT_USD`, `FIREWORKS_WEEKLY_CREDIT_USD`,
   `FIREWORKS_PERSON_WEEKLY_USD`, `FIREWORKS_OPT_IN`, `FIREWORKS_PLANS`, `FIREWORKS_MODELS`,
   `FIREWORKS_ALLOWLIST` are the env names. Its credit is charged at its list prices
-  (0.375 / 0.0075 / 1.50 per Mtok).
+  (1.20 / 0.024 / 4.80 per Mtok).
 - **Kimi is a dl Pro perk** while `providerPlans.liquid` is `"pro"` (the default). The rule is
   per model (`modelPlans`): `providerPlans.<id>` applies to the provider's models that have no
   `plans` of their own, and GLM 5.3 Flash has `plans: "all"`, so it stays free for everyone on
