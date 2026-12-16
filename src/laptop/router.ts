@@ -10,6 +10,7 @@ import { COLLECTION_AT, COLLECTION_TEXT, scanStep } from "./onboarding.js";
 import { oneLine } from "./printable.js";
 import { KIMI_MODEL, planModelName, planModelsLine, planOrder } from "./plan-models.js";
 import { CODEX_INSTALL, codexConfigToml } from "./codex.js";
+import { sayTryKey } from "./try-key.js";
 
 /** The service origin of an OpenAI-style base URL (".../v1" → "..."). */
 const origin = (openai: string) => openai.replace(/\/v1\/?$/, "");
@@ -223,6 +224,8 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
   const key = await deps.signIn();
   if (!key) return 1;
   const isTryKey = key.unclaimed === true;
+  // A try key: one line on stderr (stdout stays the agent's) saying what it is and how to keep it.
+  if (isTryKey) await sayTryKey(io, key, (deps.now?.() ?? new Date()).getTime());
   // Experiment R1 (ENG-478): one line for treatment accounts, before anything else. Silent on
   // failure, and never waited on past its own timeout.
   if (deps.weekStatus && !isTryKey) {
@@ -273,7 +276,8 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
         await markFirstTokensShown(deps.historyPath, deps.now).catch(() => undefined);
       }
     }
-    if (isTryKey && deps.tryKeyOver) {
+    // Only a failed run: a run that exited 0 already checked the key before it started.
+    if (isTryKey && code !== 0 && deps.tryKeyOver) {
       try {
         if (await deps.tryKeyOver(key)) {
           io.out(`\n  ${c.dim("Your free try tokens have run out. Signing in keeps your usage and gives you your Free plan's 10M tokens a week.")}\n`);
@@ -409,10 +413,11 @@ async function nothingFound(
 
 type Colors = ReturnType<typeof palette>;
 
-/** The key's model ids from deps.models, or DeepSeek alone. */
+/** The key's model ids from deps.models, or DeepSeek alone; a try key is DeepSeek alone. */
 async function keyModels(deps: Pick<RouterDeps, "models">, key: DlKey): Promise<readonly string[]> {
   const ids = deps.models ? await deps.models(key).catch(() => [] as readonly string[]) : [];
-  return ids.length ? ids : [DL_DEFAULT_MODEL];
+  const allowed = key.unclaimed === true ? ids.filter((id) => id === DL_DEFAULT_MODEL) : ids;
+  return allowed.length ? allowed : [DL_DEFAULT_MODEL];
 }
 
 /** The key, base URLs and the plan's model ids, aligned. */

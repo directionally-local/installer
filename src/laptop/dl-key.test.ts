@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { agentRequest, browserSignIn, dlKeyOrSignIn, dlKeyPlan, keyUrls, maskKey, planName, readDlKey, reportAgentRequest, saveDlKey, type DlKey } from "./dl-key.js";
-import { TRY_KEY_LINE } from "./try-key.js";
 
 function capture() {
   let out = "";
@@ -201,6 +200,7 @@ describe("try keys and claiming", () => {
     plan: "try",
     unclaimed: true,
     expiresAt: "2026-12-17T00:00:00.000Z",
+    realTokens: 1_000_000,
     baseUrl: "https://api.dl.new",
     anthropicBaseUrl: "https://api.dl.new/anthropic",
     savedAt: "2026-12-16T00:00:00.000Z",
@@ -210,21 +210,23 @@ describe("try keys and claiming", () => {
   const start = () => json(200, { loginId: "L".repeat(32), userCode: "TRY-CODE", verificationUri: "https://dl.new/cli-login?code=TRY-CODE", interval: 2, expiresIn: 600 });
   const approved = () => json(200, { key: ACCOUNT.key, keyId: ACCOUNT.keyId, accountId: ACCOUNT.accountId, plan: null, baseUrl: ACCOUNT.baseUrl, anthropicBaseUrl: ACCOUNT.anthropicBaseUrl, login: "sina", email: "s@example.com" });
 
-  it("round-trips unclaimed and expiresAt, and leaves them off an account key", async () => {
+  it("round-trips unclaimed, expiresAt and realTokens, and leaves them off an account key", async () => {
     const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
     const tryPath = join(dir, "try.json");
     await saveDlKey(TRY, {}, tryPath);
     const readTry = await readDlKey({}, tryPath);
     assert.equal(readTry?.unclaimed, true);
     assert.equal(readTry?.expiresAt, TRY.expiresAt);
+    assert.equal(readTry?.realTokens, TRY.realTokens);
     const accountPath = join(dir, "account.json");
     await saveDlKey(ACCOUNT, {}, accountPath);
     const readAccount = await readDlKey({}, accountPath);
     assert.equal(readAccount && "unclaimed" in readAccount, false);
     assert.equal(readAccount && "expiresAt" in readAccount, false);
+    assert.equal(readAccount && "realTokens" in readAccount, false);
   });
 
-  it("first run with no saved key: uses an unclaimed try key, prints the one line, saves it, and never signs in", async () => {
+  it("first run with no saved key: uses an unclaimed try key, saves it, prints nothing itself, and never signs in", async () => {
     const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
     const path = join(dir, "dl-key.json");
     const io = capture();
@@ -235,7 +237,7 @@ describe("try keys and claiming", () => {
     });
     assert.equal(key?.key, TRY.key);
     assert.equal(key?.unclaimed, true);
-    assert.equal(io.text(), `  ${TRY_KEY_LINE}\n`);
+    assert.equal(io.text(), "", "the caller says the try key's line (router/harness), not dlKeyOrSignIn");
     const saved = await readDlKey({}, path);
     assert.equal(saved?.unclaimed, true);
     assert.equal(saved?.expiresAt, TRY.expiresAt);

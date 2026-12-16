@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DEEPSEEK_MODEL, GLM_MODEL, hasGlm, hasHy4, hasKimi, hasModel, HY4_MODEL, KIMI_MODEL, claudePlanRoles, planModelLabel, planModelName, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
+import { planName } from "./dl-key.js";
 import { FREE_TIER_MODELS, opencodeConfig, opencodeModelsLine } from "./opencode.js";
 import { piModelsLine, piProvider } from "./pi.js";
 
@@ -31,6 +32,12 @@ describe("the plan's models in each agent", () => {
     assert.ok(!hasKimi(FREE_TIER_MODELS));
     assert.equal(planModelsLine(["DeepSeek V4.1 Flash"], "switch with /model"), "Model on your plan: DeepSeek V4.1 Flash", "nothing to switch to");
     assert.equal(planModelsLine([]), "Model on your plan: DeepSeek V4.1 Flash");
+  });
+
+  it("names the try plan \"Try\" when a plan is passed through", () => {
+    assert.equal(planName("try"), "Try");
+    assert.equal(planModelLabel({ id: DEEPSEEK_MODEL }, "try"), "dl / DeepSeek V4.1 Flash (Try)");
+    assert.equal(planProviderName("try"), "dl (Try)");
   });
 
   it("names Hy4 and GLM, orders all four, and maps Claude's rows by role", () => {

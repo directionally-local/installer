@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { planModelLabel, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
+import { deepseekOnly } from "./try-key.js";
 
 /**
  * `dl opencode [opencode args...]`: the person's own OpenCode (github.com/anomalyco/opencode, was
@@ -244,12 +245,17 @@ export function opencodeLaunch(deps: OpencodeDeps = {}): HarnessLaunch {
     sessionPrefix: "dl-opencode",
     missing: `${OPENCODE_INSTALL}\n\n  or with npm: ${OPENCODE_INSTALL_NPM}`,
     binaries: { posix: ["opencode"], win32: ["opencode.exe", "opencode.cmd", "opencode"] },
-    prepare: async ({ env, args, origin, key, binary, plan: planPromise }) => {
+    prepare: async ({ env, args, origin, key, binary, plan: planPromise, tryKey }) => {
       if (namesServer(args)) {
         return { error: "dl opencode can't use --server: free tokens are set up in the OpenCode server dl opencode starts. Leave --server out, or use that server with your own provider." };
       }
-      const [version, models, plan] = await Promise.all([(deps.version ?? opencodeVersion)(binary, env), freeTierModels(call, origin, key), planPromise()]);
-      return { ...opencodeEnv(env, { origin, key, models, plan }), args: opencodeArgs(args, majorVersion(version)), models: opencodeModelsLine(models, plan) };
+      const [version, listed, plan] = await Promise.all([(deps.version ?? opencodeVersion)(binary, env), freeTierModels(call, origin, key), planPromise()]);
+      // A try key serves DeepSeek alone (402 try_model_limited for any other model).
+      const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
+      const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
+      // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash (Free)"): no paid-plan copy.
+      const effectivePlan = tryKey ? null : plan;
+      return { ...opencodeEnv(env, { origin, key, models, plan: effectivePlan }), args: opencodeArgs(args, majorVersion(version)), models: opencodeModelsLine(models, effectivePlan) };
     },
   };
 }

@@ -176,6 +176,26 @@ describe("dl t3 setup", () => {
     assert.deepEqual(saved.providerModelPreferences["dl-claude"].modelOrder, [DEEPSEEK, KIMI, HY4, GLM]);
   });
 
+  it("a try key gets DeepSeek only, even when the model list has all four, and reads Free-like", async () => {
+    const models = [{ id: GLM }, { id: HY4 }, { id: KIMI }, { id: DEEPSEEK }];
+    const h = await fakeHome(undefined, { models, plan: "plus" });
+    const tryKey = { key: KEY, plan: "try", unclaimed: true, realTokens: 1_000_000, expiresAt: "2099-01-01T00:00:00.000Z", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" };
+    assert.equal(await t3SetupCommand([], capture().io, h.deps({ readDlKey: async () => tryKey })), 0);
+    const saved = await json(h.path);
+    assert.deepEqual(saved.providerInstances["dl-claude"].config.customModels, [
+      { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash", capabilities: {} },
+    ]);
+    const env = Object.fromEntries(saved.providerInstances["dl-claude"].environment.map((entry: { name: string; value: string }) => [entry.name, entry.value]));
+    assert.equal(env.ANTHROPIC_MODEL, DEEPSEEK);
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, DEEPSEEK);
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, DEEPSEEK);
+    assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL, DEEPSEEK);
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Free)");
+    assert.deepEqual(saved.providerModelPreferences["dl-claude"].modelOrder, [DEEPSEEK]);
+    const text = JSON.stringify(saved);
+    for (const id of [KIMI, HY4, GLM]) assert.ok(!text.includes(id), id);
+  });
+
   it("keeps every other key, backs up once, and dl t3 remove restores the file exactly", async () => {
     const original = {
       theme: "dark",

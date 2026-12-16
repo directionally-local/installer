@@ -2,24 +2,55 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
-import { DL_API_URL, dlSignInOrigin, type DlKey } from "./dl-key.js";
+import { DL_API_URL, DL_DEFAULT_MODEL, dlSignInOrigin, type DlKey } from "./dl-key.js";
+import { formatTokens } from "./free-tier.js";
 
 /**
  * The unclaimed "try" key: on a first run with no saved dl key, dl asks the service for a
- * DeepSeek-only key (1M real tokens, 24h) and starts the agent straight away, with no browser
- * sign-in. Contract (fixed):
+ * DeepSeek-only key and starts the agent straight away, with no browser sign-in. Contract (frozen,
+ * ENG-706 slice 1 ↔ slice 2):
  *   - POST /v1/try-keys { deviceId, deviceName?, tool: "dl" } → { key, keyId, expiresAt, realTokens,
- *     model, baseUrl, anthropicBaseUrl }; any refusal falls back to sign-in.
- *   - GET /v1/me with the try key → { plan: "try", try: { state: "live" | "spent" | "expired",
- *     expiresAt, realTokens, usedRealTokens } }; state !== "live" means the key is over.
- *   - POST /v1/cli-login/start takes tryKey alongside { tool, deviceName } to claim it.
+ *     model, baseUrl, anthropicBaseUrl }; any non-200 (error.signIn: true) falls back to sign-in.
+ *   - GET /v1/me with the try key → 200 { plan: "try", try: { state: "live" | "spent" | "expired",
+ *     expiresAt, realTokens, usedRealTokens }, models: [DeepSeek] }; 401 once claimed.
+ *     state !== "live" means the key is over.
+ *   - GET /v1/models lists DeepSeek alone; other models get 402 try_model_limited; /v1/harness-keys
+ *     refuses a try key (403 try_unsupported), so the key goes straight into the agent env.
+ *   - POST /v1/cli-login/start takes tryKey alongside { tool, deviceName } to claim it; poll still
+ *     returns the normal key and may add claim: { status: "claimed" } | { status: "skipped", reason }.
+ *     dl saves poll's key as today and ignores the claim status.
  */
 
 type Env = Record<string, string | undefined>;
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
-/** The one line printed when dl starts on a try key. */
-export const TRY_KEY_LINE = "trying dl free, 1M tokens for 24h, run `dl login` to keep going.";
+/**
+ * The one line printed when dl starts on a try key, from the numbers the server gave: "trying dl
+ * free, 1M tokens for 24h, run `dl login` to keep going." The token amount is left out when the
+ * server didn't say (just "trying dl free"), and so is the time left when expiresAt is missing or
+ * unreadable.
+ */
+export function tryKeyLine(input: { realTokens?: number; expiresAt?: string }, now: number = Date.now()): string {
+  const tokens = typeof input.realTokens === "number" && Number.isFinite(input.realTokens) && input.realTokens > 0 ? formatTokens(input.realTokens) : undefined;
+  const at = typeof input.expiresAt === "string" ? Date.parse(input.expiresAt) : Number.NaN;
+  const hours = Number.isFinite(at) ? Math.max(1, Math.round((at - now) / 3_600_000)) : undefined;
+  return `trying dl free${tokens ? `, ${tokens} tokens` : ""}${hours === undefined ? "" : ` for ${hours}h`}, run \`dl login\` to keep going.`;
+}
+
+/** Says the try key's line on stderr (never stdout: a script's stdout is only the agent's answer). */
+export async function sayTryKey(io: { err: (text: string) => void }, key: Pick<DlKey, "realTokens" | "expiresAt">, now: number = Date.now()): Promise<void> {
+  io.err(`  ${tryKeyLine(key, now)}\n`);
+}
+
+/**
+ * The models a try key may use: DeepSeek alone (the service refuses any other model with
+ * 402 try_model_limited). Generic so this file needs nothing from the agents' model lists; a
+ * caller whose list has no DeepSeek falls back to its own built-in list.
+ */
+export function deepseekOnly<T extends { id: string }>(models: readonly T[]): readonly T[] {
+  return models.filter((model) => model.id === DL_DEFAULT_MODEL);
+}
+
 /** The issue endpoint, relative to the service origin. */
 export const TRY_KEY_PATH = "/v1/try-keys";
 /** The field in POST /v1/cli-login/start that attaches a saved try key to the account. */
@@ -67,6 +98,19 @@ export interface RequestTryKeyDeps {
   deviceName?: string;
   deviceId?: string;
   now?: () => number;
+  /** Whether dl is at a terminal (tryKeyAtTerminal); the TTY check unless replaced (tests). */
+  terminal?: boolean;
+}
+
+/**
+ * Whether dl may ask for a try key now: a person at a terminal and not CI. Scripts, CI and pipes
+ * skip it, so they never use up the shared daily cap or the per-IP and per-device limits.
+ */
+export function tryKeyAtTerminal(env: Env = process.env, terminal?: boolean): boolean {
+  const ci = env.CI?.trim().toLowerCase();
+  if (ci !== undefined && ci !== "" && ci !== "0" && ci !== "false") return false;
+  if (terminal !== undefined) return terminal;
+  return process.stdin?.isTTY === true && process.stdout?.isTTY === true;
 }
 
 /**
@@ -76,6 +120,7 @@ export interface RequestTryKeyDeps {
  */
 export async function requestTryKey(deps: RequestTryKeyDeps = {}): Promise<DlKey | undefined> {
   const env = deps.env ?? process.env;
+  if (!tryKeyAtTerminal(env, deps.terminal)) return undefined;
   const call = deps.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
   const now = deps.now ?? Date.now;
   try {
@@ -95,12 +140,14 @@ export async function requestTryKey(deps: RequestTryKeyDeps = {}): Promise<DlKey
     if (!key || !expiresAt.trim()) return undefined;
     const baseUrl = typeof body?.baseUrl === "string" && /^https?:\/\/[^\s/]+$/.test(body.baseUrl) ? body.baseUrl : DL_API_URL;
     const anthropicBaseUrl = typeof body?.anthropicBaseUrl === "string" && body.anthropicBaseUrl.startsWith("http") ? body.anthropicBaseUrl : `${baseUrl}/anthropic`;
+    const realTokens = typeof body?.realTokens === "number" && Number.isFinite(body.realTokens) && body.realTokens > 0 ? body.realTokens : undefined;
     return {
       key,
       ...(typeof body?.keyId === "string" ? { keyId: body.keyId } : {}),
       plan: "try",
       unclaimed: true,
       expiresAt,
+      ...(realTokens === undefined ? {} : { realTokens }),
       baseUrl,
       anthropicBaseUrl,
       savedAt: new Date(now()).toISOString(),
@@ -136,6 +183,8 @@ export async function tryKeyOver(key: Pick<DlKey, "key" | "baseUrl" | "unclaimed
       redirect: "error",
       signal: AbortSignal.timeout(TRY_KEY_STATE_TIMEOUT_MS),
     });
+    // 401: the key was claimed (the old try key is revoked), so it is over too.
+    if (response.status === 401) return true;
     if (response.status !== 200) return tryKeyExpired(key, now);
     const body = (await response.json().catch(() => undefined)) as { plan?: unknown; try?: { state?: unknown } } | undefined;
     if (body?.plan !== "try" || typeof body.try?.state !== "string") return tryKeyExpired(key, now);

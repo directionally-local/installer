@@ -7,6 +7,7 @@ import { PromptCancelled, ScriptedPrompter, type Prompter, type SelectOption } f
 import { AGENT_CATALOG, type DetectedAgent } from "./agent-catalog.js";
 import type { AgentRequest, DlKey } from "./dl-key.js";
 import type { AgentPickReport } from "./agent-pick.js";
+import { DEEPSEEK_MODEL, GLM_MODEL, HY4_MODEL, KIMI_MODEL } from "./plan-models.js";
 import {
   AGAIN_QUESTION, ALSO_FOUND, AUTOPILOT_PITCH, AUTOPILOT_ROW, autopilotKeyEnv, FIRST_QUESTION, markFirstTokensShown, OUR_AGENT, ANOTHER_AGENT, keyCard, setupText, NOTHING_FOUND, orderAgents, pickerOptions, readAgentHistory, recordAgentUse, routerHome, setupSteps, THANKS,
   type RouterDeps,
@@ -32,9 +33,10 @@ class Recording implements Prompter {
   }
 }
 
-async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"]; claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"]; selfTest?: RouterDeps["selfTest"]; weekStatus?: RouterDeps["weekStatus"] } = {}) {
+async function world(found: DetectedAgent[], answers: Record<string, string>, options: { signedIn?: boolean; key?: DlKey; firstTokens?: RouterDeps["firstTokens"]; launchCode?: number; pick?: RouterDeps["pick"]; claudeCodeLimitNote?: RouterDeps["claudeCodeLimitNote"]; selfTest?: RouterDeps["selfTest"]; weekStatus?: RouterDeps["weekStatus"] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "dl-router-"));
   let out = "";
+  let err = "";
   const launched: Array<[string, string[]]> = [];
   const autopilot: Array<{ continue?: boolean }> = [];
   const reports: AgentRequest[] = [];
@@ -42,9 +44,9 @@ async function world(found: DetectedAgent[], answers: Record<string, string>, op
   const prompter = new Recording(answers);
   let clock = Date.parse("2026-11-26T00:00:00Z");
   const deps: RouterDeps = {
-    io: { out: (text) => { out += text; }, err: (text) => { out += text; } },
+    io: { out: (text) => { out += text; }, err: (text) => { err += text; } },
     prompter,
-    signIn: async () => options.signedIn === false ? undefined : KEY,
+    signIn: async () => options.signedIn === false ? undefined : options.key ?? KEY,
     detect: async () => found,
     autopilotInstalled: async () => false,
     launch: async (command, args) => (launched.push([command, args]), options.launchCode ?? 0),
@@ -59,7 +61,7 @@ async function world(found: DetectedAgent[], answers: Record<string, string>, op
     ...(options.selfTest ? { selfTest: options.selfTest } : {}),
     ...(options.weekStatus ? { weekStatus: options.weekStatus } : {}),
   };
-  return { deps, prompter, launched, autopilot, reports, picks, text: () => out, path: deps.historyPath! };
+  return { deps, prompter, launched, autopilot, reports, picks, text: () => out + err, out: () => out, err: () => err, path: deps.historyPath! };
 }
 
 describe("bare dl: the router", () => {
@@ -500,5 +502,41 @@ describe("bare dl: experiment R1's line (ENG-478)", () => {
     assert.equal(await routerHome(w.deps), 7);
     assert.deepEqual(w.launched, [["claude", []]]);
     assert.doesNotMatch(w.text(), /DeepSeek tokens left/);
+  });
+});
+
+describe("bare dl: an unclaimed try key", () => {
+  const TRY: DlKey = {
+    key: "dl_try_abc",
+    plan: "try",
+    unclaimed: true,
+    realTokens: 1_000_000,
+    expiresAt: "2026-12-17T00:00:00.000Z",
+    baseUrl: "https://api.dl.new",
+    anthropicBaseUrl: "https://api.dl.new/anthropic",
+    savedAt: "",
+  };
+
+  it("prints the try line to stderr, not stdout, and skips the setup check, week line and limit note", async () => {
+    const w = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code" }, {
+      key: TRY,
+      selfTest: async () => assert.fail("selfTest ran on a try key"),
+      weekStatus: async () => assert.fail("weekStatus ran on a try key"),
+      claudeCodeLimitNote: async () => assert.fail("limit note ran on a try key"),
+    });
+    w.deps.now = () => new Date("2026-12-16T00:00:00.000Z");
+    assert.equal(await routerHome(w.deps), 0);
+    assert.equal(w.err(), "  trying dl free, 1M tokens for 24h, run `dl login` to keep going.\n");
+    assert.doesNotMatch(w.out(), /trying dl free/);
+    assert.deepEqual(w.launched, [["claude", []]]);
+  });
+
+  it("the key card and setup list DeepSeek alone for a try key, even when /v1/models lists every plan model", async () => {
+    const w = await world([], { [FIRST_QUESTION]: "2" }, { key: TRY });
+    w.deps.models = async () => [DEEPSEEK_MODEL, KIMI_MODEL, HY4_MODEL, GLM_MODEL];
+    assert.equal(await routerHome(w.deps), 0);
+    const text = w.text();
+    assert.ok(text.includes(DEEPSEEK_MODEL), "DeepSeek is listed");
+    for (const id of [KIMI_MODEL, HY4_MODEL, GLM_MODEL]) assert.ok(!text.includes(id), id);
   });
 });

@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { FREE_TIER_MODELS } from "./opencode.js";
+import { GLM_MODEL, HY4_MODEL, KIMI_MODEL } from "./plan-models.js";
 import { EXTENSION_FILE, KEY_ENV, PI_COMPAT, PI_INSTALL_NPM, piArgs, piCommand, piExtension, piProvider, type PiDeps } from "./pi.js";
 import { main } from "../cli.js";
 import { snapshotTree } from "../test-support/config-snapshot.js";
@@ -108,6 +109,36 @@ describe("dl pi", () => {
     assert.match(text, /"apiKey": "\$DL_FREE_TIER_KEY"/);
     // The extension's directory is gone once Pi exits.
     assert.deepEqual(await readdir(d.tmp!), []);
+    await rm(d.tmp!, { recursive: true, force: true });
+  });
+
+  it("a try key gets DeepSeek only, even when /v1/models lists every plan model", async () => {
+    const spawned = fakeSpawn();
+    const all = [
+      { id: DEEPSEEK, name: "DeepSeek V4.1 Flash 1017", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: KIMI_MODEL, name: "Kimi K3.1 Pro", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
+      { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+    ];
+    const fetch = async (url: string): Promise<Response> =>
+      url.endsWith("/v1/models")
+        ? Response.json({ object: "list", data: all.map((m) => ({ id: m.id, object: "model", name: m.name, context_window: m.contextWindow, max_output_tokens: m.maxOutputTokens, vision: m.vision })) })
+        : url.endsWith("/v1/me")
+          ? Response.json({ plan: "plus" })
+          : Response.json({ ok: true });
+    const d = await deps({
+      fetch,
+      spawn: spawned.spawn,
+      dlKey: async () => ({ key: "dl_try_abc", plan: "try", unclaimed: true, realTokens: 1_000_000, expiresAt: "2099-01-01T00:00:00.000Z", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      tryKeyOver: async () => false,
+    });
+    const code = await piCommand([], capture().io, d);
+    assert.equal(code, 0);
+    const run = spawned.started[0]!;
+    assert.deepEqual(run.args.slice(2, 6), ["--provider", "dl", "--model", `dl/${DEEPSEEK}`]);
+    const text = await run.extension;
+    assert.match(text, /"id": "deepseek\/deepseek-v4\.1-flash-1017"/);
+    for (const id of [KIMI_MODEL, HY4_MODEL, GLM_MODEL]) assert.ok(!text.includes(id), id);
     await rm(d.tmp!, { recursive: true, force: true });
   });
 

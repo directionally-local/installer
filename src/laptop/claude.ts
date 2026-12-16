@@ -2,6 +2,7 @@ import { claudeSettingsRefusal } from "./claude-settings.js";
 import { launchHarness, onPath, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { claudePlanRoles, DEEPSEEK_MODEL, GLM_MODEL, HY4_MODEL, KIMI_MODEL, planModelLabel, planModelsLine, type ClaudeRole } from "./plan-models.js";
+import { deepseekOnly } from "./try-key.js";
 
 /**
  * `dl claude [claude args...]`: the person's own Claude Code on the dl plan: DeepSeek, and the
@@ -235,11 +236,15 @@ export function claudeLaunch(deps: LaunchDeps = {}): HarnessLaunch {
     binaries: BINARIES,
     stdoutDiagnostics: { prefix: UNRECOGNIZED_MODEL_PREFIX, when: claudePrintMode },
     check: (_args, { env, cwd }) => claudeSettingsRefusal("dl claude", "dl's free tier", { env, cwd }),
-    prepare: async ({ env, args, origin, key, plan: planPromise }) => {
+    prepare: async ({ env, args, origin, key, plan: planPromise, tryKey }) => {
       // A claude-code harness key (the old free tier sign-in) can't list models: DeepSeek only then.
       // /v1/me's plan is already in flight; wait for both together.
-      const [models, plan] = await Promise.all([key.startsWith("dlh_") ? FREE_TIER_MODELS : freeTierModels(call, origin, key), planPromise()]);
-      return { ...claudeEnv(env, { origin, key, models, plan }), args, models: claudeModelsLine(models, plan) };
+      const [listed, plan] = await Promise.all([key.startsWith("dlh_") ? FREE_TIER_MODELS : freeTierModels(call, origin, key), planPromise()]);
+      // A try key serves DeepSeek alone, and reads Free-like (every row DeepSeek, "Free" labels).
+      const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
+      const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
+      const effectivePlan = tryKey ? null : plan;
+      return { ...claudeEnv(env, { origin, key, models, plan: effectivePlan }), args, models: claudeModelsLine(models, effectivePlan) };
     },
   };
 }

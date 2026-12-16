@@ -6,7 +6,7 @@ import { FREE_TIER_DEFAULT_URL } from "./free-tier.js";
 import { imageProtocol, introBlock, mascotPng, rockFrame, WAITING_TEXT, welcomeHandle, welcomeText, type ImageProtocol } from "./onboarding.js";
 import { isHeadless, openBrowser } from "./open-browser.js";
 import { oneLine } from "./printable.js";
-import { CLAIM_KEY_FIELD, requestTryKey, TRY_KEY_LINE, tryKeyOver } from "./try-key.js";
+import { CLAIM_KEY_FIELD, requestTryKey, tryKeyOver } from "./try-key.js";
 
 /**
  * dl's own sign-in: a dl key (dl_sk_…) for the person's dl.new account, on whatever plan they
@@ -39,6 +39,8 @@ export interface DlKey {
   unclaimed?: boolean;
   /** When an unclaimed try key stops working (ISO time); absent on an account key. */
   expiresAt?: string;
+  /** The real tokens an unclaimed try key comes with (POST /v1/try-keys); absent on an account key. */
+  realTokens?: number;
   /** The API's origin, https://api.dl.new (no /v1). */
   baseUrl: string;
   /** https://api.dl.new/anthropic */
@@ -91,6 +93,7 @@ export async function readDlKey(env: Env = process.env, path: string = dlKeyPath
       plan: typeof value.plan === "string" ? value.plan : null,
       ...(value.unclaimed === true ? { unclaimed: true } : {}),
       ...(typeof value.expiresAt === "string" ? { expiresAt: value.expiresAt } : {}),
+      ...(typeof value.realTokens === "number" && Number.isFinite(value.realTokens) && value.realTokens > 0 ? { realTokens: value.realTokens } : {}),
       baseUrl,
       anthropicBaseUrl: typeof value.anthropicBaseUrl === "string" && value.anthropicBaseUrl.startsWith("http") ? value.anthropicBaseUrl : `${baseUrl}/anthropic`,
       savedAt: typeof value.savedAt === "string" ? value.savedAt : "",
@@ -196,6 +199,8 @@ export interface SignInDeps {
   requestTryKey?: () => Promise<DlKey | undefined>;
   /** A saved try key to attach to the account on this sign-in, sent as tryKey (dlKeyOrSignIn passes it). */
   claimKey?: string;
+  /** Whether dl is at a terminal, for the try key (try-key.ts tryKeyAtTerminal); the TTY check unless replaced. */
+  terminal?: boolean;
 }
 
 /** The mascot to draw beside the intro, when this terminal draws inline images. */
@@ -362,10 +367,10 @@ export async function dlKeyOrSignIn(io: SignInIO, deps: SignInDeps & { interacti
   if (migrated) return migrated;
   if (deps.interactive === false) return undefined;
   // First run: try an unclaimed try key (no browser sign-in); a refusal falls back to sign-in.
-  const tried = await (deps.requestTryKey ?? (() => requestTryKey({ env, fetch: deps.fetch, now: deps.now })))().catch(() => undefined);
+  // The caller says the try key's line (try-key.ts sayTryKey), once per launch.
+  const tried = await (deps.requestTryKey ?? (() => requestTryKey({ env, fetch: deps.fetch, now: deps.now, terminal: deps.terminal })))().catch(() => undefined);
   if (tried) {
     await saveDlKey(tried, env, deps.path);
-    io.out(`  ${TRY_KEY_LINE}\n`);
     return tried;
   }
   return browserSignIn(io, deps);

@@ -3,7 +3,9 @@ import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { deviceIdPath, readOrCreateDeviceId, requestTryKey, TRY_KEY_LINE, TRY_KEY_PATH, TRY_KEY_STATE_TIMEOUT_MS, tryKeyExpired, tryKeyOver } from "./try-key.js";
+import { DL_DEFAULT_MODEL, readDlKey, saveDlKey } from "./dl-key.js";
+import { GLM_MODEL, HY4_MODEL, KIMI_MODEL } from "./plan-models.js";
+import { deepseekOnly, deviceIdPath, readOrCreateDeviceId, requestTryKey, sayTryKey, TRY_KEY_PATH, TRY_KEY_STATE_TIMEOUT_MS, tryKeyAtTerminal, tryKeyExpired, tryKeyLine, tryKeyOver } from "./try-key.js";
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -19,9 +21,9 @@ describe("try key", () => {
     const calls: Array<{ url: string; init: RequestInit; body: any }> = [];
     const fetch = async (url: string, init: RequestInit) => {
       calls.push({ url, init, body: JSON.parse(String(init.body)) });
-      return json(200, { key: "dl_try_abc", keyId: "tk1", expiresAt: EXPIRES });
+      return json(200, { key: "dl_try_abc", keyId: "tk1", expiresAt: EXPIRES, realTokens: 1_000_000 });
     };
-    const key = await requestTryKey({ env, fetch, deviceName: "mac", now: () => Date.parse("2026-12-16T00:00:00Z") });
+    const key = await requestTryKey({ env, fetch, deviceName: "mac", terminal: true, now: () => Date.parse("2026-12-16T00:00:00Z") });
     assert.equal(calls[0]!.url, `https://api.dl.new${TRY_KEY_PATH}`);
     assert.equal(calls[0]!.init.method, "POST");
     assert.equal(calls[0]!.init.redirect, "error");
@@ -39,12 +41,13 @@ describe("try key", () => {
       plan: "try",
       unclaimed: true,
       expiresAt: EXPIRES,
+      realTokens: 1_000_000,
       baseUrl: "https://api.dl.new",
       anthropicBaseUrl: "https://api.dl.new/anthropic",
       savedAt: "2026-12-16T00:00:00.000Z",
     });
     // A second call reuses the same device id.
-    await requestTryKey({ env, fetch, deviceName: "mac" });
+    await requestTryKey({ env, fetch, deviceName: "mac", terminal: true });
     assert.equal(calls[1]!.body.deviceId, calls[0]!.body.deviceId);
     assert.equal(await readOrCreateDeviceId(env), calls[0]!.body.deviceId);
   });
@@ -57,6 +60,7 @@ describe("try key", () => {
       env,
       deviceId: "device-1234",
       deviceName: "mac",
+      terminal: true,
       fetch: async (url) => {
         urls.push(url);
         return json(200, { key: "  dl_try_abc  ", expiresAt: EXPIRES, baseUrl: "https://alt.example", anthropicBaseUrl: "https://alt.example/a" });
@@ -71,7 +75,7 @@ describe("try key", () => {
   it("a refusal (429/403/404, malformed 200, network error) is undefined and never throws", async () => {
     const dir = await mkdtemp(join(tmpdir(), "dl-try-"));
     const env = { XDG_CONFIG_HOME: dir };
-    const base = { env, deviceId: "device-1234", deviceName: "mac" };
+    const base = { env, deviceId: "device-1234", deviceName: "mac", terminal: true };
     for (const status of [429, 403, 404]) {
       assert.equal(await requestTryKey({ ...base, fetch: async () => json(status, { error: { message: "no" } }) }), undefined);
     }
@@ -79,6 +83,37 @@ describe("try key", () => {
     assert.equal(await requestTryKey({ ...base, fetch: async () => json(200, { key: "dl_try_abc" }) }), undefined);
     assert.equal(await requestTryKey({ ...base, fetch: async () => json(200, { key: "dl_try_abc", expiresAt: 123 }) }), undefined);
     assert.equal(await requestTryKey({ ...base, fetch: async () => { throw new Error("offline"); } }), undefined);
+    // A missing or invalid realTokens is left off the key (the line then says just "free").
+    for (const realTokens of [undefined, -1, 0, "1M"]) {
+      const key = await requestTryKey({ ...base, fetch: async () => json(200, { key: "dl_try_abc", expiresAt: EXPIRES, ...(realTokens === undefined ? {} : { realTokens }) }) });
+      assert.equal(key?.key, "dl_try_abc");
+      assert.equal(key && "realTokens" in key, false, String(realTokens));
+    }
+  });
+
+  it("never asks outside a terminal: a script, a pipe or CI gets no try key and no request", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-try-"));
+    const env = { XDG_CONFIG_HOME: dir };
+    let fetched = 0;
+    const fetch = async () => (fetched++, json(200, { key: "dl_try_abc", expiresAt: EXPIRES }));
+    assert.equal(await requestTryKey({ env, fetch, deviceId: "device-1234", terminal: false }), undefined);
+    assert.equal(fetched, 0, "no request from a pipe");
+    assert.equal(await requestTryKey({ env: { ...env, CI: "1" }, fetch, deviceId: "device-1234", terminal: true }), undefined);
+    assert.equal(fetched, 0, "no request from CI, even at a terminal");
+    // The device id isn't made either: nothing is written before the check.
+    assert.equal(await stat(deviceIdPath(env)).then(() => true, () => false), false);
+  });
+
+  it("tryKeyAtTerminal: a terminal and not CI; CI=0 and CI=false are not CI", () => {
+    assert.equal(tryKeyAtTerminal({}, true), true);
+    assert.equal(tryKeyAtTerminal({}, false), false);
+    assert.equal(tryKeyAtTerminal({ CI: "true" }, true), false);
+    assert.equal(tryKeyAtTerminal({ CI: "1" }, true), false);
+    assert.equal(tryKeyAtTerminal({ CI: "0" }, true), true);
+    assert.equal(tryKeyAtTerminal({ CI: "false" }, true), true);
+    assert.equal(tryKeyAtTerminal({ CI: "" }, true), true);
+    // Without a terminal given, the real TTYs decide (the test runner has none).
+    assert.equal(tryKeyAtTerminal({}), process.stdin?.isTTY === true && process.stdout?.isTTY === true);
   });
 
   it("a read-only home still returns a fresh device id", async () => {
@@ -142,6 +177,8 @@ describe("try key", () => {
       assert.equal(await tryKeyOver(key, { now, fetch }), false);
       assert.equal(await tryKeyOver(expiredKey, { now, fetch }), true);
     }
+    // 401 after a claim: the try key is revoked, so it counts as over.
+    assert.equal(await tryKeyOver(key, { now, fetch: async () => json(401, { error: { code: "invalid_key" } }) }), true);
   });
 
   it("tryKeyOver returns true for a locally expired key without calling fetch", async () => {
@@ -152,7 +189,44 @@ describe("try key", () => {
     assert.equal(fetched, false);
   });
 
-  it("the one line is exact", () => {
-    assert.equal(TRY_KEY_LINE, "trying dl free, 1M tokens for 24h, run `dl login` to keep going.");
+  it("tryKeyLine is built from the server's numbers", () => {
+    const now = Date.parse("2026-12-16T00:00:00.000Z");
+    const in24h = "2026-12-17T00:00:00.000Z";
+    assert.equal(tryKeyLine({ realTokens: 1_000_000, expiresAt: in24h }, now), "trying dl free, 1M tokens for 24h, run `dl login` to keep going.");
+    assert.equal(tryKeyLine({ realTokens: 1_000_000 }, now), "trying dl free, 1M tokens, run `dl login` to keep going.");
+    assert.equal(tryKeyLine({ expiresAt: in24h }, now), "trying dl free for 24h, run `dl login` to keep going.");
+    assert.equal(tryKeyLine({}, now), "trying dl free, run `dl login` to keep going.");
+    assert.equal(tryKeyLine({ realTokens: 1_500_000 }, now), "trying dl free, 1.5M tokens, run `dl login` to keep going.");
+    assert.equal(tryKeyLine({ realTokens: 1_000_000, expiresAt: "2026-12-16T01:30:00.000Z" }, now), "trying dl free, 1M tokens for 2h, run `dl login` to keep going.");
+    assert.equal(tryKeyLine({ realTokens: 1_000_000, expiresAt: "2026-12-15T23:00:00.000Z" }, now), "trying dl free, 1M tokens for 1h, run `dl login` to keep going.");
+    assert.equal(tryKeyLine({ realTokens: 0, expiresAt: "not a date" }, now), "trying dl free, run `dl login` to keep going.");
+  });
+
+  it("sayTryKey writes the line to stderr, indented", async () => {
+    let err = "";
+    await sayTryKey({ err: (text) => { err += text; } }, { realTokens: 1_000_000, expiresAt: "2026-12-17T00:00:00.000Z" }, Date.parse("2026-12-16T00:00:00.000Z"));
+    assert.equal(err, "  trying dl free, 1M tokens for 24h, run `dl login` to keep going.\n");
+  });
+
+  it("deepseekOnly keeps DeepSeek and drops the other plan models", () => {
+    const models = [
+      { id: KIMI_MODEL, name: "Kimi" },
+      { id: DL_DEFAULT_MODEL, name: "DeepSeek" },
+      { id: HY4_MODEL, name: "Hy4" },
+      { id: GLM_MODEL, name: "GLM" },
+    ];
+    assert.deepEqual(deepseekOnly(models).map((model) => model.id), [DL_DEFAULT_MODEL]);
+    assert.deepEqual(deepseekOnly([{ id: KIMI_MODEL }]), []);
+  });
+
+  it("readDlKey round-trips realTokens only when it is a finite positive number", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-try-"));
+    const path = join(dir, "dl-key.json");
+    await saveDlKey({ key: "dl_try_abc", plan: "try", unclaimed: true, expiresAt: EXPIRES, realTokens: 1_000_000, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }, {}, path);
+    assert.equal((await readDlKey({}, path))?.realTokens, 1_000_000);
+    const badPath = join(dir, "bad.json");
+    await saveDlKey({ key: "dl_try_abc", plan: "try", unclaimed: true, expiresAt: EXPIRES, realTokens: -1, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }, {}, badPath);
+    const bad = await readDlKey({}, badPath);
+    assert.equal(bad && "realTokens" in bad, false);
   });
 });
