@@ -219,8 +219,9 @@ describe("the Free plan: settings, math and copy", () => {
       lowCache,
       `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`,
     );
-    // The guide is dl.new/pricing until Joe's page is live; Ash flips this one constant.
-    assert.equal(FREE_PLAN_GUIDE_URL, "https://dl.new/pricing");
+    // The guide is dl.new/caching now that the page is live (15 Dec 12:35 SGT); the one constant
+    // still falls back to dl.new/pricing if it ever has to be turned back off.
+    assert.equal(FREE_PLAN_GUIDE_URL, "https://dl.new/caching");
     assert.ok(!lowCache.includes("10M of"), "never the plan-mix '10M of 10M'");
     assertNoPlanFigure(lowCache);
     // A high-cache week reads the same way: their own numbers, no cache caveat, no plan figure.

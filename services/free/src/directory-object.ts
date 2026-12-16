@@ -1,5 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { exportTable, isRawTelemetryTable, tableNames } from "../../shared/src/do-export.js";
+import { buildExportChunk, exportTablePage, isRawTelemetryTable, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, dlVersionWeek, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport, type DlVersionShare } from "./agent-picks.js";
@@ -1516,12 +1516,22 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * One table's rows, for the export (ENG-574). The name must be a table this object actually has
-   * and not a raw-telemetry one: the caller never chooses a table the export may not read.
+   * One page of a table's rows, for the export (ENG-574, paged by ENG-691). The name must be a
+   * table this object actually has and not a raw-telemetry one: the caller never chooses a table
+   * the export may not read.
    */
-  async exportTableData(table: string): Promise<{ table: string; rows: unknown[] }> {
+  async exportTableData(table: string, cursor: ExportCursor | null = null, limits: ExportPageLimits = {}): Promise<{ table: string; rows: unknown[]; next: ExportCursor | null }> {
     if (!tableNames(this.ctx.storage.sql).includes(table) || isRawTelemetryTable(table)) throw new Error("table_not_exportable");
-    return { table, rows: exportTable(this.ctx.storage.sql, table) };
+    const page = exportTablePage(this.ctx.storage.sql, table, cursor, limits);
+    return { table, rows: page.rows, next: page.next };
+  }
+
+  /**
+   * One chunk of the Directory's export: rows paged so no single RPC return can grow past
+   * Cloudflare's 32 MiB limit (ENG-691). Raw telemetry stays out (exportTableNames filters it).
+   */
+  async exportChunk(cursor: ExportChunkCursor | null = null, limits: ExportPageLimits = {}): Promise<ExportChunk> {
+    return buildExportChunk(this.ctx.storage.sql, await this.exportTableNames(), cursor, limits);
   }
 
 
@@ -3990,9 +4000,10 @@ export class DirectoryObject extends DurableObject {
    * GET /admin/requests: rows of the raw request log, newest first, for one person, harness,
    * session or any combination of them, over an explicit window. Counts and routing only, no
    * content. A row's harness is NULL for Autopilot, so `harness: "autopilot"` selects those rows
-   * (the same mapping every report uses).
+   * (the same mapping every report uses). Keyset pagination on (at, id): pass the previous page's
+   * `nextCursor` as `cursor` to continue after its last row.
    */
-  async requestsLog(input: { githubId?: number; since: number; until: number; harness?: string; sessionKey?: string; limit: number }): Promise<RequestLogRow[]> {
+  async requestsLog(input: { githubId?: number; since: number; until: number; harness?: string; sessionKey?: string; limit: number; cursor?: { at: number; id: number } }): Promise<{ rows: RequestLogRow[]; nextCursor: string | null }> {
     const conditions: string[] = ["at >= ?", "at < ?"];
     const values: Array<number | string> = [input.since, input.until];
     if (input.githubId !== undefined) {
@@ -4010,29 +4021,39 @@ export class DirectoryObject extends DurableObject {
       conditions.push("session_key = ?");
       values.push(input.sessionKey);
     }
+    if (input.cursor !== undefined) {
+      conditions.push("(at < ? OR (at = ? AND id < ?))");
+      values.push(input.cursor.at, input.cursor.at, input.cursor.id);
+    }
     const rows = this.ctx.storage.sql
-      .exec<{ at: number; model: string; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null }>(
-        `SELECT at, model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key
+      .exec<{ id: number; at: number; model: string; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null }>(
+        `SELECT id, at, model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key
            FROM requests
           WHERE ${conditions.join(" AND ")}
           ORDER BY at DESC, id DESC
           LIMIT ?`,
         ...values,
-        input.limit,
+        input.limit + 1,
       )
       .toArray();
-    return rows.map((row) => ({
-      at: new Date(row.at).toISOString(),
-      model: row.model,
-      upstream: row.upstream,
-      promptTokens: row.prompt_tokens,
-      cachedTokens: row.cached_tokens,
-      completionTokens: row.completion_tokens,
-      failover: row.failover === 1,
-      status: row.status,
-      harness: row.harness,
-      sessionKey: row.session_key,
-    }));
+    const hasMore = rows.length > input.limit;
+    const page = hasMore ? rows.slice(0, input.limit) : rows;
+    const last = page[page.length - 1];
+    return {
+      rows: page.map((row) => ({
+        at: new Date(row.at).toISOString(),
+        model: row.model,
+        upstream: row.upstream,
+        promptTokens: row.prompt_tokens,
+        cachedTokens: row.cached_tokens,
+        completionTokens: row.completion_tokens,
+        failover: row.failover === 1,
+        status: row.status,
+        harness: row.harness,
+        sessionKey: row.session_key,
+      })),
+      nextCursor: hasMore && last !== undefined ? `${last.at}:${last.id}` : null,
+    };
   }
 
   /**

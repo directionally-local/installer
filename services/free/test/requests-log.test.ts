@@ -26,6 +26,7 @@ interface RequestsLog {
   since: string;
   until: string;
   requests: RequestRow[];
+  nextCursor: string | null;
 }
 
 interface SeedRow {
@@ -140,6 +141,87 @@ describe("GET /admin/requests", () => {
       const response = await service.request("GET", `/admin/requests?${query}`, admin);
       assert.equal(response.status, 400, query);
     }
+  });
+
+  it("pages through all rows with nextCursor, newest first and without duplicates", async () => {
+    const { service, admin } = await world();
+    const base = NOW - 100_000;
+    seed(service, [0, 1, 2, 3, 4].map((i) => ({ githubId: 100, at: base + i * 1_000, sessionKey: `ses_${i}` })));
+    const full = (await (await service.request("GET", "/admin/requests?githubId=100&limit=1000", admin)).json()) as RequestsLog;
+    assert.equal(full.requests.length, 5);
+    assert.equal(full.nextCursor, null);
+    const paged: RequestRow[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const query = `/admin/requests?githubId=100&limit=2${cursor === null ? "" : `&cursor=${cursor}`}`;
+      const response = await service.request("GET", query, admin);
+      assert.equal(response.status, 200, await response.clone().text());
+      const body = (await response.json()) as RequestsLog;
+      paged.push(...body.requests);
+      cursor = body.nextCursor;
+      pages += 1;
+      assert.ok(pages <= 5, "pagination did not terminate");
+    } while (cursor !== null);
+    assert.equal(pages, 3);
+    assert.deepEqual(paged, full.requests);
+    assert.equal(new Set(paged.map((row) => row.sessionKey)).size, 5);
+  });
+
+  it("pages rows that share the same at millisecond across a boundary", async () => {
+    const { service, admin } = await world();
+    const at = NOW - 50_000;
+    seed(service, [0, 1, 2, 3].map((i) => ({ githubId: 100, at, sessionKey: `same_${i}` })));
+    const full = (await (await service.request("GET", "/admin/requests?githubId=100&limit=1000", admin)).json()) as RequestsLog;
+    assert.equal(full.requests.length, 4);
+    const paged: RequestRow[] = [];
+    let cursor: string | null = null;
+    do {
+      const query = `/admin/requests?githubId=100&limit=2${cursor === null ? "" : `&cursor=${cursor}`}`;
+      const body = (await (await service.request("GET", query, admin)).json()) as RequestsLog;
+      paged.push(...body.requests);
+      cursor = body.nextCursor;
+    } while (cursor !== null);
+    assert.deepEqual(paged, full.requests);
+    assert.equal(new Set(paged.map((row) => row.sessionKey)).size, 4);
+  });
+
+  it("returns nextCursor null when there are no more rows", async () => {
+    const { service, admin } = await world();
+    seed(service, [
+      { githubId: 100, at: NOW - 10_000, sessionKey: "a" },
+      { githubId: 100, at: NOW - 20_000, sessionKey: "b" },
+    ]);
+    const fewer = (await (await service.request("GET", "/admin/requests?githubId=100&limit=5", admin)).json()) as RequestsLog;
+    assert.equal(fewer.requests.length, 2);
+    assert.equal(fewer.nextCursor, null);
+    const exact = (await (await service.request("GET", "/admin/requests?githubId=100&limit=2", admin)).json()) as RequestsLog;
+    assert.equal(exact.requests.length, 2);
+    assert.equal(exact.nextCursor, null);
+  });
+
+  it("refuses an invalid cursor", async () => {
+    const { service, admin } = await world();
+    for (const cursor of ["abc", "1", "1:", "-1:2"]) {
+      const response = await service.request("GET", `/admin/requests?cursor=${encodeURIComponent(cursor)}`, admin);
+      assert.equal(response.status, 400, cursor);
+    }
+  });
+
+  it("combines the cursor with filters", async () => {
+    const { service, admin } = await world();
+    seed(service, [
+      { githubId: 100, at: NOW - 10_000, sessionKey: "a" },
+      { githubId: 101, at: NOW - 20_000, sessionKey: "other" },
+      { githubId: 100, at: NOW - 30_000, sessionKey: "b" },
+      { githubId: 100, at: NOW - 40_000, sessionKey: "c" },
+    ]);
+    const first = (await (await service.request("GET", "/admin/requests?githubId=100&limit=2", admin)).json()) as RequestsLog;
+    assert.deepEqual(first.requests.map((row) => row.sessionKey), ["a", "b"]);
+    assert.notEqual(first.nextCursor, null);
+    const second = (await (await service.request("GET", `/admin/requests?githubId=100&limit=2&cursor=${first.nextCursor}`, admin)).json()) as RequestsLog;
+    assert.deepEqual(second.requests.map((row) => row.sessionKey), ["c"]);
+    assert.equal(second.nextCursor, null);
   });
 
   it("is admins only", async () => {

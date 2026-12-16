@@ -6118,7 +6118,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!paidPlan || !planState || failed.meter.kind !== "tokens") return undefined;
     const view = meterFor(paidPlan, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config, planState.extra);
     if (!view) return undefined;
-    const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra);
+    const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra, { share: planState.cacheShare ?? null, realUsed: planState.costTokensUsed });
     await countLimitHit(`plan_limit:${failed.meter.model}`);
     return planRefusalResponse(refusal, quota);
   };
@@ -6175,7 +6175,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quotaHeaders(reservation.allowance));
       }
       const view = meterFor(paidPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config, planState.extra);
-      const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra) : undefined;
+      const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra, { share: planState.cacheShare ?? null, realUsed: planState.costTokensUsed }) : undefined;
       if (refusal) return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
     }
   }
@@ -7942,7 +7942,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "GET" && rest === "requests") {
     // Rows of the raw request log (ENG-489): ?githubId=, ?since=&until= (epoch ms, default the last
     // hour, at most 31 days apart), ?harness= ("autopilot" selects the NULL-harness rows),
-    // ?sessionKey= and ?limit= (1 to 1000, default 200). Newest first. Counts and routing only.
+    // ?sessionKey=, ?limit= (1 to 1000, default 200) and ?cursor=<at:id> (the previous page's
+    // nextCursor, keyset pagination on (at, id)). Newest first. Counts and routing only.
     const params = c.url.searchParams;
     const untilRaw = params.get("until");
     const sinceRaw = params.get("since");
@@ -7954,6 +7955,17 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const githubId = githubIdRaw === null ? undefined : Number(githubIdRaw);
     const harness = params.get("harness") ?? undefined;
     const sessionKey = params.get("sessionKey") ?? undefined;
+    const cursorRaw = params.get("cursor");
+    let cursor: { at: number; id: number } | undefined;
+    if (cursorRaw !== null) {
+      const match = /^([0-9]+):([0-9]+)$/.exec(cursorRaw);
+      const at = match ? Number(match[1]) : NaN;
+      const id = match ? Number(match[2]) : NaN;
+      if (!match || !Number.isSafeInteger(at) || !Number.isSafeInteger(id)) {
+        return apiError(400, "invalid_request", "Use ?cursor=<at:id> (returned as nextCursor).");
+      }
+      cursor = { at, id };
+    }
     if (
       !Number.isSafeInteger(until) ||
       !Number.isSafeInteger(since) ||
@@ -7966,17 +7978,18 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       harness === "" ||
       sessionKey === ""
     ) {
-      return apiError(400, "invalid_request", "Use ?since=&until= epoch milliseconds (since < until, at most 31 days apart), ?githubId=, ?harness=, ?sessionKey= and ?limit=1 to 1000.");
+      return apiError(400, "invalid_request", "Use ?since=&until= epoch milliseconds (since < until, at most 31 days apart), ?githubId=, ?harness=, ?sessionKey=, ?limit=1 to 1000 and ?cursor=<at:id> (returned as nextCursor).");
     }
-    const rows = await directory(c).requestsLog({
+    const { rows, nextCursor } = await directory(c).requestsLog({
       ...(githubId !== undefined ? { githubId } : {}),
       since,
       until,
       ...(harness !== undefined ? { harness } : {}),
       ...(sessionKey !== undefined ? { sessionKey } : {}),
       limit,
+      ...(cursor !== undefined ? { cursor } : {}),
     });
-    return json({ since: new Date(since).toISOString(), until: new Date(until).toISOString(), requests: rows });
+    return json({ since: new Date(since).toISOString(), until: new Date(until).toISOString(), requests: rows, nextCursor });
   }
   if (method === "GET" && rest === "prompt-sizes") {
     // How big requests are per coding agent (harness), from the request log: ?days= (1 to 30, default 7),

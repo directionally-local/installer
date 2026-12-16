@@ -284,6 +284,17 @@ export function countedThisWeek(sql: MeterSql, model: string, now: number): numb
 }
 
 /**
+ * This week's cache share over every model (ENG-490): cached prompt tokens ÷ prompt tokens, the
+ * same ratio the account page's `cachingShare` shows. Null with no prompt tokens this week.
+ */
+export function weekCacheShare(sql: MeterSql, now: number): number | null {
+  const row = sql.exec<{ prompt: number | null; cached: number | null }>("SELECT SUM(prompt) AS prompt, SUM(cached) AS cached FROM model_usage WHERE week_start = ?", weekStart(now)).toArray()[0];
+  const prompt = row?.prompt ?? 0;
+  if (!(prompt > 0)) return null;
+  return Math.min(1, Math.max(0, (row?.cached ?? 0) / prompt));
+}
+
+/**
  * This week's budget units actually drawn (ENG-428), or undefined when the week has no
  * budget_usage row at all (a week from before the table shipped: the caller computes it).
  */
