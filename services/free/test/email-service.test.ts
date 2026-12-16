@@ -4,9 +4,10 @@ import { ADMIN_ID, createService, NOW, startBrowserFlow, type Service } from "./
 import { PAID_ACCOUNT_BASE } from "../src/accounts.js";
 import { policyOf } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
-import { broadcastCopyProblem, hasCapitals } from "../src/broadcast.js";
+import { broadcastCopyProblem, broadcastHtml, broadcastId, hasCapitals, MAX_BROADCAST_HTML, parseBroadcast } from "../src/broadcast.js";
 import { bindingSender, userEmailRoute, userEmailRoutes, userEmailTransport } from "../src/user-email-send.js";
 import { adminCookie } from "./admin-web.js";
+import { escapeHtml } from "../../shared/src/html.js";
 
 // After the harness: app.js loads cloudflare:workers, which the harness resolves.
 const { DIGEST_CRON } = await import("../src/app.js");
@@ -451,6 +452,122 @@ describe("POST /admin/emails/broadcast", () => {
     assert.equal(hasCapitals("ok", "Hey"), true);
   });
 
+  it("sends the html body beside the text, with the stop link added to it for each recipient", async () => {
+    const { s, admin } = await setup();
+    const before = s.calls.userEmail.length;
+    const html = "<p>hey,</p><p>how is dl going?</p>";
+    const result = await broadcast(s, admin, { ...COPY, html, audience: "all", dryRun: false });
+    assert.equal(result.status, 200);
+    assert.deepEqual([result.body.sent, result.body.failed], [3, 0]);
+    const sent = s.calls.userEmail.slice(before);
+    assert.deepEqual(sent.map((message) => message.to), ["gail@example.com", "hal@example.com", "iris@example.com"]);
+    for (const message of sent) {
+      const headers = message.headers as Record<string, string>;
+      const link = /^<(.+)>$/.exec(headers["List-Unsubscribe"]!)![1]!;
+      assert.match(link, /\/email\/stop\?u=50[0-2]&t=/);
+      const body = String(message.html);
+      const escaped = escapeHtml(link);
+      assert.ok(body.startsWith(html), "the caller's html comes first");
+      assert.ok(body.endsWith(`<a href="${escaped}">${escaped}</a></p>`), "the stop link is the header's own, escaped");
+      assert.match(body, /don&#39;t want these\?/);
+      assert.equal(message.text, `${COPY.text}\n\ndon't want these? ${link}\n`, "the text is unchanged");
+    }
+    // Each recipient's own u= id, never another's.
+    const ids = sent.map((message) => /u=(\d+)&/.exec(String(message.html))![1]);
+    assert.deepEqual(ids, ["500", "501", "502"]);
+  });
+
+  it("dry run: hasHtml says whether there is an html body", async () => {
+    const { s, admin } = await setup();
+    const plain = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: true });
+    assert.equal(plain.body.hasHtml, false);
+    const withHtml = await broadcast(s, admin, { ...COPY, html: "<p>hey</p>", audience: "all", dryRun: true });
+    assert.equal(withHtml.body.hasHtml, true);
+    const blank = await broadcast(s, admin, { ...COPY, html: "   ", audience: "all", dryRun: true });
+    assert.equal(blank.body.hasHtml, false, "blank html is no html");
+    assert.equal(blank.body.id, plain.body.id);
+  });
+
+  it("omitted or empty html behaves exactly as today: no html key, the same text and headers", async () => {
+    const { s, admin } = await setup();
+    const before = s.calls.userEmail.length;
+    const plain = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: false });
+    assert.equal(plain.body.sent, 3);
+    const first = s.calls.userEmail.slice(before);
+    for (const message of first) {
+      assert.equal("html" in message, false, "no html key at all");
+      const link = /^<(.+)>$/.exec((message.headers as Record<string, string>)["List-Unsubscribe"]!)![1]!;
+      assert.equal(message.text, `${COPY.text}\n\ndon't want these? ${link}\n`);
+    }
+    // An empty string is no html either: a fresh audience sends, with no html key and the same text and headers.
+    const { s: s2, admin: admin2 } = await setup();
+    const before2 = s2.calls.userEmail.length;
+    const empty = await broadcast(s2, admin2, { ...COPY, html: "", audience: "all", dryRun: false });
+    assert.equal(empty.body.sent, 3);
+    const second = s2.calls.userEmail.slice(before2);
+    assert.equal(second.length, 3);
+    for (const message of second) {
+      assert.equal("html" in message, false, "empty html is no html key");
+      const headers = message.headers as Record<string, string>;
+      const link = /^<(.+)>$/.exec(headers["List-Unsubscribe"]!)![1]!;
+      assert.equal(headers["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
+      assert.equal(message.text, `${COPY.text}\n\ndon't want these? ${link}\n`);
+    }
+    // The same copy with an empty string is the same broadcast: nothing sent twice.
+    const same = await broadcast(s2, admin2, { ...COPY, html: "", audience: "all", dryRun: false });
+    assert.equal(same.body.id, plain.body.id);
+    assert.equal(same.body.sent, 0);
+    assert.equal(s2.calls.userEmail.length, before2 + 3);
+  });
+
+  it("the id changes with the html, and a text-only id is the one it always was", async () => {
+    const { s, admin } = await setup();
+    const id = async (body: Record<string, unknown>) => (await broadcast(s, admin, { ...COPY, audience: "all", dryRun: true, ...body })).body.id;
+    const plain = await id({});
+    assert.equal(await id({}), plain, "the same text-only call gives the same id");
+    assert.equal(plain, await broadcastId(COPY.subject, COPY.text), "the hash of subject and text, as before");
+    const withHtml = await id({ html: "<p>hey</p>" });
+    const otherHtml = await id({ html: "<p>hey there</p>" });
+    assert.notEqual(withHtml, plain, "adding html is a different email");
+    assert.notEqual(otherHtml, withHtml, "changing the html is a different email");
+    assert.equal(withHtml, await broadcastId(COPY.subject, COPY.text, "<p>hey</p>"));
+  });
+
+  it("refuses a dash in the html, and anything that isn't a string, with nothing sent", async () => {
+    const { s, admin } = await setup();
+    const before = s.calls.userEmail.length;
+    const dashed = await broadcast(s, admin, { ...COPY, html: "<p>hey \u2013 there</p>", audience: "all", dryRun: false });
+    assert.equal(dashed.status, 400);
+    assert.match(String(dashed.body.error.message), /html/);
+    const emDash = await broadcast(s, admin, { ...COPY, html: "<p>hey\u2014there</p>", audience: "all", dryRun: false });
+    assert.equal(emDash.status, 400);
+    assert.match(String(emDash.body.error.message), /html/);
+    for (const html of [42, { p: "hey" }, ["<p>hey</p>"], "<p>" + "x".repeat(MAX_BROADCAST_HTML) + "</p>"]) {
+      const refused = await broadcast(s, admin, { ...COPY, html, audience: "all", dryRun: false });
+      assert.equal(refused.status, 400, String(html).slice(0, 20));
+      assert.match(String(refused.body.error.message), /html/);
+    }
+    assert.equal(s.calls.userEmail.length, before);
+    assert.equal((await broadcast(s, admin, { ...COPY, html: null, audience: "all", dryRun: true })).status, 200, "null is no html");
+    assert.equal((await broadcast(s, admin, { ...COPY, html: "x".repeat(MAX_BROADCAST_HTML), audience: "all", dryRun: true })).status, 200, "the limit itself is fine");
+  });
+
+  it("adds the stop footer to the html itself, escaped, whatever the caller sent", () => {
+    const html = broadcastHtml("<p>hey</p>", "https://free.directionallylocal.com/email/stop?u=500&t=abc");
+    assert.ok(html.startsWith("<p>hey</p>\n\n<p "), "a blank line, then the footer paragraph");
+    assert.ok(html.endsWith('<a href="https://free.directionallylocal.com/email/stop?u=500&amp;t=abc">https://free.directionallylocal.com/email/stop?u=500&amp;t=abc</a></p>'));
+    assert.match(html, /don&#39;t want these\?/);
+    assert.equal(broadcastCopyProblem("ok", "hey", "<p>hey</p>"), undefined);
+    assert.match(String(broadcastCopyProblem("ok", "hey", "<p>a \u2013 b</p>")), /html/);
+    assert.match(String(broadcastCopyProblem("ok", "hey", "<p>a \u2014 b</p>")), /html/);
+    assert.match(String(broadcastCopyProblem("a \u2014 b", "hey")), /subject/);
+    assert.match(String(broadcastCopyProblem("ok", "a \u2013 b")), /text/);
+    const parsed = parseBroadcast({ subject: "hi", text: "hey", html: "  <p>hey</p>  ", audience: "all", dryRun: true });
+    assert.equal(parsed.ok && parsed.value.html, "<p>hey</p>", "trimmed");
+    const none = parseBroadcast({ subject: "hi", text: "hey", html: "  ", audience: "all", dryRun: true });
+    assert.equal(none.ok && none.value.html, undefined);
+  });
+
   it("gets the same id from CRLF and LF line breaks, so a form and the API never send twice", async () => {
     const { s, admin } = await setup();
     const lf = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: true });
@@ -498,6 +615,22 @@ describe("POST /admin/emails/broadcast", () => {
         assert.equal(call.body.text, `${COPY.text}\n\ndon't want these? ${link}\n`);
       }
       assert.deepEqual(budgetRows(s), { resend_bulk: 3 }, "the binding's bulk and transactional counts are untouched");
+    });
+
+    it("sends the html body through Resend beside the unchanged text", async () => {
+      const { s, admin } = await setup(RESEND);
+      const html = "<p>hey,</p><p>how is dl going?</p>";
+      const result = await broadcast(s, admin, { ...COPY, html, audience: "all", dryRun: false });
+      assert.deepEqual([result.body.provider, result.body.sent], ["resend", 3]);
+      assert.equal(s.calls.userEmail.length, 0);
+      assert.equal(s.calls.resend.length, 3);
+      for (const call of s.calls.resend) {
+        const link = /^<(.+)>$/.exec((call.body.headers as Record<string, string>)["List-Unsubscribe"]!)![1]!;
+        assert.equal(call.body.text, `${COPY.text}\n\ndon't want these? ${link}\n`, "the text is unchanged");
+        const escaped = escapeHtml(link);
+        assert.ok(String(call.body.html).startsWith(html));
+        assert.ok(String(call.body.html).endsWith(`<a href="${escaped}">${escaped}</a></p>`));
+      }
     });
 
     it("stops at resendBulkDailyMax and carries on the next day", async () => {

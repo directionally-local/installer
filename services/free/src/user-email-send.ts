@@ -128,6 +128,8 @@ export interface UserEmailBinding {
     to: string;
     subject: string;
     text: string;
+    /** The html body beside the text; left out for a plain-text-only email. */
+    html?: string;
     replyTo?: string;
     headers?: Record<string, string>;
   }): Promise<{ messageId: string }>;
@@ -227,7 +229,7 @@ export async function stopUrl(base: string, key: CryptoKey, githubId: number): P
 
 // ─── Sending ─────────────────────────────────────────────────────────────────
 
-/** The request to Resend for one plain-text email. */
+/** The request to Resend for one email (plain text, with an html body when there is one). */
 export function resendRequest(input: {
   apiKey: string;
   from: string;
@@ -235,6 +237,8 @@ export function resendRequest(input: {
   to: string;
   subject: string;
   text: string;
+  /** The html body beside the text; left out when there is none. */
+  html?: string;
   /** Left out for a transactional email (a sign-in code, a receipt link): no List-Unsubscribe headers. */
   unsubscribeUrl?: string;
   idempotencyKey: string;
@@ -250,6 +254,7 @@ export function resendRequest(input: {
       reply_to: input.replyTo,
       subject: input.subject,
       text: input.text,
+      ...(input.html !== undefined ? { html: input.html } : {}),
       ...(input.kind ? { tags: [{ name: "kind", value: input.kind }] } : {}),
       ...(input.unsubscribeUrl ? { headers: { "List-Unsubscribe": `<${input.unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } } : {}),
     }),
@@ -282,14 +287,15 @@ export function bindingSender(from: string): string | { email: string; name: str
   return match[1] ? { email: match[2]!, name: match[1] } : match[2]!;
 }
 
-/** The binding's message for one plain-text email: the same fields and headers as Resend's. */
-export function bindingMessage(input: { from: string; replyTo: string; to: string; subject: string; text: string; unsubscribeUrl?: string }): Parameters<UserEmailBinding["send"]>[0] {
+/** The binding's message for one email: the same fields and headers as Resend's (html only when there is one). */
+export function bindingMessage(input: { from: string; replyTo: string; to: string; subject: string; text: string; html?: string; unsubscribeUrl?: string }): Parameters<UserEmailBinding["send"]>[0] {
   return {
     from: bindingSender(input.from),
     to: input.to,
     replyTo: input.replyTo,
     subject: input.subject,
     text: input.text,
+    ...(input.html !== undefined ? { html: input.html } : {}),
     ...(input.unsubscribeUrl ? { headers: { "List-Unsubscribe": `<${input.unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } } : {}),
   };
 }
@@ -319,16 +325,16 @@ export interface SendOutcome {
 }
 
 /**
- * Sends one plain-text email from `input.from` (else `config.emailFrom`), Reply-To `input.replyTo`
- * (else `config.emailReplyTo`), with the List-Unsubscribe headers, through either provider. Never
- * throws.
+ * Sends one email from `input.from` (else `config.emailFrom`), Reply-To `input.replyTo`
+ * (else `config.emailReplyTo`), with the List-Unsubscribe headers, through either provider. The
+ * html body, when there is one, goes beside the text. Never throws.
  */
 export async function sendPlainEmail(
   transport: UserEmailTransport,
   config: Pick<FreeConfig, "emailFrom" | "emailReplyTo">,
-  input: { to: string; subject: string; text: string; unsubscribeUrl?: string; idempotencyKey: string; from?: string; replyTo?: string; kind?: string },
+  input: { to: string; subject: string; text: string; html?: string; unsubscribeUrl?: string; idempotencyKey: string; from?: string; replyTo?: string; kind?: string },
 ): Promise<SendOutcome> {
-  const fields = { from: input.from ?? config.emailFrom, replyTo: input.replyTo ?? config.emailReplyTo, to: input.to, subject: input.subject, text: input.text, unsubscribeUrl: input.unsubscribeUrl };
+  const fields = { from: input.from ?? config.emailFrom, replyTo: input.replyTo ?? config.emailReplyTo, to: input.to, subject: input.subject, text: input.text, ...(input.html !== undefined ? { html: input.html } : {}), unsubscribeUrl: input.unsubscribeUrl };
   if (transport.provider === "cloudflare") return sendThroughBinding(transport.binding, bindingMessage(fields));
   return post(transport.fetch, resendRequest({ ...fields, apiKey: transport.apiKey, idempotencyKey: input.idempotencyKey, ...(input.kind ? { kind: input.kind } : {}) }));
 }

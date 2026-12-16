@@ -178,7 +178,7 @@ import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
 import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage, type LowCacheWindow } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { adminEmailLog, emailLogRoute, normaliseAddress } from "./email-log.js";
-import { BROADCAST_BATCH, broadcastBody, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
+import { BROADCAST_BATCH, broadcastBody, broadcastHtml, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
 import { PROVIDER_REFUSAL_TOP_ACCOUNTS } from "./provider-refusals.js";
 import { allowedReturn, CAMPAIGN_CLIENT_STEPS, campaignFromParams, campaignTotals, isInstallOption, ONE_TIME_CODE, parseCampaign, planFor, touchFromCampaign, WEB_SESSION_TTL_S, WEB_STATE, webCors, webFunnelCsv, type Campaign, type CampaignStep, type WebStep } from "./web-signup.js";
@@ -8881,11 +8881,12 @@ async function sendTestEmail(c: Ctx, adminId: number, body: Record<string, unkno
 }
 
 /**
- * POST /admin/emails/broadcast {subject, text, audience, signedUpFrom?, signedUpTo?, dryRun, skipIfSent?, githubIds?}: a
+ * POST /admin/emails/broadcast {subject, text, html?, audience, signedUpFrom?, signedUpTo?, dryRun, skipIfSent?, githubIds?}: a
  * one-off email, see broadcast.ts, to active people of the audience's level who signed up in the
  * range (and, with githubIds, are on that list). Never to blocked or suspended accounts, people who pressed stop, or admins; each gets the
- * stop link and the List-Unsubscribe headers. The broadcast's id (a hash of subject and text) is
- * recorded per person, so a retried call never sends twice; the one-a-day cap applies, and
+ * stop link and the List-Unsubscribe headers, and the html body (when there is one) the same stop
+ * link in its footer. The broadcast's id (a hash of subject and text, and the html when there is
+ * one) is recorded per person, so a retried call never sends twice; the one-a-day cap applies, and
  * people already emailed today are left for a call tomorrow. At most BROADCAST_BATCH sends per
  * call, paced like the daily run; call again for the rest. dryRun sends nothing.
  */
@@ -8898,7 +8899,7 @@ async function adminBroadcast(c: Ctx, config: FreeConfig): Promise<Response> {
 }
 
 type BroadcastOutcome =
-  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; hasCapitals: boolean; sample: Array<{ githubId: number; login: string; address: string }> }
+  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; hasCapitals: boolean; hasHtml: boolean; sample: Array<{ githubId: number; login: string; address: string }> }
   | { dryRun: false; id: string; provider: string; sent: number; failed: number; skipped: number; remaining: number; waitingForTomorrow: number; stoppedBy: string | null };
 
 async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastRequest): Promise<BroadcastOutcome | AdminFailure> {
@@ -8907,7 +8908,7 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
   const transport = routes.bulk;
   if (!request.dryRun && !transport) return NO_EMAIL_PROVIDER;
   if (!request.dryRun && !config.userEmails) return { status: 409, code: "emails_off", message: "Emails to users are off (the userEmails setting)." };
-  const id = await broadcastId(request.subject, request.text);
+  const id = await broadcastId(request.subject, request.text, request.html);
   const filter = { adminIds: [...c.config.adminGithubIds], includeAdmins: config.userEmailsToAdmins };
   const everyone = await directory(c).broadcastAudience({ id, audience: request.audience, from: request.from, to: request.to, now: c.now(), skipIfSent: request.skipIfSent, ...filter });
   const audience = onlyListed(everyone, request.githubIds);
@@ -8921,6 +8922,7 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
       count: ready.length,
       waitingForTomorrow: waiting,
       hasCapitals: hasCapitals(request.subject, request.text),
+      hasHtml: request.html !== undefined,
       sample: ready.slice(0, 3).map((person) => ({ githubId: person.githubId, login: person.login, address: person.email })),
     };
   }
@@ -8948,6 +8950,7 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
       to: claim.email,
       subject: request.subject,
       text: broadcastBody(request.text, unsubscribeUrl),
+      ...(request.html !== undefined ? { html: broadcastHtml(request.html, unsubscribeUrl) } : {}),
       unsubscribeUrl,
       idempotencyKey: `dl-broadcast-${id}-${claim.githubId}`,
     });
