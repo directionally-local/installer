@@ -1,6 +1,6 @@
 /**
  * Try dl with no sign-in (ENG-706, Sina's decision 16 Dec 2026, 16:41 SGT): a new install can
- * start coding before signing in. `curl -fsSL dl.new | sh` then `dl` asks for an *unclaimed* try
+ * start coding before signing in. `curl -fsSL https://dl.new | sh` then `dl` asks for an *unclaimed* try
  * key; signing in with GitHub later *claims* it.
  *
  * Owner's numbers (Sina, 16 Dec — do not change without him):
