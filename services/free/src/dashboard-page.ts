@@ -96,7 +96,7 @@ export const HEALTH_CSV_TABLES = [
 ] as const;
 export type HealthCsvTable = (typeof HEALTH_CSV_TABLES)[number];
 
-export const CSV_TABLES = ["early-access", "no-github", "no-github-clicks", "spend", "weekly-active", "retention", "retention-daily", "weekly-cost", "top-cost", "limits", "queue", "referrals", "funnel", "install-funnel", "installs", "paid", "upstreams", "web-signup", "refusals", ...HEALTH_CSV_TABLES] as const;
+export const CSV_TABLES = ["early-access", "no-github", "no-github-clicks", "spend", "weekly-active", "retention", "retention-daily", "weekly-cost", "top-cost", "limits", "cap-hits", "queue", "referrals", "funnel", "install-funnel", "installs", "paid", "upstreams", "web-signup", "refusals", ...HEALTH_CSV_TABLES] as const;
 export type CsvTable = (typeof CSV_TABLES)[number];
 
 export function isCsvTable(name: string): name is CsvTable {
@@ -959,7 +959,10 @@ export function dashboardCsv(table: Exclude<CsvTable, HealthCsvTable | "early-ac
     }
     case "referrals": {
       const r = data.referrals;
-      body = csv(["links_used", "signups", "blocked", "became_active", "bonus_tokens_this_week", "people_with_bonus"], [[r.linksUsed, r.signups, r.blocked, r.becameActive, r.bonusTokensThisWeek, r.peopleWithBonus]]);
+      body = csv(
+        ["links_used", "signups", "blocked", "became_active", "became_paid", "became_paid_subscription", "became_paid_topup", "referrer_paid", "bonus_tokens_this_week", "people_with_bonus"],
+        [[r.linksUsed, r.signups, r.blocked, r.becameActive, r.becamePaid, r.becamePaidSubscription, r.becamePaidTopup, r.referrerPaid, r.bonusTokensThisWeek, r.peopleWithBonus]],
+      );
       break;
     }
     case "paid": {
@@ -1059,6 +1062,12 @@ export function dashboardCsv(table: Exclude<CsvTable, HealthCsvTable | "early-ac
           hit.costUsd,
           hit.usdLimit,
         ]),
+      );
+      break;
+    case "cap-hits":
+      body = csv(
+        ["week_start", "capped_free", "capped_paid"],
+        data.capHits.map((week) => [day(week.weekStart), week.cappedFree, week.cappedPaid]),
       );
       break;
   }

@@ -182,6 +182,13 @@ export interface LimitHit {
   usdLimit: number | null;
 }
 
+/** One week of the cap-hit history: distinct people who reached a weekly cap, split by whether they ever paid. */
+export interface CapHitWeek {
+  weekStart: number;
+  cappedFree: number;
+  cappedPaid: number;
+}
+
 export interface QueueView {
   waiting: number;
   /** Unix ms the longest-waiting person joined the line; null when nobody waits. */
@@ -202,6 +209,14 @@ export interface ReferralView {
   blocked: number;
   /** Referred people who were weekly active (3+ request days) in some week. */
   becameActive: number;
+  /** Referred people with any payment (amount > 0). */
+  becamePaid: number;
+  /** Referred people with a Pro payment (amount > 0). */
+  becamePaidSubscription: number;
+  /** Referred people with a top-up payment (amount > 0). */
+  becamePaidTopup: number;
+  /** Referrers (outcome ok) with any payment (amount > 0). */
+  referrerPaid: number;
   /** Bonus tokens a week granted this week, summed over everyone, and how many people get one. */
   bonusTokensThisWeek: number;
   peopleWithBonus: number;
@@ -312,6 +327,8 @@ export interface DashboardData {
   topWeek: number;
   top: TopSpender[];
   limitHits: LimitHit[];
+  /** Cap hits for the last WEEKS_SHOWN weeks, oldest first. */
+  capHits: CapHitWeek[];
   people: { admitted: number; activeThisWeek: number };
   queue: QueueView;
   referrals: ReferralView;
@@ -439,58 +456,14 @@ export function dashboardData(
     .toArray()
     .map((row) => ({ githubId: row.github_id, login: row.login, requests: row.requests, tokens: row.tokens, costUsd: row.cost, activeDays: row.days }));
 
-  // Who reached their allowance this week or last, and on which day: running totals per week,
-  // against each person's own level (basic with its tokens off is Starter, as app.ts serves it).
-  // The dollars are GPT-6's (cost less DeepSeek's part), against the GPT-6 budget: the one a
-  // personal cap sets and the one that runs out first.
-  const levels = input.limits.levels;
-  const limitRows = sql
-    .exec<{
-      week: number;
-      github_id: number;
-      login: string | null;
-      token_day: number | null;
-      usd_day: number | null;
-      tokens: number;
-      cost: number;
-      token_limit: number;
-      usd_limit: number | null;
-    }>(
-      `WITH running AS (
-         SELECT github_id, day, ${WEEK_OF_DAY} AS week,
-                SUM(charged_tokens) OVER (PARTITION BY github_id, ${WEEK_OF_DAY} ORDER BY day) AS tokens,
-                SUM(cost_usd - deepseek_cost_usd) OVER (PARTITION BY github_id, ${WEEK_OF_DAY} ORDER BY day) AS cost
-         FROM daily_activity WHERE day >= ? AND requests > 0 AND ${notAdmin("github_id")}),
-       served AS (
-         SELECT r.github_id AS github_id, r.day AS day, r.week AS week, r.tokens AS tokens, r.cost AS cost, g.weekly_tokens AS grant_tokens, g.weekly_usd AS grant_usd,
-                CASE WHEN ? = 0 OR p.level IS NULL OR p.level = 'full' THEN 'full' WHEN p.level = 'basic' AND ? > 0 THEN 'basic'
-                     WHEN p.batch_flag = 1 THEN 'none' ELSE 'starter' END AS level
-         FROM running r LEFT JOIN grants g ON g.github_id = r.github_id LEFT JOIN people p ON p.github_id = r.github_id),
-       limited AS (
-         SELECT github_id, day, week, tokens, cost,
-                CASE level WHEN 'basic' THEN ? WHEN 'starter' THEN ? WHEN 'none' THEN 0 ELSE COALESCE(grant_tokens, ?) END AS token_limit,
-                COALESCE(grant_usd, CASE level WHEN 'basic' THEN ? WHEN 'starter' THEN ? WHEN 'none' THEN NULL ELSE ? END) AS usd_limit
-         FROM served)
-       SELECT l.week AS week, l.github_id AS github_id, p.login AS login,
-              MIN(CASE WHEN l.token_limit > 0 AND l.tokens >= l.token_limit * ${TOKEN_LIMIT_SHARE} THEN l.day END) AS token_day,
-              MIN(CASE WHEN l.cost >= l.usd_limit THEN l.day END) AS usd_day,
-              MAX(l.tokens) AS tokens, MAX(l.cost) AS cost, MAX(l.token_limit) AS token_limit, MAX(l.usd_limit) AS usd_limit
-       FROM limited l LEFT JOIN people p ON p.github_id = l.github_id
-       GROUP BY l.week, l.github_id
-       HAVING token_day IS NOT NULL OR usd_day IS NOT NULL`,
-      currentWeekDay - 7,
-      admins,
-      levels ? 1 : 0,
-      levels?.basicTokens ?? 0,
-      levels?.basicTokens ?? 0,
-      levels?.starterTokens ?? 0,
-      input.limits.weeklyTokens,
-      levels?.basicUsd ?? null,
-      levels?.starterUsd ?? null,
-      input.limits.weeklyUsd,
-    )
-    .toArray();
+  // Who reached their allowance in the last WEEKS_SHOWN weeks, and on which day: running totals
+  // per week, against each person's own level (basic with its tokens off is Starter, as app.ts
+  // serves it). The dollars are GPT-6's (cost less DeepSeek's part), against the GPT-6 budget:
+  // the one a personal cap sets and the one that runs out first. The limits table keeps only this
+  // week and last; the cap-hit history counts every week shown.
+  const limitRows = limitHitRows(sql, input);
   const limitHits: LimitHit[] = limitRows
+    .filter((row) => row.week >= currentWeekDay - 7)
     .map((row) => {
       const day = Math.min(row.token_day ?? Infinity, row.usd_day ?? Infinity);
       const reached: LimitHit["reached"] = row.token_day === day && row.usd_day === day ? "both" : row.token_day === day ? "tokens" : "usd";
@@ -509,6 +482,7 @@ export function dashboardData(
       };
     })
     .sort((a, b) => b.weekStart - a.weekStart || a.day - b.day || a.githubId - b.githubId);
+  const capHits = capHitWeeks(limitRows, firstWeekDay, currentWeekDay);
 
   const admitted =
     sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM people WHERE ${notAdmin("github_id")}`, admins).toArray()[0]?.n ?? 0;
@@ -546,11 +520,25 @@ export function dashboardData(
            GROUP BY (d.day - ((d.day + 3) % 7)) HAVING COUNT(*) >= ${REGULAR_DAYS})`,
       )
       .toArray()[0]?.n ?? 0;
+  const paidReferrals = sql
+    .exec<{ paid: number; subscription: number; topup: number; referrer: number }>(
+      `SELECT
+         COUNT(DISTINCT CASE WHEN EXISTS (SELECT 1 FROM payments p WHERE p.github_id = r.referred_id AND p.amount_cents > 0) THEN r.referred_id END) AS paid,
+         COUNT(DISTINCT CASE WHEN EXISTS (SELECT 1 FROM payments p WHERE p.github_id = r.referred_id AND p.kind = 'pro' AND p.amount_cents > 0) THEN r.referred_id END) AS subscription,
+         COUNT(DISTINCT CASE WHEN EXISTS (SELECT 1 FROM payments p WHERE p.github_id = r.referred_id AND p.kind = 'topup' AND p.amount_cents > 0) THEN r.referred_id END) AS topup,
+         COUNT(DISTINCT CASE WHEN r.referrer_id IS NOT NULL AND EXISTS (SELECT 1 FROM payments p WHERE p.github_id = r.referrer_id AND p.amount_cents > 0) THEN r.referrer_id END) AS referrer
+       FROM referrals r WHERE r.outcome = 'ok'`,
+    )
+    .toArray()[0];
   const referrals: ReferralView = {
     linksUsed: referralRow?.used ?? 0,
     signups: referralRow?.ok ?? 0,
     blocked: (referralRow?.used ?? 0) - (referralRow?.ok ?? 0),
     becameActive,
+    becamePaid: paidReferrals?.paid ?? 0,
+    becamePaidSubscription: paidReferrals?.subscription ?? 0,
+    becamePaidTopup: paidReferrals?.topup ?? 0,
+    referrerPaid: paidReferrals?.referrer ?? 0,
     bonusTokensThisWeek: 0,
     peopleWithBonus: 0,
   };
@@ -633,8 +621,86 @@ export function dashboardData(
     topWeek: toMs(topWeekDay),
     top,
     limitHits,
+    capHits,
     people: { admitted, activeThisWeek: weeklyActive[weeklyActive.length - 1]?.active ?? 0 },
   };
+}
+
+interface LimitHitRow {
+  week: number;
+  github_id: number;
+  login: string | null;
+  token_day: number | null;
+  usd_day: number | null;
+  tokens: number;
+  cost: number;
+  token_limit: number;
+  usd_limit: number | null;
+  paid: number;
+}
+
+/** The cap-hit rows for the last WEEKS_SHOWN weeks: one per person per week that reached a cap. */
+function limitHitRows(sql: Sql, input: { now: number; adminIds: readonly number[]; limits: DashboardLimits }): LimitHitRow[] {
+  const admins = JSON.stringify([...input.adminIds]);
+  const currentWeekDay = weekStart(input.now) / DAY_MS;
+  const firstWeekDay = currentWeekDay - 7 * (WEEKS_SHOWN - 1);
+  const levels = input.limits.levels;
+  return sql
+    .exec<LimitHitRow>(
+      `WITH running AS (
+         SELECT github_id, day, ${WEEK_OF_DAY} AS week,
+                SUM(charged_tokens) OVER (PARTITION BY github_id, ${WEEK_OF_DAY} ORDER BY day) AS tokens,
+                SUM(cost_usd - deepseek_cost_usd) OVER (PARTITION BY github_id, ${WEEK_OF_DAY} ORDER BY day) AS cost
+         FROM daily_activity WHERE day >= ? AND requests > 0 AND ${notAdmin("github_id")}),
+       served AS (
+         SELECT r.github_id AS github_id, r.day AS day, r.week AS week, r.tokens AS tokens, r.cost AS cost, g.weekly_tokens AS grant_tokens, g.weekly_usd AS grant_usd,
+                CASE WHEN ? = 0 OR p.level IS NULL OR p.level = 'full' THEN 'full' WHEN p.level = 'basic' AND ? > 0 THEN 'basic'
+                     WHEN p.batch_flag = 1 THEN 'none' ELSE 'starter' END AS level
+         FROM running r LEFT JOIN grants g ON g.github_id = r.github_id LEFT JOIN people p ON p.github_id = r.github_id),
+       limited AS (
+         SELECT github_id, day, week, tokens, cost,
+                CASE level WHEN 'basic' THEN ? WHEN 'starter' THEN ? WHEN 'none' THEN 0 ELSE COALESCE(grant_tokens, ?) END AS token_limit,
+                COALESCE(grant_usd, CASE level WHEN 'basic' THEN ? WHEN 'starter' THEN ? WHEN 'none' THEN NULL ELSE ? END) AS usd_limit
+         FROM served)
+       SELECT l.week AS week, l.github_id AS github_id, p.login AS login,
+              MIN(CASE WHEN l.token_limit > 0 AND l.tokens >= l.token_limit * ${TOKEN_LIMIT_SHARE} THEN l.day END) AS token_day,
+              MIN(CASE WHEN l.cost >= l.usd_limit THEN l.day END) AS usd_day,
+              MAX(l.tokens) AS tokens, MAX(l.cost) AS cost, MAX(l.token_limit) AS token_limit, MAX(l.usd_limit) AS usd_limit,
+              MAX(EXISTS (SELECT 1 FROM payments pay WHERE pay.github_id = l.github_id AND pay.amount_cents > 0)) AS paid
+       FROM limited l LEFT JOIN people p ON p.github_id = l.github_id
+       GROUP BY l.week, l.github_id
+       HAVING token_day IS NOT NULL OR usd_day IS NOT NULL`,
+      firstWeekDay,
+      admins,
+      levels ? 1 : 0,
+      levels?.basicTokens ?? 0,
+      levels?.basicTokens ?? 0,
+      levels?.starterTokens ?? 0,
+      input.limits.weeklyTokens,
+      levels?.basicUsd ?? null,
+      levels?.starterUsd ?? null,
+      input.limits.weeklyUsd,
+    )
+    .toArray();
+}
+
+function capHitWeeks(rows: readonly LimitHitRow[], firstWeekDay: number, currentWeekDay: number): CapHitWeek[] {
+  const weeks = new Map<number, CapHitWeek>();
+  for (let week = firstWeekDay; week <= currentWeekDay; week += 7) weeks.set(week, { weekStart: week * DAY_MS, cappedFree: 0, cappedPaid: 0 });
+  for (const row of rows) {
+    const target = weeks.get(row.week);
+    if (!target) continue;
+    if (row.paid) target.cappedPaid++;
+    else target.cappedFree++;
+  }
+  return [...weeks.values()];
+}
+
+/** Per-week cap-hit history for the last WEEKS_SHOWN weeks, oldest first (see CapHitWeek). */
+export function capHitHistory(sql: Sql, input: { now: number; adminIds: readonly number[]; limits: DashboardLimits }): CapHitWeek[] {
+  const currentWeekDay = weekStart(input.now) / DAY_MS;
+  const firstWeekDay = currentWeekDay - 7 * (WEEKS_SHOWN - 1);
+  return capHitWeeks(limitHitRows(sql, input), firstWeekDay, currentWeekDay);
 }
 
 /**

@@ -8347,7 +8347,20 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       const usage = await account(c, person.github_id).weekUsageSummary(now, config);
       return { githubId: person.github_id, login: person.login, isAdmin: c.config.adminGithubIds.has(person.github_id), ...usage };
     });
-    return json({ people: rows, total: people.length });
+    const capHits = await directory(c).capHitHistory({
+      now,
+      adminIds: [...c.config.adminGithubIds],
+      limits: {
+        weeklyTokens: config.weeklyTokens,
+        weeklyUsd: config.perPersonWeeklyUsdCap ?? null,
+        levels: { basicTokens: config.basicWeeklyTokens, basicUsd: config.basicWeeklyUsdCap ?? null, starterTokens: config.starterWeeklyTokens, starterUsd: config.starterWeeklyUsdCap ?? null },
+      },
+    });
+    return json({
+      people: rows,
+      total: people.length,
+      capHits: capHits.map((week) => ({ weekStart: isoDay(week.weekStart), cappedFree: week.cappedFree, cappedPaid: week.cappedPaid })),
+    });
   }
 
   // GET /admin/people/:id/meters (read-only): one account's own plan meter this week, as its

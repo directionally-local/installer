@@ -218,6 +218,8 @@ describe("admin dashboard numbers", () => {
     await admit(100, "alice", "2026-10-12");
     await admit(101, "bob", "2026-10-13");
     await admit(102, "carol", "2026-10-26");
+    // Bob has paid (Pro), so his cap hit counts as paid rather than free.
+    await directory.recordPayment({ id: "in_bob", githubId: 101, kind: "pro", amountCents: 500, at: NOW });
     // GPT-6 requests: the limits table holds them to the GPT-6 budget.
     const request = (githubId: number, when: string, costUsd: number, chargedTokens = 1000) =>
       directory.recordRequest({
@@ -237,10 +239,11 @@ describe("admin dashboard numbers", () => {
     const event = (githubId: number, when: string) =>
       directory.recordEvents(githubId, [{ id: `e${++eventId}`, type: "session.start", sessionId: "s", at: at(when), props: {} }], NOW);
 
-    // Week of 10-12: alice on three days, bob on one (an event).
+    // Week of 10-12: alice on three days, bob on one (a request that reaches the $5 cap, and an event).
     await request(100, "2026-10-12", 0.1);
     await request(100, "2026-10-13", 0.1);
     await event(100, "2026-10-14");
+    await request(101, "2026-10-13", 6);
     await event(101, "2026-10-13");
     // Week of 10-19: alice once.
     await request(100, "2026-10-20", 0.2);
@@ -315,6 +318,42 @@ describe("admin dashboard numbers", () => {
         ["2026-11-02", "carol", "2026-11-04", "tokens", "1000000", "5"],
       ],
     );
+  });
+
+  it("counts referred people who became paid and referrers who paid", async () => {
+    const service = await createService();
+    const directory = service.directory();
+    const admit = (githubId: number, login: string, referralCode?: string, networkHash?: string) =>
+      directory.admit({ githubId, login, isAdmin: false, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, maxActive: 100, referralCode, networkHash, now: NOW });
+    await admit(100, "ref", undefined, "net-100");
+    await admit(101, "pal", "ref", "net-101");
+    await directory.recordPayment({ id: "in_pal", githubId: 101, kind: "pro", amountCents: 500, at: NOW });
+    await directory.recordPayment({ id: "cs_pal", githubId: 101, kind: "topup", amountCents: 300, at: NOW });
+    await directory.recordPayment({ id: "in_ref", githubId: 100, kind: "pro", amountCents: 500, at: NOW });
+    const cookie = await adminCookie(service);
+    const [row] = await csv(service, cookie, "referrals");
+    assert.equal(row!.signups, "1");
+    assert.equal(row!.became_paid, "1");
+    assert.equal(row!.became_paid_subscription, "1");
+    assert.equal(row!.became_paid_topup, "1");
+    assert.equal(row!.referrer_paid, "1");
+  });
+
+  it("shows cap hits per week for the last 8 weeks, split by paid", async () => {
+    const { service, cookie } = await scenario();
+    const rows = await csv(service, cookie, "cap-hits");
+    assert.equal(rows.length, 8);
+    const byWeek = Object.fromEntries(rows.map((row) => [row.week_start, [Number(row.capped_free), Number(row.capped_paid)]]));
+    assert.deepEqual(byWeek["2026-09-14"], [0, 0]);
+    assert.deepEqual(byWeek["2026-10-12"], [0, 1]);
+    assert.deepEqual(byWeek["2026-11-02"], [2, 0]);
+    const response = await service.request("GET", "/admin/people/plan-week", { headers: { cookie } });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { people: unknown[]; total: number; capHits: Array<{ weekStart: string; cappedFree: number; cappedPaid: number }> };
+    assert.equal(body.capHits.length, 8);
+    const week = (start: string) => body.capHits.find((entry) => entry.weekStart === start);
+    assert.deepEqual(week("2026-10-12"), { weekStart: "2026-10-12", cappedFree: 0, cappedPaid: 1 });
+    assert.deepEqual(week("2026-11-02"), { weekStart: "2026-11-02", cappedFree: 2, cappedPaid: 0 });
   });
 
   it("shows global spend against the caps, with admins kept apart", async () => {
@@ -525,7 +564,7 @@ describe("admin dashboard privacy", () => {
       return SQLITE_OK;
     });
     try {
-      for (const table of ["spend", "weekly-active", "retention", "retention-daily", "weekly-cost", "top-cost", "limits", "queue", "referrals", "funnel", "install-funnel", "installs", "paid", "upstreams"]) await csv(service, cookie, table);
+      for (const table of ["spend", "weekly-active", "retention", "retention-daily", "weekly-cost", "top-cost", "limits", "cap-hits", "queue", "referrals", "funnel", "install-funnel", "installs", "paid", "upstreams"]) await csv(service, cookie, table);
     } finally {
       db.prepare = prepare;
       db.setAuthorizer?.(null);
