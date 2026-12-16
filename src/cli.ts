@@ -25,6 +25,7 @@ import { t3OpenCommand, t3RemoveCommand, t3SetupCommand } from "./laptop/t3-setu
 import { acpCommand, zedCommand } from "./laptop/zed.js";
 import { apiKeyCommand, dlKeyFromFreeTier } from "./laptop/api-key.js";
 import { usageCommand } from "./laptop/usage.js";
+import { inviteCommand } from "./laptop/invite.js";
 import { loadRemotes, resolveTarget } from "./laptop/config.js";
 import { autoUpdate, dlUpdate, installerFor, latestDlVersion, permissionFailure, type DlUpdateDeps } from "./laptop/self-update.js";
 import { packageRoot, updateCommand } from "./install-method.js";
@@ -148,6 +149,8 @@ On your laptop:
                           (on a GPU box, first: models, coding agent, team chat, agent server and Tailscale)
   dl usage                this week's tokens used and left for each model, your plan, the
                           GPT-6 bonus and when the week resets (dl usage --json: as JSON)
+  dl invite               your personal invite link (dl.new/r/<code>) and what a friend gets
+                          (dl invite --json: as JSON)
   dl connect URL          connect to a server someone else set up (approve the code it shows)
   dl run "TASK"           run a task in a sandbox, in the background, from inside a GitHub
                           repository; it ends in a pull request
@@ -308,6 +311,8 @@ export interface MainOptions {
   apiKey?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl usage`; the real one unless replaced. */
   usage?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
+  /** `dl invite`; the real one unless replaced. */
+  invite?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl t3`; the real one unless replaced. */
   t3Open?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl t3 setup`; the real one unless replaced. */
@@ -546,6 +551,8 @@ export async function main(
   if (argv[0] === "api-key") return await (options.apiKey ?? apiKeyCommand)(argv.slice(1), io);
   // `dl usage [--json]`: this week's tokens used and left, from the service the agents already use.
   if (argv[0] === "usage") return await (options.usage ?? usageCommand)(argv.slice(1), io);
+  // `dl invite [--json]`: the account's personal invite link and the service's invite line.
+  if (argv[0] === "invite") return await (options.invite ?? inviteCommand)(argv.slice(1), io);
   // `dl t3 setup` / `dl t3 remove`: dl claude in T3 Code's settings, so T3 Code has dl with nothing pasted.
   if (argv[0] === "t3" && argv[1] === "setup") return await (options.t3Setup ?? t3SetupCommand)(argv.slice(2), io);
   if (argv[0] === "t3" && argv[1] === "remove") return await (options.t3Remove ?? t3RemoveCommand)(argv.slice(2), io);

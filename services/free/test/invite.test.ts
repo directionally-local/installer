@@ -4,6 +4,7 @@ import { allowServerKeys, authorize, completion, createService, finishGitHub, MO
 import { referralInviteLine } from "../src/free-plan.js";
 import { DAY_MS } from "../src/week.js";
 import { adminCookie } from "./admin-web.js";
+import { DL, PAID_VARS, PAGE_STATE, githubRoundTrip } from "./paid-fixtures.js";
 
 /**
  * ENG-479: the existing personal referral link, made visible. POST /v1/invite/shown answers
@@ -150,5 +151,55 @@ describe("ENG-479: the invite line at the end of a session", () => {
     const body = (await response.json()) as { show: boolean; link?: string };
     assert.equal(body.show, true);
     assert.equal(body.link, "https://dl.new/r/harness");
+  });
+});
+
+describe("ENG-699: dl invite and the /invite page surfaces", () => {
+  it("surface cli-invite shows the line with no request and no 7-day throttle, and logs its own surface", async () => {
+    const { service } = await openService({ REFERRAL_REWARD_REAL_TOKENS: String(REWARD) });
+    const { token } = await signUp(service, { id: 9410, login: "explicit", ip: "198.51.100.110" });
+    // No chat request yet: the explicit `dl invite` does not need one.
+    const ask = () => service.request("POST", "/v1/invite/shown", { token, body: { surface: "cli-invite" } });
+    const first = (await (await ask()).json()) as { show: boolean; line?: string; link?: string };
+    assert.equal(first.show, true);
+    assert.equal(first.link, "https://dl.new/r/explicit");
+    assert.equal(first.line, referralInviteLine(first.link!, REWARD, 30));
+    const second = (await (await ask()).json()) as { show: boolean };
+    assert.equal(second.show, true, "no 7-day throttle on the explicit ask");
+    const rows = inviteRows(service);
+    assert.equal(rows.length, 2);
+    for (const row of rows) assert.deepEqual(JSON.parse(String(row.props)), { surface: "cli-invite" });
+
+    // The after-session line ("cli") is not blocked by the explicit ask's rows, and still waits for a request.
+    assert.deepEqual(await (await invite(service, token)).json(), { show: false });
+    assert.equal((await chat(service, token)).status, 200);
+    assert.equal(((await (await invite(service, token)).json()) as { show: boolean }).show, true);
+    assert.deepEqual(JSON.parse(String(inviteRows(service).at(-1)!.props)), { surface: "cli" });
+  });
+
+  it("surface cli-invite writes no row and answers show:false while the reward is off", async () => {
+    const { service } = await openService();
+    const { token } = await signUp(service, { id: 9411, login: "explicitoff", ip: "198.51.100.111" });
+    const response = await service.request("POST", "/v1/invite/shown", { token, body: { surface: "cli-invite" } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { show: false });
+    assert.equal(inviteRows(service).length, 0);
+  });
+
+  it("the web /invite page counts its own surface; no body stays usage", async () => {
+    const service = await createService({ ...PAID_VARS, PAID_PLANS: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false", OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", REFERRAL_REWARD_REAL_TOKENS: String(REWARD) }, { userEmail: true, email: true });
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
+    const fragment = await githubRoundTrip(service, { id: 9412, login: "webinvite", email: "webinvite@example.com", createdAt: OLD }, "https://dl.new/signin");
+    assert.match(fragment, /^signin=/);
+    const session = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    assert.equal(session.status, 200, await session.clone().text());
+    const token = ((await session.json()) as { token: string }).token;
+    const page = await service.request("POST", "/web/invite/shown", { token, body: { surface: "invite" }, headers: DL });
+    assert.equal(page.status, 200);
+    assert.deepEqual(await page.json(), { ok: true });
+    const usagePage = await service.request("POST", "/web/invite/shown", { token, headers: DL });
+    assert.equal(usagePage.status, 200);
+    const surfaces = inviteRows(service).map((row) => JSON.parse(String(row.props)).surface);
+    assert.deepEqual(surfaces, ["invite", "usage"]);
   });
 });
