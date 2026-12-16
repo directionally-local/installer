@@ -27,6 +27,15 @@ export function referralMonthPlan(tier: PlanId | null | undefined): tier is Plan
   return tier !== null && tier !== undefined && (REFERRAL_MONTH_PLANS as readonly string[]).includes(tier);
 }
 
+/**
+ * A visit that arrived on someone's invite link: dl.new/r/<code> sends browsers to
+ * `?utm_source=invite&utm_medium=referral&utm_campaign=<code>`, which the page records as its
+ * first touch. A referral already gives a free month, so the launch offer doesn't stack on it.
+ */
+export function referralVisit(touch: { source?: string; medium?: string } | null | undefined): boolean {
+  return touch !== null && touch !== undefined && (touch.source === "invite" || touch.medium === "referral");
+}
+
 /** The inviter's Stripe subscription as far as a free month cares about it. */
 export interface InviterSubscription {
   /** The plan its price is (plan-prices.ts planOfPrice), undefined for another product's price. */
@@ -56,8 +65,9 @@ export interface FirstPaidInvoice {
   /** The plan the invoice charges for (invoiceChargedPrices + planOfPrice). */
   tier: PlanId | undefined;
   /**
-   * Not its first paid invoice: Stripe's billing_reason isn't subscription_create, or a paid plan
-   * payment (amount > 0) was recorded for the account under another id already.
+   * Not its first paid invoice: a paid plan payment (amount > 0) was recorded for the account
+   * under another id already. A card trial's $0 start is no payment, so its first real charge
+   * (trial conversion) is still the first paid invoice.
    */
   earlierPayment: boolean;
 }
