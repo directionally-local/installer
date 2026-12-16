@@ -2832,6 +2832,52 @@ export class DirectoryObject extends DurableObject {
     return Math.min(1, Math.max(0, (row?.cached_tokens ?? 0) / promptTokens));
   }
 
+  /**
+   * The c1_low_cache emails that went out for one week (user_emails, status 'sent', period the
+   * week's start in ms as a string), oldest first. Read-only: the low-cache report's denominator.
+   */
+  async lowCacheSends(period: string, kinds: readonly string[] = ["c1_low_cache", "free_tip"]): Promise<Array<{ githubId: number; kind: string; sentAt: number }>> {
+    if (kinds.length === 0) return [];
+    const marks = kinds.map(() => "?").join(", ");
+    return this.ctx.storage.sql
+      .exec<{ github_id: number; kind: string; sent_at: number | null }>(`SELECT github_id, kind, sent_at FROM user_emails WHERE kind IN (${marks}) AND status = 'sent' AND period = ? ORDER BY sent_at, github_id`, ...kinds, period)
+      .toArray()
+      .map((row) => ({ githubId: row.github_id, kind: row.kind, sentAt: row.sent_at ?? 0 }));
+  }
+
+  /**
+   * One account's cache share around its c1_low_cache email, from the request log: the 10 requests
+   * before the send (most recent first), the first 10 and first 20 after it, and the week's totals
+   * up to the send and to the week's end. Raw counts only; the caller (app.ts) makes the shares.
+   */
+  async lowCacheReportFor(input: { githubId: number; sentAt: number; weekStart: number; weekEnd: number }): Promise<{
+    before: Array<{ promptTokens: number; cachedTokens: number }>;
+    after10: Array<{ promptTokens: number; cachedTokens: number }>;
+    after20: Array<{ promptTokens: number; cachedTokens: number }>;
+    week: { promptTokens: number; cachedTokens: number };
+    weekEnd: { promptTokens: number; cachedTokens: number };
+  }> {
+    const sql = this.ctx.storage.sql;
+    const rows = (where: string, order: string, limit: number, ...params: number[]): Array<{ promptTokens: number; cachedTokens: number }> =>
+      sql
+        .exec<{ prompt_tokens: number; cached_tokens: number }>(`SELECT prompt_tokens, cached_tokens FROM requests WHERE github_id = ? AND ${where} ORDER BY at ${order}, id ${order} LIMIT ${limit}`, input.githubId, ...params)
+        .toArray()
+        .map((row) => ({ promptTokens: row.prompt_tokens, cachedTokens: row.cached_tokens }));
+    const totals = (from: number, to: number): { promptTokens: number; cachedTokens: number } => {
+      const row = sql
+        .exec<{ prompt_tokens: number | null; cached_tokens: number | null }>("SELECT SUM(prompt_tokens) AS prompt_tokens, SUM(cached_tokens) AS cached_tokens FROM requests WHERE github_id = ? AND at >= ? AND at < ?", input.githubId, from, to)
+        .toArray()[0];
+      return { promptTokens: row?.prompt_tokens ?? 0, cachedTokens: row?.cached_tokens ?? 0 };
+    };
+    return {
+      before: rows("at < ?", "DESC", 10, input.sentAt),
+      after10: rows("at >= ?", "ASC", 10, input.sentAt),
+      after20: rows("at >= ?", "ASC", 20, input.sentAt),
+      week: totals(input.weekStart, input.sentAt),
+      weekEnd: totals(input.weekStart, input.weekEnd),
+    };
+  }
+
   /** The account's first served request (people.first_request_at), or null when it hasn't made one. */
   async firstRequestAt(githubId: number): Promise<number | null> {
     return this.ctx.storage.sql.exec<{ first_request_at: number | null }>("SELECT first_request_at FROM people WHERE github_id = ?", githubId).toArray()[0]?.first_request_at ?? null;
