@@ -8899,7 +8899,7 @@ async function adminBroadcast(c: Ctx, config: FreeConfig): Promise<Response> {
 }
 
 type BroadcastOutcome =
-  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; hasCapitals: boolean; hasHtml: boolean; sample: Array<{ githubId: number; login: string; address: string }> }
+  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; cappedThisWeek: number; hasCapitals: boolean; hasHtml: boolean; sample: Array<{ githubId: number; login: string; address: string }> }
   | { dryRun: false; id: string; provider: string; sent: number; failed: number; skipped: number; remaining: number; waitingForTomorrow: number; stoppedBy: string | null };
 
 async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastRequest): Promise<BroadcastOutcome | AdminFailure> {
@@ -8915,12 +8915,15 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
   const ready = audience.filter((person) => !person.emailedToday);
   const waiting = audience.length - ready.length;
   if (request.dryRun) {
+    // ENG-704: how many of the ready audience are already at the weekly cap, in one query.
+    const cappedThisWeek = await directory(c).countAtCap(ready.map((person) => person.githubId), c.now());
     return {
       dryRun: true,
       id,
       provider: transport?.provider ?? null,
       count: ready.length,
       waitingForTomorrow: waiting,
+      cappedThisWeek,
       hasCapitals: hasCapitals(request.subject, request.text),
       hasHtml: request.html !== undefined,
       sample: ready.slice(0, 3).map((person) => ({ githubId: person.githubId, login: person.login, address: person.email })),
@@ -8940,7 +8943,8 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
   if (room < Math.min(BROADCAST_BATCH, ready.length)) stoppedBy = "daily_budget";
   const batch = ready.slice(0, Math.min(BROADCAST_BATCH, room));
   for (const [index, person] of batch.entries()) {
-    const claim = await directory(c).claimBroadcast({ githubId: person.githubId, id, now: c.now(), skipIfSent: request.skipIfSent, budget, budgetClass, ...filter });
+    const plan = await c.env.ACCOUNT.getByName(accountObjectName(person.githubId)).planState(c.now(), [], config);
+    const claim = await directory(c).claimBroadcast({ githubId: person.githubId, id, now: c.now(), skipIfSent: request.skipIfSent, budget, budgetClass, paid: plan.tier !== "none", ...filter });
     if (!claim) {
       skipped++;
       continue;
