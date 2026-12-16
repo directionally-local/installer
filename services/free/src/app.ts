@@ -6740,6 +6740,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       isAdmin: unmetered,
       at: started,
       model: model.id,
+      askedModel: asked.id,
       status,
       latencyMs: c.now() - started,
       ...(host ? { host } : {}),

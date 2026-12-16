@@ -395,8 +395,8 @@ describe("paid plans: through the API", () => {
     assert.equal(view.models.find((model: Record<string, unknown>) => model.model === MODEL).failovers, 1);
     assert.equal(view.totals.failovers, 1);
     service.directory();
-    const row = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as any).db.prepare("SELECT model, failover FROM requests WHERE github_id = 100 ORDER BY id").all();
-    assert.deepEqual(row.map((r: any) => [r.model, r.failover]), [[KIMI, 0], [MODEL, 1]]);
+    const row = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as any).db.prepare("SELECT model, failover, asked_model FROM requests WHERE github_id = 100 ORDER BY id").all();
+    assert.deepEqual(row.map((r: any) => [r.model, r.failover, r.asked_model]), [[KIMI, 0, KIMI], [MODEL, 1, KIMI]]);
   });
 
   it("refuses at Kimi's limit when the person turned the fallback off", async () => {

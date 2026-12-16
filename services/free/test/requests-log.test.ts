@@ -12,6 +12,7 @@ import { adminCookie } from "./admin-web.js";
 interface RequestRow {
   at: string;
   model: string;
+  askedModel: string | null;
   upstream: string;
   promptTokens: number;
   cachedTokens: number;
@@ -44,6 +45,7 @@ interface SeedRow {
   completionTokens?: number;
   upstreamId?: string | null;
   upstreamStatus?: number | null;
+  askedModel?: string | null;
 }
 
 const iso = (at: number) => new Date(at).toISOString();
@@ -51,8 +53,8 @@ const iso = (at: number) => new Date(at).toISOString();
 function seed(service: Service, rows: SeedRow[]): void {
   for (const row of rows) {
     service.directory().ctx.storage.sql.exec(
-      `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, status, upstream, failover, harness, session_key, upstream_id, upstream_status)
-       VALUES (?, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, status, upstream, failover, harness, session_key, upstream_id, upstream_status, asked_model)
+       VALUES (?, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.githubId,
       row.at,
       MODEL,
@@ -66,6 +68,7 @@ function seed(service: Service, rows: SeedRow[]): void {
       row.sessionKey ?? null,
       row.upstreamId ?? null,
       row.upstreamStatus ?? null,
+      row.askedModel ?? null,
     );
   }
 }
@@ -80,16 +83,16 @@ describe("GET /admin/requests", () => {
   it("returns a run's rows newest first with routing and token counts", async () => {
     const { service, admin } = await world();
     const at = NOW - 60_000;
-    seed(service, [{ githubId: 100, at, harness: "opencode", sessionKey: "ses_1", upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706 }]);
-    seed(service, [{ githubId: 100, at: at + 1_000, harness: "opencode", sessionKey: "ses_1", upstream: "openrelay", failover: 1, promptTokens: 500, cachedTokens: 400, completionTokens: 42 }]);
+    seed(service, [{ githubId: 100, at, harness: "opencode", sessionKey: "ses_1", upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, askedModel: MODEL }]);
+    seed(service, [{ githubId: 100, at: at + 1_000, harness: "opencode", sessionKey: "ses_1", upstream: "openrelay", failover: 1, promptTokens: 500, cachedTokens: 400, completionTokens: 42, askedModel: "moonshotai/kimi-k3.1-pro" }]);
     const response = await service.request("GET", `/admin/requests?githubId=100&since=${NOW - 3_600_000}&until=${NOW}`, admin);
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as RequestsLog;
     assert.equal(body.since, iso(NOW - 3_600_000));
     assert.equal(body.until, iso(NOW));
     assert.deepEqual(body.requests, [
-      { at: iso(at + 1_000), model: MODEL, upstream: "openrelay", promptTokens: 500, cachedTokens: 400, completionTokens: 42, failover: true, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
-      { at: iso(at), model: MODEL, upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, failover: false, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
+      { at: iso(at + 1_000), model: MODEL, askedModel: "moonshotai/kimi-k3.1-pro", upstream: "openrelay", promptTokens: 500, cachedTokens: 400, completionTokens: 42, failover: true, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
+      { at: iso(at), model: MODEL, askedModel: MODEL, upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, failover: false, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
     ]);
   });
 
