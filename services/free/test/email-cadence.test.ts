@@ -256,6 +256,27 @@ describe("ENG-704: per-person email frequency cap", () => {
     assert.deepEqual(body.capSkips, { free_100: 1 });
   });
 
+  it("ENG-712: a Free notice on Sunday UTC blocks a different Free notice on Monday UTC across the week reset", async () => {
+    // The ENG-704 rolling 7-day automatic cap is by person, not by kind, so free_80 -> free_tip
+    // (and free_tip -> free_100) cannot repeat across the Monday reset; the per-kind cooldown
+    // is not the only guard.
+    const s = await service();
+    const sunday = MON + 6 * DAY + 11 * HOUR; // Sunday 23:00 UTC, last hour of the week
+    const nextMonday = sunday + 1.5 * HOUR; // Monday 00:30 UTC, new week (different period)
+    await admit(s, 1040, "sunday");
+    assert.ok(await claim(s, 1040, "free_80", "w1", sunday));
+    await finish(s, 1040, "free_80", "w1", sunday);
+    assert.equal(await claim(s, 1040, "free_tip", "w2", nextMonday), undefined, "a different kind is still the week's one automatic email");
+    assert.equal((await s.directory().emailCapFacts(1040, nextMonday)).automaticThisWeek, 1);
+    // The same holds for free_tip -> free_100, and the slot frees up after 7 rolling days.
+    const s2 = await service();
+    await admit(s2, 1041, "tipper");
+    assert.ok(await claim(s2, 1041, "free_tip", "w1", sunday));
+    await finish(s2, 1041, "free_tip", "w1", sunday);
+    assert.equal(await claim(s2, 1041, "free_100", "w2", nextMonday), undefined);
+    assert.ok(await claim(s2, 1041, "free_100", "w2", nextMonday + 7 * DAY + HOUR), "after the rolling 7 days");
+  });
+
   it("allowWhenCapped lets a capped lifecycle email through when asked", async () => {
     const s = await service();
     await admit(s, 1010, "hana");
