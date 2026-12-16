@@ -288,7 +288,7 @@ sina`,
     subject: "thanks for backing dl",
     body: `hey,
 
-sina here, i built dl.new. thanks for subscribing, it means a lot this early. your key is ready: if you skipped the connect step, run curl -fsSL https://dl.new | sh then dl claude and you're coding in claude code on deepseek, or on kimi if you're on plus or max. it also works in opencode, cline and other agents on the same key. one favour: hit reply and tell me how you found dl and what you're building. i read every reply.`,
+sina here, i built dl.new. thanks for subscribing, it means a lot this early. your key is ready: if you skipped the connect step, run curl -fsSL https://dl.new | sh then dl claude and you're coding in claude code on deepseek, or on kimi if you're on plus or max. it also works in opencode, cline and other agents on the same key. one tip: keep 1 agent session running instead of starting a new one every few minutes. repeat context is cached and counts 2%, so your tokens go up to 7x further. i made a 2 min video on it: https://dl.new/caching one favour: hit reply and tell me how you found dl and what you're building. i read every reply.`,
   },
 
   // 3d. dl.new's card trial (trials.ts): right after a trial Checkout is claimed. {plan} the plan's
@@ -334,7 +334,7 @@ sina`,
     subject: "welcome to dl",
     body: `hey,
 
-sina here, i built dl.new. thanks for signing up. if you skipped the connect step it's 2 commands: curl -fsSL https://dl.new | sh then dl claude, and you're coding in claude code on deepseek. it also works with opencode, cline and other agents on the same key. you get {tokens} tokens a week (95.5% caching applied) and it resets every week. one favour: hit reply and tell me how you found dl and what you're building. i read every reply.`,
+sina here, i built dl.new. thanks for signing up. if you skipped the connect step it's 2 commands: curl -fsSL https://dl.new | sh then dl claude, and you're coding in claude code on deepseek. it also works with opencode, cline and other agents on the same key. you get {tokens} tokens a week (95.5% caching applied) and it resets every week. one tip: keep 1 agent session running instead of starting a new one every few minutes. repeat context is cached and counts 2%, so your tokens go up to 7x further. i made a 2 min video on it: https://dl.new/caching one favour: hit reply and tell me how you found dl and what you're building. i read every reply.`,
   },
 
   // 3i. The Free plan at 80% of the week (once per week), in the user's own real tokens and cache
@@ -456,6 +456,7 @@ a few things that help in your first week:
 
 - dl claude starts claude code on dl. it also works with opencode, cline and other coding agents.
 - dl update keeps you on the latest version.
+- keep 1 session running per task. repeated context is cached and counts 2%, so your week goes up to 7x further. 2 min video + calculator: https://dl.new/caching
 - {planline}
 
 if anything gets stuck during install or your first session, you can reply to this email directly and i'll help.

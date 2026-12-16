@@ -427,6 +427,27 @@ describe("emails to users: link tracking", () => {
     assert.match(text, /https:\/\/free\.directionallylocal\.com\/email\/stop\?u=1&t=x/);
   });
 
+  it("carries the caching tip and dl.new/caching link in the free, paid and day-0 emails, and not the trial welcomes (ENG-685)", () => {
+    const sentence =
+      "one tip: keep 1 agent session running instead of starting a new one every few minutes. repeat context is cached and counts 2%, so your tokens go up to 7x further. i made a 2 min video on it: https://dl.new/caching";
+    const free = renderUserEmail("welcome_free", { ...values, trial: { tokens: "10M" } });
+    const paid = renderUserEmail("welcome_paid", values);
+    assert.ok(free.body.includes(`${sentence} one favour:`), free.body);
+    assert.ok(paid.body.includes(`${sentence} one favour:`), paid.body);
+    const tips = USER_EMAILS.tips_d0.body;
+    assert.ok(
+      tips.includes(
+        "- dl update keeps you on the latest version.\n- keep 1 session running per task. repeated context is cached and counts 2%, so your week goes up to 7x further. 2 min video + calculator: https://dl.new/caching\n- {planline}",
+      ),
+      tips,
+    );
+    // Trials are being dropped (ENG-656): their welcomes stay as they are.
+    for (const kind of ["welcome_trial_card", "welcome_trial_nocard"] as const) assert.doesNotMatch(USER_EMAILS[kind].body, /one tip:|keep 1 (?:agent )?session|dl\.new\/caching/, kind);
+    assert.match(trackEmailLinks(free.body, "welcome_free"), /https:\/\/dl\.new\/caching\?utm_source=email&utm_medium=email&utm_campaign=welcome_free/);
+    assert.match(trackEmailLinks(paid.body, "welcome_paid"), /https:\/\/dl\.new\/caching\?utm_source=email&utm_medium=email&utm_campaign=welcome_paid/);
+    assert.match(trackEmailLinks(tips, "tips_d0"), /https:\/\/dl\.new\/caching\?utm_source=email&utm_medium=email&utm_campaign=d0-welcome/);
+  });
+
   it("quotes the install.ps1 link on a PowerShell irm line, so a bare & never breaks the paste", () => {
     // ENG-343: PowerShell reads a bare & as reserved, so the untracked line would fail when pasted.
     assert.equal(
