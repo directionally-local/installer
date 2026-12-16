@@ -234,6 +234,12 @@ export const RUNTIME_SETTINGS = {
    * everyone. 0 (the default): nobody goes to Open Relay first. Kimi's routing doesn't read it.
    */
   "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /**
+   * ENG-709: the share of people, a whole percent 0 to 100, served DeepSeek by Luminal first when
+   * the estimated real prompt is under 50k tokens; long prompts keep the normal routing. Sticky
+   * like the other splits. 0 (the default): nobody goes to Luminal first by this rule.
+   */
+  "luminalShortPromptPercent.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "LUMINAL_SHORT_PROMPT_PERCENT_DEEPSEEK_V4_1_FLASH" },
   /** ENG-385: force Open Relay's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
   "percent.force.openrelay.deepseek-v4.1-flash-1017": { kind: "percentForce" },
   /** DeepInfra "on" or "paused" (the default: nobody is served by it until the owner turns it on). */
