@@ -49,7 +49,7 @@ export function broadcastCopyProblem(subject: string, text: string, html?: strin
   const parts: Array<readonly [string, string]> = [["subject", subject], ["text", text]];
   if (html !== undefined) parts.push(["html", html]);
   for (const [name, value] of parts) {
-    if (/[—–]/.test(value)) return `The ${name} has an em or en dash; use a comma, a colon or a new sentence.`;
+    if (/[—–]|&(?:mdash|ndash);/i.test(value)) return `The ${name} has an em or en dash; use a comma, a colon or a new sentence.`;
   }
   if (/[\r\n]/.test(subject)) return "The subject is one line.";
   return undefined;
@@ -158,5 +158,10 @@ export function broadcastBody(text: string, unsubscribeUrl: string): string {
 export function broadcastHtml(html: string, unsubscribeUrl: string): string {
   const words = escapeHtml(FOOTER.replace("{unsubscribeUrl}", ""));
   const link = `<a href="${escapeHtml(unsubscribeUrl)}">${escapeHtml(unsubscribeUrl)}</a>`;
-  return `${html}\n\n<p style="font-size: 12px; opacity: 0.7">${words}${link}</p>`;
+  const footer = `<p style="font-size: 12px; opacity: 0.7">${words}${link}</p>`;
+  const closing = [...html.matchAll(/<\/body\s*>/gi)].at(-1);
+  if (closing?.index !== undefined) {
+    return `${html.slice(0, closing.index)}\n\n${footer}\n${html.slice(closing.index)}`;
+  }
+  return `${html}\n\n${footer}`;
 }
