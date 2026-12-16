@@ -79,7 +79,7 @@ describe("OpenAI as the default provider", () => {
     assert.equal(response.status, 200);
     assert.equal(service.calls.openai.length, 1);
     assert.equal(service.calls.luminal.length, 1);
-    assert.equal(service.calls.luminal[0]!.body.model, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    assert.equal(service.calls.luminal[0]!.body.model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
     assert.equal(response.headers.get("x-dl-fallback"), DEEPSEEK);
   });
 

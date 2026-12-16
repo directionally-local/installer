@@ -497,7 +497,7 @@ describe("paid plans: through the API", () => {
     const message = (model: string) =>
       service.request("POST", "/anthropic/v1/messages", { ip: ip(), headers: { "x-api-key": key, "anthropic-version": "2023-06-01" }, body: { model, max_tokens: 100, metadata: { user_id: "user_1_account_2_session_abcdef12-3456" }, messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] }] } });
     assert.equal((await message("claude-sonnet-4-5")).status, 200);
-    assert.equal(service.calls.luminal.at(-1)!.body.model, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    assert.equal(service.calls.luminal.at(-1)!.body.model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
     service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 0.0001));
     assert.equal((await message(KIMI)).status, 200);
     assert.equal(service.calls.liquid.length, 1);

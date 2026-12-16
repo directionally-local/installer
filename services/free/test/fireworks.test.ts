@@ -16,7 +16,7 @@ import { adminCookie } from "./admin-web.js";
  */
 
 const KEY = "fw_test_secret";
-const WIRE_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+const WIRE_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
 /** Fireworks on, for GitHub id 100 only. */
 const ALLOWED = { FIREWORKS_API_KEY: KEY, FIREWORKS_ALLOWLIST: "100" };
@@ -89,12 +89,12 @@ describe("Fireworks pilot: routing", () => {
     assert.equal(call.body.max_completion_tokens, undefined);
     const attempts = rows(service);
     assert.deepEqual(attempts.map((row) => [row.model, row.upstream, row.status]), [[MODEL, "fireworks", "ok"]]);
-    // 100 fresh in at 1.20, 10 out at 4.80 per million tokens.
-    assert.ok(Math.abs(attempts[0]!.credit_usd - (100 * 1.2 + 10 * 4.8) / 1e6) < 1e-12);
+    // 100 fresh in at 0.375, 10 out at 1.5 per million tokens.
+    assert.ok(Math.abs(attempts[0]!.credit_usd - (100 * 0.375 + 10 * 1.5) / 1e6) < 1e-12);
     // It lands in ProviderSpend, so the pilot can be billed at cost later.
     const spend = db(service).prepare("SELECT provider, SUM(credit_usd) AS used FROM provider_credit_weeks GROUP BY provider").all() as Array<{ provider: string; used: number }>;
     const fireworks = spend.find((row) => row.provider === "fireworks");
-    assert.ok(fireworks && Math.abs(fireworks.used - (100 * 1.2 + 10 * 4.8) / 1e6) < 1e-12);
+    assert.ok(fireworks && Math.abs(fireworks.used - (100 * 0.375 + 10 * 1.5) / 1e6) < 1e-12);
   });
 
   it("keeps every other person on the normal DeepSeek route, no error, Fireworks never called", async () => {

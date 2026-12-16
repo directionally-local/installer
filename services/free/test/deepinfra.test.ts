@@ -124,7 +124,7 @@ describe("DeepInfra: routing", () => {
     const response = await chat(service, token, MODEL);
     assert.equal(response.status, 200);
     assert.equal(service.calls.deepinfra.length, 1);
-    assert.equal(service.calls.deepinfra[0]!.body.model, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    assert.equal(service.calls.deepinfra[0]!.body.model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
     assert.equal(service.calls.deepinfra[0]!.headers.authorization, `Bearer ${KEY}`);
     const attempts = rows(service);
     assert.deepEqual(attempts.map((row) => [row.upstream, row.status]), [["openrelay", "upstream_busy"], ["deepinfra", "ok"]]);

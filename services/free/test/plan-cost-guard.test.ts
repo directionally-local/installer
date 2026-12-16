@@ -21,7 +21,7 @@ const KEYS = { OPENAI_API_KEY: "openai-test-key", LUMINAL_API_KEY: "luminal-test
 const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, ...KEYS, ...vars });
 
 /** The serving upstreams' credit prices (models.ts): DeepInfra's DeepSeek and Luminal's. */
-const DEEPINFRA = { input: 0.2, cached: 0.0059, output: 0.6 };
+const DEEPINFRA = { input: 0.2, cached: 0.006, output: 0.6 };
 const LUMINAL = { input: 0.1425, cached: 0.0029, output: 0.57 };
 const LIMITS = { weeklyTokens: 50_000_000, weeklyUsd: 2, deepseekWeeklyUsd: 8 };
 

@@ -118,7 +118,7 @@ describe("Fast plans: routing", () => {
     await subscribe(service, "fast20");
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.fireworks.length, 1);
-    assert.equal(service.calls.fireworks[0]!.body.model, "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast");
+    assert.equal(service.calls.fireworks[0]!.body.model, "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast");
     assert.deepEqual(rows(service).map((row) => [row.model, row.upstream, row.status]), [[MODEL, "fireworks", "ok"]]);
   });
 

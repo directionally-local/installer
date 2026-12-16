@@ -118,7 +118,7 @@ describe("POST /v1/responses", () => {
     assert.deepEqual([call.name, call.call_id, call.arguments], ["exec_command", "call_1", '{"cmd":"echo hi"}']);
 
     const sent = service.calls.luminal.at(-1)!.body;
-    assert.equal(sent.model, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    assert.equal(sent.model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
     const messages = sent.messages as Array<Record<string, any>>;
     assert.deepEqual(messages.map((message) => message.role), ["system", "system", "user", "user"]);
     assert.ok((sent.tools as Array<Record<string, any>>).some((tool) => tool.function.name === "exec_command"));
