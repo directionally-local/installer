@@ -178,7 +178,7 @@ import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
 import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage, type LowCacheWindow } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
-import { adminEmailLog, emailLogRoute, normaliseAddress } from "./email-log.js";
+import { adminEmailLog, adminEmailStats, emailLogRoute, normaliseAddress } from "./email-log.js";
 import { BROADCAST_BATCH, broadcastBody, broadcastHtml, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
 import { PROVIDER_REFUSAL_TOP_ACCOUNTS } from "./provider-refusals.js";
@@ -2641,7 +2641,7 @@ async function emailStop(c: Ctx, method: string): Promise<Response> {
     return donePage("Link not valid", "This link isn't valid. Use the link at the bottom of the email.", 400);
   }
   if (method === "GET") return emailStopPage(`/email/stop?u=${githubId}&t=${encodeURIComponent(token)}`);
-  await directory(c).setEmailStop(githubId);
+  await directory(c).setEmailStop(githubId, c.now());
   return donePage("Emails stopped", "You won't get these emails from dl again. You can close this tab.");
 }
 
@@ -8270,6 +8270,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (rest === "deepseek-test" || rest === "deepseek-test/rollback" || rest === "deepseek-test/end" || rest === "deepseek-test/activate") return adminDeepseekTest(c, rest, method, now, config);
 
   if (method === "GET" && rest === "emails/log") return adminEmailLog(c, config);
+  if (method === "GET" && rest === "emails/stats") return adminEmailStats(c);
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
   // ENG-609: sign-ups and paid subscriptions by campaign (first and last touch), full list, and
   // one campaign's last 7 days for the link's owner. Counts only, never an identity.
