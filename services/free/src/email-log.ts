@@ -259,6 +259,7 @@ export async function emailLogRoute(c: Ctx, method: string, path: string): Promi
 export async function adminEmailLog(c: Ctx, _config: FreeConfig): Promise<Response> {
   const parsed = parseEmailLogListQuery(c.url.searchParams);
   if (!parsed.ok) return json({ error: parsed.message }, 400);
-  const entries = await c.env.DIRECTORY.getByName("directory").listEmailLog(parsed.value);
-  return json({ entries });
+  const directory = c.env.DIRECTORY.getByName("directory");
+  const [entries, capSkips] = await Promise.all([directory.listEmailLog(parsed.value), directory.emailCapSkips(c.now())]);
+  return json({ entries, capSkips });
 }

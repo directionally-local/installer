@@ -18,7 +18,8 @@ import { adminCookie } from "./admin-web.js";
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const NOW = Date.UTC(2026, 10, 26, 9); // a Thursday
-const WEEK = 7 * 86_400_000;
+const DAY = 86_400_000;
+const WEEK = 7 * DAY;
 const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 // One request of luminalUsage(4000, 10, 3800) counts 200 x 1 + 3800 x 0.02 + 10 = 286. A 5,000
 // real-token week (95.5% caching applied) is 321 counted: the 2nd request crosses 80%, the 3rd is refused.
@@ -580,12 +581,14 @@ describe("the Free plan: switched on", () => {
     assert.equal(((await batched.json()) as any).error.reason, "not_eligible");
   });
 
-  it("warns at 80% (in the tool and by email, once a week), refuses at 100% with the upgrade line (email once), and resets on Monday", async () => {
+  it("warns at 80% (in the tool and by email, once a week), refuses at 100% with the upgrade line, and resets on Monday", async () => {
     const service = await world(SMALL);
     await setConfig(service, { freePlan: "on" });
     const { token, key } = await freeAccount(service, { id: 8030, login: "small", email: "small@example.com" });
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
+    // ENG-704: the welcome went today; the 80% email waits for a fresh UTC day.
+    service.clock.now = NOW + DAY;
     const second = await chat(service, key);
     assert.equal(second.status, 200);
     // ENG-490: the notice carries the user's own week — 8.02K real tokens at 95% cached — and what is
@@ -606,9 +609,9 @@ describe("the Free plan: switched on", () => {
     const at80 = emails.filter((m) => m.subject === "your free week is 80% used");
     const at100 = emails.filter((m) => m.subject === "your free plan tokens are used for this week");
     assert.equal(at80.length, 1, JSON.stringify(emails.map((m) => m.subject)));
-    assert.equal(at100.length, 1);
+    // ENG-704: free_80 took the rolling week's one automatic slot, so free_100 is held back.
+    assert.equal(at100.length, 0, JSON.stringify(emails.map((m) => m.subject)));
     for (const mail of at80) assert.ok(mail.text.includes("you're at 80% of your free week: 8.02K real tokens, 95% cached.") && !mail.text.includes("starter is"), mail.text);
-    for (const mail of at100) assert.ok(mail.text.includes("Your Free week is used up: 8.02K real tokens, 95% cached."), mail.text);
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.state, "used_up");
     assert.equal(usage.freePlan.line, `Week resets Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. ${FREE_PLAN_GUIDE_URL}`);
@@ -620,6 +623,23 @@ describe("the Free plan: switched on", () => {
     // Next week: a fresh cap.
     service.clock.now = NOW + WEEK;
     assert.equal((await chat(service, key)).status, 200);
+  });
+
+  it("sends free_100 once when the week is used up without an earlier 80% email", async () => {
+    const service = await world(SMALL);
+    await setConfig(service, { freePlan: "on" });
+    // One huge request takes the week straight past 100%: the next request is refused and free_100 goes.
+    service.setLuminal(() => completion(luminalUsage(10_000, 10, 0)));
+    const { key } = await freeAccount(service, { id: 8033, login: "over", email: "over@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    // ENG-704: the welcome went today; free_100 waits for a fresh UTC day.
+    service.clock.now = NOW + DAY;
+    assert.equal((await chat(service, key)).status, 402);
+    await service.settle();
+    const emails = emailsTo(service, "over@example.com");
+    const at100 = emails.filter((m) => m.subject === "your free plan tokens are used for this week");
+    assert.equal(at100.length, 1, JSON.stringify(emails.map((m) => m.subject)));
   });
 
   it("still refuses at the 95.5% counted cap for a 59.5%-cached week: the allowance never moves (ENG-490)", async () => {
@@ -666,6 +686,8 @@ describe("the Free plan: switched on", () => {
     const { key } = await freeAccount(service, { id: 8031, login: "cold", email: "cold@example.com" });
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
+    // ENG-704: the welcome went today; the 80% tip waits for a fresh UTC day.
+    service.clock.now = NOW + DAY;
     const second = await chat(service, key);
     assert.equal(second.status, 200, await second.clone().text());
     const lines = (await content(second)).split("\n");

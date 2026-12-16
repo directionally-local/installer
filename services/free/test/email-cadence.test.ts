@@ -7,22 +7,22 @@ import { PAID_ACCOUNT_BASE } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
 
 // After the harness: directory-object.js loads cloudflare:workers, which the harness resolves.
-const { EMAIL_CAPPED_KINDS, isEmailCapped } = await import("../src/directory-object.js");
+const { EMAIL_CAPPED_KINDS, EMAIL_EXEMPT_KINDS, EMAIL_FIRST_WEEK_KINDS, isEmailCapped, isEmailExempt } = await import("../src/directory-object.js");
 
 /**
- * ENG-704: the per-person email frequency cap. At most 2 user emails per rolling window (one
- * planned broadcast and one automatic lifecycle), paid accounts at most one broadcast per
- * fortnight, never two emails on the same UTC day. Exempt kinds are counted in nothing.
+ * ENG-704: the per-person email frequency cap. At most one planned broadcast and one automatic
+ * lifecycle email per rolling 7 days, paid accounts at most one broadcast per rolling fortnight,
+ * never two non-exempt emails on the same UTC day. Exempt kinds are counted in nothing; the
+ * welcome and day-0 kinds are exempt only in the first 7 days after sign-up.
  */
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
-/** Monday 2 Nov 2026 12:00 UTC: weekStart is 2 Nov 00:00, the window starts 26 Oct 00:00. */
+/** Monday 2 Nov 2026 12:00 UTC. */
 const MON = Date.parse("2026-11-02T12:00:00Z");
 const TUE = MON + DAY;
 const WED = MON + 2 * DAY;
-const NEXT_MON = MON + 7 * DAY;
-const FORTNIGHT_MON = MON + 14 * DAY;
+const THU = MON + 3 * DAY;
 
 async function service(): Promise<Service> {
   return createService({ OPEN_ADMISSION: "true" });
@@ -49,120 +49,157 @@ async function admit(s: Service, githubId: number, login: string, at = MON - 20 
 const claim = (s: Service, githubId: number, kind: string, period: string, now: number, extra: Record<string, unknown> = {}) =>
   s.directory().claimUserEmail({ githubId, kind: kind as never, period, now, adminIds: [], includeAdmins: false, ...extra });
 
-const broadcast = (s: Service, githubId: number, id: string, now: number) =>
-  s.directory().claimBroadcast({ githubId, id, now, adminIds: [], includeAdmins: false });
+const broadcast = (s: Service, githubId: number, id: string, now: number, extra: Record<string, unknown> = {}) =>
+  s.directory().claimBroadcast({ githubId, id, now, adminIds: [], includeAdmins: false, ...extra });
 
 const finish = (s: Service, githubId: number, kind: string, period: string, now: number) =>
   s.directory().finishUserEmail({ githubId, kind: kind as never, period, ok: true, now });
 
 describe("ENG-704: per-person email frequency cap", () => {
-  it("lists the capped kinds and leaves exempt kinds out", () => {
-    for (const kind of ["welcome", "welcome_basic", "welcome_starter", "welcome_starter_small", "welcome_trial", "didnt_start", "week_80", "trial_80", "gone_quiet", "weekly_reset", "plan_reset", "c1_low_cache", "broadcast"]) {
-      assert.equal(isEmailCapped(kind), true, kind);
+  it("lists the capped, exempt and first-week kinds exactly", () => {
+    assert.deepEqual([...EMAIL_CAPPED_KINDS], [
+      "free_80",
+      "free_100",
+      "free_tip",
+      "plan_80",
+      "plan_cap",
+      "trial_card_80",
+      "c1_low_cache",
+      "week_80",
+      "trial_80",
+      "weekly_reset",
+      "plan_reset",
+      "gone_quiet",
+      "didnt_start",
+      "broadcast",
+    ]);
+    assert.deepEqual([...EMAIL_EXEMPT_KINDS], ["welcome_paid", "trial_converted", "cancel_why", "access_granted", "access_granted_trial"]);
+    assert.deepEqual([...EMAIL_FIRST_WEEK_KINDS], [
+      "welcome",
+      "welcome_basic",
+      "welcome_starter",
+      "welcome_starter_small",
+      "welcome_trial",
+      "welcome_trial_card",
+      "welcome_trial_nocard",
+      "welcome_free",
+      "tips_d0",
+      "nudge_30",
+    ]);
+    for (const kind of EMAIL_CAPPED_KINDS) assert.equal(isEmailCapped(kind), true, kind);
+    for (const kind of [...EMAIL_EXEMPT_KINDS, ...EMAIL_FIRST_WEEK_KINDS]) assert.equal(isEmailCapped(kind), false, kind);
+    for (const kind of EMAIL_EXEMPT_KINDS) assert.equal(isEmailExempt(kind, false), true, kind);
+    for (const kind of EMAIL_FIRST_WEEK_KINDS) {
+      assert.equal(isEmailExempt(kind, true), true, kind);
+      assert.equal(isEmailExempt(kind, false), false, kind);
     }
-    for (const kind of ["access_granted", "access_granted_trial", "claim", "welcome_paid", "plan_80", "plan_cap", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_100", "cancel_why", "tips_d0", "nudge_30", "free_tip", "code"]) {
-      assert.equal(isEmailCapped(kind), false, kind);
-    }
-    assert.equal(EMAIL_CAPPED_KINDS.includes("broadcast"), true);
+    assert.equal(isEmailExempt("plan_80", true), false);
+    assert.equal(isEmailExempt("free_80", true), false);
   });
 
-  it("refuses a second lifecycle email when a broadcast went that week", async () => {
+  it("refuses free_80 on the same day as a broadcast, and allows it as the week's one automatic email the next day", async () => {
     const s = await service();
     await admit(s, 1001, "alice");
     assert.ok(await broadcast(s, 1001, "b1", MON));
     await finish(s, 1001, "broadcast", "b1", MON);
-    // The lifecycle email is the second email of the week, so it is allowed.
-    assert.ok(await claim(s, 1001, "didnt_start", "", TUE));
-    await finish(s, 1001, "didnt_start", "", TUE);
-    // A second lifecycle email in the same window is refused.
-    assert.equal(await claim(s, 1001, "week_80", "w1", WED), undefined);
-    assert.deepEqual(await s.directory().emailCapFacts(1001, WED), { plannedThisWeek: 1, automaticThisWeek: 1, plannedThisFortnight: 1 });
+    assert.equal(await claim(s, 1001, "free_80", "w1", MON + HOUR), undefined, "same UTC day as the broadcast");
+    assert.ok(await claim(s, 1001, "free_80", "w1", TUE), "the week's one automatic email");
+    await finish(s, 1001, "free_80", "w1", TUE);
+    assert.equal(await claim(s, 1001, "week_80", "w2", WED), undefined, "a second automatic email in the rolling week");
   });
 
-  it("refuses a second broadcast when a lifecycle email went that week", async () => {
+  it("refuses a broadcast on the same day as a free_80, and allows it as the week's one broadcast the next day", async () => {
     const s = await service();
     await admit(s, 1002, "bob");
-    assert.ok(await claim(s, 1002, "didnt_start", "", MON));
-    await finish(s, 1002, "didnt_start", "", MON);
-    // The broadcast is the second email of the week, so it is allowed.
-    assert.ok(await broadcast(s, 1002, "b1", TUE));
+    assert.ok(await claim(s, 1002, "free_80", "w1", MON));
+    await finish(s, 1002, "free_80", "w1", MON);
+    assert.equal(await broadcast(s, 1002, "b1", MON + HOUR), undefined, "same UTC day as the free_80");
+    assert.ok(await broadcast(s, 1002, "b1", TUE), "the week's one broadcast");
     await finish(s, 1002, "broadcast", "b1", TUE);
-    // A second broadcast in the same window is refused.
-    assert.equal(await broadcast(s, 1002, "b2", WED), undefined);
-    assert.deepEqual(await s.directory().emailCapFacts(1002, WED), { plannedThisWeek: 1, automaticThisWeek: 1, plannedThisFortnight: 1 });
+    assert.equal(await broadcast(s, 1002, "b2", WED), undefined, "a second broadcast in the rolling week");
   });
 
-  it("refuses a second broadcast in the same week", async () => {
+  it("refuses free_100 on the same UTC day as a broadcast and counts the skip", async () => {
     const s = await service();
     await admit(s, 1003, "cara");
     assert.ok(await broadcast(s, 1003, "b1", MON));
     await finish(s, 1003, "broadcast", "b1", MON);
-    assert.equal(await broadcast(s, 1003, "b2", TUE), undefined);
+    assert.equal(await claim(s, 1003, "free_100", "w1", MON + HOUR), undefined);
+    assert.deepEqual(await s.directory().emailCapSkips(MON + HOUR), { free_100: 1 });
   });
 
-  it("allows a broadcast next week after the window rolls", async () => {
+  it("uses rolling 7-day windows for automatic emails", async () => {
     const s = await service();
-    await admit(s, 1004, "dana");
-    assert.ok(await broadcast(s, 1004, "b1", MON));
-    await finish(s, 1004, "broadcast", "b1", MON);
-    assert.equal(await broadcast(s, 1004, "b2", TUE), undefined);
-    assert.ok(await broadcast(s, 1004, "b2", NEXT_MON));
+    await admit(s, 1005, "erin");
+    assert.ok(await claim(s, 1005, "didnt_start", "", MON));
+    await finish(s, 1005, "didnt_start", "", MON);
+    assert.equal(await claim(s, 1005, "week_80", "w1", MON + 6 * DAY), undefined, "still inside 7 days");
+    assert.ok(await claim(s, 1005, "week_80", "w1", MON + 8 * DAY), "the window rolled past it");
   });
 
-  it("gives a paid account a broadcast only every other week", async () => {
+  it("uses rolling 7-day windows for broadcasts, and 14 days for paid", async () => {
     const s = await service();
-    const paid = PAID_ACCOUNT_BASE + 7;
-    await admit(s, paid, "paid");
-    assert.ok(await broadcast(s, paid, "b1", MON));
-    await finish(s, paid, "broadcast", "b1", MON);
-    // Next week the fortnight window still holds the first broadcast.
-    assert.equal(await broadcast(s, paid, "b2", NEXT_MON), undefined);
-    // Two weeks later the fortnight window has rolled past it.
-    assert.ok(await broadcast(s, paid, "b2", FORTNIGHT_MON));
+    await admit(s, 1006, "finn");
+    assert.ok(await broadcast(s, 1006, "b1", MON));
+    await finish(s, 1006, "broadcast", "b1", MON);
+    assert.equal(await broadcast(s, 1006, "b2", MON + 6 * DAY), undefined, "still inside 7 days");
+    assert.ok(await broadcast(s, 1006, "b2", MON + 8 * DAY), "the weekly window rolled past it");
+
+    await admit(s, 1007, "gail");
+    assert.ok(await broadcast(s, 1007, "b1", MON, { paid: true }));
+    await finish(s, 1007, "broadcast", "b1", MON);
+    assert.equal(await broadcast(s, 1007, "b2", MON + 8 * DAY, { paid: true }), undefined, "paid: still inside the fortnight");
+    assert.ok(await broadcast(s, 1007, "b2", MON + 15 * DAY, { paid: true }), "the fortnight window rolled past it");
   });
 
-  it("reports the fortnight window separately from the week", async () => {
+  it("gives a paying GitHub-id account the fortnight rule and a free web account only the weekly rule", async () => {
     const s = await service();
-    const paid = PAID_ACCOUNT_BASE + 11;
-    await admit(s, paid, "ivan");
-    assert.ok(await broadcast(s, paid, "b1", MON));
-    await finish(s, paid, "broadcast", "b1", MON);
-    assert.deepEqual(await s.directory().emailCapFacts(paid, NEXT_MON), { plannedThisWeek: 0, automaticThisWeek: 0, plannedThisFortnight: 1 });
-    assert.deepEqual(await s.directory().emailCapFacts(paid, FORTNIGHT_MON), { plannedThisWeek: 0, automaticThisWeek: 0, plannedThisFortnight: 0 });
-  });
-
-  it("allows two exempt emails plus a broadcast in one week", async () => {
-    const s = await service();
-    await admit(s, 1006, "erin");
-    assert.ok(await claim(s, 1006, "access_granted", "g1", MON));
-    await finish(s, 1006, "access_granted", "g1", MON);
-    assert.ok(await claim(s, 1006, "plan_80", "p1", MON));
-    await finish(s, 1006, "plan_80", "p1", MON);
-    assert.ok(await broadcast(s, 1006, "b1", TUE));
-    assert.deepEqual(await s.directory().emailCapFacts(1006, TUE), { plannedThisWeek: 1, automaticThisWeek: 0, plannedThisFortnight: 1 });
-  });
-
-  it("refuses two capped emails on the same UTC day", async () => {
-    const s = await service();
-    await admit(s, 1007, "finn");
-    assert.ok(await claim(s, 1007, "didnt_start", "", MON));
-    await finish(s, 1007, "didnt_start", "", MON);
-    assert.equal(await claim(s, 1007, "week_80", "w1", MON + HOUR), undefined);
-    assert.equal(await broadcast(s, 1007, "b1", MON + 2 * HOUR), undefined);
-  });
-
-  it("leaves exempt kinds alone even when the person is at the cap", async () => {
-    const s = await service();
-    await admit(s, 1008, "gina");
-    assert.ok(await broadcast(s, 1008, "b1", MON));
+    await admit(s, 1008, "hank");
+    assert.ok(await broadcast(s, 1008, "b1", MON, { paid: true }));
     await finish(s, 1008, "broadcast", "b1", MON);
-    assert.ok(await claim(s, 1008, "didnt_start", "", TUE));
-    await finish(s, 1008, "didnt_start", "", TUE);
-    // At the 2-email cap, exempt kinds still go and are not counted.
-    assert.ok(await claim(s, 1008, "access_granted", "g1", WED));
-    await finish(s, 1008, "access_granted", "g1", WED);
-    assert.ok(await claim(s, 1008, "plan_80", "p1", WED + HOUR));
-    assert.deepEqual(await s.directory().emailCapFacts(1008, WED + HOUR), { plannedThisWeek: 1, automaticThisWeek: 1, plannedThisFortnight: 1 });
+    assert.equal(await broadcast(s, 1008, "b2", MON + 8 * DAY, { paid: true }), undefined, "paid GitHub-id account: fortnight");
+
+    const web = PAID_ACCOUNT_BASE + 20;
+    await admit(s, web, "web");
+    assert.ok(await broadcast(s, web, "b1", MON, { paid: false }));
+    await finish(s, web, "broadcast", "b1", MON);
+    assert.ok(await broadcast(s, web, "b2", MON + 8 * DAY, { paid: false }), "free web account: weekly only");
+  });
+
+  it("exempts the welcome and day-0 tips in the first 7 days, without counting them", async () => {
+    const s = await service();
+    await admit(s, 1004, "dana", MON - 2 * DAY);
+    assert.ok(await claim(s, 1004, "welcome", "once", MON));
+    await finish(s, 1004, "welcome", "once", MON);
+    assert.ok(await claim(s, 1004, "tips_d0", "", MON + HOUR));
+    await finish(s, 1004, "tips_d0", "", MON + HOUR);
+    assert.deepEqual(await s.directory().emailCapFacts(1004, MON + HOUR), { plannedThisWeek: 0, automaticThisWeek: 0, plannedThisFortnight: 0 });
+    assert.ok(await claim(s, 1004, "free_80", "w1", TUE), "welcome and tips_d0 are not counted");
+    await finish(s, 1004, "free_80", "w1", TUE);
+    assert.equal(await claim(s, 1004, "week_80", "w2", WED), undefined, "one automatic email in the rolling week is the cap");
+  });
+
+  it("still sends exempt kinds at the cap and does not count them; plan_80 is capped now", async () => {
+    const s = await service();
+    await admit(s, 1009, "gina");
+    assert.ok(await broadcast(s, 1009, "b1", MON));
+    await finish(s, 1009, "broadcast", "b1", MON);
+    assert.ok(await claim(s, 1009, "free_80", "w1", TUE));
+    await finish(s, 1009, "free_80", "w1", TUE);
+    // At the cap (one broadcast + one automatic in the rolling week), exempt kinds still go.
+    for (const [kind, period] of [
+      ["access_granted", "g1"],
+      ["welcome_paid", "p1"],
+      ["trial_converted", "t1"],
+      ["cancel_why", "c1"],
+    ] as const) {
+      assert.ok(await claim(s, 1009, kind, period, WED), kind);
+      await finish(s, 1009, kind, period, WED);
+    }
+    assert.deepEqual(await s.directory().emailCapFacts(1009, WED), { plannedThisWeek: 1, automaticThisWeek: 1, plannedThisFortnight: 1 });
+    // plan_80 is capped now: refused at the cap on a fresh day.
+    assert.equal(await claim(s, 1009, "plan_80", "p80", THU), undefined);
+    assert.equal((await s.directory().emailCapSkips(THU)).plan_80, 1);
   });
 
   it("counts the ready audience already at the cap in a broadcast dry run", async () => {
@@ -180,21 +217,43 @@ describe("ENG-704: per-person email frequency cap", () => {
       body: { subject: "a quick check-in", text: "hey,\n\nhow is dl going? reply to sina@directionallylocal.com or see https://dl.new/Docs.\n\nsina", audience: "all", dryRun: true, githubIds: [1020, 1021] },
     });
     assert.equal(response.status, 200);
-    const body = (await response.json()) as { count: number; cappedThisWeek: number; cappedThisWeekKnown: boolean };
+    const body = (await response.json()) as { count: number; cappedThisWeek: number };
     assert.equal(body.count, 2);
     assert.equal(body.cappedThisWeek, 1);
-    assert.equal(body.cappedThisWeekKnown, true);
   });
 
-  it("a claim refused by the cap takes nothing from the day's email budget", async () => {
+  it("refused claims do not consume the day's email budget", async () => {
     const s = await service();
     await admit(s, 1011, "jo");
     await admit(s, 1012, "kim");
+    await admit(s, 1013, "lee");
     assert.ok(await claim(s, 1011, "didnt_start", "", MON));
     await finish(s, 1011, "didnt_start", "", MON);
+    assert.ok(await broadcast(s, 1013, "b1", MON));
+    await finish(s, 1013, "broadcast", "b1", MON);
     const budget = { dailyMax: 1, transactionalReserve: 0, codesMax: 1, resendBulkMax: 1 };
     assert.equal(await claim(s, 1011, "week_80", "w1", TUE, { budget }), undefined, "refused by the weekly cap");
-    assert.ok(await claim(s, 1012, "didnt_start", "", TUE, { budget }), "the refused claim left the day's one bulk slot free");
+    assert.equal(
+      await s.directory().claimBroadcast({ githubId: 1013, id: "b2", now: TUE, adminIds: [], includeAdmins: false, budget, budgetClass: "bulk" }),
+      undefined,
+      "refused by the weekly broadcast cap",
+    );
+    assert.ok(await claim(s, 1012, "didnt_start", "", TUE, { budget }), "the refused claims left the day's one bulk slot free");
+  });
+
+  it("shows today's refused sends by kind on the admin email log", async () => {
+    const s = await createService({ OPEN_ADMISSION: "true" }, { userEmail: true });
+    await s.signIn({ id: ADMIN_ID, login: "owner" });
+    await admit(s, 1030, "mara");
+    s.clock.now = MON;
+    assert.ok(await broadcast(s, 1030, "b1", MON));
+    await finish(s, 1030, "broadcast", "b1", MON);
+    assert.equal(await claim(s, 1030, "free_100", "w1", MON + HOUR), undefined);
+    s.clock.now = MON + HOUR;
+    const response = await s.request("GET", "/admin/emails/log", { headers: { cookie: await adminCookie(s) } });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { entries: unknown[]; capSkips: Record<string, number> };
+    assert.deepEqual(body.capSkips, { free_100: 1 });
   });
 
   it("allowWhenCapped lets a capped lifecycle email through when asked", async () => {

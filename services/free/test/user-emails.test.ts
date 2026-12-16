@@ -282,19 +282,11 @@ describe("emails to users: most of the week used", () => {
     const s = await service({ DEEPSEEK_WEEKLY_USD_CAP: "1" });
     s.setOpenRouter(() => completion(usage(3_000_000, 10, 0, 0.3)));
     const nora = { id: 500, login: "nora" };
-    // ENG-704: the welcome is a capped lifecycle email, so sign up in an earlier window; the
-    // "another email today" that holds week_80 back is an exempt one (access_granted).
-    s.clock.now = NOW - 10 * DAY;
     let token = (await s.signIn(nora)).access_token;
     assert.deepEqual(subjects(s), ["you're in"]);
-    s.clock.now = NOW;
-    token = (await s.signIn(nora)).access_token;
-    const exempt = await s.directory().claimUserEmail({ githubId: nora.id, kind: "access_granted", period: "eng704", now: NOW, adminIds: [], includeAdmins: false });
-    assert.ok(exempt);
-    await s.directory().finishUserEmail({ githubId: nora.id, kind: "access_granted", period: "eng704", ok: true, now: NOW });
     assert.equal(await chat(s, token), 200); // 30%
     assert.equal(await chat(s, token), 200); // 60%
-    assert.equal(await chat(s, token), 200); // 90%: crossed, but another email went today
+    assert.equal(await chat(s, token), 200); // 90%: crossed, but the welcome went today
     assert.equal(s.calls.resend.length, 1, "at most one email a day");
     s.clock.now = NOW + DAY;
     token = (await s.signIn(nora)).access_token;
@@ -310,8 +302,6 @@ describe("emails to users: most of the week used", () => {
 
   it("goes when the dollar cap is 80% used first", async () => {
     const s = await service({ DEEPSEEK_WEEKLY_USD_CAP: "1" });
-    // ENG-704: sign up in an earlier window so the welcome does not count against week_80.
-    s.clock.now = NOW - 10 * DAY;
     await s.signIn({ id: 501, login: "olga" });
     s.clock.now = NOW + DAY;
     const { access_token: token } = await s.signIn({ id: 501, login: "olga" });

@@ -114,6 +114,8 @@ describe("cancel_why: the webhook", () => {
   it("still sends when the person already had an email today", async () => {
     const { service, stripe } = await world();
     const { subscription, account } = await paid(service, stripe, "plus");
+    // ENG-704: the welcome_paid went on sign-up day; plan_80 waits for the next UTC day.
+    service.clock.now += DAY;
     const claim = (kind: string, period: string) =>
       service.directory().claimUserEmail({ githubId: account, kind, period, now: service.clock.now, adminIds: [], includeAdmins: false });
     assert.ok(await claim("plan_80", "w:deepseek"), "plan_80 went out today");
