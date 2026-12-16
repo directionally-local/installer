@@ -134,7 +134,11 @@ What dl.new/account shows before the account step.
 An account is created **only** with a paid, unclaimed checkout (`sessionId`), except that a
 GitHub account that already used the free tier is an account already. With `sessionId`, the
 sign-in also **claims** the checkout: the Stripe customer and subscription are linked to the
-account, the Stripe customer's email is set to the verified email, and the plan starts.
+account, the Stripe customer's email is set to the verified email, and the plan starts. Without
+a `sessionId`, a verified sign-in (email code, GitHub or Google) whose email bought an
+unclaimed, still claimable paid Checkout claims that Checkout onto the account (creating it if
+needed); the email-code start sends the plain sign-in code email for such an address, not the
+"pick a plan" welcome (ENG-675).
 
 Every sign-in endpoint answers the same **session response**:
 
@@ -453,7 +457,7 @@ Polling, every 2 seconds (no SSE: one cheap Directory read; works through every 
 
 ## 8. Admin (admin bearer, as the other /admin endpoints)
 
-- **GET /admin/paid/checkouts?status=unclaimed|claimed|all** → `{"checkouts": [{"sessionId", "plan", "email", "customerId", "subscriptionId", "amountCents", "paidAt", "claimedBy": "acct_…" | null, "claimedAt", "claimEmailSentAt", "termsAcceptedAt", "expired"}]}`. `termsAcceptedAt`: when the customer accepted the terms with the withdrawal waiver at Checkout; null without that consent.
+- **GET /admin/paid/checkouts?status=unclaimed|claimed|all** → `{"checkouts": [{"sessionId", "plan", "email", "customerId", "subscriptionId", "amountCents", "paidAt", "claimedBy": "acct_…" | null, "claimedAt", "claimEmailSentAt", "claimEmailFailedAt", "termsAcceptedAt", "expired"}]}`. `termsAcceptedAt`: when the customer accepted the terms with the withdrawal waiver at Checkout; null without that consent. `claimEmailSentAt` is when the claim email was last accepted by the provider (or attempted while a send is in flight); `claimEmailFailedAt` is when the last attempt failed and a later one has not succeeded (ENG-675).
 - **POST /admin/paid/refund {accountId | sessionId}** → refunds the first payment in full and
   cancels the subscription now. `{"refunded": true, "amountCents", "refundId", "subscriptionCanceled": true}`.
   409 `refund_window_passed` more than `refundWindowHours` (24) after the first payment; 409
@@ -467,7 +471,7 @@ Polling, every 2 seconds (no SSE: one cheap Directory read; works through every 
 
 | event | what happens |
 |---|---|
-| `checkout.session.completed` (metadata `product=plan`) | stores the paid session (unclaimed unless an account already claimed it), sends the "Finish setting up dl.new" email to the Checkout email with `https://dl.new/account?session_id=…` (works 7 days) |
+| `checkout.session.completed` (metadata `product=plan`) | stores the paid session (unclaimed unless an account already claimed it), sends the "Finish setting up dl.new" email to the Checkout email with `https://dl.new/account?session_id=…` (works 7 days). The email goes through the user-email transport (Resend when `RESEND_API_KEY` is set, else the `USER_EMAIL` binding); a failed send is recorded and retried by the 10-minute claim-email backfill (`claim-backfill.ts`), at most once a day while the Checkout is unclaimed and inside its 7-day claim window (ENG-675) |
 | `invoice.paid` | plan active until the invoice period's end; records the payment (first one starts the 24-hour refund window). Money taken on a subscription whose Checkout is unclaimed past its 7 days (a renewal, or a card trial's first charge): refunded and the subscription cancelled (outcome `plan_orphan_canceled`, the owner alerted) |
 | `invoice.payment_failed` | `paymentFailed: true`, status `past_due`; the plan keeps working while Stripe retries (Stripe's dunning) |
 | `customer.subscription.updated` | plan id from the subscription item's price; status; cancel at period end |

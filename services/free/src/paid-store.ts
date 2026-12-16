@@ -33,6 +33,7 @@ export const PAID_SCHEMA = [
      claimed_by          INTEGER,
      claimed_at          INTEGER,
      claim_email_sent_at INTEGER,
+     claim_email_failed_at INTEGER,
      terms_accepted_at   INTEGER,
      promo_coupon        TEXT,
      discount_cents      INTEGER NOT NULL DEFAULT 0,
@@ -71,6 +72,8 @@ export interface PaidCheckoutRow {
   claimed_by: number | null;
   claimed_at: number | null;
   claim_email_sent_at: number | null;
+  /** When the last claim-email send failed (Unix ms); null when none failed or a later one succeeded. */
+  claim_email_failed_at: number | null;
   /** When the customer accepted the terms with the withdrawal waiver at Checkout (Unix ms), or null. */
   terms_accepted_at: number | null;
   /** The launch offer's coupon when the Checkout had it (its first invoice was discounted), else null. */
@@ -222,6 +225,15 @@ export function paidCheckoutBySubscription(sql: Sql, subscriptionId: string): Pa
   return sql.exec<PaidCheckoutRow>("SELECT * FROM paid_checkouts WHERE subscription_id = ? ORDER BY paid_at DESC LIMIT 1", subscriptionId).toArray()[0];
 }
 
+/** Unclaimed paid plan Checkouts bought with this email (normalized), newest first, still claimable. */
+export function unclaimedCheckoutsForEmail(sql: Sql, email: string, now: number, claimDays: number): PaidCheckoutRow[] {
+  const norm = normalizeEmail(email);
+  return sql
+    .exec<PaidCheckoutRow>("SELECT * FROM paid_checkouts WHERE claimed_by IS NULL AND email IS NOT NULL ORDER BY paid_at DESC LIMIT 100")
+    .toArray()
+    .filter((row) => row.email !== null && normalizeEmail(row.email) === norm && claimable(row, now, claimDays));
+}
+
 /** Claims a recorded Checkout for an account: "claimed" (now or already by it), or "taken" by another. */
 export function claimPaidCheckout(sql: Sql, sessionId: string, account: number, now: number): "claimed" | "taken" | "missing" {
   const row = paidCheckout(sql, sessionId);
@@ -234,6 +246,16 @@ export function claimPaidCheckout(sql: Sql, sessionId: string, account: number, 
 /** Marks the claim email sent; false when it was already (so a retried webhook doesn't send twice). */
 export function markClaimEmail(sql: Sql, sessionId: string, now: number): boolean {
   return sql.exec("UPDATE paid_checkouts SET claim_email_sent_at = ? WHERE session_id = ? AND claim_email_sent_at IS NULL RETURNING session_id", now, sessionId).toArray().length > 0;
+}
+
+/** Records that the claim email did not go out: a later backfill sends it again after a day. */
+export function releaseClaimEmail(sql: Sql, sessionId: string, now: number): boolean {
+  return sql.exec("UPDATE paid_checkouts SET claim_email_sent_at = NULL, claim_email_failed_at = ? WHERE session_id = ? AND claim_email_sent_at IS NOT NULL RETURNING session_id", now, sessionId).toArray().length > 0;
+}
+
+/** Clears the failed mark once the provider accepted the claim email. */
+export function clearClaimEmailFailure(sql: Sql, sessionId: string): void {
+  sql.exec("UPDATE paid_checkouts SET claim_email_failed_at = NULL WHERE session_id = ?", sessionId);
 }
 
 export function listPaidCheckouts(sql: Sql, status: "unclaimed" | "claimed" | "all"): PaidCheckoutRow[] {

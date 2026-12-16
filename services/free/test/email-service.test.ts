@@ -100,12 +100,13 @@ describe("emails to users through Cloudflare Email Service", () => {
     assert.equal((body.to as string[])[0], "dara@work.example");
   });
 
-  it("keeps sign-in codes on the binding when both providers are set", async () => {
+  it("sends sign-in codes through Resend when both providers are set", async () => {
     const s = await createService({ OPEN_ADMISSION: "true", RESEND_API_KEY: "re_test_key" }, { userEmail: true });
     const asked = await s.request("POST", "/web/auth/email/start", { body: { email: "cody@work.example" } });
     assert.equal(asked.status, 200, await asked.clone().text());
-    assert.equal(s.calls.userEmail.length, 1, "the binding sends the code");
-    assert.equal(s.calls.resend.length, 0, "never Resend");
+    assert.equal(s.calls.resend.length, 1, "Resend sends the code");
+    assert.equal((s.calls.resend[0]!.body.to as string[])[0], "cody@work.example");
+    assert.equal(s.calls.userEmail.length, 0, "never the binding");
   });
 
   it("sends without RESEND_API_KEY when the binding exists", async () => {

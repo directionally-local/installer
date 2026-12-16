@@ -803,6 +803,18 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
     checkout = verified;
     if (accountNumber === undefined && checkout.claimedBy !== null) return apiError(409, "checkout_claimed", "This payment is already linked to another dl.new account. Sign in with that one.");
   }
+  // ENG-675: no Checkout id on this sign-in, but the verified address bought a plan and dropped
+  // off before the account step: it is theirs, so this sign-in claims it. verifyCheckout reads
+  // Stripe live, so a stale local row (unpaid, expired) is never claimed.
+  if (checkout === undefined) {
+    for (const row of await dir.unclaimedCheckoutsForEmail(identity.email, c.now(), CLAIM_DAYS)) {
+      const verified = await verifyCheckout(c, row.session_id);
+      if (!(verified instanceof Response) && verified.claimedBy === null) {
+        checkout = verified;
+        break;
+      }
+    }
+  }
   let created = false;
   if (accountNumber === undefined) {
     if (!checkout) {
@@ -1036,9 +1048,8 @@ async function emailStart(c: Ctx): Promise<Response> {
     }
   } else {
     const known = (await directory(c).resolveIdentity("email", checked.norm, c.now())) !== undefined;
-    const compose: CodeEmail = known
-      ? plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:")
-      : async (code) => newAddressCodeEmail({ ...(await noAccountOffer(c)), code, minutes: EMAIL_CODE_TTL_MS / 60_000 });
+    const waiting = !known && (await directory(c).unclaimedCheckoutsForEmail(checked.email, c.now(), CLAIM_DAYS)).length > 0;
+    const compose: CodeEmail = known || waiting ? plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:") : async (code) => newAddressCodeEmail({ ...(await noAccountOffer(c)), code, minutes: EMAIL_CODE_TTL_MS / 60_000 });
     return sendCode(c, checked.email, checked.norm, "signin", compose, {
       ip: [[`paid:signin:ip:${c.ipNet}`, PAID_LIMITS.signinIp]],
       address: [
@@ -1135,11 +1146,15 @@ async function githubSession(c: Ctx): Promise<Response> {
   const source = typeof body.source === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(body.source) ? body.source : undefined;
   // ENG-607: the page's first and last touch, sent with the handoff.
   const touches = touchesFromBody(body, c.now());
+  // ENG-675: a GitHub sign-in whose verified email has an unclaimed paid Checkout claims it
+  // through signIn below, never a fresh Free account.
+  const bought = !body.sessionId && handoff.email ? await directory(c).unclaimedCheckoutsForEmail(handoff.email, c.now(), CLAIM_DAYS) : [];
+  const hasBought = bought.some((row) => row.claimed_by === null);
   // The Free plan (free-plan.ts), while it is on: a GitHub sign-in with no account and no payment
   // makes a Free account instead of the pending "pick a plan" sign-in (and instead of the no-card
   // trial on dl.new/trial: one no-card option). Refused there, dl.new/trial says why; the other
   // pages hold the sign-in for a plan as before.
-  if (!body.sessionId && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
+  if (!body.sessionId && !hasBought && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
     const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}), ...(source ? { signupSource: source } : {}), ...touches };
     const started = await freePlanSignIn(c, identity);
     if (started instanceof Response) {
@@ -1172,7 +1187,7 @@ async function githubSession(c: Ctx): Promise<Response> {
     return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, freePlanStarted: started.created });
   }
   // dl.new/trial: the no-card trial (trial-web.ts). A GitHub account with an account already signs in as usual.
-  if (body.trial === true && !body.sessionId) {
+  if (body.trial === true && !body.sessionId && !hasBought) {
     const started = await noCardTrialSignIn(c, { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details) });
     if (started instanceof Response) return started;
     const person = await directory(c).getPerson(started.account);
@@ -2009,6 +2024,7 @@ function checkoutAdminView(row: PaidCheckoutRow, now: number) {
     claimedBy: row.claimed_by === null ? null : accountIdOf(row.claimed_by),
     claimedAt: row.claimed_at === null ? null : new Date(row.claimed_at).toISOString(),
     claimEmailSentAt: row.claim_email_sent_at === null ? null : new Date(row.claim_email_sent_at).toISOString(),
+    claimEmailFailedAt: row.claim_email_failed_at === null ? null : new Date(row.claim_email_failed_at).toISOString(),
     termsAcceptedAt: row.terms_accepted_at === null ? null : new Date(row.terms_accepted_at).toISOString(),
     // The launch offer: the coupon on this Checkout (null: full price), what it took off, and its percent.
     trial: row.trial === 1 ? { promoEligible: row.promo_eligible } : null,
@@ -2472,18 +2488,19 @@ function isPlanEvent(c: Ctx, event: StripeEvent): boolean {
 }
 
 /** "Finish setting up dl.new": the link back to the account step, for a paid Checkout nobody claimed yet. */
-async function sendClaimEmail(c: Ctx, row: PaidCheckoutRow): Promise<void> {
-  if (!row.email || !isPlanId(row.plan)) return;
+export async function sendClaimEmail(c: Ctx, row: PaidCheckoutRow): Promise<boolean> {
+  if (!row.email || !isPlanId(row.plan)) return false;
   const transport = userEmailVia(c);
-  if (!transport) return;
-  if (!(await directory(c).markClaimEmail(row.session_id, c.now()))) return;
+  if (!transport) return false;
+  if (!(await directory(c).markClaimEmail(row.session_id, c.now()))) return false;
   const plan = PLANS[row.plan];
   const link = `${webOrigin(c)}/account?session_id=${row.session_id}`;
   const { config } = await runtime(c);
   // Transactional: it may use the reserve bulk mail can't (email-budget.ts).
   if (!(await directory(c).takeEmailBudget({ emailClass: "transactional", now: c.now(), budget: emailBudgetOf(config) }))) {
     console.error("paid: claim email over the daily email budget");
-    return;
+    await directory(c).releaseClaimEmail(row.session_id, c.now());
+    return false;
   }
   const trialText = row.trial === 1;
   const text = trialText
@@ -2511,8 +2528,16 @@ async function sendClaimEmail(c: Ctx, row: PaidCheckoutRow): Promise<void> {
     "",
     "dl.new, by Directionally Local",
   ].join("\n");
-  const sent = await sendPlainEmail(transport, c.config, { to: row.email, subject: "Finish setting up dl.new", text, idempotencyKey: `claim-${row.session_id}` });
-  if (!sent.ok) console.error("paid: claim email failed", sent.code ?? "error");
+  // The day in the key: a retried delivery on the same day dedupes, while the backfill's retry on
+  // a later day is a new request (Resend remembers a failed key for 24 hours).
+  const sent = await sendPlainEmail(transport, c.config, { to: row.email, subject: "Finish setting up dl.new", text, idempotencyKey: `claim-${row.session_id}-${Math.floor(c.now() / DAY_MS)}` });
+  if (!sent.ok) {
+    console.error("paid: claim email failed", sent.code ?? "error");
+    await directory(c).releaseClaimEmail(row.session_id, c.now());
+  } else {
+    await directory(c).clearClaimEmailFailure(row.session_id);
+  }
+  return sent.ok;
 }
 
 /**

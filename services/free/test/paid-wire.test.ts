@@ -52,6 +52,15 @@ function emailsTo(service: Service, to: string): Array<{ subject: string; text: 
   return service.calls.userEmail.filter((entry) => entry.to === to).map((entry) => ({ subject: String(entry.subject), text: String(entry.text), from: entry.from, replyTo: entry.replyTo }));
 }
 
+/** The 6-digit code in the last Resend email sent to `to`. */
+function codeFromResend(service: Service, to: string): string {
+  const message = [...service.calls.resend].reverse().find((entry) => (entry.body.to as string[])[0] === to);
+  assert.ok(message, `no Resend email to ${to}`);
+  const match = /\b(\d{6})\b/.exec(String(message.body.text));
+  assert.ok(match, String(message.body.text));
+  return match[1]!;
+}
+
 /** A dl.new account's Account object (named `acct:<n>`, accounts.ts accountObjectName). */
 function accountObject(service: Service, account: number): any {
   return (service.namespaces.ACCOUNT as any).getByName(`acct:${account}`);
@@ -245,7 +254,12 @@ describe("the welcome email", () => {
     // RESEND_API_KEY sends every user email through Resend; with no resend_bulk room at all the
     // paid welcome must still go, counted as transactional, so one big broadcast day can't block it.
     const { service, stripe } = await world({ RESEND_API_KEY: "re_test_key", RESEND_BULK_DAILY_MAX: "0" });
-    await paidAccount(service, stripe, "starter", "rex@example.com");
+    const session = await buy(service, stripe, "starter", "rex@example.com");
+    const start = await service.request("POST", "/web/auth/email/start", { body: { email: "rex@example.com", sessionId: session.id }, headers: DL });
+    assert.equal(start.status, 200, await start.clone().text());
+    const verify = await service.request("POST", "/web/auth/email/verify", { body: { email: "rex@example.com", code: codeFromResend(service, "rex@example.com"), sessionId: session.id }, headers: DL });
+    assert.equal(verify.status, 200, await verify.clone().text());
+    await service.settle();
     const welcome = service.calls.resend.find((call) => (call.body.to as string[])[0] === "rex@example.com" && call.body.subject === "thanks for backing dl");
     assert.ok(welcome, "the paid welcome still sends with no resend_bulk room");
     assert.deepEqual(welcome.body.tags, [{ name: "kind", value: "welcome_paid" }]);

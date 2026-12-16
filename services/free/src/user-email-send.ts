@@ -6,15 +6,18 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
 
 /**
  * Emails to the people on the free tier (the copy is in user-emails.ts). Two providers, picked
- * by `userEmailTransport`: Cloudflare Email Service through the optional `send_email` binding
- * USER_EMAIL when it exists, else Resend's HTTP API with RESEND_API_KEY. With neither, nothing
+ * by `userEmailTransport`: Resend's HTTP API with RESEND_API_KEY when it is set, else Cloudflare
+ * Email Service through the optional `send_email` binding USER_EMAIL (since ENG-675 Resend comes
+ * first: the binding only delivers to verified destination addresses and silently refuses the
+ * rest, so codes and the claim email never reached customers through it). With neither, nothing
  * is sent and nothing fails; the runtime setting `userEmails` turns them all off without a deploy.
- * With both, `userEmailRoutes` keeps codes and other security mail on the binding (a separate
- * path, paid-web.ts), and sends every email to a user through Resend so opens and clicks can be
- * tracked there. Bulk mail it sends is counted as `resend_bulk` (its own `resendBulkDailyMax`,
- * never the binding's budget); transactional mail keeps the `transactional` class, so a busy
- * broadcast day can never hold back a paid welcome or a plan warning. Broadcasts follow
- * `broadcastEmailProvider` as before. A failed Resend send is never retried through the binding.
+ * With both, `userEmailRoutes` sends every email to a user through Resend so opens and clicks can
+ * be tracked there; sign-in codes and the claim email use the same Resend-first order through
+ * `userEmailVia` (app.ts, paid-web.ts). Bulk mail it sends is counted as `resend_bulk` (its own
+ * `resendBulkDailyMax`, never the binding's budget); transactional mail keeps the
+ * `transactional` class, so a busy broadcast day can never hold back a paid welcome or a plan
+ * warning. Broadcasts follow `broadcastEmailProvider` as before. A failed Resend send is never
+ * retried through the binding.
  * Every dl.new link carries `utm_source=email&utm_medium=email&utm_campaign=<kind>`
  * (user-emails.ts trackEmailLinks) and each send its Resend `kind` tag.
  *
@@ -165,8 +168,8 @@ export function userEmailRoutes(binding: UserEmailBinding | undefined, config: P
 /**
  * The transport and budget class for one email of `kind` ("broadcast" is bulk). Every user email
  * takes Resend whenever it is set, whatever its class, so opens and clicks can be tracked there;
- * a broadcast stays on its class's transport. Sign-in codes and other security mail are a
- * separate path (paid-web.ts userEmailVia, the binding) and never come through here. The budget
+ * a broadcast stays on its class's transport. Sign-in codes and the claim email are a separate
+ * path (paid-web.ts userEmailVia) that takes Resend first, then the USER_EMAIL binding. The budget
  * class stays the kind's own (email-budget.ts classOfKind): transactional mail keeps the
  * transactional reserve even when Resend sends it, and only bulk mail is counted as
  * `resend_bulk` (its own daily ceiling).

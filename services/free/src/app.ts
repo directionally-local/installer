@@ -120,6 +120,7 @@ import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream,
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
 import { accessOf, approxTokens, cacheKeyOf, configuredUpstreams, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
+import { sendDueClaimEmails } from "./claim-backfill.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
 import { isResponse, toChatCompletion, toChatStream, toResponsesRequest } from "./openai-responses.js";
@@ -623,6 +624,16 @@ export function createHandler(options: HandlerOptions = {}): {
           await scheduledLowCache(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, at, emailGapMs, { activeSince: at - LOW_CACHE_TICK_ACTIVE_MS });
         } catch (error) {
           console.error("user emails (c1_low_cache): tick failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-675: a paid Checkout whose "Finish setting up" email failed (or whose webhook
+        // never stored it) is emailed from here, at most once a day until the claim window ends.
+        try {
+          const at = now();
+          const url = new URL(DEFAULT_PUBLIC_URL);
+          const config = readFreeConfig(env as unknown as Record<string, unknown>);
+          await sendDueClaimEmails({ request: new Request(url), url, env, config, now: () => at, fetch: fetcher, ip: "127.0.0.1", ipNet: "127.0.0.1", base: DEFAULT_PUBLIC_URL, statusCache: { value: undefined, at: 0 }, providersCache: { value: undefined, at: 0 }, emailGapMs });
+        } catch (error) {
+          console.error("paid: claim email backfill: run failed", error instanceof Error ? error.name : "error");
         }
         return;
       }
@@ -1889,8 +1900,13 @@ function pausedError(headers: Record<string, string> = {}): Response {
 
 // ─── Emails to users (user-email-send.ts) ────────────────────────────────────
 
-/** The provider for codes and transactional emails to users: the USER_EMAIL binding, else Resend, else none. */
+/**
+ * The provider for codes and transactional emails to users: Resend when it is configured (it is
+ * the provider that delivers; the Cloudflare send_email binding only delivers to verified
+ * destinations), else the USER_EMAIL binding, else none.
+ */
 export function userEmailVia(c: Pick<Ctx, "env" | "config" | "fetch">): UserEmailTransport | undefined {
+  if (c.config.resendApiKey !== undefined) return { provider: "resend", apiKey: c.config.resendApiKey, fetch: c.fetch };
   return userEmailTransport(c.env.USER_EMAIL, c.config, c.fetch);
 }
 
