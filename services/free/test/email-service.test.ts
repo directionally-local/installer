@@ -568,6 +568,33 @@ describe("POST /admin/emails/broadcast", () => {
     assert.equal(none.ok && none.value.html, undefined);
   });
 
+  it("puts the stop footer before the last </body> in a full html document, and refuses dash entities", () => {
+    const url = "https://free.directionallylocal.com/email/stop?u=500&t=abc";
+    const escaped = escapeHtml(url);
+    const doc = "<!doctype html><html><body><p>hey</p></BODY ></html>";
+    const full = broadcastHtml(doc, url);
+    assert.ok(full.includes('<p>hey</p>\n\n<p style="font-size: 12px; opacity: 0.7">'), "footer goes inside the body");
+    assert.ok(full.endsWith("</p>\n</BODY ></html>"), "the closing body tag stays last");
+    assert.ok(full.includes(`<a href="${escaped}">${escaped}</a></p>`), "the link is present and escaped");
+    assert.match(full, /don&#39;t want these\?/);
+    // The last closing body tag wins.
+    const nested = broadcastHtml("<html><body><p>a</p></body><body><p>b</p></body></html>", url);
+    assert.ok(nested.endsWith("</p>\n</body></html>"));
+    const footerStart = nested.indexOf('<p style="font-size: 12px; opacity: 0.7">');
+    assert.ok(footerStart > nested.indexOf("<p>b</p>"), "footer is in the last body");
+    assert.ok(footerStart < nested.lastIndexOf("</body>"), "footer is before the last closing body");
+    // A fragment with no closing body still gets the footer appended.
+    const fragment = broadcastHtml("<p>hey</p>", url);
+    assert.ok(fragment.startsWith('<p>hey</p>\n\n<p style="font-size: 12px; opacity: 0.7">'));
+    assert.ok(fragment.endsWith(`<a href="${escaped}">${escaped}</a></p>`));
+    // Dash entities are refused in every part, case-insensitively.
+    for (const entity of ["&mdash;", "&ndash;", "&MDASH;", "&NdAsH;"]) {
+      assert.match(String(broadcastCopyProblem("ok", "hey", `<p>a ${entity} b</p>`)), /html/);
+      assert.match(String(broadcastCopyProblem("ok", `a ${entity} b`)), /text/);
+      assert.match(String(broadcastCopyProblem(`a ${entity} b`, "hey")), /subject/);
+    }
+  });
+
   it("gets the same id from CRLF and LF line breaks, so a form and the API never send twice", async () => {
     const { s, admin } = await setup();
     const lf = await broadcast(s, admin, { ...COPY, audience: "all", dryRun: true });
