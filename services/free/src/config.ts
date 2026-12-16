@@ -19,10 +19,11 @@ import { FREE_PLAN_DEFAULTS, FREE_PLAN_MODES, type FreePlanMode, type FreePlanSe
 import { BROADCAST_EMAIL_PROVIDERS, EMAIL_BUDGET_DEFAULTS, type BroadcastEmailProvider, type EmailBudgetSettingsConfig } from "./email-budget.js";
 import { isTopupPack, TOPUP_PACK_DEFAULTS, type TopupPack } from "./topup-pack.js";
 import { teamTiersFrom, type TeamTiersConfig } from "./team-plans.js";
+import { TRY_KEY_DEFAULTS, parseIpRules, type TryKeySettingsConfig } from "./try-key.js";
 
 export class ConfigError extends Error {}
 
-export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, Gpt6BonusSettingsConfig, EmailBudgetSettingsConfig, PromoSettingsConfig, TrialSettingsConfig, FreePlanSettingsConfig {
+export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, Gpt6BonusSettingsConfig, EmailBudgetSettingsConfig, PromoSettingsConfig, TrialSettingsConfig, FreePlanSettingsConfig, TryKeySettingsConfig {
   /** Paid plans on (PAID_PLANS, default off until launch; also a runtime setting): see plans.ts. */
   paidPlans: boolean;
   /**
@@ -967,6 +968,14 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     referralRewardRealTokens: whole(env.REFERRAL_REWARD_REAL_TOKENS, FREE_PLAN_DEFAULTS.referralRewardRealTokens, "REFERRAL_REWARD_REAL_TOKENS"),
     referralRewardMax: whole(env.REFERRAL_REWARD_MAX, FREE_PLAN_DEFAULTS.referralRewardMax, "REFERRAL_REWARD_MAX"),
     referralMonthsMax: whole(env.REFERRAL_MONTHS_MAX, FREE_PLAN_DEFAULTS.referralMonthsMax, "REFERRAL_MONTHS_MAX"),
+    // Try dl with no sign-in (ENG-706): off until the owner flips tryKeyOn.
+    tryKeyOn: flag(env.TRY_KEY_ON, TRY_KEY_DEFAULTS.tryKeyOn, "TRY_KEY_ON"),
+    tryKeyRealTokens: whole(env.TRY_KEY_REAL_TOKENS, TRY_KEY_DEFAULTS.tryKeyRealTokens, "TRY_KEY_REAL_TOKENS"),
+    tryKeyHours: whole(env.TRY_KEY_HOURS, TRY_KEY_DEFAULTS.tryKeyHours, "TRY_KEY_HOURS"),
+    tryKeyDailyUsd: amount(env.TRY_KEY_DAILY_USD, TRY_KEY_DEFAULTS.tryKeyDailyUsd, "TRY_KEY_DAILY_USD"),
+    tryKeyPerIp: whole(env.TRY_KEY_PER_IP, TRY_KEY_DEFAULTS.tryKeyPerIp, "TRY_KEY_PER_IP"),
+    tryKeyPerDevice: whole(env.TRY_KEY_PER_DEVICE, TRY_KEY_DEFAULTS.tryKeyPerDevice, "TRY_KEY_PER_DEVICE"),
+    tryKeyBlockedIps: tryKeyBlockedIps(env.TRY_KEY_BLOCKED_IPS, "TRY_KEY_BLOCKED_IPS"),
     paused: flag(env.PAUSED, false, "PAUSED"),
     publicUrl: text(env.PUBLIC_URL)?.replace(/\/+$/, ""),
     webSignupUrl: webSignupUrl(env.WEB_SIGNUP_URL),
@@ -1556,6 +1565,16 @@ function moderationAllowlist(value: unknown): readonly string[] {
 /** GitHub logins or ids let onto Free without the level/age check (ENG-132). */
 function freePlanAllowlist(value: unknown): readonly string[] {
   return peopleList(value, "FREE_PLAN_ALLOWLIST");
+}
+
+/** Networks refused the free try (TRY_KEY_BLOCKED_IPS): comma-separated IPv4 addresses or CIDR prefixes. */
+function tryKeyBlockedIps(value: unknown, name: string): readonly string[] {
+  const entries = (text(value) ?? "").split(",").map((entry) => entry.trim()).filter(Boolean);
+  try {
+    return parseIpRules(entries);
+  } catch (error) {
+    throw new ConfigError(`${name}: ${error instanceof Error ? error.message : "bad list"}`);
+  }
 }
 
 /**

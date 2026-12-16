@@ -1133,6 +1133,37 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return meterSnapshot(this.ctx.storage.sql, Math.min(at, now));
   }
 
+  /**
+   * ENG-706: a try key claimed by this account adds its usage to this week's meters, so the Free
+   * week really starts where the try's 1M ended. Called once per claimed key (the caller reads the
+   * key's `carried_week` first and hands it over once); the rows below are that key's usage, not
+   * the account's, so a claim never changes the account's cache share. `week` is not used for the
+   * placement: everything lands in the current week (`now`), per the frozen contract (Ash, 16 Dec:
+   * carry-over goes into the current week).
+   */
+  async carryTryUsage(input: { counted: number; prompt: number; cached: number; output: number; now: number }): Promise<void> {
+    const counted = Math.max(0, Math.round(input.counted));
+    if (counted <= 0 && input.prompt <= 0 && input.output <= 0) return;
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      recordMeter(sql, {
+        model: DEEPSEEK_MODEL,
+        counted,
+        usage: { promptTokens: Math.max(0, input.prompt), cachedTokens: Math.max(0, Math.min(input.cached, input.prompt)), completionTokens: Math.max(0, input.output), costUsd: undefined },
+        costUsd: 0,
+        tool: "autopilot",
+        failover: false,
+        bonus: false,
+        budget: undefined,
+        now: input.now,
+      });
+      // The week's allowance counters too (what a quota header reads), as if the requests had been
+      // made on this account: the raw tokens, no dollar spend of its own.
+      this.#addTokens("luna", Math.max(0, input.prompt) + Math.max(0, input.output), input.now);
+      addPlanCost(sql, input.now, Math.max(0, input.prompt) + Math.max(0, input.output), 0);
+    });
+  }
+
   /** This week's real-token guard counts, per plan (ENG-317): what observe would have stopped and what enforce did. */
   async costGuard(now: number): Promise<Array<{ weekStart: number; plan: string; wouldStop: number; stops: number; lastAt: number | null }>> {
     return costGuardCounts(this.ctx.storage.sql, now);

@@ -8,6 +8,7 @@ import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, P
 import { isProviderSlugList, isQuantizationList } from "./routing.js";
 import { isTopupPack } from "./topup-pack.js";
 import { STANDARD_PLANS, type StandardPlan } from "./plans.js";
+import { isIpRule } from "./try-key.js";
 
 /**
  * Settings the owner can change while the service runs, without a release. Each one starts
@@ -506,6 +507,20 @@ export const RUNTIME_SETTINGS = {
   referralRewardMax: { kind: "count", env: "REFERRAL_REWARD_MAX" },
   /** Referral free months (ENG-695): a referred person's first paid invoice gives them their 2nd month and the inviter 1 month free, at most this many paid referrals per inviter (default 3). */
   referralMonthsMax: { kind: "count", env: "REFERRAL_MONTHS_MAX" },
+  /** Try dl with no sign-in (ENG-706): POST /v1/try-keys issues unclaimed keys and try keys serve; default off. */
+  tryKeyOn: { kind: "flag", env: "TRY_KEY_ON" },
+  /** Real tokens (95.5% caching applied) one unclaimed try key may use in total (default 1M; enforced as counted too). */
+  tryKeyRealTokens: { kind: "tokens", env: "TRY_KEY_REAL_TOKENS" },
+  /** Hours an unclaimed try key lives from issue (default 24). */
+  tryKeyHours: { kind: "count", env: "TRY_KEY_HOURS" },
+  /** Provider cost, USD, across every unclaimed try key in one UTC day (default 20). */
+  tryKeyDailyUsd: { kind: "amount", env: "TRY_KEY_DAILY_USD" },
+  /** Unclaimed try keys one network (IP prefix) may be issued in a rolling 24h (default 5). */
+  tryKeyPerIp: { kind: "count", env: "TRY_KEY_PER_IP" },
+  /** Unclaimed try keys one device id may be issued in a rolling 24h (default 2). */
+  tryKeyPerDevice: { kind: "count", env: "TRY_KEY_PER_DEVICE" },
+  /** Networks refused the free try, on top of the built-in datacenter check: IPv4 addresses or CIDR prefixes (default none). */
+  tryKeyBlockedIps: { kind: "cidrs", env: "TRY_KEY_BLOCKED_IPS" },
   /** The GPT-6 launch bonus for paying accounts (gpt6-bonus.ts); default off. */
   gpt6Bonus: { kind: "flag", env: "GPT6_BONUS" },
   /** The bonus a paying account gets a week, USD of GPT-6.1 Sol usage (default 2). */
@@ -595,6 +610,9 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       return typeof value === "string" && (UPSTREAMS as readonly string[]).includes(value) ? value : "invalid";
     case "amount":
       return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_USD ? value : "invalid";
+    case "cidrs":
+      if (!Array.isArray(value) || value.length > 500) return "invalid";
+      return value.every((entry) => typeof entry === "string" && isIpRule(entry)) ? value.map((entry) => (entry as string).trim()) : "invalid";
     case "multiplier":
       return typeof value === "number" && Number.isFinite(value) && value >= PRO_MULTIPLIER_MIN && value <= PRO_MULTIPLIER_MAX ? value : "invalid";
     case "seconds":
@@ -694,6 +712,7 @@ const RULES: Record<Kind, string> = {
   minutes: `a whole number of minutes, 0 to ${MAX_HOST_COOLDOWN_MINUTES} (0 turns it off)`,
   upstream: '"openai", "luminal" or "openrouter"',
   amount: `a number of dollars, 0 to ${MAX_USD}`,
+  cidrs: 'a list of up to 500 IPv4 addresses or CIDR prefixes, e.g. ["203.0.113.0/24"], or [] for none',
   multiplier: `a number from ${PRO_MULTIPLIER_MIN} to ${PRO_MULTIPLIER_MAX}`,
   seconds: `a number of seconds, more than 0 and at most ${MAX_FIRST_BYTE_TIMEOUT_SECONDS}`,
   alertMode: '"each", "daily" or "off"',

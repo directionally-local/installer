@@ -46,6 +46,19 @@ import { FREE_TIER_KINDS, WELCOME_KINDS, type UserEmailKind } from "./user-email
 import { runwayAlert, runwayFindings } from "./runway.js";
 import type { BroadcastAudience } from "./broadcast.js";
 import {
+  TRY_KEY_SCHEMA,
+  tryClaimKey as claimTryKeyRow,
+  tryIssueKey as issueTryKeyRow,
+  tryKeyById,
+  tryKeyReport as readTryKeyReport,
+  tryKeyState,
+  tryReserve as reserveTryRow,
+  trySettle as settleTryRow,
+  noteTryExpired as noteTryExpiredRow,
+  type TryClaimResult, type TryIssueInput, type TryIssueResult, type TryKeyReport, type TryKeyRow, type TryKeySettingsConfig, type TryKeyState,
+  type TryReserveInput, type TryReserveResult, type TrySettleInput, type TrySettleResult,
+} from "./try-key.js";
+import {
   claimPaidCheckout,
   clearClaimEmailFailure,
   createPaidAccount,
@@ -1494,7 +1507,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -7847,6 +7860,52 @@ export class DirectoryObject extends DurableObject {
         agent: row.agent,
       })),
     };
+  }
+
+  // ─── Try keys (ENG-706): an unclaimed key tried before signing in ──────────
+
+  /** One try key's row, for authentication; undefined when no key has that id. */
+  async tryKey(id: string): Promise<TryKeyRow | undefined> {
+    return tryKeyById(this.ctx.storage.sql, id);
+  }
+
+  /** The key's state at `now` (and notes its expiry in the funnel the first time it is seen expired). */
+  async tryKeyStatus(id: string, settings: TryKeySettingsConfig, cachedTokenWeight: number, now: number): Promise<{ row: TryKeyRow; state: TryKeyState } | undefined> {
+    const sql = this.ctx.storage.sql;
+    const row = tryKeyById(sql, id);
+    if (!row) return undefined;
+    const state = tryKeyState(row, settings.tryKeyRealTokens, cachedTokenWeight, now);
+    if (state === "expired") noteTryExpiredRow(sql, row, now);
+    return { row, state };
+  }
+
+  /** POST /v1/try-keys: issues a key, or refuses (daily cost cap, per-network or per-device limit). */
+  async issueTryKey(input: TryIssueInput): Promise<TryIssueResult> {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => issueTryKeyRow(sql, input));
+  }
+
+  /** Holds one request's worst-case tokens and cost estimate against a try key. */
+  async reserveTry(input: TryReserveInput): Promise<TryReserveResult> {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => reserveTryRow(sql, input));
+  }
+
+  /** Settles one attempt on a try key: usage, provider cost, funnel rows, quota headers' numbers. */
+  async settleTry(input: TrySettleInput): Promise<TrySettleResult> {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => settleTryRow(sql, input));
+  }
+
+  /** Marks a try key claimed by an account (once) and returns the usage to carry into its week. */
+  async claimTry(input: { keyHash: string; account: number; eligible: boolean; settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number }): Promise<TryClaimResult> {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => claimTryKeyRow(sql, input));
+  }
+
+  /** GET /admin/try-keys: the day's spend against the cap, live keys, and the newest keys. */
+  async tryKeyReport(input: { settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number; limit?: number }): Promise<TryKeyReport> {
+    return readTryKeyReport(this.ctx.storage.sql, input);
   }
 }
 
