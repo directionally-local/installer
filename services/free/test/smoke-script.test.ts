@@ -1,0 +1,298 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  DEEPSEEK,
+  EXPECTED_FAST_PLANS,
+  EXPECTED_PLANS,
+  REQUIRED_PROBE_TARGETS,
+  parseArgs,
+  planCatalogErrors,
+  probeFreshnessErrors,
+  readConfig,
+  runSmoke,
+} from "../scripts/smoke.mjs";
+
+/**
+ * ENG-405: the smoke suite script's pure checks and its run against a fake dl.new. Each fake
+ * endpoint asserts what the script asked for (auth headers, no writes on prod) and returns the
+ * real shape from services/free.
+ */
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const NOW = Date.UTC(2026, 11, 17, 12, 30, 0);
+
+function validCatalog() {
+  const plan = (p: (typeof EXPECTED_PLANS)[number]) => ({
+    id: p.id,
+    name: p.name,
+    priceUsd: p.priceUsd,
+    budget: { realUnits: p.budgetRealUnits, countedUnits: Math.round(p.budgetRealUnits * 0.0641), rates: { ...p.rates } },
+    models: Object.entries(p.models).map(([model, realTokensPerWeek]) => ({ model, realTokensPerWeek, countedTokensPerWeek: Math.round(realTokensPerWeek * 0.0641) })),
+    promoPriceUsd: null,
+  });
+  const fast = (p: (typeof EXPECTED_FAST_PLANS)[number]) => ({
+    id: p.id,
+    name: p.name,
+    budget: { realUnits: p.budgetRealUnits, countedUnits: Math.round(p.budgetRealUnits * 0.0641), rates: { deepseek: 1 } },
+    models: Object.entries(p.models).map(([model, realTokensPerWeek]) => ({ model, realTokensPerWeek })),
+  });
+  return {
+    plans: EXPECTED_PLANS.map(plan),
+    fastPlans: EXPECTED_FAST_PLANS.map(fast),
+    mix: { cached: 0.955, fresh: 0.038, output: 0.007, label: "95.5% caching applied", cachedTokenWeight: 0.02, countedFactor: 0.0641 },
+    resets: "Mon 00:00 UTC",
+  };
+}
+
+function validProbes(now: number) {
+  const day = Math.floor(now / DAY_MS);
+  const hour = Math.floor((now % DAY_MS) / HOUR_MS);
+  return {
+    now,
+    fromDay: day - 1,
+    toDay: day,
+    targets: REQUIRED_PROBE_TARGETS.map((id) => ({ id, name: id, probes: 1, ok: 1 })),
+    days: [{ day, hours: Object.fromEntries(REQUIRED_PROBE_TARGETS.map((id) => [id, [{ hour, probes: 1, ok: 1 }]])) }],
+  };
+}
+
+const SIGNIN_HTML = "<!doctype html><title>Sign in · dl.new</title><button>GitHub</button><button>Google</button>";
+
+interface Recorded {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: any;
+}
+
+/** A fake dl.new whose endpoints pass the smoke suite, recording each request. */
+function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number } = {}) {
+  const calls: Recorded[] = [];
+  const fetchImpl = async (input: any, init: any = {}) => {
+    const url = new URL(String(input));
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(init.headers ?? {})) headers[k.toLowerCase()] = String(v);
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ url: url.pathname + url.search, method: init.method ?? "GET", headers, body });
+    const json = (data: unknown, status = 200, extra: Record<string, string> = {}) =>
+      new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", ...extra } });
+    if (url.pathname === "/health") return json({ ok: true, mode: "live", build: "abc123" }, 200, { "cache-control": "no-store" });
+    if (url.pathname === "/v1/plans") return json(validCatalog());
+    if (url.pathname === "/signin") return new Response(SIGNIN_HTML, { status: 200, headers: { "content-type": "text/html" } });
+    if (url.pathname === "/v1/health/uptime") {
+      if (headers.authorization !== "Bearer status-key-123") return json({ error: { code: "unauthorized", message: "bad key" } }, 401);
+      return json(validProbes(NOW), 200, { "cache-control": "no-store" });
+    }
+    if (url.pathname === "/v1/me") return json({ plan: overrides.fastPlan ?? "fast60" });
+    if (url.pathname === "/v1/chat/completions") {
+      const model = body?.model;
+      if (model === overrides.failModel) return json({ error: { code: "upstream_unavailable", message: "model down" } }, 503);
+      return json({ choices: [{ message: { content: "ok" } }] }, 200, model === overrides.fallbackModel ? { "x-dl-fallback": DEEPSEEK } : {});
+    }
+    if (url.pathname === "/admin/session") {
+      if (body?.refresh_token !== "refresh-token-123") return json({ error: { code: "invalid_grant", message: "bad refresh" } }, 401);
+      return json({ access_token: "admin-jwt-123", token_type: "Bearer", expires_in: 3600 });
+    }
+    if (url.pathname === "/v1/admin/config") {
+      if (headers.authorization !== "Bearer admin-jwt-123" && headers.authorization !== "Bearer direct-admin-456") return json({ error: { code: "invalid_token", message: "Admins only: sign in at /admin." } }, 401);
+      return json({ effective: { freePlan: "on", planTokens: {} }, paused: false, overrides: [], ownerAlerts: { emailBinding: true } }, overrides.configStatus ?? 200);
+    }
+    if (url.pathname === "/web/checkout/plan") {
+      return json({ url: `https://checkout.stripe.com/c/pay/${String(body?.plan)}`, sessionId: "cs_test_abc123", trial: false, seats: 1 });
+    }
+    return json({ error: { code: "not_found", message: url.pathname } }, 404);
+  };
+  const cfg = readConfig(
+    {
+      SMOKE_API_BASE: "https://api.smoke.test",
+      SMOKE_SITE_URL: "https://smoke.test",
+      SMOKE_API_KEY: "sk_secret_key_123",
+      SMOKE_FAST_API_KEY: "sk_fast_secret_456",
+      SMOKE_ADMIN_REFRESH_TOKEN: "refresh-token-123",
+      SMOKE_STATUS_READ_KEY: "status-key-123",
+    },
+    parseArgs([]),
+  );
+  return { calls, fetchImpl, cfg };
+}
+
+describe("planCatalogErrors: /v1/plans against the decisions log", () => {
+  it("accepts the decisions-log catalogue", () => {
+    assert.deepEqual(planCatalogErrors(validCatalog()), []);
+  });
+
+  it("catches a changed price, allowance, rate, missing model, retired Fast plan and mix label", () => {
+    const wrongPrice = validCatalog();
+    wrongPrice.plans[1]!.priceUsd = 8;
+    assert.match(planCatalogErrors(wrongPrice).join("\n"), /plan starter: priceUsd is 8, expected 7/);
+
+    const wrongTokens = validCatalog();
+    wrongTokens.plans[2]!.models.find((m) => m.model === "tencent/hy4-flash")!.realTokensPerWeek = 400_000_000;
+    assert.match(planCatalogErrors(wrongTokens).join("\n"), /plan plus: tencent\/hy4-flash is 400000000 real tokens\/week, expected 450000000/);
+
+    const missingKimi = validCatalog();
+    missingKimi.plans[3]!.models = missingKimi.plans[3]!.models.filter((m) => m.model !== "moonshotai/kimi-k3.1-pro");
+    assert.match(planCatalogErrors(missingKimi).join("\n"), /plan max: missing model moonshotai\/kimi-k3.1-pro/);
+
+    const wrongRate = validCatalog();
+    wrongRate.plans[1]!.budget.rates.glm = 3;
+    assert.match(planCatalogErrors(wrongRate).join("\n"), /plan starter: rate glm is 3, expected 3\.33/);
+
+    const fast20 = validCatalog() as any;
+    fast20.fastPlans.unshift({ id: "fast20", name: "Fast $20", budget: { realUnits: 40_000_000, rates: { deepseek: 1 } }, models: [{ model: DEEPSEEK, realTokensPerWeek: 40_000_000 }] });
+    assert.match(planCatalogErrors(fast20).join("\n"), /fastPlans is fast20,fast60,fast129,fast500/);
+
+    const oldLabel = validCatalog();
+    oldLabel.mix.label = "(95.5% caching applied)";
+    assert.match(planCatalogErrors(oldLabel).join("\n"), /mix\.label/);
+  });
+});
+
+describe("probeFreshnessErrors: uptime probes fresh for every target", () => {
+  it("accepts a probe in the current hour for every target", () => {
+    assert.deepEqual(probeFreshnessErrors(validProbes(NOW), NOW), []);
+  });
+
+  it("accepts a probe from the previous hour at the hour boundary", () => {
+    const probes = validProbes(NOW);
+    for (const id of REQUIRED_PROBE_TARGETS) probes.days[0]!.hours[id] = [{ hour: Math.floor((NOW % DAY_MS) / HOUR_MS) - 1, probes: 1, ok: 1 }];
+    assert.deepEqual(probeFreshnessErrors(probes, NOW), []);
+  });
+
+  it("rejects stale probes, a probe slot with no ok answer, and a missing target", () => {
+    const stale = validProbes(NOW);
+    for (const id of REQUIRED_PROBE_TARGETS) stale.days[0]!.hours[id] = [{ hour: Math.floor((NOW % DAY_MS) / HOUR_MS) - 2, probes: 1, ok: 1 }];
+    assert.match(probeFreshnessErrors(stale, NOW).join("\n"), /latest probe is 2h old \(max 1h\)/);
+
+    const failing = validProbes(NOW);
+    failing.days[0]!.hours.kimi = [{ hour: Math.floor((NOW % DAY_MS) / HOUR_MS), probes: 3, ok: 0 }];
+    assert.match(probeFreshnessErrors(failing, NOW).join("\n"), /target kimi: latest probe slot has 0 ok of 3/);
+
+    const missing = validProbes(NOW);
+    missing.targets = missing.targets.filter((t) => t.id !== "hy4");
+    assert.match(probeFreshnessErrors(missing, NOW).join("\n"), /target hy4: no probes recorded/);
+  });
+});
+
+describe("runSmoke: full suite against a fake dl.new", () => {
+  it("passes every check on prod (read-only: no checkout call) and never echoes credentials", async () => {
+    const { calls, fetchImpl, cfg } = fakeSite();
+    const result = await runSmoke(cfg, { fetchImpl, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    assert.equal(result.checks.length, 10);
+    assert.deepEqual(result.skipped.map((s) => s.name), ["checkout-test-mode"]);
+    assert.equal(calls.some((c) => c.url.startsWith("/web/checkout/plan")), false, "no Checkout Session on prod");
+    assert.equal(calls.some((c) => c.url === "/v1/admin/config" && c.headers.authorization === "Bearer admin-jwt-123"), true);
+    for (const secret of ["sk_secret_key_123", "sk_fast_secret_456", "refresh-token-123", "status-key-123", "admin-jwt-123"]) {
+      assert.equal(JSON.stringify(result).includes(secret), false, secret);
+    }
+  });
+
+  it("fails a model that is down, falls back, or when the Fast key is not on a Fast plan", async () => {
+    const downSite = fakeSite({ failModel: "tencent/hy4-flash" });
+    const down = await runSmoke(downSite.cfg, { fetchImpl: downSite.fetchImpl, now: NOW });
+    assert.equal(down.ok, false);
+    assert.match(down.checks.find((c) => c.name === "models:hy4")!.detail, /503/);
+
+    const site = fakeSite({ fallbackModel: "z-ai/glm-5.3-flash" });
+    const fellBack = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(fellBack.ok, false);
+    assert.match(fellBack.checks.find((c) => c.name === "models:glm")!.detail, /fell back to deepseek/);
+
+    const notFast = fakeSite({ fastPlan: "plus" });
+    const wrongPlan = await runSmoke(notFast.cfg, { fetchImpl: notFast.fetchImpl, now: NOW });
+    assert.equal(wrongPlan.ok, false);
+    assert.match(wrongPlan.checks.find((c) => c.name === "models:fast")!.detail, /expected a Fast plan/);
+  });
+
+  it("fails admin config when the refresh token is rejected or the config does not read", async () => {
+    const site = fakeSite();
+    const bad = { ...site.cfg, adminRefreshToken: "wrong-token" };
+    const result = await runSmoke(bad, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, false);
+    assert.match(result.checks.find((c) => c.name === "admin-config")!.detail, /POST \/admin\/session 401/);
+
+    const direct = { ...site.cfg, adminRefreshToken: "", adminToken: "direct-admin-456" };
+    const directResult = await runSmoke(direct, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(directResult.checks.find((c) => c.name === "admin-config")!.ok, true);
+  });
+
+  it("fails site-health when /health is cached or the build is dev / not the expected sha", async () => {
+    const cachedFetch = async (input: any, init: any = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/health") return new Response(JSON.stringify({ ok: true, mode: "live", build: "abc123" }), { status: 200, headers: { "content-type": "application/json", "cache-control": "public, max-age=60" } });
+      return fakeSite().fetchImpl(input, init);
+    };
+    const result = await runSmoke(fakeSite().cfg, { fetchImpl: cachedFetch, now: NOW });
+    assert.match(result.checks.find((c) => c.name === "site-health")!.detail, /expected no-store/);
+
+    const devFetch = async (input: any, init: any = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/health") return new Response(JSON.stringify({ ok: true, mode: "live", build: "dev" }), { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+      return fakeSite().fetchImpl(input, init);
+    };
+    const dev = await runSmoke(fakeSite().cfg, { fetchImpl: devFetch, now: NOW });
+    assert.match(dev.checks.find((c) => c.name === "site-health")!.detail, /build is dev/);
+
+    const expected = await runSmoke({ ...fakeSite().cfg, expectBuild: "other-sha" }, { fetchImpl: fakeSite().fetchImpl, now: NOW });
+    assert.match(expected.checks.find((c) => c.name === "site-health")!.detail, /expected other-sha/);
+  });
+});
+
+describe("runSmoke: staging-only Checkout Session check", () => {
+  it("creates a test-mode Checkout Session only with --staging", async () => {
+    const { calls, fetchImpl, cfg } = fakeSite();
+    const result = await runSmoke({ ...cfg, staging: true }, { fetchImpl, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    const checkout = calls.find((c) => c.url === "/web/checkout/plan");
+    assert.ok(checkout, "checkout session was not requested");
+    assert.equal(checkout!.method, "POST");
+    assert.equal(checkout!.body.plan, "lite");
+    assert.equal(checkout!.headers.origin, "https://smoke.test");
+    assert.match(result.checks.find((c) => c.name === "checkout-test-mode")!.detail, /cs_test_abc123/);
+  });
+
+  it("fails the checkout check when Stripe answers with a live session", async () => {
+    const liveFetch = async (input: any, init: any = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/web/checkout/plan") return new Response(JSON.stringify({ url: "https://checkout.stripe.com/c/pay/x", sessionId: "cs_live_xyz" }), { status: 200, headers: { "content-type": "application/json" } });
+      return fakeSite().fetchImpl(input, init);
+    };
+    const result = await runSmoke({ ...fakeSite().cfg, staging: true }, { fetchImpl: liveFetch, now: NOW });
+    assert.equal(result.ok, false);
+    assert.match(result.checks.find((c) => c.name === "checkout-test-mode")!.detail, /not test mode/);
+  });
+});
+
+describe("readConfig and CLI args", () => {
+  it("reads credentials from *_FILE paths and keeps defaults", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dl-smoke-test-"));
+    try {
+      const keyFile = join(dir, "key");
+      writeFileSync(keyFile, "file-key-value\n");
+      const cfg = readConfig({ SMOKE_API_KEY_FILE: keyFile }, parseArgs([]));
+      assert.equal(cfg.apiKey, "file-key-value");
+      assert.equal(cfg.apiBase, "https://api.dl.new");
+      assert.equal(cfg.siteUrl, "https://dl.new");
+      assert.equal(cfg.staging, false);
+      assert.equal(cfg.probeMaxAgeHours, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses --staging, --json, --api-base, --site-url and rejects unknown flags", () => {
+    assert.deepEqual(parseArgs(["--staging", "--json", "--api-base=https://api-staging.dl.new", "--site-url=https://staging.dl.new"]), {
+      staging: true,
+      json: true,
+      help: false,
+      apiBase: "https://api-staging.dl.new",
+      siteUrl: "https://staging.dl.new",
+    });
+    assert.throws(() => parseArgs(["--nope"]), /unknown argument/);
+  });
+});
