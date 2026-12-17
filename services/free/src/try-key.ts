@@ -51,6 +51,8 @@ export interface TryKeySettingsConfig {
   tryKeyPerDevice: number;
   /** Networks refused the free try, on top of the built-in datacenter check (CIDR or address, comma-separated). */
   tryKeyBlockedIps: readonly string[];
+  /** Device ids or device names of our own test checks (lower-case), counted apart from real users on /admin/try-keys (ENG-723). */
+  tryKeyInternalDevices: readonly string[];
 }
 
 export const TRY_KEY_DEFAULTS: TryKeySettingsConfig = {
@@ -61,7 +63,13 @@ export const TRY_KEY_DEFAULTS: TryKeySettingsConfig = {
   tryKeyPerIp: 5,
   tryKeyPerDevice: 2,
   tryKeyBlockedIps: [] as string[],
+  tryKeyInternalDevices: [] as string[],
 };
+
+/** One entry of `tryKeyInternalDevices`: a device id or device name, 1-64 characters of letters, digits, '.', '_' or '-'. */
+export function isInternalDeviceEntry(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value.trim());
+}
 
 /** How long a request's counted-token hold lives before it stops counting (as AccountObject's reservations). */
 export const TRY_RESERVATION_TTL_MS = 30 * 60_000;
@@ -76,6 +84,7 @@ export function trySettingsOf(config: TryKeySettingsConfig): TryKeySettingsConfi
     tryKeyPerIp: config.tryKeyPerIp,
     tryKeyPerDevice: config.tryKeyPerDevice,
     tryKeyBlockedIps: [...config.tryKeyBlockedIps],
+    tryKeyInternalDevices: [...config.tryKeyInternalDevices],
   };
 }
 
@@ -413,10 +422,13 @@ export interface TryIssueInput {
   cachedTokenWeight: number;
 }
 
+/** Why an issue was refused, for the `try_refused` funnel event (ENG-723). */
+export type TryRefusalReason = "datacenter" | "blocked" | "ip" | "device" | "daily_cap";
+
 export type TryIssueResult =
   | { ok: true; expiresAt: number }
-  | { ok: false; code: "try_daily_cap"; resetsAt: number }
-  | { ok: false; code: "try_source_limit" };
+  | { ok: false; code: "try_daily_cap"; resetsAt: number; reason: "daily_cap" }
+  | { ok: false; code: "try_source_limit"; reason: "ip" | "device" };
 
 /** The provider cost of the UTC day so far: settled, plus what requests in flight may still spend. */
 export function tryDaySpend(sql: TryKeySql, now: number): number {
@@ -426,21 +438,36 @@ export function tryDaySpend(sql: TryKeySql, now: number): number {
   return settled + pending;
 }
 
+/** One `try_refused` funnel event: an issue attempt the service turned away, by reason (never an IP or device id). */
+export function recordTryRefusal(sql: TryKeySql, input: { id: string; at: number; reason: TryRefusalReason; tool: string }): void {
+  recordFunnelEvent(sql, { id: `try_refuse:${input.id}`, at: input.at, event: "try_refused", props: { reason: input.reason, tool: input.tool } as FunnelProps });
+}
+
 /**
  * Issues one key, or says why not: the day's $20 provider-cost cap (with when it resets, the
  * next UTC midnight), or the per-network / per-device rolling-24h limits. Caller checks the
- * flag first and the datacenter check before this.
+ * flag first and the datacenter check before this. Every refusal also writes a `try_refused`
+ * funnel event with its reason.
  */
 export function tryIssueKey(sql: TryKeySql, input: TryIssueInput): TryIssueResult {
   const now = input.now;
   sql.exec("DELETE FROM try_reservations WHERE expires_at <= ?", now);
   const { settings } = input;
   const day = dayStart(now);
-  if (settings.tryKeyDailyUsd <= 0 || tryDaySpend(sql, now) >= settings.tryKeyDailyUsd) return { ok: false, code: "try_daily_cap", resetsAt: day + DAY_MS };
+  if (settings.tryKeyDailyUsd <= 0 || tryDaySpend(sql, now) >= settings.tryKeyDailyUsd) {
+    recordTryRefusal(sql, { id: input.id, at: now, reason: "daily_cap", tool: input.tool });
+    return { ok: false, code: "try_daily_cap", resetsAt: day + DAY_MS, reason: "daily_cap" };
+  }
   const since = now - DAY_MS;
   const fromIp = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM try_keys WHERE ip_net = ? AND created_at > ?", input.ipNet, since).toArray()[0]?.n ?? 0;
   const fromDevice = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM try_keys WHERE device_id = ? AND created_at > ?", input.deviceId, since).toArray()[0]?.n ?? 0;
-  if (fromIp >= settings.tryKeyPerIp || fromDevice >= settings.tryKeyPerDevice) return { ok: false, code: "try_source_limit" };
+  const ipOver = fromIp >= settings.tryKeyPerIp;
+  const deviceOver = fromDevice >= settings.tryKeyPerDevice;
+  if (ipOver || deviceOver) {
+    const reason: TryRefusalReason = ipOver ? "ip" : "device";
+    recordTryRefusal(sql, { id: input.id, at: now, reason, tool: input.tool });
+    return { ok: false, code: "try_source_limit", reason };
+  }
   const expiresAt = now + Math.max(1, settings.tryKeyHours) * 3_600_000;
   sql.exec(
     `INSERT INTO try_keys (id, key_hash, hint, device_id, device_name, tool, ip_net, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -678,6 +705,34 @@ export function markTryCarried(sql: TryKeySql, id: string, now: number): void {
 
 // ─── Admin report ────────────────────────────────────────────────────────────
 
+export interface TryKeyRefusals {
+  datacenter: number;
+  blocked: number;
+  ip: number;
+  device: number;
+  daily_cap: number;
+}
+
+/** Counts of one try-key funnel step inside [since, until), for real users and for internal test devices apart. */
+export interface TryKeyFunnelCounts {
+  issued: number;
+  distinctDevices: number;
+  firstRequest: number;
+  hitCap: number;
+  expired: number;
+  claimed: number;
+}
+
+/** GET /admin/try-keys?since=&until=: the try-key funnel for a window (ENG-723). */
+export interface TryKeyWindow extends TryKeyFunnelCounts {
+  since: number;
+  until: number;
+  /** The same counts for keys issued on `tryKeyInternalDevices` (our own test checks), left out of the totals above. */
+  internal: TryKeyFunnelCounts;
+  /** Issue attempts refused inside the window, by reason (try_refused funnel events). */
+  refused: TryKeyRefusals;
+}
+
 export interface TryKeyReport {
   day: string;
   daySpendUsd: number;
@@ -685,10 +740,53 @@ export interface TryKeyReport {
   issuedToday: number;
   liveKeys: number;
   keys: { id: string; hint: string; state: TryKeyState; tool: string; createdAt: string; expiresAt: string; requests: number; counted: number; realUsed: number; usd: number; claimedBy: string | null }[];
+  /** Every account a try key was claimed onto, as `acct_…` (for the paying join; ENG-723). */
+  claimedAccounts: string[];
+  window?: TryKeyWindow;
 }
 
-/** GET /admin/try-keys: the day's provider cost against the $20 cap, live key count and recent keys. */
-export function tryKeyReport(sql: TryKeySql, input: { settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number; limit?: number }): TryKeyReport {
+/** Matches try_keys rows issued on one of the owner's internal test devices (device id or name, case-insensitive). */
+function internalDeviceWhere(devices: readonly string[]): { sql: string; params: string[] } | undefined {
+  const entries = [...new Set(devices.map((device) => device.trim().toLowerCase()).filter(Boolean))];
+  if (entries.length === 0) return undefined;
+  const json = JSON.stringify(entries);
+  // json_each: the DO SQLite refuses an IN (...) list past 100 bound variables.
+  return { sql: "(LOWER(device_id) IN (SELECT value FROM json_each(?)) OR LOWER(COALESCE(device_name, '')) IN (SELECT value FROM json_each(?)))", params: [json, json] };
+}
+
+/** The try-key funnel the report carries for a window: SQL counts, internal test devices split out. */
+export function tryKeyWindow(sql: TryKeySql, input: { since: number; until: number; internalDevices: readonly string[] }): TryKeyWindow {
+  const { since, until } = input;
+  const internal = internalDeviceWhere(input.internalDevices);
+  const count = (column: "created_at" | "first_request_at" | "cap_hit_at" | "expired_at" | "claimed_at", internalOnly: boolean, distinct = false): number => {
+    if (internalOnly && !internal) return 0;
+    const params: unknown[] = [since, until];
+    let where = `${column} >= ? AND ${column} < ?`;
+    if (column !== "created_at") where += ` AND ${column} IS NOT NULL`;
+    if (internal) {
+      where += internalOnly ? ` AND ${internal.sql}` : ` AND NOT ${internal.sql}`;
+      params.push(...internal.params);
+    }
+    const select = distinct ? "COUNT(DISTINCT device_id)" : "COUNT(*)";
+    return sql.exec<{ n: number }>(`SELECT ${select} AS n FROM try_keys WHERE ${where}`, ...params).toArray()[0]?.n ?? 0;
+  };
+  const funnel = (internalOnly: boolean): TryKeyFunnelCounts => ({
+    issued: count("created_at", internalOnly),
+    distinctDevices: count("created_at", internalOnly, true),
+    firstRequest: count("first_request_at", internalOnly),
+    hitCap: count("cap_hit_at", internalOnly),
+    expired: count("expired_at", internalOnly),
+    claimed: count("claimed_at", internalOnly),
+  });
+  const refused: TryKeyRefusals = { datacenter: 0, blocked: 0, ip: 0, device: 0, daily_cap: 0 };
+  for (const row of sql.exec<{ reason: string | null; n: number }>("SELECT json_extract(props, '$.reason') AS reason, COUNT(*) AS n FROM funnel_events WHERE event = 'try_refused' AND at >= ? AND at < ? GROUP BY reason", since, until).toArray()) {
+    if (row.reason !== null && row.reason in refused) refused[row.reason as keyof TryKeyRefusals] = row.n;
+  }
+  return { since, until, ...funnel(false), internal: funnel(true), refused };
+}
+
+/** GET /admin/try-keys: the day's provider cost against the $20 cap, live key count and recent keys; with since/until, the window's funnel. */
+export function tryKeyReport(sql: TryKeySql, input: { settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number; limit?: number; since?: number; until?: number }): TryKeyReport {
   const { settings, now } = input;
   const day = dayStart(now);
   sql.exec("DELETE FROM try_reservations WHERE expires_at <= ?", now);
@@ -700,6 +798,14 @@ export function tryKeyReport(sql: TryKeySql, input: { settings: TryKeySettingsCo
     settings.tryKeyRealTokens,
   ).toArray()[0]?.n ?? 0;
   const issuedToday = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM try_keys WHERE created_at >= ?", day).toArray()[0]?.n ?? 0;
+  const claimedAccounts = sql
+    .exec<{ claimed_by: number }>("SELECT DISTINCT claimed_by FROM try_keys WHERE claimed_by IS NOT NULL ORDER BY claimed_by")
+    .toArray()
+    .map((row) => `acct_${row.claimed_by.toString(36)}`);
+  const window =
+    input.since !== undefined && input.until !== undefined
+      ? tryKeyWindow(sql, { since: input.since, until: input.until, internalDevices: settings.tryKeyInternalDevices })
+      : undefined;
   return {
     day: new Date(day).toISOString().slice(0, 10),
     daySpendUsd: tryDaySpend(sql, now),
@@ -719,6 +825,8 @@ export function tryKeyReport(sql: TryKeySql, input: { settings: TryKeySettingsCo
       usd: row.usd,
       claimedBy: row.claimed_by === null ? null : `acct_${row.claimed_by.toString(36)}`,
     })),
+    claimedAccounts,
+    ...(window ? { window } : {}),
   };
 }
 

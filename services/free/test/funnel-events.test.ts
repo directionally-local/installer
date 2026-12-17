@@ -227,6 +227,7 @@ describe("funnel-events: the rows", () => {
       try_hit_cap: null,
       try_expired: null,
       try_claimed: null,
+      try_refused: null, // ENG-723: one row per refused issue attempt, props.reason says why
     });
   });
 });

@@ -260,6 +260,7 @@ describe("runtime settings (units)", () => {
       tryKeyPerIp: 5,
       tryKeyPerDevice: 2,
       tryKeyBlockedIps: [],
+      tryKeyInternalDevices: [],
       promoCouponId: "dlnew-bf-2026",
       promoStartsAt: Date.UTC(2026, 10, 27),
       promoEndsAt: Date.UTC(2026, 11, 13, 7, 59, 59),
