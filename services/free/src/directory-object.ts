@@ -1534,6 +1534,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["paid_checkouts", "promo_eligible", "TEXT"],
   // The link campaign a dl.new plan Checkout came from (web-signup.ts Campaign JSON), for its first payment.
   ["paid_checkouts", "campaign", "TEXT"],
+  // ENG-745: the seat quantity bought on one subscription (1 for a single membership).
+  ["paid_checkouts", "seats", "INTEGER NOT NULL DEFAULT 1"],
   // Error events per person per day (the metrics' errorEvents), so they outlive the raw events.
   ["daily_activity", "error_events", "INTEGER NOT NULL DEFAULT 0"],
   // ENG-706 follow-up: when a claimed try key's usage was moved into the account's week
@@ -5003,7 +5005,7 @@ export class DirectoryObject extends DurableObject {
     });
   }
 
-  async recordPaidCheckout(input: { sessionId: string; plan: PlanId; customerId: string | null; subscriptionId: string | null; email: string | null; amountCents: number; paidAt: number; termsAcceptedAt?: number | null; promo?: CheckoutPromo | null; trial?: boolean; promoEligible?: string | null; campaign?: string | null }): Promise<PaidCheckoutRow> {
+  async recordPaidCheckout(input: { sessionId: string; plan: PlanId; customerId: string | null; subscriptionId: string | null; email: string | null; amountCents: number; paidAt: number; termsAcceptedAt?: number | null; promo?: CheckoutPromo | null; trial?: boolean; promoEligible?: string | null; campaign?: string | null; seats?: number }): Promise<PaidCheckoutRow> {
     return recordPaidCheckout(this.ctx.storage.sql, input);
   }
 

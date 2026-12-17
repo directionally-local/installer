@@ -14,7 +14,7 @@ import { account, directory, mapLimited, readJson, type Ctx } from "./app.js";
 import type { FreeConfig } from "./config.js";
 import { apiError, json } from "./errors.js";
 import { DEEPSEEK_MODEL } from "./models.js";
-import { isPlan, planLimits } from "./plans.js";
+import { isPlan, planLimits, withSeats } from "./plans.js";
 import { PLAN_METER_MODELS } from "./plan-route.js";
 import { isTeamTier, teamMrrUsd, type TeamRow } from "./team-plans.js";
 import { createAndSendTeamInvite, teamHasEmail } from "./team-invites.js";
@@ -44,7 +44,7 @@ async function memberView(c: Ctx, config: FreeConfig, member: { account: number;
   const state = await obj.planState(now, PLAN_METER_MODELS, config);
   const meters = await obj.meters(now);
   // A seat that has ended (state.tier "none") is still listed: the admin needs to see it.
-  const limits = state.tier === "none" ? [] : planLimits(state.tier, config, state.extra);
+  const limits = state.tier === "none" ? [] : planLimits(state.tier, withSeats(config, state.seats), state.extra);
   const models = limits.map((limit) => {
     const row = meters.models.find((meter) => meter.model === limit.model);
     const realTokensUsed = (row?.prompt ?? 0) + (row?.output ?? 0);

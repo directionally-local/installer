@@ -10,7 +10,7 @@ import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6
 import type { MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -112,7 +112,9 @@ export function planUsageView(input: {
   deepseekTest?: DeepseekTestEffective;
   now: number;
 }) {
-  const { state, meters, config, now } = input;
+  const { state, meters, now } = input;
+  // ENG-745: a multi-seat subscription's allowances scale with its seat count.
+  const config = withSeats(input.config, state.seats);
   const plan: PlanTier = state.tier;
   const limits = plan === "none" ? [] : planLimits(plan, config, state.extra);
   const rowOf = (model: string) => meters.models.find((row) => row.model === model);
@@ -263,8 +265,10 @@ export function planExtraView(extra: PlanExtra | undefined) {
  * model of the plan, the bar's data. `state` is "warning" from 80%, "used_up" at the limit.
  */
 export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot; config: Config; deepseekTest?: DeepseekTestEffective; now: number }) {
-  const { state, meters, config, now } = input;
+  const { state, meters, now } = input;
   if (state.tier === "none") return null;
+  // ENG-745: seats multiply the plan's limits (bar data and copy).
+  const config = withSeats(input.config, state.seats);
   const resetsAt = new Date(weekEnd(now)).toISOString();
   return planLimits(state.tier, config, state.extra).map((limit) => {
     const row = meters.models.find((entry) => entry.model === limit.model);

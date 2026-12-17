@@ -79,15 +79,28 @@ No auth. What the plan cards show.
 - `available: false` while STRIPE_SECRET_KEY or a plan's price id is missing: show the cards but
   disable the button.
 
-### POST /web/checkout/plan {plan, campaign?}
+### POST /web/checkout/plan {plan, quantity?, campaign?}
 
-No auth needed. Starts Stripe Checkout for a plan. → `200 {"url": "https://checkout.stripe.com/...", "sessionId": "cs_...", "trial": false}`; the page sets `location = url`.
+No auth needed. Starts Stripe Checkout for a plan. → `200 {"url": "https://checkout.stripe.com/...", "sessionId": "cs_...", "trial": false, "seats": 1}`; the page sets `location = url`.
 Optionally `Authorization: Bearer <web token>` when the person is signed in: an account that had
 a card trial gets no trial on this Checkout (`trial: false`). A missing or stale token is no
 error (treated as signed out).
 
-- Subscription mode, the plan's Stripe Price (STRIPE_PRICE_STARTER / _PLUS / _MAX), quantity 1,
-  promotion codes off, Radar on (Stripe default), Stripe Tax as dl Pro has it.
+- Subscription mode, the plan's Stripe Price (STRIPE_PRICE_STARTER / _PLUS / _MAX), promotion
+  codes off, Radar on (Stripe default), Stripe Tax as dl Pro has it.
+- **Seats (ENG-745)**: `quantity` (a whole number 1..10000, default 1) is the subscription's seat
+  count on one subscription; Starter, Plus and Max only (400 `seats_not_available` at quantity
+  above 1 on Lite or the Fast line; 400 `invalid_quantity` for anything else). The Checkout line
+  item carries `line_items[0][quantity]=N` and the session and subscription metadata carry
+  `seats=N` when above 1. A Max seat Checkout (any request that sends `quantity`, even 1) never
+  gets the launch-offer coupon; Starter and Plus seats keep it at any N (Stripe discounts the
+  whole first invoice). No card trial when `quantity` is above 1.
+- **Signed-in account on the SAME plan**: when `Authorization: Bearer <web token>` names an
+  account active on that plan (not trialing), no Checkout is made; the existing subscription's
+  quantity goes up by `quantity` seats, prorated (`always_invoice`), and the answer is
+  `200 {"updated": true, "plan": "plus", "seats": 3, "seatsLabel": "3 × Plus", "amountDueUsd": ...,
+  "url": null, "sessionId": null, "trial": false}`. 402 `payment_failed` on a declined card.
+  A different plan still goes to Checkout and is refused at the claim as before.
 - **Launch offer**: inside the `promo` window the session gets `discounts[0][coupon]=<promoCouponId>`
   (a Stripe coupon, duration "once": the first invoice only, renewals at full price) and
   `metadata[promo]`; `allow_promotion_codes` is left out then (Stripe takes one or the other),
@@ -111,8 +124,9 @@ error (treated as signed out).
   withdrawal right, which refund eligibility honours); the owner turns it back on with
   `POST /admin/config {"checkoutTermsConsent": true}` once the URL is set. The time of the
   consent is kept on the paid checkout (`termsAcceptedAt` in the admin list).
-- Errors: 400 `invalid_plan`; 503 `billing_unavailable`; 502 `billing_error`; 429 `rate_limited`
-  (20 an hour per network).
+- Errors: 400 `invalid_plan`; 400 `invalid_quantity`; 400 `seats_not_available`; 402
+  `payment_failed` (same-plan seat bump, card declined); 503 `billing_unavailable`; 502
+  `billing_error`; 429 `rate_limited` (20 an hour per network).
 
 ### GET /web/checkout/:sessionId
 
@@ -120,7 +134,7 @@ No auth: the Checkout Session id is the secret (it is in the success URL and the
 What dl.new/account shows before the account step.
 
 ```json
-{"sessionId": "cs_...", "status": "paid", "plan": "starter", "emailHint": "a•••@gmail.com",
+{"sessionId": "cs_...", "status": "paid", "plan": "starter", "seats": 1, "emailHint": "a•••@gmail.com",
  "claimable": true, "claimBy": "2026-12-08T10:00:00.000Z"}
 ```
 
@@ -163,7 +177,7 @@ should say so). Errors common to all of them:
 | 409 | `checkout_claimed` | `sessionId` already linked to another account |
 | 410 | `checkout_expired` | unclaimed for more than 7 days; its subscription is cancelled then (no refund: the owner's call, alerted with the admin refund command) |
 | 402 | `checkout_unpaid` | Checkout not paid |
-| 409 | `already_subscribed` | the account already has an active plan; the new checkout stays unclaimed, its subscription is cancelled and its first payment refunded at once (the owner is alerted) |
+| 409 | `already_subscribed` | the account already has an active plan on a different tier; the new checkout stays unclaimed, its subscription is cancelled and its first payment refunded at once (the owner is alerted). A Checkout on the SAME plan merges instead: the existing subscription takes the bought seats (`seats` added, prorated), the second subscription is cancelled and its payment refunded, and `claimed` answers `{"plan", "sessionId", "seats", "merged": true}` |
 | 403 | `blocked` | the account is blocked |
 
 ### Email (6-digit code)
@@ -276,6 +290,7 @@ Ends this web session at once (the token stops working).
   "identities": [{"kind": "github", "login": "ana"}, {"kind": "email", "email": "ana@example.com"}, {"kind": "google", "email": "ana@gmail.com"}],
   "plan": {
     "id": "starter", "name": "dl.new Starter", "priceUsd": 7,
+    "seats": 1, "seatsLabel": "1 × Starter", "totalPriceUsd": 7,
     "status": "active",
     "periodEnd": "2026-12-31T10:00:00.000Z", "cancelAtPeriodEnd": false,
     "paymentFailed": false
@@ -293,6 +308,11 @@ Ends this web session at once (the token stops working).
 
 - `plan` is null without a subscription. `status`: `"active"`, `"past_due"` (a renewal failed;
   Stripe retries per its dunning settings and the plan keeps working meanwhile), `"canceled"`.
+- `plan.seats` is the subscription's seat quantity (Stripe item quantity, at least 1); `plan.seatsLabel`
+  is `"N × <plan>"` ("2 × Plus"); `plan.totalPriceUsd` is `priceUsd × seats`. Every allowance in
+  `limits[]` (real and counted), the shared budget, each model's cap and the Kimi allowance are
+  multiplied by `seats`, and `description` shows the multiplied numbers. The same `seats` and
+  `seatsLabel` are in `GET /web/me`. `GET /web/billing` is an alias of `GET /web/account`.
 - `legacy`: for accounts from before the paid launch: `{"plan": "free" | "pro"}` (dl Pro's
   subscribers). Part B decides what they get after 8 Dec.
 - `limits`: one entry per model of the plan, the bar data (part B's `planLimitsView`), or null
@@ -350,7 +370,16 @@ may use is the account's plan **[B]**. A bad or revoked key is 401 `invalid_key`
 ## 5. Billing
 
 - **POST /web/billing/portal** (web token) → `{"url"}`: Stripe's Customer Portal, returning to
-  `https://dl.new/billing`. 404 `no_billing_account`.
+  `https://dl.new/billing`. 404 `no_billing_account`. Cancelling there cancels the single
+  subscription (all its seats).
+- **POST /web/billing/seats {seats: <new total>} | {delta: <+n|-n>}** (web token, ENG-745) →
+  `200 {"status": "updated", "plan": "plus", "seats": 3, "seatsLabel": "3 × Plus", "amountDueUsd": 0}`.
+  Sets the subscription's Stripe item quantity, prorated (`proration_behavior=always_invoice`:
+  added seats are invoiced now at the remainder of the period, removed seats credit the unused
+  days; `payment_behavior=error_if_incomplete`). Starter, Plus and Max only; at least 1 seat and
+  at most 10000; the same count answers `status: "unchanged"` with no Stripe call. Errors: 404
+  `no_subscription`; 400 `seats_not_available`; 400 `invalid_request` (neither or both of
+  `seats`/`delta`); 400 `invalid_quantity`; 402 `payment_failed`; 502 `billing_error`.
 - **POST /web/billing/upgrade {plan}** (web token) → `200 {"plan": "plus", "status": "upgraded", "amountDueUsd": 13.0}`.
   Moves the subscription to the higher plan now, prorated, invoiced at once
   (`proration_behavior=always_invoice`, `payment_behavior=error_if_incomplete`). The page reloads

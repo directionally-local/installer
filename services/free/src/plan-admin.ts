@@ -14,7 +14,7 @@ import { account, directory, modelAvailable, type Ctx, type Runtime } from "./ap
 import type { FreeConfig } from "./config.js";
 import { apiError, json } from "./errors.js";
 import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, planLimits } from "./plans.js";
+import { countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, planLimits, withSeats } from "./plans.js";
 import { PLAN_METER_MODELS, planRoute, tokenMeter } from "./plan-route.js";
 
 export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConfig, gate: Runtime, now: number): Promise<Response> {
@@ -26,18 +26,20 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
   const until = config.planStackedUntil[String(githubId)];
   const stacked = until !== undefined && now < until;
   const state = await accountObject.planState(now, PLAN_METER_MODELS, config);
+  // ENG-745: seats scale the plan's allowances, budget and caps.
+  const planConfig = withSeats(config, state.seats);
   const meters = await accountObject.meters(now);
   const counted = state.counted;
   const plan = state.tier === "none" ? null : state.tier;
   const budgetOn = plan !== null && config.planBudgetOn !== false && !isFastPlan(plan) && !stacked;
-  const budget = plan === null || isFastPlan(plan) ? null : planBudget(plan, config, state.extra);
-  const budgetUsed = plan === null ? 0 : planBudgetUsed(plan, counted, config, state.budgetDrawnUnits ?? undefined);
+  const budget = plan === null || isFastPlan(plan) ? null : planBudget(plan, planConfig, state.extra);
+  const budgetUsed = plan === null ? 0 : planBudgetUsed(plan, counted, planConfig, state.budgetDrawnUnits ?? undefined);
   const deepseek = modelById(DEEPSEEK_MODEL)!;
   const routed = plan === null || stacked
     ? null
-    : await planRoute({ plan, state, requested: deepseek, agent: undefined, config, deepseekAvailable: modelAvailable(deepseek, config, gate), gate, grantBonus: (projection) => directory(c).gpt6BonusGrant(githubId, projection), now });
-  const limit = plan === null ? undefined : planLimits(plan, config, state.extra).find((entry) => entry.model === DEEPSEEK_MODEL);
-  const ceiling = plan === null ? undefined : planCostCeiling(plan, config);
+    : await planRoute({ plan, state, requested: deepseek, agent: undefined, config: planConfig, deepseekAvailable: modelAvailable(deepseek, config, gate), gate, grantBonus: (projection) => directory(c).gpt6BonusGrant(githubId, projection), now });
+  const limit = plan === null ? undefined : planLimits(plan, planConfig, state.extra).find((entry) => entry.model === DEEPSEEK_MODEL);
+  const ceiling = plan === null ? undefined : planCostCeiling(plan, planConfig);
   const guard = plan === null ? [] : await accountObject.costGuard(now);
   const mine = guard.find((row) => row.plan === plan);
   const reservation = limit === undefined
@@ -51,14 +53,15 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
         meter: tokenMeter(
           { model: limit.model, name: limit.name, counted: counted[DEEPSEEK_MODEL] ?? 0, limit: limit.countedTokens, realLimit: limit.realTokens },
           config.cachedTokenWeight,
-          budgetOn ? planBudgetMeter(plan!, config, state.extra) : undefined,
-          planCostCeiling(plan!, config),
+          budgetOn ? planBudgetMeter(plan!, planConfig, state.extra) : undefined,
+          planCostCeiling(plan!, planConfig),
         ),
       };
   return json({
     githubId,
     login: person.login,
     plan,
+    seats: state.seats,
     stackedUntil: stacked ? new Date(until).toISOString() : null,
     budgetOn,
     // ENG-317: the plan's weekly real-token guard: its fixed cap, this week's real DeepSeek tokens
@@ -81,7 +84,7 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
       usedReal: budgetUsed / countedFactor(config.cachedTokenWeight),
       rates: budget.rates,
     },
-    models: plan === null ? [] : planLimits(plan, config, state.extra).map((entry) => {
+    models: plan === null ? [] : planLimits(plan, planConfig, state.extra).map((entry) => {
       const row = meters.models.find((meter) => meter.model === entry.model);
       const used = Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
       return {

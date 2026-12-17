@@ -50,7 +50,7 @@ import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
-import { countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, planLimits, planName, plansAfter, type PlanSettingsConfig } from "./plans.js";
+import { countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, MAX_SEATS, parseSeatQuantity, planHasSeats, planLimits, planName, plansAfter, withSeats, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription, createCheckout } from "./stripe.js";
@@ -64,7 +64,7 @@ import { DEEPSEEK_MODEL } from "./models.js";
 import { capacityFull, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
-import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, invoiceAmount, isTrialCheckout, promoEligible, subscriptionTrial, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
+import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import { inviteeFreeMonth, inviterSkip, referralVisit } from "./referral-months.js";
 import type { FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
@@ -186,9 +186,11 @@ const ROUTES: Record<string, PaidRoute> = {
   "/web/account/heard-from": { POST: heardFrom },
   "/web/settings": { GET: getSettings, PUT: putSettings },
   "/web/api-keys": { GET: listApiKeys, POST: createApiKey },
+  "/web/billing": { GET: webAccount },
   "/web/billing/portal": { POST: billingPortal },
   "/web/topup/checkout": { POST: topupPackCheckout },
   "/web/billing/upgrade": { POST: billingUpgrade },
+  "/web/billing/seats": { POST: billingSeats },
   "/web/billing/refund-request": { POST: refundRequest },
   "/web/usage": { GET: usage },
   "/web/usage/live": { GET: usageLive },
@@ -277,11 +279,16 @@ async function optionalAccount(c: Ctx): Promise<number | undefined> {
 }
 
 /**
- * POST /web/checkout/plan {plan, campaign?} → {url, sessionId, trial}: Stripe Checkout, no account
- * needed. With a web session (Authorization: Bearer), an account that had a card trial gets none.
- * `campaign`: dl.new's first-touch link campaign ({source, medium, campaign, ref}, web-signup.ts):
- * its tags go on the Checkout's metadata and it counts as `checkout_started`. Attribution only:
- * the price, coupon and trial are the same with or without it.
+ * POST /web/checkout/plan {plan, quantity?, campaign?} → {url, sessionId, trial, seats}: Stripe
+ * Checkout, no account needed. With a web session (Authorization: Bearer), an account that had a
+ * card trial gets none. ENG-745: `quantity` (1..MAX_SEATS, default 1) is the number of seats on
+ * one subscription; seats are sold on Starter, Plus and Max. A signed-in account that is active
+ * on the SAME plan (not trialing) doesn't get a second Checkout: the existing subscription's
+ * quantity goes up by `quantity` seats, prorated, and the answer is `{updated: true, seats, …}`
+ * with no `url`. A different plan still goes through Checkout and is refused at the claim as
+ * before. `campaign`: dl.new's first-touch link campaign ({source, medium, campaign, ref},
+ * web-signup.ts): its tags go on the Checkout's metadata and it counts as `checkout_started`.
+ * Attribution only: the price, coupon and trial are the same with or without it.
  */
 async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const retry = await limited(c, `paid:checkout:ip:${c.ipNet}`, PAID_LIMITS.checkoutIp);
@@ -291,6 +298,12 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   // fast20 is retired for new buyers (ENG-346): its existing subscribers keep their plan, but a
   // new Checkout for it is refused. The rest of the Fast line is sold.
   if (!isPlanOnSale(body.plan)) return apiError(400, "plan_retired", `${PLANS[body.plan].name} is no longer sold. Pick Ultra Fast $60, $129 or $500 at dl.new.`);
+  // ENG-745: seats: quantity N on one subscription (default 1). Only Starter, Plus and Max.
+  const quantity = body.quantity === undefined || body.quantity === null ? 1 : parseSeatQuantity(body.quantity);
+  if (quantity === undefined) return apiError(400, "invalid_quantity", `Send quantity as a whole number of seats from 1 to ${MAX_SEATS}.`);
+  if (quantity > 1 && !planHasSeats(body.plan)) return apiError(400, "seats_not_available", `${PLANS[body.plan].name} doesn't have seats. Seats are for Starter, Plus and Max.`);
+  // A seat Checkout (the /teams page sends `quantity` even at 1): Max seats never take the launch offer.
+  const seatCheckout = quantity > 1 || (body.quantity !== undefined && body.quantity !== null);
   const price = planPrice(c, body.plan);
   if (!billingOn(c) || !price) return billingUnavailable();
   const site = webOrigin(c);
@@ -315,15 +328,24 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   // already the low price the offer exists to beat.
   // ENG-695: a referral visit already gets a free month, so the launch offer doesn't stack on it.
   const referral = referralVisit(firstTouch ?? campaign);
-  let coupon = isFastPlan(plan) || isLitePlan(plan) || referral ? undefined : activePromoCoupon(config, c.now());
+  // ENG-745: Max seats never get the 50% launch offer (guard the seat Checkout to skip promo when
+  // plan=max); Starter and Plus keep it at any N (the whole first invoice). Fast and Lite never had it.
+  let coupon = isFastPlan(plan) || isLitePlan(plan) || referral || (plan === "max" && seatCheckout) ? undefined : activePromoCoupon(config, c.now());
+  // ENG-745: a signed-in account already active on this same plan: add the seats to its existing
+  // subscription, prorated, instead of a second Checkout (and claimCheckout's cancel+refund).
+  const signedIn = await optionalAccount(c);
+  if (signedIn !== undefined && planHasSeats(plan)) {
+    const added = await addSeatsToSamePlan(c, signedIn, plan, quantity);
+    if (added) return added;
+  }
   // A card trial (trials.ts) while its budget has room: $0 now, and the offer's coupon goes on the
   // Checkout too (shown there, kept for the first paid invoice) and is recorded as promo_eligible
-  // so trial end re-applies it if it's gone.
+  // so trial end re-applies it if it's gone. Seat purchases (quantity above 1) take no card trial:
+  // a team trial is a later PR (ENG-745).
   // One card trial per account: a signed-in account that had one isn't offered another (a signed-out
   // one can't be told apart until the claim, which then starts the plan at once: startCardTrialOnClaim).
-  const signedIn = await optionalAccount(c);
   const hadTrial = signedIn !== undefined && (await directory(c).hadOtherCardTrial(signedIn, ""));
-  const trialOn = !hadTrial && (await directory(c).trialBudgets(config, c.now())).card.available;
+  const trialOn = quantity === 1 && !hadTrial && (await directory(c).trialBudgets(config, c.now())).card.available;
   const trial = trialOn
     ? { days: config.cardTrialDays, ...(coupon ? { promoEligible: coupon, offerText: trialOfferText(PLANS[plan].priceUsd, config.promoPercentOff, config.cardTrialTokens, config.cardTrialDays) } : {}) }
     : undefined;
@@ -332,6 +354,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       secretKey: c.config.stripe.secretKey!,
       plan,
       price,
+      quantity,
       successUrl: `${site}/account?session_id={CHECKOUT_SESSION_ID}`,
       cancelUrl: `${site}/?plan=${plan}`,
       ...(hasAttribution ? { attribution } : {}),
@@ -379,13 +402,42 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       at: c.now(),
       event: "checkout_started",
       ...(signedIn !== undefined ? { account: signedIn } : {}),
-      props: { plan, ...(coupon ? { promo: coupon } : {}) },
+      props: { plan, ...(quantity > 1 ? { seats: quantity } : {}), ...(coupon ? { promo: coupon } : {}) },
     });
-    return json({ url: session.url, sessionId: session.id, trial: trial !== undefined });
+    return json({ url: session.url, sessionId: session.id, trial: trial !== undefined, seats: quantity });
   } catch (error) {
     if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't start the checkout. Try again in a minute.");
     throw error;
   }
+}
+
+/**
+ * ENG-745: a signed-in account buying seats on the plan it already has active (not trialing)
+ * bumps that subscription's quantity by `quantity`, prorated and invoiced now. Returns the
+ * answer, or undefined when the account isn't on this plan (a different plan, no plan, past due
+ * or trialing: the normal Checkout path decides what happens).
+ */
+async function addSeatsToSamePlan(c: Ctx, accountNumber: number, plan: PlanId, quantity: number): Promise<Response | undefined> {
+  const person = account(c, accountNumber);
+  const billing = await person.billing();
+  const current = await person.paidPlan(c.now());
+  if (current !== plan || !billing.subscriptionId || billing.proState !== "active" || billing.trialing) return undefined;
+  const newSeats = billing.seats + quantity;
+  if (newSeats > MAX_SEATS) return apiError(400, "invalid_quantity", `A subscription can carry at most ${MAX_SEATS} seats.`);
+  try {
+    const { amountDueUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
+    await person.setSeats(newSeats);
+    return json({ url: null, sessionId: null, trial: false, updated: true, plan, seats: newSeats, seatsLabel: seatsLabel(newSeats, plan), amountDueUsd });
+  } catch (error) {
+    if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
+    if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change your seats. Try again in a minute.");
+    throw error;
+  }
+}
+
+/** "2 × Plus": the seat count and the plan's short name, as /web/account and the pages show it. */
+function seatsLabel(seats: number, plan: PlanId): string {
+  return `${seats} × ${planName(plan)}`;
 }
 
 /** Counts a link campaign step (web-signup.ts); never fails the request or the webhook for it. */
@@ -447,6 +499,8 @@ interface VerifiedCheckout {
   termsAcceptedAt: number | null;
   /** The launch offer's discount on the first payment, or null. */
   promo: CheckoutPromo | null;
+  /** ENG-745: the seat quantity bought (the subscription's item quantity; 1 for a single membership). */
+  seats: number;
   /** A card trial (trials.ts): nothing paid yet; the coupon the first real charge gets, if any. */
   trial: { promoEligible: string | undefined } | null;
   /** ENG-607: the Checkout's first and last touch (metadata), or null when it carried none. */
@@ -506,6 +560,7 @@ async function verifyCheckout(c: Ctx, sessionId: unknown): Promise<VerifiedCheck
     claimedBy: row?.claimed_by ?? null,
     termsAcceptedAt: termsAccepted(session) ? paidAt : null,
     promo: checkoutPromo(session),
+    seats: subscription ? subscriptionQuantity(subscription) : (parseSeatQuantity(Number(session.metadata?.seats)) ?? 1),
     trial: trialCheckout ? { promoEligible: promoEligible(session) } : null,
     firstTouch: firstTouch ?? null,
     lastTouch: lastTouch ?? null,
@@ -529,6 +584,7 @@ async function checkoutStatus(c: Ctx, sessionId: string): Promise<Response> {
     status: claimed ? "claimed" : "paid",
     trial: verified.trial !== null,
     plan: verified.plan,
+    seats: verified.seats,
     emailHint: emailHint(verified.email),
     claimable: !claimed,
     claimBy: claimed ? null : new Date(verified.paidAt + CLAIM_DAYS * DAY_MS).toISOString(),
@@ -544,6 +600,10 @@ interface ClaimResult {
   plan: PlanId;
   sessionId: string;
   trial?: "started" | "repeat";
+  /** ENG-745: the seats added to an existing same-plan subscription by this claim. */
+  seats?: number;
+  /** ENG-745: true when the seats were merged onto the account's existing subscription. */
+  merged?: boolean;
 }
 
 /**
@@ -557,6 +617,22 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
   const billing = await person.billing();
   const hasOther = billing.subscriptionId !== null && billing.subscriptionId !== checkout.subscriptionId && (await person.plan(c.now())) === "pro";
   if (hasOther) {
+    // ENG-745: buying the SAME plan onto an account active on it adds the seats to its existing
+    // subscription (prorated) instead of the duplicate cancel+refund below. The second Checkout's
+    // subscription is cancelled and its payment refunded; the account keeps its plan and gains seats.
+    if (
+      billing.tier === checkout.plan &&
+      billing.subscriptionId !== null &&
+      billing.proState === "active" &&
+      !billing.trialing &&
+      planHasSeats(checkout.plan) &&
+      checkout.subscriptionId !== null &&
+      checkout.seats > 0 &&
+      billing.seats + checkout.seats <= MAX_SEATS
+    ) {
+      const merged = await mergeSamePlanSeats(c, accountNumber, billing, checkout);
+      if (merged) return merged;
+    }
     // A second plan on an account that has one: its subscription is cancelled now and its payment refunded.
     const done = checkout.subscriptionId
       ? await cancelOrphan(c, { subscriptionId: checkout.subscriptionId, sessionId: checkout.sessionId, reason: "duplicate", email: checkout.email, account: accountNumber, refundInvoice: checkout.amountCents > 0 ? (idOf(checkout.subscription?.latest_invoice) ?? null) : null })
@@ -568,7 +644,7 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
     return apiError(409, "already_subscribed", "This account already has a plan. Manage it at dl.new/billing; write to contact@directionallylocal.com about the second payment and we'll refund it.");
   }
   const dir = directory(c);
-  await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}) });
+  await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, seats: checkout.seats, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}) });
   const claimed = await dir.claimPaidCheckout(checkout.sessionId, accountNumber, c.now());
   if (claimed !== "claimed") return apiError(409, "checkout_claimed", "This payment is already linked to another dl.new account. Sign in with that one.");
   // ENG-607: the Checkout's touches, backfilling a first touch and moving the last one forward.
@@ -616,6 +692,7 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
       ...(checkout.customerId ? { customerId: checkout.customerId } : {}),
       eventAt: Math.floor(c.now() / 1000),
       tier: checkout.plan,
+      seats: checkout.seats,
       paymentFailed: false,
       ...(subscription ? { trial: subscriptionTrial(subscription) } : checkout.trial ? { trial: { trialing: true, trialEnd: null } } : {}),
     });
@@ -649,10 +726,45 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
   }
   // A trial's welcome went out with it (trial-web.ts); a plan's (once per payment): where the key is, the plan's limits, the bonus.
   if (checkout.trial !== null) return { plan: checkout.plan, sessionId: checkout.sessionId, ...(trialOutcome ? { trial: trialOutcome } : {}) };
-  const welcome = sendPlanWelcome(c, accountNumber, checkout.plan, checkout.sessionId, checkout.promo).catch((error) => console.error("paid: welcome failed", error instanceof Error ? error.message : "error"));
+  const welcome = sendPlanWelcome(c, accountNumber, checkout.plan, checkout.sessionId, checkout.promo, checkout.seats).catch((error) => console.error("paid: welcome failed", error instanceof Error ? error.message : "error"));
   if (c.background) c.background(welcome);
   else await welcome;
   return { plan: checkout.plan, sessionId: checkout.sessionId };
+}
+
+/**
+ * ENG-745: a signed-in account active on the same plan claimed a second Checkout. The existing
+ * subscription's quantity goes up by the bought seats (prorated, invoiced now); the second
+ * Checkout's subscription is cancelled and its payment refunded, and the checkout is recorded as
+ * claimed so its webhook sends no claim email. Undefined when Stripe refused (the caller then
+ * falls back to the duplicate cancel+refund and 409, as before), never throws.
+ */
+async function mergeSamePlanSeats(
+  c: Ctx,
+  accountNumber: number,
+  billing: BillingState,
+  checkout: VerifiedCheckout,
+): Promise<ClaimResult | undefined> {
+  const key = c.config.stripe.secretKey;
+  if (!key || billing.subscriptionId === null || checkout.subscriptionId === null) return undefined;
+  try {
+    // The second Checkout's subscription and payment go back first: the account never ends up on two.
+    const invoiceId = checkout.amountCents > 0 ? (idOf(checkout.subscription?.latest_invoice) ?? null) : null;
+    const done = await cancelOrphan(c, { subscriptionId: checkout.subscriptionId, sessionId: checkout.sessionId, reason: "duplicate", email: checkout.email, account: accountNumber, refundInvoice: invoiceId });
+    if (!done?.ended) return undefined;
+    const newSeats = billing.seats + checkout.seats;
+    await updateSubscriptionQuantity(c.fetch, key, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: `merge-seats-${checkout.sessionId}` });
+    const person = account(c, accountNumber);
+    await person.setSeats(newSeats);
+    const dir = directory(c);
+    await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, seats: checkout.seats, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}) });
+    await dir.claimPaidCheckout(checkout.sessionId, accountNumber, c.now());
+    return { plan: checkout.plan, sessionId: checkout.sessionId, seats: newSeats, merged: true };
+  } catch (error) {
+    console.error("paid: merging same-plan seats failed", error instanceof StripeError ? error.status : error instanceof Error ? error.name : "error");
+    await alert(c, [{ subject: "dl.new: same-plan seat merge failed at claim", text: `Account ${accountIdOf(accountNumber)} claimed ${checkout.plan} Checkout ${checkout.sessionId} while active on subscription ${billing.subscriptionId}; merging the seats failed. Check both subscriptions in Stripe.` }]);
+    return undefined;
+  }
 }
 
 /**
@@ -728,13 +840,13 @@ async function cancelOrphan(
  * caching applied)", and the GPT-6 launch bonus line when the account holds it (granted here,
  * right away, when it is on and there is room). Once per payment (the period is the session id).
  */
-async function sendPlanWelcome(c: Ctx, accountNumber: number, plan: PlanId, sessionId: string, promo: CheckoutPromo | null): Promise<void> {
+async function sendPlanWelcome(c: Ctx, accountNumber: number, plan: PlanId, sessionId: string, promo: CheckoutPromo | null, seats = 1): Promise<void> {
   const { config } = await runtime(c);
   // Lite is DeepSeek only (ENG-454): it gets no GPT-6 launch bonus and no welcome line offering one.
   const granted = isLitePlan(plan) ? false : await grantLaunchBonus(c, accountNumber);
   // The launch offer: the percent Stripe actually took off the first month (the setting's when Stripe gave no subtotal).
   const percentOff = promo ? promo.percentOff || config.promoPercentOff : null;
-  await userEmail(c, config, "welcome_paid", accountNumber, sessionId, { planWelcome: welcomeValues(plan, config, granted, percentOff) });
+  await userEmail(c, config, "welcome_paid", accountNumber, sessionId, { planWelcome: welcomeValues(plan, withSeats(config, seats), granted, percentOff) });
 }
 
 /** welcome_paid's {plan}, {promo}, {limits} and {bonus} (no refund line: refunds are the owner's call, never promised). */
@@ -1291,11 +1403,16 @@ async function signOut(c: Ctx): Promise<Response> {
 function planView(billing: BillingState, config: PlanSettingsConfig & { cachedTokenWeight: number }) {
   if (billing.tier === null || billing.subscriptionId === null || billing.proState === "none") return null;
   const plan = PLANS[billing.tier];
+  // ENG-745: the seat count, its "N × Plus" label, and the allowances scaled by the seats.
+  const seats = Math.max(1, billing.seats);
   return {
     id: plan.id,
     name: plan.name,
     priceUsd: plan.priceUsd,
-    description: planLine(plan.id, config),
+    seats,
+    seatsLabel: seatsLabel(seats, billing.tier),
+    totalPriceUsd: plan.priceUsd * seats,
+    description: planLine(plan.id, withSeats(config, seats)),
     status: billing.proState,
     periodEnd: billing.periodEnd === null ? null : new Date(billing.periodEnd).toISOString(),
     cancelAtPeriodEnd: billing.cancelAtPeriodEnd,
@@ -1709,6 +1826,48 @@ async function billingUpgrade(c: Ctx): Promise<Response> {
 }
 
 /**
+ * ENG-745: POST /web/billing/seats {seats: <new total>} or {delta: <+n|-n>} → {plan, seats,
+ * seatsLabel, status, amountDueUsd}. Sets the subscription's quantity on Stripe, prorated: the
+ * added seats are invoiced now at the remainder of the period and removed ones are credited for
+ * the unused days (`always_invoice`). Starter, Plus and Max only; at least 1 seat. The billing
+ * portal's cancel still cancels the single subscription.
+ */
+async function billingSeats(c: Ctx): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  if (!billingOn(c)) return billingUnavailable();
+  const body = (await readJson(c)) ?? {};
+  const person = account(c, caller.account);
+  const billing = await person.billing();
+  const current = await person.paidPlan(c.now());
+  if (!current || !billing.subscriptionId) return apiError(404, "no_subscription", "This account has no plan to change seats on. Pick one at dl.new.");
+  if (!planHasSeats(current)) return apiError(400, "seats_not_available", `${PLANS[current].name} doesn't have seats. Seats are for Starter, Plus and Max.`);
+  const hasSeats = body.seats !== undefined && body.seats !== null;
+  const hasDelta = body.delta !== undefined && body.delta !== null;
+  if (hasSeats === hasDelta) return apiError(400, "invalid_request", "Send {seats: <new total>} or {delta: <±n>}.");
+  let newSeats: number | undefined;
+  if (hasSeats) {
+    newSeats = parseSeatQuantity(body.seats);
+  } else {
+    const delta = typeof body.delta === "number" && Number.isSafeInteger(body.delta) ? body.delta : Number.NaN;
+    if (Number.isSafeInteger(delta)) newSeats = parseSeatQuantity(billing.seats + delta);
+  }
+  if (newSeats === undefined) return apiError(400, "invalid_quantity", `Send a whole number of 1 to ${MAX_SEATS} seats.`);
+  if (newSeats === billing.seats) {
+    return json({ status: "unchanged", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd: 0 });
+  }
+  try {
+    const { amountDueUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
+    await person.setSeats(newSeats);
+    return json({ status: "updated", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd });
+  } catch (error) {
+    if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
+    if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change the seats. Try again in a minute.");
+    throw error;
+  }
+}
+
+/**
  * POST /web/billing/refund-request {reason?}: recorded, and the owner is told. No page links to it
  * any more (no public refund promise); kept so a request from an old page still reaches the owner.
  */
@@ -1768,7 +1927,7 @@ async function limitsReached(c: Ctx, accountNumber: number, plan: PlanId, config
     const row = meters.models.find((entry) => entry.model === model);
     return Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
   };
-  return planLimits(plan, config, state.extra)
+  return planLimits(plan, withSeats(config, state.seats), state.extra)
     .filter((limit) => limit.countedTokens > 0 && planCounted(limit.model) >= limit.countedTokens)
     .map((limit) => limit.name);
 }
@@ -2115,6 +2274,8 @@ function checkoutAdminView(row: PaidCheckoutRow, now: number) {
     claimEmailSentAt: row.claim_email_sent_at === null ? null : new Date(row.claim_email_sent_at).toISOString(),
     claimEmailFailedAt: row.claim_email_failed_at === null ? null : new Date(row.claim_email_failed_at).toISOString(),
     termsAcceptedAt: row.terms_accepted_at === null ? null : new Date(row.terms_accepted_at).toISOString(),
+    // ENG-745: the seat quantity bought (1 for a single membership).
+    seats: Math.max(1, row.seats ?? 1),
     // The launch offer: the coupon on this Checkout (null: full price), what it took off, and its percent.
     trial: row.trial === 1 ? { promoEligible: row.promo_eligible } : null,
     promo: row.promo_coupon === null ? null : { coupon: row.promo_coupon, discountCents: row.discount_cents, percentOff: row.promo_percent_off },
@@ -2595,6 +2756,10 @@ export async function sendClaimEmail(c: Ctx, row: PaidCheckoutRow): Promise<bool
   if (!transport) return false;
   if (!(await directory(c).markClaimEmail(row.session_id, c.now()))) return false;
   const plan = PLANS[row.plan];
+  // ENG-745: a seat Checkout's line shows the seat count, the multiplied allowance and the total price.
+  const seats = Math.max(1, row.seats ?? 1);
+  const seatPrefix = seats > 1 ? `${seats} × ` : "";
+  const priceUsd = plan.priceUsd * seats;
   const link = `${webOrigin(c)}/account?session_id=${row.session_id}`;
   const { config } = await runtime(c);
   // Transactional: it may use the reserve bulk mail can't (email-budget.ts).
@@ -2606,7 +2771,7 @@ export async function sendClaimEmail(c: Ctx, row: PaidCheckoutRow): Promise<bool
   const trialText = row.trial === 1;
   const text = trialText
     ? [
-        `You picked ${plan.name} with a free trial: on a first dl.new trial, the first ${config.cardTrialTokens / 1_000_000}M tokens are free (95.5% caching applied) and your plan ($${plan.priceUsd}/month${row.promo_eligible ? `, first month ${config.promoPercentOff}% off` : ""}) starts when you've used them or after ${config.cardTrialDays} days.`,
+        `You picked ${seatPrefix}${plan.name} with a free trial: on a first dl.new trial, the first ${config.cardTrialTokens / 1_000_000}M tokens are free (95.5% caching applied) and your plan ($${priceUsd}/month${row.promo_eligible ? `, first month ${config.promoPercentOff}% off` : ""}) starts when you've used them or after ${config.cardTrialDays} days.`,
         "",
         `One free trial per account: if your dl.new account already had one, your plan starts when you finish setting up, and your card is charged then.`,
         "",
@@ -2619,7 +2784,7 @@ export async function sendClaimEmail(c: Ctx, row: PaidCheckoutRow): Promise<bool
         "dl.new, by Directionally Local",
       ].join("\n")
     : [
-    `Thanks for subscribing to ${plan.name} (${row.promo_coupon === null ? `$${plan.priceUsd}/month` : `first month ${row.promo_percent_off ?? config.promoPercentOff}% off, then $${plan.priceUsd}/month`}): ${planLine(row.plan, config)}`,
+    `Thanks for subscribing to ${seatPrefix}${plan.name} (${row.promo_coupon === null ? `$${priceUsd}/month` : `first month ${row.promo_percent_off ?? config.promoPercentOff}% off, then $${priceUsd}/month`}): ${planLine(row.plan, withSeats(config, seats))}`,
     "",
     "Finish setting up dl.new to get started:",
     link,
@@ -2783,6 +2948,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         paidAt: event.created * 1000,
         termsAcceptedAt: termsAccepted(object) ? event.created * 1000 : null,
         promo: checkoutPromo(object),
+        seats: parseSeatQuantity(Number(object.metadata?.seats)) ?? 1,
         ...(trialCheckout ? { trial: true, promoEligible: promoEligible(object) ?? null } : {}),
         ...(campaign ? { campaign: JSON.stringify(campaign) } : {}),
       });
@@ -2895,7 +3061,9 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       const state = event.type === "customer.subscription.deleted" ? "canceled" : planState(object.status);
       const tier = planOfPrice(prices, subscriptionPrice(object));
       const end = periodEnd(object);
-      const applied = await account(c, owner).applySubscription({ subscriptionId: object.id, state, periodEnd: end, cancelAtPeriodEnd: cancelsAtPeriodEnd(object), eventAt: event.created, ...(tier ? { tier } : {}), trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object) });
+      // ENG-745: the subscription's item quantity keeps the account's seats in sync (add/remove,
+      // Stripe Dashboard, a portal quantity change).
+      const applied = await account(c, owner).applySubscription({ subscriptionId: object.id, state, periodEnd: end, cancelAtPeriodEnd: cancelsAtPeriodEnd(object), eventAt: event.created, seats: subscriptionQuantity(object), ...(tier ? { tier } : {}), trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object) });
       if (applied) await dir.mirrorSubscription({ githubId: owner, state, periodEnd: end, eventAt: event.created });
       // Churn: the subscription ended (cancelled now, or at its period end). One row per
       // subscription id, however many times Stripe delivers the event.

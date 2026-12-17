@@ -353,15 +353,18 @@ export async function stripeRequest(
  * (trial-web.ts) puts it back if the subscription has no discount left by then.
  * `trial.offerText`: Checkout's line above the button (`custom_text.submit`) explaining when.
  */
-export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string } }): Record<string, unknown> {
+export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number }): Record<string, unknown> {
+  // ENG-745: seats: the subscription's line item carries `quantity` (default 1) and the metadata
+  // records it when above 1, so the claim and the webhooks know the seat count.
+  const quantity = typeof input.quantity === "number" && Number.isSafeInteger(input.quantity) && input.quantity >= 1 ? input.quantity : 1;
   // `attribution`: the link campaign's tags (web-signup.ts campaignMetadata), metadata only. It
   // goes first so it can never stand in for `product` or `plan`.
-  const metadata: Record<string, string> = { ...(input.attribution ?? {}), product: "plan", plan: input.plan };
+  const metadata: Record<string, string> = { ...(input.attribution ?? {}), product: "plan", plan: input.plan, ...(quantity > 1 ? { seats: String(quantity) } : {}) };
   if (input.trial) {
     const trialMeta = { ...metadata, trial: "card", ...(input.trial.promoEligible ? { promo_eligible: input.trial.promoEligible } : {}) };
     return {
       mode: "subscription",
-      line_items: [{ price: input.price, quantity: 1 }],
+      line_items: [{ price: input.price, quantity }],
       success_url: input.successUrl,
       cancel_url: input.cancelUrl,
       // Stripe takes either `discounts` or `allow_promotion_codes`, never both; codes stay off either way.
@@ -387,7 +390,7 @@ export function planCheckoutParams(input: { plan: string; price: string; success
   }
   return {
     mode: "subscription",
-    line_items: [{ price: input.price, quantity: 1 }],
+    line_items: [{ price: input.price, quantity }],
     success_url: input.successUrl,
     cancel_url: input.cancelUrl,
     // The launch offer's coupon (duration "once": the first invoice only), applied without a code.
@@ -438,7 +441,7 @@ export function termsAccepted(session: Record<string, any>): boolean {
   return session.consent?.terms_of_service === "accepted";
 }
 
-export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; idempotencyKey: string }): Promise<{ id: string; url: string }> {
+export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; idempotencyKey: string }): Promise<{ id: string; url: string }> {
   const session = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/checkout/sessions", planCheckoutParams(input), input.idempotencyKey);
   if (typeof session.url !== "string" || typeof session.id !== "string") throw new StripeError("Stripe didn't return a Checkout URL.", 502);
   return { id: session.id, url: session.url };
@@ -446,6 +449,41 @@ export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: str
 
 /** A Checkout Session id as Stripe makes them (the page passes it back from the success URL). */
 export const CHECKOUT_SESSION_ID = /^cs_(test|live)_[A-Za-z0-9]{10,200}$/;
+
+/** ENG-745: a subscription's seat quantity: its first item's `quantity`, at least 1 (1 when absent). */
+export function subscriptionQuantity(subscription: Record<string, any>): number {
+  const raw = subscription?.items?.data?.[0]?.quantity;
+  const n = typeof raw === "number" ? Math.trunc(raw) : 1;
+  return Number.isFinite(n) && n >= 1 ? n : 1;
+}
+
+/**
+ * ENG-745: sets a subscription's quantity (seats) now, prorated: the added seats (or the unused
+ * days of removed ones) are invoiced at once (`always_invoice`; a negative invoice becomes a
+ * customer balance credit). `error_if_incomplete`: a declined card changes nothing. Returns the
+ * updated subscription and what the proration invoice took (USD), when Stripe gave one.
+ */
+export async function updateSubscriptionQuantity(
+  fetcher: Fetch,
+  secretKey: string,
+  input: { subscriptionId: string; quantity: number; idempotencyKey: string },
+): Promise<{ subscription: Record<string, any>; amountDueUsd: number | null }> {
+  const path = `/v1/subscriptions/${encodeURIComponent(input.subscriptionId)}`;
+  const current = await stripeRequest(fetcher, secretKey, "GET", path);
+  const itemId = idOf(current.items?.data?.[0]);
+  if (!itemId) throw new StripeError("Stripe didn't return the subscription item.", 502);
+  const updated = await stripeRequest(
+    fetcher,
+    secretKey,
+    "POST",
+    path,
+    { items: [{ id: itemId, quantity: input.quantity }], proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", expand: ["latest_invoice"] },
+    input.idempotencyKey,
+  );
+  const invoice = updated.latest_invoice;
+  const amount = invoice && typeof invoice === "object" && typeof invoice.amount_paid === "number" ? invoice.amount_paid / 100 : null;
+  return { subscription: updated, amountDueUsd: amount };
+}
 
 /** The price id of a subscription's (first) item. */
 export function subscriptionPrice(subscription: Record<string, any>): string | undefined {

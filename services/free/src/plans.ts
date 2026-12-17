@@ -140,6 +140,46 @@ export type PlanSettingsConfig = {
   "planTokens.fast500.deepseek": number;
 };
 
+/**
+ * ENG-745: the most seats one subscription may carry. A sanity bound for the API (well above any
+ * real team); a subscription's seat quantity is its Stripe item quantity.
+ */
+export const MAX_SEATS = 10_000;
+
+/** A requested seat quantity as the API accepts it: a whole number of 1 to MAX_SEATS, else undefined. */
+export function parseSeatQuantity(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return undefined;
+  return value >= 1 && value <= MAX_SEATS ? value : undefined;
+}
+
+/** Whether a plan sells seats (quantity N on one subscription): Starter, Plus and Max. */
+export function planHasSeats(plan: Plan | "none"): boolean {
+  return plan === "starter" || plan === "plus" || plan === "max";
+}
+
+/** A seat count as stored: a whole number of seats, at least 1 (1 when missing or unusable). */
+export function normalizeSeats(value: unknown): number {
+  const n = typeof value === "number" ? Math.trunc(value) : 1;
+  return Number.isFinite(n) && n >= 1 ? n : 1;
+}
+
+/**
+ * ENG-745: the plan settings with a subscription's seat count applied. Every weekly allowance
+ * (`planTokens.*`), the shared weekly budget (`planBudget.*`) and the weekly real-token guard
+ * (`planCost.*`) scale by the seats, so the counted limits computed from them do too. One seat
+ * returns the config unchanged.
+ */
+export function withSeats<T extends PlanSettingsConfig>(config: T, seats: number): T {
+  const n = normalizeSeats(seats);
+  if (n === 1) return config;
+  const scaled: Record<string, unknown> = { ...config };
+  for (const key of Object.keys(PLAN_DEFAULTS) as Array<keyof PlanSettingsConfig>) {
+    const value = config[key];
+    if (typeof value === "number") scaled[key] = value * n;
+  }
+  return scaled as T;
+}
+
 /** The plan settings that are a weekly real-token cap (ENG-317), parsed apart from the whole() loop. */
 export type PlanCostKey = "planCost.lite" | "planCost.starter" | "planCost.plus" | "planCost.max";
 
