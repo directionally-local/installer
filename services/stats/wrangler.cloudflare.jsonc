@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "directionallylocal-stats",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "vars": { "ALERT_EMAIL_FROM": "alerts@dl.new" },
+  "kv_namespaces": [{ "binding": "STATS_KV", "id": "00520712a5c7487e9ed34cba9f4cf703" }],
+  "send_email": [{ "name": "ALERT_EMAIL" }],
+  "triggers": { "crons": ["17 * * * *"] },
+  "routes": [{ "pattern": "api.dl.new/stats*", "zone_name": "dl.new" }],
+  "workers_dev": false,
+  "observability": { "enabled": true }
+}
