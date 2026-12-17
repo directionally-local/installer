@@ -467,7 +467,7 @@ export async function updateSubscriptionQuantity(
   fetcher: Fetch,
   secretKey: string,
   input: { subscriptionId: string; quantity: number; idempotencyKey: string },
-): Promise<{ subscription: Record<string, any>; amountDueUsd: number | null }> {
+): Promise<{ subscription: Record<string, any>; amountDueUsd: number | null; creditUsd: number | null }> {
   const path = `/v1/subscriptions/${encodeURIComponent(input.subscriptionId)}`;
   const current = await stripeRequest(fetcher, secretKey, "GET", path);
   const itemId = idOf(current.items?.data?.[0]);
@@ -480,9 +480,18 @@ export async function updateSubscriptionQuantity(
     { items: [{ id: itemId, quantity: input.quantity }], proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", expand: ["latest_invoice"] },
     input.idempotencyKey,
   );
+  // The proration invoice is expanded: an added seat is charged on it now (amountDueUsd); removed
+  // seats make a negative invoice, credited to the customer's balance for the next invoice (creditUsd).
   const invoice = updated.latest_invoice;
-  const amount = invoice && typeof invoice === "object" && typeof invoice.amount_paid === "number" ? invoice.amount_paid / 100 : null;
-  return { subscription: updated, amountDueUsd: amount };
+  let amountDueUsd: number | null = null;
+  let creditUsd: number | null = null;
+  if (invoice && typeof invoice === "object") {
+    const paid = typeof invoice.amount_paid === "number" ? invoice.amount_paid : null;
+    const total = typeof invoice.total === "number" ? invoice.total : null;
+    if (total !== null && total < 0) creditUsd = -total / 100;
+    amountDueUsd = paid !== null && paid > 0 ? paid / 100 : total !== null && total > 0 ? total / 100 : 0;
+  }
+  return { subscription: updated, amountDueUsd, creditUsd };
 }
 
 /** The price id of a subscription's (first) item. */

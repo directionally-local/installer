@@ -299,11 +299,14 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   // new Checkout for it is refused. The rest of the Fast line is sold.
   if (!isPlanOnSale(body.plan)) return apiError(400, "plan_retired", `${PLANS[body.plan].name} is no longer sold. Pick Ultra Fast $60, $129 or $500 at dl.new.`);
   // ENG-745: seats: quantity N on one subscription (default 1). Only Starter, Plus and Max.
+  if (body.seats !== undefined && typeof body.seats !== "boolean") return apiError(400, "invalid_request", "Send seats as true or false.");
   const quantity = body.quantity === undefined || body.quantity === null ? 1 : parseSeatQuantity(body.quantity);
   if (quantity === undefined) return apiError(400, "invalid_quantity", `Send quantity as a whole number of seats from 1 to ${MAX_SEATS}.`);
   if (quantity > 1 && !planHasSeats(body.plan)) return apiError(400, "seats_not_available", `${PLANS[body.plan].name} doesn't have seats. Seats are for Starter, Plus and Max.`);
-  // A seat Checkout (the /teams page sends `quantity` even at 1): Max seats never take the launch offer.
-  const seatCheckout = quantity > 1 || (body.quantity !== undefined && body.quantity !== null);
+  // The seats flow: the /teams page sends `seats: true` with the stepper's quantity (and any
+  // quantity above 1 is one too). Only Max skips the launch offer there; a plain Checkout (no
+  // flag, quantity 1, e.g. /pricing) keeps it, Max included.
+  const seatsFlow = quantity > 1 || body.seats === true;
   const price = planPrice(c, body.plan);
   if (!billingOn(c) || !price) return billingUnavailable();
   const site = webOrigin(c);
@@ -328,15 +331,24 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   // already the low price the offer exists to beat.
   // ENG-695: a referral visit already gets a free month, so the launch offer doesn't stack on it.
   const referral = referralVisit(firstTouch ?? campaign);
-  // ENG-745: Max seats never get the 50% launch offer (guard the seat Checkout to skip promo when
+  // ENG-745: Max seats never get the 50% launch offer (guard the seats flow to skip promo when
   // plan=max); Starter and Plus keep it at any N (the whole first invoice). Fast and Lite never had it.
-  let coupon = isFastPlan(plan) || isLitePlan(plan) || referral || (plan === "max" && seatCheckout) ? undefined : activePromoCoupon(config, c.now());
-  // ENG-745: a signed-in account already active on this same plan: add the seats to its existing
-  // subscription, prorated, instead of a second Checkout (and claimCheckout's cancel+refund).
+  let coupon = isFastPlan(plan) || isLitePlan(plan) || referral || (plan === "max" && seatsFlow) ? undefined : activePromoCoupon(config, c.now());
+  // ENG-745: with a valid web session, an account active on another plan gets no second Checkout
+  // (it would charge first and be refused at the claim): answer `different_plan` and send them to
+  // /billing. On the same plan, the existing subscription takes the seats, prorated, with no new
+  // Checkout either; only a signed-out buyer (or a same-plan trial) gets a Checkout `url`.
   const signedIn = await optionalAccount(c);
-  if (signedIn !== undefined && planHasSeats(plan)) {
-    const added = await addSeatsToSamePlan(c, signedIn, plan, quantity);
-    if (added) return added;
+  if (signedIn !== undefined) {
+    const signedInPerson = account(c, signedIn);
+    const [signedInBilling, currentPlan] = await Promise.all([signedInPerson.billing(), signedInPerson.paidPlan(c.now())]);
+    if (currentPlan !== null && currentPlan !== plan) {
+      return apiError(409, "different_plan", `You're on ${planName(currentPlan)} — change plans at dl.new/billing.`, { plan: currentPlan });
+    }
+    if (currentPlan === plan && planHasSeats(plan)) {
+      const added = await addSeatsToSamePlan(c, signedIn, plan, quantity, signedInBilling);
+      if (added) return added;
+    }
   }
   // A card trial (trials.ts) while its budget has room: $0 now, and the offer's coupon goes on the
   // Checkout too (shown there, kept for the first paid invoice) and is recorded as promo_eligible
@@ -412,22 +424,20 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
 }
 
 /**
- * ENG-745: a signed-in account buying seats on the plan it already has active (not trialing)
- * bumps that subscription's quantity by `quantity`, prorated and invoiced now. Returns the
- * answer, or undefined when the account isn't on this plan (a different plan, no plan, past due
- * or trialing: the normal Checkout path decides what happens).
+ * ENG-745: a signed-in account buying seats on the plan it already has (active or past_due, not
+ * trialing) bumps that subscription's quantity by `quantity`, prorated and invoiced now. Returns
+ * the answer, or undefined when it can't bump (trialing: the normal Checkout path decides).
  */
-async function addSeatsToSamePlan(c: Ctx, accountNumber: number, plan: PlanId, quantity: number): Promise<Response | undefined> {
+async function addSeatsToSamePlan(c: Ctx, accountNumber: number, plan: PlanId, quantity: number, billing: BillingState): Promise<Response | undefined> {
+  // Active or past_due (a failed card doesn't block buying seats); never a trial.
+  if (!billing.subscriptionId || (billing.proState !== "active" && billing.proState !== "past_due") || billing.trialing) return undefined;
   const person = account(c, accountNumber);
-  const billing = await person.billing();
-  const current = await person.paidPlan(c.now());
-  if (current !== plan || !billing.subscriptionId || billing.proState !== "active" || billing.trialing) return undefined;
   const newSeats = billing.seats + quantity;
   if (newSeats > MAX_SEATS) return apiError(400, "invalid_quantity", `A subscription can carry at most ${MAX_SEATS} seats.`);
   try {
-    const { amountDueUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
+    const { amountDueUsd, creditUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
     await person.setSeats(newSeats);
-    return json({ url: null, sessionId: null, trial: false, updated: true, plan, seats: newSeats, seatsLabel: seatsLabel(newSeats, plan), amountDueUsd });
+    return json({ url: null, sessionId: null, trial: false, updated: true, plan, seats: newSeats, seatsLabel: seatsLabel(newSeats, plan), amountDueUsd, ...(creditUsd !== null ? { creditUsd } : {}) });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
     if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change your seats. Try again in a minute.");
@@ -623,7 +633,7 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
     if (
       billing.tier === checkout.plan &&
       billing.subscriptionId !== null &&
-      billing.proState === "active" &&
+      (billing.proState === "active" || billing.proState === "past_due") &&
       !billing.trialing &&
       planHasSeats(checkout.plan) &&
       checkout.subscriptionId !== null &&
@@ -1857,9 +1867,9 @@ async function billingSeats(c: Ctx): Promise<Response> {
     return json({ status: "unchanged", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd: 0 });
   }
   try {
-    const { amountDueUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
+    const { amountDueUsd, creditUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
     await person.setSeats(newSeats);
-    return json({ status: "updated", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd });
+    return json({ status: "updated", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd, ...(creditUsd !== null ? { creditUsd } : {}) });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
     if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change the seats. Try again in a minute.");

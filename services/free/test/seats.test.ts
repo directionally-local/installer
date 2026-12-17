@@ -123,20 +123,28 @@ describe("seats: Checkout quantity and coupon", () => {
     }
   });
 
-  it("keeps the 50% launch coupon on Starter and Plus seats at any N, never on Max seats", async () => {
+  it("keeps the 50% launch coupon on Starter and Plus seats at any N, never on Max seats in the seats flow", async () => {
     const { service, stripe } = await world();
     const form = async (body: Record<string, unknown>) => {
       const response = await checkout(service, body);
       assert.equal(response.status, 200, await response.clone().text());
       return stripe.sessions.get(((await response.json()) as { sessionId: string }).sessionId)!.form;
     };
-    assert.equal((await form({ plan: "starter", quantity: 5 })).get("discounts[0][coupon]"), "dlnew-bf-2026");
-    assert.equal((await form({ plan: "plus", quantity: 2 })).get("discounts[0][coupon]"), "dlnew-bf-2026");
+    assert.equal((await form({ plan: "starter", quantity: 5, seats: true })).get("discounts[0][coupon]"), "dlnew-bf-2026");
+    assert.equal((await form({ plan: "plus", quantity: 2, seats: true })).get("discounts[0][coupon]"), "dlnew-bf-2026");
+    // The seats flag marks the /teams flow: Max skips the offer there, at any quantity (1 included).
+    assert.equal((await form({ plan: "max", quantity: 2, seats: true })).get("discounts[0][coupon]"), null);
+    assert.equal((await form({ plan: "max", quantity: 1, seats: true })).get("discounts[0][coupon]"), null);
+    assert.equal((await form({ plan: "max", seats: true })).get("discounts[0][coupon]"), null);
+    // Quantity above 1 is a seats flow too, flag or not.
     assert.equal((await form({ plan: "max", quantity: 2 })).get("discounts[0][coupon]"), null);
-    // A seat Checkout at 1 seat (the /teams page sends quantity) is still a Max seat Checkout.
-    assert.equal((await form({ plan: "max", quantity: 1 })).get("discounts[0][coupon]"), null);
-    // A plain Max Checkout (no quantity) keeps the offer as before.
+    // A plain Max Checkout (no flag, quantity 1: /pricing) keeps the offer.
     assert.equal((await form({ plan: "max" })).get("discounts[0][coupon]"), "dlnew-bf-2026");
+    assert.equal((await form({ plan: "max", quantity: 1 })).get("discounts[0][coupon]"), "dlnew-bf-2026");
+    // The flag must be a boolean when sent.
+    const bad = await checkout(service, { plan: "plus", seats: "yes" });
+    assert.equal(bad.status, 400);
+    assert.equal(await errorCode(bad), "invalid_request");
   });
 });
 
@@ -277,10 +285,32 @@ describe("seats: buying the same plan again", () => {
     assert.equal(call.form.get("proration_behavior"), "always_invoice");
     assert.equal((await accountObject(service, account).billing()).seats, 3);
     assert.equal((await accountOf(service, token)).plan.seats, 3);
-    // A different plan still goes to Checkout as before.
-    const other = await checkout(service, { plan: "max", quantity: 1 }, token);
-    assert.equal(other.status, 200);
-    assert.ok(((await other.json()) as Record<string, any>).url);
+    // A signed-in account active on another plan gets no Checkout and no charge: `different_plan`.
+    const sessionsNow = stripe.sessions.size;
+    const other = await checkout(service, { plan: "max", quantity: 1, seats: true }, token);
+    assert.equal(other.status, 409);
+    const otherBody = (await other.json()) as Record<string, any>;
+    assert.equal(otherBody.error.code, "different_plan");
+    assert.equal(otherBody.error.message, "You're on Plus — change plans at dl.new/billing.");
+    assert.equal(otherBody.error.plan, "plus");
+    assert.equal(stripe.sessions.size, sessionsNow, "no Checkout was made for the different plan");
+  });
+
+  it("still bumps seats when the existing subscription is past_due (a failed card doesn't block it)", async () => {
+    const { service, stripe } = await world();
+    const { session, account, token } = await paidAccount(service, stripe, "plus", "pastdue@example.com", 2);
+    // A failed renewal left the subscription past_due (Stripe retries; the plan keeps working).
+    service.clock.now += 1_000;
+    await accountObject(service, account).applySubscription({ subscriptionId: session.subscription!, state: "past_due", periodEnd: stripe.subscriptions.get(session.subscription!)!.current_period_end * 1000, eventAt: Math.floor(service.clock.now / 1000), paymentFailed: true });
+    assert.equal((await accountObject(service, account).billing()).proState, "past_due");
+    const response = await checkout(service, { plan: "plus", quantity: 2, seats: true }, token);
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as Record<string, any>;
+    assert.equal(body.updated, true);
+    assert.equal(body.seats, 4);
+    assert.equal(stripe.subscriptions.get(session.subscription!)!.quantity, 4);
+    assert.equal((await accountObject(service, account).billing()).seats, 4);
+    assert.equal((await accountOf(service, token)).plan.seats, 4);
   });
 
   it("merges the seats at claim when a signed-out same-plan payment is claimed onto an existing subscription", async () => {
