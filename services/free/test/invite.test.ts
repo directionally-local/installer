@@ -4,7 +4,7 @@ import { allowServerKeys, authorize, completion, createService, finishGitHub, MO
 import { referralInviteLine } from "../src/free-plan.js";
 import { DAY_MS } from "../src/week.js";
 import { adminCookie } from "./admin-web.js";
-import { DL, PAID_VARS, PAGE_STATE, githubRoundTrip } from "./paid-fixtures.js";
+import { DL, PAID_VARS, PAGE_STATE, githubRoundTrip, lastCode } from "./paid-fixtures.js";
 
 /**
  * ENG-479: the existing personal referral link, made visible. POST /v1/invite/shown answers
@@ -233,6 +233,25 @@ describe("ENG-172: the referral page's joined friends, credit earned and named l
     const credited = await referral();
     assert.equal(credited.joined[0].rewarded, true);
     assert.equal(credited.earnedRealTokens, REWARD);
+  });
+
+  it("an email pilot sign-up's referral link is neutral and leaks no part of the address", async () => {
+    const email = "private.person@example.com";
+    const service = await createService({ ...PAID_VARS, PILOT_SIGNUP: "1", PILOT_EMAILS: email, OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", REFERRAL_REWARD_REAL_TOKENS: String(REWARD) }, { userEmail: true });
+    assert.equal((await service.request("POST", "/web/auth/email/start", { body: { email }, headers: DL })).status, 200);
+    const verify = await service.request("POST", "/web/auth/email/verify", { body: { email, code: lastCode(service, email) }, headers: DL });
+    assert.equal(verify.status, 200, await verify.clone().text());
+    const body = (await verify.json()) as { token: string; account: { accountId: string } };
+    const account = await service.request("GET", "/web/account", { token: body.token, headers: DL });
+    assert.equal(account.status, 200, await account.clone().text());
+    const link = ((await account.json()) as { referral: { link: string } }).referral.link;
+    assert.ok(link.startsWith("https://dl.new/r/"), link);
+    const code = link.slice("https://dl.new/r/".length).toLowerCase();
+    for (const part of ["private", "person", "example", "com"]) assert.ok(!code.includes(part), `${link} leaks ${part}`);
+    const base36 = body.account.accountId.slice("acct_".length);
+    assert.equal(link, `https://dl.new/r/dl-${base36}`);
+    assert.match(link, /\/r\/dl-[a-z0-9]+(-[a-z0-9]+)?$/);
+    assert.notEqual(link, `https://dl.new/r/privatepersonexamplecom-${base36}`);
   });
 
   it("the public lookup names the referrer and the reward terms only while the reward is on", async () => {

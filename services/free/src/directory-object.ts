@@ -4238,7 +4238,7 @@ export class DirectoryObject extends DurableObject {
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
-      this.#ensureCode(account, input.label ?? input.email, input.now);
+      this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
       insertFreePlan(sql, { account, githubId: account, emailNorm: normalizeEmail(input.email), now: input.now });
       // ENG-607: the sign-in's touch, on the new account.
       writeTouch(sql, account, input.touch);
@@ -4964,7 +4964,7 @@ export class DirectoryObject extends DurableObject {
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { ...input, login: paidLogin, admittedVia: input.via });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
-      this.#ensureCode(account, input.label ?? input.email, input.now);
+      this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
       // A GitHub sign-up on an invite link (ENG-695, ENG-99): the pair, as the CLI's admit records it.
       if (input.kind === "github" && input.referralCode) this.#recordReferral(account, input.label ?? "", input.referralCode, input.now);
       // ENG-607: the sign-in's touch, on the new account.
