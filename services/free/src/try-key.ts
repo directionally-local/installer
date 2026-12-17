@@ -202,6 +202,8 @@ function isConsumerOrg(org: string): boolean {
 export interface RequestCf {
   asn?: number;
   asOrganization?: string;
+  /** Cloudflare's request.cf.country; Cloudflare marks Tor traffic with "T1". */
+  country?: string;
 }
 
 function ipv4Parts(ip: string): number | undefined {
@@ -249,15 +251,16 @@ export function parseIpRules(raw: readonly string[]): string[] {
   return out;
 }
 
-export type TryNetworkRefusal = "datacenter" | "blocked";
+export type TryNetworkRefusal = "datacenter" | "blocked" | "tor";
 
 /**
- * Whether the client's network may not use the free try: a datacenter/cloud network (by the AS
- * name Cloudflare reports), or a range the owner blocked at runtime. Unknown address ("unknown",
- * no Cloudflare header): not refused here; the per-IP and per-device limits and rate limits still
- * hold.
+ * Whether the client's network may not use the free try: Tor exit traffic (Cloudflare reports
+ * country "T1"), a datacenter/cloud network (by the AS name Cloudflare reports), or a range the
+ * owner blocked at runtime. Unknown address ("unknown", no Cloudflare header): not refused here;
+ * the per-IP and per-device limits and rate limits still hold.
  */
 export function tryNetworkRefusal(ip: string, cf: RequestCf | undefined, blocked: readonly string[]): TryNetworkRefusal | undefined {
+  if (cf?.country === "T1") return "tor";
   const org = cf?.asOrganization?.toLowerCase() ?? "";
   // Word-prefix check over the AS name ("Amazon.com, Inc." → amazon; "DIGITALOCEAN-ASN" →
   // digitalocean-…): a vendor name as a whole word (or a hyphenated part starting with it), so
@@ -423,7 +426,7 @@ export interface TryIssueInput {
 }
 
 /** Why an issue was refused, for the `try_refused` funnel event (ENG-723). */
-export type TryRefusalReason = "datacenter" | "blocked" | "ip" | "device" | "daily_cap";
+export type TryRefusalReason = "datacenter" | "blocked" | "tor" | "ip" | "device" | "daily_cap";
 
 export type TryIssueResult =
   | { ok: true; expiresAt: number }
@@ -708,6 +711,7 @@ export function markTryCarried(sql: TryKeySql, id: string, now: number): void {
 export interface TryKeyRefusals {
   datacenter: number;
   blocked: number;
+  tor: number;
   ip: number;
   device: number;
   daily_cap: number;
@@ -778,7 +782,7 @@ export function tryKeyWindow(sql: TryKeySql, input: { since: number; until: numb
     expired: count("expired_at", internalOnly),
     claimed: count("claimed_at", internalOnly),
   });
-  const refused: TryKeyRefusals = { datacenter: 0, blocked: 0, ip: 0, device: 0, daily_cap: 0 };
+  const refused: TryKeyRefusals = { datacenter: 0, blocked: 0, tor: 0, ip: 0, device: 0, daily_cap: 0 };
   for (const row of sql.exec<{ reason: string | null; n: number }>("SELECT json_extract(props, '$.reason') AS reason, COUNT(*) AS n FROM funnel_events WHERE event = 'try_refused' AND at >= ? AND at < ? GROUP BY reason", since, until).toArray()) {
     if (row.reason !== null && row.reason in refused) refused[row.reason as keyof TryKeyRefusals] = row.n;
   }

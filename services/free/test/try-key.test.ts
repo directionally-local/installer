@@ -120,6 +120,9 @@ describe("try keys: the key itself", () => {
     assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Comcast Cable Communications, LLC" }, []), undefined);
     assert.equal(tryNetworkRefusal("203.0.113.7", { asOrganization: "Colombia Telecomunicaciones" }, []), undefined, "a name containing 'colo' isn't a datacenter");
     assert.equal(tryNetworkRefusal("203.0.113.7", undefined, []), undefined, "no cf (not on Workers): not refused here");
+    assert.equal(tryNetworkRefusal("185.220.101.1", { country: "T1", asOrganization: "Some ISP" }, []), "tor");
+    assert.equal(tryNetworkRefusal("185.220.101.1", { country: "US", asOrganization: "Some ISP" }, []), undefined);
+    assert.equal(tryNetworkRefusal("185.220.101.1", { country: "T1", asOrganization: "Cloudflare WARP" }, []), "tor", "Tor check comes first");
     assert.equal(tryNetworkRefusal("198.51.100.9", { asOrganization: "Some ISP" }, ["198.51.100.0/24"]), "blocked");
     assert.equal(tryNetworkRefusal("198.51.101.9", { asOrganization: "Some ISP" }, ["198.51.100.0/24"]), undefined);
     assert.equal(isIpRule("10.0.0.0/8"), true);
@@ -193,6 +196,19 @@ describe("try keys: issuing (POST /v1/try-keys)", () => {
     assert.equal(error.reason, "blocked");
     // The test client's own address (203.0.113.7) is inside it; another network gets a key.
     assert.equal((await issue(service, { deviceId: "device-0202-bbbb" }, { ip: "198.51.100.20" })).status, 200);
+  });
+
+  it("refuses Tor exit traffic with 403 try_datacenter_ip and counts it as tor", async () => {
+    const service = await world();
+    const response = await issue(service, undefined, { cf: { country: "T1", asOrganization: "Some ISP" } });
+    assert.equal(response.status, 403);
+    const error = await errorOf(response);
+    assert.equal(error.code, "try_datacenter_ip");
+    assert.equal(error.reason, "tor");
+    assert.equal(error.signIn, true);
+    const report = (await (await service.request("GET", `/admin/try-keys?since=${NOW - HOUR}&until=${NOW + HOUR}`, { headers: { cookie: await adminCookie(service) } })).json()) as any;
+    assert.equal(report.window.refused.tor, 1);
+    assert.equal(report.window.issued, 0);
   });
 
   it("limits keys per network and per device", async () => {
@@ -566,7 +582,7 @@ describe("try keys: the funnel", () => {
     const report = await (await service.request("GET", `/admin/try-keys?since=${NOW - HOUR}&until=${NOW + HOUR}`, { headers: { cookie: await adminCookie(service) } })).json() as any;
     assert.equal(report.window.issued, 2);
     assert.equal(report.window.distinctDevices, 2);
-    assert.deepEqual(report.window.refused, { datacenter: 1, blocked: 1, ip: 1, device: 1, daily_cap: 1 });
+    assert.deepEqual(report.window.refused, { datacenter: 1, blocked: 1, tor: 0, ip: 1, device: 1, daily_cap: 1 });
     assert.deepEqual(report.window.internal, { issued: 0, distinctDevices: 0, firstRequest: 0, hitCap: 0, expired: 0, claimed: 0 });
     assert.ok(report.keys.some((row: any) => row.id === first.keyId));
     // The window is required in pairs and ordered.
