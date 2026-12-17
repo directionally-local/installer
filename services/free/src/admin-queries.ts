@@ -39,16 +39,24 @@ export interface QueryAccount {
 
 /**
  * The campaign a grant row belongs to: an admin grant's own name (`grant:plus-50m` → "plus-50m"),
- * referral rewards as "referral", anything else by its id as stored.
+ * referral rewards and notice bonuses as "referral" and "claim", anything else by its id as
+ * stored. A `claim:` id is only ever the short label (`claim:<first 8 chars>`, ENG-234): the full
+ * id is a bearer token and never reaches here or any answer.
  */
 export function grantCampaign(id: string): string {
   if (id.startsWith("grant:")) return id.slice("grant:".length) || "grant";
+  if (id.startsWith("claim:")) return "claim";
   if (id.startsWith("ref-") || id.startsWith("ref:")) return "referral";
   return id;
 }
 
+/** The grants this module counts: admin grants, claim bonuses and referrals (topup-pack.ts bonusKinds). */
+function isGrant(id: string): boolean {
+  return id.startsWith("grant:") || id.startsWith("claim:") || id.startsWith("ref-");
+}
+
 function activeGrants(account: QueryAccount, now: number): QueryAccount["grants"] {
-  return account.grants.filter((grant) => grant.left > 0 && grant.expiresAt > now && !grant.id.startsWith("pack:"));
+  return account.grants.filter((grant) => grant.left > 0 && grant.expiresAt > now && isGrant(grant.id));
 }
 
 const round = (value: number) => Math.round(value * 100) / 100;

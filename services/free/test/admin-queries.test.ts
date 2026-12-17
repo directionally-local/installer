@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, createInvite, createService } from "./harness.js";
+import { ADMIN_ID, createInvite, createService, MODEL } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 import { accountIdOf } from "../src/accounts.js";
 import { activeGrantsByCampaign, freeOverCapNoGrant, grantCampaign, topBurners, type QueryAccount } from "../src/admin-queries.js";
@@ -18,15 +18,17 @@ describe("named admin queries: pure", () => {
     assert.equal(grantCampaign("grant:"), "grant");
     assert.equal(grantCampaign("ref-welcome-42"), "referral");
     assert.equal(grantCampaign("ref-42"), "referral");
-    assert.equal(grantCampaign("claim:abc"), "claim:abc");
+    assert.equal(grantCampaign("claim:abcd1234"), "claim");
+    assert.equal(grantCampaign("ref-welcome-9"), "referral");
+    assert.equal(grantCampaign("grant:plus-50m"), "plus-50m");
   });
 
-  it("groups active grants by campaign, leaving out admins, packs, spent and expired rows", () => {
+  it("groups active grants by campaign, leaving out admins, packs, legacy rows, spent and expired rows", () => {
     const rows = activeGrantsByCampaign(
       [
         account({ githubId: 1, grants: [{ id: "grant:spring", tokens: 5000, used: 1000, left: 4000, expiresAt: NOW + 1 }, { id: "grant:old", tokens: 5000, used: 5000, left: 0, expiresAt: NOW + 1 }] }),
         account({ githubId: 2, grants: [{ id: "grant:spring", tokens: 2000, used: 0, left: 2000, expiresAt: NOW + 1 }, { id: "pack:cs_1", tokens: 9000, used: 0, left: 9000, expiresAt: NOW + 1 }] }),
-        account({ githubId: 3, grants: [{ id: "grant:expired", tokens: 7000, used: 0, left: 7000, expiresAt: NOW - 1 }, { id: "ref-welcome-9", tokens: 1000, used: 0, left: 1000, expiresAt: NOW + 1 }] }),
+        account({ githubId: 3, grants: [{ id: "grant:expired", tokens: 7000, used: 0, left: 7000, expiresAt: NOW - 1 }, { id: "ref-welcome-9", tokens: 1000, used: 0, left: 1000, expiresAt: NOW + 1 }, { id: "claim:abcd1234", tokens: 500, used: 0, left: 500, expiresAt: NOW + 1 }, { id: "4242", tokens: 9000, used: 0, left: 9000, expiresAt: NOW + 1 }] }),
         account({ githubId: 4, isAdmin: true, grants: [{ id: "grant:adminonly", tokens: 9000, used: 0, left: 9000, expiresAt: NOW + 1 }] }),
       ],
       NOW,
@@ -35,6 +37,7 @@ describe("named admin queries: pure", () => {
     assert.deepEqual(rows.map((row) => [row.campaign, row.accounts, row.grants, row.tokens, row.used, row.left]), [
       ["spring", 2, 2, 7000, 1000, 6000],
       ["referral", 1, 1, 1000, 0, 1000],
+      ["claim", 1, 1, 500, 0, 500],
     ]);
     assert.equal(rows[0]!.realLeft, Math.round(6000 / FACTOR));
   });
@@ -126,6 +129,31 @@ describe("GET /admin/queries", () => {
 
     assert.equal((await service.request("GET", "/admin/queries/top-burners?limit=0", { headers: { cookie } })).status, 400);
     assert.equal((await service.request("GET", "/admin/queries/active-grants?limit=5", { headers: { cookie } })).status, 400);
+  });
+
+  it("never returns a claim token: the raw id is never in active-grants or top-burners", async () => {
+    const { service, cookie } = await scenario();
+    const { accountObjectName } = await import("../src/accounts.js");
+    const token = "tkn_0123456789abcdefghijklmnopqrstuvwxyzXYZ";
+    assert.equal(token.length, 43);
+    const doAccount = service.namespaces.ACCOUNT!.getByName(accountObjectName(100)) as { grantTopup(input: unknown): Promise<unknown> };
+    await doAccount.grantTopup({ id: `claim:${token}`, tokens: 5000, createdAt: service.clock.now, expiresAt: service.clock.now + 60 * 86_400_000, model: MODEL });
+
+    for (const path of ["/admin/queries/active-grants", "/admin/queries/top-burners?limit=10"]) {
+      const response = await service.request("GET", path, { headers: { cookie } });
+      assert.equal(response.status, 200, await response.clone().text());
+      const text = await response.text();
+      assert.ok(!text.includes(token), `${path} leaked the claim token`);
+      assert.ok(!text.includes(token.slice(8)), `${path} leaked the token past its 8-character label`);
+      const body = JSON.parse(text) as { rows: Array<Record<string, any>> };
+      if (path.includes("active-grants")) {
+        assert.equal(body.rows[0]!.campaign, "claim");
+        assert.equal(body.rows[0]!.grants, 1);
+      } else {
+        assert.equal(body.rows[0]!.grants[0]!.id, `claim:${token.slice(0, 8)}`);
+        assert.equal(body.rows[0]!.grants[0]!.campaign, "claim");
+      }
+    }
   });
 
   it("finds one account in GET /admin/people by login or acct_id", async () => {

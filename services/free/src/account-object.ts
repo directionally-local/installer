@@ -2218,9 +2218,18 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    */
   async querySnapshot(now: number, config: FreeConfig): Promise<{ plan: string; realTokens: number; requests: number; capped: boolean; grants: Array<{ id: string; tokens: number; used: number; left: number; expiresAt: number }> }> {
     const usage = await this.weekUsageSummary(now, config);
+    // Only grants (topup-pack.ts bonusKinds): admin grants, claim bonuses and referrals. Packs are
+    // purchases and legacy bare-id rows are old dollar top-ups, not grants.
     const grants = (await this.tokenGrants(now))
-      .filter((grant) => !grant.id.startsWith("pack:"))
-      .map((grant) => ({ id: grant.id, tokens: grant.tokens, used: grant.used, left: grant.left, expiresAt: grant.expiresAt }));
+      .filter((grant) => grant.id.startsWith("grant:") || grant.id.startsWith("claim:") || grant.id.startsWith("ref-"))
+      .map((grant) => ({
+        // ENG-234: a notice claim's id is `claim:<43-char bearer token>`; never return the token.
+        id: grant.id.startsWith("claim:") ? `claim:${grant.id.slice("claim:".length, "claim:".length + 8)}` : grant.id,
+        tokens: grant.tokens,
+        used: grant.used,
+        left: grant.left,
+        expiresAt: grant.expiresAt,
+      }));
     return { ...usage, grants };
   }
 

@@ -8844,7 +8844,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     let acctNumber: number | undefined;
     if (acctFilter !== null && acctFilter !== "") {
       acctNumber = parseAccountId(acctFilter.trim());
-      if (acctNumber === undefined) return apiError(400, "invalid_request", "acct_id must be an account id like acct_d3nvsorv85 (GET /admin/people/acct_id=acct_...).");
+      if (acctNumber === undefined) return apiError(400, "invalid_request", "acct_id must be an account id like acct_d3nvsorv85 (GET /admin/people?acct_id=acct_...).");
     }
     const loginKey = loginFilter === null ? "" : loginFilter.trim().replace(/^@/, "").toLowerCase();
     const ordered = people
