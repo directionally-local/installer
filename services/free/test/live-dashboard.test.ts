@@ -496,6 +496,16 @@ function stubSources(service: Service, options: { stripe?: "ok" | "down" } = {})
   return { stripeCalls, externalUrls };
 }
 
+function daily(db: DatabaseSync, day: number, githubId: number, opts: { requests?: number; errors?: number; isAdmin?: number } = {}): void {
+  db.prepare(
+    "INSERT INTO person_daily (day, github_id, is_admin, requests, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, errors) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, ?)",
+  ).run(day, githubId, opts.isAdmin ?? 0, opts.requests ?? 1, opts.errors ?? 0);
+}
+
+function personWithStatus(db: DatabaseSync, id: number, login: string, status: string, at: number): void {
+  db.prepare("INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (?, ?, ?, ?, 'web')").run(id, login, status, at);
+}
+
 function seed(service: Service, db: DatabaseSync): void {
   // Funnel today: two install reports (one anonymous), sign-ups: one normal account, one admin
   // account, one internal_accounts account, one explicitly excluded account, one excluded login
@@ -526,6 +536,48 @@ function seed(service: Service, db: DatabaseSync): void {
   funnelEvent(db, "signup-excluded-login", NOW - 1_000_000, "account_created", 777);
   db.prepare("INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (778, 'blocked-signup', 'blocked', ?, 'web')").run(NOW - 1_000_000);
   funnelEvent(db, "signup-blocked", NOW - 1_000_000, "account_created", 778);
+}
+
+/** Retention seed: three sign-up weeks, activity across them, and excluded accounts. */
+function seedRetention(db: DatabaseSync): void {
+  const dayOf = (ms: number) => Math.floor(ms / DAY);
+  const at = (month: number, day: number) => Date.UTC(2026, month - 1, day);
+  // Cohort A: sign-up week 2026-11-30 (Mon). Four counted people.
+  person(db, 101, "ret-a1", at(12, 1));
+  person(db, 102, "ret-a2", at(12, 2));
+  person(db, 103, "ret-a3", at(12, 3));
+  person(db, 104, "ret-a4", at(12, 4));
+  // Excluded from cohort A: blocked, internal, and admin activity.
+  personWithStatus(db, 105, "ret-blocked", "blocked", at(12, 1));
+  person(db, 106, "ret-internal", at(12, 1));
+  db.prepare("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (106, 'ret-internal', ?, 1)").run(NOW - 10 * DAY);
+  // Cohort B: sign-up week 2026-12-07. Two counted people.
+  person(db, 201, "ret-b1", at(12, 8));
+  person(db, 202, "ret-b2", at(12, 9));
+  // Cohort C: sign-up week 2026-12-14. One counted person.
+  person(db, 301, "ret-c1", at(12, 15));
+
+  // History starts 2026-11-18, before the default 28d range's first UTC day (2026-11-19).
+  daily(db, dayOf(at(11, 18)), 101);
+  // Cohort A week 0: 101 (12-01), 102 (12-02) -> 2 of 4.
+  daily(db, dayOf(at(12, 1)), 101);
+  daily(db, dayOf(at(12, 2)), 102);
+  // Cohort A week 1: 101 (12-08), 103 (12-09), 104 (12-10) -> 3 of 4.
+  daily(db, dayOf(at(12, 8)), 101);
+  daily(db, dayOf(at(12, 9)), 103);
+  daily(db, dayOf(at(12, 10)), 104);
+  // Cohort B week 0: 201 (12-08) -> 1 of 2.
+  daily(db, dayOf(at(12, 8)), 201);
+  // Latest day 2026-12-17: 101, 102, 104 active -> DAU 3; 103 on 12-16 -> WAU 4;
+  // 201 on 12-08 -> MAU 5.
+  daily(db, dayOf(at(12, 16)), 103);
+  daily(db, dayOf(at(12, 17)), 101);
+  daily(db, dayOf(at(12, 17)), 102);
+  daily(db, dayOf(at(12, 17)), 104);
+  // Excluded activity on the latest day must not count.
+  daily(db, dayOf(at(12, 17)), 105);
+  daily(db, dayOf(at(12, 17)), 106);
+  daily(db, dayOf(at(12, 17)), 107, { isAdmin: 1 });
 }
 
 describe("live dashboard: GET /live through the Worker", () => {
@@ -621,23 +673,29 @@ describe("live dashboard: GET /live through the Worker", () => {
   it("renders the stub tabs without fetching any source", async () => {
     const { service, db, token } = await liveWorld();
     seed(service, db);
-    const { stripeCalls } = stubSources(service);
+    const { stripeCalls, externalUrls } = stubSources(service);
     const headers = { "cf-access-jwt-assertion": token };
-    const retention = await service.request("GET", "/live?tab=retention", { headers });
-    assert.equal(retention.status, 200);
-    const retentionBody = await retention.text();
-    assert.match(retentionBody, /ENG-738/);
-    assert.match(retentionBody, /coming in the next slice/);
-    assert.doesNotMatch(retentionBody, /<svg/);
-    assert.equal(stripeCalls.length, 0);
+    // Warm the Access signing-key cache so the stub requests below make no outbound fetch at all.
+    const warm = await service.request("GET", "/live?tab=cache", { headers });
+    assert.equal(warm.status, 200);
+    externalUrls.length = 0;
 
     const cache = await service.request("GET", "/live?tab=cache", { headers });
     assert.equal(cache.status, 200);
-    assert.match(await cache.text(), /ENG-739/);
+    const cacheBody = await cache.text();
+    assert.match(cacheBody, /coming in the next slice/);
+    assert.match(cacheBody, /ENG-739/);
+    assert.doesNotMatch(cacheBody, /<svg/);
 
     const tokenBurn = await service.request("GET", "/live?tab=token-burn", { headers });
     assert.equal(tokenBurn.status, 200);
-    assert.match(await tokenBurn.text(), /ENG-739/);
+    const tokenBurnBody = await tokenBurn.text();
+    assert.match(tokenBurnBody, /coming in the next slice/);
+    assert.match(tokenBurnBody, /ENG-739/);
+    assert.doesNotMatch(tokenBurnBody, /<svg/);
+
+    assert.equal(stripeCalls.length, 0);
+    assert.deepEqual(externalUrls, []);
 
     const unknown = await service.request("GET", "/live?tab=zzz", { headers });
     assert.equal(unknown.status, 200);
@@ -767,6 +825,138 @@ describe("live dashboard: GET /live through the Worker", () => {
     // No secret and no admin ids: no extra exclusions.
     const empty = liveExclusions({ adminGithubIds: new Set([5]) }, undefined);
     assert.deepEqual(empty, { excludeAccounts: [5], excludeLogins: [] });
+  });
+});
+
+describe("live dashboard: Retention tab through the Worker", () => {
+  it("renders the Active users and Cohort retention tiles with charts, heatmap and tables", async () => {
+    const { service, db, token } = await liveWorld();
+    seedRetention(db);
+    const { stripeCalls, externalUrls } = stubSources(service);
+    const headers = { "cf-access-jwt-assertion": token, "cf-access-authenticated-user-email": VIEWER_EMAIL };
+    // Warm the Access signing-key cache so the retention request itself makes no outbound fetch.
+    const warm = await service.request("GET", "/live?tab=cache", { headers });
+    assert.equal(warm.status, 200);
+    externalUrls.length = 0;
+
+    const response = await service.request("GET", "/live?tab=retention", { headers });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+
+    assert.match(body, /<a class="tab active"[^>]*aria-current="page">Retention<\/a>/);
+    assert.match(body, /<section id="tile-activity">/);
+    assert.match(body, /<section id="tile-cohorts">/);
+    assert.match(body, /<h2>Active users<\/h2>/);
+    assert.match(body, /<h2>Cohort retention<\/h2>/);
+    assert.match(body, /2026-11-20 to 2026-12-17 SGT/);
+    assert.doesNotMatch(body, /coming in the next slice/);
+    assert.doesNotMatch(body, /ENG-738/);
+
+    // Latest stat tiles: DAU 3, WAU 4, MAU 5, DAU/MAU 60.0%, labelled with the latest UTC day.
+    assert.match(body, /<span class="label">Latest DAU<\/span><span class="value">3<\/span><span class="caption">2026-12-17 UTC<\/span>/);
+    assert.match(body, /<span class="label">Latest WAU<\/span><span class="value">4<\/span><span class="caption">2026-12-17 UTC<\/span>/);
+    assert.match(body, /<span class="label">Latest MAU<\/span><span class="value">5<\/span><span class="caption">2026-12-17 UTC<\/span>/);
+    assert.match(body, /<span class="label">DAU \/ MAU<\/span><span class="value">60\.0%<\/span><span class="caption">2026-12-17 UTC<\/span>/);
+
+    // Line chart with three series and the legend wording.
+    assert.match(body, /<svg viewBox="0 0 360 190" role="img" aria-label="Active users per UTC day: DAU, WAU and MAU"/);
+    assert.match(body, /class="line line-dau"/);
+    assert.match(body, /class="line line-wau"/);
+    assert.match(body, /class="line line-mau"/);
+    assert.match(body, /DAU — active that day/);
+    assert.match(body, /WAU — active in the trailing 7 days including that day/);
+    assert.match(body, /MAU — active in the trailing 30 days including that day/);
+
+    // Activity table view: 29 UTC days in the default 28d SGT range, latest row 2026-12-17.
+    assert.match(body, /<th class="l">UTC day<\/th><th>DAU<\/th><th>WAU<\/th><th>MAU<\/th>/);
+    assert.match(body, /<tr><td class="l">2026-12-17<\/td><td>3<\/td><td>4<\/td><td>5<\/td><\/tr>/);
+    const activityRows = body.match(/<tr><td class="l">2026-\d\d-\d\d<\/td><td>\d+<\/td><td>\d+<\/td><td>\d+<\/td><\/tr>/g) ?? [];
+    assert.equal(activityRows.length, 29);
+    assert.doesNotMatch(body, /Activity history starts/);
+
+    // Heatmap: cohort rows, percentages with level classes and titles, – for incomplete weeks.
+    assert.match(body, /<table class="heat">/);
+    assert.match(body, /<th class="l">Sign-up week \(Mon UTC\)<\/th><th>Size<\/th><th>W0<\/th><th>W1<\/th>/);
+    assert.match(body, /<tr><td class="l">2026-11-30<\/td><td>4<\/td><td class="cell lv2" title="2 of 4">50%<\/td><td class="cell lv3" title="3 of 4">75%<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">2026-12-07<\/td><td>2<\/td><td class="cell lv2" title="1 of 2">50%<\/td><td class="cell na">–<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">2026-12-14<\/td><td>1<\/td><td class="cell na">–<\/td><td class="cell na">–<\/td><\/tr>/);
+
+    // Average retention curve and its table view.
+    assert.match(body, /Average retention curve/);
+    assert.match(body, /class="line line-avg"/);
+    assert.match(body, /<th class="l">Week<\/th><th>Average retention<\/th><th>Cohorts counted<\/th>/);
+    assert.match(body, /<tr><td class="l">W0<\/td><td>50\.0%<\/td><td>2<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">W1<\/td><td>75\.0%<\/td><td>1<\/td><\/tr>/);
+
+    // Notes.
+    assert.match(body, /Source: person_daily; active day = at least 1 non-error request that UTC day; distinct accounts; blocked, internal and admin accounts excluded\./);
+    assert.match(body, /Weekly cohorts by sign-up week \(people\.admitted_at, Mon–Sun UTC\); week 0 is the sign-up week\./);
+
+    // Retention reads only the Directory: no Stripe and no external data fetch.
+    assert.equal(stripeCalls.length, 0);
+    assert.deepEqual(externalUrls, []);
+  });
+
+  it("applies the selected range to activity days and cohort rows", async () => {
+    const { service, db, token } = await liveWorld();
+    seedRetention(db);
+    stubSources(service);
+    const headers = { "cf-access-jwt-assertion": token };
+
+    const d7 = await (await service.request("GET", "/live?tab=retention&range=7d", { headers })).text();
+    assert.match(d7, /2026-12-11 to 2026-12-17 SGT/);
+    const rows7 = d7.match(/<tr><td class="l">2026-\d\d-\d\d<\/td><td>\d+<\/td><td>\d+<\/td><td>\d+<\/td><\/tr>/g) ?? [];
+    assert.equal(rows7.length, 8);
+    assert.match(d7, /<tr><td class="l">2026-12-10<\/td>/);
+    assert.doesNotMatch(d7, /<tr><td class="l">2026-11-20<\/td>/);
+
+    const custom = await (await service.request("GET", "/live?tab=retention&from=2026-12-07&to=2026-12-17", { headers })).text();
+    assert.match(custom, /2026-12-07 to 2026-12-17 SGT/);
+    // Only sign-up weeks in the range: 2026-12-07 and 2026-12-14, not 2026-11-30.
+    assert.match(custom, /<tr><td class="l">2026-12-07<\/td><td>2<\/td>/);
+    assert.match(custom, /<tr><td class="l">2026-12-14<\/td><td>1<\/td>/);
+    assert.doesNotMatch(custom, /<tr><td class="l">2026-11-30<\/td>/);
+    // One completed week and one partial week: a single W0 column.
+    assert.match(custom, /<th>W0<\/th>/);
+    assert.doesNotMatch(custom, /<th>W1<\/th>/);
+  });
+
+  it("shows the history note when activity history starts after the range start", async () => {
+    const { service, db, token } = await liveWorld();
+    const dayOf = (ms: number) => Math.floor(ms / DAY);
+    person(db, 101, "late-a", Date.UTC(2026, 11, 10));
+    daily(db, dayOf(Date.UTC(2026, 11, 10)), 101);
+    stubSources(service);
+    const response = await service.request("GET", "/live?tab=retention", { headers: { "cf-access-jwt-assertion": token } });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /Activity history starts 2026-12-10 \(UTC\); days before then have no data\./);
+    // Points start at historyStart, not at the range's first UTC day.
+    assert.match(body, /<tr><td class="l">2026-12-10<\/td>/);
+    assert.doesNotMatch(body, /<tr><td class="l">2026-11-19<\/td>/);
+  });
+
+  it("shows empty states when there is no activity or no sign-ups", async () => {
+    const { service, token } = await liveWorld();
+    stubSources(service);
+    const response = await service.request("GET", "/live?tab=retention", { headers: { "cf-access-jwt-assertion": token } });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /No activity recorded yet\./);
+    assert.match(body, /No sign-ups in the selected range\./);
+    assert.match(body, /Source: person_daily/);
+    assert.match(body, /Weekly cohorts by sign-up week/);
+  });
+
+  it("keeps the Retention tab fail-closed without a valid Access token", async () => {
+    const { service, db } = await liveWorld();
+    seedRetention(db);
+    stubSources(service);
+    const noToken = await service.request("GET", "/live?tab=retention", {});
+    assert.equal(noToken.status, 403);
+    const body = await noToken.text();
+    assert.match(body, /Sign in through Cloudflare Access/);
+    assert.doesNotMatch(body, /Active users|Cohort retention|Latest DAU/);
   });
 });
 

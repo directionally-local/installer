@@ -7,7 +7,7 @@ import { escapeHtml } from "../../shared/src/html.js";
 import { BRAND_ORIGIN, BRAND_TOKENS, PRODUCT_NAME } from "./pages.js";
 import { shell } from "./dashboard-page.js";
 import type { CampaignReadout } from "./campaign-readout.js";
-import type { LiveBucket, LiveRange, LiveRangeBucket, LiveRangeStats, LiveReferrals, LiveTab } from "./live-stats.js";
+import type { LiveActivityPoint, LiveActivityStats, LiveBucket, LiveCohortStats, LiveRange, LiveRangeBucket, LiveRangeStats, LiveReferrals, LiveTab } from "./live-stats.js";
 import { DAY_MS } from "./week.js";
 import type { AiReferralsData, MrrData, SiteFunnelData, Tile } from "./live-dashboard.js";
 
@@ -71,7 +71,7 @@ button:hover { border-color: var(--ink); }
 form { display: inline; margin: 0; }
 .tiles { display: flex; flex-direction: column; }
 .tiles > section { margin-top: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
-#tile-mrr { order: 1; } #tile-growth { order: 2; } #tile-paid { order: 3; } #tile-funnel { order: 4; } #tile-referrals { order: 5; } #tile-attribution { order: 6; } #tile-siteFunnel { order: 7; } #tile-aiReferrals { order: 8; } #tile-stub { order: 1; }
+#tile-mrr { order: 1; } #tile-growth { order: 2; } #tile-paid { order: 3; } #tile-funnel { order: 4; } #tile-referrals { order: 5; } #tile-attribution { order: 6; } #tile-siteFunnel { order: 7; } #tile-aiReferrals { order: 8; } #tile-activity { order: 1; } #tile-cohorts { order: 2; } #tile-stub { order: 1; }
 .badge { font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line); color: var(--muted); }
 .badge.warn { border-color: var(--accent); color: var(--accent); }
 .figure { margin: 0 0 8px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
@@ -115,10 +115,37 @@ input[type="date"] { font: 500 12.5px var(--mono); padding: 4px 6px; border: 1px
 .chart .grid { stroke: var(--line); stroke-width: 1; }
 .chart .axis-text { fill: var(--muted); font: 500 11px var(--mono); }
 .chart .peak-text { fill: var(--ink); font: 600 11px var(--mono); }
+.chart .line { fill: none; stroke-width: 2; }
+.chart .line-dau { stroke: var(--ink); }
+.chart .line-wau { stroke: var(--accent); }
+.chart .line-mau { stroke: var(--muted); }
+.chart .line-avg { stroke: var(--accent); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 6px 0 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--muted); }
+.legend li { display: inline-flex; align-items: center; gap: 6px; }
+.key { display: inline-block; width: 14px; height: 3px; border-radius: 2px; background: var(--muted); flex: none; }
+.key-dau { background: var(--ink); }
+.key-wau { background: var(--accent); }
+.key-mau { background: var(--muted); }
+.key-avg { background: var(--accent); }
+.stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0 0 10px; }
+.stat { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--bg); min-width: 0; }
+.stat .label { display: block; font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.stat .value { display: block; font: 700 22px/1.15 var(--mono); letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.stat .caption { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; }
+.heat { border-collapse: separate; border-spacing: 2px; width: auto; min-width: 100%; }
+.heat th, .heat td { border-bottom: 0; padding: 5px 6px; }
+.heat td.cell { text-align: center; font-family: var(--mono); font-size: 12px; border-radius: 5px; }
+.heat .lv0 { background: var(--bg); color: var(--muted); }
+.heat .lv1 { background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+.heat .lv2 { background: color-mix(in srgb, var(--accent) 25%, var(--surface)); }
+.heat .lv3 { background: color-mix(in srgb, var(--accent) 45%, var(--surface)); }
+.heat .lv4 { background: color-mix(in srgb, var(--accent) 65%, var(--surface)); }
+.heat .na { color: var(--muted); }
 .toggle { display: inline-flex; gap: 4px; }
 .scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
 details.table-view { margin-top: 8px; }
 details.table-view summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+@media (min-width: 560px) { .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (max-width: 480px) { .custom-range { width: 100%; } .custom-range label { flex: 1 1 140px; } input[type="date"] { width: 100%; } }
 `;
 
@@ -474,9 +501,191 @@ export function renderPaidTile(stats: Tile<LiveRangeStats>, input: { range: Live
   return renderTileOpen("paid", "Paid customers", body, stats.fetchedAt, badge);
 }
 
-export function renderStubTile(tab: "retention" | "token-burn" | "cache", _now: number): string {
+function activityChart(points: LiveActivityPoint[]): string {
+  const left = 26;
+  const right = 6;
+  const top = 18;
+  const bottom = 20;
+  const plotW = 360 - left - right;
+  const plotH = 190 - top - bottom;
+  const baseline = top + plotH;
+  const max = Math.max(0, ...points.map((point) => Math.max(point.dau, point.wau, point.mau)));
+  let niceMax = 1;
+  if (max > 0) {
+    const base = 10 ** Math.floor(Math.log10(max));
+    niceMax = [1, 2, 2.5, 5, 10].map((m) => m * base).find((candidate) => candidate >= max) ?? 10 * base;
+  }
+  const n = points.length;
+  const xAt = (index: number) => (n <= 1 ? left + plotW / 2 : left + (index * plotW) / (n - 1));
+  const yAt = (value: number) => baseline - (value / niceMax) * plotH;
+  let svg = "";
+  svg += `<line class="grid" x1="${left}" y1="${top}" x2="${left + plotW}" y2="${top}"></line>`;
+  svg += `<line class="grid" x1="${left}" y1="${baseline}" x2="${left + plotW}" y2="${baseline}"></line>`;
+  const niceLabel = Number.isInteger(niceMax) ? num(niceMax) : String(niceMax);
+  svg += `<text class="axis-text" x="${left - 4}" y="${top + 3}" text-anchor="end">${escapeHtml(niceLabel)}</text>`;
+  svg += `<text class="axis-text" x="${left - 4}" y="${baseline + 3}" text-anchor="end">0</text>`;
+  const path = (field: "dau" | "wau" | "mau") =>
+    points.map((point, index) => `${index === 0 ? "M" : "L"} ${svgCoord(xAt(index))} ${svgCoord(yAt(point[field]))}`).join(" ");
+  svg += `<path class="line line-dau" d="${path("dau")}"></path>`;
+  svg += `<path class="line line-wau" d="${path("wau")}"></path>`;
+  svg += `<path class="line line-mau" d="${path("mau")}"></path>`;
+  if (n > 0) {
+    const tickCount = Math.min(6, n);
+    const indices: number[] = [];
+    for (let k = 0; k < tickCount; k += 1) {
+      const index = tickCount === 1 ? 0 : Math.round((k * (n - 1)) / (tickCount - 1));
+      if (!indices.includes(index)) indices.push(index);
+    }
+    for (const index of indices) {
+      const tx = Math.min(left + plotW, Math.max(left, xAt(index)));
+      svg += `<text class="axis-text" x="${svgCoord(tx)}" y="184" text-anchor="middle">${escapeHtml(points[index]!.day.slice(5))}</text>`;
+    }
+  }
+  return `<figure class="chart"><svg viewBox="0 0 360 190" role="img" aria-label="Active users per UTC day: DAU, WAU and MAU" preserveAspectRatio="xMidYMid meet">${svg}</svg></figure>`;
+}
+
+function cohortAverageChart(weeks: number, averages: Array<number | null>): string {
+  const left = 26;
+  const right = 6;
+  const top = 18;
+  const bottom = 20;
+  const plotW = 360 - left - right;
+  const plotH = 190 - top - bottom;
+  const baseline = top + plotH;
+  const xAt = (index: number) => (weeks <= 1 ? left + plotW / 2 : left + (index * plotW) / (weeks - 1));
+  const yAt = (value: number) => baseline - (value / 100) * plotH;
+  let svg = "";
+  for (const tick of [0, 50, 100]) {
+    const y = yAt(tick);
+    svg += `<line class="grid" x1="${left}" y1="${svgCoord(y)}" x2="${left + plotW}" y2="${svgCoord(y)}"></line>`;
+    svg += `<text class="axis-text" x="${left - 4}" y="${svgCoord(y + 3)}" text-anchor="end">${tick}</text>`;
+  }
+  const segments: string[] = [];
+  let penDown = false;
+  for (let k = 0; k < weeks; k += 1) {
+    const value = averages[k];
+    if (value === null || value === undefined) {
+      penDown = false;
+      continue;
+    }
+    segments.push(`${penDown ? "L" : "M"} ${svgCoord(xAt(k))} ${svgCoord(yAt(value))}`);
+    penDown = true;
+  }
+  svg += `<path class="line line-avg" d="${segments.join(" ")}"></path>`;
+  if (weeks > 0) {
+    const tickCount = Math.min(6, weeks);
+    const indices: number[] = [];
+    for (let k = 0; k < tickCount; k += 1) {
+      const index = tickCount === 1 ? 0 : Math.round((k * (weeks - 1)) / (tickCount - 1));
+      if (!indices.includes(index)) indices.push(index);
+    }
+    for (const index of indices) {
+      const tx = Math.min(left + plotW, Math.max(left, xAt(index)));
+      svg += `<text class="axis-text" x="${svgCoord(tx)}" y="184" text-anchor="middle">W${index}</text>`;
+    }
+  }
+  return `<figure class="chart"><svg viewBox="0 0 360 190" role="img" aria-label="Average retention curve" preserveAspectRatio="xMidYMid meet">${svg}</svg></figure>`;
+}
+
+function formatRetention(value: number): string {
+  return Number.isInteger(value) ? `${value}%` : `${value.toFixed(1)}%`;
+}
+
+function retentionLevel(value: number): number {
+  if (value <= 0) return 0;
+  if (value <= 25) return 1;
+  if (value <= 50) return 2;
+  if (value <= 75) return 3;
+  return 4;
+}
+
+export function renderActivityTile(result: Tile<LiveActivityStats>, input: { range: LiveRange }): string {
+  const { range } = input;
+  const badge = `<span class="badge">${escapeHtml(range.fromDay)} to ${escapeHtml(range.toDay)} SGT</span>`;
+  if (!result.ok) return renderTileOpen("activity", "Active users", tileErrorHtml(result), result.fetchedAt, badge);
+  const d = result.data;
+  const latest = d.points[d.points.length - 1];
+  let body = "";
+  if (latest) {
+    body += `<div class="stats">`;
+    body += `<div class="stat"><span class="label">Latest DAU</span><span class="value">${escapeHtml(num(latest.dau))}</span><span class="caption">${escapeHtml(latest.day)} UTC</span></div>`;
+    body += `<div class="stat"><span class="label">Latest WAU</span><span class="value">${escapeHtml(num(latest.wau))}</span><span class="caption">${escapeHtml(latest.day)} UTC</span></div>`;
+    body += `<div class="stat"><span class="label">Latest MAU</span><span class="value">${escapeHtml(num(latest.mau))}</span><span class="caption">${escapeHtml(latest.day)} UTC</span></div>`;
+    body += `<div class="stat"><span class="label">DAU / MAU</span><span class="value">${escapeHtml(pct(latest.dau, latest.mau))}</span><span class="caption">${escapeHtml(latest.day)} UTC</span></div>`;
+    body += `</div>`;
+    body += activityChart(d.points);
+    body += `<ul class="legend">`;
+    body += `<li><span class="key key-dau"></span>DAU — active that day</li>`;
+    body += `<li><span class="key key-wau"></span>WAU — active in the trailing 7 days including that day</li>`;
+    body += `<li><span class="key key-mau"></span>MAU — active in the trailing 30 days including that day</li>`;
+    body += `</ul>`;
+    const rows = d.points
+      .map((point) => `<tr><td class="l">${escapeHtml(point.day)}</td><td>${escapeHtml(num(point.dau))}</td><td>${escapeHtml(num(point.wau))}</td><td>${escapeHtml(num(point.mau))}</td></tr>`)
+      .join("");
+    body += `<details class="table-view"><summary>Table view</summary><div class="scroll"><table><thead><tr><th class="l">UTC day</th><th>DAU</th><th>WAU</th><th>MAU</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+  } else {
+    body += `<p class="muted">No activity recorded yet.</p>`;
+  }
+  const firstUtcDay = new Date(Math.floor(range.fromMs / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
+  if (d.historyStart && d.historyStart > firstUtcDay) {
+    body += `<p class="note">Activity history starts ${escapeHtml(d.historyStart)} (UTC); days before then have no data.</p>`;
+  }
+  body += `<p class="note">Source: person_daily; active day = at least 1 non-error request that UTC day; distinct accounts; blocked, internal and admin accounts excluded.</p>`;
+  return renderTileOpen("activity", "Active users", body, result.fetchedAt, badge);
+}
+
+export function renderCohortsTile(result: Tile<LiveCohortStats>, input: { range: LiveRange }): string {
+  const { range } = input;
+  const badge = `<span class="badge">${escapeHtml(range.fromDay)} to ${escapeHtml(range.toDay)} SGT</span>`;
+  if (!result.ok) return renderTileOpen("cohorts", "Cohort retention", tileErrorHtml(result), result.fetchedAt, badge);
+  const d = result.data;
+  let body = "";
+  if (d.cohorts.length === 0) {
+    body += `<p class="muted">No sign-ups in the selected range.</p>`;
+  } else {
+    const weekHeaders = Array.from({ length: d.weeks }, (_, k) => `<th>W${k}</th>`).join("");
+    const rows = d.cohorts
+      .map((cohort) => {
+        const cells = Array.from({ length: d.weeks }, (_, k) => {
+          const active = cohort.active[k];
+          if (active === null || active === undefined) return `<td class="cell na">–</td>`;
+          const value = cohort.retention[k] ?? (cohort.size > 0 ? Math.round((active / cohort.size) * 1000) / 10 : 0);
+          const level = retentionLevel(value);
+          return `<td class="cell lv${level}" title="${escapeHtml(`${active} of ${cohort.size}`)}">${escapeHtml(formatRetention(value))}</td>`;
+        }).join("");
+        return `<tr><td class="l">${escapeHtml(cohort.week)}</td><td>${escapeHtml(num(cohort.size))}</td>${cells}</tr>`;
+      })
+      .join("");
+    body += `<div class="scroll"><table class="heat"><thead><tr><th class="l">Sign-up week (Mon UTC)</th><th>Size</th>${weekHeaders}</tr></thead><tbody>${rows}</tbody></table></div>`;
+    const averages: Array<number | null> = [];
+    const counted: number[] = [];
+    for (let k = 0; k < d.weeks; k += 1) {
+      let activeSum = 0;
+      let sizeSum = 0;
+      let cohortsCounted = 0;
+      for (const cohort of d.cohorts) {
+        const active = cohort.active[k];
+        if (active === null || active === undefined) continue;
+        activeSum += active;
+        sizeSum += cohort.size;
+        cohortsCounted += 1;
+      }
+      averages.push(sizeSum > 0 ? Math.round((activeSum / sizeSum) * 1000) / 10 : null);
+      counted.push(cohortsCounted);
+    }
+    body += `<p class="caption">Average retention curve</p>`;
+    body += cohortAverageChart(d.weeks, averages);
+    const avgRows = averages
+      .map((value, k) => `<tr><td class="l">W${k}</td><td>${value === null ? "–" : escapeHtml(`${value.toFixed(1)}%`)}</td><td>${escapeHtml(num(counted[k] ?? 0))}</td></tr>`)
+      .join("");
+    body += `<details class="table-view"><summary>Table view</summary><div class="scroll"><table><thead><tr><th class="l">Week</th><th>Average retention</th><th>Cohorts counted</th></tr></thead><tbody>${avgRows}</tbody></table></div></details>`;
+  }
+  body += `<p class="note">Weekly cohorts by sign-up week (people.admitted_at, Mon–Sun UTC); week 0 is the sign-up week. Retention = share of the cohort with at least 1 active day in that week since sign-up. Weeks not yet complete show –. Blocked, internal and admin accounts excluded.</p>`;
+  return renderTileOpen("cohorts", "Cohort retention", body, result.fetchedAt, badge);
+}
+
+export function renderStubTile(tab: "token-burn" | "cache", _now: number): string {
   const copy = {
-    retention: { title: "Retention", text: "Coming in the next slice: DAU/WAU/MAU graph and weekly cohort retention (ENG-738)." },
     "token-burn": { title: "Token burn", text: "Coming in the next slice: token burn by model and provider, with a daily per-account rollup (ENG-739)." },
     cache: { title: "Cache", text: "Coming in the next slice: a dedicated cache tab (ENG-739)." },
   }[tab];

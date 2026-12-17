@@ -14,7 +14,7 @@ import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, looku
 import type { DownloadCount, InstallCount } from "./telemetry.js";
 import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type Touch, type WebFunnelRow, type WebStep } from "./web-signup.js";
 import { campaignReadout as readCampaigns, type CampaignReadout, type ReadoutInput } from "./campaign-readout.js";
-import { liveFunnelStats, liveRangeStats, liveReferralStats, type LiveBucket, type LiveExclusions, type LiveFunnelStats, type LiveRangeStats, type LiveReferrals } from "./live-stats.js";
+import { liveActivityStats, liveCohortStats, liveFunnelStats, liveRangeStats, liveReferralStats, type LiveActivityStats, type LiveBucket, type LiveCohortStats, type LiveExclusions, type LiveFunnelStats, type LiveRangeStats, type LiveReferrals } from "./live-stats.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
@@ -5179,6 +5179,16 @@ export class DirectoryObject extends DurableObject {
   /** ENG-737: funnel totals and per-bucket sign-ups/paid for a selected range (live-stats.ts). */
   async liveRange(input: { from: number; to: number; bucket: LiveBucket } & LiveExclusions): Promise<LiveRangeStats> {
     return liveRangeStats(this.ctx.storage.sql, input);
+  }
+
+  /** ENG-738: DAU / WAU / MAU per UTC day for a selected range (live-stats.ts). */
+  async liveActivity(input: { from: number; to: number } & LiveExclusions): Promise<LiveActivityStats> {
+    return liveActivityStats(this.ctx.storage.sql, input);
+  }
+
+  /** ENG-738: weekly sign-up cohort retention for a selected range (live-stats.ts). */
+  async liveCohorts(input: { from: number; to: number; now: number } & LiveExclusions): Promise<LiveCohortStats> {
+    return liveCohortStats(this.ctx.storage.sql, input);
   }
 
   /** ENG-737: earliest timestamp on record across funnel events and admitted people, or null. */
