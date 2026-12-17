@@ -40,6 +40,11 @@ async function checkout(service: Service, body: Record<string, unknown>, token?:
   return service.request("POST", "/web/checkout/plan", { body, headers: DL, ...(token ? { token } : {}) });
 }
 
+async function errorMessage(response: Response): Promise<string> {
+  const body = (await response.json()) as { error?: { message?: string } };
+  return body.error?.message ?? "";
+}
+
 async function accountOf(service: Service, token: string): Promise<Record<string, any>> {
   const response = await service.request("GET", "/web/account", { token, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
@@ -112,12 +117,20 @@ describe("seats: Checkout quantity and coupon", () => {
     for (const quantity of [0, -2, 1.5, "2", 10_001]) {
       const response = await checkout(service, { plan: "plus", quantity });
       assert.equal(response.status, 400, JSON.stringify(quantity));
-      assert.equal(await errorCode(response), "invalid_quantity");
+      assert.equal(await errorCode(response.clone()), "invalid_quantity");
+      const message = await errorMessage(response);
+      assert.equal(message, "Send quantity as a whole number of teams from 1 to 10000.");
+      assert.doesNotMatch(message, /\bseats?\b/i);
     }
     for (const plan of ["lite", "fast60"]) {
       const response = await checkout(service, { plan, quantity: 2 });
       assert.equal(response.status, 400);
-      assert.equal(await errorCode(response), "seats_not_available");
+      assert.equal(await errorCode(response.clone()), "seats_not_available");
+      const message = await errorMessage(response);
+      if (plan === "lite") {
+        assert.equal(message, "dl.new Lite doesn't have teams. Teams are for Starter, Plus and Max.");
+        assert.doesNotMatch(message, /\bseats?\b/i);
+      }
       // One seat is still a plain plan Checkout on those plans.
       assert.equal((await checkout(service, { plan, quantity: 1 })).status, 200);
     }
@@ -256,7 +269,11 @@ describe("seats: add and remove seats", () => {
     for (const body of [{ seats: 0 }, { seats: 10_001 }, { delta: -2 }, { delta: 1.5 }]) {
       const response = await service.request("POST", "/web/billing/seats", { token, body, headers: DL });
       assert.equal(response.status, 400, JSON.stringify(body));
-      assert.equal(await errorCode(response), "invalid_quantity");
+      assert.equal(await errorCode(response.clone()), "invalid_quantity");
+      const message = await errorMessage(response);
+      assert.ok(message.startsWith("Send a whole number of 1 to "), message);
+      assert.ok(message.endsWith(" teams."), message);
+      assert.doesNotMatch(message, /\bseats?\b/i);
     }
     stripe.declineNext = true;
     const declined = await service.request("POST", "/web/billing/seats", { token, body: { seats: 4 }, headers: DL });
@@ -267,7 +284,19 @@ describe("seats: add and remove seats", () => {
     const lite = await paidAccount(service, stripe, "lite", "lite@example.com");
     const refused = await service.request("POST", "/web/billing/seats", { token: lite.token, body: { delta: 1 }, headers: DL });
     assert.equal(refused.status, 400);
-    assert.equal(await errorCode(refused), "seats_not_available");
+    assert.equal(await errorCode(refused.clone()), "seats_not_available");
+    const refusedMessage = await errorMessage(refused);
+    assert.equal(refusedMessage, "dl.new Lite doesn't have teams. Teams are for Starter, Plus and Max.");
+    assert.doesNotMatch(refusedMessage, /\bseats?\b/i);
+    // A signed-in account with no plan or subscription has nothing to change.
+    const ended = await paidAccount(service, stripe, "starter", "ended@example.com");
+    await webhook(service, "customer.subscription.deleted", { ...stripe.subscriptionObject(stripe.subscriptions.get(ended.session.subscription!)!), status: "canceled" });
+    const none = await service.request("POST", "/web/billing/seats", { token: ended.token, body: { delta: 1 }, headers: DL });
+    assert.equal(none.status, 404);
+    assert.equal(await errorCode(none.clone()), "no_subscription");
+    const noneMessage = await errorMessage(none);
+    assert.equal(noneMessage, "This account has no plan to change teams on. Pick one at dl.new.");
+    assert.doesNotMatch(noneMessage, /\bseats?\b/i);
   });
 });
 
