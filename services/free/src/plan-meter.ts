@@ -411,6 +411,45 @@ export function claimGrantNotice(sql: MeterSql, grantId: string, now: number): b
   return sql.exec("INSERT OR IGNORE INTO grant_notices (grant_id, shown_at) VALUES (?, ?) RETURNING grant_id", grantId, now).toArray().length > 0;
 }
 
+/** ENG-719: whether an unclaimed, unexpired admin grant with tokens left exists. */
+export function pendingAdminGrantExists(sql: MeterSql, now: number): boolean {
+  return (
+    sql
+      .exec(
+        `SELECT 1 FROM topups t
+         WHERE t.id LIKE 'grant:%' AND t.id NOT LIKE 'grant:auto-cap-%' AND t.tokens > 0 AND t.expires_at > ? AND t.used < t.tokens
+           AND NOT EXISTS (SELECT 1 FROM grant_notices g WHERE g.grant_id = t.id)
+         LIMIT 1`,
+        now,
+      )
+      .toArray().length > 0
+  );
+}
+
+/**
+ * ENG-719: the cheap meta flag the request path reads before any tokenGrants RPC. "0" means no
+ * admin-grant notice is pending; "1" means one may be. An account from before the flag existed
+ * (undefined) computes it once from the topups and persists the answer.
+ */
+export function grantNoticeDue(sql: MeterSql, now: number): boolean {
+  const flag = readMeta(sql, META.grantNotice);
+  if (flag === "0") return false;
+  if (flag === "1") return true;
+  const pending = pendingAdminGrantExists(sql, now);
+  writeMeta(sql, META.grantNotice, pending ? "1" : "0");
+  return pending;
+}
+
+/** ENG-719: marks that an admin grant was created or restored, so the next request checks for a notice. */
+export function markGrantNoticePending(sql: MeterSql): void {
+  writeMeta(sql, META.grantNotice, "1");
+}
+
+/** ENG-719: clears the flag once no unclaimed admin grant remains. */
+export function refreshGrantNoticeFlag(sql: MeterSql, now: number): void {
+  if (!pendingAdminGrantExists(sql, now)) writeMeta(sql, META.grantNotice, "0");
+}
+
 /** Claims a once-a-week notice: true the first time for this week and key, false after. */
 export function claimNotice(sql: MeterSql, key: string, now: number): boolean {
   const week = weekStart(now);
@@ -463,6 +502,8 @@ export const META = {
   teamTier: "team_tier",
   /** When the seat ends (Unix ms; ENG-189): the tier holds until then, then the account is on Free. */
   teamUntil: "team_until",
+  /** ENG-719: "1" when a one-time admin-grant notice may be due, "0" when none is; absent on older accounts. */
+  grantNotice: "plan_grant_notice",
 } as const;
 
 export function readMeta(sql: MeterSql, key: string): string | undefined {

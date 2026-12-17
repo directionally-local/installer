@@ -193,6 +193,30 @@ export function packTokenLabel(realTokens: number): string {
   return String(realTokens);
 }
 
+/**
+ * ENG-719: how a real token count reads in the in-tool grant notice: 987.7M, 1.5B, 500K.
+ * Below 1,000 it is the rounded whole number; otherwise the largest unit (B, M, K) at or below
+ * the count, rounded to one decimal with a trailing ".0" trimmed. A rounded 1000 carries up to
+ * the next unit (999,999,999 -> "1B", 999,950 -> "1M").
+ */
+export function realTokenLabel(realTokens: number): string {
+  if (realTokens < 1_000) return String(Math.round(realTokens));
+  const units: ReadonlyArray<[number, string]> = [
+    [1_000_000_000, "B"],
+    [1_000_000, "M"],
+    [1_000, "K"],
+  ];
+  let index = units.findIndex(([unit]) => realTokens >= unit);
+  if (index < 0) index = units.length - 1;
+  let value = Math.round((realTokens / units[index]![0]) * 10) / 10;
+  if (value >= 1_000 && index > 0) {
+    index -= 1;
+    value = Math.round((realTokens / units[index]![0]) * 10) / 10;
+  }
+  const text = Number.isInteger(value) ? String(value) : value.toFixed(1);
+  return `${text}${units[index]![1]}`;
+}
+
 /** The line a pack's Stripe product and receipt name: "DeepSeek top-up: 1B tokens, 90 days". */
 export function packProductName(pack: TopupPack): string {
   return `DeepSeek top-up: ${packTokenLabel(pack.realDeepseekTokens)} tokens, ${pack.days} days`;
