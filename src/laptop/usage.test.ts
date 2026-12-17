@@ -302,6 +302,68 @@ describe("dl usage", () => {
     assert.match(result.out, /\$3\.50 credit left/);
   });
 
+  it("shows an admin grant in real tokens with its expiry, never the counted top-up line", async () => {
+    const me = {
+      ...freeMe,
+      topupTokensLeft: 64_100_000,
+      topupUsdLeft: 3.5,
+      bonuses: [{ kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000_000, expiresAt: "2027-03-14T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1017" }],
+    };
+    const fake = fakeFetch({ "GET /v1/me": { status: 200, body: me }, "GET /v1/usage": { status: 200, body: freeUsage } });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /Grant from dl\.new/);
+    assert.match(result.out, /1B left · expires 14 Mar/);
+    assert.doesNotMatch(result.out, /64\.1M/);
+    assert.doesNotMatch(result.out, /Top-up\s+.*tokens left/);
+    assert.match(result.out, /\$3\.50 credit left/);
+  });
+
+  it("shows multiple bonuses in the service's order, with B and M labels", async () => {
+    const me = {
+      ...freeMe,
+      bonuses: [
+        { kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000_000, expiresAt: "2027-03-14T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1017" },
+        { kind: "pack", label: "Top-up pack", realTokensLeft: 1_500_000_000, expiresAt: "2027-04-02T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1017" },
+        { kind: "bonus", label: "Bonus from dl.new", realTokensLeft: 500_000_000, expiresAt: "2027-05-01T00:00:00.000Z", model: null },
+      ],
+    };
+    const fake = fakeFetch({ "GET /v1/me": { status: 200, body: me }, "GET /v1/usage": { status: 200, body: freeUsage } });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    const grant = result.out.indexOf("Grant from dl.new");
+    const pack = result.out.indexOf("Top-up pack");
+    const bonus = result.out.indexOf("Bonus from dl.new");
+    assert.ok(grant >= 0 && pack > grant && bonus > pack, result.out);
+    assert.match(result.out, /1B left · expires 14 Mar/);
+    assert.match(result.out, /1\.5B left · expires 2 Apr/);
+    assert.match(result.out, /500M left · expires 1 May/);
+  });
+
+  it("skips the counted top-up line when the service sends an empty bonuses array", async () => {
+    const me = { ...freeMe, topupTokensLeft: 64_100_000, bonuses: [] };
+    const fake = fakeFetch({ "GET /v1/me": { status: 200, body: me }, "GET /v1/usage": { status: 200, body: freeUsage } });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.doesNotMatch(result.out, /64\.1M/);
+    assert.doesNotMatch(result.out, /tokens left/);
+  });
+
+  it("includes bonuses in --json and drops invalid rows", async () => {
+    const bonuses = [
+      { kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000_000, expiresAt: "2027-03-14T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1017" },
+      { kind: "grant", label: "", realTokensLeft: 1, expiresAt: "2027-03-14T00:00:00.000Z" },
+      { kind: "grant", label: "Bad", realTokensLeft: -1, expiresAt: "2027-03-14T00:00:00.000Z" },
+      { kind: "grant", label: "Bad date", realTokensLeft: 1, expiresAt: "not-a-date" },
+    ];
+    const me = { ...freeMe, bonuses };
+    const fake = fakeFetch({ "GET /v1/me": { status: 200, body: me }, "GET /v1/usage": { status: 200, body: freeUsage } });
+    const result = await run(["--json"], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    const view = JSON.parse(result.out);
+    assert.deepEqual(view.bonuses, [bonuses[0]]);
+  });
+
   it("answers --help, and a bad argument is an error", async () => {
     const help = await run(["--help"], { fetch: fakeFetch({}).fetch });
     assert.equal(help.code, 0);

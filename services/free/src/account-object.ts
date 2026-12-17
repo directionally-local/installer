@@ -30,7 +30,7 @@ import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { InternalAccountError } from "./internal-accounts.js";
-import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimFreeNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, recordTopupMeter, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
+import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, recordTopupMeter, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
@@ -1128,6 +1128,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /** Claims a once-a-week notice (the 80% warning per model): true only the first time this week. */
   async claimPlanNotice(key: string, now: number): Promise<boolean> {
     return claimNotice(this.ctx.storage.sql, key, now);
+  }
+
+  /** ENG-719: claims a one-time in-tool grant notice: true only the first time ever for this grant id. */
+  async claimGrantNotice(grantId: string, now: number): Promise<boolean> {
+    return claimGrantNotice(this.ctx.storage.sql, grantId, now);
   }
 
   /** ENG-702: claims one of the Free plan's weekly prompt emails (free_80 warning, free_100 cap) atomically. */

@@ -64,6 +64,15 @@ export interface UsageCapacityFull {
   limit?: number;
 }
 
+/** One bonus as /v1/me sends it (ENG-121, ENG-719): real tokens left, never counted units. */
+export interface UsageBonus {
+  kind?: string;
+  label: string;
+  realTokensLeft: number;
+  expiresAt: string;
+  model?: string | null;
+}
+
 export interface UsageView {
   login: string;
   /** "Free", "dl Pro", "Starter", "Plus" or "Max". */
@@ -73,6 +82,8 @@ export interface UsageView {
   bonus?: { leftUsd: number; weeklyUsd: number };
   topupTokensLeft?: number;
   topupUsdLeft?: number;
+  /** ENG-719: each bonus in real tokens (grants, packs, claims, referrals), in the service's order. */
+  bonuses?: UsageBonus[];
   /** When the week's allowance comes back (ISO time). */
   resetsAt?: string;
   /** Present only while the shared Free pool is full. */
@@ -271,6 +282,20 @@ export function usageView(me: Rec, usage: Rec): UsageView {
   const bonus = bonusBody.enabled === true && bonusBody.granted === true && weeklyUsd !== undefined && weeklyUsd > 0 && bonusLeft !== undefined ? { leftUsd: bonusLeft, weeklyUsd } : undefined;
   const topupTokensLeft = num(me.topupTokensLeft);
   const topupUsdLeft = num(me.topupUsdLeft);
+  // ENG-719: only when the service sends a bonuses array (an old service sends none, and its
+  // counted topupTokensLeft line stays as it was). Each row is validated; bad rows are dropped.
+  const bonuses = Array.isArray(me.bonuses)
+    ? me.bonuses.flatMap((entry) => {
+        const row = rec(entry);
+        const label = str(row.label);
+        const realTokensLeft = num(row.realTokensLeft);
+        const expiresAt = typeof row.expiresAt === "string" && Number.isFinite(Date.parse(row.expiresAt)) ? row.expiresAt : undefined;
+        if (label === undefined || realTokensLeft === undefined || expiresAt === undefined) return [];
+        const kind = str(row.kind);
+        const model = typeof row.model === "string" ? row.model : row.model === null ? null : undefined;
+        return [{ ...(kind ? { kind } : {}), label, realTokensLeft, expiresAt, ...(model !== undefined ? { model } : {}) }];
+      })
+    : undefined;
   const resetsAt = resetsAtOf(usage, me);
   const notice = str(rec(usage.deepseekCapState).notice);
 
@@ -300,12 +325,27 @@ export function usageView(me: Rec, usage: Rec): UsageView {
     plan,
     models: rows,
     ...(bonus ? { bonus } : {}),
-    ...(topupTokensLeft !== undefined && topupTokensLeft > 0 ? { topupTokensLeft } : {}),
+    ...(bonuses === undefined && topupTokensLeft !== undefined && topupTokensLeft > 0 ? { topupTokensLeft } : {}),
     ...(topupUsdLeft !== undefined && topupUsdLeft > 0 ? { topupUsdLeft } : {}),
+    ...(bonuses !== undefined ? { bonuses } : {}),
     ...(resetsAt ? { resetsAt } : {}),
     ...(capacityFull ? { capacityFull } : {}),
     ...(notice ? { notice } : {}),
   };
+}
+
+/** Real tokens for a bonus: 1B, 1.5B, 500M, 250M, 12.3k, 500. Never counted units. */
+function formatRealTokens(n: number): string {
+  if (n >= 1_000_000_000) {
+    const tenths = Math.floor(n / 100_000_000);
+    return `${(tenths / 10).toFixed(1).replace(/\.0$/, "")}B`;
+  }
+  return formatTokens(n);
+}
+
+/** A bonus's expiry as "14 Mar" (UTC). */
+function formatBonusDate(expiresAt: string): string {
+  return new Date(expiresAt).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
 }
 
 /** The week's end: /v1/usage's, else any pool's, else /v1/me `week`'s; only a parseable time. */
@@ -357,7 +397,15 @@ export function usageText(view: UsageView, options: { now?: number; timeZone?: s
     lines.push(`  ${label(model.name)}${used}${tail}`);
   }
   if (view.bonus) lines.push(`  ${label("GPT-6 bonus")}${formatUsd(view.bonus.leftUsd)} of ${formatUsd(view.bonus.weeklyUsd)} left this week`);
-  if (view.topupTokensLeft !== undefined) lines.push(`  ${label("Top-up")}${formatTokens(view.topupTokensLeft)} tokens left`);
+  if (view.bonuses !== undefined) {
+    // ENG-719: one line per bonus in real tokens, in the service's order. The old counted
+    // topupTokensLeft line is skipped whenever the service sends bonuses (it is counted units).
+    for (const bonus of view.bonuses) {
+      lines.push(`  ${label(bonus.label)}${formatRealTokens(bonus.realTokensLeft)} left · expires ${formatBonusDate(bonus.expiresAt)}`);
+    }
+  } else if (view.topupTokensLeft !== undefined) {
+    lines.push(`  ${label("Top-up")}${formatTokens(view.topupTokensLeft)} tokens left`);
+  }
   if (view.topupUsdLeft !== undefined) lines.push(`  ${label("Top-up")}${formatUsd(view.topupUsdLeft)} credit left`);
   if (view.capacityFull) {
     const full = view.capacityFull;

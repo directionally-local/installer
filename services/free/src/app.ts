@@ -132,7 +132,7 @@ import { adminPersonPlan } from "./plan-admin.js";
 import { adminTeams } from "./team-admin.js";
 import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
-import { packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
+import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
@@ -4234,6 +4234,8 @@ async function me(c: Ctx): Promise<Response> {
     otherHarnessShare: config.otherHarnessShare,
     plan: allowance.plan,
     topupTokensLeft: allowance.topupTokensLeft,
+    /** ENG-719: each bonus in real tokens (grants, packs, claims, referrals), soonest expiry first. */
+    bonuses: bonusRows(await account(c, identity.githubId).tokenGrants(c.now()), config.cachedTokenWeight),
     /** Dollar top-ups: usage dollars left and when the soonest-expiring one with usage left ends. */
     topupUsdLeft: allowance.topupUsdLeft,
     topupUsdExpiresAt: allowance.topupUsdExpiresAt === null ? null : new Date(allowance.topupUsdExpiresAt).toISOString(),
@@ -7039,6 +7041,20 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // wording as the Free cap message (no days suffix), only on a 200 answer.
   if (answered.status === 200 && referralLine !== undefined && !unmetered && (await person.claimPlanNotice("invite:inband", c.now()))) {
     notices.push(referralLine);
+  }
+  // ENG-719: one-time in-tool line when the account holds an unused admin grant (never a pack,
+  // claim, referral or auto-cap grant). Claimed once per grant id ever, so it shows once.
+  if (answered.status === 200 && reservation.ok) {
+    const grants = (await person.tokenGrants(c.now())).filter((grant) => grant.id.startsWith("grant:") && !grant.id.startsWith("grant:auto-cap-") && grant.left > 0);
+    for (const grant of grants) {
+      if (await person.claimGrantNotice(grant.id, c.now())) {
+        const realLabel = packTokenLabel(Math.round(grant.left / countedFactor(gate.config.cachedTokenWeight)));
+        const modelName = grant.model === null || grant.model === DEEPSEEK_MODEL ? "DeepSeek" : grant.model;
+        const until = new Date(grant.expiresAt).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+        notices.push(`You have ${realLabel} ${modelName} tokens from dl.new until ${until}. See dl.new/usage`);
+        break;
+      }
+    }
   }
   // A personal notice (personal-notice.ts), at most once a UTC day: out of band, in x-dl-notice.
   // Its text only: the claim URL is a bearer link, so it never enters the answer or the header.

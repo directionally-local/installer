@@ -54,7 +54,7 @@ import { countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, plan
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription, createCheckout } from "./stripe.js";
-import { packById, packCanBuyNow, packEligibility, packRefusalMessage, packSellsTo, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
+import { bonusRows, packById, packCanBuyNow, packEligibility, packRefusalMessage, packSellsTo, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { claimable, type CheckoutPromo, type PaidCheckoutRow, type UsageRow } from "./paid-store.js";
 import { RECONCILE_SINCE_MS, reconcilePayments, stripePaidCheckout, type StripePaidCheckout } from "./paid-reconcile.js";
 import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from "./paid-auth.js";
@@ -1393,29 +1393,8 @@ export async function accountView(c: Ctx, accountNumber: number) {
     earliest === undefined || extraLeft <= 0
       ? null
       : { realTokensLeft: Math.round(extraLeft / countedFactor(gate.config.cachedTokenWeight)), expiresAt: new Date(earliest.expiresAt).toISOString() };
-  // ENG-121: what each bonus still holds, one row each, so the /usage page can list them. The kinds
-  // by id prefix; every other row (a legacy bare id, a dollar top-up) is not a bonus and is skipped.
-  const bonusKinds = [
-    ["grant:", "grant", "Grant from dl.new"],
-    ["pack:", "pack", "Top-up pack"],
-    ["claim:", "bonus", "Bonus from dl.new"],
-    ["ref-welcome-", "referral_welcome", "Referral welcome bonus"],
-    ["ref-", "referral", "Referral reward"],
-  ] as const;
-  const bonuses = grants.flatMap((row) => {
-    const kind = row.left > 0 ? bonusKinds.find(([prefix]) => row.id.startsWith(prefix)) : undefined;
-    return kind === undefined
-      ? []
-      : [
-          {
-            kind: kind[1],
-            label: kind[2],
-            realTokensLeft: Math.round(row.left / countedFactor(gate.config.cachedTokenWeight)),
-            expiresAt: new Date(row.expiresAt).toISOString(),
-            model: row.model ?? null,
-          },
-        ];
-  });
+  // ENG-121: what each bonus still holds, one row each, so the /usage page can list them.
+  const bonuses = bonusRows(grants, gate.config.cachedTokenWeight);
   return {
     accountId: accountIdOf(accountNumber),
     email: stored?.email ?? null,

@@ -12,7 +12,7 @@
  */
 
 import { DEEPSEEK_MODEL } from "./models.js";
-import { countedLimit, isPlan, isPaidPlan, LITE_PLAN, PLAN_MIX_LABEL, type Plan, type PlanTier } from "./plans.js";
+import { countedFactor, countedLimit, isPlan, isPaidPlan, LITE_PLAN, PLAN_MIX_LABEL, type Plan, type PlanTier } from "./plans.js";
 import { WEEK_MS, weekStart } from "./week.js";
 
 /** One pack as config sells it. */
@@ -143,6 +143,47 @@ export function packRefusalMessage(reason: PackUnavailableReason): string {
   if (reason === "not_for_plan") return "That top-up pack isn't sold on your plan.";
   if (reason === "uncapped_test") return "deepseek packs are off during the test: you're not capped, so a pack would buy nothing. they're back if the test ends or your account goes back to the standard cap.";
   return "There's no DeepSeek top-up pack with that id.";
+}
+
+/** One bonus row as the account page and /v1/me send it (ENG-121, ENG-719): real tokens left. */
+export interface BonusRow {
+  kind: string;
+  label: string;
+  realTokensLeft: number;
+  expiresAt: string;
+  model: string | null;
+}
+
+/**
+ * ENG-121/ENG-719: what each bonus still holds, one row each, in real tokens at the plan mix.
+ * The kinds by id prefix; every other row (a legacy bare id, a dollar top-up) is not a bonus and
+ * is skipped. Order is the grants' own (soonest expiry first).
+ */
+export function bonusRows(
+  grants: ReadonlyArray<{ id: string; left: number; expiresAt: number; model: string | null }>,
+  cachedTokenWeight: number,
+): BonusRow[] {
+  const bonusKinds = [
+    ["grant:", "grant", "Grant from dl.new"],
+    ["pack:", "pack", "Top-up pack"],
+    ["claim:", "bonus", "Bonus from dl.new"],
+    ["ref-welcome-", "referral_welcome", "Referral welcome bonus"],
+    ["ref-", "referral", "Referral reward"],
+  ] as const;
+  return grants.flatMap((row) => {
+    const kind = row.left > 0 ? bonusKinds.find(([prefix]) => row.id.startsWith(prefix)) : undefined;
+    return kind === undefined
+      ? []
+      : [
+          {
+            kind: kind[1],
+            label: kind[2],
+            realTokensLeft: Math.round(row.left / countedFactor(cachedTokenWeight)),
+            expiresAt: new Date(row.expiresAt).toISOString(),
+            model: row.model ?? null,
+          },
+        ];
+  });
 }
 
 /** How a pack's token count reads: 1B, 250M, 1.5B. */
