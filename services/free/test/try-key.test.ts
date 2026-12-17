@@ -538,4 +538,67 @@ describe("try keys: the funnel", () => {
     assert.equal(report.events.try_expired.count, 1);
     assert.equal(report.events.try_claimed.count, 0);
   });
+
+  it("records every refused issue by reason (try_refused) and reports the window on /admin/try-keys", async () => {
+    const service = await world({ TRY_KEY_PER_IP: "2", TRY_KEY_PER_DEVICE: "1" });
+    // Datacenter and owner-blocked networks.
+    assert.equal((await issue(service, { deviceId: "device-dc-aaaa" }, { cf: { asOrganization: "Amazon.com, Inc." } })).status, 403);
+    await adminConfig(service, { tryKeyBlockedIps: ["203.0.113.0/24"] });
+    assert.equal((await issue(service, { deviceId: "device-bl-aaaa" })).status, 403);
+    await adminConfig(service, { tryKeyBlockedIps: [] });
+    // One key from 203.0.113.7 (default test IP), then the device limit on the same device.
+    const first = await issued(service, { deviceId: "device-ip-aaaa" });
+    const sameDevice = await issue(service, { deviceId: "device-ip-aaaa" }, { ip: "198.51.100.30" });
+    assert.equal(sameDevice.status, 429);
+    // A second key from the same network, then the per-IP limit on a third.
+    await issued(service, { deviceId: "device-ip-bbbb" });
+    const third = await issue(service, { deviceId: "device-ip-cccc" });
+    assert.equal(third.status, 429);
+    assert.equal((await errorOf(third)).code, "try_source_limit");
+    // The daily cost cap.
+    await adminConfig(service, { tryKeyDailyUsd: 0 });
+    const capped = await issue(service, { deviceId: "device-cap-dd" }, { ip: "198.51.100.40" });
+    assert.equal(capped.status, 429);
+    assert.equal((await errorOf(capped)).code, "try_daily_cap");
+    const funnel = await (await service.request("GET", `/admin/funnel?since=${NOW - HOUR}&until=${NOW + HOUR}`, { headers: { cookie: await adminCookie(service) } })).json() as any;
+    assert.equal(funnel.events.try_refused.count, 5);
+    assert.equal(funnel.events.try_issued.count, 2);
+    const report = await (await service.request("GET", `/admin/try-keys?since=${NOW - HOUR}&until=${NOW + HOUR}`, { headers: { cookie: await adminCookie(service) } })).json() as any;
+    assert.equal(report.window.issued, 2);
+    assert.equal(report.window.distinctDevices, 2);
+    assert.deepEqual(report.window.refused, { datacenter: 1, blocked: 1, ip: 1, device: 1, daily_cap: 1 });
+    assert.deepEqual(report.window.internal, { issued: 0, distinctDevices: 0, firstRequest: 0, hitCap: 0, expired: 0, claimed: 0 });
+    assert.ok(report.keys.some((row: any) => row.id === first.keyId));
+    // The window is required in pairs and ordered.
+    const bad = await service.request("GET", `/admin/try-keys?since=${NOW + HOUR}&until=${NOW}`, { headers: { cookie: await adminCookie(service) } });
+    assert.equal(bad.status, 400);
+    assert.equal((await service.request("GET", `/admin/try-keys?since=${NOW}`, { headers: { cookie: await adminCookie(service) } })).status, 400);
+  });
+
+  it("splits internal test devices out of the window and lists claimed accounts (ENG-723)", async () => {
+    const service = await world();
+    await adminConfig(service, { tryKeyInternalDevices: ["device-test-aaaa"] });
+    const test = await issued(service, { deviceId: "device-test-aaaa", deviceName: "kai-warp-check" });
+    const real = await issued(service, { deviceId: "device-real-bbbb", deviceName: "laptop" });
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    assert.equal((await chat(service, test.key)).status, 200);
+    assert.equal((await chat(service, real.key)).status, 200);
+    const { poll } = await cliClaim(service, real.key, { id: 9108, login: "trypayer" });
+    assert.equal(poll.tryClaim, "claimed");
+    const report = await (await service.request("GET", `/admin/try-keys?since=${NOW - HOUR}&until=${NOW + HOUR}`, { headers: { cookie: await adminCookie(service) } })).json() as any;
+    assert.equal(report.window.issued, 1, "the internal test device is not a user");
+    assert.equal(report.window.distinctDevices, 1);
+    assert.equal(report.window.internal.issued, 1, "the internal key is counted apart");
+    assert.equal(report.window.internal.distinctDevices, 1);
+    assert.equal(report.window.internal.firstRequest, 1);
+    assert.equal(report.window.firstRequest, 1);
+    assert.equal(report.window.claimed, 1);
+    assert.equal(report.window.internal.claimed, 0);
+    assert.deepEqual(report.claimedAccounts, [poll.accountId]);
+    // The internal list matches a device name too, and is shown in the report settings.
+    await adminConfig(service, { tryKeyInternalDevices: ["kai-warp-check"] });
+    const byName = await (await service.request("GET", `/admin/try-keys?since=${NOW - HOUR}&until=${NOW + HOUR}`, { headers: { cookie: await adminCookie(service) } })).json() as any;
+    assert.equal(byName.window.internal.issued, 1);
+    assert.equal(byName.window.issued, 1);
+  });
 });

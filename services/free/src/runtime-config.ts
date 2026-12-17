@@ -8,7 +8,7 @@ import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, P
 import { isProviderSlugList, isQuantizationList } from "./routing.js";
 import { isTopupPack } from "./topup-pack.js";
 import { STANDARD_PLANS, type StandardPlan } from "./plans.js";
-import { isIpRule } from "./try-key.js";
+import { isInternalDeviceEntry, isIpRule } from "./try-key.js";
 
 /**
  * Settings the owner can change while the service runs, without a release. Each one starts
@@ -527,6 +527,8 @@ export const RUNTIME_SETTINGS = {
   tryKeyPerDevice: { kind: "count", env: "TRY_KEY_PER_DEVICE" },
   /** Networks refused the free try, on top of the built-in datacenter check: IPv4 addresses or CIDR prefixes (default none). */
   tryKeyBlockedIps: { kind: "cidrs", env: "TRY_KEY_BLOCKED_IPS" },
+  /** Try-key device ids or names that are our own test checks (default none): counted apart from real users on GET /admin/try-keys?since=&until= (ENG-723). */
+  tryKeyInternalDevices: { kind: "labels", env: "TRY_KEY_INTERNAL_DEVICES" },
   /** The GPT-6 launch bonus for paying accounts (gpt6-bonus.ts); default off. */
   gpt6Bonus: { kind: "flag", env: "GPT6_BONUS" },
   /** The bonus a paying account gets a week, USD of GPT-6.1 Sol usage (default 2). */
@@ -619,6 +621,9 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
     case "cidrs":
       if (!Array.isArray(value) || value.length > 500) return "invalid";
       return value.every((entry) => typeof entry === "string" && isIpRule(entry)) ? value.map((entry) => (entry as string).trim()) : "invalid";
+    case "labels":
+      if (!Array.isArray(value) || value.length > 500) return "invalid";
+      return value.every((entry) => isInternalDeviceEntry(entry)) ? [...new Set(value.map((entry) => (entry as string).trim().toLowerCase()))] : "invalid";
     case "multiplier":
       return typeof value === "number" && Number.isFinite(value) && value >= PRO_MULTIPLIER_MIN && value <= PRO_MULTIPLIER_MAX ? value : "invalid";
     case "seconds":
@@ -719,6 +724,7 @@ const RULES: Record<Kind, string> = {
   upstream: '"openai", "luminal" or "openrouter"',
   amount: `a number of dollars, 0 to ${MAX_USD}`,
   cidrs: 'a list of up to 500 IPv4 addresses or CIDR prefixes, e.g. ["203.0.113.0/24"], or [] for none',
+  labels: 'a list of up to 500 short labels (letters, digits, ".", "_" or "-"), e.g. ["kai-warp-check"], or [] for none',
   multiplier: `a number from ${PRO_MULTIPLIER_MIN} to ${PRO_MULTIPLIER_MAX}`,
   seconds: `a number of seconds, more than 0 and at most ${MAX_FIRST_BYTE_TIMEOUT_SECONDS}`,
   alertMode: '"each", "daily" or "off"',

@@ -4911,7 +4911,10 @@ async function tryKeysIssue(c: Ctx): Promise<Response> {
   const tool = typeof body.tool === "string" ? body.tool : "dl";
   const cf = (c.request as Request & { cf?: RequestCf }).cf;
   const network = tryNetworkRefusal(c.ip, cf, config.tryKeyBlockedIps);
-  if (network !== undefined) return apiError(403, "try_datacenter_ip", TRY_DATACENTER_MESSAGE, { signIn: true, reason: network });
+  if (network !== undefined) {
+    await recordFunnel(c, { id: `try_refuse:${crypto.randomUUID()}`, at: c.now(), event: "try_refused", props: { reason: network, tool } });
+    return apiError(403, "try_datacenter_ip", TRY_DATACENTER_MESSAGE, { signIn: true, reason: network });
+  }
   const fresh = newTryKey();
   const issued = await directory(c).issueTryKey({
     id: fresh.id,
@@ -9696,7 +9699,18 @@ async function adminTryKeys(c: Ctx): Promise<Response> {
   const limitRaw = c.url.searchParams.get("limit");
   const limit = limitRaw === null ? 50 : Number(limitRaw);
   if (!Number.isSafeInteger(limit) || limit < 1) return apiError(400, "invalid_request", "limit must be a positive integer.");
-  const report = await directory(c).tryKeyReport({ settings, cachedTokenWeight: gate.config.cachedTokenWeight, now: c.now(), limit });
+  const sinceRaw = c.url.searchParams.get("since");
+  const untilRaw = c.url.searchParams.get("until");
+  let window: { since: number; until: number } | undefined;
+  if (sinceRaw !== null || untilRaw !== null) {
+    const since = sinceRaw === null ? NaN : Number(sinceRaw);
+    const until = untilRaw === null ? NaN : Number(untilRaw);
+    if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || since > until) {
+      return apiError(400, "invalid_request", "since and until must both be Unix milliseconds with since <= until.");
+    }
+    window = { since, until };
+  }
+  const report = await directory(c).tryKeyReport({ settings, cachedTokenWeight: gate.config.cachedTokenWeight, now: c.now(), limit, ...(window ?? {}) });
   return json({
     ...report,
     settings: { ...settings, countedTokens: countedLimit(settings.tryKeyRealTokens, gate.config.cachedTokenWeight) },

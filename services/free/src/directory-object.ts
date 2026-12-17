@@ -8233,7 +8233,7 @@ export class DirectoryObject extends DurableObject {
   }
 
   /** GET /admin/try-keys: the day's spend against the cap, live keys, and the newest keys. */
-  async tryKeyReport(input: { settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number; limit?: number }): Promise<TryKeyReport> {
+  async tryKeyReport(input: { settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number; limit?: number; since?: number; until?: number }): Promise<TryKeyReport> {
     return readTryKeyReport(this.ctx.storage.sql, input);
   }
 }

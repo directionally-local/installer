@@ -79,6 +79,8 @@ export const FUNNEL_EVENTS = [
   "try_hit_cap",
   "try_expired",
   "try_claimed",
+  // ENG-723: an issue attempt refused, with props.reason = datacenter | blocked | ip | device | daily_cap (anonymous: one row per refusal).
+  "try_refused",
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 

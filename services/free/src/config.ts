@@ -19,7 +19,7 @@ import { FREE_PLAN_DEFAULTS, FREE_PLAN_MODES, type FreePlanMode, type FreePlanSe
 import { BROADCAST_EMAIL_PROVIDERS, EMAIL_BUDGET_DEFAULTS, type BroadcastEmailProvider, type EmailBudgetSettingsConfig } from "./email-budget.js";
 import { isTopupPack, TOPUP_PACK_DEFAULTS, type TopupPack } from "./topup-pack.js";
 import { teamTiersFrom, type TeamTiersConfig } from "./team-plans.js";
-import { TRY_KEY_DEFAULTS, parseIpRules, type TryKeySettingsConfig } from "./try-key.js";
+import { TRY_KEY_DEFAULTS, isInternalDeviceEntry, parseIpRules, type TryKeySettingsConfig } from "./try-key.js";
 
 export class ConfigError extends Error {}
 
@@ -976,6 +976,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     tryKeyPerIp: whole(env.TRY_KEY_PER_IP, TRY_KEY_DEFAULTS.tryKeyPerIp, "TRY_KEY_PER_IP"),
     tryKeyPerDevice: whole(env.TRY_KEY_PER_DEVICE, TRY_KEY_DEFAULTS.tryKeyPerDevice, "TRY_KEY_PER_DEVICE"),
     tryKeyBlockedIps: tryKeyBlockedIps(env.TRY_KEY_BLOCKED_IPS, "TRY_KEY_BLOCKED_IPS"),
+    tryKeyInternalDevices: tryKeyInternalDevices(env.TRY_KEY_INTERNAL_DEVICES, "TRY_KEY_INTERNAL_DEVICES"),
     paused: flag(env.PAUSED, false, "PAUSED"),
     publicUrl: text(env.PUBLIC_URL)?.replace(/\/+$/, ""),
     webSignupUrl: webSignupUrl(env.WEB_SIGNUP_URL),
@@ -1576,6 +1577,15 @@ function tryKeyBlockedIps(value: unknown, name: string): readonly string[] {
   } catch (error) {
     throw new ConfigError(`${name}: ${error instanceof Error ? error.message : "bad list"}`);
   }
+}
+
+/** Our own try-key test devices (TRY_KEY_INTERNAL_DEVICES, ENG-723): comma-separated device ids or names. */
+function tryKeyInternalDevices(value: unknown, name: string): readonly string[] {
+  const entries = (text(value) ?? "").split(",").map((entry) => entry.trim()).filter(Boolean);
+  for (const entry of entries) {
+    if (!isInternalDeviceEntry(entry)) throw new ConfigError(`${name}: "${entry}" isn't a device id or name (letters, digits, ".", "_" or "-", 1 to 64 characters).`);
+  }
+  return [...new Set(entries.map((entry) => entry.toLowerCase()))];
 }
 
 /**
