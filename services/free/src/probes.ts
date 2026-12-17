@@ -52,6 +52,8 @@ export function probeTargets(config: FreeConfig, spend: ProviderSpend, at: numbe
     if (settings.status !== "on" || (spend.usedUsd[provider.id] ?? 0) >= settings.creditUsd) continue;
     // Every upstream of a model is probed on its own (GLM 5.3 Flash on Liquid and on Open Relay).
     for (const model of providerModels(provider.id)) {
+      // ENG-751: the Ultra Fast entry rides the gated ultra-fast route for Fast plans, not a probe.
+      if (model.ultraFastOnly === true) continue;
       if (!settings.models.includes(model.id)) continue;
       if (isRegistryProvider(provider.id) && upstreamBlock(config, model, provider.id, spend) !== undefined) continue;
       if (model.prices.output >= PRICEY_OUTPUT_USD && run % 6 !== 0) continue;

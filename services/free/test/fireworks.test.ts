@@ -51,7 +51,7 @@ describe("Fireworks pilot: settings", () => {
     assert.equal(settings.creditUsd, 100000);
     assert.equal(settings.weeklyCreditUsd, undefined);
     assert.equal(settings.personWeeklyUsd, undefined);
-    assert.deepEqual(settings.models, [MODEL, "tencent/hy4-flash"]);
+    assert.deepEqual(settings.models, [MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", "tencent/hy4-flash"]);
     assert.deepEqual(providerAllowlist(config, "fireworks"), []);
   });
 

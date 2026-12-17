@@ -391,7 +391,7 @@ describe("OpenCode's config for a run", () => {
     // Read at run time: the service is outside dl's TypeScript project.
     const service = new URL("../../services/free/src/models.ts", import.meta.url).href;
     const { FREE_MODELS, DEFAULT_MODEL } = (await import(service)) as {
-      FREE_MODELS: Array<{ id: string; name: string; contextWindow: number; maxOutputTokens: number; vision: boolean; provider: string; family: string }>;
+      FREE_MODELS: Array<{ id: string; name: string; contextWindow: number; maxOutputTokens: number; vision: boolean; provider: string; family: string; ultraFastOnly?: boolean }>;
       DEFAULT_MODEL: string;
     };
     // Not a registry provider's (opt-in) models: they serve only while that provider has a key
@@ -399,7 +399,9 @@ describe("OpenCode's config for a run", () => {
     const { isRegistryProvider } = (await import(new URL("../../services/free/src/providers.ts", import.meta.url).href)) as { isRegistryProvider(value: unknown): boolean };
     assert.deepEqual(
       FREE_TIER_MODELS,
-      FREE_MODELS.filter((model) => !isRegistryProvider(model.provider) && model.family !== "gpt6").map((model) => ({ id: model.id, name: model.name, contextWindow: model.contextWindow, maxOutputTokens: model.maxOutputTokens, vision: model.vision })),
+      // ENG-751: the Ultra Fast entry is offered only when /v1/models lists it for the account (a
+      // Fast plan, or both plans kept after a switch); the built-in fallback stays DeepSeek only.
+      FREE_MODELS.filter((model) => !isRegistryProvider(model.provider) && model.family !== "gpt6" && model.ultraFastOnly !== true).map((model) => ({ id: model.id, name: model.name, contextWindow: model.contextWindow, maxOutputTokens: model.maxOutputTokens, vision: model.vision })),
     );
     assert.equal(DEFAULT_MODEL, "gpt-6-luna");
     assert.ok(FREE_TIER_MODELS.every((model) => !model.id.startsWith("gpt-")), "no GPT-6 in dl's built-in list");

@@ -1,7 +1,7 @@
 import { claudeSettingsRefusal } from "./claude-settings.js";
 import { launchHarness, onPath, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
-import { claudePlanRoles, DEEPSEEK_MODEL, GLM_MODEL, HY4_MODEL, KIMI_MODEL, planModelLabel, planModelsLine, type ClaudeRole } from "./plan-models.js";
+import { claudePlanRoles, DEEPSEEK_MODEL, GLM_MODEL, HY4_MODEL, KIMI_MODEL, ULTRAFAST_MODEL, hasModel, hasUltrafast, planModelLabel, planModelsLine, type ClaudeRole } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
 
 /**
@@ -66,6 +66,9 @@ export const CONFLICTING_ENV = [
   "ANTHROPIC_DEFAULT_FABLE_MODEL",
   "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
   "ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION",
+  "ANTHROPIC_CUSTOM_MODEL_OPTION",
+  "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
+  "ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION",
   "ANTHROPIC_SMALL_FAST_MODEL",
   "ANTHROPIC_CUSTOM_HEADERS",
   "CLAUDE_CODE_SUBAGENT_MODEL",
@@ -125,11 +128,23 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     ? { opus: CLAUDE_MODEL, sonnet: CLAUDE_MODEL, haiku: CLAUDE_MODEL, fable: CLAUDE_MODEL }
     : claudePlanRoles(models);
   const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
-  const allDeepSeek = roles.opus === CLAUDE_MODEL && roles.sonnet === CLAUDE_MODEL && roles.haiku === CLAUDE_MODEL && roles.fable === CLAUDE_MODEL;
+  // ENG-751: the Ultra Fast entry (a Fast plan, or a kept one after a Standard switch). On a
+  // Fast-only account it is the one model on every row and the default; on an account that lists
+  // both, Standard stays the default and Ultra Fast gets its own /model row (below).
+  const hasUltra = !free && hasUltrafast(models);
+  const hasDeep = !free && hasModel(models, DEEPSEEK_MODEL);
+  const defaultModel = hasUltra && !hasDeep ? ULTRAFAST_MODEL : CLAUDE_MODEL;
+  const ultraLabel = planModelLabel({ id: ULTRAFAST_MODEL }, plan);
+  const allDeepSeek = roles.opus === roles.sonnet && roles.sonnet === roles.haiku && roles.haiku === roles.fable && (roles.opus === CLAUDE_MODEL || roles.opus === ULTRAFAST_MODEL);
   const sameModel = (role: string) => `On your dl plan · ${role}: the same DeepSeek model on every row`;
   /** A paid plan row's note: its own model's words, or DeepSeek's. */
   const paidNote = (role: "Opus" | "Sonnet" | "Haiku" | "Fable"): string => {
     const id = roles[role.toLowerCase() as ClaudeRole];
+    if (id === ULTRAFAST_MODEL) {
+      return role === "Sonnet"
+        ? "On your dl plan · Sonnet: DeepSeek V4.1 Flash Ultra Fast, the default, on the ultra-fast route, from your Fast weekly allowance"
+        : `On your dl plan · ${role}: DeepSeek V4.1 Flash Ultra Fast, on the ultra-fast route, from your Fast weekly allowance`;
+    }
     if (id === CLAUDE_MODEL) {
       if (allDeepSeek) return sameModel(role);
       return role === "Sonnet"
@@ -159,10 +174,10 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     ANTHROPIC_BASE_URL: `${input.origin}/anthropic`,
     // Sent as `Authorization: Bearer`; unlike ANTHROPIC_API_KEY it needs no approval prompt.
     ANTHROPIC_AUTH_TOKEN: input.key,
-    // DeepSeek on every plan; /model moves to the other rows explicitly.
-    ANTHROPIC_MODEL: CLAUDE_MODEL,
+    // DeepSeek on every plan (Ultra Fast on a Fast-only account); /model moves to the other rows.
+    ANTHROPIC_MODEL: defaultModel,
     // The Default row. Without it Claude Code may show Opus's model as the default.
-    ANTHROPIC_DEFAULT_MODEL: CLAUDE_MODEL,
+    ANTHROPIC_DEFAULT_MODEL: defaultModel,
     ANTHROPIC_DEFAULT_OPUS_MODEL: roles.opus,
     ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: opusRow.name,
     ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION: opusRow.note,
@@ -178,8 +193,8 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: fableRow.name,
     ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION: fableRow.note,
     // Older Claude Code versions read this one for background tasks.
-    ANTHROPIC_SMALL_FAST_MODEL: CLAUDE_MODEL,
-    CLAUDE_CODE_SUBAGENT_MODEL: CLAUDE_MODEL,
+    ANTHROPIC_SMALL_FAST_MODEL: defaultModel,
+    CLAUDE_CODE_SUBAGENT_MODEL: defaultModel,
     // Claude Code's documented way to set an unrecognized model's window; without it, it warns
     // "doesn't recognize the model … assumes a context window of …" on every start.
     CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(CLAUDE_CONTEXT_WINDOW),
@@ -192,6 +207,14 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     DISABLE_ERROR_REPORTING: "1",
     CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
   });
+  // ENG-751: an account that lists both Standard DeepSeek and Ultra Fast gets Ultra Fast as its
+  // own /model row (Claude Code's custom model option row, read by 2.1.332+); the four family
+  // rows keep the standard mapping and Standard stays the default.
+  if (hasUltra && hasDeep) {
+    env.ANTHROPIC_CUSTOM_MODEL_OPTION = ULTRAFAST_MODEL;
+    env.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME = ultraLabel;
+    env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION = "On your dl plan · Ultra Fast: DeepSeek V4.1 Flash on the ultra-fast route, from your Fast weekly allowance";
+  }
   return { env, removed };
 }
 
@@ -200,6 +223,8 @@ export function claudeModelsLine(models: readonly FreeTierModel[], plan: string 
   const deepseek = planModelLabel({ id: CLAUDE_MODEL }, plan);
   // Free ignores the models list, as claudeEnv does: one DeepSeek model on every row.
   if (!plan || plan.toLowerCase() === "free") return planModelsLine([deepseek]);
+  // ENG-751: a Fast-only account has the Ultra Fast entry alone (every row and the default).
+  if (hasUltrafast(models) && !hasModel(models, DEEPSEEK_MODEL)) return planModelsLine([planModelLabel({ id: ULTRAFAST_MODEL }, plan)]);
   const mapped = new Set(Object.values(claudePlanRoles(models)));
   const rows = [
     { id: DEEPSEEK_MODEL, role: "Sonnet" },
@@ -208,6 +233,8 @@ export function claudeModelsLine(models: readonly FreeTierModel[], plan: string 
     { id: GLM_MODEL, role: "Fable" },
   ];
   const parts = rows.filter(({ id }) => mapped.has(id)).map(({ id, role }) => `${planModelLabel({ id }, plan)} as ${role}`);
+  // ENG-751: listing both plans adds Ultra Fast as its own /model row.
+  if (hasUltrafast(models) && parts.length > 0) parts.push(`${planModelLabel({ id: ULTRAFAST_MODEL }, plan)} as its own /model row`);
   if (parts.length <= 1) return planModelsLine([deepseek]);
   return planModelsLine(parts, "switch with /model");
 }

@@ -113,6 +113,12 @@ export interface FreeModel {
    */
   firstChoice?: readonly ModelUpstream[];
   /**
+   * ENG-751: the Ultra Fast entry. Served only on the gated Fireworks ultra-fast route (its one
+   * `firstChoice` upstream), never on its own provider or any other: `routeServing` refuses when
+   * that upstream cannot serve instead of falling back to the Standard route.
+   */
+  ultraFastOnly?: boolean;
+  /**
    * Who may use it, whatever its providers' `providerPlans.<id>` and opt-in say: "all" keeps a
    * model free for everyone on a provider whose other models are Pro-only (GLM 5.3 Flash on
    * Liquid, where Kimi is a Pro perk). Unset: its provider's plans and opt-in decide.
@@ -224,6 +230,30 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // primary — it becomes a fallback after the usual provider (Luminal).
       { provider: "autoloops", upstreamModel: "deepseek-v4.1-flash", creditPrices: { input: 0.141, cached: 0.00282, output: 0.564 } },
     ],
+  },
+  // ENG-751: the Ultra Fast entry, the second DeepSeek model id. DeepSeek V4.1 Flash on the gated
+  // Fireworks ultra-fast route only (never the Standard upstreams), drawn from a Fast plan's
+  // weekly allowance: a Fast-plan account's model, and on an account with both plans listed
+  // alongside the Standard entry. Its own provider stays non-registry Luminal so no public list
+  // names Fireworks (a hidden provider); `ultraFastOnly` keeps routing on the one firstChoice
+  // upstream and never on Luminal. Prices are the Fireworks Ultra-fast list prices (the same
+  // 1214 Ultra-fast router the Standard entry's pilot uses), USD per million tokens.
+  {
+    id: "deepseek/deepseek-v4.1-flash-ultrafast",
+    name: "DeepSeek V4.1 Flash Ultra Fast",
+    provider: "luminal",
+    upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    pool: "deepseek",
+    family: "deepseek",
+    prices: { input: 1.2, cached: 0.024, output: 4.8 },
+    creditPrices: { input: 1.2, cached: 0.024, output: 4.8 },
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    vision: true,
+    reasoning: true,
+    line: "deepseek",
+    ultraFastOnly: true,
+    firstChoice: [{ provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 1.2, cached: 0.024, output: 4.8 } }],
   },
   // Liquid Inference (an exchange: each request goes to the cheapest seller that passes the
   // request's rules). Ids, limits and prices from https://liquidinference.ai/models/<id> and the
@@ -399,6 +429,9 @@ export function isFirstChoice(model: FreeModel, provider: string): boolean {
 
 /** Whether `provider` is one of the model's upstreams. */
 export function servedBy(model: FreeModel, provider: string): boolean {
+  // ENG-751: the Ultra Fast entry is served only on the gated Fireworks ultra-fast route, never
+  // by its placeholder own provider (Luminal).
+  if (model.ultraFastOnly === true) return provider === "fireworks";
   return model.provider === provider || otherUpstreams(model).some((entry) => entry.provider === provider);
 }
 
@@ -407,6 +440,9 @@ export const DEFAULT_MODEL = "gpt-6-luna";
 
 /** The DeepSeek model: every GPT-6 model's fallback. */
 export const DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+
+/** ENG-751: the Ultra Fast DeepSeek entry (Fireworks ultra-fast route, a Fast plan's weekly allowance). */
+export const ULTRAFAST_MODEL = "deepseek/deepseek-v4.1-flash-ultrafast";
 
 export const ALLOWED_MODELS: readonly string[] = FREE_MODELS.map((model) => model.id);
 
@@ -458,7 +494,7 @@ export function creditPrices(model: FreeModel): Prices {
  * The version of the price table. Bump it in the same change whenever any model's `prices` or
  * `creditPrices` change, so a ledger row says which rates it was costed at.
  */
-export const RATE_VERSION = "2026-12-16b";
+export const RATE_VERSION = "2026-12-17a";
 
 /**
  * What one provider attempt costs at list rate: OpenRouter is billed at the model's own list

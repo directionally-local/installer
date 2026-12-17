@@ -13,7 +13,7 @@
  */
 
 import type { Gpt6Clients } from "./config.js";
-import { DEEPSEEK_MODEL, type FreeModel } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, type FreeModel } from "./models.js";
 
 export const AUTOPILOT_ONLY_REASON = "autopilot_only";
 /**
@@ -44,5 +44,5 @@ export function heldFromClient(model: Pick<FreeModel, "family">, setting: Gpt6Cl
  */
 export function modelClients(model: Pick<FreeModel, "id" | "family">, setting: Gpt6Clients): ModelClient[] {
   if (model.family === "gpt6" && setting === "autopilot") return ["autopilot"];
-  return model.id === DEEPSEEK_MODEL ? ["autopilot", "claude-code", "opencode", "pi", "codex", "grok"] : ["autopilot", "opencode", "pi", "codex", "grok"];
+  return model.id === DEEPSEEK_MODEL || model.id === ULTRAFAST_MODEL ? ["autopilot", "claude-code", "opencode", "pi", "codex", "grok"] : ["autopilot", "opencode", "pi", "codex", "grok"];
 }

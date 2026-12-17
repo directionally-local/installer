@@ -9,13 +9,13 @@ import type { PlanState, ReserveMeter } from "./account-object.js";
 import type { CostGuardMode } from "./config.js";
 import { DEEPSEEK_TEST_GUARD_LINE, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
 import { BONUS_MODEL, BONUS_NAME, bonusBlock, bonusRefusalMessage, measuredRunRate, type BonusProjectionInput, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
-import { DEEPSEEK_MODEL, modelById, type FreeModel } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, modelById, type FreeModel } from "./models.js";
 import { budgetRefusal, decide, fallbackNotice, limitRefusal, meterFor, timeLeft, warningFor, type ModelMeter, type PlanDecisionConfig } from "./plan-limits.js";
 import { BUDGET_UNITS, PLAN_MODEL_KEYS, displayName, isLitePlan, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, type Plan } from "./plans.js";
 import { weekEnd } from "./week.js";
 
 /** The models a paid plan's meters are read for on every request. */
-export const PLAN_METER_MODELS: readonly string[] = Object.values(PLAN_MODEL_KEYS);
+export const PLAN_METER_MODELS: readonly string[] = [...Object.values(PLAN_MODEL_KEYS), ULTRAFAST_MODEL];
 
 export type PlanRouteConfig = PlanDecisionConfig & Gpt6BonusSettingsConfig & { gpt6PresendGuard: string; openaiCreditUsd: number; planCostGuard: CostGuardMode } & { deepseekUncappedTest?: boolean };
 

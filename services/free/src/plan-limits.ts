@@ -373,7 +373,9 @@ export function limitRefusal(plan: Plan, meter: ModelMeter, now: number, config:
   // only where the week really is over — the Fast line, whose one model is the whole week. A safety
   // cap inside the shared budget is not the week ending, so that one keeps its own line and just
   // drops the upgrade figure (and, on a below-mix week, any plan figure with it).
-  const belowMixWeek = isBudgetModel(meter.model) && week !== undefined && week.share !== null && Number.isFinite(week.share) && week.share < PLAN_MIX.cached;
+  // ENG-751: the Fast line's Ultra Fast entry is its whole week like a budget model (its id isn't
+  // a budget model, so the plan's line says so).
+  const belowMixWeek = (isBudgetModel(meter.model) || isFastPlan(plan)) && week !== undefined && week.share !== null && Number.isFinite(week.share) && week.share < PLAN_MIX.cached;
   const weekOver = belowMixWeek && !safetyCap && !onBudget ? lowCacheNote(week, plan, config) : undefined;
   return {
     kind: "refuse",
@@ -394,7 +396,7 @@ export function limitRefusal(plan: Plan, meter: ModelMeter, now: number, config:
 }
 
 function includedNames(plan: Plan, config: PlanDecisionConfig): string[] {
-  return Object.values(PLAN_MODEL_KEYS).map((id) => planLimitFor(plan, id, config)?.name).filter((name): name is string => name !== undefined);
+  return planLimits(plan, config).map((limit) => limit.name);
 }
 
 /** Real tokens a counted amount stands for at the plan mix. */

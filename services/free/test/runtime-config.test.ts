@@ -162,7 +162,7 @@ describe("runtime settings (units)", () => {
       "providerPersonWeeklyUsd.fireworks": null,
       "providerOptIn.fireworks": false,
       "providerPlans.fireworks": "pro",
-      "providerModels.fireworks": ["deepseek/deepseek-v4.1-flash-1017", "tencent/hy4-flash"],
+      "providerModels.fireworks": ["deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash-ultrafast", "tencent/hy4-flash"],
       "providerLowBalance.fireworks": 10,
       "providerAllowlist.fireworks": [],
       "providerStatus.autoloops": "paused",

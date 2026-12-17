@@ -50,7 +50,7 @@ import type { BillingState, ServerKeyView } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
-import { countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, MAX_SEATS, parseSeatQuantity, planHasSeats, planLimits, planName, plansAfter, withSeats, type PlanSettingsConfig } from "./plans.js";
+import { capacityLimits, countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, MAX_SEATS, parseSeatQuantity, planHasSeats, planLimits, planName, plansAfter, standardPlanOf, withSeats, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { cancelSubscription, createCheckout } from "./stripe.js";
@@ -60,7 +60,7 @@ import { RECONCILE_SINCE_MS, reconcilePayments, stripePaidCheckout, type StripeP
 import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from "./paid-auth.js";
 import { normalizeUserCode } from "./codes.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
-import { DEEPSEEK_MODEL } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { capacityFull, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
@@ -1548,6 +1548,8 @@ export async function accountView(c: Ctx, accountNumber: number) {
           : { kind: "email", email: identity.label ?? identity.subject },
     ),
     plan: current,
+    // ENG-751: a plan kept until the paid period ends after a mid-period Standard↔Fast switch.
+    keptPlan: bars.state.kept ? { plan: bars.state.kept.tier, name: PLANS[bars.state.kept.tier].name, until: new Date(bars.state.kept.until).toISOString() } : null,
     legacy: isPaidAccountNumber(accountNumber) || billing.tier !== null ? null : { plan },
     settings,
     // Part B: one bar per plan model and the GPT-6 launch bonus (plan-usage.ts), null without them.
@@ -1935,9 +1937,17 @@ async function limitsReached(c: Ctx, accountNumber: number, plan: PlanId, config
   const [meters, state] = await Promise.all([person.meters(c.now()), person.planState(c.now(), [], config)]);
   const planCounted = (model: string) => {
     const row = meters.models.find((entry) => entry.model === model);
-    return Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
+    const base = Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
+    // ENG-751 transition week: a Fast-only account's usage under the old Standard DeepSeek id
+    // belongs to the Ultra Fast entry.
+    if (model === ULTRAFAST_MODEL && standardPlanOf(state) === undefined) {
+      const legacy = meters.models.find((entry) => entry.model === DEEPSEEK_MODEL);
+      return base + Math.max(0, (legacy?.counted ?? 0) - (legacy?.trialCounted ?? 0));
+    }
+    return base;
   };
-  return planLimits(plan, withSeats(config, state.seats), state.extra)
+  // ENG-751: both plans' limits when the account keeps a plan from a Standard↔Fast switch.
+  return capacityLimits(state, withSeats(config, state.seats), state.extra)
     .filter((limit) => limit.countedTokens > 0 && planCounted(limit.model) >= limit.countedTokens)
     .map((limit) => limit.name);
 }
