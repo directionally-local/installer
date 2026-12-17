@@ -7,7 +7,8 @@ import { escapeHtml } from "../../shared/src/html.js";
 import { BRAND_ORIGIN, BRAND_TOKENS, PRODUCT_NAME } from "./pages.js";
 import { shell } from "./dashboard-page.js";
 import type { CampaignReadout } from "./campaign-readout.js";
-import type { LiveActivityPoint, LiveActivityStats, LiveBucket, LiveCohortStats, LiveRange, LiveRangeBucket, LiveRangeStats, LiveReferrals, LiveTab } from "./live-stats.js";
+import type { LiveActivityPoint, LiveActivityStats, LiveBucket, LiveBurnBucket, LiveBurnStats, LiveCachePoint, LiveCacheStats, LiveCohortStats, LiveRange, LiveRangeBucket, LiveRangeStats, LiveReferrals, LiveTab } from "./live-stats.js";
+import { modelById } from "./models.js";
 import { DAY_MS } from "./week.js";
 import type { AiReferralsData, MrrData, SiteFunnelData, Tile } from "./live-dashboard.js";
 
@@ -41,6 +42,27 @@ export function pct(part: number | undefined, whole: number | undefined): string
   return `${((part / whole) * 100).toFixed(1)}%`;
 }
 
+const PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  openrelay: "Open Relay",
+  deepinfra: "DeepInfra",
+  luminal: "Luminal",
+  fireworks: "Fireworks",
+  openrouter: "OpenRouter",
+  openai: "OpenAI",
+  autoloops: "Autoloops",
+  liquid: "Liquid",
+};
+
+/** A provider id as the dashboard shows it. */
+export function providerLabel(id: string): string {
+  return PROVIDER_LABELS[id] ?? id;
+}
+
+/** A model id as the dashboard shows it: its display name when known, else the id. */
+export function modelLabel(id: string): string {
+  return modelById(id)?.name ?? id;
+}
+
 const LIVE_STYLE = `${BRAND_TOKENS}
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
@@ -71,7 +93,7 @@ button:hover { border-color: var(--ink); }
 form { display: inline; margin: 0; }
 .tiles { display: flex; flex-direction: column; }
 .tiles > section { margin-top: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
-#tile-mrr { order: 1; } #tile-growth { order: 2; } #tile-paid { order: 3; } #tile-funnel { order: 4; } #tile-referrals { order: 5; } #tile-attribution { order: 6; } #tile-siteFunnel { order: 7; } #tile-aiReferrals { order: 8; } #tile-activity { order: 1; } #tile-cohorts { order: 2; } #tile-stub { order: 1; }
+#tile-mrr { order: 1; } #tile-growth { order: 2; } #tile-paid { order: 3; } #tile-funnel { order: 4; } #tile-referrals { order: 5; } #tile-attribution { order: 6; } #tile-siteFunnel { order: 7; } #tile-aiReferrals { order: 8; } #tile-activity { order: 1; } #tile-cohorts { order: 2; } #tile-burn { order: 1; } #tile-cache { order: 1; }
 .badge { font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line); color: var(--muted); }
 .badge.warn { border-color: var(--accent); color: var(--accent); }
 .figure { margin: 0 0 8px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
@@ -121,6 +143,18 @@ input[type="date"] { font: 500 12.5px var(--mono); padding: 4px 6px; border: 1px
 .chart .line-wau { stroke: var(--accent); }
 .chart .line-mau { stroke: var(--muted); }
 .chart .line-avg { stroke: var(--accent); }
+.chart .line-cache { stroke: var(--accent); }
+.chart .seg-fresh { fill: var(--muted); }
+.chart .seg-cached { fill: var(--accent); }
+.chart .seg-output { fill: var(--ink); }
+.chart .seg-0 { fill: var(--accent); }
+.chart .seg-1 { fill: var(--ink); }
+.chart .seg-2 { fill: var(--muted); }
+.chart .seg-3 { fill: var(--line); }
+.chart .seg-4 { fill: color-mix(in srgb, var(--accent) 55%, var(--ink)); }
+.chart .seg-5 { fill: color-mix(in srgb, var(--accent) 55%, var(--muted)); }
+.chart .seg-6 { fill: color-mix(in srgb, var(--ink) 55%, var(--muted)); }
+.chart .seg-7 { fill: color-mix(in srgb, var(--line) 60%, var(--muted)); }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 6px 0 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--muted); }
 .legend li { display: inline-flex; align-items: center; gap: 6px; }
 .key { display: inline-block; width: 14px; height: 3px; border-radius: 2px; background: var(--muted); flex: none; }
@@ -128,10 +162,21 @@ input[type="date"] { font: 500 12.5px var(--mono); padding: 4px 6px; border: 1px
 .key-wau { background: var(--accent); }
 .key-mau { background: var(--muted); }
 .key-avg { background: var(--accent); }
+.key.seg-fresh { background: var(--muted); }
+.key.seg-cached { background: var(--accent); }
+.key.seg-output { background: var(--ink); }
+.key.seg-0 { background: var(--accent); }
+.key.seg-1 { background: var(--ink); }
+.key.seg-2 { background: var(--muted); }
+.key.seg-3 { background: var(--line); }
+.key.seg-4 { background: color-mix(in srgb, var(--accent) 55%, var(--ink)); }
+.key.seg-5 { background: color-mix(in srgb, var(--accent) 55%, var(--muted)); }
+.key.seg-6 { background: color-mix(in srgb, var(--ink) 55%, var(--muted)); }
+.key.seg-7 { background: color-mix(in srgb, var(--line) 60%, var(--muted)); }
 .stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0 0 10px; }
 .stat { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--bg); min-width: 0; }
 .stat .label { display: block; font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
-.stat .value { display: block; font: 700 22px/1.15 var(--mono); letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.stat .value { display: block; font: 700 clamp(13px, 4.1vw, 22px)/1.15 var(--mono); letter-spacing: -.01em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .stat .caption { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; }
 .heat { border-collapse: separate; border-spacing: 2px; width: auto; min-width: 100%; }
 .heat th, .heat td { border-bottom: 0; padding: 5px 6px; }
@@ -142,6 +187,13 @@ input[type="date"] { font: 500 12.5px var(--mono); padding: 4px 6px; border: 1px
 .heat .lv3 { background: color-mix(in srgb, var(--accent) 45%, var(--surface)); }
 .heat .lv4 { background: color-mix(in srgb, var(--accent) 65%, var(--surface)); }
 .heat .na { color: var(--muted); }
+.share { font-weight: 700; }
+.share.lv0 { color: var(--muted); }
+.share.lv1 { background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+.share.lv2 { background: color-mix(in srgb, var(--accent) 16%, var(--surface)); }
+.share.lv3 { background: color-mix(in srgb, var(--accent) 26%, var(--surface)); }
+.share.lv4 { background: color-mix(in srgb, var(--accent) 36%, var(--surface)); }
+.share.na { color: var(--muted); }
 .toggle { display: inline-flex; gap: 4px; }
 .scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
 details.table-view { margin-top: 8px; }
@@ -685,14 +737,386 @@ export function renderCohortsTile(result: Tile<LiveCohortStats>, input: { range:
   return renderTileOpen("cohorts", "Cohort retention", body, result.fetchedAt, badge);
 }
 
-export function renderStubTile(tab: "token-burn" | "cache", _now: number): string {
-  const copy = {
-    "token-burn": { title: "Token burn", text: "Coming in the next slice: token burn by model and provider, with a daily per-account rollup (ENG-739)." },
-    cache: { title: "Cache", text: "Coming in the next slice: a dedicated cache tab (ENG-739)." },
-  }[tab];
-  return `<section id="tile-stub">
-<div class="head"><h2>${escapeHtml(copy.title)}</h2><span class="badge">coming in the next slice</span></div>
-<p class="muted">${escapeHtml(copy.text)}</p>
-</section>
-`;
+/** Compact y-axis label for large token counts: 1.2B, 150M, 2.5k. */
+function compactAxis(value: number): string {
+  if (value >= 1_000_000_000) return `${Math.round((value / 1_000_000_000) * 10) / 10}B`;
+  if (value >= 1_000_000) return `${Math.round((value / 1_000_000) * 10) / 10}M`;
+  if (value >= 1_000) return `${Math.round((value / 1_000) * 10) / 10}k`;
+  return Number.isInteger(value) ? String(value) : String(Math.round(value * 100) / 100);
+}
+
+/** Inline SVG stacked bar chart: classes only, no inline style attributes. */
+export function renderStackedChart(input: {
+  buckets: Array<{ day: string; total: number }>;
+  segments: Array<{ label: string; values: number[]; className: string }>;
+  label: string;
+}): string {
+  const { buckets, segments, label } = input;
+  const left = 26;
+  const right = 6;
+  const top = 18;
+  const bottom = 20;
+  const plotW = 360 - left - right;
+  const plotH = 190 - top - bottom;
+  const baseline = top + plotH;
+  const totals = buckets.map((bucket) => bucket.total);
+  const max = Math.max(0, ...totals);
+  let niceMax = 1;
+  if (max > 0) {
+    const base = 10 ** Math.floor(Math.log10(max));
+    niceMax = [1, 2, 2.5, 5, 10].map((m) => m * base).find((candidate) => candidate >= max) ?? 10 * base;
+  }
+  const n = buckets.length;
+  const slot = n > 0 ? plotW / n : plotW;
+  const barWidth = slot >= 4 ? Math.min(24, slot - 2) : Math.max(0.5, slot);
+  let svg = "";
+  svg += `<line class="grid" x1="${left}" y1="${top}" x2="${left + plotW}" y2="${top}"></line>`;
+  svg += `<line class="grid" x1="${left}" y1="${baseline}" x2="${left + plotW}" y2="${baseline}"></line>`;
+  const niceLabel = compactAxis(niceMax);
+  svg += `<text class="axis-text" x="${left - 4}" y="${top + 3}" text-anchor="end">${escapeHtml(niceLabel)}</text>`;
+  svg += `<text class="axis-text" x="${left - 4}" y="${baseline + 3}" text-anchor="end">0</text>`;
+  for (let i = 0; i < n; i += 1) {
+    const bucket = buckets[i]!;
+    const x = left + i * slot + (slot - barWidth) / 2;
+    const x2 = x + barWidth;
+    let topIndex = -1;
+    for (let s = segments.length - 1; s >= 0; s -= 1) {
+      if ((segments[s]!.values[i] ?? 0) > 0) {
+        topIndex = s;
+        break;
+      }
+    }
+    let cumulative = 0;
+    for (let s = 0; s < segments.length; s += 1) {
+      const segment = segments[s]!;
+      const value = segment.values[i] ?? 0;
+      if (value <= 0) continue;
+      const h = (value / niceMax) * plotH;
+      const bottomY = baseline - cumulative;
+      const topY = bottomY - h;
+      cumulative += h;
+      const title = `<title>${escapeHtml(bucket.day)}: ${escapeHtml(segment.label)} ${escapeHtml(num(value))}</title>`;
+      if (s === topIndex) {
+        const r = Math.min(4, barWidth / 2, h);
+        const d = `M ${svgCoord(x)} ${svgCoord(bottomY)} L ${svgCoord(x)} ${svgCoord(topY + r)} Q ${svgCoord(x)} ${svgCoord(topY)} ${svgCoord(x + r)} ${svgCoord(topY)} L ${svgCoord(x2 - r)} ${svgCoord(topY)} Q ${svgCoord(x2)} ${svgCoord(topY)} ${svgCoord(x2)} ${svgCoord(topY + r)} L ${svgCoord(x2)} ${svgCoord(bottomY)} Z`;
+        svg += `<path class="seg ${escapeHtml(segment.className)}" d="${d}">${title}</path>`;
+      } else {
+        svg += `<rect class="seg ${escapeHtml(segment.className)}" x="${svgCoord(x)}" y="${svgCoord(topY)}" width="${svgCoord(barWidth)}" height="${svgCoord(h)}">${title}</rect>`;
+      }
+    }
+  }
+  const peakIndex = max > 0 ? totals.indexOf(max) : -1;
+  if (peakIndex >= 0) {
+    const peakValue = totals[peakIndex] ?? 0;
+    const barTop = baseline - (peakValue / niceMax) * plotH;
+    const cx = left + peakIndex * slot + slot / 2;
+    const px = Math.min(left + plotW, Math.max(left + 10, cx));
+    const py = Math.max(10, barTop - 4);
+    svg += `<text class="peak-text" x="${svgCoord(px)}" y="${svgCoord(py)}" text-anchor="middle">${escapeHtml(num(peakValue))}</text>`;
+  }
+  if (n > 0) {
+    const tickCount = Math.min(6, n);
+    const indices: number[] = [];
+    for (let k = 0; k < tickCount; k += 1) {
+      const index = tickCount === 1 ? 0 : Math.round((k * (n - 1)) / (tickCount - 1));
+      if (!indices.includes(index)) indices.push(index);
+    }
+    for (const index of indices) {
+      const bucket = buckets[index]!;
+      const cx = left + index * slot + slot / 2;
+      const tx = Math.min(left + plotW, Math.max(left, cx));
+      svg += `<text class="axis-text" x="${svgCoord(tx)}" y="184" text-anchor="middle">${escapeHtml(bucket.day.slice(5))}</text>`;
+    }
+  }
+  return `<figure class="chart"><svg viewBox="0 0 360 190" role="img" aria-label="${escapeHtml(label)}" preserveAspectRatio="xMidYMid meet">${svg}</svg></figure>`;
+}
+
+function sharePct(share: number | null): string {
+  return share === null ? "–" : `${(share * 100).toFixed(1)}%`;
+}
+
+function cacheLevel(share: number | null): number {
+  if (share === null || share <= 0) return 0;
+  if (share <= 0.25) return 1;
+  if (share <= 0.5) return 2;
+  if (share <= 0.75) return 3;
+  return 4;
+}
+
+function cacheShareChart(points: LiveCachePoint[], label: string): string {
+  const left = 26;
+  const right = 6;
+  const top = 18;
+  const bottom = 20;
+  const plotW = 360 - left - right;
+  const plotH = 190 - top - bottom;
+  const baseline = top + plotH;
+  const n = points.length;
+  const xAt = (index: number) => (n <= 1 ? left + plotW / 2 : left + (index * plotW) / (n - 1));
+  const yAt = (value: number) => baseline - (value / 100) * plotH;
+  let svg = "";
+  for (const tick of [0, 50, 100]) {
+    const y = yAt(tick);
+    svg += `<line class="grid" x1="${left}" y1="${svgCoord(y)}" x2="${left + plotW}" y2="${svgCoord(y)}"></line>`;
+    svg += `<text class="axis-text" x="${left - 4}" y="${svgCoord(y + 3)}" text-anchor="end">${tick}</text>`;
+  }
+  const segments: string[] = [];
+  let penDown = false;
+  for (let k = 0; k < n; k += 1) {
+    const share = points[k]!.cacheShare;
+    if (share === null) {
+      penDown = false;
+      continue;
+    }
+    segments.push(`${penDown ? "L" : "M"} ${svgCoord(xAt(k))} ${svgCoord(yAt(share * 100))}`);
+    penDown = true;
+  }
+  svg += `<path class="line line-cache" d="${segments.join(" ")}"></path>`;
+  if (n > 0) {
+    const tickCount = Math.min(6, n);
+    const indices: number[] = [];
+    for (let k = 0; k < tickCount; k += 1) {
+      const index = tickCount === 1 ? 0 : Math.round((k * (n - 1)) / (tickCount - 1));
+      if (!indices.includes(index)) indices.push(index);
+    }
+    for (const index of indices) {
+      const tx = Math.min(left + plotW, Math.max(left, xAt(index)));
+      svg += `<text class="axis-text" x="${svgCoord(tx)}" y="184" text-anchor="middle">${escapeHtml(points[index]!.day.slice(5))}</text>`;
+    }
+  }
+  return `<figure class="chart"><svg viewBox="0 0 360 190" role="img" aria-label="${escapeHtml(label)}" preserveAspectRatio="xMidYMid meet">${svg}</svg></figure>`;
+}
+
+function groupSegments(
+  groups: Array<{ key: string; totalTokens: number; series: number[] }>,
+  labelOf: (key: string) => string,
+): Array<{ label: string; values: number[]; className: string; total: number }> {
+  if (groups.length <= 8) {
+    return groups.map((group, index) => ({
+      label: labelOf(group.key),
+      values: group.series,
+      className: `seg-${index}`,
+      total: group.totalTokens,
+    }));
+  }
+  const top = groups.slice(0, 7);
+  const rest = groups.slice(7);
+  const otherValues = new Array<number>(groups[0]?.series.length ?? 0).fill(0);
+  let otherTotal = 0;
+  for (const group of rest) {
+    otherTotal += group.totalTokens;
+    for (let i = 0; i < otherValues.length; i += 1) {
+      otherValues[i] = (otherValues[i] ?? 0) + (group.series[i] ?? 0);
+    }
+  }
+  return [
+    ...top.map((group, index) => ({ label: labelOf(group.key), values: group.series, className: `seg-${index}`, total: group.totalTokens })),
+    { label: "Other", values: otherValues, className: "seg-7", total: otherTotal },
+  ];
+}
+
+function burnTable(buckets: LiveBurnBucket[], bucket: LiveBucket): string {
+  const dayHeader = bucket === "week" ? "Week starting (UTC)" : "UTC day";
+  const rows = buckets
+    .map(
+      (row) =>
+        `<tr><td class="l">${escapeHtml(row.day)}</td><td>${escapeHtml(num(row.freshTokens))}</td><td>${escapeHtml(num(row.cachedTokens))}</td><td>${escapeHtml(num(row.completionTokens))}</td><td>${escapeHtml(num(row.totalTokens))}</td><td>${escapeHtml(num(row.requests))}</td></tr>`,
+    )
+    .join("");
+  return `<details class="table-view"><summary>Table view</summary><div class="scroll"><table><thead><tr><th class="l">${escapeHtml(dayHeader)}</th><th>Fresh input</th><th>Cached input</th><th>Output</th><th>Real tokens</th><th>Requests</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
+
+function burnGroupTable(
+  header: string,
+  rows: Array<{ label: string; requests: number; totalTokens: number; freshTokens: number; cachedTokens: number; completionTokens: number }>,
+  totalTokens: number,
+): string {
+  const body = rows
+    .map(
+      (row) =>
+        `<tr><td class="l">${escapeHtml(row.label)}</td><td>${escapeHtml(num(row.requests))}</td><td>${escapeHtml(num(row.totalTokens))}</td><td>${escapeHtml(num(row.freshTokens))}</td><td>${escapeHtml(num(row.cachedTokens))}</td><td>${escapeHtml(num(row.completionTokens))}</td><td>${escapeHtml(pct(row.totalTokens, totalTokens))}</td></tr>`,
+    )
+    .join("");
+  return `<div class="scroll"><table><thead><tr><th class="l">${escapeHtml(header)}</th><th>Requests</th><th>Real tokens</th><th>Fresh</th><th>Cached</th><th>Output</th><th>Share</th></tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function cacheTrendTable(buckets: LiveCachePoint[], bucket: LiveBucket): string {
+  const dayHeader = bucket === "week" ? "Week starting (UTC)" : "UTC day";
+  const rows = buckets
+    .map(
+      (row) =>
+        `<tr><td class="l">${escapeHtml(row.day)}</td><td>${escapeHtml(sharePct(row.cacheShare))}</td><td>${escapeHtml(num(row.promptTokens))}</td><td>${escapeHtml(num(row.cachedTokens))}</td><td>${escapeHtml(num(row.freshTokens))}</td></tr>`,
+    )
+    .join("");
+  return `<details class="table-view"><summary>Table view</summary><div class="scroll"><table><thead><tr><th class="l">${escapeHtml(dayHeader)}</th><th>Cache hit share</th><th>Prompt</th><th>Cached</th><th>Fresh</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
+
+function cacheVolumeTable(buckets: LiveCachePoint[], bucket: LiveBucket): string {
+  const dayHeader = bucket === "week" ? "Week starting (UTC)" : "UTC day";
+  const rows = buckets
+    .map(
+      (row) =>
+        `<tr><td class="l">${escapeHtml(row.day)}</td><td>${escapeHtml(num(row.cachedTokens))}</td><td>${escapeHtml(num(row.freshTokens))}</td><td>${escapeHtml(num(row.promptTokens))}</td></tr>`,
+    )
+    .join("");
+  return `<details class="table-view"><summary>Table view</summary><div class="scroll"><table><thead><tr><th class="l">${escapeHtml(dayHeader)}</th><th>Cached input</th><th>Fresh input</th><th>Prompt tokens</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
+
+function cacheGroupTable(
+  header: string,
+  rows: Array<{ label: string; cacheShare: number | null; promptTokens: number; cachedTokens: number; freshTokens: number; completionTokens: number }>,
+): string {
+  const body = rows
+    .map((row) => {
+      const shareCell =
+        row.cacheShare === null
+          ? `<td class="share na">–</td>`
+          : `<td class="share lv${cacheLevel(row.cacheShare)}">${escapeHtml(sharePct(row.cacheShare))}</td>`;
+      return `<tr><td class="l">${escapeHtml(row.label)}</td>${shareCell}<td>${escapeHtml(num(row.promptTokens))}</td><td>${escapeHtml(num(row.cachedTokens))}</td><td>${escapeHtml(num(row.freshTokens))}</td><td>${escapeHtml(num(row.completionTokens))}</td></tr>`;
+    })
+    .join("");
+  return `<div class="scroll"><table><thead><tr><th class="l">${escapeHtml(header)}</th><th>Cache hit share</th><th>Prompt</th><th>Cached</th><th>Fresh</th><th>Output</th></tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+export function renderBurnTile(result: Tile<LiveBurnStats>, input: { range: LiveRange; bucket: LiveBucket; dayHref: string; weekHref: string }): string {
+  const { range, bucket, dayHref, weekHref } = input;
+  const badge = `<span class="badge">${escapeHtml(range.fromDay)} to ${escapeHtml(range.toDay)} SGT</span> ${bucketToggle(bucket, dayHref, weekHref)}`;
+  if (!result.ok) return renderTileOpen("burn", "Token burn", tileErrorHtml(result), result.fetchedAt, badge);
+  const d = result.data;
+  const t = d.totals;
+  let body = `<div class="stats">`;
+  body += `<div class="stat"><span class="label">Real tokens</span><span class="value">${escapeHtml(num(t.totalTokens))}</span><span class="caption">prompt + completion</span></div>`;
+  body += `<div class="stat"><span class="label">Fresh input</span><span class="value">${escapeHtml(num(t.freshTokens))}</span><span class="caption">prompt − cached</span></div>`;
+  body += `<div class="stat"><span class="label">Cached input</span><span class="value">${escapeHtml(num(t.cachedTokens))}</span><span class="caption">cached prompt tokens</span></div>`;
+  body += `<div class="stat"><span class="label">Output</span><span class="value">${escapeHtml(num(t.completionTokens))}</span><span class="caption">completion tokens</span></div>`;
+  body += `</div>`;
+  body += `<p class="meta">${escapeHtml(num(t.requests))} requests in range</p>`;
+  const firstUtcDay = new Date(Math.floor(range.fromMs / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
+  if (d.historyStart && d.historyStart > firstUtcDay) {
+    body += `<p class="note">Per-account token data starts ${escapeHtml(d.historyStart)} (UTC); earlier days have no data.</p>`;
+  }
+  const empty = t.totalTokens === 0 && t.requests === 0 && d.byModel.length === 0 && d.byProvider.length === 0;
+  if (empty) {
+    body += `<p class="muted">No token data in the selected range.</p>`;
+  } else {
+    const bucketLabel = bucket === "week" ? "Mon–Sun UTC week" : "UTC day";
+    const chartBuckets = d.buckets.map((b) => ({ day: b.day, total: b.totalTokens }));
+    body += `<p class="caption">Tokens over time</p>`;
+    body += renderStackedChart({
+      buckets: chartBuckets,
+      segments: [
+        { label: "Fresh input", values: d.buckets.map((b) => b.freshTokens), className: "seg-fresh" },
+        { label: "Cached input", values: d.buckets.map((b) => b.cachedTokens), className: "seg-cached" },
+        { label: "Output", values: d.buckets.map((b) => b.completionTokens), className: "seg-output" },
+      ],
+      label: `Real tokens per ${bucketLabel} by kind`,
+    });
+    body += `<ul class="legend">`;
+    body += `<li><span class="key seg-fresh"></span>Fresh input</li>`;
+    body += `<li><span class="key seg-cached"></span>Cached input</li>`;
+    body += `<li><span class="key seg-output"></span>Output</li>`;
+    body += `</ul>`;
+    body += burnTable(d.buckets, bucket);
+
+    const modelSegments = groupSegments(d.byModel, modelLabel);
+    body += `<p class="caption">By model</p>`;
+    body += renderStackedChart({
+      buckets: chartBuckets,
+      segments: modelSegments.map(({ label, values, className }) => ({ label, values, className })),
+      label: `Real tokens per ${bucketLabel} by model`,
+    });
+    body += `<ul class="legend">`;
+    for (const segment of modelSegments) {
+      body += `<li><span class="key ${escapeHtml(segment.className)}"></span>${escapeHtml(segment.label)} — ${escapeHtml(num(segment.total))} real tokens</li>`;
+    }
+    body += `</ul>`;
+    if (d.byModel.length > 0) {
+      body += burnGroupTable(
+        "Model",
+        d.byModel.map((g) => ({ label: modelLabel(g.key), ...g })),
+        t.totalTokens,
+      );
+    }
+
+    const providerSegments = groupSegments(d.byProvider, providerLabel);
+    body += `<p class="caption">By provider</p>`;
+    body += renderStackedChart({
+      buckets: chartBuckets,
+      segments: providerSegments.map(({ label, values, className }) => ({ label, values, className })),
+      label: `Real tokens per ${bucketLabel} by provider`,
+    });
+    body += `<ul class="legend">`;
+    for (const segment of providerSegments) {
+      body += `<li><span class="key ${escapeHtml(segment.className)}"></span>${escapeHtml(segment.label)} — ${escapeHtml(num(segment.total))} real tokens</li>`;
+    }
+    body += `</ul>`;
+    if (d.byProvider.length > 0) {
+      body += burnGroupTable(
+        "Provider",
+        d.byProvider.map((g) => ({ label: providerLabel(g.key), ...g })),
+        t.totalTokens,
+      );
+    }
+  }
+  body += `<p class="note">Real tokens = prompt + completion tokens (cached input counted at full 1x, as on /pricing). Source: per-account daily rollup of every request by served model and provider. Blocked, internal and admin accounts excluded.</p>`;
+  return renderTileOpen("burn", "Token burn", body, result.fetchedAt, badge);
+}
+
+export function renderCacheTile(result: Tile<LiveCacheStats>, input: { range: LiveRange; bucket: LiveBucket; dayHref: string; weekHref: string }): string {
+  const { range, bucket, dayHref, weekHref } = input;
+  const badge = `<span class="badge">${escapeHtml(range.fromDay)} to ${escapeHtml(range.toDay)} SGT</span> ${bucketToggle(bucket, dayHref, weekHref)}`;
+  if (!result.ok) return renderTileOpen("cache", "Cache", tileErrorHtml(result), result.fetchedAt, badge);
+  const d = result.data;
+  const t = d.totals;
+  let body = `<div class="stats">`;
+  body += `<div class="stat"><span class="label">Cache hit share</span><span class="value">${escapeHtml(sharePct(t.cacheShare))}</span><span class="caption">cached ÷ prompt</span></div>`;
+  body += `<div class="stat"><span class="label">Cached tokens</span><span class="value">${escapeHtml(num(t.cachedTokens))}</span><span class="caption">cached prompt tokens</span></div>`;
+  body += `<div class="stat"><span class="label">Fresh tokens</span><span class="value">${escapeHtml(num(t.freshTokens))}</span><span class="caption">prompt − cached</span></div>`;
+  body += `<div class="stat"><span class="label">Prompt tokens</span><span class="value">${escapeHtml(num(t.promptTokens))}</span><span class="caption">prompt tokens</span></div>`;
+  body += `</div>`;
+  const firstUtcDay = new Date(Math.floor(range.fromMs / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
+  if (d.historyStart && d.historyStart > firstUtcDay) {
+    body += `<p class="note">Per-account token data starts ${escapeHtml(d.historyStart)} (UTC); earlier days have no data.</p>`;
+  }
+  const empty = d.buckets.length === 0 && d.byModel.length === 0 && d.byProvider.length === 0;
+  if (empty) {
+    body += `<p class="muted">No cache data in the selected range.</p>`;
+  } else {
+    const bucketLabel = bucket === "week" ? "Mon–Sun UTC week" : "UTC day";
+    body += `<p class="caption">Cache hit share over time</p>`;
+    body += cacheShareChart(d.buckets, `Cache hit share per ${bucketLabel}`);
+    body += cacheTrendTable(d.buckets, bucket);
+
+    body += `<p class="caption">Cached vs fresh input</p>`;
+    body += renderStackedChart({
+      buckets: d.buckets.map((b) => ({ day: b.day, total: b.promptTokens })),
+      segments: [
+        { label: "Cached input", values: d.buckets.map((b) => b.cachedTokens), className: "seg-cached" },
+        { label: "Fresh input", values: d.buckets.map((b) => b.freshTokens), className: "seg-fresh" },
+      ],
+      label: `Prompt tokens per ${bucketLabel}: cached vs fresh`,
+    });
+    body += `<ul class="legend">`;
+    body += `<li><span class="key seg-cached"></span>Cached input</li>`;
+    body += `<li><span class="key seg-fresh"></span>Fresh input</li>`;
+    body += `</ul>`;
+    body += cacheVolumeTable(d.buckets, bucket);
+
+    body += `<p class="caption">By model</p>`;
+    if (d.byModel.length > 0) {
+      body += cacheGroupTable(
+        "Model",
+        d.byModel.map((g) => ({ label: modelLabel(g.key), ...g })),
+      );
+    }
+    body += `<p class="caption">By provider</p>`;
+    if (d.byProvider.length > 0) {
+      body += cacheGroupTable(
+        "Provider",
+        d.byProvider.map((g) => ({ label: providerLabel(g.key), ...g })),
+      );
+    }
+  }
+  body += `<p class="note">Cache hit share = cached prompt tokens ÷ prompt tokens. Same exclusions as Token burn; per-account data starts at the earliest rollup day.</p>`;
+  return renderTileOpen("cache", "Cache", body, result.fetchedAt, badge);
 }

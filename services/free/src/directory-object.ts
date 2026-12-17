@@ -14,7 +14,7 @@ import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, looku
 import type { DownloadCount, InstallCount } from "./telemetry.js";
 import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type Touch, type WebFunnelRow, type WebStep } from "./web-signup.js";
 import { campaignReadout as readCampaigns, type CampaignReadout, type ReadoutInput } from "./campaign-readout.js";
-import { liveActivityStats, liveCohortStats, liveFunnelStats, liveRangeStats, liveReferralStats, type LiveActivityStats, type LiveBucket, type LiveCohortStats, type LiveExclusions, type LiveFunnelStats, type LiveRangeStats, type LiveReferrals } from "./live-stats.js";
+import { liveActivityStats, liveBurnStats, liveCacheStats, liveCohortStats, liveFunnelStats, liveRangeStats, liveReferralStats, type LiveActivityStats, type LiveBucket, type LiveBurnStats, type LiveCacheStats, type LiveCohortStats, type LiveExclusions, type LiveFunnelStats, type LiveRangeStats, type LiveReferrals } from "./live-stats.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
@@ -24,7 +24,7 @@ import { healthData, type HealthData, type HealthWindow } from "./health-data.js
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
-import { addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
+import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
 import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 import { DEEPSEEK_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
@@ -1561,6 +1561,8 @@ const PERSON_TOTALS_READY = "rollup:person_totals";
 const GRANT_HISTORY_READY = "rollup:grant_history";
 /** Set in `settings` once the raw log's rollups (`person_daily`, `person_events`, `person_event_types`, `daily_activity.error_events`) have been built. */
 const RAW_ROLLUPS_READY = "rollup:raw_log";
+/** Set in `settings` once `burn_daily` has been built from the existing request log. */
+const BURN_DAILY_READY = "burn_daily:backfilled";
 /** Set in `settings` once stored moderation evidence bullets are emptied and quotes cut from stored reasons. */
 const MODERATION_NO_QUOTES = "privacy:moderation_no_quotes";
 /** Rows of each raw table one `pruneRawLogs` call deletes at most: a short write, so requests queue behind it briefly. */
@@ -1682,6 +1684,7 @@ export class DirectoryObject extends DurableObject {
       this.#backfillPersonTotals();
       this.#seedGrantHistory();
       this.#backfillRawRollups();
+      this.#backfillBurnDaily();
       this.#dropModerationQuotes();
     });
   }
@@ -1787,6 +1790,26 @@ export class DirectoryObject extends DurableObject {
            SELECT github_id FROM events WHERE type = 'session.end' AND CAST(json_extract(props, '$.turns') AS INTEGER) >= ${TRUST_MIN_TURNS})`,
       );
       sql.exec("INSERT INTO settings (key, value) VALUES (?, '1')", RAW_ROLLUPS_READY);
+    });
+  }
+
+  /**
+   * Builds `burn_daily` from the raw request log once, before any pruning: the same fields that
+   * feed `upstream_model_daily` (model, upstream, tokens, credit_usd), so the two reconcile.
+   * Days older than the kept raw log have no rows.
+   */
+  #backfillBurnDaily(): void {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", BURN_DAILY_READY).toArray().length > 0) return;
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(
+        `INSERT OR IGNORE INTO burn_daily (day, github_id, is_admin, model, provider, requests, prompt_tokens, cached_tokens, completion_tokens, cost_usd)
+         SELECT r.at / ${DAY_MS}, r.github_id, MAX(r.is_admin), r.model, COALESCE(r.upstream, 'openrouter'),
+                COUNT(*), SUM(MAX(0, r.prompt_tokens)), SUM(MAX(0, MIN(r.cached_tokens, r.prompt_tokens))), SUM(MAX(0, r.completion_tokens)), SUM(COALESCE(r.credit_usd, 0))
+           FROM requests r
+          GROUP BY r.at / ${DAY_MS}, r.github_id, r.model, COALESCE(r.upstream, 'openrouter')`,
+      );
+      sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", BURN_DAILY_READY);
     });
   }
 
@@ -5191,6 +5214,16 @@ export class DirectoryObject extends DurableObject {
     return liveCohortStats(this.ctx.storage.sql, input);
   }
 
+  /** ENG-739: token burn per bucket, model and provider for a selected range (live-stats.ts). */
+  async liveBurn(input: { from: number; to: number; bucket: LiveBucket } & LiveExclusions): Promise<LiveBurnStats> {
+    return liveBurnStats(this.ctx.storage.sql, input);
+  }
+
+  /** ENG-739: cache share per bucket, model and provider for a selected range (live-stats.ts). */
+  async liveCache(input: { from: number; to: number; bucket: LiveBucket } & LiveExclusions): Promise<LiveCacheStats> {
+    return liveCacheStats(this.ctx.storage.sql, input);
+  }
+
   /** ENG-737: earliest timestamp on record across funnel events and admitted people, or null. */
   async liveEarliest(): Promise<number | null> {
     let earliest: number | null = null;
@@ -5239,6 +5272,31 @@ export class DirectoryObject extends DurableObject {
     const alerts: Alert[] = [];
     const outcome: UpstreamOutcome = record.upstreamOutcome ?? (record.upstreamError ? "error" : "ok");
     this.ctx.storage.transactionSync(() => {
+      // A repeated settlement (account.settle logs the record on every path) must not double-count
+      // the request: the second call carries no charge and no provider attempt, and the first call
+      // already wrote the same request row.
+      if (
+        record.providerAttempt === undefined &&
+        record.chargedTokens === 0 &&
+        record.costUsd === 0 &&
+        (this.ctx.storage.sql
+          .exec<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM requests
+              WHERE github_id = ? AND at = ? AND model = ? AND upstream = ?
+                AND prompt_tokens = ? AND completion_tokens = ? AND cached_tokens = ? AND status = ?`,
+            record.githubId,
+            record.at,
+            record.model,
+            record.upstream ?? "openrouter",
+            record.promptTokens,
+            record.completionTokens,
+            record.cachedTokens,
+            record.status,
+          )
+          .toArray()[0]?.n ?? 0) > 0
+      ) {
+        return;
+      }
       if (record.trustSession && !record.isAdmin && record.status !== "upstream_error") noteTrustSession(this.ctx.storage.sql, record.githubId, record.trustSession, record.at);
       this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
@@ -5403,6 +5461,17 @@ export class DirectoryObject extends DurableObject {
         cachedTokens: record.cachedTokens,
         completionTokens: record.completionTokens,
         creditUsd: credit + openaiCredit + registryCredit,
+      });
+      addBurnDailyUsage(this.ctx.storage.sql, {
+        at: record.at,
+        githubId: record.githubId,
+        isAdmin: record.isAdmin === true,
+        model: record.model,
+        provider: upstream,
+        promptTokens: record.promptTokens,
+        cachedTokens: record.cachedTokens,
+        completionTokens: record.completionTokens,
+        costUsd: credit + openaiCredit + registryCredit,
       });
       // ENG-385: the auto-rollback's minute counts, and the last success per upstream and model
       // (the canary cap's 24h exemption). An abandoned reservation never served anything.

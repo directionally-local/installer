@@ -80,6 +80,19 @@ export const PROVIDER_SCHEMA = [
      credit_usd        REAL NOT NULL DEFAULT 0,
      PRIMARY KEY (day, upstream, model)
    ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS burn_daily (
+     day          INTEGER NOT NULL,
+     github_id    INTEGER NOT NULL,
+     is_admin     INTEGER NOT NULL,
+     model        TEXT NOT NULL,
+     provider     TEXT NOT NULL,
+     requests     INTEGER NOT NULL DEFAULT 0,
+     prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+     cached_tokens     INTEGER NOT NULL DEFAULT 0,
+     completion_tokens INTEGER NOT NULL DEFAULT 0,
+     cost_usd          REAL NOT NULL DEFAULT 0,
+     PRIMARY KEY (day, github_id, model, provider)
+   ) WITHOUT ROWID`,
 ];
 
 /** Probes older than this go. */
@@ -232,6 +245,32 @@ export function addUpstreamModelUsage(
     Math.max(0, Math.min(input.cachedTokens, input.promptTokens)),
     Math.max(0, input.completionTokens),
     Math.max(0, input.creditUsd),
+  );
+}
+
+/** One request's tokens and credit per person, model and upstream, for the Token burn and Cache tabs. */
+export function addBurnDailyUsage(
+  sql: Sql,
+  input: { at: number; githubId: number; isAdmin: boolean; model: string; provider: string; promptTokens: number; cachedTokens: number; completionTokens: number; costUsd: number },
+): void {
+  sql.exec(
+    `INSERT INTO burn_daily (day, github_id, is_admin, model, provider, requests, prompt_tokens, cached_tokens, completion_tokens, cost_usd)
+     VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+     ON CONFLICT (day, github_id, model, provider) DO UPDATE SET
+       requests = requests + 1,
+       prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+       cached_tokens = cached_tokens + excluded.cached_tokens,
+       completion_tokens = completion_tokens + excluded.completion_tokens,
+       cost_usd = cost_usd + excluded.cost_usd`,
+    Math.floor(input.at / DAY_MS),
+    input.githubId,
+    input.isAdmin ? 1 : 0,
+    input.model,
+    input.provider,
+    Math.max(0, input.promptTokens),
+    Math.max(0, Math.min(input.cachedTokens, input.promptTokens)),
+    Math.max(0, input.completionTokens),
+    Math.max(0, input.costUsd),
   );
 }
 

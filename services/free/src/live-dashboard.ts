@@ -28,7 +28,7 @@ import type { Ctx, Env } from "./app.js";
 import type { DirectoryObject } from "./directory-object.js";
 import { STRIPE_API, formEncode } from "./stripe.js";
 import { DAY_MS } from "./week.js";
-import type { LiveActivityStats, LiveCohortStats, LiveExclusions, LiveRange, LiveRangeStats, LiveReferrals } from "./live-stats.js";
+import type { LiveActivityStats, LiveBurnStats, LiveCacheStats, LiveCohortStats, LiveExclusions, LiveRange, LiveRangeStats, LiveReferrals } from "./live-stats.js";
 import { parseLiveBucket, parseLiveTab, resolveLiveRange } from "./live-stats.js";
 import { dashboardHeaders, nonce } from "./dashboard-page.js";
 import {
@@ -36,6 +36,8 @@ import {
   renderActivityTile,
   renderAiReferralsTile,
   renderAttributionTile,
+  renderBurnTile,
+  renderCacheTile,
   renderCohortsTile,
   renderFunnelTile,
   renderGrowthTile,
@@ -46,7 +48,6 @@ import {
   renderPaidTile,
   renderReferralsTile,
   renderSiteFunnelTile,
-  renderStubTile,
   renderTileOpen,
 } from "./live-dashboard-page.js";
 
@@ -582,14 +583,6 @@ export async function liveDashboard(c: Ctx, dir: (c: Ctx) => DirectoryObject): P
   const nav = { tab, range, bucket };
   const styleNonce = nonce();
 
-  if (tab === "token-burn" || tab === "cache") {
-    const html = renderLiveHead({ email: access.email, now: nowMs, styleNonce, tab, range, bucket }) + renderStubTile(tab, nowMs) + renderLiveFoot();
-    return new Response(html, {
-      status: 200,
-      headers: { "content-type": "text/html; charset=utf-8", ...dashboardHeaders(styleNonce) },
-    });
-  }
-
   const exclusions = liveExclusions(c.config, c.env.LIVE_DASHBOARD_EXCLUDE);
   const siteBase = ((c.env.SITE_BASE_URL ?? "").trim() || DEFAULT_SITE_BASE).replace(/\/+$/, "");
   const clock = () => c.now();
@@ -604,6 +597,12 @@ export async function liveDashboard(c: Ctx, dir: (c: Ctx) => DirectoryObject): P
       { key: "activity", html: activity.then((result) => renderActivityTile(result, { range })) },
       { key: "cohorts", html: cohorts.then((result) => renderCohortsTile(result, { range })) },
     ];
+  } else if (tab === "token-burn") {
+    const burn = runTile<LiveBurnStats>(clock, () => dir(c).liveBurn({ from: range.fromMs, to: range.toExclusiveMs, bucket, ...exclusions }));
+    tiles = [{ key: "burn", html: burn.then((result) => renderBurnTile(result, { range, bucket, dayHref, weekHref })) }];
+  } else if (tab === "cache") {
+    const cache = runTile<LiveCacheStats>(clock, () => dir(c).liveCache({ from: range.fromMs, to: range.toExclusiveMs, bucket, ...exclusions }));
+    tiles = [{ key: "cache", html: cache.then((result) => renderCacheTile(result, { range, bucket, dayHref, weekHref })) }];
   } else if (tab === "monetization") {
     const mrr = runTile(clock, (signal) => stripeMrr({ now: nowMs, key: c.env.STRIPE_READ_KEY, fetch: c.fetch, signal }));
     const stats = runTile<LiveRangeStats>(clock, () => dir(c).liveRange({ from: range.fromMs, to: range.toExclusiveMs, bucket, ...exclusions }));
