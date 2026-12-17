@@ -257,6 +257,7 @@ export function addBurnDailyUsage(
     `INSERT INTO burn_daily (day, github_id, is_admin, model, provider, requests, prompt_tokens, cached_tokens, completion_tokens, cost_usd)
      VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
      ON CONFLICT (day, github_id, model, provider) DO UPDATE SET
+       is_admin = MAX(is_admin, excluded.is_admin),
        requests = requests + 1,
        prompt_tokens = prompt_tokens + excluded.prompt_tokens,
        cached_tokens = cached_tokens + excluded.cached_tokens,

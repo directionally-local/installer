@@ -181,6 +181,38 @@ describe("ENG-739: burn_daily write path", () => {
     assert.ok(Math.abs(upstream[0]!.credit_usd - row.cost_usd) < 1e-12);
   });
 
+  it("does not double count a repeated settle on the no-usage estimate path", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", ...KEYS });
+    await service.signIn({ id: 100, login: "alice" });
+    const account = service.account(100) as any;
+    const LIMITS = { weeklyTokens: 50_000_000, weeklyUsd: 2, deepseekWeeklyUsd: 8 };
+    const reserved = await account.reserve({ pool: "deepseek", promptEstimate: 1_000, requestedMaxTokens: 100, limits: LIMITS, now: service.clock.now, provider: "luminal", model: MODEL });
+    assert.equal(reserved.ok, true);
+    const input = {
+      reservationId: reserved.reservationId,
+      charged: undefined,
+      costUsd: undefined,
+      noUsage: { outputTokens: 50, prices: modelById(MODEL)!.prices, cachedTokenWeight: 0.02 },
+      limits: LIMITS,
+      now: service.clock.now,
+      record: { githubId: 100, isAdmin: false, at: service.clock.now, model: MODEL, status: "ok", latencyMs: 5, upstream: "luminal" as const },
+      credit: { prices: attemptListPrices(modelById(MODEL)!, "luminal") },
+    };
+    await account.settle(input);
+    await account.settle(input);
+
+    const burnRows = db(service).prepare("SELECT * FROM burn_daily").all() as Array<Record<string, any>>;
+    assert.equal(burnRows.length, 1);
+    assert.equal(burnRows[0]!.requests, 1);
+    assert.ok(burnRows[0]!.prompt_tokens > 0, "the first settle recorded the estimated prompt");
+    assert.ok(burnRows[0]!.completion_tokens > 0, "the first settle recorded the streamed output");
+    const reqs = db(service).prepare("SELECT COUNT(*) AS n FROM requests").get() as { n: number };
+    assert.equal(reqs.n, 1);
+    const upstream = db(service).prepare("SELECT requests FROM upstream_model_daily").all() as Array<{ requests: number }>;
+    assert.equal(upstream.length, 1);
+    assert.equal(upstream[0]!.requests, 1);
+  });
+
   it("reconciles burn_daily with upstream_model_daily and applies the DAU exclusions", async () => {
     const service = await createService({ SPEED_PROBES: "false" });
     const directory = service.directory();
