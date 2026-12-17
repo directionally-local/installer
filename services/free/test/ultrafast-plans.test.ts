@@ -64,6 +64,12 @@ describe("ENG-751 A: a Standard↔Fast switch keeps the plan being left", () => 
     );
     assert.equal(standardPlanOf(state), "plus");
     assert.equal(fastPlanOf(state), "fast60");
+    // A cancel-at-period-end arriving after the switch keeps the kept plan to period end (the
+    // customer paid through the period and keeps both capacities until then).
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd, eventAt: 3, tier: "plus", cancelAtPeriodEnd: true, paymentFailed: false });
+    state = await service.account(100).planState(service.clock.now, [], config());
+    assert.equal(state.tier, "plus");
+    assert.deepEqual(state.kept, { tier: "fast60", until: periodEnd });
     // Past the kept plan's end it is gone (and the row cleared).
     const later = periodEnd + 1;
     state = await service.account(100).planState(later, [], config());
