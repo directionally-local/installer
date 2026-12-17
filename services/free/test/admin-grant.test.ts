@@ -625,6 +625,46 @@ describe("an account's bonuses on the account view (ENG-121)", () => {
   });
 });
 
+describe("an admin's one-time token grant: one-time in-tool notice (ENG-719)", () => {
+  it("shows the grant once in the answer and x-dl-notice, then never again", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_REAL_TOKENS: "1000000" });
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
+    const { key, account } = await freeAccount(service, { id: 8900, login: "grantnotice", email: "grantnotice@example.com" });
+    const made = await grant(service, adminToken, account, { id: "eng719", realTokens: 1_000_000, days: 30 });
+    assert.equal(made.status, 200);
+    const until = new Date(made.body.grant.expiresAt).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+    const line = `You have 1M DeepSeek tokens from dl.new until ${until}. See dl.new/usage`;
+
+    const first = await chat(service, key);
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal(first.headers.get("x-dl-notice"), line);
+    const firstBody = (await first.json()) as any;
+    assert.ok(firstBody.choices[0].message.content.includes(line), firstBody.choices[0].message.content);
+    await service.settle();
+
+    const second = await chat(service, key);
+    assert.equal(second.status, 200, await second.clone().text());
+    assert.equal(second.headers.get("x-dl-notice"), null);
+    const secondBody = (await second.json()) as any;
+    assert.ok(!secondBody.choices[0].message.content.includes("tokens from dl.new"), secondBody.choices[0].message.content);
+  });
+
+  it("does not show a grant notice for a pack or claim, or an account with no grant", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_REAL_TOKENS: "1000000" });
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
+    const { key, account } = await freeAccount(service, { id: 8901, login: "packnotice", email: "packnotice@example.com" });
+    const doAccount = service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as { grantTopup(input: unknown): Promise<unknown> };
+    await doAccount.grantTopup({ id: "pack:cs_eng719", tokens: 64_100, createdAt: service.clock.now, expiresAt: service.clock.now + 30 * 86_400_000, model: MODEL });
+    await doAccount.grantTopup({ id: "claim:eng719", tokens: 32_050, createdAt: service.clock.now, expiresAt: service.clock.now + 30 * 86_400_000, model: MODEL });
+    const response = await chat(service, key);
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(response.headers.get("x-dl-notice"), null);
+    const body = (await response.json()) as any;
+    assert.ok(!body.choices[0].message.content.includes("tokens from dl.new"), body.choices[0].message.content);
+  });
+});
+
 describe("the account view's top-up pack catalog (ENG-366)", () => {
   it("lists the pack on sale for the account's plan, with the week's ceiling and no other keys", async () => {
     const service = await world(SMALL);

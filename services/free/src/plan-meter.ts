@@ -101,6 +101,11 @@ export const METER_SCHEMA = [
      key        TEXT NOT NULL,
      PRIMARY KEY (week_start, key)
    ) WITHOUT ROWID`,
+  // ENG-719: one-time in-tool grant notices, claimed once per grant id ever.
+  `CREATE TABLE IF NOT EXISTS grant_notices (
+     grant_id TEXT PRIMARY KEY,
+     shown_at INTEGER NOT NULL
+   )`,
   // ENG-317: the week's settled real DeepSeek tokens (the gate) and the plan-mix dollar cost of
   // them (the admin margin view only).
   `CREATE TABLE IF NOT EXISTS plan_cost_usage (
@@ -399,6 +404,11 @@ export function expectedCounted(promptEstimate: number, cachedShare: number, cac
   const prompt = realisticPromptTokens(promptEstimate);
   const share = Math.min(1, Math.max(0, cachedShare));
   return Math.ceil(prompt * (1 - share) + prompt * share * Math.min(1, Math.max(0, cachedTokenWeight)));
+}
+
+/** ENG-719: claims a one-time in-tool grant notice: true only the first time ever for this grant id. */
+export function claimGrantNotice(sql: MeterSql, grantId: string, now: number): boolean {
+  return sql.exec("INSERT OR IGNORE INTO grant_notices (grant_id, shown_at) VALUES (?, ?) RETURNING grant_id", grantId, now).toArray().length > 0;
 }
 
 /** Claims a once-a-week notice: true the first time for this week and key, false after. */
