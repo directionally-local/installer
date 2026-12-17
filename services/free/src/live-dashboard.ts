@@ -28,13 +28,15 @@ import type { Ctx, Env } from "./app.js";
 import type { DirectoryObject } from "./directory-object.js";
 import { STRIPE_API, formEncode } from "./stripe.js";
 import { DAY_MS } from "./week.js";
-import type { LiveExclusions, LiveRange, LiveRangeStats, LiveReferrals } from "./live-stats.js";
+import type { LiveActivityStats, LiveCohortStats, LiveExclusions, LiveRange, LiveRangeStats, LiveReferrals } from "./live-stats.js";
 import { parseLiveBucket, parseLiveTab, resolveLiveRange } from "./live-stats.js";
 import { dashboardHeaders, nonce } from "./dashboard-page.js";
 import {
   liveHref,
+  renderActivityTile,
   renderAiReferralsTile,
   renderAttributionTile,
+  renderCohortsTile,
   renderFunnelTile,
   renderGrowthTile,
   renderLiveDenied,
@@ -580,7 +582,7 @@ export async function liveDashboard(c: Ctx, dir: (c: Ctx) => DirectoryObject): P
   const nav = { tab, range, bucket };
   const styleNonce = nonce();
 
-  if (tab === "retention" || tab === "token-burn" || tab === "cache") {
+  if (tab === "token-burn" || tab === "cache") {
     const html = renderLiveHead({ email: access.email, now: nowMs, styleNonce, tab, range, bucket }) + renderStubTile(tab, nowMs) + renderLiveFoot();
     return new Response(html, {
       status: 200,
@@ -595,7 +597,14 @@ export async function liveDashboard(c: Ctx, dir: (c: Ctx) => DirectoryObject): P
   const weekHref = liveHref(nav, { bucket: "week" });
 
   let tiles: Array<{ key: string; html: Promise<string> }>;
-  if (tab === "monetization") {
+  if (tab === "retention") {
+    const activity = runTile<LiveActivityStats>(clock, () => dir(c).liveActivity({ from: range.fromMs, to: range.toExclusiveMs, ...exclusions }));
+    const cohorts = runTile<LiveCohortStats>(clock, () => dir(c).liveCohorts({ from: range.fromMs, to: range.toExclusiveMs, now: nowMs, ...exclusions }));
+    tiles = [
+      { key: "activity", html: activity.then((result) => renderActivityTile(result, { range })) },
+      { key: "cohorts", html: cohorts.then((result) => renderCohortsTile(result, { range })) },
+    ];
+  } else if (tab === "monetization") {
     const mrr = runTile(clock, (signal) => stripeMrr({ now: nowMs, key: c.env.STRIPE_READ_KEY, fetch: c.fetch, signal }));
     const stats = runTile<LiveRangeStats>(clock, () => dir(c).liveRange({ from: range.fromMs, to: range.toExclusiveMs, bucket, ...exclusions }));
     const referrals = runTile<LiveReferrals>(clock, () => dir(c).liveReferrals({ now: nowMs, from: range.fromMs, to: range.toExclusiveMs, ...exclusions }));

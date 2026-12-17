@@ -391,3 +391,221 @@ export function liveRangeStats(
     buckets,
   };
 }
+
+/** ENG-738: the person_daily exclusion rules shared by the Retention tab's reads. */
+const PERSON_DAILY_EXCLUSION = `d.is_admin = 0
+  AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = d.github_id)
+  AND NOT EXISTS (SELECT 1 FROM people pb WHERE pb.github_id = d.github_id AND pb.status = 'blocked')
+  AND d.github_id NOT IN (SELECT value FROM json_each(?))
+  AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = d.github_id AND lower(p.login) IN (SELECT lower(value) FROM json_each(?)))`;
+
+export interface LiveActivityPoint {
+  /** UTC day start epoch ms. */
+  at: number;
+  /** YYYY-MM-DD (UTC). */
+  day: string;
+  /** Distinct counted accounts active that day. */
+  dau: number;
+  /** Distinct counted accounts active on any day in [day-6 days, day] inclusive (trailing 7 days). */
+  wau: number;
+  /** Distinct counted accounts active on any day in [day-29 days, day] inclusive (trailing 30 days). */
+  mau: number;
+}
+
+export interface LiveActivityStats {
+  from: number;
+  to: number;
+  /** YYYY-MM-DD (UTC) of the earliest day with a counted active account in person_daily (all time), or null if none. */
+  historyStart: string | null;
+  /** Ascending UTC days covering the range [from, to), starting at historyStart when it is later than the first day. */
+  points: LiveActivityPoint[];
+}
+
+/** ENG-738: DAU / WAU / MAU per UTC day over [from, to), with trailing windows not clipped by from. */
+export function liveActivityStats(sql: LiveSql, input: { from: number; to: number } & LiveExclusions): LiveActivityStats {
+  const excludeAccounts = JSON.stringify(input.excludeAccounts ?? []);
+  const excludeLogins = JSON.stringify(input.excludeLogins ?? []);
+  const { from, to } = input;
+
+  const historyRow = sql
+    .exec<{ day: number | null }>(
+      `SELECT MIN(d.day) AS day
+         FROM person_daily d
+        WHERE d.requests > d.errors
+          AND ${PERSON_DAILY_EXCLUSION}`,
+      excludeAccounts,
+      excludeLogins,
+    )
+    .toArray()[0];
+  const historyDay = historyRow?.day ?? null;
+  const historyStart = historyDay === null ? null : bucketDay(historyDay * DAY_MS);
+
+  const points: LiveActivityPoint[] = [];
+  if (historyDay !== null && to > from) {
+    const firstDay = Math.floor(from / DAY_MS);
+    const lastDay = Math.floor((to - 1) / DAY_MS);
+    const startDay = Math.max(firstDay, historyDay);
+    if (startDay <= lastDay) {
+      const rows = sql
+        .exec<{ day: number; dau: number; wau: number; mau: number }>(
+          `WITH RECURSIVE days(day) AS (
+             SELECT ? UNION ALL SELECT day + 1 FROM days WHERE day < ?
+           ),
+           active AS (
+             SELECT DISTINCT d.day AS day, d.github_id AS github_id
+               FROM person_daily d
+              WHERE d.day >= ? AND d.day <= ?
+                AND d.requests > d.errors
+                AND ${PERSON_DAILY_EXCLUSION}
+           )
+           SELECT days.day AS day,
+                  (SELECT COUNT(DISTINCT a.github_id) FROM active a WHERE a.day = days.day) AS dau,
+                  (SELECT COUNT(DISTINCT a.github_id) FROM active a WHERE a.day BETWEEN days.day - 6 AND days.day) AS wau,
+                  (SELECT COUNT(DISTINCT a.github_id) FROM active a WHERE a.day BETWEEN days.day - 29 AND days.day) AS mau
+             FROM days
+            ORDER BY days.day`,
+          startDay,
+          lastDay,
+          startDay - 29,
+          lastDay,
+          excludeAccounts,
+          excludeLogins,
+        )
+        .toArray();
+      for (const row of rows) {
+        points.push({
+          at: row.day * DAY_MS,
+          day: bucketDay(row.day * DAY_MS),
+          dau: row.dau,
+          wau: row.wau,
+          mau: row.mau,
+        });
+      }
+    }
+  }
+
+  return { from, to, historyStart, points };
+}
+
+export interface LiveCohortRow {
+  /** YYYY-MM-DD of the Monday 00:00 UTC start of the sign-up week. */
+  week: string;
+  /** Monday 00:00 UTC epoch ms (same as weekStart). */
+  at: number;
+  /** Distinct counted accounts admitted in that whole Mon–Sun UTC week (cohorts are selected by week start in [from, to)). */
+  size: number;
+  /** Index k = week k since sign-up (week 0 = the sign-up week itself). Length = LiveCohortStats.weeks. */
+  active: Array<number | null>;
+  /** active / size as a percentage rounded to 1 decimal; null when active is null. */
+  retention: Array<number | null>;
+}
+
+export interface LiveCohortStats {
+  from: number;
+  to: number;
+  /** Number of week columns: max over cohorts of completed weeks (0..), at least 1 when cohorts exist, 0 when none. */
+  weeks: number;
+  /** Ascending by week. */
+  cohorts: LiveCohortRow[];
+}
+
+/** ENG-738: weekly sign-up cohort retention over [from, to), with partial weeks left null. Cohorts are selected by sign-up week start (Monday 00:00 UTC) in [from, to); each row counts its whole Mon–Sun UTC week. */
+export function liveCohortStats(sql: LiveSql, input: { from: number; to: number; now: number } & LiveExclusions): LiveCohortStats {
+  const excludeAccounts = JSON.stringify(input.excludeAccounts ?? []);
+  const excludeLogins = JSON.stringify(input.excludeLogins ?? []);
+  const { from, to, now } = input;
+  const weekExpr = `CAST((p.admitted_at - 4 * ${DAY_MS}) / ${WEEK_MS} AS INTEGER) * ${WEEK_MS} + 4 * ${DAY_MS}`;
+  const cohortFilter = `${weekExpr} >= ? AND ${weekExpr} < ?
+    AND p.status != 'blocked'
+    AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+    AND p.github_id NOT IN (SELECT value FROM json_each(?))
+    AND lower(p.login) NOT IN (SELECT lower(value) FROM json_each(?))`;
+
+  const sizeRows = sql
+    .exec<{ week: number; size: number }>(
+      `SELECT ${weekExpr} AS week, COUNT(DISTINCT p.github_id) AS size
+         FROM people p
+        WHERE ${cohortFilter}
+        GROUP BY ${weekExpr}
+        ORDER BY week`,
+      from,
+      to,
+      excludeAccounts,
+      excludeLogins,
+    )
+    .toArray();
+  if (sizeRows.length === 0) return { from, to, weeks: 0, cohorts: [] };
+
+  const completedByWeek = new Map<number, number>();
+  let weeks = 1;
+  for (const row of sizeRows) {
+    const completed = Math.max(0, Math.floor((now - row.week) / WEEK_MS));
+    completedByWeek.set(row.week, completed);
+    if (completed > weeks) weeks = completed;
+  }
+
+  const firstWeek = sizeRows[0]?.week ?? 0;
+  const lastWeek = sizeRows[sizeRows.length - 1]?.week ?? firstWeek;
+  const minDay = Math.floor(firstWeek / DAY_MS);
+  const maxDayExclusive = Math.floor(lastWeek / DAY_MS) + 7 * weeks;
+  const activeRows = sql
+    .exec<{ week: number; k: number; active: number }>(
+      `WITH members AS (
+         SELECT p.github_id AS github_id, ${weekExpr} AS week
+           FROM people p
+          WHERE ${cohortFilter}
+       ),
+       active AS (
+         SELECT DISTINCT d.github_id AS github_id, d.day AS day
+           FROM person_daily d
+          WHERE d.day >= ? AND d.day < ?
+            AND d.requests > d.errors
+            AND ${PERSON_DAILY_EXCLUSION}
+       )
+       SELECT m.week AS week,
+              CAST((a.day - CAST(m.week / ${DAY_MS} AS INTEGER)) / 7 AS INTEGER) AS k,
+              COUNT(DISTINCT m.github_id) AS active
+         FROM members m
+         JOIN active a ON a.github_id = m.github_id
+        WHERE a.day >= CAST(m.week / ${DAY_MS} AS INTEGER)
+        GROUP BY m.week, k`,
+      from,
+      to,
+      excludeAccounts,
+      excludeLogins,
+      minDay,
+      maxDayExclusive,
+      excludeAccounts,
+      excludeLogins,
+    )
+    .toArray();
+  const activeByWeek = new Map<number, Map<number, number>>();
+  for (const row of activeRows) {
+    let counts = activeByWeek.get(row.week);
+    if (!counts) {
+      counts = new Map();
+      activeByWeek.set(row.week, counts);
+    }
+    counts.set(row.k, row.active);
+  }
+
+  const cohorts: LiveCohortRow[] = sizeRows.map((row) => {
+    const completed = completedByWeek.get(row.week) ?? 0;
+    const counts = activeByWeek.get(row.week);
+    const active: Array<number | null> = [];
+    const retention: Array<number | null> = [];
+    for (let k = 0; k < weeks; k++) {
+      if (k < completed) {
+        const n = counts?.get(k) ?? 0;
+        active.push(n);
+        retention.push(row.size > 0 ? Math.round((n / row.size) * 1000) / 10 : 0);
+      } else {
+        active.push(null);
+        retention.push(null);
+      }
+    }
+    return { week: bucketDay(row.week), at: row.week, size: row.size, active, retention };
+  });
+
+  return { from, to, weeks, cohorts };
+}
