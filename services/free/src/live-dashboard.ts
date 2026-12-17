@@ -28,18 +28,23 @@ import type { Ctx, Env } from "./app.js";
 import type { DirectoryObject } from "./directory-object.js";
 import { STRIPE_API, formEncode } from "./stripe.js";
 import { DAY_MS } from "./week.js";
-import type { LiveFunnelStats, LiveExclusions, LiveReferrals } from "./live-stats.js";
+import type { LiveExclusions, LiveRange, LiveRangeStats, LiveReferrals } from "./live-stats.js";
+import { parseLiveBucket, parseLiveTab, resolveLiveRange } from "./live-stats.js";
 import { dashboardHeaders, nonce } from "./dashboard-page.js";
 import {
+  liveHref,
   renderAiReferralsTile,
   renderAttributionTile,
   renderFunnelTile,
+  renderGrowthTile,
   renderLiveDenied,
   renderLiveFoot,
   renderLiveHead,
   renderMrrTile,
+  renderPaidTile,
   renderReferralsTile,
   renderSiteFunnelTile,
+  renderStubTile,
   renderTileOpen,
 } from "./live-dashboard-page.js";
 
@@ -57,8 +62,6 @@ const ACCESS_LEEWAY_S = 60;
 const ACCESS_JWKS_MAX_AGE_MS = 6 * 3_600_000;
 const ACCESS_FETCH_TIMEOUT_MS = 8_000;
 const DEFAULT_SITE_BASE = "https://directionallylocal.com";
-const REFERRAL_DAYS = 28;
-const ATTRIBUTION_DAYS = 28;
 const SITE_DAYS = 28;
 
 // ─── Access (Cloudflare Access) ─────────────────────────────────────────────
@@ -444,6 +447,36 @@ export async function cloudflareVisits(input: { zoneId: string | undefined; toke
   return { today: browserVisits(zone.today), last7d: browserVisits(zone.week), last28d: browserVisits(zone.month) };
 }
 
+const VISITS_RANGE_QUERY = `query($z:String!,$t0:Time!,$t1:Time!){
+  viewer {
+    zones(filter: { zoneTag: $z }) {
+      range: httpRequestsAdaptiveGroups(limit: 2000, filter: { datetime_geq: $t0, datetime_lt: $t1, requestSource: "eyeball", edgeResponseContentTypeName: "html", userAgentBrowser_neq: "Unknown" }) { count dimensions { userAgentBrowser } }
+    }
+  }
+}`;
+
+/** Site visits to dl.new in [fromMs, toMs): real-browser HTML page loads, bots out. */
+export async function cloudflareVisitsRange(input: { zoneId: string | undefined; token: string | undefined; fromMs: number; toMs: number; fetch: Fetch; signal: AbortSignal }): Promise<number> {
+  const { zoneId, token, fromMs, toMs, fetch: fetcher, signal } = input;
+  if (!token) throw new Error("CF_ANALYTICS_TOKEN is not set");
+  if (!zoneId) throw new Error("CF_ANALYTICS_ZONE_ID is not set");
+  const response = await fetcher("https://api.cloudflare.com/client/v4/graphql", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({
+      query: VISITS_RANGE_QUERY,
+      variables: { z: zoneId, t0: isoSeconds(fromMs), t1: isoSeconds(toMs) },
+    }),
+    signal,
+  });
+  const parsed = (await response.json().catch(() => ({}))) as { errors?: Array<{ message?: string }>; data?: { viewer?: { zones?: Array<Record<string, unknown>> } } };
+  if (!response.ok) throw new Error(`Cloudflare GraphQL HTTP ${response.status}`);
+  if (Array.isArray(parsed.errors) && parsed.errors.length > 0) throw new Error(`Cloudflare GraphQL: ${String(parsed.errors[0]?.message ?? "error").slice(0, 160)}`);
+  const zone = parsed.data?.viewer?.zones?.[0];
+  if (!zone) throw new Error("Cloudflare GraphQL returned no zone");
+  return browserVisits(zone.range);
+}
+
 // ─── directionallylocal.com: site funnel and AI referrals ───────────────────
 
 export interface SiteFunnelData {
@@ -480,16 +513,17 @@ async function siteJson(fetcher: Fetch, url: string, token: string, signal: Abor
   return parsed;
 }
 
-/** GET /api/funnel?days=28 on directionallylocal.com (SITE_STATS_TOKEN): page views by referring source. */
-export async function siteFunnel(input: { base: string; token: string | undefined; fetch: Fetch; signal: AbortSignal }): Promise<SiteFunnelData> {
+/** GET /api/funnel?days=N on directionallylocal.com (SITE_STATS_TOKEN): page views by referring source. */
+export async function siteFunnel(input: { base: string; token: string | undefined; days?: number; fetch: Fetch; signal: AbortSignal }): Promise<SiteFunnelData> {
   const { base, token, fetch: fetcher, signal } = input;
   if (!token) throw new Error("SITE_STATS_TOKEN is not set");
-  const body = await siteJson(fetcher, `${base}/api/funnel?days=${SITE_DAYS}`, token, signal, "site funnel");
+  const days = input.days ?? SITE_DAYS;
+  const body = await siteJson(fetcher, `${base}/api/funnel?days=${days}`, token, signal, "site funnel");
   const byEvent = numericEntries(body.byEvent);
   return {
     from: typeof body.from === "string" ? body.from : "",
     to: typeof body.to === "string" ? body.to : "",
-    days: typeof body.days === "number" ? body.days : SITE_DAYS,
+    days: typeof body.days === "number" ? body.days : days,
     pageViews: byEvent.find(([event]) => event === "page_view")?.[1] ?? 0,
     byRef: numericEntries(body.pageViewsByRef)
       .slice(0, 12)
@@ -498,20 +532,26 @@ export async function siteFunnel(input: { base: string; token: string | undefine
   };
 }
 
-/** GET /api/ai-referrals?days=28 on directionallylocal.com: visits by AI assistant. */
-export async function aiReferrals(input: { base: string; token: string | undefined; fetch: Fetch; signal: AbortSignal }): Promise<AiReferralsData> {
+/** GET /api/ai-referrals?days=N on directionallylocal.com: visits by AI assistant. */
+export async function aiReferrals(input: { base: string; token: string | undefined; days?: number; fetch: Fetch; signal: AbortSignal }): Promise<AiReferralsData> {
   const { base, token, fetch: fetcher, signal } = input;
   if (!token) throw new Error("SITE_STATS_TOKEN is not set");
-  const body = await siteJson(fetcher, `${base}/api/ai-referrals?days=${SITE_DAYS}`, token, signal, "AI referrals");
+  const days = input.days ?? SITE_DAYS;
+  const body = await siteJson(fetcher, `${base}/api/ai-referrals?days=${days}`, token, signal, "AI referrals");
   const byAssistant = numericEntries(body.byAssistant);
   const total = typeof body.total === "number" ? body.total : byAssistant.reduce((sum, [, visits]) => sum + visits, 0);
   return {
     from: typeof body.from === "string" ? body.from : "",
     to: typeof body.to === "string" ? body.to : "",
-    days: typeof body.days === "number" ? body.days : SITE_DAYS,
+    days: typeof body.days === "number" ? body.days : days,
     total,
     byAssistant: byAssistant.slice(0, 12).map(([assistant, visits]) => ({ assistant, visits })),
   };
+}
+
+/** The site API's day window for a selected range, clamped to 1..365 days. */
+export function liveSiteDays(range: LiveRange): number {
+  return Math.min(365, Math.max(1, Math.round((range.toExclusiveMs - range.fromMs) / DAY_MS)));
 }
 
 // ─── The page: GET /live ────────────────────────────────────────────────────
@@ -529,35 +569,71 @@ export async function liveDashboard(c: Ctx, dir: (c: Ctx) => DirectoryObject): P
   const access = await checkAccess({ request: c.request, env: c.env, fetch: c.fetch, nowMs });
   if (!access.ok) return renderLiveDenied(access.status, access.heading, access.message);
 
+  const url = new URL(c.request.url);
+  const tab = parseLiveTab(url.searchParams.get("tab"));
+  const bucket = parseLiveBucket(url.searchParams.get("bucket"));
+  const rangeParam = url.searchParams.get("range");
+  const fromParam = url.searchParams.get("from");
+  const toParam = url.searchParams.get("to");
+  const earliest = rangeParam === "all" && !fromParam && !toParam ? await dir(c).liveEarliest().catch(() => null) : null;
+  const range = resolveLiveRange({ from: fromParam, to: toParam, range: rangeParam, now: nowMs, earliest });
+  const nav = { tab, range, bucket };
+  const styleNonce = nonce();
+
+  if (tab === "retention" || tab === "token-burn" || tab === "cache") {
+    const html = renderLiveHead({ email: access.email, now: nowMs, styleNonce, tab, range, bucket }) + renderStubTile(tab, nowMs) + renderLiveFoot();
+    return new Response(html, {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8", ...dashboardHeaders(styleNonce) },
+    });
+  }
+
   const exclusions = liveExclusions(c.config, c.env.LIVE_DASHBOARD_EXCLUDE);
   const siteBase = ((c.env.SITE_BASE_URL ?? "").trim() || DEFAULT_SITE_BASE).replace(/\/+$/, "");
   const clock = () => c.now();
+  const dayHref = liveHref(nav, { bucket: "day" });
+  const weekHref = liveHref(nav, { bucket: "week" });
 
-  const mrr = runTile(clock, (signal) => stripeMrr({ now: nowMs, key: c.env.STRIPE_READ_KEY, fetch: c.fetch, signal }));
-  const visits = runTile(clock, (signal) => cloudflareVisits({ zoneId: c.env.CF_ANALYTICS_ZONE_ID, token: c.env.CF_ANALYTICS_TOKEN, now: nowMs, fetch: c.fetch, signal }));
-  const funnel = runTile<LiveFunnelStats>(clock, () => dir(c).liveFunnel({ now: nowMs, ...exclusions }));
-  const referrals = runTile<LiveReferrals>(clock, () => dir(c).liveReferrals({ now: nowMs, ...exclusions }));
-  const attribution = runTile(clock, () =>
-    dir(c).campaignReadout({ from: nowMs - ATTRIBUTION_DAYS * DAY_MS, to: nowMs, adminIds: [...c.config.adminGithubIds], ...exclusions }),
-  );
-  const site = runTile(clock, (signal) => siteFunnel({ base: siteBase, token: c.env.SITE_STATS_TOKEN, fetch: c.fetch, signal }));
-  const ai = runTile(clock, (signal) => aiReferrals({ base: siteBase, token: c.env.SITE_STATS_TOKEN, fetch: c.fetch, signal }));
+  let tiles: Array<{ key: string; html: Promise<string> }>;
+  if (tab === "monetization") {
+    const mrr = runTile(clock, (signal) => stripeMrr({ now: nowMs, key: c.env.STRIPE_READ_KEY, fetch: c.fetch, signal }));
+    const stats = runTile<LiveRangeStats>(clock, () => dir(c).liveRange({ from: range.fromMs, to: range.toExclusiveMs, bucket, ...exclusions }));
+    const referrals = runTile<LiveReferrals>(clock, () => dir(c).liveReferrals({ now: nowMs, from: range.fromMs, to: range.toExclusiveMs, ...exclusions }));
+    const attribution = runTile(clock, () =>
+      dir(c).campaignReadout({ from: range.fromMs, to: range.toExclusiveMs, adminIds: [...c.config.adminGithubIds], ...exclusions }),
+    );
+    tiles = [
+      { key: "mrr", html: mrr.then((result) => renderMrrTile(result)) },
+      { key: "paid", html: stats.then((result) => renderPaidTile(result, { range, bucket, dayHref, weekHref })) },
+      { key: "referrals", html: referrals.then((result) => renderReferralsTile(result, { range })) },
+      { key: "attribution", html: attribution.then((result) => renderAttributionTile(result, { range })) },
+    ];
+  } else {
+    const stats = runTile<LiveRangeStats>(clock, () => dir(c).liveRange({ from: range.fromMs, to: range.toExclusiveMs, bucket, ...exclusions }));
+    const visits = runTile(clock, (signal) =>
+      cloudflareVisitsRange({ zoneId: c.env.CF_ANALYTICS_ZONE_ID, token: c.env.CF_ANALYTICS_TOKEN, fromMs: range.fromMs, toMs: range.toExclusiveMs, fetch: c.fetch, signal }),
+    );
+    const referrals = runTile<LiveReferrals>(clock, () => dir(c).liveReferrals({ now: nowMs, from: range.fromMs, to: range.toExclusiveMs, ...exclusions }));
+    const attribution = runTile(clock, () =>
+      dir(c).campaignReadout({ from: range.fromMs, to: range.toExclusiveMs, adminIds: [...c.config.adminGithubIds], ...exclusions }),
+    );
+    const site = runTile(clock, (signal) => siteFunnel({ base: siteBase, token: c.env.SITE_STATS_TOKEN, days: liveSiteDays(range), fetch: c.fetch, signal }));
+    const ai = runTile(clock, (signal) => aiReferrals({ base: siteBase, token: c.env.SITE_STATS_TOKEN, days: liveSiteDays(range), fetch: c.fetch, signal }));
+    tiles = [
+      { key: "growth", html: stats.then((result) => renderGrowthTile(result, { range, bucket, dayHref, weekHref })) },
+      { key: "funnel", html: Promise.all([visits, stats]).then(([v, s]) => renderFunnelTile(v, s, { range })) },
+      { key: "referrals", html: referrals.then((result) => renderReferralsTile(result, { range })) },
+      { key: "attribution", html: attribution.then((result) => renderAttributionTile(result, { range })) },
+      { key: "siteFunnel", html: site.then((result) => renderSiteFunnelTile(result)) },
+      { key: "aiReferrals", html: ai.then((result) => renderAiReferralsTile(result)) },
+    ];
+  }
 
-  const tiles: Array<{ key: string; html: Promise<string> }> = [
-    { key: "mrr", html: mrr.then((result) => renderMrrTile(result)) },
-    { key: "funnel", html: Promise.all([visits, funnel]).then(([v, f]) => renderFunnelTile(v, f)) },
-    { key: "referrals", html: referrals.then((result) => renderReferralsTile(result)) },
-    { key: "attribution", html: attribution.then((result) => renderAttributionTile(result)) },
-    { key: "siteFunnel", html: site.then((result) => renderSiteFunnelTile(result)) },
-    { key: "aiReferrals", html: ai.then((result) => renderAiReferralsTile(result)) },
-  ];
-
-  const styleNonce = nonce();
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
-        controller.enqueue(encoder.encode(renderLiveHead({ email: access.email, now: nowMs, styleNonce })));
+        controller.enqueue(encoder.encode(renderLiveHead({ email: access.email, now: nowMs, styleNonce, tab, range, bucket })));
         type Pending = { key: string; result?: string };
         const remaining: Array<{ entry: Pending; promise: Promise<Pending> }> = tiles.map(({ key, html }) => {
           const entry: Pending = { key };
