@@ -150,7 +150,7 @@ input[type="date"] { font: 500 12.5px var(--mono); padding: 4px 6px; border: 1px
 .chart .seg-0 { fill: var(--accent); }
 .chart .seg-1 { fill: var(--ink); }
 .chart .seg-2 { fill: var(--muted); }
-.chart .seg-3 { fill: var(--line); }
+.chart .seg-3 { fill: color-mix(in srgb, var(--muted) 70%, var(--surface)); }
 .chart .seg-4 { fill: color-mix(in srgb, var(--accent) 55%, var(--ink)); }
 .chart .seg-5 { fill: color-mix(in srgb, var(--accent) 55%, var(--muted)); }
 .chart .seg-6 { fill: color-mix(in srgb, var(--ink) 55%, var(--muted)); }
@@ -168,7 +168,7 @@ input[type="date"] { font: 500 12.5px var(--mono); padding: 4px 6px; border: 1px
 .key.seg-0 { background: var(--accent); }
 .key.seg-1 { background: var(--ink); }
 .key.seg-2 { background: var(--muted); }
-.key.seg-3 { background: var(--line); }
+.key.seg-3 { background: color-mix(in srgb, var(--muted) 70%, var(--surface)); }
 .key.seg-4 { background: color-mix(in srgb, var(--accent) 55%, var(--ink)); }
 .key.seg-5 { background: color-mix(in srgb, var(--accent) 55%, var(--muted)); }
 .key.seg-6 { background: color-mix(in srgb, var(--ink) 55%, var(--muted)); }

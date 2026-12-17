@@ -5274,7 +5274,8 @@ export class DirectoryObject extends DurableObject {
     this.ctx.storage.transactionSync(() => {
       // A repeated settlement (account.settle logs the record on every path) must not double-count
       // the request: the second call carries no charge and no provider attempt, and the first call
-      // already wrote the same request row.
+      // already wrote the same request row. Match on the request identity only: the estimate path
+      // writes estimated tokens on the first settle and 0/0/0 on the repeat.
       if (
         record.providerAttempt === undefined &&
         record.chargedTokens === 0 &&
@@ -5282,15 +5283,11 @@ export class DirectoryObject extends DurableObject {
         (this.ctx.storage.sql
           .exec<{ n: number }>(
             `SELECT COUNT(*) AS n FROM requests
-              WHERE github_id = ? AND at = ? AND model = ? AND upstream = ?
-                AND prompt_tokens = ? AND completion_tokens = ? AND cached_tokens = ? AND status = ?`,
+              WHERE github_id = ? AND at = ? AND model = ? AND upstream = ? AND status = ?`,
             record.githubId,
             record.at,
             record.model,
             record.upstream ?? "openrouter",
-            record.promptTokens,
-            record.completionTokens,
-            record.cachedTokens,
             record.status,
           )
           .toArray()[0]?.n ?? 0) > 0
