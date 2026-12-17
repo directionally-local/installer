@@ -28,6 +28,12 @@ import { deepseekOnly } from "./try-key.js";
  * person's Codex home stays as it is: sessions, `codex resume`, MCP servers, AGENTS.md and
  * their own config all work. (A separate CODEX_HOME would hide them, and Codex refuses to put its
  * helper binaries under a temporary one.)
+ *  - Codex 0.177+ warns at startup when a `-c` override runs it without its shared background
+ *    server ("Running without the shared background server…"). Its global `--no-daemon` flag
+ *    (before the subcommand) turns that server off and removes the warning, so dl passes it when
+ *    the installed Codex accepts it (`codex --help` lists it) and the person didn't ask for
+ *    another backend (`--remote`, `--cloud`) or already pass `--no-daemon`. Older Codex
+ *    versions don't know the flag, so dl leaves it out there.
  *  - The key is only in Codex's environment (DL_API_KEY), never on its command line.
  *  - `x-dl-harness: codex` lets the service word an expired key's refusal for Codex.
  *  - Hosted web search is off: the service has none, so Codex doesn't offer the model a tool
@@ -94,8 +100,17 @@ function mainModel(models: readonly FreeTierModel[]): FreeTierModel {
   return models.find((model) => model.id === DEFAULT_MODEL) ?? models[0]!;
 }
 
+/** Whether the person's arguments already pick another backend or turn the daemon off themselves. */
+export function wantsOtherBackend(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "--no-daemon" || arg === "--remote" || arg.startsWith("--remote=") || arg === "--cloud") return true;
+  }
+  return false;
+}
+
 /** Codex's arguments: dl's `-c` overrides first, then the person's own, as they are. */
-export function codexArgs(args: readonly string[], origin: string, models: readonly FreeTierModel[], plan: string | null | undefined = null, catalogPath?: string): string[] {
+export function codexArgs(args: readonly string[], origin: string, models: readonly FreeTierModel[], plan: string | null | undefined = null, catalogPath?: string, noDaemon = false): string[] {
   const picked = choices(args);
   const main = mainModel(models);
   const withCatalog = catalogPath !== undefined && !picked.provider;
@@ -107,7 +122,7 @@ export function codexArgs(args: readonly string[], origin: string, models: reado
     ...(picked.provider || picked.model || withCatalog ? [] : [`model_context_window=${main.contextWindow}`]),
     `web_search=${toml("disabled")}`,
   ];
-  return [...overrides.flatMap((override) => ["-c", override]), ...args];
+  return [...(noDaemon ? ["--no-daemon"] : []), ...overrides.flatMap((override) => ["-c", override]), ...args];
 }
 
 /** Codex's environment: the person's, plus the key. */
@@ -123,6 +138,8 @@ export interface CodexDeps extends LaunchDeps {
   writeCatalog?: (json: string) => Promise<{ path: string; cleanup: () => Promise<void> }>;
   /** Whether the person's Codex reads the catalog at `path`; runs `codex debug models -c` unless replaced. */
   accepts?: (binary: string, env: Env, path: string) => Promise<boolean>;
+  /** Whether the person's Codex accepts `--no-daemon`; runs `codex --help` unless replaced. */
+  noDaemon?: (binary: string, env: Env) => Promise<boolean>;
 }
 
 /** How long dl waits for Codex to print its bundled catalog. */
@@ -153,6 +170,13 @@ function codexOutput(binary: string, args: string[], env: Env, hostPlatform: Nod
     child.on("error", () => done(""));
     child.on("close", (code) => done(code === 0 ? stdout : ""));
   });
+}
+
+/** Whether the person's Codex accepts the global `--no-daemon` flag (Codex 0.177+). */
+export function supportsNoDaemon(binary: string, env: Env, hostPlatform: NodeJS.Platform = platform()): Promise<boolean> {
+  return codexOutput(binary, ["--help"], env, hostPlatform)
+    .then((stdout) => stdout.includes("--no-daemon"))
+    .catch(() => false);
 }
 
 /** `codex debug models --bundled`'s JSON, or "" when it fails or takes too long. */
@@ -278,7 +302,11 @@ export function codexLaunch(deps: CodexDeps = {}): HarnessLaunch {
           catalog = undefined;
         }
       }
-      return { env: codexEnv(env, key), args: codexArgs(args, origin, models, effectivePlan, catalog?.path), removed: [], models: codexModelsLine(models, catalog !== undefined), cleanup: catalog?.cleanup };
+      const noDaemon = !wantsOtherBackend(args) && (await Promise.resolve()
+        .then(() => (deps.noDaemon ?? ((command: string, environment: Env) => supportsNoDaemon(command, environment, deps.platform ?? platform())))(binary, env))
+        .then((ok) => ok === true)
+        .catch(() => false));
+      return { env: codexEnv(env, key), args: codexArgs(args, origin, models, effectivePlan, catalog?.path, noDaemon), removed: [], models: codexModelsLine(models, catalog !== undefined), cleanup: catalog?.cleanup };
     },
   };
 }

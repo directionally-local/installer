@@ -72,6 +72,7 @@ function deps(overrides: Partial<CodexDeps> = {}): CodexDeps {
     bundled: async () => BUNDLED,
     writeCatalog: async () => ({ path: "/tmp/dl-codex-models-test.json", cleanup: async () => undefined }),
     accepts: async () => true,
+    noDaemon: async () => false,
     ...overrides,
   };
 }
@@ -189,6 +190,41 @@ describe("dl codex", () => {
     }
     // After `--` it's a prompt, not a flag.
     assert.deepEqual(choices(["--", "-m", "x"]), { provider: false, model: false });
+  });
+
+  it("prepends --no-daemon when asked, and leaves it out otherwise", () => {
+    const withFlag = codexArgs(["exec", "hi"], ORIGIN, FREE_TIER_MODELS, null, undefined, true);
+    assert.equal(withFlag[0], "--no-daemon");
+    assert.deepEqual(withFlag.slice(-2), ["exec", "hi"]);
+    assert.equal(overrides(withFlag).model_provider, '"dl"');
+    for (const args of [codexArgs(["exec", "hi"], ORIGIN, FREE_TIER_MODELS), codexArgs(["exec", "hi"], ORIGIN, FREE_TIER_MODELS, null, undefined, false)]) {
+      assert.equal(args[0], "-c");
+      assert.ok(!args.includes("--no-daemon"));
+    }
+  });
+
+  it("passes --no-daemon when the installed Codex supports it, and omits it when not or when another backend is chosen", async () => {
+    for (const [supported, args, added, count] of [
+      [true, ["exec", "hi"], true, 1],
+      [false, ["exec", "hi"], false, 0],
+      [true, ["--remote", "https://example.test", "exec", "hi"], false, 0],
+      [true, ["--remote=https://example.test"], false, 0],
+      [true, ["--cloud", "exec", "hi"], false, 0],
+      [true, ["--no-daemon", "exec", "hi"], false, 1],
+    ] as const) {
+      const spawned = fakeSpawn();
+      const out = capture();
+      const code = await codexCommand([...args], out.io, deps({
+        fetch: fakeService().fetch,
+        spawn: spawned.spawn,
+        noDaemon: async () => supported,
+      }));
+      assert.equal(code, 0, out.err());
+      const started = spawned.started[0]!.args;
+      assert.equal(started.filter((arg) => arg === "--no-daemon").length, count, args.join(" "));
+      if (added) assert.equal(started[0], "--no-daemon");
+      else assert.equal(started[0], "-c", args.join(" "));
+    }
   });
 
   it("falls back to the first listed model when DeepSeek isn't listed", () => {
