@@ -1,5 +1,9 @@
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
+import { opencodeLimitPlugin } from "./opencode-hook.js";
 import { planModelLabel, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
 
@@ -32,6 +36,10 @@ import { deepseekOnly } from "./try-key.js";
  *    private server for this run, started by OpenCode with this environment. OpenCode 1 has no
  *    shared server (and no such flag), so it gets none. `--server URL` can't be used: that server
  *    can't be given the free tier.
+ *  - OpenCode 2 also gets the limit-switch plugin for this run only (opencode-hook.ts), passed
+ *    in the inline config's `plugins` from a temp directory removed after exit: when one of the
+ *    person's own providers stops on a usage or rate limit, the session switches to dl and
+ *    retries the turn. OpenCode 1 has no retry hook, so it gets no plugin.
  */
 
 export const HARNESS = "opencode" as const;
@@ -110,7 +118,7 @@ type Fetch = (url: string, init: RequestInit) => Promise<Response>;
  * The small model is always DeepSeek: `small_model` for OpenCode 1 and the `agent` entries for
  * OpenCode 2, where titles, summaries and compaction run as hidden agents (ENG-504).
  */
-export function opencodeConfig(input: { origin: string; models: readonly FreeTierModel[]; plan?: string | null }): Record<string, unknown> {
+export function opencodeConfig(input: { origin: string; models: readonly FreeTierModel[]; plan?: string | null; plugins?: readonly string[] }): Record<string, unknown> {
   const ids = input.models.map((model) => model.id);
   const main = ids.includes(DEFAULT_MODEL) ? DEFAULT_MODEL : ids[0]!;
   // Never let a non-DeepSeek plan model (Kimi, GLM) become the small model: OpenCode runs titles,
@@ -149,11 +157,12 @@ export function opencodeConfig(input: { origin: string; models: readonly FreeTie
         ),
       },
     },
+    ...(input.plugins && input.plugins.length > 0 ? { plugins: [...input.plugins] } : {}),
   };
 }
 
 /** OpenCode's environment: the person's, without CONFLICTING_ENV, plus the config and key. */
-export function opencodeEnv(parent: Env, input: { origin: string; key: string; models: readonly FreeTierModel[]; plan?: string | null }): { env: Env; removed: string[] } {
+export function opencodeEnv(parent: Env, input: { origin: string; key: string; models: readonly FreeTierModel[]; plan?: string | null; plugins?: readonly string[] }): { env: Env; removed: string[] } {
   const env: Env = { ...parent };
   const removed: string[] = [];
   for (const name of CONFLICTING_ENV) {
@@ -255,7 +264,30 @@ export function opencodeLaunch(deps: OpencodeDeps = {}): HarnessLaunch {
       const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
       // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash (Free)"): no paid-plan copy.
       const effectivePlan = tryKey ? null : plan;
-      return { ...opencodeEnv(env, { origin, key, models, plan: effectivePlan }), args: opencodeArgs(args, majorVersion(version)), models: opencodeModelsLine(models, effectivePlan) };
+      const major = majorVersion(version);
+      // OpenCode 2 gets the limit-switch plugin for this run only, from a temp dir removed after
+      // exit; OpenCode 1 has no retry hook, so it gets none.
+      let plugins: string[] | undefined;
+      let cleanup: (() => Promise<void>) | undefined;
+      if (major === undefined || major >= 2) {
+        const dir = await mkdtemp(join(tmpdir(), "dl-opencode-plugin-"));
+        try {
+          await writeFile(join(dir, "index.ts"), opencodeLimitPlugin(), { mode: 0o600 });
+        } catch (error) {
+          await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+          throw error;
+        }
+        plugins = [dir];
+        cleanup = async () => {
+          await rm(dir, { recursive: true, force: true });
+        };
+      }
+      return {
+        ...opencodeEnv(env, { origin, key, models, plan: effectivePlan, ...(plugins ? { plugins } : {}) }),
+        args: opencodeArgs(args, major),
+        models: opencodeModelsLine(models, effectivePlan),
+        ...(cleanup ? { cleanup } : {}),
+      };
     },
   };
 }

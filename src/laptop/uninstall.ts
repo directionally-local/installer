@@ -24,7 +24,7 @@ import { PAIRED_NAME } from "../local/layout.js";
 import { uninstallFromThisComputer } from "../local/setup.js";
 import { palette, PlainUi } from "../ui.js";
 import { removeHookQuietly } from "./claude-code-hook.js";
-import { opencodePluginPath, removeOpencodePluginQuietly } from "./opencode-hook.js";
+import { opencodePluginIsOurs, opencodePluginPath, removeOpencodePluginQuietly } from "./opencode-hook.js";
 import { removeSavedRemotes, type RemoteServer } from "./config.js";
 import { autopilotConfigFile, FREE_TIER_DEFAULT_URL, FREE_TIER_PROVIDER } from "./free-tier.js";
 import { GROK_TABLES_BACKUP_SUFFIX, grokConfigPath, removeGrokSetupQuietly, withoutDlModels } from "./grok.js";
@@ -300,7 +300,7 @@ export function laptopUninstallPlan(options: Pick<LaptopUninstallOptions, "env" 
     grokConfig,
     grokSetup: grokHasDlPieces(grokConfig),
     opencodePlugin,
-    opencodeSetup: exists(opencodePlugin),
+    opencodeSetup: opencodePluginIsOurs(opencodePlugin),
     remotesFile,
     setupRemotes: setupRemoteNames(remotesFile),
     dlStateDir,

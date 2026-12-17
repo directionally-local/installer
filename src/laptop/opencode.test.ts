@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -19,6 +20,7 @@ import {
   type OpencodeDeps,
 } from "./opencode.js";
 import { main } from "../cli.js";
+import { opencodeLimitPlugin } from "./opencode-hook.js";
 import { GLM_MODEL, HY4_MODEL, KIMI_MODEL } from "./plan-models.js";
 
 const ORIGIN = "https://free.test";
@@ -88,8 +90,13 @@ describe("dl opencode", () => {
     const service = fakeService();
     const child = fakeSpawn();
     let eventsAtSpawn = -1;
+    let pluginDir: string | undefined;
+    let pluginSource: string | undefined;
     const spawn = (command: string, args: string[], options: SpawnOptions) => {
       eventsAtSpawn = service.calls.filter((call) => call.url.endsWith("/v1/events")).length;
+      const plugins = configOf(options).plugins as string[] | undefined;
+      pluginDir = plugins?.[0];
+      if (pluginDir) pluginSource = readFileSync(join(pluginDir, "index.ts"), "utf8");
       return child.spawn(command, args, options);
     };
     const { io, err } = capture();
@@ -115,7 +122,12 @@ describe("dl opencode", () => {
     const env = run!.options.env as Record<string, string>;
     assert.equal(env[KEY_ENV], KEY);
     assert.equal(env.HOME, "/home/alice", "the rest of the environment passes through");
-    assert.deepEqual(configOf(run!.options), opencodeConfig({ origin: ORIGIN, models: FREE_TIER_MODELS }));
+    const { plugins, ...configWithoutPlugins } = configOf(run!.options);
+    assert.deepEqual(configWithoutPlugins, opencodeConfig({ origin: ORIGIN, models: FREE_TIER_MODELS }));
+    assert.ok(Array.isArray(plugins) && plugins.length === 1, "the OpenCode 2 limit-switch plugin is passed for this run");
+    assert.ok(pluginDir, "the plugin directory was passed in the config");
+    assert.equal(pluginSource, opencodeLimitPlugin(), "the temp dir holds the limit-switch plugin");
+    await assert.rejects(stat(pluginDir!), "the temporary plugin directory is removed after the run");
     assert.ok(!run!.args.some((arg) => arg.includes(KEY)), "the key is never on the command line");
     assert.ok(!env.OPENCODE_CONFIG_CONTENT!.includes(KEY), "nor in the config: OpenCode reads it from the environment");
   });
@@ -140,6 +152,13 @@ describe("dl opencode", () => {
     const child = fakeSpawn();
     await opencodeCommand(["--continue"], capture().io, deps({ version: async () => "1.14.3", fetch: fakeService().fetch, spawn: child.spawn }));
     assert.deepEqual(child.started[0]!.args, ["--continue"]);
+  });
+
+  it("gives OpenCode 1 no limit-switch plugin (it has no retry hook)", async () => {
+    const child = fakeSpawn();
+    await opencodeCommand([], capture().io, deps({ version: async () => "1.19.6\n", fetch: fakeService().fetch, spawn: child.spawn }));
+    const config = configOf(child.started[0]!.options);
+    assert.equal("plugins" in config, false);
   });
 
   it("refuses --server, whose server dl can't configure, and ends the key", async () => {
@@ -303,6 +322,15 @@ describe("OpenCode's config for a run", () => {
     assert.deepEqual(provider.models["gpt-6-luna"], { name: "dl / GPT-6 Luna (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: OPENCODE_CONTEXT_LIMIT, output: 128_000 } });
     assert.deepEqual(provider.models["deepseek/deepseek-v4.1-flash-1017"], { name: "dl / DeepSeek V4.1 Flash (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: OPENCODE_CONTEXT_LIMIT, output: 65_536 } });
     assert.deepEqual(Object.keys(provider.models), ["gpt-6-luna", "deepseek/deepseek-v4.1-flash-1017"]);
+  });
+
+  it("passes plugins through when given, and omits the key when not", () => {
+    const withPlugins = opencodeConfig({ origin: ORIGIN, models: FREE_TIER_MODELS, plugins: ["/tmp/x"] });
+    assert.deepEqual(withPlugins.plugins, ["/tmp/x"]);
+    const without = opencodeConfig({ origin: ORIGIN, models: FREE_TIER_MODELS });
+    assert.equal("plugins" in without, false);
+    const empty = opencodeConfig({ origin: ORIGIN, models: FREE_TIER_MODELS, plugins: [] });
+    assert.equal("plugins" in empty, false);
   });
 
   it("keeps a model's own context limit when its window is smaller than the cap", () => {

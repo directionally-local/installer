@@ -62,6 +62,7 @@ describe("dl opencode hook: the plugin source", () => {
     assert.match(source, /from "@opencode\/plugin"/);
     assert.match(source, new RegExp(`id: ${JSON.stringify(PLUGIN_ID)}`));
     assert.match(source, /ctx\.provider\.transform/);
+    assert.match(source, /editor\.get\(providerID\)/);
     assert.match(source, /"@opencode\/ai\/providers\/openai-compatible"/);
     assert.match(source, /ctx\.session\.hook\("retry"/);
     assert.match(source, /ctx\.session\.switchModel/);
