@@ -35,6 +35,7 @@
     "sync:site-script": "node site/generate-install-script.mjs",
     "check:portable": "node scripts/check-portable-apis.mjs services/name services/free services/shared",
     "check:free-deploy": "node services/free/scripts/check-deploy.mjs",
+    "smoke:free": "node services/free/scripts/smoke.mjs",
     "prepack": "node scripts/generate-shrinkwrap.mjs",
     "postpack": "node scripts/generate-shrinkwrap.mjs --remove",
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
