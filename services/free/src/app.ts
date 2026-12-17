@@ -120,7 +120,7 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, configuredUpstreams, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, rationOf, registryBlock, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { sendDueClaimEmails } from "./claim-backfill.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
@@ -3811,25 +3811,33 @@ async function providersPublic(c: Ctx): Promise<Response> {
 
 function publicProviders(gate: Runtime, measures: Record<string, { tokensPerSecond: number | null; ttftMs: number | null; successRate24h: number | null; measuredAt: number | null }>, now: number): PublicProviders {
   const { config } = gate;
+  const spend = gate.providerSpend ?? { usedUsd: {}, weekUsd: {} };
+  const grouped = new Map<ProviderId, Array<{ model: FreeModel; upstreams: ProviderId[] }>>();
+  for (const model of FREE_MODELS) {
+    const ownUnready = model.provider === "luminal" ? gate.creditUsedUsd >= config.luminalCreditUsd : model.provider === "openai" ? gate.openaiCreditUsedUsd >= config.openaiCreditUsd : false;
+    const upstreams = publicUpstreams(config, model, spend, ownUnready);
+    if (upstreams.length === 0) continue;
+    const primary = upstreams[0]!;
+    const entries = grouped.get(primary) ?? [];
+    entries.push({ model, upstreams });
+    grouped.set(primary, entries);
+  }
   const providers: PublicProviders["providers"] = [];
   for (const spec of PROVIDERS) {
-    // A hidden provider (a per-person pilot) is never in a public list.
-    if (spec.hidden === true) continue;
-    if (providerKey(config, spec.id) === undefined) continue;
-    const settings = providerSettings(config, spec.id);
-    // A registry model is listed under the first upstream it's configured on (listedUpstream).
-    // Any other model only under its own provider (DeepSeek under Luminal, whoever serves it first).
-    const models = providerModels(spec.id).filter((model) => (isRegistryProvider(model.provider) ? listedUpstream(config, model) === spec.id : model.provider === spec.id && settings.models.includes(model.id)));
-    if (models.length === 0) continue;
+    // A hidden provider (a per-person pilot) or a retired one is never in a public list.
+    if (spec.hidden === true || spec.retired === true) continue;
+    const entries = grouped.get(spec.id);
+    if (!entries || entries.length === 0) continue;
     providers.push({
       id: spec.id,
       name: spec.name,
       website: spec.website,
       url: `${spec.website}${spec.website.includes("?") ? "&" : "?"}${PROVIDER_UTM}`,
       logo: `/logos/${spec.id}.svg`,
-      models: models.map((model) => {
-        const measure = measures[measureKey(model.id, spec.id, model.provider)];
-        const backups = configuredUpstreams(config, model).filter((provider) => provider !== spec.id);
+      models: entries.map(({ model, upstreams }) => {
+        const primary = upstreams[0]!;
+        const measure = measures[measureKey(model.id, primary, model.provider)];
+        const backups = upstreams.slice(1);
         return {
           id: model.id,
           name: model.name,
@@ -3837,7 +3845,7 @@ function publicProviders(gate: Runtime, measures: Record<string, { tokensPerSeco
           contextWindow: model.contextWindow,
           access: accessOf(config, model),
           clients: modelClients(model, config.gpt6Clients),
-          status: publicStatus(model, gate),
+          status: publicUpstreamStatus(model, primary, gate),
           tokensPerSecond: measure?.tokensPerSecond ?? null,
           ttftMs: measure?.ttftMs ?? null,
           successRate24h: measure?.successRate24h ?? null,
@@ -3845,12 +3853,11 @@ function publicProviders(gate: Runtime, measures: Record<string, { tokensPerSeco
           ...(backups.length > 0 ? { backups: backups.map((provider) => {
             const backup = providerSpec(provider);
             const measured = measures[measureKey(model.id, provider, model.provider)];
-            const block = gate.paused ? "paused" : upstreamBlock(config, model, provider, gate.providerSpend);
             return {
               provider,
               name: backup.name,
               website: backup.website,
-              status: block === undefined ? ("on" as const) : block === "out_of_credit" ? ("out_of_credit" as const) : ("paused" as const),
+              status: publicUpstreamStatus(model, provider, gate),
               tokensPerSecond: measured?.tokensPerSecond ?? null,
               ttftMs: measured?.ttftMs ?? null,
               successRate24h: measured?.successRate24h ?? null,
@@ -3864,17 +3871,13 @@ function publicProviders(gate: Runtime, measures: Record<string, { tokensPerSeco
   return { updatedAt: new Date(now).toISOString(), providers };
 }
 
-/** "on", "out_of_credit", or "paused" for anything else that stops a model serving everyone. */
-function publicStatus(model: FreeModel, gate: Runtime): "on" | "paused" | "out_of_credit" {
+/** "on", "out_of_credit", or "paused" for one upstream of a model. */
+function publicUpstreamStatus(model: FreeModel, provider: ProviderId, gate: Runtime): "on" | "paused" | "out_of_credit" {
   if (gate.paused) return "paused";
-  const provider = model.provider as Upstream;
-  // A registry model is on while any of its upstreams can serve it (registryRoute).
-  if (isRegistryProvider(provider)) {
-    const block = registryBlock(gate.config, model, gate.providerSpend);
-    return block === undefined ? "on" : block === "out_of_credit" ? "out_of_credit" : "paused";
-  }
-  if (providerExhausted(provider, gate.config, gate)) return "out_of_credit";
-  return providerReady(provider, gate.config, gate) ? "on" : "paused";
+  if (provider === "openai") return gate.openaiCreditUsedUsd >= gate.config.openaiCreditUsd ? "out_of_credit" : "on";
+  if (provider === "luminal") return gate.creditUsedUsd >= gate.config.luminalCreditUsd ? "out_of_credit" : "on";
+  const block = upstreamBlock(gate.config, model, provider, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} });
+  return block === undefined ? "on" : block === "out_of_credit" ? "out_of_credit" : "paused";
 }
 
 /** The runway check (runway.ts), on the 10-minute cron: at most one email, of the conditions new today. */

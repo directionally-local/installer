@@ -76,6 +76,8 @@ export interface ProviderSpec {
   fastTier?: boolean;
   /** Never shown in the public provider list (/v1/providers): a per-person pilot customers can't choose. */
   hidden?: boolean;
+  /** Never named in the public provider view or backups (Liquid Inference, dropped). */
+  retired?: boolean;
 }
 
 export const PROVIDERS: readonly ProviderSpec[] = [
@@ -90,6 +92,7 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     apiStyle: "openai-chat",
     keyEnv: "LIQUID_INFERENCE_API_KEY",
     kind: "registry",
+    retired: true,
   },
   {
     id: "openrelay",
@@ -801,13 +804,45 @@ export function configuredUpstreams(config: ProviderConfig & ProviderKeys, model
 }
 
 /**
- * The upstream a registry model is listed under, or undefined when none is configured: its own
- * provider when that is configured (Kimi stays under Liquid while Open Relay serves it first),
- * else the first configured one.
+ * The upstream a registry model is listed under, or undefined when none is configured: the first
+ * configured upstream in routing order that is not retired, else the first configured one.
  */
 export function listedUpstream(config: ProviderConfig & ProviderKeys, model: FreeModel): RegistryProviderId | undefined {
   const configured = configuredUpstreams(config, model);
-  return configured.find((provider) => provider === model.provider) ?? configured[0];
+  return configured.find((provider) => providerSpec(provider).retired !== true) ?? configured[0];
+}
+
+/**
+ * The providers public GET /v1/providers should name for `model`, in order: [primary, ...backups],
+ * derived from the routing inputs only. A retired provider (Liquid Inference) and a hidden one
+ * (Fireworks) are never named. `ownUnready` says the model's own legacy provider (Luminal or
+ * OpenAI) is out of credit: it is left out while a first-choice upstream can serve, and still
+ * listed when nothing else can.
+ */
+export function publicUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, ownUnready = false): ProviderId[] {
+  const named = (provider: ProviderId): boolean =>
+    providerSpec(provider).hidden !== true &&
+    providerSpec(provider).retired !== true &&
+    providerKey(config, provider) !== undefined &&
+    (isRegistryProvider(provider) ? providerSettings(config, provider).models.includes(model.id) : provider === model.provider);
+  if (isRegistryProvider(model.provider)) {
+    const ordered = upstreamsOf(model)
+      .map((upstream) => upstream.provider)
+      .filter((provider): provider is ProviderId => isProviderId(provider) && named(provider));
+    const ready = ordered.filter((provider) => upstreamBlock(config, model, provider, spend) === undefined);
+    return ready.length > 0 ? ready : ordered;
+  }
+  const own = isProviderId(model.provider) && named(model.provider) ? model.provider : undefined;
+  if (!model.firstChoice || model.firstChoice.length === 0) return own ? [own] : [];
+  const firsts = model.firstChoice
+    .map((upstream) => upstream.provider)
+    .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && named(provider) && upstreamBlock(config, model, provider, spend) === undefined);
+  const chosen = firsts.filter((provider) => firstChoicePercent(config, model, provider) > 0);
+  if (chosen.length > 0) return [...chosen, ...firsts.filter((provider) => !chosen.includes(provider)), ...(own && !ownUnready ? [own] : [])];
+  if (firsts.length > 0 && ownUnready) return firsts;
+  const listed = [...(own && !ownUnready ? [own] : []), ...firsts];
+  if (listed.length > 0) return listed;
+  return own ? [own] : [];
 }
 
 /** What /v1/providers says about a model's access. */
