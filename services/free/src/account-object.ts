@@ -1891,6 +1891,27 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
   }
 
   /**
+   * ENG-726: every token top-up and grant row for the admin's view of one person, including
+   * spent and expired rows, each with its status at `now`.
+   */
+  async tokenGrantHistory(now: number): Promise<Array<{ id: string; model: string | null; tokens: number; used: number; createdAt: number; expiresAt: number; status: "spent" | "expired" | "active" }>> {
+    return this.ctx.storage.sql
+      .exec<{ id: string; model: string | null; tokens: number; used: number; created_at: number; expires_at: number }>(
+        "SELECT id, model, tokens, used, created_at, expires_at FROM topups WHERE tokens > 0 ORDER BY created_at, id",
+      )
+      .toArray()
+      .map((row) => ({
+        id: row.id,
+        model: row.model,
+        tokens: row.tokens,
+        used: row.used,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+        status: row.used >= row.tokens ? "spent" : row.expires_at <= now ? "expired" : "active",
+      }));
+  }
+
+  /**
    * ENG-172: the counted tokens granted to this account as a referral reward for friends who
    * joined (`ref-<friendId>` rows), all-time, including rows now spent or expired. Never the
    * account's own welcome grant (`ref-welcome-<ownId>`): both sides get one, but the /invite page

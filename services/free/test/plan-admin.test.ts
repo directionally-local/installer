@@ -84,6 +84,44 @@ describe("admin: an account's plan, as the next request sees it", () => {
   });
 });
 
+describe("admin: an account's full grant history (ENG-726)", () => {
+  it("lists active, spent and expired grants while grants stays active-only", async () => {
+    const service = await world();
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const adminToken = await adminCookie(service);
+    await paidPerson(service, adminToken, 100, "max");
+    for (const id of ["active-grant", "spent-grant", "expired-grant"]) {
+      const response = await service.request("POST", `/admin/people/100/grant`, { headers: { cookie: adminToken }, body: { id, realTokens: 1_000_000, days: 30 } });
+      assert.equal(response.status, 200, await response.clone().text());
+    }
+    service.account(100);
+    const db = (service.namespaces.ACCOUNT!.instances.get("gh:100") as { state: { db: { prepare(sql: string): { run(...args: unknown[]): void } } } }).state.db;
+    db.prepare("UPDATE topups SET used = tokens WHERE id = ?").run("grant:spent-grant");
+    db.prepare("UPDATE topups SET expires_at = ? WHERE id = ?").run(service.clock.now - 1000, "grant:expired-grant");
+
+    const response = await service.request("GET", `/admin/people/100/plan`, { headers: { cookie: adminToken } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as Record<string, any>;
+    assert.equal(body.grants.length, 1);
+    assert.equal(body.grants[0].id, "grant:active-grant");
+    assert.equal(body.grantHistory.length, 3);
+    const expected = [
+      { id: "grant:active-grant", status: "active" },
+      { id: "grant:spent-grant", status: "spent" },
+      { id: "grant:expired-grant", status: "expired" },
+    ];
+    for (const { id, status } of expected) {
+      const row = body.grantHistory.find((entry: any) => entry.id === id);
+      assert.ok(row, `missing history row ${id}`);
+      assert.equal(row.status, status);
+      assert.equal(row.tokens, 64100);
+      assert.equal(row.model, "deepseek/deepseek-v4.1-flash-1017");
+      assert.equal(row.createdAt, new Date(row.createdAt).toISOString());
+      assert.equal(row.expiresAt, new Date(row.expiresAt).toISOString());
+    }
+  });
+});
+
 describe("admin: an account's plan, the page's own reading", () => {
   it("draws each model as the customer's page does, and says when the budget is spent over it", async () => {
     const service = await world();
