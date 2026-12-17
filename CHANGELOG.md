@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.89.0](https://github.com/directionally-local/installer/compare/v0.88.0...v0.89.0) (2026-12-17)
+
+
+### Features
+
+* **free:** admin console on admin.directionallylocal.com, keep free host (ENG-736) ([#888](https://github.com/directionally-local/installer/issues/888)) ([470a41e](https://github.com/directionally-local/installer/commit/470a41eda50ae4669fa85539b8f14d3ec885c0ba))
+* **free:** full grant history on GET /admin/people/:id/plan (ENG-726) ([#887](https://github.com/directionally-local/installer/issues/887)) ([4605a6f](https://github.com/directionally-local/installer/commit/4605a6f923b4947b21a9ba33c0ebe62bdf699612))
+* **free:** live business dashboard at GET /live (ENG-720) ([#883](https://github.com/directionally-local/installer/issues/883)) ([a5bb128](https://github.com/directionally-local/installer/commit/a5bb1285ac125fd3ebc78c3eb40dc49c0af76c91))
+* **free:** live dashboard v2 tabs, date range and sign-up growth chart (ENG-737) ([#890](https://github.com/directionally-local/installer/issues/890)) ([88b0075](https://github.com/directionally-local/installer/commit/88b0075eb6d4dfe1dc378de9d403b37660429bb8))
+* **free:** referral page joined friends, credit earned and reward terms (ENG-172) ([#879](https://github.com/directionally-local/installer/issues/879)) ([0022467](https://github.com/directionally-local/installer/commit/00224674b0d3a10ea46f84fb729d2bc88b449a66))
+* **free:** seats: quantity-N stacked memberships on one subscription (ENG-745) ([#892](https://github.com/directionally-local/installer/issues/892)) ([0b96fe7](https://github.com/directionally-local/installer/commit/0b96fe7bdfd1296192eb808a60ee093017519ce3))
+* **free:** try-key windowed funnel and refusal counts for the daily report (ENG-723) ([#880](https://github.com/directionally-local/installer/issues/880)) ([6d8630a](https://github.com/directionally-local/installer/commit/6d8630a2403f780b31dc574a0e3aa69f3996b375))
+
+
+### Bug Fixes
+
+* **codex:** pass --no-daemon so dl codex doesn't warn about the shared background server (ENG-714) ([#882](https://github.com/directionally-local/installer/issues/882)) ([2572ff2](https://github.com/directionally-local/installer/commit/2572ff22bcb8e236ed1d9e41163b4e1254699760))
+* **free:** drop checkpoint date from DeepSeek display name (ENG-743) ([#891](https://github.com/directionally-local/installer/issues/891)) ([933cff2](https://github.com/directionally-local/installer/commit/933cff2ba94f3be630c07036b13a39073f3df425))
+* **free:** readable grant notice count and cheap pending-grant flag (ENG-719) ([#886](https://github.com/directionally-local/installer/issues/886)) ([d011129](https://github.com/directionally-local/installer/commit/d011129f8d9526689da1fe5272508573ddd4e1b6))
+* **free:** real-token grant rows in dl usage and one-time in-tool grant notice (ENG-719) ([#884](https://github.com/directionally-local/installer/issues/884)) ([70dcd25](https://github.com/directionally-local/installer/commit/70dcd251f28e714099744f67b1ac556245939547))
+* **free:** refuse Tor traffic on the try-key issue endpoint (ENG-706) ([#885](https://github.com/directionally-local/installer/issues/885)) ([e6d9f5e](https://github.com/directionally-local/installer/commit/e6d9f5e04befb0d8db427895ba604d7d7765a099))
+
 ## [0.88.0](https://github.com/directionally-local/installer/compare/v0.87.0...v0.88.0) (2026-12-16)
 
 
