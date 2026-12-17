@@ -198,6 +198,74 @@ function isConsumerOrg(org: string): boolean {
   return CONSUMER_ORGS.some((keyword) => org.includes(keyword));
 }
 
+/** Cloudflare's ASN (WARP consumer egress and Cloudflare's own datacenter egress share it). */
+const CLOUDFLARE_ASN = 13335;
+
+/**
+ * Cloudflare WARP consumer egress ranges, from Cloudflare's published
+ * https://api.cloudflare.com/warp-egress-ip-ranges.csv (fetched 18 Dec 2026). The raw list is
+ * ~89k prefixes; these are collapsed to CIDRs: IPv4 rounded up to /24, IPv6 rounded up to /40
+ * inside the 2a09:bac0/bac1/bac5/bac6 WARP allocations and exact elsewhere. A home connection on
+ * WARP exits from these; Cloudflare's datacenter and Workers egress are other AS13335 ranges and
+ * stay refused by the keyword loop below.
+ */
+const WARP_EGRESS_V4: readonly string[] = [
+  "8.6.144.0/23", "8.9.231.0/24", "8.14.199.0/24", "8.14.201.0/24", "8.14.202.0/24", "8.14.204.0/24",
+  "8.17.205.0/24", "8.17.206.0/23", "8.18.50.0/24", "8.18.113.0/24", "8.18.195.0/24", "8.18.196.0/24",
+  "8.19.8.0/24", "8.20.100.0/23", "8.20.103.0/24", "8.20.122.0/23", "8.20.124.0/23", "8.20.126.0/24",
+  "8.20.253.0/24", "8.21.8.0/23", "8.21.10.0/24", "8.21.13.0/24", "8.21.110.0/23", "8.21.239.0/24",
+  "8.23.240.0/24", "8.24.242.0/23", "8.24.244.0/24", "8.25.96.0/23", "8.25.98.0/24", "8.25.249.0/24",
+  "8.26.182.0/24", "8.27.66.0/23", "8.27.68.0/23", "8.27.79.0/24", "8.28.20.0/24", "8.28.82.0/24",
+  "8.28.126.0/23", "8.28.213.0/24", "8.29.105.0/24", "8.29.109.0/24", "8.29.228.0/24", "8.29.230.0/23",
+  "8.30.234.0/24", "8.31.2.0/24", "8.34.69.0/24", "8.34.71.0/24", "8.34.201.0/24", "8.34.202.0/24",
+  "8.35.57.0/24", "8.35.58.0/24", "8.35.149.0/24", "8.36.216.0/22", "8.36.220.0/24", "8.37.41.0/24",
+  "8.37.43.0/24", "8.38.147.0/24", "8.38.148.0/23", "8.39.6.0/24", "8.39.18.0/24", "8.39.126.0/24",
+  "8.39.201.0/24", "8.39.202.0/23", "8.40.26.0/23", "8.40.28.0/22", "8.40.107.0/24", "8.40.111.0/24",
+  "8.40.140.0/24", "8.41.5.0/24", "8.41.6.0/23", "8.41.36.0/23", "8.42.51.0/24", "8.42.52.0/24",
+  "8.42.54.0/23", "8.42.161.0/24", "8.42.164.0/24", "8.42.172.0/24", "8.42.245.0/24", "8.43.121.0/24",
+  "8.43.122.0/23", "8.43.224.0/23", "8.43.226.0/24", "8.44.6.0/24", "8.45.41.0/24", "8.45.43.0/24",
+  "8.45.97.0/24", "8.45.100.0/23", "8.45.102.0/24", "8.45.108.0/24", "8.45.111.0/24", "8.45.145.0/24",
+  "8.45.146.0/23", "8.46.113.0/24", "8.46.114.0/23", "8.46.117.0/24", "8.46.118.0/23", "8.47.9.0/24",
+  "8.47.12.0/22", "8.47.71.0/24", "8.48.130.0/24", "8.48.132.0/23", "8.48.134.0/24", "46.255.29.0/24",
+  "66.45.116.0/24", "66.242.60.0/24", "76.164.207.0/24", "103.22.202.0/24", "103.130.111.0/24", "104.28.20.0/22",
+  "104.28.24.0/22", "104.28.152.0/21", "104.28.160.0/19", "104.28.192.0/18", "104.29.0.0/21", "104.29.8.0/23",
+  "104.29.11.0/24", "104.29.12.0/22", "104.29.16.0/22", "104.29.21.0/24", "104.29.23.0/24", "104.29.24.0/21",
+  "104.29.32.0/24", "104.29.34.0/23", "104.29.36.0/22", "104.29.40.0/22", "104.29.44.0/23", "104.29.47.0/24",
+  "104.29.48.0/23", "104.29.50.0/24", "104.29.52.0/22", "104.29.57.0/24", "104.29.59.0/24", "104.29.61.0/24",
+  "104.29.62.0/23", "104.29.64.0/20", "104.29.80.0/23", "104.29.82.0/24", "104.29.84.0/23", "104.29.86.0/24",
+  "104.29.88.0/21", "104.29.96.0/22", "104.29.100.0/23", "104.29.102.0/24", "104.29.104.0/22", "104.29.108.0/23",
+  "104.29.110.0/24", "104.29.112.0/22", "104.29.117.0/24", "104.29.121.0/24", "104.29.122.0/23", "104.30.132.0/22",
+  "104.30.160.0/20", "104.30.176.0/21", "104.30.184.0/24", "104.31.0.0/23", "104.31.3.0/24", "104.31.4.0/23",
+  "129.192.2.0/24", "131.167.255.0/24", "141.193.17.0/24", "162.159.143.0/24", "163.52.19.0/24", "165.99.168.0/24",
+  "167.182.119.0/24", "170.153.4.0/24", "172.66.3.0/24", "185.245.203.0/24", "199.27.128.0/22", "199.27.134.0/23",
+  "199.212.93.0/24", "206.206.208.0/24", "206.206.222.0/23", "208.94.208.0/24", "216.231.146.0/24",
+];
+
+const WARP_EGRESS_V6: readonly string[] = [
+  "2001:df7:d8c0:100::/64", "2001:df7:d8c0:200::/64", "2001:df7:d8c0:300::/64", "2001:df7:d8c0:400::/64", "2001:df7:d8c0:500::/64", "2001:df7:d8c0:600::/64",
+  "2001:df7:d8c0:700::/64", "2001:df7:d8c0:800::/64", "2001:df7:d8c0:900::/64", "2001:df7:d8c0:a00::/64", "2001:df7:d8c0:b00::/64", "2001:df7:d8c0:c00::/64",
+  "2001:df7:d8c0:d00::/64", "2001:df7:d8c0:e00::/64", "2001:df7:d8c0:f00::/64", "2001:df7:d8c0:1000::/64", "2001:df7:d8c0:1100::/64", "2001:df7:d8c0:1200::/64",
+  "2001:df7:d8c0:1300::/64", "2001:df7:d8c0:1400::/64", "2001:df7:d8c0:1500::/64", "2001:df7:d8c0:1600::/64", "2001:df7:d8c0:1700::/64", "2001:df7:d8c0:1800::/64",
+  "2001:df7:d8c0:1900::/64", "2001:df7:d8c0:1a00::/64", "2001:df7:d8c0:1b00::/64", "2001:df7:d8c0:1c00::/64", "2001:df7:d8c0:1d00::/64", "2001:df7:d8c0:1e00::/64",
+  "2001:df7:d8c0:1f00::/64", "2001:df7:d8c0:2000::/64", "2001:df7:d8c0:5100::/64", "2001:df7:d8c0:5200::/64", "2001:df7:d8c0:5300::/64", "2001:df7:d8c0:5400::/64",
+  "2001:df7:d8c0:5500::/64", "2001:df7:d8c0:5600::/64", "2001:df7:d8c0:5700::/64", "2001:df7:d8c0:5800::/64", "2001:df7:d8c0:5900::/64", "2001:df7:d8c0:5a00::/64",
+  "2001:df7:d8c0:c000::/64", "2001:df7:d8c0:c100::/64", "2001:df7:d8c0:c200::/64", "2001:df7:d8c0:c300::/64", "2001:df7:d8c0:c400::/64", "2001:df7:d8c0:c500::/64",
+  "2001:df7:d8c0:c600::/64", "2001:df7:d8c0:c700::/64", "2001:df7:d8c0:c800::/64", "2001:df7:d8c0:c900::/64", "2001:df7:d8c0:ca00::/64", "2001:df7:d8c0:cb00::/64",
+  "2001:df7:d8c0:cc00::/64", "2001:df7:d8c0:cd00::/64", "2001:df7:d8c0:ce00::/64", "2001:df7:d8c0:cf00::/64", "2001:df7:d8c0:d000::/64", "2001:df7:d8c0:d100::/64",
+  "2001:df7:d8c0:d200::/64", "2001:df7:d8c0:d300::/64", "2001:df7:d8c0:d400::/64", "2001:df7:d8c0:d500::/64", "2001:df7:d8c0:d600::/64", "2001:df7:d8c0:d700::/64",
+  "2001:df7:d8c0:d800::/64", "2001:df7:d8c0:d900::/64", "2001:df7:d8c0:da00::/64", "2001:df7:d8c0:db00::/64", "2001:df7:d8c0:dc00::/64", "2001:df7:d8c0:dd00::/64",
+  "2001:df7:d8c0:de00::/64", "2001:df7:d8c0:df00::/64", "2602:81b:3004:1::/64", "2602:81b:3004:2::/63", "2602:81b:3004:4::/64", "2602:f8a4:c00::/60",
+  "2602:f997:cff::/63", "2606:4700:7::322/128", "2606:54c1:9::/48", "2606:54c1:a::/47", "2606:54c1:c::/47", "2606:54c1:e::/48",
+  "2606:54c2:2:2::/64", "2a06:98c1:58::322/128", "2a09:bac0::/37", "2a09:bac0:900::/40", "2a09:bac0:1000::/40", "2a09:bac1:100::/40",
+  "2a09:bac1:200::/39", "2a09:bac1:400::/38", "2a09:bac1:800::/37", "2a09:bac1:1000::/36", "2a09:bac1:2000::/35", "2a09:bac1:4000::/35",
+  "2a09:bac1:6000::/36", "2a09:bac1:7000::/37", "2a09:bac1:7800::/38", "2a09:bac1:7c00::/39", "2a09:bac1:7e00::/40", "2a09:bac5::/33",
+  "2a09:bac5:8000::/34", "2a09:bac5:c000::/36", "2a09:bac5:d000::/38", "2a09:bac5:d400::/39", "2a09:bac5:d600::/40", "2a09:bac6::/33",
+  "2a09:bac6:8000::/34", "2a09:bac6:c000::/36", "2a09:bac6:d000::/37", "2a09:bac6:d800::/38", "2a13:bb87::/60", "2a13:bb87:0:10::/62",
+  "2a13:bb87:0:100::/60", "2a13:bb87:0:200::/62", "2a13:bb87:0:204::/64", "2a13:bb87:0:400::/60", "2a13:bb87:0:410::/62", "2a13:bb87:0:414::/63",
+  "2a13:bb87:0:416::/64", "2a13:bb87:0:418::/62", "2a13:bb87:0:41c::/64", "2a13:bb87:0:500::/59", "2a13:bb87:0:520::/64", "2a13:bb87:0:524::/62",
+  "2a13:bb87:0:701::/64", "2a13:bb87:0:801::/64", "2a13:bb87:0:802::/63", "2a13:bb87:0:804::/63",
+];
+
 /** Cloudflare's `IncomingRequestCfProperties` fields the datacenter check reads (absent outside Workers). */
 export interface RequestCf {
   asn?: number;
@@ -228,6 +296,66 @@ function ipv4InRule(ip: number, rule: string): boolean {
   if (bits === 0) return true;
   const mask = bits === 32 ? 0xffffffff : (0xffffffff << (32 - bits)) >>> 0;
   return ((ip >>> 0) & mask) === ((network >>> 0) & mask);
+}
+
+/** An IPv6 address as a 128-bit integer (handles "::" and an embedded IPv4 tail); undefined if not IPv6. */
+function ipv6Parts(ip: string): bigint | undefined {
+  let text = ip.trim().toLowerCase();
+  if (!text.includes(":")) return undefined;
+  const zone = text.indexOf("%");
+  if (zone !== -1) text = text.slice(0, zone);
+  const tail = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(text)?.[1];
+  if (tail !== undefined) {
+    const v4 = ipv4Parts(tail);
+    if (v4 === undefined) return undefined;
+    text = `${text.slice(0, -tail.length)}${((v4 >>> 16) & 0xffff).toString(16)}:${(v4 & 0xffff).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return undefined;
+  const groupsOf = (part: string): number[] | undefined => {
+    if (part === "") return [];
+    const groups = part.split(":");
+    if (groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return undefined;
+    return groups.map((group) => parseInt(group, 16));
+  };
+  const head = groupsOf(halves[0] ?? "");
+  if (head === undefined) return undefined;
+  let groups: number[];
+  if (halves.length === 2) {
+    const rest = groupsOf(halves[1] ?? "");
+    if (rest === undefined) return undefined;
+    const missing = 8 - head.length - rest.length;
+    if (missing < 1) return undefined;
+    groups = [...head, ...new Array<number>(missing).fill(0), ...rest];
+  } else {
+    if (head.length !== 8) return undefined;
+    groups = head;
+  }
+  let value = 0n;
+  for (const group of groups) value = (value << 16n) | BigInt(group);
+  return value;
+}
+
+/** Whether `ip` (IPv6) is inside `cidr` ("2a09:bac0::/32"). */
+function ipv6InRule(ip: bigint, rule: string): boolean {
+  const [base, bitsText] = rule.trim().split("/");
+  const network = base ? ipv6Parts(base) : undefined;
+  if (network === undefined) return false;
+  const bits = bitsText === undefined ? 128 : Number(bitsText);
+  if (!Number.isInteger(bits) || bits < 0 || bits > 128) return false;
+  if (bits === 0) return true;
+  const shift = BigInt(128 - bits);
+  return (ip >> shift) === (network >> shift);
+}
+
+/** Whether the request came from Cloudflare WARP consumer egress: AS13335 on a published WARP egress range. */
+export function isWarpEgress(ip: string, cf: RequestCf | undefined): boolean {
+  if (cf?.asn !== CLOUDFLARE_ASN) return false;
+  const v4 = ipv4Parts(ip);
+  if (v4 !== undefined) return WARP_EGRESS_V4.some((rule) => ipv4InRule(v4, rule));
+  const v6 = ipv6Parts(ip);
+  if (v6 !== undefined) return WARP_EGRESS_V6.some((rule) => ipv6InRule(v6, rule));
+  return false;
 }
 
 /** Validates one rule of `tryKeyBlockedIps`: a CIDR ("10.0.0.0/8") or a single IPv4 address. */
@@ -265,7 +393,9 @@ export function tryNetworkRefusal(ip: string, cf: RequestCf | undefined, blocked
   // Word-prefix check over the AS name ("Amazon.com, Inc." → amazon; "DIGITALOCEAN-ASN" →
   // digitalocean-…): a vendor name as a whole word (or a hyphenated part starting with it), so
   // ordinary ISPs that merely contain a substring ("colo" in "colombia") aren't caught.
-  if (org && !isConsumerOrg(org)) {
+  // WARP reports as "Cloudflare, Inc." like Cloudflare's datacenter egress, so AS13335 plus the
+  // published WARP ranges are checked first.
+  if (org && !isWarpEgress(ip, cf) && !isConsumerOrg(org)) {
     const words = org.split(/[^a-z0-9-]+/).filter(Boolean);
     for (const keyword of DATACENTER_ORGS) {
       if (keyword.includes(" ")) {

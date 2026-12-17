@@ -125,6 +125,20 @@ describe("try keys: the key itself", () => {
     assert.equal(tryNetworkRefusal("185.220.101.1", { country: "T1", asOrganization: "Cloudflare WARP" }, []), "tor", "Tor check comes first");
     assert.equal(tryNetworkRefusal("198.51.100.9", { asOrganization: "Some ISP" }, ["198.51.100.0/24"]), "blocked");
     assert.equal(tryNetworkRefusal("198.51.101.9", { asOrganization: "Some ISP" }, ["198.51.100.0/24"]), undefined);
+    // Cloudflare WARP consumer egress (ENG-725): AS13335 on a published WARP range is a home
+    // connection even though its AS name is "Cloudflare, Inc."; Cloudflare's datacenter ranges
+    // and other ASNs stay refused.
+    const warp = { asn: 13335, asOrganization: "Cloudflare, Inc.", country: "US" };
+    assert.equal(tryNetworkRefusal("104.28.228.77", warp, []), undefined);
+    assert.equal(tryNetworkRefusal("2a09:bac5:c82f:166e::23c:4e", warp, []), undefined);
+    assert.equal(tryNetworkRefusal("104.29.1.2", warp, []), undefined);
+    assert.equal(tryNetworkRefusal("2a09:bac6:8000::1", warp, []), undefined);
+    assert.equal(tryNetworkRefusal("104.16.1.1", warp, []), "datacenter");
+    assert.equal(tryNetworkRefusal("172.64.1.1", warp, []), "datacenter");
+    assert.equal(tryNetworkRefusal("2606:4700::1", warp, []), "datacenter");
+    assert.equal(tryNetworkRefusal("104.28.228.77", { asn: 64500, asOrganization: "Cloudflare, Inc." }, []), "datacenter");
+    assert.equal(tryNetworkRefusal("104.28.228.77", { country: "T1", asn: 13335, asOrganization: "Cloudflare, Inc." }, []), "tor", "Tor check comes first");
+    assert.equal(tryNetworkRefusal("104.28.228.77", warp, ["104.28.228.0/24"]), "blocked");
     assert.equal(isIpRule("10.0.0.0/8"), true);
     assert.equal(isIpRule("10.0.0.1"), true);
     assert.equal(isIpRule("10.0.0.0/33"), false);
@@ -196,6 +210,18 @@ describe("try keys: issuing (POST /v1/try-keys)", () => {
     assert.equal(error.reason, "blocked");
     // The test client's own address (203.0.113.7) is inside it; another network gets a key.
     assert.equal((await issue(service, { deviceId: "device-0202-bbbb" }, { ip: "198.51.100.20" })).status, 200);
+  });
+
+  it("issues to Cloudflare WARP consumer egress but refuses Cloudflare datacenter egress (ENG-725)", async () => {
+    const service = await world();
+    const warp = { asn: 13335, asOrganization: "Cloudflare, Inc.", country: "US" };
+    const warp4 = await issue(service, { deviceId: "device-warp4-aaaa" }, { ip: "104.28.228.77", cf: warp });
+    assert.equal(warp4.status, 200, await warp4.clone().text());
+    const warp6 = await issue(service, { deviceId: "device-warp6-aaaa" }, { ip: "2a09:bac5:c82f:166e::23c:4e", cf: warp });
+    assert.equal(warp6.status, 200, await warp6.clone().text());
+    const datacenter = await issue(service, { deviceId: "device-cfdc-aaaa" }, { ip: "104.16.1.1", cf: warp });
+    assert.equal(datacenter.status, 403);
+    assert.equal((await errorOf(datacenter)).reason, "datacenter");
   });
 
   it("refuses Tor exit traffic with 403 try_datacenter_ip and counts it as tor", async () => {
