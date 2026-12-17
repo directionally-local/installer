@@ -161,7 +161,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `alternative` and resends the turn itself, with its own line); another coding agent launched by
   dl (`dl opencode`, `dl pi`, `dl proxy`), which can't, is served the fallback instead, with
   `x-dl-fallback: <fallback id>` and `x-dl-notice: <one line>` ("You've used this week's free GLM
-  5.3 Flash (about 15M tokens a week); DeepSeek V4.1 Flash 1017 serves until it resets on Monday
+  5.3 Flash (about 15M tokens a week); DeepSeek V4.1 Flash serves until it resets on Monday
   30 Nov, 00:00 UTC."). Never for a pause or a missing key.
 - **Alerts.** At 50%, 70%, 80% and 100% of a registry provider's credit, one alert each (email
   and webhook), once per balance; the daily digest has a line with its credit left and this week's spend.
