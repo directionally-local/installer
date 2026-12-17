@@ -9,6 +9,7 @@ import type { InstallState } from "../state.js";
 import { hookEntry, installHook } from "./claude-code-hook.js";
 import { removeSavedRemotes, saveRemote } from "./config.js";
 import { DL_TABLE_MARKER, setGrokModels } from "./grok.js";
+import { MARKER } from "./opencode-hook.js";
 import { t3RemoveCommand, t3SetupCommand } from "./t3-setup.js";
 import { laptopUninstall, laptopUninstallPlan, isDlSetupRemote, localAgentUninstallOptions, RC_MARKER, withoutRcLines, type LaptopUninstallOptions } from "./uninstall.js";
 
@@ -647,6 +648,25 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(copies[0]!.from, `${t3Path}.bak`);
     assert.equal(copies[0]!.to, t3Path);
     assert.equal(readFileSync(t3Path, "utf8"), original, "the person's bytes are back");
+  });
+
+  it("plans and removes only dl's own OpenCode plugin, leaving a foreign one alone", async () => {
+    const plugin = join(home, ".config", "opencode", "plugins", "dl-limit-switch.ts");
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+    write(plugin, `${MARKER}\nexport default {}\n`);
+    assert.equal(laptopUninstallPlan({ env, home }).opencodeSetup, true);
+    const io = capture();
+    assert.equal(await laptopUninstall(options({ io: io.io, yes: true, fetch: fakeFetch().fetch })), 0, io.err());
+    assert.ok(!existsSync(plugin), "dl's plugin is removed");
+    assert.match(io.out(), /dl's OpenCode plugin/);
+
+    const foreign = "// someone else's plugin\n";
+    write(plugin, foreign);
+    assert.equal(laptopUninstallPlan({ env, home }).opencodeSetup, false);
+    const second = capture();
+    assert.equal(await laptopUninstall(options({ io: second.io, yes: true, fetch: fakeFetch().fetch })), 0, second.err());
+    assert.doesNotMatch(second.out(), /OpenCode plugin/);
+    assert.equal(readFileSync(plugin, "utf8"), foreign);
   });
 
   it("localAgentUninstallOptions carries both the home and the supplied env", () => {

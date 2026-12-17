@@ -15,6 +15,7 @@
  * (`$XDG_CONFIG_HOME/opencode/plugins/`, `~/.config/opencode/plugins/`): install writes one file
  * there (after asking), remove deletes it. No key is written into the file.
  */
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -61,6 +62,15 @@ export function opencodePluginPath(env: Env = process.env, home: string = homedi
   return join(opencodePluginsDir(env, home), PLUGIN_FILE);
 }
 
+/** Whether the file is the one dl wrote (its first line is MARKER); any read error is false. */
+export function opencodePluginIsOurs(file: string = opencodePluginPath()): boolean {
+  try {
+    return readFileSync(file, "utf8").startsWith(MARKER);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The plugin's source: plain TypeScript for OpenCode's loader, no key inside. It reads dl's key
  * file when OpenCode starts (`${XDG_CONFIG_HOME:-~/.config}/directionallylocal/dl-key.json`); with
@@ -96,6 +106,7 @@ export default Plugin.define({
     const providerID = Provider.ID.make(PROVIDER_ID)
     const model = { ...Model.Info.default(providerID, Model.ID.make(MODEL_ID)), name: ${JSON.stringify(MODEL_NAME)}, limit: { context: ${CONTEXT_LIMIT}, output: 65536 } }
     await ctx.provider.transform((editor) => {
+      if (editor.get(providerID)) return
       editor.add({
         info: {
           ...Provider.Info.empty(providerID),

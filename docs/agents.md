@@ -163,6 +163,11 @@ Every argument after `opencode` goes to it unchanged (`dl opencode run "fix the 
   `dl/deepseek/deepseek-v4.1-flash-1017` the model, merged above your global and project config) and the key in
   `DL_FREE_TIER_KEY`, which that config reads; a `OPENCODE_CONFIG_CONTENT` of your own is left out
   for that run, and dl says so.
+- **Limit switch (OpenCode 2):** for this run only, dl passes OpenCode 2 a small plugin from a
+  temporary directory (removed when OpenCode exits). If one of your own providers stops on a
+  usage or rate limit, the same conversation switches to DeepSeek V4.1 Flash on dl and the turn
+  is retried there; a limit on dl itself just fails as usual. OpenCode 1 gets no plugin (it has
+  no retry hook). `dl opencode hook install` saves the same plugin for every OpenCode run.
 - **A private OpenCode server:** OpenCode 2 normally runs sessions in a shared background server,
   which wouldn't see that config, so dl starts it with `--standalone` (OpenCode 1 needs nothing).
   `--server URL` can't be used with `dl opencode`.
