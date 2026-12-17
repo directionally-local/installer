@@ -189,7 +189,7 @@ describe("dl opencode", () => {
   it("a try key gets DeepSeek only, even when /v1/models lists every plan model", async () => {
     const child = fakeSpawn();
     const all = [
-      { id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: KIMI_MODEL, name: "Kimi K3.1 Pro", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
       { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },

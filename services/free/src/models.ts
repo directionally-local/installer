@@ -183,7 +183,7 @@ export const FREE_MODELS: readonly FreeModel[] = [
   },
   {
     id: "deepseek/deepseek-v4.1-flash-1017",
-    name: "DeepSeek V4.1 Flash 1017",
+    name: "DeepSeek V4.1 Flash",
     provider: "luminal",
     upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     pool: "deepseek",

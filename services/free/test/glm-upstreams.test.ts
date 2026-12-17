@@ -245,7 +245,7 @@ describe("GLM 5.3 Flash upstreams: caps", () => {
     const served = await chat(service, key, GLM_FLASH);
     assert.equal(served.status, 200);
     assert.equal(served.headers.get("x-dl-fallback"), MODEL);
-    assert.match(served.headers.get("x-dl-notice") ?? "", /^You've used this week's free GLM 5\.3 Flash \(about .+ tokens a week\); DeepSeek V4\.1 Flash 1017 serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
+    assert.match(served.headers.get("x-dl-notice") ?? "", /^You've used this week's free GLM 5\.3 Flash \(about .+ tokens a week\); DeepSeek V4\.1 Flash serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
     const attempts = rows(service);
     assert.deepEqual(attempts.map((row) => [row.model, row.upstream]), [[GLM_FLASH, "deepinfra"], [MODEL, "luminal"]]);
   });
