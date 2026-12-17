@@ -614,13 +614,17 @@ describe("live dashboard: GET /live through the Worker", () => {
     assert.match(body, /bucket=week/);
     assert.match(body, /Sign-up growth/);
 
-    // Funnel tile: single selected-range column, visits (Cloudflare), then installs → sign-ups → first request → paid.
+    // Funnel tile: single selected-range column, visits (Cloudflare) and install reports (anonymous) as context,
+    // then sign-ups → first request → paid as distinct-account steps.
     // Sign-ups is 1: the admin, internal_accounts, excluded, excluded-login and blocked accounts drop out.
     assert.match(body, /<td class="l">Site visits<\/td><td><b>10<\/b><\/td>/);
-    assert.match(body, /<td class="l">Installs<\/td><td><b>2<\/b><span class="conv">20\.0% of site visits<\/span><\/td>/);
-    assert.match(body, /<td class="l">Sign-ups<\/td><td><b>1<\/b><span class="conv">50\.0% of installs<\/span><\/td>/);
+    assert.match(body, /<td class="l">Install reports \(anonymous\)<\/td><td><b>2<\/b><\/td>/);
+    assert.match(body, /<td class="l">Sign-ups<\/td><td><b>1<\/b><\/td>/);
     assert.match(body, /<td class="l">First request<\/td><td><b>1<\/b><span class="conv">100\.0% of sign-ups<\/span><\/td>/);
     assert.match(body, /<td class="l">Paid<\/td><td><b>1<\/b><span class="conv">100\.0% of first request<\/span><\/td>/);
+    assert.doesNotMatch(body, /of installs/i);
+    assert.doesNotMatch(body, /of site visits/i);
+    assert.match(body, /not tied to accounts and not a prerequisite for sign-ups/);
 
     // Referrals tile: alpha sign-ups 2 and paid 1; the blocked row is left out; beta has 1 sign-up.
     assert.match(body, /<code>alpha<\/code><\/td><td>2<\/td><td>1<\/td>/);

@@ -280,19 +280,19 @@ export function renderMrrTile(result: Tile<MrrData>): string {
 export function renderFunnelTile(visits: Tile<number>, stats: Tile<LiveRangeStats>, input: { range: LiveRange }): string {
   const { range } = input;
   const badge = `<span class="badge">${escapeHtml(range.fromDay)} to ${escapeHtml(range.toDay)} SGT</span>`;
-  const steps: Array<{ label: string; value: number | undefined; failed: boolean }> = [
+  const steps: Array<{ label: string; value: number | undefined; failed: boolean; convOf?: string }> = [
     { label: "Site visits", value: visits.ok ? visits.data : undefined, failed: !visits.ok },
-    { label: "Installs", value: stats.ok ? stats.data.installs : undefined, failed: !stats.ok },
+    { label: "Install reports (anonymous)", value: stats.ok ? stats.data.installs : undefined, failed: !stats.ok },
     { label: "Sign-ups", value: stats.ok ? stats.data.signUps : undefined, failed: !stats.ok },
-    { label: "First request", value: stats.ok ? stats.data.firstRequests : undefined, failed: !stats.ok },
-    { label: "Paid", value: stats.ok ? stats.data.paid : undefined, failed: !stats.ok },
+    { label: "First request", value: stats.ok ? stats.data.firstRequests : undefined, failed: !stats.ok, convOf: "Sign-ups" },
+    { label: "Paid", value: stats.ok ? stats.data.paid : undefined, failed: !stats.ok, convOf: "First request" },
   ];
   let body = "";
   if (!visits.ok) body += `<p class="error" role="alert">Site visits (Cloudflare GraphQL) error: ${escapeHtml(visits.error)}</p>`;
   if (!stats.ok) body += `<p class="error" role="alert">Funnel log error: ${escapeHtml(stats.error)}</p>`;
   body += `<div class="scroll"><table><thead><tr><th class="l">Step</th><th>Selected range</th></tr></thead><tbody>`;
-  steps.forEach((step, index) => {
-    const previous = index === 0 ? undefined : steps[index - 1];
+  steps.forEach((step) => {
+    const previous = step.convOf === undefined ? undefined : steps.find((candidate) => candidate.label === step.convOf);
     let cell: string;
     if (step.failed) {
       cell = `<td><span class="err-text">error</span></td>`;
@@ -305,7 +305,7 @@ export function renderFunnelTile(visits: Tile<number>, stats: Tile<LiveRangeStat
   });
   body += `</tbody></table></div>`;
   body += `<p class="meta">Site visits (Cloudflare GraphQL) fetched ${escapeHtml(sgtTime(visits.fetchedAt))} · funnel log fetched ${escapeHtml(sgtTime(stats.fetchedAt))}</p>`;
-  body += `<p class="note">Site visits: Cloudflare zone logs for dl.new (real-browser HTML page loads, bots excluded). Service steps: the funnel log (installs = install reports, other steps = distinct accounts); blocked, internal and admin accounts excluded. Window: ${escapeHtml(range.fromDay)} to ${escapeHtml(range.toDay)} SGT.</p>`;
+  body += `<p class="note">Site visits (Cloudflare page loads, bots excluded) and install reports (anonymous install-script reports) are not tied to accounts and not a prerequisite for sign-ups. Sign-ups, first request and paid count distinct accounts; blocked, internal and admin accounts excluded. Window: ${escapeHtml(range.fromDay)} to ${escapeHtml(range.toDay)} SGT.</p>`;
   return renderTileOpen("funnel", "Funnel", body, Math.max(visits.fetchedAt, stats.fetchedAt), badge);
 }
 
