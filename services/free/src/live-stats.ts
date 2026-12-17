@@ -7,6 +7,7 @@
  * returned. Internal service accounts, admin ids and explicit exclusions drop out on read, the
  * same way funnelReport and campaignReadout leave them out.
  */
+import { cacheShare } from "./c1.js";
 import { DAY_MS, WEEK_MS, weekStart } from "./week.js";
 
 export interface LiveSql {
@@ -399,6 +400,9 @@ const PERSON_DAILY_EXCLUSION = `d.is_admin = 0
   AND d.github_id NOT IN (SELECT value FROM json_each(?))
   AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = d.github_id AND lower(p.login) IN (SELECT lower(value) FROM json_each(?)))`;
 
+/** ENG-739: burn_daily rows use the same exclusion rules as person_daily (alias d). */
+const BURN_DAILY_EXCLUSION = PERSON_DAILY_EXCLUSION;
+
 export interface LiveActivityPoint {
   /** UTC day start epoch ms. */
   at: number;
@@ -608,4 +612,332 @@ export function liveCohortStats(sql: LiveSql, input: { from: number; to: number;
   });
 
   return { from, to, weeks, cohorts };
+}
+
+// ─── ENG-739: Token burn and Cache tabs ──────────────────────────────────────
+
+export interface LiveBurnBucket {
+  /** Bucket start epoch ms (UTC day start or Monday 00:00 UTC). */
+  at: number;
+  /** YYYY-MM-DD of the bucket start (UTC). */
+  day: string;
+  requests: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  /** prompt - cached. */
+  freshTokens: number;
+  /** prompt + completion (REAL tokens). */
+  totalTokens: number;
+}
+
+export interface LiveBurnGroup {
+  /** Model id, or provider/upstream id. */
+  key: string;
+  requests: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  freshTokens: number;
+  totalTokens: number;
+  /** Total real tokens per bucket, aligned with LiveBurnStats.buckets (zero-filled). */
+  series: number[];
+}
+
+export interface LiveBurnStats {
+  from: number;
+  to: number;
+  bucket: LiveBucket;
+  /** YYYY-MM-DD (UTC) of the earliest burn_daily day with a counted row (all time), or null when none. */
+  historyStart: string | null;
+  totals: { requests: number; promptTokens: number; cachedTokens: number; completionTokens: number; freshTokens: number; totalTokens: number };
+  buckets: LiveBurnBucket[];
+  /** Sorted totalTokens desc, then key asc. */
+  byModel: LiveBurnGroup[];
+  /** Sorted totalTokens desc, then key asc. */
+  byProvider: LiveBurnGroup[];
+}
+
+export interface LiveCacheTotals {
+  promptTokens: number;
+  cachedTokens: number;
+  freshTokens: number;
+  completionTokens: number;
+  /** cached / prompt tokens, 0..1; null when promptTokens = 0 (cacheShare). */
+  cacheShare: number | null;
+}
+
+export interface LiveCachePoint extends LiveCacheTotals {
+  at: number;
+  day: string;
+}
+
+export interface LiveCacheGroup extends LiveCacheTotals {
+  key: string;
+}
+
+export interface LiveCacheStats {
+  from: number;
+  to: number;
+  bucket: LiveBucket;
+  historyStart: string | null;
+  totals: LiveCacheTotals;
+  buckets: LiveCachePoint[];
+  /** Sorted promptTokens desc, then key asc. */
+  byModel: LiveCacheGroup[];
+  /** Sorted promptTokens desc, then key asc. */
+  byProvider: LiveCacheGroup[];
+}
+
+interface BurnAggregate {
+  requests: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+}
+
+interface BurnRow extends BurnAggregate {
+  bucket: number;
+  model: string;
+  provider: string;
+}
+
+interface BurnRange {
+  historyStart: string | null;
+  buckets: Array<{ at: number; day: string }>;
+  rows: BurnRow[];
+}
+
+function zeroAggregate(): BurnAggregate {
+  return { requests: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0 };
+}
+
+function addAggregate(target: BurnAggregate, row: BurnAggregate): void {
+  target.requests += row.requests;
+  target.promptTokens += row.promptTokens;
+  target.cachedTokens += row.cachedTokens;
+  target.completionTokens += row.completionTokens;
+}
+
+/** The shared range, history, bucket and SQL aggregation for the Token burn and Cache reads. */
+function burnRange(sql: LiveSql, input: { from: number; to: number; bucket: LiveBucket } & LiveExclusions): BurnRange {
+  const excludeAccounts = JSON.stringify(input.excludeAccounts ?? []);
+  const excludeLogins = JSON.stringify(input.excludeLogins ?? []);
+  const { from, to, bucket } = input;
+
+  const historyRow = sql
+    .exec<{ day: number | null }>(
+      `SELECT MIN(d.day) AS day
+         FROM burn_daily d
+        WHERE ${BURN_DAILY_EXCLUSION}`,
+      excludeAccounts,
+      excludeLogins,
+    )
+    .toArray()[0];
+  const historyDay = historyRow?.day ?? null;
+  const historyStart = historyDay === null ? null : bucketDay(historyDay * DAY_MS);
+  const firstDay = Math.floor(from / DAY_MS);
+  const lastDay = Math.floor((to - 1) / DAY_MS);
+  if (historyDay === null || to <= from || historyDay > lastDay) {
+    return { historyStart, buckets: [], rows: [] };
+  }
+
+  const startAt = bucketStart(Math.max(firstDay, historyDay) * DAY_MS, bucket);
+  const lastAt = bucketStart(lastDay * DAY_MS, bucket);
+  const step = bucket === "week" ? WEEK_MS : DAY_MS;
+  const buckets: Array<{ at: number; day: string }> = [];
+  for (let at = startAt; at <= lastAt; at += step) buckets.push({ at, day: bucketDay(at) });
+
+  const bucketExpr = bucket === "week" ? `CAST((d.day - 4) / 7 AS INTEGER) * 7 + 4` : "d.day";
+  const rows = sql
+    .exec<BurnRow>(
+      `SELECT ${bucketExpr} AS bucket, d.model AS model, d.provider AS provider,
+              SUM(d.requests) AS requests, SUM(d.prompt_tokens) AS promptTokens,
+              SUM(d.cached_tokens) AS cachedTokens, SUM(d.completion_tokens) AS completionTokens
+         FROM burn_daily d
+        WHERE d.day >= ? AND d.day <= ?
+          AND ${BURN_DAILY_EXCLUSION}
+        GROUP BY 1, 2, 3`,
+      firstDay,
+      lastDay,
+      excludeAccounts,
+      excludeLogins,
+    )
+    .toArray();
+  return { historyStart, buckets, rows };
+}
+
+function byKeyDesc<T extends { key: string }>(a: T, b: T, value: (item: T) => number): number {
+  const diff = value(b) - value(a);
+  if (diff !== 0) return diff;
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+
+/** ENG-739: token burn per bucket, model and provider over [from, to). */
+export function liveBurnStats(sql: LiveSql, input: { from: number; to: number; bucket: LiveBucket } & LiveExclusions): LiveBurnStats {
+  const { from, to, bucket } = input;
+  const range = burnRange(sql, input);
+  const indexByAt = new Map(range.buckets.map((b, index) => [b.at, index]));
+  const totals = zeroAggregate();
+  const bucketTotals = new Map<number, BurnAggregate>();
+  const modelTotals = new Map<string, BurnAggregate>();
+  const providerTotals = new Map<string, BurnAggregate>();
+  const modelSeries = new Map<string, number[]>();
+  const providerSeries = new Map<string, number[]>();
+
+  for (const row of range.rows) {
+    addAggregate(totals, row);
+    let model = modelTotals.get(row.model);
+    if (!model) {
+      model = zeroAggregate();
+      modelTotals.set(row.model, model);
+    }
+    addAggregate(model, row);
+    let provider = providerTotals.get(row.provider);
+    if (!provider) {
+      provider = zeroAggregate();
+      providerTotals.set(row.provider, provider);
+    }
+    addAggregate(provider, row);
+
+    const at = row.bucket * DAY_MS;
+    const index = indexByAt.get(at);
+    if (index === undefined) continue;
+    let bucketAggregate = bucketTotals.get(at);
+    if (!bucketAggregate) {
+      bucketAggregate = zeroAggregate();
+      bucketTotals.set(at, bucketAggregate);
+    }
+    addAggregate(bucketAggregate, row);
+    const tokens = row.promptTokens + row.completionTokens;
+    let modelPoints = modelSeries.get(row.model);
+    if (!modelPoints) {
+      modelPoints = new Array<number>(range.buckets.length).fill(0);
+      modelSeries.set(row.model, modelPoints);
+    }
+    modelPoints[index] = (modelPoints[index] ?? 0) + tokens;
+    let providerPoints = providerSeries.get(row.provider);
+    if (!providerPoints) {
+      providerPoints = new Array<number>(range.buckets.length).fill(0);
+      providerSeries.set(row.provider, providerPoints);
+    }
+    providerPoints[index] = (providerPoints[index] ?? 0) + tokens;
+  }
+
+  const buckets: LiveBurnBucket[] = range.buckets.map((b) => {
+    const aggregate = bucketTotals.get(b.at) ?? zeroAggregate();
+    return {
+      at: b.at,
+      day: b.day,
+      requests: aggregate.requests,
+      promptTokens: aggregate.promptTokens,
+      cachedTokens: aggregate.cachedTokens,
+      completionTokens: aggregate.completionTokens,
+      freshTokens: aggregate.promptTokens - aggregate.cachedTokens,
+      totalTokens: aggregate.promptTokens + aggregate.completionTokens,
+    };
+  });
+
+  const group = (key: string, aggregate: BurnAggregate, series: number[]): LiveBurnGroup => ({
+    key,
+    requests: aggregate.requests,
+    promptTokens: aggregate.promptTokens,
+    cachedTokens: aggregate.cachedTokens,
+    completionTokens: aggregate.completionTokens,
+    freshTokens: aggregate.promptTokens - aggregate.cachedTokens,
+    totalTokens: aggregate.promptTokens + aggregate.completionTokens,
+    series,
+  });
+
+  const byModel = [...modelTotals.entries()]
+    .map(([key, aggregate]) => group(key, aggregate, modelSeries.get(key) ?? new Array<number>(range.buckets.length).fill(0)))
+    .sort((a, b) => byKeyDesc(a, b, (item) => item.totalTokens));
+  const byProvider = [...providerTotals.entries()]
+    .map(([key, aggregate]) => group(key, aggregate, providerSeries.get(key) ?? new Array<number>(range.buckets.length).fill(0)))
+    .sort((a, b) => byKeyDesc(a, b, (item) => item.totalTokens));
+
+  return {
+    from,
+    to,
+    bucket,
+    historyStart: range.historyStart,
+    totals: {
+      requests: totals.requests,
+      promptTokens: totals.promptTokens,
+      cachedTokens: totals.cachedTokens,
+      completionTokens: totals.completionTokens,
+      freshTokens: totals.promptTokens - totals.cachedTokens,
+      totalTokens: totals.promptTokens + totals.completionTokens,
+    },
+    buckets,
+    byModel,
+    byProvider,
+  };
+}
+
+/** ENG-739: cache share and cached/fresh volumes per bucket, model and provider over [from, to). */
+export function liveCacheStats(sql: LiveSql, input: { from: number; to: number; bucket: LiveBucket } & LiveExclusions): LiveCacheStats {
+  const { from, to, bucket } = input;
+  const range = burnRange(sql, input);
+  const indexByAt = new Map(range.buckets.map((b, index) => [b.at, index]));
+  const totals = zeroAggregate();
+  const bucketTotals = new Map<number, BurnAggregate>();
+  const modelTotals = new Map<string, BurnAggregate>();
+  const providerTotals = new Map<string, BurnAggregate>();
+
+  for (const row of range.rows) {
+    addAggregate(totals, row);
+    let model = modelTotals.get(row.model);
+    if (!model) {
+      model = zeroAggregate();
+      modelTotals.set(row.model, model);
+    }
+    addAggregate(model, row);
+    let provider = providerTotals.get(row.provider);
+    if (!provider) {
+      provider = zeroAggregate();
+      providerTotals.set(row.provider, provider);
+    }
+    addAggregate(provider, row);
+
+    const at = row.bucket * DAY_MS;
+    if (!indexByAt.has(at)) continue;
+    let bucketAggregate = bucketTotals.get(at);
+    if (!bucketAggregate) {
+      bucketAggregate = zeroAggregate();
+      bucketTotals.set(at, bucketAggregate);
+    }
+    addAggregate(bucketAggregate, row);
+  }
+
+  const cacheTotals = (aggregate: BurnAggregate): LiveCacheTotals => ({
+    promptTokens: aggregate.promptTokens,
+    cachedTokens: aggregate.cachedTokens,
+    freshTokens: aggregate.promptTokens - aggregate.cachedTokens,
+    completionTokens: aggregate.completionTokens,
+    cacheShare: cacheShare(aggregate.promptTokens, aggregate.cachedTokens),
+  });
+
+  const buckets: LiveCachePoint[] = range.buckets.map((b) => ({
+    at: b.at,
+    day: b.day,
+    ...cacheTotals(bucketTotals.get(b.at) ?? zeroAggregate()),
+  }));
+  const byModel = [...modelTotals.entries()]
+    .map(([key, aggregate]) => ({ key, ...cacheTotals(aggregate) }))
+    .sort((a, b) => byKeyDesc(a, b, (item) => item.promptTokens));
+  const byProvider = [...providerTotals.entries()]
+    .map(([key, aggregate]) => ({ key, ...cacheTotals(aggregate) }))
+    .sort((a, b) => byKeyDesc(a, b, (item) => item.promptTokens));
+
+  return {
+    from,
+    to,
+    bucket,
+    historyStart: range.historyStart,
+    totals: cacheTotals(totals),
+    buckets,
+    byModel,
+    byProvider,
+  };
 }

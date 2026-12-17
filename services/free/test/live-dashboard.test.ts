@@ -19,7 +19,7 @@ import {
   verifyAccessToken,
   type MrrData,
 } from "../src/live-dashboard.js";
-import { liveHref } from "../src/live-dashboard-page.js";
+import { liveHref, modelLabel, providerLabel } from "../src/live-dashboard-page.js";
 import { resolveLiveRange } from "../src/live-stats.js";
 
 /**
@@ -580,6 +580,41 @@ function seedRetention(db: DatabaseSync): void {
   daily(db, dayOf(at(12, 17)), 107, { isAdmin: 1 });
 }
 
+/** Token burn / Cache seed: two external accounts across three days plus every excluded kind. */
+function seedBurn(db: DatabaseSync): void {
+  const dayOf = (ms: number) => Math.floor(ms / DAY);
+  const at = (month: number, day: number) => Date.UTC(2026, month - 1, day);
+  const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+  const KIMI = "moonshotai/kimi-k3.1-pro";
+  const burn = (
+    dayMs: number,
+    githubId: number,
+    opts: { isAdmin?: number; model: string; provider: string; requests: number; prompt: number; cached: number; completion: number },
+  ) => {
+    db.prepare(
+      "INSERT INTO burn_daily (day, github_id, is_admin, model, provider, requests, prompt_tokens, cached_tokens, completion_tokens, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+    ).run(dayOf(dayMs), githubId, opts.isAdmin ?? 0, opts.model, opts.provider, opts.requests, opts.prompt, opts.cached, opts.completion);
+  };
+  person(db, 501, "burn-deepseek", at(12, 1));
+  person(db, 502, "burn-kimi", at(12, 1));
+  // Counted rows: 501 DeepSeek on Open Relay, 502 Kimi on DeepInfra.
+  burn(at(12, 10), 501, { model: DEEPSEEK, provider: "openrelay", requests: 2, prompt: 1000, cached: 400, completion: 100 });
+  burn(at(12, 10), 502, { model: KIMI, provider: "deepinfra", requests: 1, prompt: 500, cached: 100, completion: 50 });
+  burn(at(12, 15), 501, { model: DEEPSEEK, provider: "openrelay", requests: 1, prompt: 300, cached: 0, completion: 30 });
+  burn(at(12, 16), 501, { model: DEEPSEEK, provider: "openrelay", requests: 3, prompt: 2000, cached: 1500, completion: 200 });
+  burn(at(12, 16), 502, { model: KIMI, provider: "deepinfra", requests: 1, prompt: 100, cached: 50, completion: 10 });
+  // Excluded rows: admin, internal_accounts, blocked person, excluded account id, excluded login.
+  const excluded = { model: "gpt-6-astra", provider: "openai", requests: 5, prompt: 5000, cached: 1000, completion: 500 };
+  burn(at(12, 10), ADMIN_ID, { ...excluded, isAdmin: 1 });
+  db.prepare("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (4343, 'burn-internal', ?, 1)").run(NOW - 10 * DAY);
+  burn(at(12, 10), 4343, excluded);
+  personWithStatus(db, 905, "burn-blocked", "blocked", at(12, 1));
+  burn(at(12, 10), 905, excluded);
+  burn(at(12, 10), EXCLUDED_ACCOUNT, excluded);
+  person(db, 903, EXCLUDED_LOGIN, at(12, 1));
+  burn(at(12, 10), 903, excluded);
+}
+
 describe("live dashboard: GET /live through the Worker", () => {
   it("renders the Acquisition tab with tabs, range controls, growth chart and range-aware tiles", async () => {
     const { service, db, token } = await liveWorld();
@@ -674,12 +709,12 @@ describe("live dashboard: GET /live through the Worker", () => {
     assert.ok(stripeCalls.every((call) => call.path === "/v1/subscriptions"));
   });
 
-  it("renders the stub tabs without fetching any source", async () => {
+  it("renders the Token burn and Cache tabs as real tiles without fetching any external source", async () => {
     const { service, db, token } = await liveWorld();
-    seed(service, db);
+    seedBurn(db);
     const { stripeCalls, externalUrls } = stubSources(service);
     const headers = { "cf-access-jwt-assertion": token };
-    // Warm the Access signing-key cache so the stub requests below make no outbound fetch at all.
+    // Warm the Access signing-key cache so the requests below make no outbound fetch at all.
     const warm = await service.request("GET", "/live?tab=cache", { headers });
     assert.equal(warm.status, 200);
     externalUrls.length = 0;
@@ -687,16 +722,18 @@ describe("live dashboard: GET /live through the Worker", () => {
     const cache = await service.request("GET", "/live?tab=cache", { headers });
     assert.equal(cache.status, 200);
     const cacheBody = await cache.text();
-    assert.match(cacheBody, /coming in the next slice/);
-    assert.match(cacheBody, /ENG-739/);
-    assert.doesNotMatch(cacheBody, /<svg/);
+    assert.match(cacheBody, /<section id="tile-cache">/);
+    assert.match(cacheBody, /<h2>Cache<\/h2>/);
+    assert.doesNotMatch(cacheBody, /coming in the next slice/);
+    assert.doesNotMatch(cacheBody, /ENG-739/);
 
     const tokenBurn = await service.request("GET", "/live?tab=token-burn", { headers });
     assert.equal(tokenBurn.status, 200);
     const tokenBurnBody = await tokenBurn.text();
-    assert.match(tokenBurnBody, /coming in the next slice/);
-    assert.match(tokenBurnBody, /ENG-739/);
-    assert.doesNotMatch(tokenBurnBody, /<svg/);
+    assert.match(tokenBurnBody, /<section id="tile-burn">/);
+    assert.match(tokenBurnBody, /<h2>Token burn<\/h2>/);
+    assert.doesNotMatch(tokenBurnBody, /coming in the next slice/);
+    assert.doesNotMatch(tokenBurnBody, /ENG-739/);
 
     assert.equal(stripeCalls.length, 0);
     assert.deepEqual(externalUrls, []);
@@ -961,6 +998,208 @@ describe("live dashboard: Retention tab through the Worker", () => {
     const body = await noToken.text();
     assert.match(body, /Sign in through Cloudflare Access/);
     assert.doesNotMatch(body, /Active users|Cohort retention|Latest DAU/);
+  });
+});
+
+describe("live dashboard: Token burn and Cache tabs through the Worker", () => {
+  it("renders the Token burn tab with totals, charts, model/provider breakdowns and exclusions", async () => {
+    const { service, db, token } = await liveWorld();
+    seedBurn(db);
+    const { stripeCalls, externalUrls } = stubSources(service);
+    const headers = { "cf-access-jwt-assertion": token, "cf-access-authenticated-user-email": VIEWER_EMAIL };
+    const warm = await service.request("GET", "/live?tab=cache", { headers });
+    assert.equal(warm.status, 200);
+    externalUrls.length = 0;
+
+    const response = await service.request("GET", "/live?tab=token-burn", { headers });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+
+    assert.match(body, /<a class="tab active"[^>]*aria-current="page">Token burn<\/a>/);
+    assert.match(body, /<section id="tile-burn">/);
+    assert.match(body, /<h2>Token burn<\/h2>/);
+    assert.match(body, /2026-11-20 to 2026-12-17 SGT/);
+    assert.doesNotMatch(body, /coming in the next slice/);
+
+    // Totals: 8 requests, 3,900 prompt + 390 completion = 4,290 real tokens; fresh 1,850, cached 2,050.
+    assert.match(body, /<span class="label">Real tokens<\/span><span class="value">4,290<\/span>/);
+    assert.match(body, /<span class="label">Fresh input<\/span><span class="value">1,850<\/span>/);
+    assert.match(body, /<span class="label">Cached input<\/span><span class="value">2,050<\/span>/);
+    assert.match(body, /<span class="label">Output<\/span><span class="value">390<\/span>/);
+    assert.match(body, /8 requests in range/);
+
+    // Tokens over time: stacked chart by kind and its table view.
+    assert.match(body, /Tokens over time/);
+    assert.match(body, /class="seg seg-fresh"/);
+    assert.match(body, /class="seg seg-cached"/);
+    assert.match(body, /class="seg seg-output"/);
+    assert.match(body, /<th class="l">UTC day<\/th><th>Fresh input<\/th><th>Cached input<\/th><th>Output<\/th><th>Real tokens<\/th><th>Requests<\/th>/);
+    assert.match(body, /<tr><td class="l">2026-12-10<\/td><td>1,000<\/td><td>500<\/td><td>150<\/td><td>1,650<\/td><td>3<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">2026-12-16<\/td><td>550<\/td><td>1,550<\/td><td>210<\/td><td>2,310<\/td><td>4<\/td><\/tr>/);
+
+    // By model: DeepSeek V4.1 Flash 3,630 (84.6%), Kimi K3.1 Pro 660 (15.4%); excluded admin model absent.
+    assert.match(body, /By model/);
+    assert.match(body, /DeepSeek V4\.1 Flash/);
+    assert.match(body, /Kimi K3\.1 Pro/);
+    assert.match(body, /<tr><td class="l">DeepSeek V4\.1 Flash<\/td><td>6<\/td><td>3,630<\/td><td>1,400<\/td><td>1,900<\/td><td>330<\/td><td>84\.6%<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">Kimi K3\.1 Pro<\/td><td>2<\/td><td>660<\/td><td>450<\/td><td>150<\/td><td>60<\/td><td>15\.4%<\/td><\/tr>/);
+    assert.doesNotMatch(body, /GPT-6 Astra/);
+    assert.doesNotMatch(body, /OpenAI/);
+
+    // By provider: Open Relay and DeepInfra.
+    assert.match(body, /By provider/);
+    assert.match(body, /<tr><td class="l">Open Relay<\/td><td>6<\/td><td>3,630<\/td><td>1,400<\/td><td>1,900<\/td><td>330<\/td><td>84\.6%<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">DeepInfra<\/td><td>2<\/td><td>660<\/td><td>450<\/td><td>150<\/td><td>60<\/td><td>15\.4%<\/td><\/tr>/);
+
+    // History note and source note.
+    assert.match(body, /Per-account token data starts 2026-12-10 \(UTC\); earlier days have no data\./);
+    assert.match(body, /Real tokens = prompt \+ completion tokens \(cached input counted at full 1x, as on \/pricing\)\./);
+
+    assert.equal(stripeCalls.length, 0);
+    assert.deepEqual(externalUrls, []);
+  });
+
+  it("renders the Token burn tab with the week bucket", async () => {
+    const { service, db, token } = await liveWorld();
+    seedBurn(db);
+    stubSources(service);
+    const response = await service.request("GET", "/live?tab=token-burn&bucket=week", { headers: { "cf-access-jwt-assertion": token } });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /<a class="chip active"[^>]*aria-current="true">Week<\/a>/);
+    assert.match(body, /<th class="l">Week starting \(UTC\)<\/th><th>Fresh input<\/th>/);
+    assert.match(body, /<tr><td class="l">2026-12-07<\/td><td>1,000<\/td><td>500<\/td><td>150<\/td><td>1,650<\/td><td>3<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">2026-12-14<\/td><td>850<\/td><td>1,550<\/td><td>240<\/td><td>2,640<\/td><td>5<\/td><\/tr>/);
+    assert.match(body, /<span class="label">Real tokens<\/span><span class="value">4,290<\/span>/);
+  });
+
+  it("renders the Cache tab with hit share, trend line, volumes and breakdowns", async () => {
+    const { service, db, token } = await liveWorld();
+    seedBurn(db);
+    const { stripeCalls, externalUrls } = stubSources(service);
+    const headers = { "cf-access-jwt-assertion": token, "cf-access-authenticated-user-email": VIEWER_EMAIL };
+    const warm = await service.request("GET", "/live?tab=cache", { headers });
+    assert.equal(warm.status, 200);
+    externalUrls.length = 0;
+
+    const response = await service.request("GET", "/live?tab=cache", { headers });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+
+    assert.match(body, /<a class="tab active"[^>]*aria-current="page">Cache<\/a>/);
+    assert.match(body, /<section id="tile-cache">/);
+    assert.match(body, /<h2>Cache<\/h2>/);
+    assert.match(body, /2026-11-20 to 2026-12-17 SGT/);
+    assert.doesNotMatch(body, /coming in the next slice/);
+
+    // Totals: 2,050 / 3,900 = 52.6% cache hit share.
+    assert.match(body, /<span class="label">Cache hit share<\/span><span class="value">52\.6%<\/span>/);
+    assert.match(body, /<span class="label">Cached tokens<\/span><span class="value">2,050<\/span>/);
+    assert.match(body, /<span class="label">Fresh tokens<\/span><span class="value">1,850<\/span>/);
+    assert.match(body, /<span class="label">Prompt tokens<\/span><span class="value">3,900<\/span>/);
+
+    // Trend line and table view.
+    assert.match(body, /Cache hit share over time/);
+    assert.match(body, /class="line line-cache"/);
+    assert.match(body, /<th class="l">UTC day<\/th><th>Cache hit share<\/th><th>Prompt<\/th><th>Cached<\/th><th>Fresh<\/th>/);
+    assert.match(body, /<tr><td class="l">2026-12-10<\/td><td>33\.3%<\/td><td>1,500<\/td><td>500<\/td><td>1,000<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">2026-12-16<\/td><td>73\.8%<\/td><td>2,100<\/td><td>1,550<\/td><td>550<\/td><\/tr>/);
+
+    // Cached vs fresh input chart and table.
+    assert.match(body, /Cached vs fresh input/);
+    assert.match(body, /class="seg seg-cached"/);
+    assert.match(body, /class="seg seg-fresh"/);
+    assert.match(body, /<th class="l">UTC day<\/th><th>Cached input<\/th><th>Fresh input<\/th><th>Prompt tokens<\/th>/);
+
+    // By model and provider tables with share cells and exclusions.
+    assert.match(body, /<tr><td class="l">DeepSeek V4\.1 Flash<\/td><td class="share lv3">57\.6%<\/td><td>3,300<\/td><td>1,900<\/td><td>1,400<\/td><td>330<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">Kimi K3\.1 Pro<\/td><td class="share lv1">25\.0%<\/td><td>600<\/td><td>150<\/td><td>450<\/td><td>60<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">Open Relay<\/td><td class="share lv3">57\.6%<\/td><td>3,300<\/td><td>1,900<\/td><td>1,400<\/td><td>330<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">DeepInfra<\/td><td class="share lv1">25\.0%<\/td><td>600<\/td><td>150<\/td><td>450<\/td><td>60<\/td><\/tr>/);
+    assert.doesNotMatch(body, /GPT-6 Astra/);
+    assert.doesNotMatch(body, /OpenAI/);
+
+    assert.match(body, /Per-account token data starts 2026-12-10 \(UTC\); earlier days have no data\./);
+    assert.match(body, /Cache hit share = cached prompt tokens ÷ prompt tokens\./);
+
+    assert.equal(stripeCalls.length, 0);
+    assert.deepEqual(externalUrls, []);
+  });
+
+  it("renders the Cache tab with the week bucket", async () => {
+    const { service, db, token } = await liveWorld();
+    seedBurn(db);
+    stubSources(service);
+    const response = await service.request("GET", "/live?tab=cache&bucket=week", { headers: { "cf-access-jwt-assertion": token } });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /<a class="chip active"[^>]*aria-current="true">Week<\/a>/);
+    assert.match(body, /<th class="l">Week starting \(UTC\)<\/th><th>Cache hit share<\/th>/);
+    assert.match(body, /<tr><td class="l">2026-12-07<\/td><td>33\.3%<\/td><td>1,500<\/td><td>500<\/td><td>1,000<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">2026-12-14<\/td><td>64\.6%<\/td><td>2,400<\/td><td>1,550<\/td><td>850<\/td><\/tr>/);
+  });
+
+  it("applies the selected range to the Token burn and Cache tabs", async () => {
+    const { service, db, token } = await liveWorld();
+    seedBurn(db);
+    stubSources(service);
+    const headers = { "cf-access-jwt-assertion": token };
+
+    const d7 = await (await service.request("GET", "/live?tab=token-burn&range=7d", { headers })).text();
+    assert.match(d7, /2026-12-11 to 2026-12-17 SGT/);
+    assert.match(d7, /<span class="label">Real tokens<\/span><span class="value">4,290<\/span>/);
+
+    const custom = await (await service.request("GET", "/live?tab=token-burn&from=2026-12-15&to=2026-12-16", { headers })).text();
+    assert.match(custom, /2026-12-15 to 2026-12-16 SGT/);
+    assert.match(custom, /<span class="label">Real tokens<\/span><span class="value">2,640<\/span>/);
+    assert.match(custom, /<span class="label">Fresh input<\/span><span class="value">850<\/span>/);
+    assert.match(custom, /<span class="label">Cached input<\/span><span class="value">1,550<\/span>/);
+    assert.match(custom, /<span class="label">Output<\/span><span class="value">240<\/span>/);
+    assert.doesNotMatch(custom, /Per-account token data starts/);
+
+    const cacheCustom = await (await service.request("GET", "/live?tab=cache&from=2026-12-15&to=2026-12-16", { headers })).text();
+    assert.match(cacheCustom, /2026-12-15 to 2026-12-16 SGT/);
+    assert.match(cacheCustom, /<span class="label">Cache hit share<\/span><span class="value">64\.6%<\/span>/);
+  });
+
+  it("shows empty states when burn_daily has no rows", async () => {
+    const { service, token } = await liveWorld();
+    stubSources(service);
+    const headers = { "cf-access-jwt-assertion": token };
+    const burn = await (await service.request("GET", "/live?tab=token-burn", { headers })).text();
+    assert.match(burn, /No token data in the selected range\./);
+    assert.match(burn, /Real tokens = prompt \+ completion tokens/);
+    assert.doesNotMatch(burn, /Per-account token data starts/);
+    assert.doesNotMatch(burn, /<svg/);
+
+    const cache = await (await service.request("GET", "/live?tab=cache", { headers })).text();
+    assert.match(cache, /No cache data in the selected range\./);
+    assert.match(cache, /Cache hit share = cached prompt tokens/);
+    assert.doesNotMatch(cache, /<svg/);
+  });
+
+  it("keeps the Token burn and Cache tabs fail-closed without a valid Access token", async () => {
+    const { service, db } = await liveWorld();
+    seedBurn(db);
+    stubSources(service);
+    for (const tab of ["token-burn", "cache"]) {
+      const response = await service.request("GET", `/live?tab=${tab}`, {});
+      assert.equal(response.status, 403);
+      const body = await response.text();
+      assert.match(body, /Sign in through Cloudflare Access/);
+      assert.doesNotMatch(body, /4,290|2,050|52\.6%|Token burn|Cache hit share/);
+    }
+  });
+});
+
+describe("live dashboard: display labels", () => {
+  it("maps provider ids and model ids to display names", () => {
+    assert.equal(providerLabel("openrelay"), "Open Relay");
+    assert.equal(providerLabel("deepinfra"), "DeepInfra");
+    assert.equal(providerLabel("unknown-provider"), "unknown-provider");
+    assert.equal(modelLabel("deepseek/deepseek-v4.1-flash-1017"), "DeepSeek V4.1 Flash");
+    assert.equal(modelLabel("moonshotai/kimi-k3.1-pro"), "Kimi K3.1 Pro");
+    assert.equal(modelLabel("unknown/model"), "unknown/model");
   });
 });
 
