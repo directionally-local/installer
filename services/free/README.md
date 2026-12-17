@@ -1337,7 +1337,7 @@ Timeouts (no first byte in time): 1
 People affected: 4
 Serving now: Luminal
 
-To switch to OpenRouter: open https://free.directionallylocal.com/admin#upstream → Upstream → OpenRouter (it spends OpenRouter credit until you switch back)
+To switch to OpenRouter: open https://admin.directionallylocal.com/admin#upstream → Upstream → OpenRouter (it spends OpenRouter credit until you switch back)
 
 Admin requests count here: they're real traffic.
 ```
@@ -1385,7 +1385,7 @@ free usage only (not paid, not admins), credit left is the balance less everyone
 and the week's free credit is shown against `luminalWeeklyCreditUsd`. The free tier should never
 spend on OpenRouter; if anyone did (admins and paid usage included), the day and the week each
 get a warning line, `OpenRouter spend: $0.50 (should be $0)`. The dashboard
-link is `<PUBLIC_URL>/admin`, or `https://free.directionallylocal.com/admin` without `PUBLIC_URL`
+link is always the canonical admin URL, `https://admin.directionallylocal.com/admin`
 (a cron run has no request URL). Serverless Objects' config accepts `triggers`, but its docs
 don't cover cron runs yet, so don't count on the digest off Cloudflare. A sample:
 
@@ -1418,7 +1418,7 @@ This week so far (Mon 2026-11-02 to 2026-11-03):
 Queue: 0 waiting
 Free tokens: PAUSED (kill switch)
 
-Admin dashboard: https://free.directionallylocal.com/admin
+Admin dashboard: https://admin.directionallylocal.com/admin
 ```
 
 At most 20 logins are listed; the rest are counted (`and 3 more`).
@@ -1426,7 +1426,7 @@ At most 20 logins are listed; the rest are counted (`and 3 more`).
 **Email (primary).** The Cloudflare config binds `send_email` as `ALERT_EMAIL`. Each alert is a
 small plain-text RFC 5322 message from `ALERT_EMAIL_FROM` (`alerts@dl.new`) to `ALERT_EMAIL_TO`.
 The subject is the short line (`dl free tier: 80% of the $250 weekly cap used`); the body is the
-message above plus a link to the dashboard (`<PUBLIC_URL>/admin`). The binding is optional:
+message above plus a link to the dashboard (`https://admin.directionallylocal.com/admin`). The binding is optional:
 without it (Serverless Objects, or not set up yet) alerts go to the webhook, and with neither they
 are written to the log. With both, both get every alert. The one line that loads
 `cloudflare:email` runs only when the binding exists and carries a `portable-exception` note for
@@ -2527,7 +2527,7 @@ The funnel (counts only, per UTC day): `visited`, `signed_in`, `chose_computer`,
 
 Settings: `WEB_SIGNUP_URL` (default `https://dl.new/start`), `WEB_API_URL` (default `https://api.dl.new/`).
 
-**api.dl.new.** The API is also served at `https://api.dl.new/v1` and `https://api.dl.new/anthropic`: Cloudflare routes `api.dl.new/v1/*` and `api.dl.new/anthropic/*` to this Worker (`wrangler.cloudflare.jsonc`), and every other path on that host to the dl.new Worker (its route `api.dl.new/*`; the most specific route wins), which serves the key page. Links the service makes (sign-in, device and callback URLs, admin links) never use `WEB_API_URL`'s origin: without `PUBLIC_URL`, a request there makes them with `https://free.directionallylocal.com`. The routes need a proxied DNS record for `api.dl.new` (an originless `AAAA api 100::`, proxied). The GitHub OAuth app needs nothing new (the callback is still `/device/callback`).
+**api.dl.new.** The API is also served at `https://api.dl.new/v1` and `https://api.dl.new/anthropic`: Cloudflare routes `api.dl.new/v1/*` and `api.dl.new/anthropic/*` to this Worker (`wrangler.cloudflare.jsonc`), and every other path on that host to the dl.new Worker (its route `api.dl.new/*`; the most specific route wins), which serves the key page. The canonical admin console is `https://admin.directionallylocal.com/admin` (the root of `admin.directionallylocal.com` redirects to `/admin`); the same Worker also serves `free.directionallylocal.com`, which stays alive for old installed dl clients, the Stripe webhook, Google OAuth redirect URI, the GitHub OAuth callback (`/device/callback`) and `/email/stop` unsubscribe links in sent emails. Links the service makes (sign-in, device and callback URLs) never use `WEB_API_URL`'s origin: without `PUBLIC_URL`, a request there makes them with `https://free.directionallylocal.com`; admin links always use the canonical admin URL. The routes need a proxied DNS record for `api.dl.new` (an originless `AAAA api 100::`, proxied). The GitHub OAuth app needs nothing new (the callback is still `/device/callback`).
 
 ## Don't have GitHub?
 
@@ -2678,6 +2678,12 @@ reports it), `rows` (row counts of the biggest tables), `oldestRequestAt`, `olde
 
 ## Admin dashboard
 
+The canonical console is `https://admin.directionallylocal.com/admin` (the root of
+`admin.directionallylocal.com` redirects to `/admin`). The same Worker also serves
+`free.directionallylocal.com`, which stays alive for old installed dl clients, the Stripe
+webhook, Google OAuth redirect URI, the GitHub OAuth callback (`/device/callback`) and
+`/email/stop` unsubscribe links in sent emails.
+
 **Home.** `GET /admin` (any `?view=` but `tools`) shows the data the old Kimiflare Cloud admin
 dashboard showed, in dl's model, on one page (`src/admin-home-page.ts`, numbers from
 `src/admin-home-data.ts`). Admins are left out of every total and shown, marked Admin, in the
@@ -2814,7 +2820,10 @@ the admin log; an upstream without its key can't be chosen.
   on.
 - **Sign-in:** "Sign in with GitHub" on the page runs the OAuth web flow with exactly the
   OAuth app's registered callback, `redirect_uri=<PUBLIC_URL>/device/callback`, so the app
-  needs no change (it matches redirect URIs exactly). Device sign-in comes back to the same
+  needs no change (it matches redirect URIs exactly). On `admin.directionallylocal.com` the
+  sign-in sends GitHub that same free-host callback and returns through a one-time handoff
+  code to `/admin/signin/handoff` on the admin host, where the admin session cookie is minted;
+  `free.directionallylocal.com` sign-in is unchanged. Device sign-in comes back to the same
   callback; the sign-in `state` is stored with its purpose (`admin` or `device`), which picks
   the flow, and each flow refuses the other's state. The old `/device/callback/admin` path still
   works for now as an alias. Only ids in `ADMIN_GITHUB_IDS` get a session: an

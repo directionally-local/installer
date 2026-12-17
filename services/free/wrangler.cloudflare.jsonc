@@ -70,6 +70,7 @@
     }
   ],
   "routes": [
+    { "pattern": "admin.directionallylocal.com", "custom_domain": true },
     { "pattern": "free.directionallylocal.com", "custom_domain": true },
     { "pattern": "api.dl.new/v1/*", "zone_name": "dl.new" },
     { "pattern": "api.dl.new/anthropic/*", "zone_name": "dl.new" }

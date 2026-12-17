@@ -174,6 +174,74 @@ describe("admin dashboard sign-in", () => {
     assert.equal((await service.request("GET", "/admin/dashboard/limits.csv")).status, 401);
     assert.equal((await service.request("GET", "/admin/dashboard/limits.csv", { token: ownerToken })).status, 401);
   });
+
+  it("redirects the admin host's root to /admin, leaving the free host unchanged", async () => {
+    const service = await createService();
+    const adminRoot = await service.request("GET", "/", { origin: "https://admin.directionallylocal.com" });
+    assert.equal(adminRoot.status, 302);
+    assert.equal(adminRoot.headers.get("location"), "/admin");
+    assert.equal(adminRoot.headers.get("cache-control"), "no-store");
+    const freeRoot = await service.request("GET", "/");
+    assert.equal(freeRoot.status, 404);
+  });
+
+  it("signs in on the admin host through the free-host GitHub callback and a one-time handoff", async () => {
+    const service = await createService();
+    const start = await service.request("GET", "/admin/signin", { origin: "https://admin.directionallylocal.com" });
+    assert.equal(start.status, 302);
+    const authorize = new URL(start.headers.get("location")!);
+    assert.equal(authorize.origin + authorize.pathname, "https://github.com/login/oauth/authorize");
+    assert.equal(authorize.searchParams.get("redirect_uri"), "https://free.directionallylocal.com/device/callback");
+    const state = authorize.searchParams.get("state")!;
+    const setCookie = start.headers.get("set-cookie")!;
+    assert.match(setCookie, /^__Secure-dl_admin_oauth=[^;]+; Domain=directionallylocal\.com; Path=\/; HttpOnly; Secure; SameSite=Lax; Max-Age=600$/);
+    const oauthCookie = setCookie.split(";")[0]!;
+
+    const callback = await service.request(
+      "GET",
+      `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`,
+      { origin: "https://free.directionallylocal.com", headers: { cookie: oauthCookie, origin: "null", "sec-fetch-site": "same-origin" } },
+    );
+    assert.equal(callback.status, 302);
+    assert.equal(service.calls.githubTokens.at(-1)?.redirect_uri, "https://free.directionallylocal.com/device/callback");
+    const handoffLocation = callback.headers.get("location")!;
+    assert.ok(handoffLocation.startsWith("https://admin.directionallylocal.com/admin/signin/handoff?code="), handoffLocation);
+    const callbackCookies = callback.headers.getSetCookie();
+    assert.ok(!callbackCookies.some((value) => value.startsWith("__Host-dl_admin=")));
+    assert.ok(callbackCookies.some((value) => value.startsWith("__Host-dl_admin_oauth=;") && value.includes("Max-Age=0")));
+    assert.ok(callbackCookies.some((value) => value.startsWith("__Secure-dl_admin_oauth=;") && value.includes("Domain=directionallylocal.com") && value.includes("Max-Age=0")));
+
+    const handoff = new URL(handoffLocation);
+    const finish = await service.request("GET", handoff.pathname + handoff.search, { origin: "https://admin.directionallylocal.com" });
+    assert.equal(finish.status, 200);
+    const session = finish.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_admin="))!;
+    assert.ok(session);
+    for (const attribute of ["Path=/", "HttpOnly", "Secure", "SameSite=Strict", "Max-Age=3600"]) assert.ok(session.includes(attribute), attribute);
+    assert.match(await finish.text(), /http-equiv="refresh" content="0;url=\/admin"/);
+    const sessionCookie = session.split(";")[0]!;
+
+    const dashboard = await service.request("GET", "/admin", { origin: "https://admin.directionallylocal.com", headers: { cookie: sessionCookie } });
+    assert.equal(dashboard.status, 200);
+
+    // The handoff code works once.
+    const replay = await service.request("GET", handoff.pathname + handoff.search, { origin: "https://admin.directionallylocal.com" });
+    assert.equal(replay.status, 400);
+
+    // A handoff code is only accepted on the admin origin.
+    const secondStart = await service.request("GET", "/admin/signin", { origin: "https://admin.directionallylocal.com" });
+    const secondAuthorize = new URL(secondStart.headers.get("location")!);
+    const secondState = secondAuthorize.searchParams.get("state")!;
+    const secondCookie = secondStart.headers.get("set-cookie")!.split(";")[0]!;
+    const secondCallback = await service.request(
+      "GET",
+      `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(secondState)}`,
+      { origin: "https://free.directionallylocal.com", headers: { cookie: secondCookie, origin: "null", "sec-fetch-site": "same-origin" } },
+    );
+    assert.equal(secondCallback.status, 302);
+    const secondHandoff = new URL(secondCallback.headers.get("location")!);
+    const wrongOrigin = await service.request("GET", secondHandoff.pathname + secondHandoff.search);
+    assert.ok(wrongOrigin.status === 400 || wrongOrigin.status === 403, String(wrongOrigin.status));
+  });
 });
 
 describe("admin dashboard page", () => {

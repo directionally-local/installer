@@ -1,4 +1,5 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
+import { ADMIN_URL } from "./admin-url.js";
 import type { EmailBinding } from "./alerts.js";
 import type { Fetch } from "../../shared/src/github.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
@@ -222,7 +223,7 @@ async function dailyProbeAlarm(env: Record<string, unknown>, config: FreeConfig,
     footer: "Sent at most once a day while this lasts.",
   };
   const { deliverAlerts } = await import("./alerts.js");
-  await deliverAlerts({ alerts: [alert], config, emailBinding: env.ALERT_EMAIL as EmailBinding | undefined, fetch: (env.__FETCH as Fetch | undefined) ?? fetch, adminUrl: "https://free.directionallylocal.com/admin", now: at });
+  await deliverAlerts({ alerts: [alert], config, emailBinding: env.ALERT_EMAIL as EmailBinding | undefined, fetch: (env.__FETCH as Fetch | undefined) ?? fetch, adminUrl: ADMIN_URL, now: at });
 }
 
 /** One probe of one target. Never throws: a failure is `ok: false` and a short code. */

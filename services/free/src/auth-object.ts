@@ -55,6 +55,8 @@ export const REFRESH_REUSE_GRACE_MS = 5 * 60_000;
 const OAUTH_STATE_TTL_MS = 600_000;
 /** How long the dl.new page has to exchange a finished web sign-in for its session. */
 export const WEB_HANDOFF_TTL_MS = 5 * 60_000;
+/** How long the admin host has to exchange a finished admin sign-in for its session (ENG-736). */
+export const ADMIN_HANDOFF_TTL_MS = 5 * 60_000;
 /** How long a personal install command works. */
 export const INSTALL_CODE_TTL_MS = 60 * 60_000;
 /** An install code's random bytes: 160 bits, 27 base64url characters. */
@@ -132,10 +134,11 @@ const SCHEMA = [
      reason           TEXT
    )`,
   `CREATE TABLE IF NOT EXISTS oauth_states (
-     state_hash   TEXT PRIMARY KEY,
-     device_hash  TEXT NOT NULL,
-     browser_hash TEXT NOT NULL,
-     expires_at   INTEGER NOT NULL
+     state_hash    TEXT PRIMARY KEY,
+     device_hash   TEXT NOT NULL,
+     browser_hash  TEXT NOT NULL,
+     expires_at    INTEGER NOT NULL,
+     target_origin TEXT
    )`,
   // ENG-410: a confirm page's grant, bound to the browser it was shown in (the
   // `__Host-dl_confirm` cookie) and to that page's user code. POST /device/authorize spends it.
@@ -176,6 +179,15 @@ const SCHEMA = [
      login      TEXT NOT NULL,
      expires_at INTEGER NOT NULL
    )`,
+  // ENG-736: the one-time code that hands a finished admin sign-in from the free-host OAuth
+  // callback to admin.directionallylocal.com, where the admin session cookie is minted.
+  `CREATE TABLE IF NOT EXISTS admin_handoffs (
+     code_hash     TEXT PRIMARY KEY,
+     github_id     INTEGER NOT NULL,
+     login         TEXT NOT NULL,
+     target_origin TEXT NOT NULL,
+     expires_at    INTEGER NOT NULL
+   )`,
   // ... and the personal install command's one-time code (dl.new/i/<code>), exchanged once by
   // the installed dl for a sign-in session. `option` and `plan` are what the person chose.
   `CREATE TABLE IF NOT EXISTS install_codes (
@@ -200,6 +212,7 @@ export class AuthObject extends DurableObject {
       this.#migrateReferralCode();
       this.#migrateDetails();
       this.#migrateWeb();
+      this.#migrateAdminTarget();
       migrateAccountOAuth(this.ctx.storage.sql);
       migrateAccountHandoffs(this.ctx.storage.sql);
       migrateCliLoginTryKey(this.ctx.storage.sql);
@@ -406,15 +419,16 @@ export class AuthObject extends DurableObject {
    * back to the one registered callback; the purpose tells them apart, and each claim accepts
    * only its own purpose.
    */
-  async beginAdminOAuth(now: number): Promise<{ state: string; browser: string }> {
+  async beginAdminOAuth(now: number, targetOrigin?: string): Promise<{ state: string; browser: string }> {
     const state = randomToken();
     const browser = randomToken();
     this.ctx.storage.sql.exec("DELETE FROM oauth_states WHERE purpose = 'admin' AND expires_at <= ?", now);
     this.ctx.storage.sql.exec(
-      "INSERT INTO oauth_states (state_hash, device_hash, browser_hash, expires_at, purpose) VALUES (?, '', ?, ?, 'admin')",
+      "INSERT INTO oauth_states (state_hash, device_hash, browser_hash, expires_at, purpose, target_origin) VALUES (?, '', ?, ?, 'admin', ?)",
       await sha256Hex(state),
       await sha256Hex(browser),
       now + OAUTH_STATE_TTL_MS,
+      targetOrigin ?? null,
     );
     return { state, browser };
   }
@@ -433,15 +447,45 @@ export class AuthObject extends DurableObject {
   }
 
   /** Consumes an admin sign-in `state`: once, unexpired, and only with the browser cookie it was issued with. */
-  async claimAdminOAuthState(state: string, browser: string, now: number): Promise<boolean> {
+  async claimAdminOAuthState(state: string, browser: string, now: number): Promise<{ targetOrigin: string | null } | undefined> {
     const stateHash = await sha256Hex(state);
     const row = this.ctx.storage.sql
-      .exec<{ purpose: string; browser_hash: string; expires_at: number }>("SELECT * FROM oauth_states WHERE state_hash = ?", stateHash)
+      .exec<{ purpose: string; browser_hash: string; expires_at: number; target_origin: string | null }>("SELECT * FROM oauth_states WHERE state_hash = ?", stateHash)
       .toArray()[0];
-    if (!row || row.purpose !== "admin") return false;
+    if (!row || row.purpose !== "admin") return undefined;
     this.ctx.storage.sql.exec("DELETE FROM oauth_states WHERE state_hash = ?", stateHash);
-    if (row.expires_at <= now) return false;
-    return timingSafeEqual(await sha256Hex(browser), row.browser_hash);
+    if (row.expires_at <= now) return undefined;
+    if (!timingSafeEqual(await sha256Hex(browser), row.browser_hash)) return undefined;
+    return { targetOrigin: row.target_origin ?? null };
+  }
+
+  /** ENG-736: issues a one-time handoff code for the admin host's session cookie. */
+  async issueAdminHandoff(input: { githubId: number; login: string; targetOrigin: string; now: number }): Promise<string> {
+    const code = randomToken();
+    this.ctx.storage.sql.exec("DELETE FROM admin_handoffs WHERE expires_at <= ?", input.now);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO admin_handoffs (code_hash, github_id, login, target_origin, expires_at) VALUES (?, ?, ?, ?, ?)",
+      await sha256Hex(code),
+      input.githubId,
+      input.login,
+      input.targetOrigin,
+      input.now + ADMIN_HANDOFF_TTL_MS,
+    );
+    await this.#scheduleCleanup(input.now);
+    return code;
+  }
+
+  /** Consumes an admin handoff code: once, unexpired, and only on the origin it was issued for. */
+  async claimAdminHandoff(code: string, targetOrigin: string, now: number): Promise<{ githubId: number; login: string } | undefined> {
+    const codeHash = await sha256Hex(code);
+    const row = this.ctx.storage.sql
+      .exec<{ github_id: number; login: string; target_origin: string; expires_at: number }>("SELECT * FROM admin_handoffs WHERE code_hash = ?", codeHash)
+      .toArray()[0];
+    if (!row) return undefined;
+    this.ctx.storage.sql.exec("DELETE FROM admin_handoffs WHERE code_hash = ?", codeHash);
+    if (row.expires_at <= now) return undefined;
+    if (row.target_origin !== targetOrigin) return undefined;
+    return { githubId: row.github_id, login: row.login };
   }
 
   /**
@@ -813,6 +857,7 @@ export class AuthObject extends DurableObject {
   async alarm(): Promise<void> {
     const now = Date.now();
     this.ctx.storage.sql.exec("DELETE FROM web_handoffs WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec("DELETE FROM admin_handoffs WHERE expires_at <= ?", now);
     this.ctx.storage.sql.exec("DELETE FROM install_codes WHERE expires_at <= ?", now - INSTALL_CODE_TTL_MS);
     this.ctx.storage.sql.exec("DELETE FROM device_codes WHERE expires_at <= ?", now - DEVICE_CODE_TTL_MS);
     this.ctx.storage.sql.exec("DELETE FROM oauth_states WHERE expires_at <= ?", now);
@@ -821,7 +866,7 @@ export class AuthObject extends DurableObject {
     this.ctx.storage.sql.exec("DELETE FROM refresh_tokens WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at <= ?)", now, now - REFRESH_TTL_MS);
     prunePaidAuth(this.ctx.storage.sql, now);
     const pending =
-      (this.ctx.storage.sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM device_codes) + (SELECT COUNT(*) FROM web_handoffs) + (SELECT COUNT(*) FROM install_codes) AS n").toArray()[0]?.n ?? 0) +
+      (this.ctx.storage.sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM device_codes) + (SELECT COUNT(*) FROM web_handoffs) + (SELECT COUNT(*) FROM install_codes) + (SELECT COUNT(*) FROM admin_handoffs) AS n").toArray()[0]?.n ?? 0) +
       pendingPaidAuth(this.ctx.storage.sql);
     if (pending > 0) await this.ctx.storage.setAlarm(now + 3_600_000);
   }
@@ -871,6 +916,12 @@ export class AuthObject extends DurableObject {
     if (!columns.some((column) => column.name === "web_return")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_return TEXT");
     if (!columns.some((column) => column.name === "web_state_hash")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_state_hash TEXT");
     if (!columns.some((column) => column.name === "web_campaign")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_campaign TEXT");
+  }
+
+  /** Adds `oauth_states.target_origin` to databases created before it existed (ENG-736). */
+  #migrateAdminTarget(): void {
+    const columns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('oauth_states')").toArray();
+    if (!columns.some((column) => column.name === "target_origin")) this.ctx.storage.sql.exec("ALTER TABLE oauth_states ADD COLUMN target_origin TEXT");
   }
 
   /** Adds `device_codes.referral_code` to databases created before it existed. */

@@ -1,4 +1,5 @@
 import { accountIdOf, isPaidAccountNumber } from "./accounts.js";
+import { ADMIN_URL } from "./admin-url.js";
 import { emailBody, sendEmail, type Alert } from "./alerts.js";
 import { directory, type Ctx } from "./app.js";
 import { isPlanId, PLANS, planOfPrice, type PlanId } from "./plan-prices.js";
@@ -200,7 +201,7 @@ export async function sendOwnerPaymentAlert(c: Ctx, event: StripeEvent): Promise
     const message = ownerPaymentAlert(event, prices, { email, name, country, account });
     if (!message) return false;
     if (!(await dir.markOwnerPaymentAlert(event.id, c.now()))) return false;
-    await sendEmail(binding, { from: c.config.alertEmailFrom, to, subject: message.subject, body: emailBody(message, `${c.base}/admin`), now: c.now(), fromName: "dl.new" });
+    await sendEmail(binding, { from: c.config.alertEmailFrom, to, subject: message.subject, body: emailBody(message, ADMIN_URL), now: c.now(), fromName: "dl.new" });
     return true;
   } catch (error) {
     console.error("owner payment alert failed", error instanceof Error ? error.name : "error");

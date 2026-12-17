@@ -332,5 +332,6 @@ describe("the API at api.dl.new", () => {
       { pattern: "api.dl.new/anthropic/*", zone_name: "dl.new" },
     ]);
     assert.ok(config.routes.some((route) => route.pattern === "free.directionallylocal.com" && route.custom_domain === true));
+    assert.ok(config.routes.some((route) => route.pattern === "admin.directionallylocal.com" && route.custom_domain === true));
   });
 });
