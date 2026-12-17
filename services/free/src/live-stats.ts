@@ -492,7 +492,7 @@ export interface LiveCohortRow {
   week: string;
   /** Monday 00:00 UTC epoch ms (same as weekStart). */
   at: number;
-  /** Distinct counted accounts whose people.admitted_at is in [from, to) and falls in that week. */
+  /** Distinct counted accounts admitted in that whole Mon–Sun UTC week (cohorts are selected by week start in [from, to)). */
   size: number;
   /** Index k = week k since sign-up (week 0 = the sign-up week itself). Length = LiveCohortStats.weeks. */
   active: Array<number | null>;
@@ -509,13 +509,13 @@ export interface LiveCohortStats {
   cohorts: LiveCohortRow[];
 }
 
-/** ENG-738: weekly sign-up cohort retention over [from, to), with partial weeks left null. */
+/** ENG-738: weekly sign-up cohort retention over [from, to), with partial weeks left null. Cohorts are selected by sign-up week start (Monday 00:00 UTC) in [from, to); each row counts its whole Mon–Sun UTC week. */
 export function liveCohortStats(sql: LiveSql, input: { from: number; to: number; now: number } & LiveExclusions): LiveCohortStats {
   const excludeAccounts = JSON.stringify(input.excludeAccounts ?? []);
   const excludeLogins = JSON.stringify(input.excludeLogins ?? []);
   const { from, to, now } = input;
   const weekExpr = `CAST((p.admitted_at - 4 * ${DAY_MS}) / ${WEEK_MS} AS INTEGER) * ${WEEK_MS} + 4 * ${DAY_MS}`;
-  const cohortFilter = `p.admitted_at >= ? AND p.admitted_at < ?
+  const cohortFilter = `${weekExpr} >= ? AND ${weekExpr} < ?
     AND p.status != 'blocked'
     AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
     AND p.github_id NOT IN (SELECT value FROM json_each(?))

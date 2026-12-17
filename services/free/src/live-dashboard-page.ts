@@ -94,6 +94,7 @@ tbody tr:last-child td { border-bottom: 0; }
 table.kv { max-width: 28rem; }
 tr.unknown td { color: var(--muted); }
 tr.group td { border-top: 2px solid var(--line); font-weight: 700; }
+table.funnel td.l { white-space: normal; }
 code { font-family: var(--mono); }
 nav.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 0; }
 nav.tabs a.tab { display: inline-block; padding: 7px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); text-decoration: none; font-weight: 600; }
@@ -290,7 +291,7 @@ export function renderFunnelTile(visits: Tile<number>, stats: Tile<LiveRangeStat
   let body = "";
   if (!visits.ok) body += `<p class="error" role="alert">Site visits (Cloudflare GraphQL) error: ${escapeHtml(visits.error)}</p>`;
   if (!stats.ok) body += `<p class="error" role="alert">Funnel log error: ${escapeHtml(stats.error)}</p>`;
-  body += `<div class="scroll"><table><thead><tr><th class="l">Step</th><th>Selected range</th></tr></thead><tbody>`;
+  body += `<div class="scroll"><table class="funnel"><thead><tr><th class="l">Step</th><th>Selected range</th></tr></thead><tbody>`;
   steps.forEach((step) => {
     const previous = step.convOf === undefined ? undefined : steps.find((candidate) => candidate.label === step.convOf);
     let cell: string;

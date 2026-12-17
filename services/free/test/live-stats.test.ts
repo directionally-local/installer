@@ -783,7 +783,7 @@ describe("live-stats: weekly cohort retention", () => {
       .prepare(
         `SELECT ${weekExpr} AS week, COUNT(DISTINCT p.github_id) AS size
            FROM people p
-          WHERE p.admitted_at >= ? AND p.admitted_at < ? AND p.status != 'blocked'
+          WHERE ${weekExpr} >= ? AND ${weekExpr} < ? AND p.status != 'blocked'
             AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
             AND p.github_id NOT IN (SELECT value FROM json_each(?))
             AND lower(p.login) NOT IN (SELECT lower(value) FROM json_each(?))
@@ -795,7 +795,7 @@ describe("live-stats: weekly cohort retention", () => {
         `WITH members AS (
            SELECT p.github_id AS github_id, ${weekExpr} AS week
              FROM people p
-            WHERE p.admitted_at >= ? AND p.admitted_at < ? AND p.status != 'blocked'
+            WHERE ${weekExpr} >= ? AND ${weekExpr} < ? AND p.status != 'blocked'
               AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
               AND p.github_id NOT IN (SELECT value FROM json_each(?))
               AND lower(p.login) NOT IN (SELECT lower(value) FROM json_each(?))
@@ -824,6 +824,39 @@ describe("live-stats: weekly cohort retention", () => {
       const cohort = stats.cohorts.find((c) => c.at === row.week);
       assert.equal(cohort?.active[row.k], row.active);
     }
+  });
+
+  it("selects cohorts by sign-up week start, keeping boundary weeks whole and dropping stray earlier weeks", () => {
+    const { db, sql } = freshDb();
+    // Range like a SGT day range: from Thu 16:00 UTC (Fri 00:00 SGT) to Thu 16:00 UTC three weeks later.
+    const from = W + 3 * DAY + 16 * 3_600_000; // 2026-12-03 16:00 UTC (still sign-up week W)
+    const to = W1 + 3 * DAY + 16 * 3_600_000; // 2026-12-10 16:00 UTC (still sign-up week W1)
+    // Week W is before the range's first week start: sign-ups at/after `from` in week W must not create a stray row.
+    person(db, 101, "w-before", "active", W + 1_000);
+    person(db, 102, "at-from", "active", from);
+    // Sunday 16:00-24:00 UTC (Monday 00:00-08:00 SGT): admitted_at >= from but its week starts at W.
+    person(db, 103, "sun-late", "active", W + 6 * DAY + 16.5 * 3_600_000);
+    // Week W1 (Monday 2026-12-07 in [from, to)): the whole week counts, including Sunday 23:00 UTC after `to`.
+    person(db, 104, "w1-monday", "active", W1);
+    person(db, 105, "w1-sunday-late", "active", W1 + 6 * DAY + 23 * 3_600_000);
+    // Week W2's Monday is at/after `to`: not a cohort.
+    person(db, 106, "w2-after", "active", W2);
+
+    // Activity for the boundary cohort: 104 active in week 0, 105 active in week 0.
+    daily(db, dayOf(W1 + 2 * DAY), 104);
+    daily(db, dayOf(W1 + 4 * DAY), 105);
+
+    const stats = liveCohortStats(sql, { from, to, now: NOW });
+    assert.equal(stats.cohorts.length, 1);
+    assert.deepEqual(stats.cohorts, [{ week: "2026-12-07", at: W1, size: 2, active: [2], retention: [100] }]);
+    assert.ok(stats.cohorts.every((row) => row.week !== "2026-11-30"), "no stray week before the range");
+    assert.ok(stats.cohorts.every((row) => row.week !== "2026-12-14"), "no week starting at/after to");
+    // Same SGT-style range with 00:00-SGT-to-UTC offset: the first cohort is the first whole Mon-Sun week.
+    const sgtFrom = Date.UTC(2026, 10, 19, 16); // 2026-11-20 00:00 SGT
+    const sgtTo = Date.UTC(2026, 11, 17, 16); // 2026-12-18 00:00 SGT
+    const def = liveCohortStats(sql, { from: sgtFrom, to: sgtTo, now: NOW });
+    assert.deepEqual(def.cohorts.map((row) => row.week), ["2026-11-30", "2026-12-07", "2026-12-14"]);
+    assert.deepEqual(def.cohorts.map((row) => row.size), [3, 2, 1]);
   });
 
   it("returns empty cohorts and zero weeks on an empty database", () => {
