@@ -39,7 +39,9 @@
     "TOPUP_MAX_QUANTITY": "20",
     "TOPUP_USAGE_MULTIPLIER": "1.25",
     "TOPUP_VALID_DAYS": "90",
-    "ALERT_EMAIL_FROM": "alerts@dl.new"
+    "ALERT_EMAIL_FROM": "alerts@dl.new",
+    "CF_ANALYTICS_ZONE_ID": "d23f690bc689c3d5a1e834036edd5454",
+    "SITE_BASE_URL": "https://directionallylocal.com"
   },
   "send_email": [{ "name": "ALERT_EMAIL" }, { "name": "USER_EMAIL" }],
   "triggers": { "crons": ["0 1 * * *", "*/10 * * * *", "*/5 * * * *"] },

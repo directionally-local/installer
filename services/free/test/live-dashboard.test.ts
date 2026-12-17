@@ -1,0 +1,576 @@
+import { before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { DatabaseSync } from "node:sqlite";
+import { base64urlEncode } from "../../shared/src/auth.js";
+import { ADMIN_ID, createService, type Service } from "./harness.js";
+import {
+  accessTeamDomain,
+  aiReferrals,
+  allowedEmails,
+  checkAccess,
+  cloudflareVisits,
+  liveExclusions,
+  resetAccessKeyCache,
+  siteFunnel,
+  stripeMrr,
+  subscriptionMonthlyCents,
+  subscriptionsMrr,
+  verifyAccessToken,
+  type MrrData,
+} from "../src/live-dashboard.js";
+
+/**
+ * ENG-720: the live business dashboard at GET /live. Pure tests for every source (Stripe
+ * subscription MRR, Cloudflare visits, site funnel/AI referrals, Access token checks) and
+ * end-to-end runs through the Worker with the sources stubbed.
+ */
+
+const DAY = 86_400_000;
+const NOW = Date.UTC(2026, 11, 17, 12); // 2026-12-17 12:00 UTC = 20:00 SGT
+const PERIOD_END_S = Math.floor((NOW + 19 * DAY) / 1000); // in the future
+const JWT_TEAM = "live-test.cloudflareaccess.com";
+const JWT_AUD = "aud-live-test";
+const VIEWER_EMAIL = "viewer@example.com";
+const EXCLUDED_ACCOUNT_ID = "acct_9ix"; // synthetic test account 12345
+const EXCLUDED_ACCOUNT = 12345;
+const EXCLUDED_LOGIN = "removed-test-user";
+
+type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
+const signal = () => new AbortController().signal;
+
+// ─── Stripe: the subscription filter ────────────────────────────────────────
+
+function sub(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "sub_1",
+    status: "active",
+    cancel_at_period_end: false,
+    cancel_at: null,
+    current_period_end: PERIOD_END_S,
+    items: {
+      data: [
+        {
+          price: { type: "recurring", currency: "usd", unit_amount: 2000, recurring: { interval: "month", interval_count: 1, usage_type: "licensed" } },
+          quantity: 1,
+        },
+      ],
+    },
+    ...over,
+  };
+}
+
+function withPrice(price: Record<string, unknown>, quantity = 1, over: Record<string, unknown> = {}): Record<string, unknown> {
+  return sub({ items: { data: [{ price, quantity }] }, ...over });
+}
+
+describe("live dashboard: the subscription MRR filter", () => {
+  it("counts active renewing subscriptions at list price and leaves out ending ones", () => {
+    assert.deepEqual(subscriptionMonthlyCents(sub(), NOW), { active: true, renewing: true, cents: 2000 });
+    assert.deepEqual(subscriptionMonthlyCents(sub({ cancel_at_period_end: true }), NOW), { active: true, renewing: false, cents: 0 });
+    // This Stripe API keeps cancel_at_period_end false and dates a scheduled cancel in cancel_at.
+    assert.deepEqual(subscriptionMonthlyCents(sub({ cancel_at: PERIOD_END_S }), NOW), { active: true, renewing: false, cents: 0 });
+    // A cancel date further out still counts: it renews before then.
+    assert.deepEqual(subscriptionMonthlyCents(sub({ cancel_at: PERIOD_END_S + 31 * 86_400 }), NOW), { active: true, renewing: true, cents: 2000 });
+    // A trial that has not ended yet is not paying.
+    assert.deepEqual(subscriptionMonthlyCents(sub({ trial_end: Math.floor((NOW + 2 * DAY) / 1000) }), NOW), { active: true, renewing: false, cents: 0 });
+    // Only active subscriptions count.
+    assert.deepEqual(subscriptionMonthlyCents(sub({ status: "past_due" }), NOW), { active: false, renewing: false, cents: 0 });
+    assert.deepEqual(subscriptionMonthlyCents(sub({ status: "trialing" }), NOW), { active: false, renewing: false, cents: 0 });
+  });
+
+  it("normalises yearly prices, skips metered and non-USD items, sums items", () => {
+    const yearly = withPrice({ type: "recurring", currency: "usd", unit_amount: 12000, recurring: { interval: "year", interval_count: 1 } });
+    assert.equal(subscriptionMonthlyCents(yearly, NOW).cents, 1000);
+    const metered = withPrice({ type: "recurring", currency: "usd", unit_amount: 5000, recurring: { interval: "month", interval_count: 1, usage_type: "metered" } });
+    assert.deepEqual(subscriptionMonthlyCents(metered, NOW), { active: true, renewing: true, cents: 0 });
+    const eur = withPrice({ type: "recurring", currency: "eur", unit_amount: 2000, recurring: { interval: "month", interval_count: 1 } });
+    assert.equal(subscriptionMonthlyCents(eur, NOW).cents, 0);
+    const twoItems = sub({
+      items: {
+        data: [
+          { price: { type: "recurring", currency: "usd", unit_amount: 700, recurring: { interval: "month", interval_count: 1 } }, quantity: 1 },
+          { price: { type: "recurring", currency: "usd", unit_amount: 1300, recurring: { interval: "month", interval_count: 1 } }, quantity: 1 },
+        ],
+      },
+    });
+    assert.equal(subscriptionMonthlyCents(twoItems, NOW).cents, 2000);
+  });
+
+  it("paginates the subscription list and totals only renewing subscriptions", async () => {
+    const urls: string[] = [];
+    const fetcher: Fetch = async (url, init) => {
+      urls.push(String(url));
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer rk_test");
+      if (!String(url).includes("starting_after=sub_2")) {
+        return Response.json({
+          data: [sub({ id: "sub_1" }), withPrice({ type: "recurring", currency: "usd", unit_amount: 6000, recurring: { interval: "month", interval_count: 1 } }, 1, { id: "sub_2" })],
+          has_more: true,
+        });
+      }
+      return Response.json({ data: [sub({ id: "sub_3", cancel_at_period_end: true })], has_more: false });
+    };
+    const out = await subscriptionsMrr({ key: "rk_test", fetch: fetcher, now: NOW, signal: signal() });
+    assert.deepEqual(out, { mrrCents: 8000, activeSubscriptions: 3, renewingSubscriptions: 2, endingSubscriptions: 1 });
+    assert.equal(urls.length, 2);
+    assert.match(urls[0]!, /^https:\/\/api\.stripe\.com\/v1\/subscriptions\?status=active&limit=100&expand/);
+    assert.match(urls[1]!, /starting_after=sub_2/);
+  });
+});
+
+// ─── Stripe: MRR from the subscription filter ───────────────────────────────
+
+describe("live dashboard: Stripe MRR", () => {
+  it("reads GET /v1/subscriptions?status=active on every load and applies the ENG-484 rule", async () => {
+    const calls: string[] = [];
+    const fetcher: Fetch = async (url) => {
+      calls.push(String(url));
+      if (String(url).includes("/v2/data/analytics/metric_query")) throw new Error("the Metrics API must not be called");
+      if (String(url).includes("/v1/subscriptions")) {
+        return Response.json({
+          data: [
+            sub({ id: "sub_renewing" }),
+            sub({ id: "sub_far_cancel", cancel_at: PERIOD_END_S + 31 * 86_400 }),
+            sub({ id: "sub_period_end", cancel_at: PERIOD_END_S }),
+            sub({ id: "sub_flag", cancel_at_period_end: true }),
+          ],
+          has_more: false,
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const data: MrrData = await stripeMrr({ now: NOW, key: "rk_test", fetch: fetcher, signal: signal() });
+    assert.deepEqual(data, { mrrCents: 4000, activeSubscriptions: 4, renewingSubscriptions: 2, endingSubscriptions: 2 });
+    assert.equal(calls.length, 1);
+    assert.match(calls[0]!, /^https:\/\/api\.stripe\.com\/v1\/subscriptions\?status=active&limit=100&expand/);
+  });
+
+  it("surfaces a Stripe failure as an error and does not hide it", async () => {
+    const fetcher: Fetch = async () => Response.json({ error: { message: "Stripe is down" } }, { status: 500 });
+    await assert.rejects(stripeMrr({ now: NOW, key: "rk_test", fetch: fetcher, signal: signal() }), /Stripe subscriptions HTTP 500: Stripe is down/);
+  });
+
+  it("fails loudly if pagination runs past its cap or has_more has no cursor", async () => {
+    const endless: Fetch = async () => Response.json({ data: [sub()], has_more: true });
+    await assert.rejects(stripeMrr({ now: NOW, key: "rk_test", fetch: endless, signal: signal() }), /more than 100 pages/);
+    const noCursor: Fetch = async () => Response.json({ data: [], has_more: true });
+    await assert.rejects(stripeMrr({ now: NOW, key: "rk_test", fetch: noCursor, signal: signal() }), /has_more is true without a cursor/);
+  });
+
+  it("needs the read key", async () => {
+    const fetcher: Fetch = async () => {
+      throw new Error("no fetch expected");
+    };
+    await assert.rejects(stripeMrr({ now: NOW, key: undefined, fetch: fetcher, signal: signal() }), /STRIPE_READ_KEY is not set/);
+  });
+});
+
+// ─── Cloudflare GraphQL visits ──────────────────────────────────────────────
+
+describe("live dashboard: site visits (Cloudflare GraphQL)", () => {
+  it("sums real-browser HTML page loads per window, bots left out", async () => {
+    let seen: { query: string; variables: Record<string, string> } | undefined;
+    const fetcher: Fetch = async (url, init) => {
+      assert.equal(String(url), "https://api.cloudflare.com/client/v4/graphql");
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer cf-token");
+      seen = JSON.parse(String(init?.body)) as { query: string; variables: Record<string, string> };
+      return Response.json({
+        data: {
+          viewer: {
+            zones: [
+              {
+                today: [{ count: 10, dimensions: { userAgentBrowser: "Chrome" } }, { count: 5, dimensions: { userAgentBrowser: "HeadlessBot" } }],
+                week: [{ count: 100, dimensions: { userAgentBrowser: "Safari" } }],
+                month: [{ count: 400, dimensions: { userAgentBrowser: "Firefox" } }, { count: 2, dimensions: {} }],
+              },
+            ],
+          },
+        },
+      });
+    };
+    const counts = await cloudflareVisits({ zoneId: "zone123", token: "cf-token", now: NOW, fetch: fetcher, signal: signal() });
+    assert.deepEqual(counts, { today: 10, last7d: 100, last28d: 402 });
+    assert.equal(seen?.variables.z, "zone123");
+    assert.equal(seen?.variables.t0, "2026-12-17T00:00:00Z");
+    assert.equal(seen?.variables.w0, new Date(NOW - 7 * DAY).toISOString().replace(/\.\d{3}Z$/, "Z"));
+    assert.equal(seen?.variables.m0, new Date(NOW - 28 * DAY).toISOString().replace(/\.\d{3}Z$/, "Z"));
+    assert.match(seen?.query ?? "", /edgeResponseContentTypeName: "html"/);
+    assert.match(seen?.query ?? "", /requestSource: "eyeball"/);
+  });
+
+  it("surfaces GraphQL errors and missing settings as errors", async () => {
+    const errors: Fetch = async () => Response.json({ errors: [{ message: "invalid zone" }] });
+    await assert.rejects(cloudflareVisits({ zoneId: "zone123", token: "cf-token", now: NOW, fetch: errors, signal: signal() }), /Cloudflare GraphQL: invalid zone/);
+    await assert.rejects(cloudflareVisits({ zoneId: "zone123", token: undefined, now: NOW, fetch: errors, signal: signal() }), /CF_ANALYTICS_TOKEN is not set/);
+    await assert.rejects(cloudflareVisits({ zoneId: undefined, token: "cf-token", now: NOW, fetch: errors, signal: signal() }), /CF_ANALYTICS_ZONE_ID is not set/);
+  });
+});
+
+// ─── directionallylocal.com: site funnel and AI referrals ───────────────────
+
+describe("live dashboard: site funnel and AI referrals", () => {
+  const siteFetch: Fetch = async (url, init) => {
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer stats-token");
+    if (String(url) === "https://directionallylocal.com/api/funnel?days=28") {
+      return Response.json({
+        from: "2026-11-20",
+        to: "2026-12-17",
+        days: 28,
+        byEvent: { page_view: 15, cta_click: 4, section_view: 0 },
+        byName: {},
+        pageViewsByPath: { "/": 10 },
+        pageViewsByRef: { direct: 9, "google.com": 6, "x.com": 3 },
+        rows: [],
+      });
+    }
+    if (String(url) === "https://directionallylocal.com/api/ai-referrals?days=28") {
+      return Response.json({ from: "2026-11-20", to: "2026-12-17", days: 28, total: 22, byAssistant: { chatgpt: 20, claude: 2 }, byDay: {}, byPath: {}, rows: [] });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+
+  it("trims the site funnel to page views, referring sources and events", async () => {
+    const data = await siteFunnel({ base: "https://directionallylocal.com", token: "stats-token", fetch: siteFetch, signal: signal() });
+    assert.equal(data.pageViews, 15);
+    assert.deepEqual(data.byRef, [
+      { source: "direct", views: 9 },
+      { source: "google.com", views: 6 },
+      { source: "x.com", views: 3 },
+    ]);
+    assert.deepEqual(data.events, [
+      { event: "page_view", count: 15 },
+      { event: "cta_click", count: 4 },
+    ]);
+  });
+
+  it("reads AI-assistant referrals by assistant", async () => {
+    const data = await aiReferrals({ base: "https://directionallylocal.com", token: "stats-token", fetch: siteFetch, signal: signal() });
+    assert.equal(data.total, 22);
+    assert.deepEqual(data.byAssistant, [
+      { assistant: "chatgpt", visits: 20 },
+      { assistant: "claude", visits: 2 },
+    ]);
+  });
+
+  it("turns a refused token or missing secret into an error", async () => {
+    const notFound: Fetch = async () => new Response("Not found", { status: 404 });
+    await assert.rejects(siteFunnel({ base: "https://directionallylocal.com", token: "bad", fetch: notFound, signal: signal() }), /site funnel HTTP 404/);
+    await assert.rejects(aiReferrals({ base: "https://directionallylocal.com", token: undefined, fetch: notFound, signal: signal() }), /SITE_STATS_TOKEN is not set/);
+  });
+});
+
+// ─── Access token checks ────────────────────────────────────────────────────
+
+let signingKey: CryptoKey;
+let publicJwk: Record<string, unknown>;
+
+before(async () => {
+  const pair = (await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  signingKey = pair.privateKey;
+  const exported = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
+  publicJwk = { kty: "RSA", n: exported.n, e: exported.e, alg: "RS256", kid: "kid-1", use: "sig" };
+});
+
+async function signAccessToken(claims: Record<string, unknown>, header: Record<string, unknown> = { alg: "RS256", kid: "kid-1", typ: "JWT" }): Promise<string> {
+  const head = base64urlEncode(new TextEncoder().encode(JSON.stringify(header)));
+  const payload = base64urlEncode(new TextEncoder().encode(JSON.stringify(claims)));
+  const signature = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", signingKey, new TextEncoder().encode(`${head}.${payload}`));
+  return `${head}.${payload}.${base64urlEncode(new Uint8Array(signature))}`;
+}
+
+function accessClaims(over: Record<string, unknown> = {}): Record<string, unknown> {
+  const nowSec = Math.floor(NOW / 1000);
+  return { iss: `https://${JWT_TEAM}`, aud: [JWT_AUD], exp: nowSec + 3600, iat: nowSec, email: VIEWER_EMAIL, type: "app", ...over };
+}
+
+const jwksFetch: Fetch = async (url) => {
+  assert.equal(String(url), `https://${JWT_TEAM}/cdn-cgi/access/certs`);
+  return Response.json({ keys: [publicJwk] });
+};
+
+describe("live dashboard: Cloudflare Access", () => {
+  it("parses the allowlist and the team domain", () => {
+    assert.deepEqual(allowedEmails(" Viewer@Example.com , other@example.com "), ["viewer@example.com", "other@example.com"]);
+    assert.deepEqual(allowedEmails(undefined), []);
+    assert.equal(accessTeamDomain("https://Live-Test.cloudflareaccess.com/"), "live-test.cloudflareaccess.com");
+    assert.equal(accessTeamDomain(""), undefined);
+    assert.equal(accessTeamDomain("not a domain"), undefined);
+  });
+
+  it("accepts a valid Access token and rejects bad ones", async () => {
+    resetAccessKeyCache();
+    const good = await signAccessToken(accessClaims());
+    const claims = await verifyAccessToken(good, { teamDomain: JWT_TEAM, audience: JWT_AUD, nowMs: NOW }, jwksFetch);
+    assert.equal(claims?.email, VIEWER_EMAIL);
+    // Expired.
+    assert.equal(await verifyAccessToken(await signAccessToken(accessClaims({ exp: Math.floor(NOW / 1000) - 3600 })), { teamDomain: JWT_TEAM, audience: JWT_AUD, nowMs: NOW }, jwksFetch), undefined);
+    // Wrong audience.
+    assert.equal(await verifyAccessToken(await signAccessToken(accessClaims({ aud: ["another-app"] })), { teamDomain: JWT_TEAM, audience: JWT_AUD, nowMs: NOW }, jwksFetch), undefined);
+    // Wrong issuer.
+    assert.equal(await verifyAccessToken(await signAccessToken(accessClaims({ iss: "https://evil.cloudflareaccess.com" })), { teamDomain: JWT_TEAM, audience: JWT_AUD, nowMs: NOW }, jwksFetch), undefined);
+    // Not an app token.
+    assert.equal(await verifyAccessToken(await signAccessToken(accessClaims({ type: "warp" })), { teamDomain: JWT_TEAM, audience: JWT_AUD, nowMs: NOW }, jwksFetch), undefined);
+    // Tampered payload (signature no longer matches).
+    const [head, , signature] = good.split(".");
+    const tampered = `${head}.${base64urlEncode(new TextEncoder().encode(JSON.stringify(accessClaims({ email: "other@example.com" }))))}.${signature}`;
+    assert.equal(await verifyAccessToken(tampered, { teamDomain: JWT_TEAM, audience: JWT_AUD, nowMs: NOW }, jwksFetch), undefined);
+    // An unknown key id.
+    assert.equal(await verifyAccessToken(await signAccessToken(accessClaims(), { alg: "RS256", kid: "kid-other" }), { teamDomain: JWT_TEAM, audience: JWT_AUD, nowMs: NOW }, jwksFetch), undefined);
+  });
+
+  it("checkAccess allows the allowed email only, and refuses without configuration", async () => {
+    resetAccessKeyCache();
+    const token = await signAccessToken(accessClaims());
+    const env = (over: Record<string, string | undefined> = {}) =>
+      ({ LIVE_DASHBOARD_EMAILS: VIEWER_EMAIL, CF_ACCESS_TEAM_DOMAIN: JWT_TEAM, CF_ACCESS_AUD: JWT_AUD, ...over }) as never;
+    const req = (headers: Record<string, string>) => new Request("https://free.test/live", { headers });
+
+    assert.deepEqual(await checkAccess({ request: req({ "cf-access-jwt-assertion": token, "cf-access-authenticated-user-email": VIEWER_EMAIL }), env: env(), fetch: jwksFetch, nowMs: NOW }), { ok: true, email: VIEWER_EMAIL });
+
+    const noToken = (await checkAccess({ request: req({}), env: env(), fetch: jwksFetch, nowMs: NOW })) as { ok: boolean; status: number };
+    assert.equal(noToken.status, 403);
+
+    const otherEmail = await signAccessToken(accessClaims({ email: "someone@example.com" }));
+    const notAllowed = (await checkAccess({ request: req({ "cf-access-jwt-assertion": otherEmail }), env: env(), fetch: jwksFetch, nowMs: NOW })) as { ok: boolean; status: number };
+    assert.equal(notAllowed.status, 403);
+
+    const mismatch = (await checkAccess({ request: req({ "cf-access-jwt-assertion": token, "cf-access-authenticated-user-email": "someone@example.com" }), env: env(), fetch: jwksFetch, nowMs: NOW })) as { ok: boolean; status: number };
+    assert.equal(mismatch.status, 403);
+
+    const unconfigured = (await checkAccess({ request: req({ "cf-access-jwt-assertion": token }), env: env({ CF_ACCESS_TEAM_DOMAIN: "" }), fetch: jwksFetch, nowMs: NOW })) as { ok: boolean; status: number };
+    assert.equal(unconfigured.status, 503);
+
+    // Without CF_ACCESS_AUD a token for another Access app on the team must not pass.
+    const noAud = (await checkAccess({ request: req({ "cf-access-jwt-assertion": token }), env: env({ CF_ACCESS_AUD: "" }), fetch: jwksFetch, nowMs: NOW })) as { ok: boolean; status: number };
+    assert.equal(noAud.status, 503);
+
+    const emptyAllowlist = (await checkAccess({ request: req({ "cf-access-jwt-assertion": token }), env: env({ LIVE_DASHBOARD_EMAILS: "" }), fetch: jwksFetch, nowMs: NOW })) as { ok: boolean; status: number };
+    assert.equal(emptyAllowlist.status, 403);
+  });
+});
+
+// ─── End to end through the Worker ──────────────────────────────────────────
+
+function dbOf(service: Service): DatabaseSync {
+  service.directory();
+  return (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
+}
+
+function funnelEvent(db: DatabaseSync, id: string, at: number, event: string, account: number | null = null): void {
+  db.prepare("INSERT INTO funnel_events (id, at, event, account, props) VALUES (?, ?, ?, ?, NULL)").run(id, at, event, account);
+}
+
+function person(db: DatabaseSync, id: number, login: string, at: number, firstTouch: string | null = null): void {
+  db.prepare(
+    "INSERT INTO people (github_id, login, status, admitted_at, admitted_via, first_touch, last_touch, last_touch_at) VALUES (?, ?, 'active', ?, 'web', ?, ?, ?)",
+  ).run(id, login, at, firstTouch, firstTouch, firstTouch === null ? null : at);
+}
+
+const touch = (campaign: string) => JSON.stringify({ source: "x", medium: "social", campaign, content: "", ref: "", path: "", at: NOW - DAY });
+
+async function liveWorld(overrides: Record<string, string> = {}): Promise<{ service: Service; db: DatabaseSync; token: string }> {
+  resetAccessKeyCache();
+  const service = await createService({
+    LIVE_DASHBOARD_EMAILS: VIEWER_EMAIL,
+    CF_ACCESS_TEAM_DOMAIN: JWT_TEAM,
+    CF_ACCESS_AUD: JWT_AUD,
+    STRIPE_READ_KEY: "rk_test_live",
+    CF_ANALYTICS_TOKEN: "cf-analytics-test",
+    CF_ANALYTICS_ZONE_ID: "zone-test",
+    SITE_STATS_TOKEN: "site-stats-test",
+    SITE_BASE_URL: "https://directionallylocal.com",
+    LIVE_DASHBOARD_EXCLUDE: `${EXCLUDED_ACCOUNT_ID},${EXCLUDED_LOGIN}`,
+    ...overrides,
+  });
+  service.clock.now = NOW;
+  const db = dbOf(service);
+  const token = await signAccessToken(accessClaims());
+  return { service, db, token };
+}
+
+/** Stubs for every outbound source: Stripe, Cloudflare Access certs, Cloudflare GraphQL, the site API. */
+function stubSources(service: Service, options: { stripe?: "ok" | "down" } = {}): { stripeCalls: Array<{ path: string; method: string; body: string }> } {
+  const stripeCalls: Array<{ path: string; method: string; body: string }> = [];
+  const mode = options.stripe ?? "ok";
+  service.setStripe((path, _form, method, rawBody) => {
+    stripeCalls.push({ path, method, body: rawBody });
+    // The Metrics API answers with a different number (and keeps scheduled cancellations in
+    // MRR); the page must still use our subscription rule and never call this endpoint.
+    if (path === "/v2/data/analytics/metric_query" && method === "POST") {
+      return Response.json({ data: [{ timestamp: "2026-12-17T00:00:00Z", dimensions: {}, results: [{ name: "revenue.mrr", currency: "usd", value: 56900 }] }] });
+    }
+    if (path === "/v1/subscriptions" && method === "GET") {
+      if (mode === "down") return Response.json({ error: { message: "down" } }, { status: 500 });
+      return Response.json({
+        data: [
+          sub({ id: "sub_renewing" }),
+          withPrice(
+            { type: "recurring", currency: "usd", unit_amount: 6000, recurring: { interval: "month", interval_count: 1, usage_type: "licensed" } },
+            1,
+            { id: "sub_far_cancel", cancel_at: PERIOD_END_S + 31 * 86_400 },
+          ),
+          sub({ id: "sub_ending", cancel_at: PERIOD_END_S }),
+        ],
+        has_more: false,
+      });
+    }
+    throw new Error(`unexpected Stripe call ${method} ${path}`);
+  });
+  service.setExternalFetch((url) => {
+    if (url === `https://${JWT_TEAM}/cdn-cgi/access/certs`) return Response.json({ keys: [publicJwk] });
+    if (url === "https://api.cloudflare.com/client/v4/graphql") {
+      return Response.json({
+        data: {
+          viewer: {
+            zones: [
+              {
+                today: [{ count: 10, dimensions: { userAgentBrowser: "Chrome" } }],
+                week: [{ count: 100, dimensions: { userAgentBrowser: "Chrome" } }],
+                month: [{ count: 400, dimensions: { userAgentBrowser: "Chrome" } }],
+              },
+            ],
+          },
+        },
+      });
+    }
+    if (url === "https://directionallylocal.com/api/funnel?days=28") {
+      return Response.json({ from: "2026-11-20", to: "2026-12-17", days: 28, byEvent: { page_view: 15, cta_click: 4 }, byName: {}, pageViewsByPath: {}, pageViewsByRef: { direct: 9, "google.com": 6 }, rows: [] });
+    }
+    if (url === "https://directionallylocal.com/api/ai-referrals?days=28") {
+      return Response.json({ from: "2026-11-20", to: "2026-12-17", days: 28, total: 22, byAssistant: { chatgpt: 20, claude: 2 }, byDay: {}, byPath: {}, rows: [] });
+    }
+    throw new Error(`unexpected external fetch ${url}`);
+  });
+  return { stripeCalls };
+}
+
+function seed(service: Service, db: DatabaseSync): void {
+  // Funnel today: two install reports (one anonymous), sign-ups: one normal account, one admin
+  // account, one internal_accounts account, one explicitly excluded account, one excluded login
+  // and one blocked account; first request and paid by the normal account.
+  db.prepare("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (4242, 'test-internal', ?, 1)").run(NOW - 10 * DAY);
+  funnelEvent(db, "install-1", NOW - 3_600_000, "install_finished");
+  funnelEvent(db, "install-2", NOW - 1_800_000, "install_finished");
+  funnelEvent(db, "signup-555", NOW - 1_000_000, "account_created", 555);
+  funnelEvent(db, "signup-admin", NOW - 1_000_000, "account_created", ADMIN_ID);
+  funnelEvent(db, "signup-internal", NOW - 1_000_000, "account_created", 4242);
+  funnelEvent(db, "signup-excluded", NOW - 1_000_000, "account_created", EXCLUDED_ACCOUNT);
+  funnelEvent(db, "first-555", NOW - 900_000, "first_request", 555);
+  funnelEvent(db, "paid-555", NOW - 800_000, "paid", 555);
+  // Referrals: two ok sign-ups on "alpha" (one paid), one on "beta", one blocked.
+  person(db, 601, "alice", NOW - DAY, touch("partner-a"));
+  person(db, 602, "bob", NOW - DAY);
+  person(db, 603, "carol", NOW - DAY, touch("partner-b"));
+  person(db, 604, "blocked-user", NOW - DAY);
+  db.prepare("INSERT INTO referrals (referred_id, referrer_id, code, at, outcome) VALUES (601, 999, 'alpha', ?, 'ok')").run(NOW - DAY);
+  db.prepare("INSERT INTO referrals (referred_id, referrer_id, code, at, outcome) VALUES (602, 999, 'alpha', ?, 'ok')").run(NOW - DAY);
+  db.prepare("INSERT INTO referrals (referred_id, referrer_id, code, at, outcome) VALUES (603, 999, 'beta', ?, 'ok')").run(NOW - DAY);
+  db.prepare("INSERT INTO referrals (referred_id, referrer_id, code, at, outcome) VALUES (604, 999, 'beta', ?, 'self')").run(NOW - DAY);
+  db.prepare("INSERT INTO payments (id, github_id, kind, amount_cents, at) VALUES ('pay-601', 601, 'pro', 2000, ?)").run(NOW - DAY);
+  // Attribution: 601 arrived on partner-a and paid today.
+  db.prepare("INSERT INTO paid_checkouts (session_id, plan, paid_at, claimed_by, trial) VALUES ('cs_test_a', 'plus', ?, 601, 0)").run(NOW - 3_600_000);
+  // A person with the excluded login and a blocked person are left out of every count.
+  db.prepare("INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (777, ?, 'active', ?, 'web')").run(EXCLUDED_LOGIN, NOW - 1_000_000);
+  funnelEvent(db, "signup-excluded-login", NOW - 1_000_000, "account_created", 777);
+  db.prepare("INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (778, 'blocked-signup', 'blocked', ?, 'web')").run(NOW - 1_000_000);
+  funnelEvent(db, "signup-blocked", NOW - 1_000_000, "account_created", 778);
+}
+
+describe("live dashboard: GET /live through the Worker", () => {
+  it("renders every tile with its own fetched-at time, MRR by the subscription rule, and internal accounts left out", async () => {
+    const { service, db, token } = await liveWorld();
+    seed(service, db);
+    const { stripeCalls } = stubSources(service);
+    const response = await service.request("GET", "/live", { headers: { "cf-access-jwt-assertion": token, "cf-access-authenticated-user-email": VIEWER_EMAIL } });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", /text\/html/);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.match(response.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+    const body = await response.text();
+
+    // MRR tile: the subscription rule ($20 renewing + $60 with a far cancel date), not the
+    // Metrics API's number, even though the stub would answer 56900.
+    assert.match(body, /Stripe · active subscriptions/);
+    assert.match(body, /<b class="big">\$80\.00<\/b>/);
+    assert.match(body, /2 renewing of 3 active/);
+    assert.match(body, /active 3 · renewing 2 · ending at next period boundary 1/);
+    assert.doesNotMatch(body, /\$569\.00/);
+    assert.ok(stripeCalls.some((call) => call.path === "/v1/subscriptions"));
+    assert.ok(stripeCalls.every((call) => call.path === "/v1/subscriptions"));
+
+    // Funnel tile: visits (Cloudflare), then installs → sign-ups → first request → paid, with conversion.
+    // Sign-ups is 1: the admin, internal_accounts, excluded, excluded-login and blocked accounts drop out.
+    assert.match(body, /<td class="l">Site visits<\/td><td><b>10<\/b><\/td>/);
+    assert.match(body, /<td class="l">Installs<\/td><td><b>2<\/b><span class="conv">20\.0% of site visits<\/span><\/td>/);
+    assert.match(body, /<td class="l">Sign-ups<\/td><td><b>1<\/b><span class="conv">50\.0% of installs<\/span><\/td>/);
+    assert.match(body, /<td class="l">First request<\/td><td><b>1<\/b><span class="conv">100\.0% of sign-ups<\/span><\/td>/);
+    assert.match(body, /<td class="l">Paid<\/td><td><b>1<\/b><span class="conv">100\.0% of first request<\/span><\/td>/);
+
+    // Referrals tile: alpha sign-ups 2 and paid 1; the blocked row is left out; beta has 1 sign-up.
+    assert.match(body, /<code>alpha<\/code><\/td><td>2<\/td><td>1<\/td>/);
+    assert.match(body, /<code>beta<\/code><\/td><td>1<\/td><td>0<\/td>/);
+
+    // Attribution tile: partner-a and partner-b from first-touch tags, paid subs at list price.
+    assert.match(body, /<code>partner-a<\/code><\/td><td>0<\/td><td>1<\/td><td>1<\/td><td>\$20\.00<\/td>/);
+    assert.match(body, /<code>partner-b<\/code><\/td><td>0<\/td><td>1<\/td><td>0<\/td><td>\$0\.00<\/td>/);
+    // 602 and 604 carry no campaign tag: two unknown sign-ups; the excluded login (777) is left out.
+    assert.match(body, /\(no campaign tag\)<\/span><\/td><td>–<\/td><td>2<\/td><td>0<\/td>/);
+
+    // Site funnel and AI referrals tiles.
+    assert.match(body, /<b class="big">15<\/b>/);
+    assert.match(body, /<td class="l">google\.com<\/td><td>6<\/td>/);
+    assert.match(body, /<td class="l">chatgpt<\/td><td>20<\/td>/);
+
+    // Each tile has a fetched-at line (12:00 UTC = 20:00:00 SGT), and the page shows the signed-in email.
+    assert.match(body, /fetched 2026-12-17 20:00:00 SGT/);
+    assert.match(body, /viewer@example\.com/);
+  });
+
+  it("keeps a failing source to its own tile", async () => {
+    const { service, db, token } = await liveWorld();
+    seed(service, db);
+    stubSources(service, { stripe: "down" });
+    const response = await service.request("GET", "/live", { headers: { "cf-access-jwt-assertion": token } });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /Source error: Error: Stripe subscriptions HTTP 500: down/);
+    assert.match(body, /<td class="l">Site visits<\/td><td><b>10<\/b>/);
+    assert.match(body, /<code>alpha<\/code><\/td><td>2<\/td><td>1<\/td>/);
+  });
+
+  it("serves no numbers without a valid Access token or configuration", async () => {
+    const { service, db } = await liveWorld();
+    seed(service, db);
+    stubSources(service);
+    const noToken = await service.request("GET", "/live", {});
+    assert.equal(noToken.status, 403);
+    const noTokenBody = await noToken.text();
+    assert.match(noTokenBody, /Sign in through Cloudflare Access/);
+    assert.doesNotMatch(noTokenBody, /\$80\.00|\$20\.00/);
+
+    const unconfigured = await liveWorld({ CF_ACCESS_TEAM_DOMAIN: "" });
+    stubSources(unconfigured.service);
+    const token = await signAccessToken(accessClaims());
+    const response = await unconfigured.service.request("GET", "/live", { headers: { "cf-access-jwt-assertion": token } });
+    assert.equal(response.status, 503);
+    assert.match(await response.text(), /Access isn&#39;t configured/);
+
+    const noAud = await liveWorld({ CF_ACCESS_AUD: "" });
+    stubSources(noAud.service);
+    const audResponse = await noAud.service.request("GET", "/live", { headers: { "cf-access-jwt-assertion": token } });
+    assert.equal(audResponse.status, 503);
+    assert.match(await audResponse.text(), /Access isn&#39;t configured/);
+  });
+
+  it("parses the exclusion list from env: acct_ ids, numbers and logins", () => {
+    const out = liveExclusions({ adminGithubIds: new Set([1]) }, "acct_9ix, 42, ExcludedLogin, acct_notbase36-ish");
+    assert.deepEqual([...out.excludeAccounts].sort(), [1, 42, EXCLUDED_ACCOUNT].sort());
+    assert.deepEqual([...out.excludeLogins].sort(), ["acct_notbase36-ish", "excludedlogin"].sort());
+    // No secret and no admin ids: no extra exclusions.
+    const empty = liveExclusions({ adminGithubIds: new Set([5]) }, undefined);
+    assert.deepEqual(empty, { excludeAccounts: [5], excludeLogins: [] });
+  });
+});

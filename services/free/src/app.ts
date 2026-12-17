@@ -37,6 +37,7 @@ import { postSlackText, queueSlackFeedback } from "./slack-feedback.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
+import { liveDashboard } from "./live-dashboard.js";
 import { dashboardCsv, deniedPage, earlyAccessCsv, healthCsv, isCsvTable, isHealthCsvTable, noGithubCsv, signedInPage, signInPage, toolsPage, type SpendView, type ToolsState } from "./dashboard-page.js";
 import { AGENT_PICK_MAX_BYTES, AGENT_PICK_PATH, parseAgentPick, requestAgent } from "./agent-picks.js";
 import { parseSelfTestReport, SELFTEST_MAX_BYTES, SELFTEST_PATH, SELFTEST_PER_HOUR } from "./selftest-report.js";
@@ -472,6 +473,24 @@ export interface Env {
   DL_EXPORT_TOKEN?: string;
   /** ENG-674: the bearer token for the machine email log routes (/email-log). A Worker secret; never logged. */
   EMAIL_LOG_TOKEN?: string;
+  /** ENG-720: the restricted Stripe read key for GET /live (Subscriptions read + Data -> Metrics -> Read). A secret; never logged. */
+  STRIPE_READ_KEY?: string;
+  /** ENG-720: a Cloudflare API token with Zone -> Analytics -> Read for the visit count on GET /live. A secret; never logged. */
+  CF_ANALYTICS_TOKEN?: string;
+  /** ENG-720: the dl.new zone the visit count reads. */
+  CF_ANALYTICS_ZONE_ID?: string;
+  /** ENG-720: directionallylocal.com's STATS_TOKEN for /api/funnel and /api/ai-referrals on GET /live. A secret; never logged. */
+  SITE_STATS_TOKEN?: string;
+  /** ENG-720: the site's origin for those two reads (default https://directionallylocal.com). */
+  SITE_BASE_URL?: string;
+  /** ENG-720: the emails allowed to see GET /live (comma-separated), a Worker secret. */
+  LIVE_DASHBOARD_EMAILS?: string;
+  /** ENG-720: the Cloudflare Access team domain (e.g. team.cloudflareaccess.com); without it GET /live answers 503. */
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  /** ENG-720: the Cloudflare Access application's AUD tag; without it GET /live answers 503. */
+  CF_ACCESS_AUD?: string;
+  /** ENG-720: extra accounts GET /live leaves out (acct_ ids, numeric ids or logins, comma-separated), a Worker secret, on top of internal_accounts, admins and blocked. */
+  LIVE_DASHBOARD_EXCLUDE?: string;
 }
 
 export interface HandlerOptions {
@@ -718,6 +737,7 @@ async function route(c: Ctx): Promise<Response> {
   const path = c.url.pathname.replace(/\/+$/, "") || "/";
   const method = c.request.method;
   if (path === "/health") return json({ ok: true, service: "free", version: VERSION });
+  if (path === "/live") return liveDashboard(c, directory);
   if (path === EXPORT_PATH) return exportDurableObjects(c);
 
   if (method === "POST" && path === "/v1/device/code") return deviceCode(c);

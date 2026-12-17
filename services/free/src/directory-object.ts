@@ -13,7 +13,8 @@ import { newInviteCode, normalizeInviteCode } from "./codes.js";
 import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, lookupEventCode, newEventCode, signedUpWithEventCode, useEventCode, type EventCodeInput, type EventCodeRow } from "./event-codes.js";
 import type { DownloadCount, InstallCount } from "./telemetry.js";
 import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type Touch, type WebFunnelRow, type WebStep } from "./web-signup.js";
-import { campaignReadout as readCampaigns, type CampaignReadout } from "./campaign-readout.js";
+import { campaignReadout as readCampaigns, type CampaignReadout, type ReadoutInput } from "./campaign-readout.js";
+import { liveFunnelStats, liveReferralStats, type LiveExclusions, type LiveFunnelStats, type LiveReferrals } from "./live-stats.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
@@ -5163,6 +5164,16 @@ export class DirectoryObject extends DurableObject {
     return readFunnelReport(this.ctx.storage.sql, { since, until });
   }
 
+  /** ENG-720: the live business dashboard's funnel counts for today, 7 and 28 days (live-stats.ts). */
+  async liveFunnel(input: { now: number } & LiveExclusions): Promise<LiveFunnelStats> {
+    return liveFunnelStats(this.ctx.storage.sql, input);
+  }
+
+  /** ENG-720: the live business dashboard's referral counts for the last 28 days (live-stats.ts). */
+  async liveReferrals(input: { now: number } & LiveExclusions): Promise<LiveReferrals> {
+    return liveReferralStats(this.ctx.storage.sql, input);
+  }
+
   /** GET /admin/funnel/refused: the free_refused rows in the window, by GitHub id and gate (ENG-561). */
   async refusalRows(window: { since: number; until: number; account?: number }, limit?: number): Promise<FunnelRefusalRow[]> {
     return readRefusalRows(this.ctx.storage.sql, window, limit);
@@ -6937,7 +6948,7 @@ export class DirectoryObject extends DurableObject {
    * ENG-609: the campaign readout over [from, to) for GET /admin/campaigns (campaign-readout.ts),
    * by first touch and last touch. Read-only; no identity leaves the aggregate.
    */
-  async campaignReadout(input: { from: number; to: number; adminIds: number[] }): Promise<CampaignReadout> {
+  async campaignReadout(input: ReadoutInput): Promise<CampaignReadout> {
     return readCampaigns(this.ctx.storage.sql, input);
   }
 
