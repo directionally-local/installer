@@ -12,7 +12,7 @@ import type { Limit } from "../../shared/src/rate-limit.js";
 import type { FunnelEventInput } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
 import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
-import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLimitMessage, toolName } from "./tool-keys.js";
+import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLabel, toolLimitMessage, toolName } from "./tool-keys.js";
 import type { AuthObject, Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
 import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, isPaidAccountNumber, parseApiKey, parseAutopilotKey } from "./accounts.js";
@@ -1229,7 +1229,7 @@ async function authenticate(
       apiError(401, "invalid_key", modelApi ? API_KEY_MISSING_MESSAGE : "This server key is invalid or was revoked. Create a new one from a signed-in machine.", {}, { "www-authenticate": 'Bearer error="invalid_token"' });
     const parsed = parseServerKey(bearer);
     if (!options.keys || !parsed) return options.keys ? invalidKey() : invalid();
-    const found = await account(c, parsed.githubId).verifyKey(parsed.id, parsed.secret, c.now(), toolName(c.request.headers));
+    const found = await account(c, parsed.githubId).verifyKey(parsed.id, parsed.secret, c.now(), toolLabel(c.request.headers));
     if (!found) return invalidKey();
     const { kind, paid: _paid, ...owner } = found;
     // A tool key (tool-keys.ts) works only where `toolKeys` allows it, while the setting is on,
@@ -1270,7 +1270,7 @@ async function authenticate(
     const parsed = parseApiKey(bearer);
     if (!options.keys || !parsed) return options.keys ? invalidKey() : invalid();
     if (!options.toolKeys) return apiError(403, "tool_key_not_allowed", TOOL_KEY_NOT_HERE_MESSAGE);
-    const found = await account(c, parsed.account).verifyKey(parsed.id, parsed.secret, c.now(), toolName(c.request.headers));
+    const found = await account(c, parsed.account).verifyKey(parsed.id, parsed.secret, c.now(), toolLabel(c.request.headers));
     if (!found || found.kind !== "tool") return invalidKey();
     const { kind: _kind, paid, ...owner } = found;
     // The tool keys switch is for free accounts; a paying one's keys always work.

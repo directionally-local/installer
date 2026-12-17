@@ -18,12 +18,16 @@
  * Which tool sent a request is read, first, from dl's own `x-dl-harness` header when it names a
  * known dl agent (dl pi and dl codex set it), and otherwise from its User-Agent (and the
  * `X-Title`/`HTTP-Referer` headers OpenRouter-style clients send). It is kept as the request's
- * client, `tool:<name>`, so usage and refusals show which tools people use. Names only: no
- * header is stored as it was.
+ * client, `tool:<name>`, so usage and refusals show which tools people use. An unknown client's
+ * tool is `tool:other/<token>` where <token> is a short normalized product token (lowercased
+ * letters, digits, ".", "_", "-", at most 24 characters), never the header as sent.
  */
 
 /** Known tools, in the order they are tested; the first match names the request. */
 const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
+  ["autopilot", /autopilot/i],
+  ["t3", /t3[ -]?code|^t3\//i],
+  ["zcode", /^zcode\b/i],
   ["cursor", /cursor/i],
   ["kilo", /kilo/i],
   ["roo", /roo[-_ ]?(code|cline)|roocode/i],
@@ -41,6 +45,10 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
   ["openhands", /openhands/i],
   ["windsurf", /windsurf|codeium/i],
   ["jetbrains", /jetbrains|intellij/i],
+  ["qwen", /qwen/i],
+  ["kimi", /kimi/i],
+  ["copilot", /copilot/i],
+  ["gemini", /gemini/i],
   ["litellm", /litellm/i],
   ["langchain", /langchain/i],
   ["openai-sdk", /^openai\//i],
@@ -77,9 +85,44 @@ export function toolName(headers: Headers): string {
   return "other";
 }
 
-/** The client recorded on a tool key's requests: `tool:<name>`. */
+/**
+ * A short normalized product token for an unknown client (never the header as sent): from `x-title`
+ * when it has one, else the first token of the `user-agent`, at most 24 chars of [a-z0-9._-].
+ */
+export function unknownToolToken(headers: Headers): string | undefined {
+  const title = headers.get("x-title")?.trim().toLowerCase();
+  if (title) {
+    const token = title
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^[-._]+|[-._]+$/g, "")
+      .slice(0, 24)
+      .replace(/[-._]+$/g, "");
+    if (token.length >= 2) return token;
+  }
+  const userAgent = headers.get("user-agent");
+  if (userAgent) {
+    const token = (userAgent.split(/[\s/;:()]/, 1)[0] ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "")
+      .slice(0, 24)
+      .replace(/[-._]+$/g, "");
+    if (token.length >= 2) return token;
+  }
+  return undefined;
+}
+
+/** The tool a request came from: a known name, or `other/<token>` for an unknown client. */
+export function toolLabel(headers: Headers): string {
+  const name = toolName(headers);
+  if (name !== "other") return name;
+  const token = unknownToolToken(headers);
+  return token === undefined ? "other" : `other/${token}`;
+}
+
+/** The client recorded on a tool key's requests: `tool:<label>`. */
 export function toolClient(headers: Headers): `tool:${string}` {
-  return `tool:${toolName(headers)}`;
+  return `tool:${toolLabel(headers)}`;
 }
 
 export const TOOL_KEYS_OFF_MESSAGE = "API keys for other tools are turned off on the free tier for now. Use your own provider key in that tool.";

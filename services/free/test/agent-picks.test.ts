@@ -62,7 +62,12 @@ describe("requestAgent", () => {
     assert.equal(agent({ "user-agent": "opencode/1.2" }), "opencode");
     assert.equal(agent({ "user-agent": "crush/0.9" }), "crush");
     assert.equal(agent({ "user-agent": "t3code/0.3" }), "t3");
+    assert.equal(agent({ "user-agent": "QwenCode/0.30.6" }), "qwen");
+    assert.equal(agent({ "user-agent": "kimi-code-cli/1.0" }), "kimi");
+    assert.equal(agent({ "user-agent": "GitHubCopilotChat/0.35.0" }), "copilot");
     assert.equal(agent({ "user-agent": "Cursor/1.9" }), "cursor");
+    assert.equal(agent({ "user-agent": "Go-http-client/1.1" }), "other");
+    assert.equal(agent({ "x-title": "My Cool Agent" }), "other");
     assert.equal(agent({ "user-agent": "OpenAI/Python 1.99.0" }), "other");
     assert.equal(agent({ "user-agent": "curl/8.0" }), "other");
     assert.equal(agent({}), "other");

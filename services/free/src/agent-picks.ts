@@ -56,19 +56,14 @@ const NOT_AN_AGENT = new Set(["litellm", "langchain", "openai-sdk", "anthropic-s
  * The coding agent a chat request counts under: a harness key's agent (claude-code, opencode,
  * pi); else dl's `x-dl-harness` hint; else Autopilot for a sign-in's access token or a server key
  * (dl's server mode runs Autopilot); else, for an API key, the agent its User-Agent and
- * OpenRouter-style headers name (autopilot, t3, claude-code, opencode, crush, cursor…), "other"
- * for a library or an unknown client.
+ * OpenRouter-style headers name (autopilot, t3, zcode, claude-code, opencode, crush, cursor, qwen,
+ * kimi, copilot, gemini…), "other" for a library or an unknown client (never `other/<token>`).
  */
 export function requestAgent(input: { harness?: string | undefined; tool: boolean; headers: Headers }): string {
   if (input.harness) return input.harness;
   const hint = harnessHint(input.headers);
   if (hint !== undefined) return hint;
   if (!input.tool) return "autopilot";
-  const seen = [input.headers.get("x-title"), input.headers.get("user-agent")].filter((value): value is string => Boolean(value)).map((value) => value.slice(0, 300));
-  if (seen.some((value) => /^autopilot\/\d/i.test(value))) return "autopilot";
-  if (seen.some((value) => /autopilot/i.test(value))) return "autopilot";
-  if (seen.some((value) => /t3[ -]?code|^t3\//i.test(value))) return "t3";
-  if (seen.some((value) => /^zcode\b/i.test(value))) return "zcode";
   const name = toolName(input.headers);
   // A `claude/x.y` User-Agent is the Claude Code family, not a separate agent.
   if (name === "claude") return "claude-code";
