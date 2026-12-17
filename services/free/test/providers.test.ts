@@ -357,14 +357,15 @@ describe("Kimi is a dl Pro perk (providerPlans.liquid \"pro\", the default)", ()
     await chat(service, token, KIMI);
     assert.deepEqual(refusals(service), [{ reason: "provider_limit:pro_only", client: "autopilot", n: 2 }]);
     assert.equal(seen(service), 1, "the funnel counts a person once a day");
-    // Not listed for them, but stated upfront: /v1/me's proModels and /v1/providers say "pro".
+    // Not listed for them, and Liquid is retired from the public provider list; /v1/me still states the perk upfront.
     assert.ok(!(await listed(service, token)).includes(KIMI));
     const me = await meOf(service, token);
     assert.deepEqual(me.proModels, [
       { id: KIMI, name: "Kimi K3.1 Pro", provider: "liquid", access: "pro", available: false, usdPerWeek: 0.25, approxTokensPerWeek: 140_000, ration: null, text: "Kimi K3.1 Pro is a dl Pro perk: about 140K tokens a week, then DeepSeek." },
     ]);
     const providers = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<{ id: string; models: Array<{ id: string; access: string }> }> };
-    assert.equal(providers.providers.find((provider) => provider.id === "liquid")!.models[0]!.access, "pro");
+    assert.deepEqual(providers.providers.map((provider) => provider.id), ["openai", "luminal"]);
+    assert.ok(!providers.providers.some((provider) => provider.models.some((model) => model.id === KIMI)));
     // DeepSeek is untouched.
     assert.equal((await chat(service, token, MODEL)).status, 200);
   });
@@ -509,7 +510,8 @@ describe("out of credit", () => {
     }
     assert.equal(service.calls.liquid.length, 1);
     const providers = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<{ id: string; models: Array<{ id: string; status: string }> }> };
-    assert.equal(providers.providers.find((provider) => provider.id === "liquid")!.models[0]!.status, "out_of_credit");
+    assert.deepEqual(providers.providers.map((provider) => provider.id), ["openai", "luminal"]);
+    assert.ok(!providers.providers.some((provider) => provider.models.some((model) => model.id === KIMI)));
     // Raising the credit after a top-up brings it back.
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerCredit.liquid": 100 } })).status, 200);
     assert.ok((await listed(service, token)).includes(KIMI));
@@ -623,13 +625,14 @@ describe("speed probes", () => {
     assert.equal(liquid.probeWeekUsd, 0.002);
     assert.equal(liquid.leftUsd, 99.998);
     assert.equal(view.probes.length, rows.length);
-    // The public endpoint shows the probe's numbers while there's no real traffic.
+    // The public endpoint shows the probe's numbers while there's no real traffic; retired Liquid is not public.
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<{ id: string; models: Array<Record<string, any>> }> };
-    const kimiPublic = pub.providers.find((provider) => provider.id === "liquid")!.models[0]!;
+    assert.equal(pub.providers.some((provider) => provider.id === "liquid"), false);
+    const deepseekPublic = pub.providers.find((provider) => provider.id === "luminal")!.models.find((model) => model.id === MODEL)!;
+    const luminalRow = rows.find((row) => row.provider === "luminal")!;
     assert.deepEqual(
-      { tps: kimiPublic.tokensPerSecond, ttft: kimiPublic.ttftMs, success: kimiPublic.successRate24h, at: kimiPublic.measuredAt },
-      // The probes run one at a time; Kimi's started after Luminal's 1.4 s one.
-      { tps: 100, ttft: 400, success: 1, at: new Date(kimi.at).toISOString() },
+      { tps: deepseekPublic.tokensPerSecond, ttft: deepseekPublic.ttftMs, success: deepseekPublic.successRate24h, at: deepseekPublic.measuredAt },
+      { tps: 50, ttft: 400, success: 1, at: new Date(luminalRow.at).toISOString() },
     );
   });
 
@@ -667,7 +670,7 @@ describe("speed probes", () => {
 
 describe("GET /v1/providers", () => {
   it("returns exactly the contract: no auth, CORS for anyone, cached a minute", async () => {
-    const { service } = await member(LIQUID_ON);
+    const { service } = await member({ ...LIQUID_ON, DEEPINFRA_API_KEY: "di_test_secret", DEEPINFRA_STATUS: "on" });
     const response = await service.request("GET", "/v1/providers", { ip: ip() });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("access-control-allow-origin"), "*");
@@ -677,15 +680,15 @@ describe("GET /v1/providers", () => {
     assert.equal(body.updatedAt, new Date(service.clock.now).toISOString());
     assert.deepEqual(
       body.providers.map((provider: Record<string, unknown>) => provider.id),
-      ["openai", "luminal", "liquid"],
+      ["openai", "luminal", "deepinfra"],
     );
-    const liquid = body.providers[2];
-    assert.deepEqual(liquid, {
-      id: "liquid",
-      name: "Liquid Inference",
-      website: "https://liquidinference.ai/",
-      url: "https://liquidinference.ai/?utm_source=dl.new&utm_medium=referral&utm_campaign=providers",
-      logo: "/logos/liquid.svg",
+    const deepinfra = body.providers[2];
+    assert.deepEqual(deepinfra, {
+      id: "deepinfra",
+      name: "DeepInfra",
+      website: "https://deepinfra.com/",
+      url: "https://deepinfra.com/?utm_source=dl.new&utm_medium=referral&utm_campaign=providers",
+      logo: "/logos/deepinfra.svg",
       models: [
         {
           id: KIMI,
@@ -701,10 +704,23 @@ describe("GET /v1/providers", () => {
           measuredAt: null,
         },
         {
-          // Free for everyone on Liquid, whose other model is Pro-only; no backup without Open Relay's key.
+          // Free for everyone on DeepInfra, whose other model is Pro-only; no backup without Open Relay's key.
           id: GLM_FLASH,
           name: "GLM 5.3 Flash",
           family: "glm",
+          contextWindow: 1_048_576,
+          access: "free",
+          clients: ["autopilot", "opencode", "pi", "codex", "grok"],
+          status: "on",
+          tokensPerSecond: null,
+          ttftMs: null,
+          successRate24h: null,
+          measuredAt: null,
+        },
+        {
+          id: HY4,
+          name: "Hy4 Flash",
+          family: "hy4",
           contextWindow: 1_048_576,
           access: "free",
           clients: ["autopilot", "opencode", "pi", "codex", "grok"],
@@ -718,6 +734,7 @@ describe("GET /v1/providers", () => {
     });
     const deepseek = body.providers[1].models[0];
     assert.deepEqual([deepseek.id, deepseek.family, deepseek.access, deepseek.clients, deepseek.status], [MODEL, "deepseek", "free", ["autopilot", "claude-code", "opencode", "pi", "codex", "grok"], "on"]);
+    assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => [backup.provider, backup.status]), [["deepinfra", "on"]]);
     // GPT-6 stays listed as trusted, in Autopilot only (gpt6Clients "autopilot").
     assert.deepEqual(
       body.providers[0].models.map((model: Record<string, unknown>) => [model.id, model.family, model.access, model.clients]),
@@ -730,7 +747,8 @@ describe("GET /v1/providers", () => {
     for (const provider of body.providers) {
       assert.deepEqual(Object.keys(provider), ["id", "name", "website", "url", "logo", "models"]);
       for (const model of provider.models) {
-        assert.deepEqual(Object.keys(model), ["id", "name", "family", "contextWindow", "access", "clients", "status", "tokensPerSecond", "ttftMs", "successRate24h", "measuredAt"]);
+        const base = ["id", "name", "family", "contextWindow", "access", "clients", "status", "tokensPerSecond", "ttftMs", "successRate24h", "measuredAt"];
+        assert.deepEqual(Object.keys(model), model.backups === undefined ? base : [...base, "backups"]);
       }
     }
     const preflight = await service.request("OPTIONS", "/v1/providers", { ip: ip() });

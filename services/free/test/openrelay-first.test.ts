@@ -212,12 +212,12 @@ describe("Open Relay first: DeepSeek", () => {
     assert.equal((await chat(service, token, MODEL)).status, 200);
   });
 
-  it("stays listed under Luminal on /v1/providers, with Open Relay beside it", async () => {
+  it("is listed under Open Relay on /v1/providers, with Luminal as its backup", async () => {
     const { service } = await member(FIRST);
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
-    assert.ok(!(pub.providers.find((provider) => provider.id === "openrelay")?.models ?? []).some((model: Record<string, any>) => model.id === MODEL));
-    const deepseek = pub.providers.find((provider) => provider.id === "luminal")!.models.find((model: Record<string, any>) => model.id === MODEL);
-    assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => [backup.provider, backup.status]), [["openrelay", "on"]]);
+    assert.ok(!(pub.providers.find((provider) => provider.id === "luminal")?.models ?? []).some((model: Record<string, any>) => model.id === MODEL));
+    const deepseek = pub.providers.find((provider) => provider.id === "openrelay")!.models.find((model: Record<string, any>) => model.id === MODEL);
+    assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => [backup.provider, backup.status]), [["luminal", "on"]]);
   });
 });
 
@@ -243,14 +243,15 @@ describe("Open Relay first: Kimi K3.1 Pro", () => {
     assert.equal(rows(service)[0]!.credit_usd, 0.00109656);
   });
 
-  it("keeps Kimi a dl Pro perk on Open Relay, and listed under Liquid", async () => {
+  it("keeps Kimi a dl Pro perk on Open Relay, and listed under Open Relay (never retired Liquid)", async () => {
     const { service, token } = await member({ ...FIRST, ...LIQUID });
     const refused = await chat(service, token, KIMI);
     assert.equal(refused.status, 402);
     assert.equal(((await refused.json()) as { error: { reason: string } }).error.reason, "pro_only");
     assert.equal(service.calls.openrelay.length, 0);
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
-    assert.ok(pub.providers.find((provider) => provider.id === "liquid")!.models.some((model: Record<string, any>) => model.id === KIMI));
+    assert.ok(pub.providers.find((provider) => provider.id === "openrelay")!.models.some((model: Record<string, any>) => model.id === KIMI));
+    assert.equal(pub.providers.some((provider) => provider.id === "liquid"), false);
   });
 
   it("GLM 5.3 Flash stays off on Open Relay while only DeepSeek and Kimi are listed", async () => {
