@@ -2304,6 +2304,25 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-172: the friends who signed up with `referrerId`'s invite code (`ok` pairs), newest first:
+   * their GitHub login, when they joined, and whether the one-time first-request reward has been
+   * credited for them. Never an email, account number or network data.
+   */
+  async referralJoined(referrerId: number): Promise<Array<{ referredId: number; login: string; at: number; rewarded: boolean }>> {
+    const rows = this.ctx.storage.sql
+      .exec<{ referred_id: number; login: string; at: number; rewarded: number }>(
+        `SELECT r.referred_id AS referred_id, p.login AS login, r.at AS at,
+                EXISTS(SELECT 1 FROM referral_rewards rr WHERE rr.referred_id = r.referred_id) AS rewarded
+           FROM referrals r JOIN people p ON p.github_id = r.referred_id
+          WHERE r.referrer_id = ? AND r.outcome = 'ok'
+          ORDER BY r.at DESC, r.referred_id DESC`,
+        referrerId,
+      )
+      .toArray();
+    return rows.map((row) => ({ referredId: row.referred_id, login: row.login, at: row.at, rewarded: row.rewarded === 1 }));
+  }
+
+  /**
    * The referrer a first-request reward would pay right now (ENG-99), without claiming it:
    * `forId` has made no request yet, signed up with an `ok` referral, the referrer is not
    * blocked, suspended or internal (nor is `forId`), and the referrer is under `max` rewards.
@@ -4186,6 +4205,8 @@ export class DirectoryObject extends DurableObject {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
+      // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
+      this.#ensureCode(account, input.login, input.now);
       insertFreePlan(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, now: input.now });
       // ENG-607: the sign-in's touch, alongside the flat columns below.
       writeTouch(sql, account, input.touch);
@@ -4216,6 +4237,8 @@ export class DirectoryObject extends DurableObject {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
+      // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
+      this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
       insertFreePlan(sql, { account, githubId: account, emailNorm: normalizeEmail(input.email), now: input.now });
       // ENG-607: the sign-in's touch, on the new account.
       writeTouch(sql, account, input.touch);
@@ -4940,6 +4963,8 @@ export class DirectoryObject extends DurableObject {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { ...input, login: paidLogin, admittedVia: input.via });
+      // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
+      this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
       // A GitHub sign-up on an invite link (ENG-695, ENG-99): the pair, as the CLI's admit records it.
       if (input.kind === "github" && input.referralCode) this.#recordReferral(account, input.label ?? "", input.referralCode, input.now);
       // ENG-607: the sign-in's touch, on the new account.

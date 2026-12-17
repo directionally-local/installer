@@ -4,7 +4,7 @@ import { allowServerKeys, authorize, completion, createService, finishGitHub, MO
 import { referralInviteLine } from "../src/free-plan.js";
 import { DAY_MS } from "../src/week.js";
 import { adminCookie } from "./admin-web.js";
-import { DL, PAID_VARS, PAGE_STATE, githubRoundTrip } from "./paid-fixtures.js";
+import { DL, PAID_VARS, PAGE_STATE, githubRoundTrip, lastCode } from "./paid-fixtures.js";
 
 /**
  * ENG-479: the existing personal referral link, made visible. POST /v1/invite/shown answers
@@ -22,11 +22,11 @@ const from = (service: Service, ip: string): Request => (method, path, options =
 
 let keys = 0;
 
-/** Device sign-in from one network, then a server key (from referral-reward.test.ts). */
-async function signUp(service: Service, who: { id: number; login: string; ip?: string }): Promise<{ token: string; access: string }> {
-  const { ip, ...user } = who;
+/** Device sign-in from one network, optionally with a referral code, then a server key (from referral-reward.test.ts). */
+async function signUp(service: Service, who: { id: number; login: string; ip?: string; referral?: string }): Promise<{ token: string; access: string }> {
+  const { ip, referral, ...user } = who;
   const request = from(service, ip ?? `198.51.100.${user.id % 250}`);
-  const issued = (await (await request("POST", "/v1/device/code", { body: {} })).json()) as { device_code: string; user_code: string };
+  const issued = (await (await request("POST", "/v1/device/code", { body: referral ? { referral_code: referral } : {} })).json()) as { device_code: string; user_code: string };
   const { state, cookie } = await authorize(request, issued.user_code);
   let page = (await finishGitHub(request, { createdAt: OLD, ...user }, state, cookie)).page;
   if (page.includes('action="/device/details"')) ({ page } = await submitDetails(request, page));
@@ -201,5 +201,74 @@ describe("ENG-699: dl invite and the /invite page surfaces", () => {
     assert.equal(usagePage.status, 200);
     const surfaces = inviteRows(service).map((row) => JSON.parse(String(row.props)).surface);
     assert.deepEqual(surfaces, ["invite", "usage"]);
+  });
+});
+
+describe("ENG-172: the referral page's joined friends, credit earned and named landing", () => {
+  it("lists friends who joined with the code, their reward status and the real tokens earned", async () => {
+    const service = await createService({ ...PAID_VARS, PAID_PLANS: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false", OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", REFERRAL_REWARD_REAL_TOKENS: String(REWARD) }, { userEmail: true, email: true });
+    service.setOpenRouter(() => completion(usage(10, 10)));
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
+    const fragment = await githubRoundTrip(service, { id: 9420, login: "pagealice", email: "pagealice@example.com", createdAt: OLD }, "https://dl.new/signin");
+    assert.match(fragment, /^signin=/);
+    const session = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    assert.equal(session.status, 200, await session.clone().text());
+    const token = ((await session.json()) as { token: string }).token;
+    const referral = async () => ((await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as { referral: Record<string, any> }).referral;
+    // Before any friend joins: the link and line, an empty list and no credit yet.
+    const start = await referral();
+    assert.equal(start.link, "https://dl.new/r/pagealice");
+    assert.deepEqual(start.joined, []);
+    assert.equal(start.earnedRealTokens, 0);
+
+    const friend = await signUp(service, { id: 9421, login: "pagepal", ip: "198.51.100.121", referral: "pagealice" });
+    const joined = await referral();
+    assert.equal(joined.joined.length, 1);
+    assert.equal(joined.joined[0].login, "pagepal");
+    assert.equal(joined.joined[0].rewarded, false, "the reward is paid on the friend's first request");
+    assert.ok(!Number.isNaN(Date.parse(joined.joined[0].joinedAt)));
+    assert.equal(joined.earnedRealTokens, 0);
+
+    assert.equal((await chat(service, friend.token)).status, 200);
+    const credited = await referral();
+    assert.equal(credited.joined[0].rewarded, true);
+    assert.equal(credited.earnedRealTokens, REWARD);
+  });
+
+  it("an email pilot sign-up's referral link is neutral and leaks no part of the address", async () => {
+    const email = "private.person@example.com";
+    const service = await createService({ ...PAID_VARS, PILOT_SIGNUP: "1", PILOT_EMAILS: email, OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", REFERRAL_REWARD_REAL_TOKENS: String(REWARD) }, { userEmail: true });
+    assert.equal((await service.request("POST", "/web/auth/email/start", { body: { email }, headers: DL })).status, 200);
+    const verify = await service.request("POST", "/web/auth/email/verify", { body: { email, code: lastCode(service, email) }, headers: DL });
+    assert.equal(verify.status, 200, await verify.clone().text());
+    const body = (await verify.json()) as { token: string; account: { accountId: string } };
+    const account = await service.request("GET", "/web/account", { token: body.token, headers: DL });
+    assert.equal(account.status, 200, await account.clone().text());
+    const link = ((await account.json()) as { referral: { link: string } }).referral.link;
+    assert.ok(link.startsWith("https://dl.new/r/"), link);
+    const code = link.slice("https://dl.new/r/".length).toLowerCase();
+    for (const part of ["private", "person", "example", "com"]) assert.ok(!code.includes(part), `${link} leaks ${part}`);
+    const base36 = body.account.accountId.slice("acct_".length);
+    assert.equal(link, `https://dl.new/r/dl-${base36}`);
+    assert.match(link, /\/r\/dl-[a-z0-9]+(-[a-z0-9]+)?$/);
+    assert.notEqual(link, `https://dl.new/r/privatepersonexamplecom-${base36}`);
+  });
+
+  it("the public lookup names the referrer and the reward terms only while the reward is on", async () => {
+    const { service } = await openService({ REFERRAL_REWARD_REAL_TOKENS: String(REWARD) });
+    await signUp(service, { id: 9430, login: "lookupref", ip: "198.51.100.130" });
+    const lookup = await service.request("GET", "/v1/referrals/lookupref");
+    assert.equal(lookup.status, 200);
+    const body = (await lookup.json()) as Record<string, unknown>;
+    assert.equal(body.valid, true);
+    assert.equal(body.login, "lookupref");
+    assert.equal(body.rewardLine, "you both get 100M tokens, valid for 30 days.");
+    assert.equal((await service.request("GET", "/v1/referrals/nobodyhere")).status, 404);
+
+    const { service: off } = await openService();
+    await signUp(off, { id: 9431, login: "lookupoff", ip: "198.51.100.131" });
+    const noReward = (await (await off.request("GET", "/v1/referrals/lookupoff")).json()) as Record<string, unknown>;
+    assert.equal(noReward.valid, true);
+    assert.equal(noReward.rewardLine, undefined);
   });
 });

@@ -134,7 +134,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
 import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
@@ -4775,9 +4775,10 @@ function cents(value: unknown): number {
 }
 
 /**
- * GET /v1/referrals/<code>, public, for the dl.new invite page: 200 {valid: true, login,
- * bonusTokensPerWeek} for an admitted, unsuspended account's code, else 404 {valid: false}.
- * Nothing else: no id, usage or dates. Cacheable for 5 minutes.
+ * GET /v1/referrals/<code>, public, for the named /r/<code> landing and the dl.new invite page:
+ * 200 {valid: true, login, bonusTokensPerWeek, rewardLine?} for an admitted, unsuspended account's
+ * code, else 404 {valid: false}. `rewardLine` is the reward terms an invitee is shown while the
+ * referral reward is on (ENG-172). Nothing else: no id, usage or dates. Cacheable for 5 minutes.
  */
 async function referralLookup(c: Ctx, raw: string): Promise<Response> {
   const retry = await limited(c, `referral:ip:${c.ipNet}`, LIMITS.referralLookupIp);
@@ -4792,7 +4793,17 @@ async function referralLookup(c: Ctx, raw: string): Promise<Response> {
   const code = normalizeReferralCode(decoded);
   const owner = code ? await directory(c).referralCodeOwner(code) : undefined;
   if (!owner) return json({ valid: false }, 404, cache);
-  return json({ valid: true, login: owner.login, bonusTokensPerWeek: (await runtime(c)).config.referralBonusTokens }, 200, cache);
+  const { config } = await runtime(c);
+  return json(
+    {
+      valid: true,
+      login: owner.login,
+      bonusTokensPerWeek: config.referralBonusTokens,
+      ...(referralRewardOn(config) ? { rewardLine: referralRewardTerms(config.referralRewardRealTokens, REFERRAL_REWARD_DAYS) } : {}),
+    },
+    200,
+    cache,
+  );
 }
 
 /**

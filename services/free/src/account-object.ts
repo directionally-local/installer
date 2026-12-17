@@ -1876,6 +1876,19 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
   }
 
   /**
+   * ENG-172: the counted tokens granted to this account as a referral reward for friends who
+   * joined (`ref-<friendId>` rows), all-time, including rows now spent or expired. Never the
+   * account's own welcome grant (`ref-welcome-<ownId>`): both sides get one, but the /invite page
+   * shows what the referrer has earned. The caller converts counted to real tokens.
+   */
+  async referralRewardEarned(): Promise<number> {
+    const row = this.ctx.storage.sql
+      .exec<{ tokens: number | null }>("SELECT SUM(tokens) AS tokens FROM topups WHERE id GLOB 'ref-[0-9]*' AND tokens > 0")
+      .toArray()[0];
+    return row?.tokens ?? 0;
+  }
+
+  /**
    * Token top-up tokens `model` may spend at `now`: a scoped one (an admin's grant) serves only
    * that model, in-flight holds taken off. `model` null: just the old unscoped top-ups, for a
    * family whose budget is zero (off), which a grant never serves (ENG-52).
