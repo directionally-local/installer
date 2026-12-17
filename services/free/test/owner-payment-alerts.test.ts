@@ -42,7 +42,7 @@ async function startTrial(service: Service, stripe: FakeStripe, plan: "starter" 
   return stripe.startTrial(((await response.json()) as { sessionId: string }).sessionId, email);
 }
 
-const PRICE_MAP = { starter: PRICES.starter, plus: PRICES.plus, max: PRICES.max };
+const PRICE_MAP = { starter: PRICES.starter, plus: PRICES.plus, max: PRICES.max, fast20: PRICES.fast20, fast60: PRICES.fast60, fast129: PRICES.fast129, fast500: PRICES.fast500 };
 const event = (type: string, object: Record<string, unknown>, previous?: Record<string, unknown>): StripeEvent => ({ id: `evt_${type}`, type, created: 1_800_000_000, data: { object, ...(previous ? { previous_attributes: previous } : {}) } });
 const facts = { email: "pat@example.com", account: undefined };
 
@@ -112,6 +112,33 @@ describe("owner payment alerts: which events and what they say", () => {
     assert.equal(ownerPaymentAlert(event("customer.subscription.updated", sub(PRICES.plus)), PRICE_MAP, facts), undefined);
     assert.equal(ownerPaymentAlert(event("customer.subscription.deleted", sub(PRICES.max, { status: "canceled", ended_at: 1_802_000_000 })), PRICE_MAP, facts)!.subject, "dl.new: subscription ended (Max)");
     assert.equal(ownerPaymentAlert(event("customer.subscription.deleted", sub(PRICES.starter, { status: "canceled", trial_end: 1_802_000_000, ended_at: 1_801_000_000 })), PRICE_MAP, facts)!.subject, "dl.new: card trial ended unpaid (Starter)");
+  });
+
+  it("price changes compare monthly list prices, including the Fast plans and equal prices", () => {
+    const sub = (price: string) => ({ id: "sub_1", customer: "cus_1", status: "active", cancel_at_period_end: false, cancel_at: null, items: { data: [{ price: { id: price }, current_period_end: 1_802_000_000 }] } });
+    const change = (from: string, to: string) => ownerPaymentAlert(event("customer.subscription.updated", sub(to), { items: { data: [{ price: { id: from } }] } }), PRICE_MAP, facts)!;
+
+    const fastToPlus = change(PRICES.fast60, PRICES.plus);
+    assert.equal(fastToPlus.subject, "dl.new: downgraded (Ultra Fast $60 to Plus)");
+    assert.match(fastToPlus.text, /Plan downgraded: dl\.new Ultra Fast \$60 to dl\.new Plus\./);
+
+    const plusToFast = change(PRICES.plus, PRICES.fast60);
+    assert.equal(plusToFast.subject, "dl.new: upgraded (Plus to Ultra Fast $60)");
+    assert.match(plusToFast.text, /Plan upgraded: dl\.new Plus to dl\.new Ultra Fast \$60\./);
+
+    const fastUp = change(PRICES.fast60, PRICES.fast129);
+    assert.equal(fastUp.subject, "dl.new: upgraded (Ultra Fast $60 to Ultra Fast $129)");
+    assert.match(fastUp.text, /Plan upgraded: dl\.new Ultra Fast \$60 to dl\.new Ultra Fast \$129\./);
+
+    const fastToMax = change(PRICES.fast60, PRICES.max);
+    assert.equal(fastToMax.subject, "dl.new: changed (Ultra Fast $60 to Max)");
+    assert.match(fastToMax.text, /Plan changed: dl\.new Ultra Fast \$60 to dl\.new Max\./);
+    assert.ok(!fastToMax.subject.includes("upgraded") && !fastToMax.subject.includes("downgraded"));
+    assert.ok(!fastToMax.text.includes("upgraded") && !fastToMax.text.includes("downgraded"));
+
+    const maxToFast = change(PRICES.max, PRICES.fast60);
+    assert.equal(maxToFast.subject, "dl.new: changed (Max to Ultra Fast $60)");
+    assert.match(maxToFast.text, /Plan changed: dl\.new Max to dl\.new Ultra Fast \$60\./);
   });
 
   it("never puts control characters from Stripe into the body", () => {
