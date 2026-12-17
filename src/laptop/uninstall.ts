@@ -24,6 +24,7 @@ import { PAIRED_NAME } from "../local/layout.js";
 import { uninstallFromThisComputer } from "../local/setup.js";
 import { palette, PlainUi } from "../ui.js";
 import { removeHookQuietly } from "./claude-code-hook.js";
+import { opencodePluginPath, removeOpencodePluginQuietly } from "./opencode-hook.js";
 import { removeSavedRemotes, type RemoteServer } from "./config.js";
 import { autopilotConfigFile, FREE_TIER_DEFAULT_URL, FREE_TIER_PROVIDER } from "./free-tier.js";
 import { GROK_TABLES_BACKUP_SUFFIX, grokConfigPath, removeGrokSetupQuietly, withoutDlModels } from "./grok.js";
@@ -85,6 +86,10 @@ export interface LaptopUninstallPlan {
   grokConfig: string;
   /** dl's tables, dl's backup, or the run registry are there. */
   grokSetup: boolean;
+  /** The OpenCode 2 limit-switch plugin dl wrote (opencode-hook.ts). */
+  opencodePlugin: string;
+  /** The plugin file is there. */
+  opencodeSetup: boolean;
   remotesFile: string;
   /** Names of remotes dl setup paired. */
   setupRemotes: string[];
@@ -273,6 +278,7 @@ export function laptopUninstallPlan(options: Pick<LaptopUninstallOptions, "env" 
   const t3Settings = t3SetupSettingsPath(resolvedEnv);
   const t3State = t3SetupStatePath(resolvedEnv);
   const grokConfig = grokConfigPath(resolvedEnv);
+  const opencodePlugin = opencodePluginPath(resolvedEnv, home);
   // remotesPath() falls back to homedir(), which ignores an injected home; resolve it here too
   // so a caller that only answers HOME (tests) never reads or edits the real user's file.
   const remotesFile = resolvedEnv.AUTOPILOT_REMOTES_FILE?.trim()
@@ -293,6 +299,8 @@ export function laptopUninstallPlan(options: Pick<LaptopUninstallOptions, "env" 
     t3Setup: exists(t3State) || t3HasDlClaude(t3Settings),
     grokConfig,
     grokSetup: grokHasDlPieces(grokConfig),
+    opencodePlugin,
+    opencodeSetup: exists(opencodePlugin),
     remotesFile,
     setupRemotes: setupRemoteNames(remotesFile),
     dlStateDir,
@@ -388,6 +396,7 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
     ...(plan.localAgents ? [`agents set up on this computer  ${c.dim("dl local")}`] : []),
     ...(plan.t3Setup ? [`dl claude in T3 Code  ${c.dim(show(plan.t3Settings))}`] : []),
     ...(plan.grokSetup ? [`dl's Grok Build model tables  ${c.dim(show(plan.grokConfig))}`] : []),
+    ...(plan.opencodeSetup ? [`dl's OpenCode plugin  ${c.dim(show(plan.opencodePlugin))}`] : []),
     ...plan.setupRemotes.map((name) => `the "${name}" place in ${show(plan.remotesFile)}  ${c.dim("dl setup")}`),
     ...(exists(plan.dlStateDir) ? [`${show(plan.dlStateDir)}  ${c.dim("dl's agent, model and proxy state")}`] : []),
     ...(options.purge ? plan.autopilotDirs.map((dir) => `${show(dir)}  ${c.dim("Autopilot's settings, sign-ins and history")}`) : []),
@@ -501,6 +510,14 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
       } catch (error) {
         problems.push(`couldn't remove ${show(backup)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
       }
+    }
+  }
+
+  if (plan.opencodeSetup) {
+    try {
+      if (await removeOpencodePluginQuietly(plan.opencodePlugin)) done.push(`removed dl's OpenCode plugin (${show(plan.opencodePlugin)})`);
+    } catch (error) {
+      problems.push(`couldn't remove ${show(plan.opencodePlugin)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
     }
   }
 

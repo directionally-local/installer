@@ -17,6 +17,7 @@ import { freeModelStatus, modelsCommand } from "./laptop/free-providers.js";
 import { claudeCodeCommand, offerHookOnFirstRun } from "./laptop/claude-code-hook.js";
 import { claudeCommand } from "./laptop/claude.js";
 import { freeTierModels, opencodeCommand } from "./laptop/opencode.js";
+import { opencodeHookCommand } from "./laptop/opencode-hook.js";
 import { piCommand } from "./laptop/pi.js";
 import { codexCommand } from "./laptop/codex.js";
 import { grokCommand } from "./laptop/grok.js";
@@ -143,6 +144,10 @@ On your laptop:
   dl claude-code hook install   when Claude Code hits its usage or rate limit, show how to continue
                           in dl (adds a hook to ~/.claude/settings.json after asking; backs it up)
   dl claude-code hook remove    take that hook out again
+  dl opencode hook install      when OpenCode 2's own provider hits its usage or rate limit, continue
+                          the same conversation on dl (writes a plugin to ~/.config/opencode/plugins
+                          after asking; OpenCode 2 only)
+  dl opencode hook remove       take that plugin out again
   dl setup                set up or repair where background tasks run (safe to re-run)
   dl new                  the same as bare dl
   dl status               where your agents run, their provider, model and versions, and what they're doing
@@ -504,6 +509,17 @@ export async function main(
     // and opens Claude Code; the question comes on a later one.
     if (!options.claude) await offerClaudeCodeLimitNote(io, options).catch(() => undefined);
     return await (options.claude ?? ((args, commandIO) => claudeCommand(args, commandIO, launchDeps)))(argv.slice(1), io);
+  }
+  // `dl opencode hook install|remove`: the OpenCode 2 plugin that continues in dl when the
+  // user's own provider hits its limit (opencode-hook.ts).
+  if (argv[0] === "opencode" && argv[1] === "hook") {
+    const terminal = options.terminal ?? (process.stdout.isTTY === true);
+    const prompter = options.prompter ?? new TtyPrompter();
+    const color = terminal && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+    return await opencodeHookCommand(argv.slice(2), {
+      io: { out: io.out, err: io.err, color },
+      ...(terminal ? { confirm: async (question: string) => !/^n/i.test((await prompter.text(question)).trim()) } : {}),
+    });
   }
   // `dl opencode ARGS`: the same for OpenCode.
   if (argv[0] === "opencode") return (await used("opencode"), await (options.opencode ?? ((args, commandIO) => opencodeCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
