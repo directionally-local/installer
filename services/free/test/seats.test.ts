@@ -4,6 +4,7 @@ import { completion, createService, errorCode, luminalUsage, MODEL, type Service
 import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { PLAN_DEFAULTS, planBudget, planCostCeiling, planHasSeats, planLimits, parseSeatQuantity, withSeats } from "../src/plans.js";
+import { PLANS } from "../src/plan-prices.js";
 
 /**
  * ENG-745: seats: quantity N stacked memberships on one subscription.
@@ -38,6 +39,12 @@ function accountObject(service: Service, account: number): any {
 
 async function checkout(service: Service, body: Record<string, unknown>, token?: string): Promise<Response> {
   return service.request("POST", "/web/checkout/plan", { body, headers: DL, ...(token ? { token } : {}) });
+}
+
+/** The human-readable error message of a refused request (the body is consumed). */
+async function errorMessage(response: Response): Promise<string> {
+  const body = (await response.json()) as { error?: { message?: string } };
+  return body.error?.message ?? "";
 }
 
 async function accountOf(service: Service, token: string): Promise<Record<string, any>> {
@@ -112,11 +119,13 @@ describe("seats: Checkout quantity and coupon", () => {
     for (const quantity of [0, -2, 1.5, "2", 10_001]) {
       const response = await checkout(service, { plan: "plus", quantity });
       assert.equal(response.status, 400, JSON.stringify(quantity));
+      assert.equal(await errorMessage(response.clone()), "Send quantity as a whole number of teams from 1 to 10000.");
       assert.equal(await errorCode(response), "invalid_quantity");
     }
     for (const plan of ["lite", "fast60"]) {
       const response = await checkout(service, { plan, quantity: 2 });
       assert.equal(response.status, 400);
+      assert.equal(await errorMessage(response.clone()), `${PLANS[plan as keyof typeof PLANS].name} doesn't have teams. Teams are for Starter, Plus and Max.`);
       assert.equal(await errorCode(response), "seats_not_available");
       // One seat is still a plain plan Checkout on those plans.
       assert.equal((await checkout(service, { plan, quantity: 1 })).status, 200);
@@ -256,6 +265,7 @@ describe("seats: add and remove seats", () => {
     for (const body of [{ seats: 0 }, { seats: 10_001 }, { delta: -2 }, { delta: 1.5 }]) {
       const response = await service.request("POST", "/web/billing/seats", { token, body, headers: DL });
       assert.equal(response.status, 400, JSON.stringify(body));
+      assert.equal(await errorMessage(response.clone()), "Send a whole number of 1 to 10000 teams.");
       assert.equal(await errorCode(response), "invalid_quantity");
     }
     stripe.declineNext = true;
@@ -263,11 +273,18 @@ describe("seats: add and remove seats", () => {
     assert.equal(declined.status, 402);
     assert.equal(await errorCode(declined), "payment_failed");
     assert.equal((await accountOf(service, token)).plan.seats, 2);
-    // A Lite account has no seats.
+    // A Lite account has no teams.
     const lite = await paidAccount(service, stripe, "lite", "lite@example.com");
     const refused = await service.request("POST", "/web/billing/seats", { token: lite.token, body: { delta: 1 }, headers: DL });
     assert.equal(refused.status, 400);
+    assert.equal(await errorMessage(refused.clone()), "dl.new Lite doesn't have teams. Teams are for Starter, Plus and Max.");
     assert.equal(await errorCode(refused), "seats_not_available");
+    // A Stripe API error says "teams" too, and changes nothing.
+    stripe.failNextUpdate = true;
+    const failed = await service.request("POST", "/web/billing/seats", { token, body: { seats: 4 }, headers: DL });
+    assert.equal(failed.status, 502);
+    assert.equal(await errorMessage(failed), "Stripe couldn't change the teams. Try again in a minute.");
+    assert.equal((await accountOf(service, token)).plan.seats, 2);
   });
 });
 
@@ -294,6 +311,20 @@ describe("seats: buying the same plan again", () => {
     assert.equal(otherBody.error.message, "You're on Plus — change plans at dl.new/billing.");
     assert.equal(otherBody.error.plan, "plus");
     assert.equal(stripe.sessions.size, sessionsNow, "no Checkout was made for the different plan");
+  });
+
+  it("says teams in the cap and Stripe-error refusals of a same-plan bump", async () => {
+    const { service, stripe } = await world();
+    const { token } = await paidAccount(service, stripe, "plus", "cap@example.com", 2);
+    const over = await checkout(service, { plan: "plus", quantity: 9_999 }, token);
+    assert.equal(over.status, 400);
+    assert.equal(await errorMessage(over.clone()), "A subscription can carry at most 10000 teams.");
+    assert.equal(await errorCode(over), "invalid_quantity");
+    stripe.failNextUpdate = true;
+    const failed = await checkout(service, { plan: "plus", quantity: 1 }, token);
+    assert.equal(failed.status, 502);
+    assert.equal(await errorMessage(failed), "Stripe couldn't change your teams. Try again in a minute.");
+    assert.equal((await accountOf(service, token)).plan.seats, 2);
   });
 
   it("still bumps seats when the existing subscription is past_due (a failed card doesn't block it)", async () => {
