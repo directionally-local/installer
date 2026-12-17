@@ -14,7 +14,7 @@ import { checkoutPromo, idOf, invoiceAmount, invoiceChargedPrices, invoiceSubscr
  *     (checkout.session.async_payment_succeeded, a delayed payment settling, is the same email)
  *   invoice.paid, money taken, not the first     → "dl.new: payment ($20, Plus renewal)"
  *     (the first invoice of a paid Checkout is the Checkout's email)
- *   customer.subscription.updated, price change  → "dl.new: upgraded (Plus to Max)" / "downgraded"
+ *   customer.subscription.updated, price change  → "dl.new: upgraded (Plus to Max)" / "downgraded" / "changed" (equal list price)
  *   customer.subscription.updated, set to end    → "dl.new: cancelled (Max)" / "cancellation undone"
  *   customer.subscription.deleted                → "dl.new: subscription ended (Max)"
  *
@@ -116,9 +116,9 @@ export function ownerPaymentAlert(event: StripeEvent, prices: Partial<Record<Pla
       const stripe = ids([["subscription", object.id]]);
       const before = planOfPrice(prices, idOf(previous.items?.data?.[0]?.price));
       if (before && before !== plan) {
-        const up = PLAN_ORDER.indexOf(plan) > PLAN_ORDER.indexOf(before);
-        return alert(`dl.new: ${up ? "upgraded" : "downgraded"} (${shortName(before)} to ${name})`, [
-          `Plan ${up ? "upgraded" : "downgraded"}: ${PLANS[before].name} to ${PLANS[plan].name}.`,
+        const direction = PLANS[plan].priceUsd > PLANS[before].priceUsd ? "upgraded" : PLANS[plan].priceUsd < PLANS[before].priceUsd ? "downgraded" : "changed";
+        return alert(`dl.new: ${direction} (${shortName(before)} to ${name})`, [
+          `Plan ${direction}: ${PLANS[before].name} to ${PLANS[plan].name}.`,
           "",
           `Plan: ${name} (${money(PLANS[plan].priceUsd * 100, "usd")}/month), was ${shortName(before)} (${money(PLANS[before].priceUsd * 100, "usd")}/month)`,
           `Status: ${String(object.status ?? "unknown")}`,
@@ -222,8 +222,6 @@ async function retrieveCustomer(c: Ctx, customerId: string): Promise<Record<stri
     return undefined;
   }
 }
-
-const PLAN_ORDER: readonly PlanId[] = ["lite", "starter", "plus", "max"];
 
 function alert(subject: string, lines: string[]): Alert {
   return { subject, text: lines.join("\n"), footer: "Sent once per Stripe event (dl.new plans). Amounts as Stripe reports them; no card details." };

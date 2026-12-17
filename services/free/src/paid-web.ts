@@ -3070,6 +3070,19 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       if (owner === undefined) return "plan_unclaimed";
       const state = event.type === "customer.subscription.deleted" ? "canceled" : planState(object.status);
       const tier = planOfPrice(prices, subscriptionPrice(object));
+      // A Customer Portal plan change rewrites the item price but leaves metadata.plan at the old
+      // plan; growth-payments.ts falls back to metadata.plan when no price is mapped, so keep it
+      // equal to the price's plan. Never fail the webhook over this.
+      if (event.type === "customer.subscription.updated" && tier && object.metadata?.plan !== tier) {
+        const key = c.config.stripe.secretKey;
+        if (key) {
+          try {
+            await stripeRequest(c.fetch, key, "POST", `/v1/subscriptions/${encodeURIComponent(object.id)}`, { metadata: { plan: tier } });
+          } catch (error) {
+            console.error("subscription metadata update failed", error instanceof StripeError ? `stripe ${error.status}` : "error");
+          }
+        }
+      }
       const end = periodEnd(object);
       // ENG-745: the subscription's item quantity keeps the account's seats in sync (add/remove,
       // Stripe Dashboard, a portal quantity change).
