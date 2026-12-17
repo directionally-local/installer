@@ -280,6 +280,30 @@ describe("live-stats: range parsing", () => {
     assert.equal(reversed.toDay, "2026-12-17");
     assert.equal(reversed.warning, "From is after To, showing the last 28 days.");
 
+    // Year 9999-12-31 has no representable next day: rejected like any invalid date, no throw.
+    assert.equal(parseDayParam("9999-12-31"), undefined);
+    assert.equal(parseDayParam("9999-12-30"), "9999-12-30");
+    const rollover = resolveLiveRange({ now: NOW_SGT, from: "2026-12-01", to: "9999-12-31" });
+    assert.equal(rollover.preset, "28d");
+    assert.equal(rollover.fromDay, "2026-11-20");
+    assert.equal(rollover.toDay, "2026-12-17");
+    assert.equal(rollover.warning, "Enter both dates as YYYY-MM-DD, showing the last 28 days.");
+
+    // Custom range cap: 366 days inclusive is accepted, 367 falls back to 28d with a warning.
+    const max = resolveLiveRange({ now: NOW_SGT, from: "2025-12-17", to: "2026-12-17" });
+    assert.equal(max.preset, "custom");
+    assert.equal(max.fromDay, "2025-12-17");
+    assert.equal(max.toDay, "2026-12-17");
+    assert.equal(max.warning, undefined);
+    const over = resolveLiveRange({ now: NOW_SGT, from: "2025-12-16", to: "2026-12-17" });
+    assert.equal(over.preset, "28d");
+    assert.equal(over.fromDay, "2026-11-20");
+    assert.equal(over.toDay, "2026-12-17");
+    assert.equal(over.warning, "Ranges are limited to 366 days, showing the last 28 days.");
+    const ancient = resolveLiveRange({ now: NOW_SGT, from: "1970-01-01", to: "2026-12-17" });
+    assert.equal(ancient.preset, "28d");
+    assert.equal(ancient.warning, "Ranges are limited to 366 days, showing the last 28 days.");
+
     const unknown = resolveLiveRange({ now: NOW_SGT, range: "bogus" });
     assert.equal(unknown.preset, "28d");
     assert.equal(unknown.warning, undefined);

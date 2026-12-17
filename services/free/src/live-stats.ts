@@ -174,6 +174,8 @@ export function liveReferralStats(sql: LiveSql, input: { now: number; from?: num
 
 /** ENG-737: SGT (UTC+8, no DST) calendar-day range parsing and range bucketing. */
 export const SGT_OFFSET_MS = 8 * 3_600_000;
+/** The longest custom From/To range accepted, inclusive of both end days. */
+export const MAX_CUSTOM_RANGE_DAYS = 366;
 
 export type LiveRangePreset = "7d" | "28d" | "90d" | "all" | "custom";
 export type LiveBucket = "day" | "week";
@@ -201,6 +203,8 @@ function parseDayParts(day: string): { y: number; m: number; d: number } | undef
   const d = Number(match[3]);
   const date = new Date(Date.UTC(y, m - 1, d));
   if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return undefined;
+  // Reject days whose exclusive end (the next day) rolls past year 9999.
+  if (new Date(Date.UTC(y, m - 1, d + 1)).getUTCFullYear() > 9999) return undefined;
   return { y, m, d };
 }
 
@@ -257,6 +261,8 @@ export function resolveLiveRange(input: {
     const to = parseDayParam(input.to);
     if (from && to) {
       if (from > to) return build("28d", defaultFrom, today, "From is after To, showing the last 28 days.");
+      const days = Math.round((sgtDayStartMs(addDays(to, 1)) - sgtDayStartMs(from)) / DAY_MS);
+      if (days > MAX_CUSTOM_RANGE_DAYS) return build("28d", defaultFrom, today, `Ranges are limited to ${MAX_CUSTOM_RANGE_DAYS} days, showing the last 28 days.`);
       return build("custom", from, to);
     }
     return build("28d", defaultFrom, today, "Enter both dates as YYYY-MM-DD, showing the last 28 days.");

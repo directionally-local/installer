@@ -679,6 +679,18 @@ describe("live dashboard: GET /live through the Worker", () => {
     const reversed = await (await service.request("GET", "/live?from=2026-12-12&to=2026-12-10", { headers })).text();
     assert.match(reversed, /From is after To, showing the last 28 days\./);
 
+    // A to-date with no next day (9999-12-31) and an over-cap custom range both fall back to 28d, not 500.
+    const rollover = await service.request("GET", "/live?from=2026-12-01&to=9999-12-31", { headers });
+    assert.equal(rollover.status, 200);
+    const rolloverBody = await rollover.text();
+    assert.match(rolloverBody, /Enter both dates as YYYY-MM-DD, showing the last 28 days\./);
+    assert.match(rolloverBody, /2026-11-20 to 2026-12-17 SGT · 28 days/);
+    const ancient = await service.request("GET", "/live?from=1970-01-01&to=2026-12-17", { headers });
+    assert.equal(ancient.status, 200);
+    const ancientBody = await ancient.text();
+    assert.match(ancientBody, /Ranges are limited to 366 days, showing the last 28 days\./);
+    assert.match(ancientBody, /2026-11-20 to 2026-12-17 SGT · 28 days/);
+
     const d7 = await (await service.request("GET", "/live?range=7d", { headers })).text();
     assert.match(d7, /2026-12-11 to 2026-12-17 SGT · 7 days/);
     assert.ok(externalUrls.some((url) => url === "https://directionallylocal.com/api/funnel?days=7"));
