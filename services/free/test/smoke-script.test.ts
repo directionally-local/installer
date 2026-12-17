@@ -7,12 +7,16 @@ import {
   DEEPSEEK,
   EXPECTED_FAST_PLANS,
   EXPECTED_PLANS,
+  PROD_HOSTS,
   REQUIRED_PROBE_TARGETS,
+  hostOf,
+  isProdHost,
   parseArgs,
   planCatalogErrors,
   probeFreshnessErrors,
   readConfig,
   runSmoke,
+  stagingGuardErrors,
 } from "../scripts/smoke.mjs";
 
 /**
@@ -254,6 +258,59 @@ describe("runSmoke: staging-only Checkout Session check", () => {
     assert.equal(checkout!.body.plan, "lite");
     assert.equal(checkout!.headers.origin, "https://smoke.test");
     assert.match(result.checks.find((c) => c.name === "checkout-test-mode")!.detail, /cs_test_abc123/);
+  });
+
+  it("refuses to run staging mode against a prod API or site host, before any request", async () => {
+    // The default --staging run: no --api-base/--site-url means the prod defaults.
+    const defaults = readConfig({}, parseArgs(["--staging"]));
+    assert.equal(defaults.apiBase, "https://api.dl.new");
+    assert.equal(defaults.siteUrl, "https://dl.new");
+    let requests = 0;
+    const countingFetch = async (input: any, init: any = {}) => {
+      requests++;
+      return fakeSite().fetchImpl(input, init);
+    };
+    const refused = await runSmoke(defaults, { fetchImpl: countingFetch, now: NOW });
+    assert.equal(refused.ok, false);
+    assert.equal(requests, 0, "no request may leave when staging mode is refused");
+    assert.deepEqual(refused.checks.map((c) => c.name), ["staging-guard"]);
+    assert.match(refused.checks[0]!.detail, /prod API host api\.dl\.new/);
+    assert.match(refused.checks[0]!.detail, /prod site host dl\.new/);
+
+    // Only the API prod host is enough to refuse.
+    const apiOnly = { ...defaults, apiBase: "https://api.dl.new", siteUrl: "https://staging.dl.new" };
+    assert.match(stagingGuardErrors(apiOnly).join("; "), /prod API host api\.dl\.new/);
+    assert.equal(stagingGuardErrors(apiOnly).some((e) => e.includes("site host")), false);
+    requests = 0;
+    const refusedApi = await runSmoke(apiOnly, { fetchImpl: countingFetch, now: NOW });
+    assert.equal(refusedApi.ok, false);
+    assert.equal(requests, 0);
+
+    // Only the site prod host is enough to refuse.
+    const siteOnly = { ...defaults, apiBase: "https://api-staging.dl.new", siteUrl: "https://dl.new" };
+    assert.match(stagingGuardErrors(siteOnly).join("; "), /prod site host dl\.new/);
+    requests = 0;
+    const refusedSite = await runSmoke(siteOnly, { fetchImpl: countingFetch, now: NOW });
+    assert.equal(refusedSite.ok, false);
+    assert.equal(requests, 0);
+
+    // Both staging hosts pass the guard.
+    assert.deepEqual(stagingGuardErrors({ ...defaults, apiBase: "https://api-staging.dl.new", siteUrl: "https://staging.dl.new" }), []);
+    // SMOKE_STAGING=1 with prod defaults is refused too.
+    const envStaging = readConfig({ SMOKE_STAGING: "1" }, parseArgs([]));
+    assert.equal(envStaging.staging, true);
+    assert.match(stagingGuardErrors(envStaging).join("; "), /prod API host/);
+  });
+
+  it("isProdHost matches prod hosts only, not staging subdomains", () => {
+    assert.deepEqual(PROD_HOSTS.includes("api.dl.new") && PROD_HOSTS.includes("dl.new"), true);
+    for (const url of ["https://api.dl.new/v1", "https://dl.new", "https://www.dl.new/health", "https://free.directionallylocal.com", "https://DL.NEW.", "https://directionallylocal.com"]) {
+      assert.equal(isProdHost(url), true, url);
+    }
+    for (const url of ["https://api-staging.dl.new", "https://staging.dl.new", "https://smoke.test", "https://api.dl.new.evil.example", "not a url"]) {
+      assert.equal(isProdHost(url), false, url);
+    }
+    assert.equal(hostOf("https://api-staging.dl.new/x"), "api-staging.dl.new");
   });
 
   it("fails the checkout check when Stripe answers with a live session", async () => {

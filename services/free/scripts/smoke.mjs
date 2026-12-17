@@ -18,7 +18,8 @@
 //   - admin config reads: GET /v1/admin/config with an admin bearer (SMOKE_ADMIN_TOKEN) or a
 //     refresh token exchanged at POST /admin/session (SMOKE_ADMIN_REFRESH_TOKEN).
 //   - --staging only: POST /web/checkout/plan creates a Stripe TEST-mode Checkout Session
-//     (cs_test_...). Never run against prod: prod is read-only in this script.
+//     (cs_test_...). Staging mode refuses to run when the API or site host is a prod host
+//     (api.dl.new, dl.new, ...), so it can never write to prod; prod is read-only in this script.
 //
 // Credentials (never printed; a *_FILE path is read instead of the env value; secrets stay on
 // dl-test):
@@ -193,6 +194,32 @@ function joinUrl(base, path) {
   return `${String(base).replace(/\/+$/, "")}${path}`;
 }
 
+/** Hosts that serve production: staging mode refuses any run whose API or site is one of these. */
+export const PROD_HOSTS = ["dl.new", "www.dl.new", "api.dl.new", "directionallylocal.com", "www.directionallylocal.com", "free.directionallylocal.com", "admin.directionallylocal.com"];
+
+/** The lowercased hostname of a URL (trailing dot stripped), or "" when it is not a URL. */
+export function hostOf(value) {
+  try {
+    return new URL(String(value)).hostname.toLowerCase().replace(/\.$/, "");
+  } catch {
+    return "";
+  }
+}
+
+/** True when `value` is a URL on a production host. */
+export function isProdHost(value) {
+  return PROD_HOSTS.includes(hostOf(value));
+}
+
+/** Why staging mode may not run against this config (empty = ok). Refuses prod API or site hosts. */
+export function stagingGuardErrors(config) {
+  if (!config?.staging) return [];
+  const errors = [];
+  if (isProdHost(config.apiBase)) errors.push(`staging mode refuses the prod API host ${hostOf(config.apiBase)}; pass --api-base=https://api-staging.dl.new`);
+  if (isProdHost(config.siteUrl)) errors.push(`staging mode refuses the prod site host ${hostOf(config.siteUrl)}; pass --site-url=https://staging.dl.new`);
+  return errors;
+}
+
 /** Parse argv for the CLI. Only the flags this script owns. */
 export function parseArgs(argv) {
   const args = { staging: false, json: false, help: false, apiBase: undefined, siteUrl: undefined };
@@ -254,6 +281,12 @@ async function fetchJson(fetchImpl, url, init, timeoutMs) {
  * `fetchImpl` is injectable for tests; `now` is injectable for the probe freshness check.
  */
 export async function runSmoke(config, { fetchImpl = fetch, now = Date.now() } = {}) {
+  // Staging mode writes (the test-mode Checkout Session), so refuse before any request when the
+  // API or site is production. This is the default --staging run: both default hosts are prod.
+  if (config.staging) {
+    const guardErrors = stagingGuardErrors(config);
+    if (guardErrors.length) return { ok: false, checks: [{ name: "staging-guard", ok: false, detail: guardErrors.join("; ") }], skipped: [] };
+  }
   const checks = [];
   const skipped = [];
   const record = (name, ok, detail) => {

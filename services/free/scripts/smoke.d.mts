@@ -12,6 +12,10 @@ export const EXPECTED_PLANS: ReadonlyArray<{
 }>;
 export const EXPECTED_FAST_PLANS: ReadonlyArray<{ id: string; name: string; budgetRealUnits: number; models: Record<string, number> }>;
 export const REQUIRED_PROBE_TARGETS: readonly string[];
+export const PROD_HOSTS: readonly string[];
+export function hostOf(value: string): string;
+export function isProdHost(value: string): boolean;
+export function stagingGuardErrors(config: { staging: boolean; apiBase: string; siteUrl: string }): string[];
 
 export function planCatalogErrors(body: unknown): string[];
 export function probeFreshnessErrors(body: unknown, now: number, maxAgeHours?: number): string[];
