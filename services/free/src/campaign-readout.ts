@@ -100,6 +100,7 @@ function hasInternalAccounts(sql: Sql): boolean {
 
 interface PersonTouch {
   github_id: number;
+  login?: string | null;
   status: string;
   signup_campaign: string | null;
   first: string | null;
@@ -110,18 +111,32 @@ export interface ReadoutInput {
   from: number;
   to: number;
   adminIds: readonly number[];
+  /** Extra accounts to leave out (ENG-720's live dashboard passes its explicit exclusion list). */
+  excludeAccounts?: readonly number[];
+  /** Extra logins to leave out, compared lowercased. */
+  excludeLogins?: readonly string[];
 }
 
 /** Aggregate the window for every campaign. Pure over the database: no writes. */
 export function campaignReadout(sql: Sql, input: ReadoutInput): CampaignReadout {
   const { from, to } = input;
   const adminIds = new Set(input.adminIds);
+  const excludeAccounts = new Set(input.excludeAccounts ?? []);
+  const excludeLogins = new Set((input.excludeLogins ?? []).map((login) => login.toLowerCase()));
   const skipInternal = hasInternalAccounts(sql);
   const internal = skipInternal
     ? new Set(sql.exec<{ account: number }>("SELECT account FROM internal_accounts").toArray().map((row) => row.account))
     : new Set<number>();
-  const excluded = (person: { github_id: number; status: string }) =>
-    person.status === "blocked" || adminIds.has(person.github_id) || internal.has(person.github_id);
+  const excluded = (person: { github_id: number; login?: string | null; status: string }) => {
+    const login = typeof person.login === "string" ? person.login.toLowerCase() : "";
+    return (
+      person.status === "blocked" ||
+      adminIds.has(person.github_id) ||
+      internal.has(person.github_id) ||
+      excludeAccounts.has(person.github_id) ||
+      (login !== "" && excludeLogins.has(login))
+    );
+  };
 
   const byCampaign = new Map<string, CampaignRow>();
   const rowOf = (campaign: string): CampaignRow => {
@@ -160,7 +175,7 @@ export function campaignReadout(sql: Sql, input: ReadoutInput): CampaignReadout 
   // Sign-ups admitted in the window, by the campaign their first and last touch carried.
   const signUps = sql
     .exec<PersonTouch & { admitted_at: number }>(
-      `SELECT github_id, status, admitted_at, signup_campaign, ${selectTouch(columns.first)} AS first, ${selectTouch(columns.last)} AS last
+      `SELECT github_id, login, status, admitted_at, signup_campaign, ${selectTouch(columns.first)} AS first, ${selectTouch(columns.last)} AS last
          FROM people WHERE admitted_at >= ? AND admitted_at < ?`,
       from,
       to,
@@ -198,7 +213,7 @@ export function campaignReadout(sql: Sql, input: ReadoutInput): CampaignReadout 
     const marks = accounts.map(() => "?").join(", ");
     const people = sql
       .exec<PersonTouch>(
-        `SELECT github_id, status, signup_campaign, ${selectTouch(columns.first)} AS first, ${selectTouch(columns.last)} AS last
+        `SELECT github_id, login, status, signup_campaign, ${selectTouch(columns.first)} AS first, ${selectTouch(columns.last)} AS last
            FROM people WHERE github_id IN (${marks})`,
         ...accounts,
       )

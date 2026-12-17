@@ -200,7 +200,7 @@ export interface Service {
     /** Messages sent through the fake ALERT_EMAIL binding (with `email: true`). */
     emails: Array<{ from: string; to: string; raw: string }>;
     /** Calls to api.stripe.com: path, form body (decoded) and headers. */
-    stripe: Array<{ path: string; form: URLSearchParams; headers: Record<string, string>; method: string }>;
+    stripe: Array<{ path: string; form: URLSearchParams; headers: Record<string, string>; method: string; body: string }>;
     /** Calls to Resend (https://api.resend.com/emails): JSON body and headers. Nothing leaves the process. */
     resend: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
     /** Messages sent through the fake USER_EMAIL binding (Cloudflare Email Service, with `userEmail: true`). */
@@ -215,7 +215,7 @@ export interface Service {
   /** Answers calls to Google's OAuth endpoints (oauth2.googleapis.com, www.googleapis.com/oauth2): google-fixtures.ts's FakeGoogle. */
   setGoogle(handler: (url: string, init: RequestInit) => Response | Promise<Response>): void;
   /** Answers calls to api.stripe.com (default: a Checkout or portal session with a URL). */
-  setStripe(handler: (path: string, form: URLSearchParams, method: string) => Response | Promise<Response>): void;
+  setStripe(handler: (path: string, form: URLSearchParams, method: string, rawBody: string) => Response | Promise<Response>): void;
   setOpenRouter(handler: OpenRouterHandler): void;
   /** Answers GET https://api.github.com/users/<login> (default: a profile with no public email). */
   setGithubProfile(handler: (login: string) => Response | Promise<Response>): void;
@@ -237,6 +237,8 @@ export interface Service {
   setModerations(handler: OpenRouterHandler): void;
   /** Answers the status probe's calls to the public chat completions (default: a completion saying "ok"). */
   setStatusProbe(handler: OpenRouterHandler): void;
+  /** Answers any other outbound fetch (Cloudflare Access certs and GraphQL, directionallylocal.com). */
+  setExternalFetch(handler: (url: string, init: RequestInit) => Response | Promise<Response>): void;
   /** `origin`: the request's own scheme and host (default https://free.test), e.g. https://api.dl.new. */
   request(method: string, path: string, options?: { body?: unknown; token?: string; headers?: Record<string, string>; form?: Record<string, string>; ip?: string; origin?: string; cf?: Record<string, unknown> }): Promise<Response>;
   signIn(user: GitHubUserFixture, options?: { invite?: string; deviceId?: string }): Promise<Tokens>;
@@ -473,7 +475,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
   const clock = { now: NOW };
   const calls: Service["calls"] = { openRouter: [], luminal: [], liquid: [], openrelay: [], deepinfra: [], fireworks: [], autoloops: [], openai: [], moderations: [], githubTokens: [], githubGraphql: [], githubProfiles: [], webhooks: [], emails: [], stripe: [], resend: [], userEmail: [], statusProbes: [] };
   let resend = (_body: Record<string, unknown>): Response | Promise<Response> => Response.json({ id: `email-${calls.resend.length}` });
-  let stripe = (path: string, _form?: URLSearchParams, _method?: string): Response | Promise<Response> =>
+  let stripe = (path: string, _form?: URLSearchParams, _method?: string, _rawBody?: string): Response | Promise<Response> =>
     path === "/v1/checkout/sessions"
       ? Response.json({ id: `cs_test_${calls.stripe.length}`, url: `https://checkout.stripe.com/c/pay/cs_test_${calls.stripe.length}` })
       : Response.json({ id: "bps_test_1", url: "https://billing.stripe.com/p/session/test_1" });
@@ -506,6 +508,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
   let autoloops: OpenRouterHandler = () => completion(luminalUsage(100, 10));
   let moderations: OpenRouterHandler = () => Response.json({ id: "modr-1", model: "omni-moderation-latest", results: [{ flagged: false, categories: {}, category_scores: {} }] });
   let statusProbe: OpenRouterHandler = () => Response.json({ choices: [{ index: 0, message: { role: "assistant", content: "ok" } }] });
+  let externalFetch: ((url: string, init: RequestInit) => Response | Promise<Response>) | undefined;
   let openai: OpenRouterHandler = (body) => (body.stream ? responsesSse(responsesTextEvents("hi", responsesUsage(100, 10))) : openaiResponse(responsesUsage(100, 10)));
 
   const fetcher = async (input: string, init: RequestInit = {}): Promise<Response> => {
@@ -630,14 +633,16 @@ export async function createService(vars: Record<string, string> = {}, options: 
     if (url.startsWith("https://api.stripe.com/")) {
       const path = new URL(url).pathname;
       const method = init.method ?? "GET";
-      const form = method === "POST" ? new URLSearchParams(String(init.body)) : new URL(url).searchParams;
-      calls.stripe.push({ path, form, headers: Object.fromEntries(new Headers(init.headers).entries()), method });
-      return stripe(path, form, method);
+      const rawBody = init.body === undefined || init.body === null ? "" : String(init.body);
+      const form = method === "POST" ? new URLSearchParams(rawBody) : new URL(url).searchParams;
+      calls.stripe.push({ path, form, headers: Object.fromEntries(new Headers(init.headers).entries()), method, body: rawBody });
+      return stripe(path, form, method, rawBody);
     }
     if (/^https:\/\/(alerts\.test|discord\.com|hooks\.slack\.com|api\.telegram\.org)\//.test(url)) {
       calls.webhooks.push({ url, body: JSON.parse(String(init.body)) as Record<string, unknown> });
       return new Response("ok");
     }
+    if (externalFetch) return externalFetch(url, init);
     throw new Error(`unexpected fetch ${url}`);
   };
 
@@ -724,6 +729,9 @@ export async function createService(vars: Record<string, string> = {}, options: 
     },
     setStatusProbe: (next) => {
       statusProbe = next;
+    },
+    setExternalFetch: (next) => {
+      externalFetch = next;
     },
     setGoogle: (next) => {
       google = next;
