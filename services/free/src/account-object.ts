@@ -30,7 +30,7 @@ import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { InternalAccountError } from "./internal-accounts.js";
-import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, inFlightOn, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, recordTopupMeter, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
+import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
@@ -357,7 +357,7 @@ export interface PlanState {
 }
 
 export type ReserveResult =
-  | { ok: true; reservationId: string; amount: number; maxTokens: number; source: Source; paid: boolean; allowance: Allowance; /** ENG-514 slice 2: the global stop-loss reservation this attempt was admitted under. */ stopLoss?: { id: string; estimateUsd: number }; /** A personal notice is due (personal-notice.ts). */ noticeDue?: true }
+  | { ok: true; reservationId: string; amount: number; maxTokens: number; source: Source; paid: boolean; allowance: Allowance; /** ENG-514 slice 2: the global stop-loss reservation this attempt was admitted under. */ stopLoss?: { id: string; estimateUsd: number }; /** A personal notice is due (personal-notice.ts). */ noticeDue?: true; /** ENG-719: a one-time admin-grant notice may be due; read the cheap meta flag. */ grantNoticeDue?: true }
   /** A paid plan's meter (ReserveMeter) has no room left for this request. */
   | { ok: false; code: "plan_limit"; meter: ReserveMeter; used: number; allowance: Allowance; /** The plan's weekly real-token cap stopped it (ENG-317). */ cost?: true }
   | { ok: false; code: "not_invited" | "suspended" | "blocked"; allowance: Allowance }
@@ -724,9 +724,15 @@ export class AccountObject extends DurableObject<AccountEnv> {
     shadowCapCounted?: number;
   }): Promise<ReserveResult> {
     const result = await this.#reserve(input);
+    if (!result.ok) return result;
     // A personal notice due today (personal-notice.ts) rides on the reservation the request makes
-    // anyway: only then does the request path call claimPersonalNotice.
-    return result.ok && accountNoticeDue(this.ctx.storage.sql, input.now) ? { ...result, noticeDue: true } : result;
+    // anyway: only then does the request path call claimPersonalNotice. ENG-719: the admin-grant
+    // notice rides the same way, behind a cheap meta flag so the request path skips the RPC when
+    // no grant is pending.
+    const extra: { noticeDue?: true; grantNoticeDue?: true } = {};
+    if (accountNoticeDue(this.ctx.storage.sql, input.now)) extra.noticeDue = true;
+    if (grantNoticeDue(this.ctx.storage.sql, input.now)) extra.grantNoticeDue = true;
+    return extra.noticeDue || extra.grantNoticeDue ? { ...result, ...extra } : result;
   }
 
   async #reserve(input: Parameters<AccountObject["reserve"]>[0]): Promise<ReserveResult> {
@@ -1132,7 +1138,14 @@ export class AccountObject extends DurableObject<AccountEnv> {
 
   /** ENG-719: claims a one-time in-tool grant notice: true only the first time ever for this grant id. */
   async claimGrantNotice(grantId: string, now: number): Promise<boolean> {
-    return claimGrantNotice(this.ctx.storage.sql, grantId, now);
+    const claimed = claimGrantNotice(this.ctx.storage.sql, grantId, now);
+    refreshGrantNoticeFlag(this.ctx.storage.sql, now);
+    return claimed;
+  }
+
+  /** ENG-719: clears the pending-grant flag once the request path has settled the notice. */
+  async settleGrantNotice(now: number): Promise<void> {
+    refreshGrantNoticeFlag(this.ctx.storage.sql, now);
   }
 
   /** ENG-702: claims one of the Free plan's weekly prompt emails (free_80 warning, free_100 cap) atomically. */
@@ -1796,6 +1809,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       this.ctx.storage.sql
         .exec("INSERT INTO topups (id, tokens, used, created_at, expires_at, model, real) VALUES (?, ?, 0, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id", input.id, stored, input.createdAt, input.expiresAt, input.model ?? null, input.real ? 1 : 0)
         .toArray().length > 0;
+    if (created && input.id.startsWith("grant:") && !input.id.startsWith("grant:auto-cap-")) markGrantNoticePending(this.ctx.storage.sql);
     const row = this.ctx.storage.sql.exec<{ tokens: number; used: number; expires_at: number }>("SELECT tokens, used, expires_at FROM topups WHERE id = ?", input.id).toArray()[0];
     return { created, tokens: row?.tokens ?? stored, used: row?.used ?? 0, expiresAt: row?.expires_at ?? input.expiresAt };
   }
@@ -1843,6 +1857,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       row.used_usd,
       row.model,
     );
+    if (row.id.startsWith("grant:") && !row.id.startsWith("grant:auto-cap-")) markGrantNoticePending(this.ctx.storage.sql);
   }
 
   /** The DeepSeek top-up packs still spendable at `now` (ENG-366): each with its counted left and expiry, oldest first. */

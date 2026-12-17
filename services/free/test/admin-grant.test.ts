@@ -5,6 +5,7 @@ import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { accountObjectName, parseAccountId } from "../src/accounts.js";
 import { DEFAULT_GRANT_DAYS, MAX_GRANT_REAL_TOKENS, parseTokenGrant, TOKEN_GRANT_USAGE } from "../src/grant.js";
 import { adminCookie } from "./admin-web.js";
+import { realTokenLabel } from "../src/topup-pack.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -626,6 +627,14 @@ describe("an account's bonuses on the account view (ENG-121)", () => {
 });
 
 describe("an admin's one-time token grant: one-time in-tool notice (ENG-719)", () => {
+  it("formats real token counts for the notice", () => {
+    assert.equal(realTokenLabel(987_654_321), "987.7M");
+    assert.equal(realTokenLabel(999_999_999), "1B");
+    assert.equal(realTokenLabel(1_500_000_000), "1.5B");
+    assert.equal(realTokenLabel(1_000_000_000), "1B");
+    assert.equal(realTokenLabel(500_000), "500K");
+  });
+
   it("shows the grant once in the answer and x-dl-notice, then never again", async () => {
     const service = await world({ FREE_PLAN_WEEKLY_REAL_TOKENS: "1000000" });
     const adminToken = await admin(service);
@@ -648,6 +657,59 @@ describe("an admin's one-time token grant: one-time in-tool notice (ENG-719)", (
     assert.equal(second.headers.get("x-dl-notice"), null);
     const secondBody = (await second.json()) as any;
     assert.ok(!secondBody.choices[0].message.content.includes("tokens from dl.new"), secondBody.choices[0].message.content);
+  });
+
+  it("shows a partly-used grant's real tokens left, rounded, and never the raw count", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_REAL_TOKENS: "1000000" });
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
+    const { key, account } = await freeAccount(service, { id: 8902, login: "partlyused", email: "partlyused@example.com" });
+    const made = await grant(service, adminToken, account, { id: "eng719-part", realTokens: 1_000_000_000, days: 30 });
+    assert.equal(made.status, 200);
+    const state = (service.namespaces.ACCOUNT!.instances.get(accountObjectName(account)) as { state: { db: { prepare(sql: string): { run(...values: unknown[]): unknown } } } }).state;
+    state.db.prepare("UPDATE topups SET used = ? WHERE id = ?").run(788_430, "grant:eng719-part");
+    const until = new Date(made.body.grant.expiresAt).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+    const line = `You have 987.7M DeepSeek tokens from dl.new until ${until}. See dl.new/usage`;
+
+    const first = await chat(service, key);
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal(first.headers.get("x-dl-notice"), line);
+    const firstBody = (await first.json()) as any;
+    assert.ok(firstBody.choices[0].message.content.includes(line), firstBody.choices[0].message.content);
+    assert.ok(!firstBody.choices[0].message.content.includes("987700000"), firstBody.choices[0].message.content);
+    await service.settle();
+
+    const second = await chat(service, key);
+    assert.equal(second.status, 200, await second.clone().text());
+    assert.equal(second.headers.get("x-dl-notice"), null);
+    const secondBody = (await second.json()) as any;
+    assert.ok(!secondBody.choices[0].message.content.includes("tokens from dl.new"), secondBody.choices[0].message.content);
+  });
+
+  it("recomputes the flag for an account from before it existed, then clears it", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_REAL_TOKENS: "1000000" });
+    const adminToken = await admin(service);
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
+    const { key, account } = await freeAccount(service, { id: 8903, login: "backfill", email: "backfill@example.com" });
+    const made = await grant(service, adminToken, account, { id: "eng719-backfill", realTokens: 1_000_000, days: 30 });
+    assert.equal(made.status, 200);
+    const state = (service.namespaces.ACCOUNT!.instances.get(accountObjectName(account)) as {
+      state: { db: { prepare(sql: string): { run(...values: unknown[]): unknown; get(...values: unknown[]): { value?: string } | undefined } } };
+    }).state;
+    assert.equal(state.db.prepare("SELECT value FROM meta WHERE key = 'plan_grant_notice'").get()?.value, "1");
+    state.db.prepare("DELETE FROM meta WHERE key = 'plan_grant_notice'").run();
+    const until = new Date(made.body.grant.expiresAt).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+    const line = `You have 1M DeepSeek tokens from dl.new until ${until}. See dl.new/usage`;
+
+    const first = await chat(service, key);
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal(first.headers.get("x-dl-notice"), line);
+    await service.settle();
+    assert.equal(state.db.prepare("SELECT value FROM meta WHERE key = 'plan_grant_notice'").get()?.value, "0");
+
+    const second = await chat(service, key);
+    assert.equal(second.status, 200, await second.clone().text());
+    assert.equal(second.headers.get("x-dl-notice"), null);
   });
 
   it("does not show a grant notice for a pack or claim, or an account with no grant", async () => {
