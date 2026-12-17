@@ -6,6 +6,7 @@ import { adminCookie } from "./admin-web.js";
 import { readFreeConfig } from "../src/config.js";
 import { ULTRAFAST_MODEL } from "../src/models.js";
 import { capacityCounted, capacityLimits, fastPlanOf, planLimits, standardPlanOf, ultrafastCounted } from "../src/plans.js";
+import { planAllowanceText } from "../src/plan-prices.js";
 
 /**
  * ENG-751: Ultra Fast and Standard at once.
@@ -135,6 +136,15 @@ describe("ENG-751 A: a Standard↔Fast switch keeps the plan being left", () => 
     assert.equal((await service.request("POST", "/admin/people/100/kept-plan", { headers: { cookie }, body: { tier: "fast60", until: "2020-01-01" } })).status, 400);
   });
 
+  it("the Fast line's allowance line names its one model, never the raw Ultra Fast id", () => {
+    const cfg = config();
+    assert.equal(planAllowanceText("fast60", cfg), "DeepSeek V4.1 Flash Ultra Fast ~120M/week");
+    assert.equal(planAllowanceText("fast20", cfg), "DeepSeek V4.1 Flash Ultra Fast ~40M/week");
+    assert.equal(planAllowanceText("fast60", cfg).includes("deepseek/deepseek-v4.1-flash-ultrafast"), false);
+    // The Standard plans' line is unchanged.
+    assert.match(planAllowanceText("plus", cfg), /^300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1\.5M Kimi on top$/);
+  });
+
   it("transition-week count: a Fast-only account's usage under the old id adds to the Ultra Fast counter; a mixed account's does not", () => {
     const counted = { [MODEL]: 500, [ULTRAFAST_MODEL]: 100 };
     assert.equal(ultrafastCounted({ tier: "fast60" }, counted), 600);
@@ -203,11 +213,16 @@ describe("ENG-751 B: the two DeepSeek entries", () => {
       [MODEL, "luminal", "ok"],
       [ULTRAFAST_MODEL, "fireworks", "ok"],
     ]);
-    // /v1/usage shows both bars with their own limits.
+    // /v1/usage shows both bars with their own limits and counters: one request each (510
+    // counted), never the Standard DeepSeek count added onto the Ultra Fast bar.
     const usage = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
-    const bars = Object.fromEntries(usage.models.map((model: any) => [model.model, model.realLimit]));
-    assert.equal(bars[MODEL], 300_000_000);
-    assert.equal(bars[ULTRAFAST_MODEL], 120_000_000);
+    const bars = Object.fromEntries(usage.models.map((model: any) => [model.model, model]));
+    assert.equal(bars[MODEL].realLimit, 300_000_000);
+    assert.equal(bars[ULTRAFAST_MODEL].realLimit, 120_000_000);
+    assert.equal(bars[MODEL].countedUsed, 510);
+    assert.equal(bars[MODEL].requests, 1);
+    assert.equal(bars[ULTRAFAST_MODEL].countedUsed, 510);
+    assert.equal(bars[ULTRAFAST_MODEL].requests, 1);
     // The admin plan view carries both bars too.
     const plan = (await (await service.request("GET", "/admin/people/100/plan", { headers: { cookie } })).json()) as any;
     const barsAdmin = plan.models.map((bar: any) => bar.model);

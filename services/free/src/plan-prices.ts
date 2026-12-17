@@ -208,6 +208,12 @@ export function rateName(model: string): string {
  */
 export function planAllowanceText(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): string {
   const limits = planLimits(plan, config, extra);
+  // ENG-751: the Fast line's one model is the Ultra Fast entry (not a budget-model id), so it
+  // keeps its single figure, as planBudgetLines and planDescription do for a one-model plan.
+  if (isFastPlan(plan)) {
+    const only = limits[0];
+    return only ? `${only.name} ${approxTokens(only.realTokens)}/week` : "";
+  }
   const menu = limits.filter((limit) => inBudget(limit.model)).map((limit) => `${allowanceTokens(limit.realTokens)} ${rateName(limit.model)}`).join(", or ");
   const own = limits.filter((limit) => !inBudget(limit.model)).map((limit) => `, plus ${allowanceTokens(limit.realTokens)} ${rateName(limit.model)} on top`).join("");
   return `${menu} a week${own}`;

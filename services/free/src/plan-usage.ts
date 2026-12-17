@@ -130,7 +130,9 @@ export function planUsageView(input: {
   const topupRowOf = (model: string) => topup.models.find((row) => row.model === model);
   const modelView = (model: string, name: string, limit?: { realTokens: number; countedTokens: number }) => {
     const row = rowOf(model);
-    const legacy = model === ULTRAFAST_MODEL ? rowOf(DEEPSEEK_MODEL) : undefined;
+    // Only a Fast-only account's earlier DeepSeek count belongs to the Ultra Fast bar (a mixed
+    // account's Standard DeepSeek row is its own meter and must never be added in).
+    const legacy = legacyMerged && model === ULTRAFAST_MODEL ? rowOf(DEEPSEEK_MODEL) : undefined;
     const topupRow = topupRowOf(model);
     // The plan's bar leaves out what a free trial used this week (trials.ts): it never counts against the plan.
     const counted = Math.max(0, (row?.counted ?? 0) + (legacy?.counted ?? 0) - (limit ? (row?.trialCounted ?? 0) : 0));
