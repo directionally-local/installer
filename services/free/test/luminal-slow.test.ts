@@ -104,7 +104,7 @@ describe("Luminal slowing people down", () => {
     assert.match(body, /Timeouts \(no first byte in time\): 0\n/);
     assert.match(body, /People affected: 2\n/);
     assert.match(body, /Serving now: Luminal\n/);
-    assert.match(body, /To switch to OpenRouter: open https:\/\/free\.test\/admin\?view=tools#upstream → Routing → OpenRouter \(it spends OpenRouter credit until you switch back\)/);
+    assert.match(body, /To switch to OpenRouter: open https:\/\/admin\.directionallylocal\.com\/admin\?view=tools#upstream → Routing → OpenRouter \(it spends OpenRouter credit until you switch back\)/);
     assert.match(body, /Admin requests count here: they're real traffic\./);
 
     // More 429s within 30 minutes: no second email.
@@ -159,7 +159,7 @@ describe("Luminal slowing people down", () => {
     const closed = luminalEmails(service).at(-1)!;
     assert.equal(closed.subject, "dl free tier: Luminal alert cleared (no Luminal requests in 30 min)");
     assert.match(closed.body, /nothing tested it either/);
-    assert.match(closed.body, /Serving now: OpenRouter\. It spends OpenRouter credit until you switch back: open https:\/\/free\.test\/admin\?view=tools#upstream → Routing → Luminal\./);
+    assert.match(closed.body, /Serving now: OpenRouter\. It spends OpenRouter credit until you switch back: open https:\/\/admin\.directionallylocal\.com\/admin\?view=tools#upstream → Routing → Luminal\./);
     await chat(service, people[0]!);
     assert.equal(luminalEmails(service).length, 2);
   });

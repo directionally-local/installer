@@ -694,7 +694,7 @@ describe("spend alerts", () => {
     assert.match(head, /\r\nContent-Transfer-Encoding: base64$/);
     const text = new TextDecoder().decode(Uint8Array.from(atob(body.replace(/\r\n/g, "")), (char) => char.charCodeAt(0)));
     assert.match(text, /^dl free tier: \$200 of the \$250 weekly cap used \(80%\)\. Resets Mon 00:00 UTC\./);
-    assert.match(text, /Admin dashboard: https:\/\/free\.test\/admin/);
+    assert.match(text, /Admin dashboard: https:\/\/admin\.directionallylocal\.com\/admin/);
     assert.equal(service.calls.webhooks.length, 0);
   });
 

@@ -7,7 +7,7 @@
 Two products in one repo:
 
 - **`dl` CLI** (`src/`): the installer and launcher (`npm i -g directionallylocal`, `curl -fsSL https://dl.new | sh`) that puts open models on the user's coding agent.
-- **The dl router** (`services/free/`): the Cloudflare Worker `directionallylocal-free` that serves `api.dl.new/v1/*`, `api.dl.new/anthropic/*` and free.directionallylocal.com. Models in `services/free/src/models.ts`, providers in `services/free/src/providers.ts`, plans in `services/free/src/plan-prices.ts`, caching weight in `services/free/src/config.ts`.
+- **The dl router** (`services/free/`): the Cloudflare Worker `directionallylocal-free` that serves `api.dl.new/v1/*`, `api.dl.new/anthropic/*`, admin.directionallylocal.com and free.directionallylocal.com. Models in `services/free/src/models.ts`, providers in `services/free/src/providers.ts`, plans in `services/free/src/plan-prices.ts`, caching weight in `services/free/src/config.ts`.
 
 Also here: `site/` (Worker `directionallylocal-run`, serves the server install script) and `services/name`, `services/shared`, `services/types`, `services/dashboard` (smaller Workers and shared code the router is built from).
 

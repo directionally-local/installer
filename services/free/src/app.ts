@@ -28,6 +28,7 @@ import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSigna
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
+import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
 import { modelsLeftDark, userErrorRollup } from "./routing-safety.js";
 import { policyOf, waitText } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
@@ -275,6 +276,8 @@ const DEVICE_CONFIRM_TTL_MS = 10 * 60_000;
 const ADMIN_COOKIE = "__Host-dl_admin";
 /** Binds an admin GitHub round trip to the browser that started it. */
 const ADMIN_OAUTH_COOKIE = "__Host-dl_admin_oauth";
+/** ENG-736: the admin-host flow's state binding, shared with the free-host OAuth callback. */
+const ADMIN_SHARED_OAUTH_COOKIE = "__Secure-dl_admin_oauth";
 const ADMIN_SESSION_TTL_S = 3600;
 /**
  * The OAuth app's one registered callback. GitHub matches redirect URIs exactly, so admin
@@ -736,6 +739,9 @@ export default createHandler();
 async function route(c: Ctx): Promise<Response> {
   const path = c.url.pathname.replace(/\/+$/, "") || "/";
   const method = c.request.method;
+  if (c.url.hostname === ADMIN_HOST && path === "/" && (method === "GET" || method === "HEAD")) {
+    return new Response(null, { status: 302, headers: { location: "/admin", "cache-control": "no-store" } });
+  }
   if (path === "/health") return json({ ok: true, service: "free", version: VERSION });
   if (path === "/live") return liveDashboard(c, directory);
   if (path === EXPORT_PATH) return exportDurableObjects(c);
@@ -803,6 +809,7 @@ async function route(c: Ctx): Promise<Response> {
 
   // The refresh-token → admin JWT exchange, for scripts and timers (no browser session needed).
   if (method === "POST" && path === "/admin/session") return adminSessionExchange(c);
+  if (method === "GET" && path === "/admin/signin/handoff") return adminSignInHandoff(c);
   if (path === "/admin" || path === "/admin/signin" || path === "/admin/signout" || path.startsWith("/admin/dashboard/")) return adminWeb(c, path, method);
 
   if (path === "/email-log" || path.startsWith("/email-log/")) return emailLogRoute(c, method, path);
@@ -1682,14 +1689,14 @@ function servingContext(c: Ctx, config: FreeConfig, model: FreeModel, spend: Pro
     // When nothing serves, say why: the model's own provider's block (providers.ts upstreamBlock).
     ...(serving === "none" && model.provider !== "openrouter" ? { block: upstreamBlock(config, model, model.provider, spend ?? { usedUsd: {}, weekUsd: {} }) } : {}),
     openRouterConfigured: c.config.openRouterApiKey !== undefined,
-    switchUrl: `${c.base}/admin?view=tools#upstream`,
+    switchUrl: `${ADMIN_URL}?view=tools#upstream`,
   };
 }
 
 /** `alert` without a request: for cron runs too. */
 async function deliver(c: Pick<Ctx, "config" | "env" | "fetch" | "base" | "now">, alerts: readonly Alert[]): Promise<void> {
   if (alerts.length === 0) return;
-  await deliverAlerts({ alerts, config: c.config, emailBinding: c.env.ALERT_EMAIL, fetch: c.fetch, adminUrl: `${c.base}/admin`, now: c.now() });
+  await deliverAlerts({ alerts, config: c.config, emailBinding: c.env.ALERT_EMAIL, fetch: c.fetch, adminUrl: ADMIN_URL, now: c.now() });
 }
 
 /** The old token top-up lasted 30 days; a late webhook for one still grants it that long. */
@@ -7163,7 +7170,7 @@ async function safetyIdentifier(githubId: number): Promise<string> {
 }
 
 /** Where the owner blocks or unblocks someone by hand: the admin Tools tab's form. */
-const blockUrl = (c: Ctx) => `${c.base}/admin?view=tools#block`;
+const blockUrl = (c: Ctx) => `${ADMIN_URL}?view=tools#block`;
 
 /** What the Directory needs to claim a moderation review for a high label; undefined with moderation off. */
 function moderationLimits(config: FreeConfig): ModerationLimits | undefined {
@@ -9882,6 +9889,7 @@ function adminCookie(value: string, maxAge: number): string {
 }
 
 const CLEAR_ADMIN_OAUTH = `${ADMIN_OAUTH_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+const CLEAR_ADMIN_SHARED_OAUTH = `${ADMIN_SHARED_OAUTH_COOKIE}=; Domain=${ADMIN_COOKIE_DOMAIN}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 
 interface AdminSession extends Identity {
   sid: string;
@@ -10377,12 +10385,15 @@ async function adminE2E(c: Ctx, rest: string, method: string, config: FreeConfig
 async function adminSignIn(c: Ctx): Promise<Response> {
   const retry = await limited(c, `admin-signin:ip:${c.ipNet}`, LIMITS.adminSignInIp);
   if (retry !== undefined) return signInPage(`Too many sign-in attempts. Try again in ${Math.ceil(retry / 60)} minutes.`, 429);
-  const begun = await auth(c).beginAdminOAuth(c.now());
+  const onAdminHost = c.url.hostname === ADMIN_HOST;
+  const begun = await auth(c).beginAdminOAuth(c.now(), onAdminHost ? ADMIN_ORIGIN : undefined);
   return new Response(null, {
     status: 302,
     headers: {
-      location: githubAuthorizeUrl({ clientId: c.config.githubClientId }, `${c.base}${CALLBACK_PATH}`, begun.state),
-      "set-cookie": `${ADMIN_OAUTH_COOKIE}=${begun.browser}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
+      location: githubAuthorizeUrl({ clientId: c.config.githubClientId }, `${onAdminHost ? OAUTH_CALLBACK_ORIGIN : c.base}${CALLBACK_PATH}`, begun.state),
+      "set-cookie": onAdminHost
+        ? `${ADMIN_SHARED_OAUTH_COOKIE}=${begun.browser}; Domain=${ADMIN_COOKIE_DOMAIN}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`
+        : `${ADMIN_OAUTH_COOKIE}=${begun.browser}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
       "cache-control": "no-store",
       "referrer-policy": "no-referrer",
     },
@@ -10394,12 +10405,17 @@ async function adminCallback(c: Ctx, callbackPath: string): Promise<Response> {
   // GitHub's redirect back is a top-level navigation: no cross-site form can drive it.
   if (!sameOrigin(c)) return donePage("Sign-in not accepted", "Start the dashboard sign-in from /admin itself.", 403);
   const state = c.url.searchParams.get("state");
-  const browser = readCookie(c.request, ADMIN_OAUTH_COOKIE);
+  const browser = readCookie(c.request, ADMIN_OAUTH_COOKIE) ?? readCookie(c.request, ADMIN_SHARED_OAUTH_COOKIE);
   const clear = { "set-cookie": CLEAR_ADMIN_OAUTH };
-  if (!state || !browser || !(await auth(c).claimAdminOAuthState(state, browser, c.now()))) {
-    return deniedPage("Sign-in expired", "This sign-in link is invalid, used or expired. Start again.", 400, clear);
+  const withClears = (response: Response): Response => {
+    response.headers.append("set-cookie", CLEAR_ADMIN_SHARED_OAUTH);
+    return response;
+  };
+  const claim = state && browser ? await auth(c).claimAdminOAuthState(state, browser, c.now()) : undefined;
+  if (!claim) {
+    return withClears(deniedPage("Sign-in expired", "This sign-in link is invalid, used or expired. Start again.", 400, clear));
   }
-  if (c.url.searchParams.get("error")) return deniedPage("Sign-in cancelled", "GitHub sign-in was cancelled.", 400, clear);
+  if (c.url.searchParams.get("error")) return withClears(deniedPage("Sign-in cancelled", "GitHub sign-in was cancelled.", 400, clear));
   const code = c.url.searchParams.get("code");
   const user = code
     ? await githubUserFromCode(
@@ -10410,8 +10426,20 @@ async function adminCallback(c: Ctx, callbackPath: string): Promise<Response> {
         "directionallylocal-free",
       )
     : undefined;
-  if (!user) return deniedPage("GitHub sign-in failed", "GitHub didn't confirm who you are. Try again.", 502, clear);
-  if (!c.config.adminGithubIds.has(user.id)) return deniedPage("Admins only", `${user.login} isn't an admin of the free tier.`, 403, clear);
+  if (!user) return withClears(deniedPage("GitHub sign-in failed", "GitHub didn't confirm who you are. Try again.", 502, clear));
+  if (!c.config.adminGithubIds.has(user.id)) return withClears(deniedPage("Admins only", `${user.login} isn't an admin of the free tier.`, 403, clear));
+
+  if (claim.targetOrigin) {
+    const handoff = await auth(c).issueAdminHandoff({ githubId: user.id, login: user.login, targetOrigin: claim.targetOrigin, now: c.now() });
+    const headers = new Headers({
+      location: `${claim.targetOrigin}/admin/signin/handoff?code=${encodeURIComponent(handoff)}`,
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+    });
+    headers.append("set-cookie", CLEAR_ADMIN_OAUTH);
+    headers.append("set-cookie", CLEAR_ADMIN_SHARED_OAUTH);
+    return new Response(null, { status: 302, headers });
+  }
 
   const iat = Math.floor(c.now() / 1000);
   const token = await signJwt(
@@ -10419,6 +10447,26 @@ async function adminCallback(c: Ctx, callbackPath: string): Promise<Response> {
     await signingKey(c.config),
   );
   const response = signedInPage(user.login, clear);
+  response.headers.append("set-cookie", CLEAR_ADMIN_SHARED_OAUTH);
+  response.headers.append("set-cookie", adminCookie(token, ADMIN_SESSION_TTL_S));
+  return response;
+}
+
+/** ENG-736: finishes an admin-host sign-in on admin.directionallylocal.com with a one-time handoff code. */
+async function adminSignInHandoff(c: Ctx): Promise<Response> {
+  if (c.url.origin !== ADMIN_ORIGIN) return deniedPage("Not here", "Sign-in handoffs are only accepted on admin.directionallylocal.com.", 403);
+  const retry = await limited(c, `admin-signin:ip:${c.ipNet}`, LIMITS.adminSignInIp);
+  if (retry !== undefined) return signInPage(`Too many sign-in attempts. Try again in ${Math.ceil(retry / 60)} minutes.`, 429);
+  const code = c.url.searchParams.get("code");
+  const claim = code ? await auth(c).claimAdminHandoff(code, ADMIN_ORIGIN, c.now()) : undefined;
+  if (!claim) return deniedPage("Sign-in expired", "This sign-in link is invalid, used or expired. Start again.", 400);
+  if (!c.config.adminGithubIds.has(claim.githubId)) return deniedPage("Admins only", `${claim.login} isn't an admin of the free tier.`, 403);
+  const iat = Math.floor(c.now() / 1000);
+  const token = await signJwt(
+    { iss: ISSUER, typ: "admin", sub: String(claim.githubId), login: claim.login, sid: `admin_${randomToken(16)}`, iat, exp: iat + ADMIN_SESSION_TTL_S },
+    await signingKey(c.config),
+  );
+  const response = signedInPage(claim.login, {});
   response.headers.append("set-cookie", adminCookie(token, ADMIN_SESSION_TTL_S));
   return response;
 }
