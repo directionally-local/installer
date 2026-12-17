@@ -107,6 +107,8 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
       };
     }),
     grants: (await accountObject.tokenGrants(now)).map((grant) => ({ id: grant.id, model: grant.model, tokens: grant.tokens, used: grant.used, left: grant.left, expiresAt: new Date(grant.expiresAt).toISOString() })),
+    // ENG-726: tokens/used are counted units like grants; history includes spent and expired rows.
+    grantHistory: (await accountObject.tokenGrantHistory(now)).map((row) => ({ id: row.id, model: row.model, tokens: row.tokens, used: row.used, createdAt: new Date(row.createdAt).toISOString(), expiresAt: new Date(row.expiresAt).toISOString(), status: row.status })),
     // The plan route's own answer for DeepSeek, then what the request path does with it: a
     // refusal a grant can still carry (it comes off the grant, never the plan's week), and the
     // reservation's walls for a served request.
