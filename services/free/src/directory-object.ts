@@ -14,7 +14,7 @@ import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, looku
 import type { DownloadCount, InstallCount } from "./telemetry.js";
 import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type Touch, type WebFunnelRow, type WebStep } from "./web-signup.js";
 import { campaignReadout as readCampaigns, type CampaignReadout, type ReadoutInput } from "./campaign-readout.js";
-import { liveFunnelStats, liveReferralStats, type LiveExclusions, type LiveFunnelStats, type LiveReferrals } from "./live-stats.js";
+import { liveFunnelStats, liveRangeStats, liveReferralStats, type LiveBucket, type LiveExclusions, type LiveFunnelStats, type LiveRangeStats, type LiveReferrals } from "./live-stats.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
@@ -5170,8 +5170,30 @@ export class DirectoryObject extends DurableObject {
   }
 
   /** ENG-720: the live business dashboard's referral counts for the last 28 days (live-stats.ts). */
-  async liveReferrals(input: { now: number } & LiveExclusions): Promise<LiveReferrals> {
+  async liveReferrals(input: { now: number; from?: number; to?: number } & LiveExclusions): Promise<LiveReferrals> {
     return liveReferralStats(this.ctx.storage.sql, input);
+  }
+
+  /** ENG-737: funnel totals and per-bucket sign-ups/paid for a selected range (live-stats.ts). */
+  async liveRange(input: { from: number; to: number; bucket: LiveBucket } & LiveExclusions): Promise<LiveRangeStats> {
+    return liveRangeStats(this.ctx.storage.sql, input);
+  }
+
+  /** ENG-737: earliest timestamp on record across funnel events and admitted people, or null. */
+  async liveEarliest(): Promise<number | null> {
+    let earliest: number | null = null;
+    const consider = (value: unknown) => {
+      if (typeof value === "number" && Number.isFinite(value) && (earliest === null || value < earliest)) earliest = value;
+    };
+    for (const query of ["SELECT MIN(at) AS at FROM funnel_events", "SELECT MIN(admitted_at) AS at FROM people"]) {
+      try {
+        const row = this.ctx.storage.sql.exec<{ at: number | null }>(query).toArray()[0];
+        consider(row?.at);
+      } catch {
+        // A missing table contributes no timestamp.
+      }
+    }
+    return earliest;
   }
 
   /** GET /admin/funnel/refused: the free_refused rows in the window, by GitHub id and gate (ENG-561). */

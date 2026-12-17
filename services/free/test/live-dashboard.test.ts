@@ -9,6 +9,7 @@ import {
   allowedEmails,
   checkAccess,
   cloudflareVisits,
+  cloudflareVisitsRange,
   liveExclusions,
   resetAccessKeyCache,
   siteFunnel,
@@ -18,6 +19,8 @@ import {
   verifyAccessToken,
   type MrrData,
 } from "../src/live-dashboard.js";
+import { liveHref } from "../src/live-dashboard-page.js";
+import { resolveLiveRange } from "../src/live-stats.js";
 
 /**
  * ENG-720: the live business dashboard at GET /live. Pure tests for every source (Stripe
@@ -202,6 +205,48 @@ describe("live dashboard: site visits (Cloudflare GraphQL)", () => {
     await assert.rejects(cloudflareVisits({ zoneId: "zone123", token: "cf-token", now: NOW, fetch: errors, signal: signal() }), /Cloudflare GraphQL: invalid zone/);
     await assert.rejects(cloudflareVisits({ zoneId: "zone123", token: undefined, now: NOW, fetch: errors, signal: signal() }), /CF_ANALYTICS_TOKEN is not set/);
     await assert.rejects(cloudflareVisits({ zoneId: undefined, token: "cf-token", now: NOW, fetch: errors, signal: signal() }), /CF_ANALYTICS_ZONE_ID is not set/);
+  });
+});
+
+describe("live dashboard: range site visits (Cloudflare GraphQL)", () => {
+  it("asks for the selected window and sums real-browser HTML page loads, bots left out", async () => {
+    let seen: { query: string; variables: Record<string, string> } | undefined;
+    const fetcher: Fetch = async (url, init) => {
+      assert.equal(String(url), "https://api.cloudflare.com/client/v4/graphql");
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer cf-token");
+      seen = JSON.parse(String(init?.body)) as { query: string; variables: Record<string, string> };
+      return Response.json({
+        data: {
+          viewer: {
+            zones: [
+              {
+                range: [
+                  { count: 10, dimensions: { userAgentBrowser: "Chrome" } },
+                  { count: 5, dimensions: { userAgentBrowser: "HeadlessBot" } },
+                ],
+              },
+            ],
+          },
+        },
+      });
+    };
+    const fromMs = Date.UTC(2026, 11, 10);
+    const toMs = Date.UTC(2026, 11, 17);
+    const visits = await cloudflareVisitsRange({ zoneId: "zone123", token: "cf-token", fromMs, toMs, fetch: fetcher, signal: signal() });
+    assert.equal(visits, 10);
+    assert.equal(seen?.variables.z, "zone123");
+    assert.equal(seen?.variables.t0, "2026-12-10T00:00:00Z");
+    assert.equal(seen?.variables.t1, "2026-12-17T00:00:00Z");
+    assert.match(seen?.query ?? "", /range: httpRequestsAdaptiveGroups/);
+    assert.match(seen?.query ?? "", /edgeResponseContentTypeName: "html"/);
+    assert.match(seen?.query ?? "", /requestSource: "eyeball"/);
+  });
+
+  it("surfaces GraphQL errors and missing settings as errors", async () => {
+    const errors: Fetch = async () => Response.json({ errors: [{ message: "invalid zone" }] });
+    await assert.rejects(cloudflareVisitsRange({ zoneId: "zone123", token: "cf-token", fromMs: NOW - DAY, toMs: NOW, fetch: errors, signal: signal() }), /Cloudflare GraphQL: invalid zone/);
+    await assert.rejects(cloudflareVisitsRange({ zoneId: "zone123", token: undefined, fromMs: NOW - DAY, toMs: NOW, fetch: errors, signal: signal() }), /CF_ANALYTICS_TOKEN is not set/);
+    await assert.rejects(cloudflareVisitsRange({ zoneId: undefined, token: "cf-token", fromMs: NOW - DAY, toMs: NOW, fetch: errors, signal: signal() }), /CF_ANALYTICS_ZONE_ID is not set/);
   });
 });
 
@@ -392,8 +437,9 @@ async function liveWorld(overrides: Record<string, string> = {}): Promise<{ serv
 }
 
 /** Stubs for every outbound source: Stripe, Cloudflare Access certs, Cloudflare GraphQL, the site API. */
-function stubSources(service: Service, options: { stripe?: "ok" | "down" } = {}): { stripeCalls: Array<{ path: string; method: string; body: string }> } {
+function stubSources(service: Service, options: { stripe?: "ok" | "down" } = {}): { stripeCalls: Array<{ path: string; method: string; body: string }>; externalUrls: string[] } {
   const stripeCalls: Array<{ path: string; method: string; body: string }> = [];
+  const externalUrls: string[] = [];
   const mode = options.stripe ?? "ok";
   service.setStripe((path, _form, method, rawBody) => {
     stripeCalls.push({ path, method, body: rawBody });
@@ -420,6 +466,7 @@ function stubSources(service: Service, options: { stripe?: "ok" | "down" } = {})
     throw new Error(`unexpected Stripe call ${method} ${path}`);
   });
   service.setExternalFetch((url) => {
+    externalUrls.push(url);
     if (url === `https://${JWT_TEAM}/cdn-cgi/access/certs`) return Response.json({ keys: [publicJwk] });
     if (url === "https://api.cloudflare.com/client/v4/graphql") {
       return Response.json({
@@ -427,24 +474,26 @@ function stubSources(service: Service, options: { stripe?: "ok" | "down" } = {})
           viewer: {
             zones: [
               {
-                today: [{ count: 10, dimensions: { userAgentBrowser: "Chrome" } }],
-                week: [{ count: 100, dimensions: { userAgentBrowser: "Chrome" } }],
-                month: [{ count: 400, dimensions: { userAgentBrowser: "Chrome" } }],
+                range: [{ count: 10, dimensions: { userAgentBrowser: "Chrome" } }],
               },
             ],
           },
         },
       });
     }
-    if (url === "https://directionallylocal.com/api/funnel?days=28") {
-      return Response.json({ from: "2026-11-20", to: "2026-12-17", days: 28, byEvent: { page_view: 15, cta_click: 4 }, byName: {}, pageViewsByPath: {}, pageViewsByRef: { direct: 9, "google.com": 6 }, rows: [] });
+    const funnelMatch = /^https:\/\/directionallylocal\.com\/api\/funnel\?days=(\d+)$/.exec(url);
+    if (funnelMatch) {
+      const days = Number(funnelMatch[1]);
+      return Response.json({ from: "2026-11-20", to: "2026-12-17", days, byEvent: { page_view: 15, cta_click: 4 }, byName: {}, pageViewsByPath: {}, pageViewsByRef: { direct: 9, "google.com": 6 }, rows: [] });
     }
-    if (url === "https://directionallylocal.com/api/ai-referrals?days=28") {
-      return Response.json({ from: "2026-11-20", to: "2026-12-17", days: 28, total: 22, byAssistant: { chatgpt: 20, claude: 2 }, byDay: {}, byPath: {}, rows: [] });
+    const aiMatch = /^https:\/\/directionallylocal\.com\/api\/ai-referrals\?days=(\d+)$/.exec(url);
+    if (aiMatch) {
+      const days = Number(aiMatch[1]);
+      return Response.json({ from: "2026-11-20", to: "2026-12-17", days, total: 22, byAssistant: { chatgpt: 20, claude: 2 }, byDay: {}, byPath: {}, rows: [] });
     }
     throw new Error(`unexpected external fetch ${url}`);
   });
-  return { stripeCalls };
+  return { stripeCalls, externalUrls };
 }
 
 function seed(service: Service, db: DatabaseSync): void {
@@ -480,7 +529,7 @@ function seed(service: Service, db: DatabaseSync): void {
 }
 
 describe("live dashboard: GET /live through the Worker", () => {
-  it("renders every tile with its own fetched-at time, MRR by the subscription rule, and internal accounts left out", async () => {
+  it("renders the Acquisition tab with tabs, range controls, growth chart and range-aware tiles", async () => {
     const { service, db, token } = await liveWorld();
     seed(service, db);
     const { stripeCalls } = stubSources(service);
@@ -491,17 +540,29 @@ describe("live dashboard: GET /live through the Worker", () => {
     assert.match(response.headers.get("content-security-policy") ?? "", /default-src 'none'/);
     const body = await response.text();
 
-    // MRR tile: the subscription rule ($20 renewing + $60 with a far cancel date), not the
-    // Metrics API's number, even though the stub would answer 56900.
-    assert.match(body, /Stripe · active subscriptions/);
-    assert.match(body, /<b class="big">\$80\.00<\/b>/);
-    assert.match(body, /2 renewing of 3 active/);
-    assert.match(body, /active 3 · renewing 2 · ending at next period boundary 1/);
-    assert.doesNotMatch(body, /\$569\.00/);
-    assert.ok(stripeCalls.some((call) => call.path === "/v1/subscriptions"));
-    assert.ok(stripeCalls.every((call) => call.path === "/v1/subscriptions"));
+    // Tabs: Acquisition is active; all five tabs are linked.
+    assert.match(body, /<a class="tab active"[^>]*aria-current="page">Acquisition<\/a>/);
+    for (const tab of ["retention", "monetization", "token-burn", "cache"]) {
+      assert.match(body, new RegExp(`tab=${tab}`));
+    }
+    // Range presets and the custom form.
+    for (const preset of ["7d", "28d", "90d", "all"]) {
+      assert.match(body, new RegExp(`range=${preset}`));
+    }
+    assert.match(body, /name="from" value="2026-11-20"/);
+    assert.match(body, /name="to" value="2026-12-17"/);
+    assert.match(body, /2026-11-20 to 2026-12-17 SGT · 28 days/);
+    assert.match(body, /UTC day \/ Mon–Sun UTC week/);
 
-    // Funnel tile: visits (Cloudflare), then installs → sign-ups → first request → paid, with conversion.
+    // Growth tile: inline SVG bars, big total, Day|Week toggle with week link carrying bucket=week.
+    assert.match(body, /<svg /);
+    assert.match(body, /<svg viewBox="0 0 360 190"/);
+    assert.match(body, /class="bar"/);
+    assert.match(body, /<b class="big">1<\/b>/);
+    assert.match(body, /bucket=week/);
+    assert.match(body, /Sign-up growth/);
+
+    // Funnel tile: single selected-range column, visits (Cloudflare), then installs → sign-ups → first request → paid.
     // Sign-ups is 1: the admin, internal_accounts, excluded, excluded-login and blocked accounts drop out.
     assert.match(body, /<td class="l">Site visits<\/td><td><b>10<\/b><\/td>/);
     assert.match(body, /<td class="l">Installs<\/td><td><b>2<\/b><span class="conv">20\.0% of site visits<\/span><\/td>/);
@@ -527,17 +588,151 @@ describe("live dashboard: GET /live through the Worker", () => {
     // Each tile has a fetched-at line (12:00 UTC = 20:00:00 SGT), and the page shows the signed-in email.
     assert.match(body, /fetched 2026-12-17 20:00:00 SGT/);
     assert.match(body, /viewer@example\.com/);
+    // Acquisition does not fetch Stripe.
+    assert.equal(stripeCalls.length, 0);
+  });
+
+  it("renders the Monetization tab with MRR, paid customers, referrals and attribution, and no growth chart", async () => {
+    const { service, db, token } = await liveWorld();
+    seed(service, db);
+    const { stripeCalls } = stubSources(service);
+    const response = await service.request("GET", "/live?tab=monetization", { headers: { "cf-access-jwt-assertion": token } });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /<a class="tab active"[^>]*aria-current="page">Monetization<\/a>/);
+    // MRR tile: the subscription rule ($20 renewing + $60 with a far cancel date), not the
+    // Metrics API's number, even though the stub would answer 56900.
+    assert.match(body, /Stripe · active subscriptions/);
+    assert.match(body, /<b class="big">\$80\.00<\/b>/);
+    assert.match(body, /2 renewing of 3 active/);
+    assert.match(body, /active 3 · renewing 2 · ending at next period boundary 1/);
+    assert.doesNotMatch(body, /\$569\.00/);
+    assert.match(body, /Paid customers/);
+    assert.match(body, /<b class="big">1<\/b>/);
+    assert.match(body, /paid accounts in range/);
+    assert.match(body, /<code>alpha<\/code><\/td><td>2<\/td><td>1<\/td>/);
+    assert.match(body, /<code>beta<\/code><\/td><td>1<\/td><td>0<\/td>/);
+    assert.doesNotMatch(body, /id="tile-growth"/);
+    assert.doesNotMatch(body, /Sign-up growth/);
+    assert.ok(stripeCalls.some((call) => call.path === "/v1/subscriptions"));
+    assert.ok(stripeCalls.every((call) => call.path === "/v1/subscriptions"));
+  });
+
+  it("renders the stub tabs without fetching any source", async () => {
+    const { service, db, token } = await liveWorld();
+    seed(service, db);
+    const { stripeCalls } = stubSources(service);
+    const headers = { "cf-access-jwt-assertion": token };
+    const retention = await service.request("GET", "/live?tab=retention", { headers });
+    assert.equal(retention.status, 200);
+    const retentionBody = await retention.text();
+    assert.match(retentionBody, /ENG-738/);
+    assert.match(retentionBody, /coming in the next slice/);
+    assert.doesNotMatch(retentionBody, /<svg/);
+    assert.equal(stripeCalls.length, 0);
+
+    const cache = await service.request("GET", "/live?tab=cache", { headers });
+    assert.equal(cache.status, 200);
+    assert.match(await cache.text(), /ENG-739/);
+
+    const tokenBurn = await service.request("GET", "/live?tab=token-burn", { headers });
+    assert.equal(tokenBurn.status, 200);
+    assert.match(await tokenBurn.text(), /ENG-739/);
+
+    const unknown = await service.request("GET", "/live?tab=zzz", { headers });
+    assert.equal(unknown.status, 200);
+    const unknownBody = await unknown.text();
+    assert.match(unknownBody, /<a class="tab active"[^>]*aria-current="page">Acquisition<\/a>/);
+    assert.match(unknownBody, /Sign-up growth/);
+  });
+
+  it("honours range presets, custom dates and invalid-date fallbacks", async () => {
+    const { service, db, token } = await liveWorld();
+    seed(service, db);
+    // An old sign-up outside 28 days but inside 90 days.
+    funnelEvent(db, "signup-556", NOW - 60 * DAY, "account_created", 556);
+    const { externalUrls } = stubSources(service);
+    const headers = { "cf-access-jwt-assertion": token };
+    const signUps = (body: string) => {
+      const match = /<td class="l">Sign-ups<\/td><td><b>(\d+)<\/b>/.exec(body);
+      assert.ok(match, "Sign-ups row present");
+      return Number(match[1]);
+    };
+
+    const def = await (await service.request("GET", "/live", { headers })).text();
+    assert.equal(signUps(def), 1);
+
+    const d90 = await (await service.request("GET", "/live?range=90d", { headers })).text();
+    assert.equal(signUps(d90), 2);
+
+    const all = await (await service.request("GET", "/live?range=all", { headers })).text();
+    assert.equal(signUps(all), 2);
+
+    const custom = await (await service.request("GET", "/live?from=2026-12-14&to=2026-12-16", { headers })).text();
+    assert.equal(signUps(custom), 0);
+    assert.match(custom, /2026-12-14 to 2026-12-16 SGT · 3 days/);
+
+    const bad = await (await service.request("GET", "/live?from=oops&to=2026-12-10", { headers })).text();
+    assert.match(bad, /Enter both dates as YYYY-MM-DD, showing the last 28 days\./);
+    assert.match(bad, /2026-11-20 to 2026-12-17 SGT · 28 days/);
+
+    const reversed = await (await service.request("GET", "/live?from=2026-12-12&to=2026-12-10", { headers })).text();
+    assert.match(reversed, /From is after To, showing the last 28 days\./);
+
+    // A to-date with no next day (9999-12-31) and an over-cap custom range both fall back to 28d, not 500.
+    const rollover = await service.request("GET", "/live?from=2026-12-01&to=9999-12-31", { headers });
+    assert.equal(rollover.status, 200);
+    const rolloverBody = await rollover.text();
+    assert.match(rolloverBody, /Enter both dates as YYYY-MM-DD, showing the last 28 days\./);
+    assert.match(rolloverBody, /2026-11-20 to 2026-12-17 SGT · 28 days/);
+    const ancient = await service.request("GET", "/live?from=1970-01-01&to=2026-12-17", { headers });
+    assert.equal(ancient.status, 200);
+    const ancientBody = await ancient.text();
+    assert.match(ancientBody, /Ranges are limited to 366 days, showing the last 28 days\./);
+    assert.match(ancientBody, /2026-11-20 to 2026-12-17 SGT · 28 days/);
+
+    const d7 = await (await service.request("GET", "/live?range=7d", { headers })).text();
+    assert.match(d7, /2026-12-11 to 2026-12-17 SGT · 7 days/);
+    assert.ok(externalUrls.some((url) => url === "https://directionallylocal.com/api/funnel?days=7"));
+    assert.ok(externalUrls.some((url) => url === "https://directionallylocal.com/api/ai-referrals?days=7"));
+  });
+
+  it("keeps the tab and range in the Refresh form", async () => {
+    const { service, db, token } = await liveWorld();
+    seed(service, db);
+    stubSources(service);
+    const response = await service.request("GET", "/live?tab=monetization&from=2026-12-01&to=2026-12-10", {
+      headers: { "cf-access-jwt-assertion": token },
+    });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /<input type="hidden" name="tab" value="monetization">/);
+    assert.match(body, /<input type="hidden" name="from" value="2026-12-01">/);
+    assert.match(body, /<input type="hidden" name="to" value="2026-12-10">/);
+  });
+
+  it("renders the week bucket with the Week toggle active and week table header", async () => {
+    const { service, db, token } = await liveWorld();
+    seed(service, db);
+    stubSources(service);
+    const response = await service.request("GET", "/live?tab=acquisition&bucket=week", {
+      headers: { "cf-access-jwt-assertion": token },
+    });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /<a class="chip active"[^>]*aria-current="true">Week<\/a>/);
+    assert.match(body, /Week starting \(UTC\)/);
   });
 
   it("keeps a failing source to its own tile", async () => {
     const { service, db, token } = await liveWorld();
     seed(service, db);
     stubSources(service, { stripe: "down" });
-    const response = await service.request("GET", "/live", { headers: { "cf-access-jwt-assertion": token } });
+    const response = await service.request("GET", "/live?tab=monetization", { headers: { "cf-access-jwt-assertion": token } });
     assert.equal(response.status, 200);
     const body = await response.text();
     assert.match(body, /Source error: Error: Stripe subscriptions HTTP 500: down/);
-    assert.match(body, /<td class="l">Site visits<\/td><td><b>10<\/b>/);
+    assert.match(body, /<b class="big">1<\/b>/);
     assert.match(body, /<code>alpha<\/code><\/td><td>2<\/td><td>1<\/td>/);
   });
 
@@ -572,5 +767,24 @@ describe("live dashboard: GET /live through the Worker", () => {
     // No secret and no admin ids: no extra exclusions.
     const empty = liveExclusions({ adminGithubIds: new Set([5]) }, undefined);
     assert.deepEqual(empty, { excludeAccounts: [5], excludeLogins: [] });
+  });
+});
+
+describe("live dashboard: liveHref", () => {
+  const range = resolveLiveRange({ now: NOW });
+  const custom = resolveLiveRange({ now: NOW, from: "2026-12-01", to: "2026-12-10" });
+  const state = { tab: "acquisition" as const, range, bucket: "day" as const };
+
+  it("keeps the tab, range and bucket unless overridden", () => {
+    assert.equal(liveHref(state), "?tab=acquisition&range=28d");
+    assert.equal(liveHref(state, { tab: "monetization" }), "?tab=monetization&range=28d");
+    assert.equal(liveHref(state, { preset: "7d" }), "?tab=acquisition&range=7d");
+    assert.equal(liveHref(state, { preset: "all" }), "?tab=acquisition&range=all");
+    assert.equal(liveHref({ ...state, range: custom }), "?tab=acquisition&from=2026-12-01&to=2026-12-10");
+    assert.equal(liveHref({ ...state, range: custom }, { preset: "90d" }), "?tab=acquisition&range=90d");
+    assert.equal(liveHref(state, { fromDay: "2026-12-14", toDay: "2026-12-16" }), "?tab=acquisition&from=2026-12-14&to=2026-12-16");
+    assert.equal(liveHref(state, { bucket: "week" }), "?tab=acquisition&range=28d&bucket=week");
+    assert.equal(liveHref({ ...state, bucket: "week" }), "?tab=acquisition&range=28d&bucket=week");
+    assert.equal(liveHref({ ...state, bucket: "week" }, { bucket: "day" }), "?tab=acquisition&range=28d");
   });
 });
