@@ -50,6 +50,8 @@ export interface FakeSession {
   form: URLSearchParams;
   /** The coupon Checkout applied (`discounts[0][coupon]`), or null. */
   coupon: string | null;
+  /** ENG-745: the line item's seat quantity (default 1). */
+  quantity: number;
 }
 
 export interface FakeSubscription {
@@ -58,6 +60,8 @@ export interface FakeSubscription {
   status: string;
   price: string;
   item: string;
+  /** ENG-745: the item's seat quantity (default 1). */
+  quantity: number;
   current_period_end: number;
   cancel_at_period_end: boolean;
   /** Unix seconds a cancellation was set or the subscription ended (the backfill's window). */
@@ -137,7 +141,8 @@ export class FakeStripe {
         const match = /^metadata\[(\w+)\]$/.exec(key);
         if (match) metadata[match[1]!] = value;
       }
-      this.sessions.set(id, { id, mode: form.get("mode")!, status: "open", payment_status: "unpaid", metadata, price: form.get("line_items[0][price]")!, customer: null, subscription: null, email: null, amount_total: 0, created: this.now, form, coupon });
+      const quantity = Number(form.get("line_items[0][quantity]") ?? 1);
+      this.sessions.set(id, { id, mode: form.get("mode")!, status: "open", payment_status: "unpaid", metadata, price: form.get("line_items[0][price]")!, customer: null, subscription: null, email: null, amount_total: 0, created: this.now, form, coupon, quantity: Number.isSafeInteger(quantity) && quantity >= 1 ? quantity : 1 });
       return Response.json({ id, url: `https://checkout.stripe.com/c/pay/${id}` });
     }
     if (method === "GET" && path === "/v1/subscriptions") {
@@ -195,7 +200,7 @@ export class FakeStripe {
       const subscription = this.subscriptions.get(match[1]!);
       if (!subscription) return Response.json({ error: { message: "No such subscription" } }, { status: 404 });
       if (method === "POST") {
-        if (this.declineNext && form.get("items[0][price]")) {
+        if (this.declineNext && (form.get("items[0][price]") || form.get("items[0][quantity]"))) {
           this.declineNext = false;
           return Response.json({ error: { message: "Your card was declined.", code: "card_declined" } }, { status: 402 });
         }
@@ -236,7 +241,11 @@ export class FakeStripe {
           if (meta) subscription.metadata[meta[1]!] = value;
         }
         if (form.get("items[0][price]")) subscription.price = form.get("items[0][price]")!;
-        return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: { id: "in_upgrade", amount_paid: 1300 } });
+        if (form.get("items[0][quantity]")) {
+          const quantity = Number(form.get("items[0][quantity]"));
+          if (Number.isSafeInteger(quantity) && quantity >= 1) subscription.quantity = quantity;
+        }
+        return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: form.get("items[0][price]") ? { id: "in_upgrade", amount_paid: 1300 } : { id: "in_seats", amount_paid: 0 } });
       }
       if (method === "DELETE") {
         subscription.status = "canceled";
@@ -293,6 +302,7 @@ export class FakeStripe {
       status: "active",
       price: session.price,
       item: `si_${n}`,
+      quantity: session.quantity,
       current_period_end: this.now + 30 * 86_400,
       cancel_at_period_end: false,
       latest_invoice: invoiceId,
@@ -333,6 +343,7 @@ export class FakeStripe {
       status: "trialing",
       price: session.price,
       item: `si_${n}`,
+      quantity: session.quantity,
       current_period_end: this.now + days * 86_400,
       cancel_at_period_end: false,
       latest_invoice: invoiceId,
@@ -363,9 +374,10 @@ export class FakeStripe {
     return metadata;
   }
 
-  /** The session's price before any discount, in cents. */
+  /** The session's price before any discount, in cents (per-seat price times the quantity). */
   subtotal(session: FakeSession): number {
-    return session.price === PRICES.lite ? 300 : session.price === PRICES.plus ? 2000 : session.price === PRICES.max ? 6000 : 700;
+    const unit = session.price === PRICES.lite ? 300 : session.price === PRICES.plus ? 2000 : session.price === PRICES.max ? 6000 : 700;
+    return unit * (session.quantity ?? 1);
   }
 
   sessionObject(session: FakeSession, expand: boolean): Record<string, unknown> {
@@ -417,7 +429,7 @@ export class FakeStripe {
       current_period_end: subscription.current_period_end,
       trial_end: subscription.trial_end,
       discounts: subscription.discounts,
-      items: { data: [{ id: subscription.item, quantity: 1, price: this.priceObject(subscription.price), current_period_end: subscription.current_period_end }] },
+      items: { data: [{ id: subscription.item, quantity: subscription.quantity, price: this.priceObject(subscription.price), current_period_end: subscription.current_period_end }] },
     };
   }
 }
@@ -433,8 +445,8 @@ export async function webhook(service: Service, type: string, object: Record<str
 }
 
 /** Starts Checkout for a plan from dl.new and pays it. */
-export async function buy(service: Service, stripe: FakeStripe, plan: "lite" | "starter" | "plus" | "max" = "starter", email = "payer@example.com"): Promise<FakeSession> {
-  const response = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL });
+export async function buy(service: Service, stripe: FakeStripe, plan: "lite" | "starter" | "plus" | "max" = "starter", email = "payer@example.com", quantity?: number): Promise<FakeSession> {
+  const response = await service.request("POST", "/web/checkout/plan", { body: { plan, ...(quantity !== undefined ? { quantity } : {}) }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   const { sessionId } = (await response.json()) as { sessionId: string };
   return stripe.pay(sessionId, email);

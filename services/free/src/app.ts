@@ -138,7 +138,7 @@ import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packF
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
-import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor } from "./plans.js";
+import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor, withSeats } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { isDeviceId, newTryKey, parseTryKey, sameDigest, tryClaimedError, tryKeyHint, tryLimitedMessage, tryModelLimitedMessage, tryNetworkRefusal, trySettingsOf, TRY_CLAIMED_MESSAGE, TRY_DATACENTER_MESSAGE, TRY_DAILY_CAP_MESSAGE, TRY_DISABLED_MESSAGE, TRY_KEY_PREFIX, TRY_SOURCE_LIMIT_MESSAGE, TRY_UNSUPPORTED_MESSAGE, type RequestCf, type TryKeyRow, type TryKeyState, type TryLimitReason } from "./try-key.js";
 import type { ReserveMeter } from "./account-object.js";
@@ -2189,7 +2189,7 @@ async function scheduledPlanReset(env: Env, envConfig: FreeConfig, fetcher: Fetc
         githubId,
         period,
         now,
-        planReset: planResetValues({ plan: state.tier, lastWeek, config, sessions }),
+        planReset: planResetValues({ plan: state.tier, lastWeek, config: withSeats(config, state.seats), sessions }),
       });
       outcomes.push(outcome);
       if (outcome !== "skipped") {
@@ -2246,7 +2246,7 @@ async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, no
       period: "",
       now,
       ...(candidate.retry ? { retry: true } : {}),
-      tips: { planline: tipsPlanLine(plan, config) },
+      tips: { planline: tipsPlanLine(plan, withSeats(config, (await env.ACCOUNT.getByName(accountObjectName(candidate.githubId)).billing()).seats)) },
     });
     outcomes.push(outcome);
     if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
@@ -2342,7 +2342,7 @@ function lowCacheBudgetFor(input: { plan: LowCachePlan; state: PlanState; usage:
     const budget = lowCacheFreeBudget(usage, config);
     return { due: lowCacheFreeDue(usage, config, daysLeft), budgetCounted: budget?.budgetCounted ?? 0, usedCounted: budget === undefined ? 0 : (state.counted[budget.model] ?? 0) };
   }
-  const budget = lowCacheStarterBudget(state.counted, state.budgetDrawnUnits, config, state.extra);
+  const budget = lowCacheStarterBudget(state.counted, state.budgetDrawnUnits, withSeats(config, state.seats), state.extra);
   return { due: lowCacheDue({ usage, budgetCounted: budget.budgetCounted, daysLeft }), budgetCounted: budget.budgetCounted, usedCounted: budget.usedCounted };
 }
 
@@ -4360,11 +4360,13 @@ async function planWeek(c: Ctx, githubId: number) {
   const plan = bars.state.tier;
   if (paid && paid.tokensPerWeek !== null && paid.countedTokensPerWeek !== null && plan !== "none") {
     const kimi = bars.limits?.find((limit) => limit.model === PLAN_MODEL_KEYS.kimi);
+    // ENG-745: seats scale the weekly budget.
+    const planConfig = withSeats(config, bars.state.seats);
     // DeepSeek, Hy4 and GLM share one weekly budget, so Hy4 or GLM use must reduce the reported
     // DeepSeek-equivalent number: the same rule as plan-limits.ts stillAvailableLine (ENG-478).
-    const budget = planBudget(plan, config, bars.state.extra);
+    const budget = planBudget(plan, planConfig, bars.state.extra);
     const budgetLeft = config.planBudgetOn !== false && !isFastPlan(plan)
-      ? budget.countedUnits - planBudgetUsed(plan, bars.state.counted, config, bars.state.budgetDrawnUnits)
+      ? budget.countedUnits - planBudgetUsed(plan, bars.state.counted, planConfig, bars.state.budgetDrawnUnits)
       : Infinity;
     // The DeepSeek row's own cap is a safety net inside the budget; whichever is smaller binds.
     const dsLeft = paid.countedTokensPerWeek - paid.countedUsed;
@@ -5942,6 +5944,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (c.config.paused) return pausedError(quotaHeaders(await person.allowance(c.now(), limitsFor(c.config))));
   c.callerId = identity.githubId;
   const gate = await runtime(c);
+  // ENG-745: a paid subscription's seats scale its plan allowances; the first planState read below
+  // applies them to this request's config (see applySeats).
+  const baseConfig = gate.config;
+  let planSeats = 1;
+  const applySeats = (state: PlanState | undefined) => {
+    const n = state?.seats ?? 1;
+    if (n === planSeats) return;
+    planSeats = n;
+    gate.config = withSeats(baseConfig, n);
+  };
   if (gate.person?.blocked) return blockedError();
   // An internal service account (internal-accounts.ts): no weekly cap. `unmetered` stands in for
   // `isAdmin` wherever a plan, a meter, the trial, the queue, the allocator, a provider ration or
@@ -5995,6 +6007,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // plans; a non-paying account past `freeEndsAt` is refused (the end of free tokens), unless
   // it is on the `freeForever` list (its free allowance and level go on as before).
   let planState: PlanState | undefined = unmetered ? undefined : await person.planState(c.now(), PLAN_METER_MODELS, gate.config);
+  applySeats(planState);
   let paidPlan = gate.config.paidPlans && planState && planState.tier !== "none" ? planState.tier : undefined;
   // A free trial (trials.ts): DeepSeek only, held to the trial's counted tokens. A used no-card
   // trial is refused; a used card trial starts its plan in Stripe now (the first real charge).
@@ -6008,6 +6021,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (converted === "declined") return apiError(402, "trial_payment_failed", TRIAL_PAYMENT_FAILED_MESSAGE, { reason: "trial_payment_failed", billingUrl: "https://dl.new/billing" }, await headers());
     if (converted !== "converted") return apiError(503, "trial_converting", TRIAL_CONVERTING_MESSAGE, { retryable: true }, { ...(await headers()), "retry-after": "30" });
     planState = await person.planState(c.now(), PLAN_METER_MODELS, gate.config);
+    applySeats(planState);
     paidPlan = gate.config.paidPlans && planState.tier !== "none" ? planState.tier : undefined;
     trialMeter = undefined;
   }
@@ -10748,15 +10762,19 @@ async function webMe(c: Ctx): Promise<Response> {
   const limits = allocated(config, limitsFor(config, person?.bonusTokens, person?.level ?? "full", person?.batchFlagged === true, onTrial(config, identity.githubId, person?.admittedAt), person?.trialBonusTokens), identity.githubId, person, c.now());
   // The week as a tool key sees it too: DeepSeek's pool (the model tools get; GPT-6 stays in
   // Autopilot), with the other agents' share applied (all of it on Pro).
-  const [allowance, tools] = await Promise.all([
+  const [allowance, tools, billing] = await Promise.all([
     account(c, identity.githubId).allowance(c.now(), limits),
     account(c, identity.githubId).allowance(c.now(), { ...limits, harnessShare: config.otherHarnessShare }, "deepseek"),
+    account(c, identity.githubId).billing(),
   ]);
   return json({
     login: identity.login,
     "email": stored.email,
     emailUpdates: stored.email_updates === 1,
     plan: allowance.plan,
+    // ENG-745: the subscription's seat quantity and "N × Plus" label (null without a plan tier).
+    seats: billing.seats,
+    seatsLabel: billing.tier !== null && billing.proState !== "none" ? `${billing.seats} × ${planTitle(billing.tier)}` : null,
     trial: trialView(allowance),
     /** The free weekly tokens, for an account not on the trial (grandfathered); 0 when there are none. */
     weeklyTokens: allowance.trial ? 0 : allowance.tokensPerWeek,
