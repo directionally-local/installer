@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.90.0](https://github.com/directionally-local/installer/compare/v0.89.0...v0.90.0) (2026-12-18)
+
+
+### Features
+
+* **free:** named read-only cross-account queries for agents (ENG-727) ([#899](https://github.com/directionally-local/installer/issues/899)) ([947b027](https://github.com/directionally-local/installer/commit/947b027f676a1c907db8753d3f345462578da578))
+* **free:** Retention tab: DAU/WAU/MAU graph and weekly cohort retention (ENG-738, ENG-746) ([#893](https://github.com/directionally-local/installer/issues/893)) ([d61afde](https://github.com/directionally-local/installer/commit/d61afdec7d24d2ffa88f3aad10b8148d86fc9cb1))
+* **free:** self-service sign out everywhere and revoke all keys (ENG-713) ([#909](https://github.com/directionally-local/installer/issues/909)) ([3eef419](https://github.com/directionally-local/installer/commit/3eef419b8132438778311e3ebd9df449e8b11e6b))
+* **free:** Token burn and Cache tabs with durable burn_daily rollup (ENG-739) ([#895](https://github.com/directionally-local/installer/issues/895)) ([e020e56](https://github.com/directionally-local/installer/commit/e020e56f2bbc4b45a428d909bb6b5fc5b160e86d))
+* **opencode:** dl opencode hook install/remove — continue on dl when OpenCode's provider hits its limit (ENG-733) ([#896](https://github.com/directionally-local/installer/issues/896)) ([51dc0f6](https://github.com/directionally-local/installer/commit/51dc0f696feed054e9f30615bce4f4747923282b))
+* **opencode:** run-only limit-switch plugin for dl opencode; skip existing dl provider; uninstall plan checks plugin marker (ENG-744) ([#898](https://github.com/directionally-local/installer/issues/898)) ([2e78edf](https://github.com/directionally-local/installer/commit/2e78edf5c301621ba6863292741992a9858dcea0))
+* **smoke:** read-only dl.new smoke suite for staging and prod (ENG-405) ([#900](https://github.com/directionally-local/installer/issues/900)) ([ad92163](https://github.com/directionally-local/installer/commit/ad921635bbdbcb909fc64de1e98f2d687fc0e970))
+* **stats:** serve the stats feed from api.dl.new/stats.json (ENG-406) ([#902](https://github.com/directionally-local/installer/issues/902)) ([21fcc70](https://github.com/directionally-local/installer/commit/21fcc709d2deaa4c2c2ae3a8e686bfd29e179e4d))
+
+
+### Bug Fixes
+
+* **free:** derive /v1/providers from live routing config (ENG-754) ([#903](https://github.com/directionally-local/installer/issues/903)) ([026128c](https://github.com/directionally-local/installer/commit/026128cfb2bbab145cb7eab03f887d2a35974eed))
+* **free:** ENG-739 review fixes — repeat-settle guard, seg-3 contrast, burn_daily is_admin ([#901](https://github.com/directionally-local/installer/issues/901)) ([bad982d](https://github.com/directionally-local/installer/commit/bad982d5034623c6215b0a77768e1c33a0df48e1))
+* **free:** exempt Cloudflare WARP egress from the try-key datacenter check (ENG-725) ([#907](https://github.com/directionally-local/installer/issues/907)) ([a22a859](https://github.com/directionally-local/installer/commit/a22a859a65ddf56285885c0557de3afb6b007aaf))
+* **free:** name more coding agents and label unknown tool clients (ENG-477) ([#908](https://github.com/directionally-local/installer/issues/908)) ([4e2a405](https://github.com/directionally-local/installer/commit/4e2a405cc6b56856784391d3a39c293a1910995e))
+* **free:** plan-change alert direction by list price; sync subscription metadata plan (ENG-747) ([#897](https://github.com/directionally-local/installer/issues/897)) ([454f9f1](https://github.com/directionally-local/installer/commit/454f9f1774d88d0d2f2af0ef8fed75a52fa1d533))
+* **free:** rename user-facing "seats" error strings to "teams" (ENG-757) ([#905](https://github.com/directionally-local/installer/issues/905)) ([9315d5d](https://github.com/directionally-local/installer/commit/9315d5df41732876ed68d87bf7a0af188eb038e5))
+
 ## [0.89.0](https://github.com/directionally-local/installer/compare/v0.88.0...v0.89.0) (2026-12-17)
 
 
