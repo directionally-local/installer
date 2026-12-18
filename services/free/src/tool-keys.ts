@@ -53,6 +53,8 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
   ["copilot", /copilot/i],
   ["gemini", /gemini/i],
   ["omp", /\bomp\b/i],
+  ["pi", /\bpi\b/i],
+  ["deepseek-harness", /deepseek[-_ ]?harness/i],
   ["minimax-code", /minimax/i],
   ["litellm", /litellm/i],
   ["langchain", /langchain/i],

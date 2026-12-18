@@ -255,6 +255,10 @@ describe("tool-keys.ts", () => {
     assert.equal(name({ "user-agent": "gemini-cli" }), "gemini");
     assert.equal(name({ "user-agent": "omp/17.3.7" }), "omp");
     assert.equal(name({ "http-referer": "https://omp.sh/" }), "omp");
+    assert.equal(name({ "x-title": "pi" }), "pi");
+    assert.equal(name({ "user-agent": "pi/1.10.0" }), "pi");
+    assert.equal(name({ "x-title": "DeepSeek Harness", "user-agent": "OpenAI/JS 5.0" }), "deepseek-harness");
+    assert.equal(name({ "user-agent": "deepseek-harness/0.2" }), "deepseek-harness");
     assert.equal(name({ "x-title": "MiniMax Code", "user-agent": "OpenAI/JS 5.0" }), "minimax-code");
     assert.equal(name({ "user-agent": "MiniMaxCode/0.8.5" }), "minimax-code");
     assert.equal(name({ "user-agent": "autopilot/3.40.0" }), "autopilot");
