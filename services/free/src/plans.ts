@@ -386,59 +386,189 @@ export function planLimitFor(plan: Plan, modelId: string, config: PlanLimitsConf
   return planLimits(plan, config, extra).find((limit) => limit.model === modelId);
 }
 
-// ─── Both plans at once (ENG-751) ────────────────────────────────────────────
+// ─── Both plans at once (ENG-751), and several subscriptions (ENG-753) ──────
 
 /**
- * What an account's capacity is made of (ENG-751): its current plan, and a plan it is keeping
- * from a mid-period Standard↔Fast switch until `until` (Unix ms; PlanState.kept, absent when
- * none is active). Capacity = the current tier + the kept plan while it lasts.
+ * One plan an account holds: its tier, its own seat count (ENG-745) and, for a kept plan from a
+ * mid-period Standard↔Fast switch (ENG-751), its end. A subscription row makes one grant; a kept
+ * plan adds a second grant until its `until` (Unix ms). PlanState.plans carries them all.
+ */
+export interface PlanGrant {
+  tier: PlanTier;
+  seats: number;
+  subscriptionId?: string;
+  kept?: boolean;
+  until?: number;
+}
+
+/**
+ * What an account's capacity is made of: its grants (ENG-753; one per active/past_due
+ * subscription plus any kept plan). Older callers pass only `tier` and `kept` (ENG-751); they are
+ * read as the same grants (one seat each unless `seats` is given).
  */
 export interface PlanCapacity {
   tier: PlanTier;
+  seats?: number;
   kept?: { tier: PaidPlan; until: number };
+  plans?: readonly PlanGrant[];
 }
 
-/** Whether the account has Standard-plan capacity now (its current tier or its kept plan). */
+/** The grants a capacity stands for: `plans` when present and non-empty, else the legacy tier + kept plan. */
+export function capacityGrants(capacity: PlanCapacity): PlanGrant[] {
+  if (capacity.plans !== undefined && capacity.plans.length > 0) {
+    return capacity.plans
+      .filter((grant) => grant.tier !== "none")
+      .map((grant) => ({ ...grant, seats: normalizeSeats(grant.seats) }));
+  }
+  const grants: PlanGrant[] = [];
+  const seats = normalizeSeats(capacity.seats ?? 1);
+  if (capacity.tier !== "none") grants.push({ tier: capacity.tier, seats });
+  if (capacity.kept !== undefined) grants.push({ tier: capacity.kept.tier, seats, kept: true, until: capacity.kept.until });
+  return grants;
+}
+
+/** A plan's place for "highest active plan" comparisons: Standard plans, then team tiers, then Fast. */
+export function planRank(plan: Plan): number {
+  if (isFastPlan(plan)) return STANDARD_PLANS.length + TEAM_TIERS.length + FAST_PLANS.indexOf(plan);
+  if (isTeamTier(plan)) return STANDARD_PLANS.length + TEAM_TIERS.indexOf(plan);
+  return STANDARD_PLANS.indexOf(plan as StandardPlan);
+}
+
+/** The highest-ranked plan among grants (or undefined when none names a plan). */
+export function highestPlanOf(grants: readonly PlanGrant[]): Plan | undefined {
+  let best: Plan | undefined;
+  for (const grant of grants) {
+    if (grant.tier === "none") continue;
+    if (best === undefined || planRank(grant.tier) > planRank(best)) best = grant.tier;
+  }
+  return best;
+}
+
+/** The seat count for a plan's copy: its grant's seats (the largest when repeated), else the capacity's seats. */
+export function seatsForPlan(capacity: PlanCapacity, plan: Plan): number {
+  const matching = capacityGrants(capacity).filter((grant) => grant.tier === plan);
+  if (matching.length > 0) return Math.max(...matching.map((grant) => grant.seats));
+  return normalizeSeats(capacity.seats ?? 1);
+}
+
+/** Whether the account has Standard-plan capacity now (any Standard grant). */
 export function hasStandardCapacity(capacity: PlanCapacity): boolean {
   return standardPlanOf(capacity) !== undefined;
 }
 
-/** Whether the account has Fast-plan (Ultra Fast) capacity now (its current tier or its kept plan). */
+/** Whether the account has Fast-plan (Ultra Fast) capacity now (any Fast grant). */
 export function hasFastCapacity(capacity: PlanCapacity): boolean {
   return fastPlanOf(capacity) !== undefined;
 }
 
-/** The Standard-line plan the account holds now (current tier, else kept plan), or undefined. A team tier counts as Standard. */
+/** The highest Standard-line plan the account holds now, or undefined. A team tier counts as Standard. */
 export function standardPlanOf(capacity: PlanCapacity): Plan | undefined {
-  if (capacity.tier !== "none" && !isFastPlan(capacity.tier)) return capacity.tier;
-  if (capacity.kept !== undefined && !isFastPlan(capacity.kept.tier)) return capacity.kept.tier;
-  return undefined;
+  return highestPlanOf(capacityGrants(capacity).filter((grant) => !isFastPlan(grant.tier)));
 }
 
-/** The Fast-line plan the account holds now (current tier, else kept plan), or undefined. */
+/** The highest Fast-line plan the account holds now, or undefined. */
 export function fastPlanOf(capacity: PlanCapacity): FastPlan | undefined {
-  if (capacity.tier !== "none" && isFastPlan(capacity.tier)) return capacity.tier;
-  if (capacity.kept !== undefined && isFastPlan(capacity.kept.tier)) return capacity.kept.tier;
-  return undefined;
+  const highest = highestPlanOf(capacityGrants(capacity).filter((grant) => isFastPlan(grant.tier)));
+  return highest !== undefined && isFastPlan(highest) ? highest : undefined;
 }
 
-/** The plan whose allowance serves `modelId` now: a Fast plan for the Ultra Fast entry, else the Standard plan. */
+/** The plan whose allowance serves `modelId` now: a Fast plan for the Ultra Fast entry, else the highest Standard plan. */
 export function planForModel(capacity: PlanCapacity, modelId: string): Plan | undefined {
   return modelId === ULTRAFAST_MODEL ? fastPlanOf(capacity) : standardPlanOf(capacity);
 }
 
 /**
- * Every model limit the account holds now: its Standard plan's models and its Fast plan's Ultra
- * Fast entry, in that order (ENG-751). `extra` (the week's pro-rata upgrade extra, ENG-416)
- * applies only to the current tier, as planExtraFor gives it.
+ * Every model limit the account holds now, summed across its grants (ENG-753): each model's
+ * real-token allowance is the sum of that model's allowance on every grant that includes it,
+ * each grant scaled by its own seats, converted to counted tokens once at the plan mix. One bar
+ * per model. `extra` (the week's pro-rata upgrade extra, ENG-416) applies only to the grant whose
+ * tier is its target, as planExtraFor gives it.
  */
 export function capacityLimits(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit[] {
-  const limits: PlanModelLimit[] = [];
-  const standard = standardPlanOf(capacity);
-  if (standard !== undefined) limits.push(...planLimits(standard, config, capacity.tier === standard ? extra : undefined));
-  const fast = fastPlanOf(capacity);
-  if (fast !== undefined) limits.push(...planLimits(fast, config, capacity.tier === fast ? extra : undefined));
-  return limits;
+  const grants = capacityGrants(capacity);
+  // Standard models first, then the Ultra Fast entry (the order the single-plan UI has always used).
+  const ordered = [...grants.filter((grant) => !isFastPlan(grant.tier)), ...grants.filter((grant) => isFastPlan(grant.tier))];
+  const totals = new Map<string, { model: string; name: string; realTokens: number }>();
+  const order: string[] = [];
+  for (const grant of ordered) {
+    const grantConfig = withSeats(config, grant.seats);
+    const grantExtra = extra !== undefined && grant.tier === extra.targetTier ? extra : undefined;
+    for (const limit of planLimits(grant.tier, grantConfig, grantExtra)) {
+      const existing = totals.get(limit.model);
+      if (existing) existing.realTokens += limit.realTokens;
+      else {
+        totals.set(limit.model, { model: limit.model, name: limit.name, realTokens: limit.realTokens });
+        order.push(limit.model);
+      }
+    }
+  }
+  return order.map((model) => {
+    const total = totals.get(model)!;
+    return { model: total.model, name: total.name, realTokens: total.realTokens, countedTokens: countedLimit(total.realTokens, config.cachedTokenWeight) };
+  });
+}
+
+/** One model's summed limit under a capacity, or undefined when no grant includes it. */
+export function capacityLimitFor(capacity: PlanCapacity, modelId: string, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit | undefined {
+  return capacityLimits(capacity, config, extra).find((limit) => limit.model === modelId);
+}
+
+/**
+ * The account's shared weekly budget across its Standard grants (ENG-753): each non-Fast grant's
+ * budget (scaled by its own seats, with `extra` on its target grant) summed into one budget with
+ * the existing rates. Undefined for a Fast-only account. A single plan returns exactly planBudget.
+ */
+export function capacityBudget(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } | undefined {
+  const grants = capacityGrants(capacity).filter((grant) => !isFastPlan(grant.tier));
+  if (grants.length === 0) return undefined;
+  let realUnits = 0;
+  for (const grant of grants) {
+    const grantConfig = withSeats(config, grant.seats);
+    const grantExtra = extra !== undefined && grant.tier === extra.targetTier ? extra : undefined;
+    realUnits += planBudget(grant.tier, grantConfig, grantExtra).realUnits;
+  }
+  return { realUnits, countedUnits: countedLimit(realUnits, config.cachedTokenWeight), rates: PLAN_MODEL_RATES };
+}
+
+/** The budget meter a reservation enforces across a capacity: summed size and the budget models' rates. */
+export function capacityBudgetMeter(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): { units: number; rates: Readonly<Record<string, number>> } | undefined {
+  const budget = capacityBudget(capacity, config, extra);
+  if (budget === undefined) return undefined;
+  const rates: Record<string, number> = {};
+  for (const grant of capacityGrants(capacity)) {
+    if (isFastPlan(grant.tier)) continue;
+    for (const key of PLAN_MODELS[grant.tier].filter(isBudgetModelKey)) rates[PLAN_MODEL_KEYS[key]] = PLAN_MODEL_RATES[key];
+  }
+  return { units: budget.countedUnits, rates };
+}
+
+/**
+ * ENG-317 / ENG-753: the weekly real-token guard summed across every Standard grant that carries
+ * one, each scaled by its own seats; the mode is the highest guard's (per-plan overrides and the
+ * global config unchanged). Undefined when no grant has a guard or all are off.
+ */
+export function capacityCostCeiling(
+  capacity: PlanCapacity,
+  config: PlanSettingsConfig & { cachedTokenWeight: number; planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> },
+): { limitRealTokens: number; mode: CostGuardMode; plan: string } | undefined {
+  const grants = capacityGrants(capacity)
+    .filter((grant) => !isFastPlan(grant.tier))
+    .sort((a, b) => planRank(b.tier) - planRank(a.tier));
+  let limitRealTokens = 0;
+  let mode: CostGuardMode | undefined;
+  let plan: string | undefined;
+  for (const grant of grants) {
+    const grantConfig = withSeats(config, grant.seats);
+    const ceiling = planCostCeiling(grant.tier, grantConfig);
+    if (ceiling === undefined) continue;
+    limitRealTokens += ceiling.limitRealTokens;
+    if (mode === undefined) {
+      mode = ceiling.mode;
+      plan = ceiling.plan;
+    }
+  }
+  if (mode === undefined || limitRealTokens <= 0) return undefined;
+  return { limitRealTokens, mode, plan: plan! };
 }
 
 /**

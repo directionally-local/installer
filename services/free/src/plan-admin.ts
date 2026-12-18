@@ -14,7 +14,7 @@ import { account, directory, modelAvailable, type Ctx, type Runtime } from "./ap
 import type { FreeConfig } from "./config.js";
 import { apiError, json } from "./errors.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, modelById } from "./models.js";
-import { capacityCounted, capacityLimits, countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, planForModel, standardPlanOf, withSeats, type Plan } from "./plans.js";
+import { capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimits, countedFactor, planBudgetUsed, planForModel, standardPlanOf, type Plan } from "./plans.js";
 import { PLAN_METER_MODELS, planRoute, tokenMeter } from "./plan-route.js";
 
 export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConfig, gate: Runtime, now: number): Promise<Response> {
@@ -26,17 +26,18 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
   const until = config.planStackedUntil[String(githubId)];
   const stacked = until !== undefined && now < until;
   const state = await accountObject.planState(now, PLAN_METER_MODELS, config);
-  // ENG-745: seats scale the plan's allowances, budget and caps.
-  const planConfig = withSeats(config, state.seats);
+  // ENG-745/ENG-753: each grant's allowances, budget and caps scale with its own seats (the
+  // capacity functions do it from the base config).
+  const planConfig = config;
   const meters = await accountObject.meters(now);
   const counted = state.counted;
   const plan = state.tier === "none" ? null : state.tier;
-  // ENG-751: both plans' limits when a kept plan holds (Standard models + the Ultra Fast entry).
+  // ENG-751/ENG-753: every grant's summed limits (one bar per model).
   const limits = plan === null ? [] : capacityLimits(state, planConfig, state.extra);
-  // The Standard-line plan (current or kept) carries the shared budget and the real-token guard.
+  // The Standard-line grants carry the shared budget and the real-token guard.
   const standardPlan: Plan | undefined = standardPlanOf(state);
-  const budgetOn = standardPlan !== undefined && config.planBudgetOn !== false && !isFastPlan(standardPlan) && !stacked;
-  const budget = standardPlan === undefined || isFastPlan(standardPlan) ? null : planBudget(standardPlan, planConfig, state.extra);
+  const budgetOn = standardPlan !== undefined && config.planBudgetOn !== false && !stacked;
+  const budget = standardPlan === undefined ? null : capacityBudget(state, planConfig, state.extra) ?? null;
   const budgetUsed = standardPlan === undefined ? 0 : planBudgetUsed(standardPlan, counted, planConfig, state.budgetDrawnUnits ?? undefined);
   // What the next request for DeepSeek gets: the Standard entry when the account has it, else the
   // Ultra Fast entry (a Fast-only account), with its own plan and transition-week count.
@@ -51,7 +52,7 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
     : await planRoute({ plan: routePlan, state: routeState, requested: routeModel, agent: undefined, config: planConfig, deepseekAvailable: modelAvailable(routeModel, config, gate), gate, grantBonus: (projection) => directory(c).gpt6BonusGrant(githubId, projection), now });
   const limit = plan === null ? undefined : limits.find((entry) => entry.model === routeModel.id);
   const routeUsed = capacityCounted(state, routeModel.id, counted);
-  const ceiling = standardPlan === undefined ? undefined : planCostCeiling(standardPlan, planConfig);
+  const ceiling = standardPlan === undefined ? undefined : capacityCostCeiling(state, planConfig);
   const guard = plan === null ? [] : await accountObject.costGuard(now);
   const mine = guard.find((row) => row.plan === plan);
   const reservation = limit === undefined
@@ -65,8 +66,8 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
         meter: tokenMeter(
           { model: limit.model, name: limit.name, counted: routeUsed, limit: limit.countedTokens, realLimit: limit.realTokens },
           config.cachedTokenWeight,
-          budgetOn && standardPlan !== undefined ? planBudgetMeter(standardPlan, planConfig, state.extra) : undefined,
-          standardPlan !== undefined ? planCostCeiling(standardPlan, planConfig) : undefined,
+          budgetOn && standardPlan !== undefined ? capacityBudgetMeter(state, planConfig, state.extra) : undefined,
+          standardPlan !== undefined ? capacityCostCeiling(state, planConfig) : undefined,
         ),
       };
   return json({

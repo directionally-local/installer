@@ -12,7 +12,7 @@
  * CACHING_LABEL; what is enforced is counted tokens.
  */
 
-import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isLitePlan, isBudgetModelKey, planBudget, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type Plan, type PlanExtra, type PlanLimitsConfig, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, capacityBudget, countedFactor, countedLimit, isFastPlan, isLitePlan, isBudgetModelKey, planBudget, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, seatsForPlan, withSeats, type Plan, type PlanCapacity, type PlanExtra, type PlanLimitsConfig, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
 import { TEAM_TIERS, isTeamTier } from "./team-plans.js";
 
 /** The rate helpers live in plans.ts; re-exported so every copy surface imports them from here. */
@@ -92,16 +92,20 @@ export function budgetWarning(
   drawn?: number,
   warnShare = 0.8,
   extra?: PlanExtra,
+  capacity?: PlanCapacity,
 ): { text: string; values: { plan: Plan; share: string; allowances: string } } | undefined {
   if (isFastPlan(plan)) return undefined;
-  const budget = planBudget(plan, config, extra);
+  const capacityValue: PlanCapacity = capacity ?? { tier: plan };
+  const budget = capacityBudget(capacityValue, config, extra);
+  if (budget === undefined) return undefined;
   const limit = budget.countedUnits;
   const used = planBudgetUsed(plan, counted, config, drawn);
   if (limit <= 0 || used < limit * warnShare || used >= limit) return undefined;
+  const copyConfig = withSeats(config, seatsForPlan(capacityValue, plan));
   const share = String(Math.min(99, Math.max(Math.floor(warnShare * 100), Math.floor((used / limit) * 100))));
   return {
-    text: `Weekly budget: ${share}% used. ${planAllowanceText(plan, config, extra)}. Resets Mon 00:00 UTC.`,
-    values: { plan, share, allowances: planAllowanceText(plan, config, extra) },
+    text: `Weekly budget: ${share}% used. ${planAllowanceText(plan, copyConfig, extra)}. Resets Mon 00:00 UTC.`,
+    values: { plan, share, allowances: planAllowanceText(plan, copyConfig, extra) },
   };
 }
 

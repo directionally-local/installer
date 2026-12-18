@@ -10,7 +10,7 @@ import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6
 import type { MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, standardPlanOf, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -113,11 +113,10 @@ export function planUsageView(input: {
   now: number;
 }) {
   const { state, meters, now } = input;
-  // ENG-745: a multi-seat subscription's allowances scale with its seat count.
-  const config = withSeats(input.config, state.seats);
+  // ENG-745/ENG-753: each grant's allowances scale with its own seats (capacityLimits does it).
+  const config = input.config;
   const plan: PlanTier = state.tier;
-  // ENG-751: both plans' models when the account holds a kept plan (Standard plan's models +
-  // the Ultra Fast entry); one plan's models otherwise.
+  // ENG-751/ENG-753: every plan's models across the account's grants (one bar per model, summed).
   const limits = plan === "none" ? [] : capacityLimits(state, config, state.extra);
   const rowOf = (model: string) => meters.models.find((row) => row.model === model);
   // ENG-751 transition week: a Fast-only account's earlier usage was counted under the Standard
@@ -276,11 +275,11 @@ export function planExtraView(extra: PlanExtra | undefined) {
 export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot; config: Config; deepseekTest?: DeepseekTestEffective; now: number }) {
   const { state, meters, now } = input;
   if (state.tier === "none") return null;
-  // ENG-745: seats multiply the plan's limits (bar data and copy).
-  const config = withSeats(input.config, state.seats);
+  // ENG-745/ENG-753: capacityLimits scales each grant by its own seats and sums per model.
+  const config = input.config;
   const resetsAt = new Date(weekEnd(now)).toISOString();
-  // ENG-751: both plans' bars when a kept plan holds (Standard models + Ultra Fast); for a
-  // Fast-only account the transition week's earlier count under the old DeepSeek id is added.
+  // ENG-751/ENG-753: both plans' bars when a kept plan holds (Standard models + Ultra Fast); for
+  // a Fast-only account the transition week's earlier count under the old DeepSeek id is added.
   return capacityLimits(state, config, state.extra).map((limit) => {
     const row = meters.models.find((entry) => entry.model === limit.model);
     const legacy = limit.model === ULTRAFAST_MODEL && standardPlanOf(state) === undefined ? meters.models.find((entry) => entry.model === DEEPSEEK_MODEL) : undefined;

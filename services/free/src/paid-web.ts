@@ -2682,13 +2682,14 @@ export async function adminCancelEmails(c: Ctx, method: string, config: FreeConf
           skipped.admin += 1;
           continue;
         }
-        // A renewal now running means the account has an active subscription that isn't the one
-        // being cancelled here: it resubscribed, or moved plans. The same subscription is never
-        // "renewing" in this list: Stripe dates a scheduled cancellation in `cancel_at` and keeps
-        // `cancel_at_period_end` false in this API version, so the billing mirror reads renewing
-        // for a subscription that is actually set to cancel.
-        const billing = await account(c, owner).billing();
-        if (billing.proState === "active" && !billing.cancelAtPeriodEnd && billing.subscriptionId !== id) {
+        // A renewal now running means the account has another active subscription besides the one
+        // being cancelled here: it resubscribed, or moved plans (ENG-753: any active row with a
+        // different id counts). The same subscription is never "renewing" in this list: Stripe
+        // dates a scheduled cancellation in `cancel_at` and keeps `cancel_at_period_end` false in
+        // this API version, so its own row reads renewing.
+        const subs = await account(c, owner).listSubscriptions();
+        const otherActive = subs.some((sub) => (sub.state === "active" || sub.state === "past_due") && sub.tier !== null && sub.subscriptionId !== id);
+        if (otherActive) {
           skipped.renewed += 1;
           continue;
         }
