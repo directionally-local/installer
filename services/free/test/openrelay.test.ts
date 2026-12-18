@@ -12,12 +12,11 @@ import { adminCookie } from "./admin-web.js";
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
- * Open Relay (providers.ts), GLM 5.3 Flash's backup upstream (after Liquid Inference; see
- * glm-upstreams.test.ts). Here Liquid has no key, so Open Relay is GLM 5.3 Flash's only upstream:
- * paused by default, its shape on the wire, its reported cost charged to its credit, the
- * per-person weekly cap on every plan, DeepSeek past a limit (Autopilot switches itself on the
- * 402; another agent launched by dl is served DeepSeek), and what /v1/models, /v1/me,
- * /v1/providers, the probes and the admin view say about it.
+ * Open Relay (providers.ts), Kimi K3.1 Pro's own upstream and GLM 5.3 Flash's backup upstream
+ * (see glm-upstreams.test.ts). Paused by default, its shape on the wire, its reported cost
+ * charged to its credit, the per-person weekly cap on every plan, DeepSeek past a limit
+ * (Autopilot switches itself on the 402; another agent launched by dl is served DeepSeek), and
+ * what /v1/models, /v1/me, /v1/providers, the probes and the admin view say about it.
  */
 
 const GLM_FLASH = "z-ai/glm-5.3-flash";
@@ -70,11 +69,11 @@ async function opencodeKey(service: Service, token: string): Promise<string> {
 describe("Open Relay: settings and defaults", () => {
   it("is paused, $200 of credit, $25 a week, every plan, not opt-in, GLM 5.3 Flash on as its backup upstream", () => {
     const config = readFreeConfig({ ...BASE_ENV });
-    assert.deepEqual(providerSettings(config, "openrelay"), { status: "paused", creditUsd: 200, weeklyCreditUsd: 25, optIn: false, personWeeklyUsd: 0.5, plans: "all", models: [GLM_FLASH] });
+    assert.deepEqual(providerSettings(config, "openrelay"), { status: "paused", creditUsd: 200, weeklyCreditUsd: 25, optIn: false, personWeeklyUsd: 0.5, plans: "all", models: [KIMI, GLM_FLASH] });
     const glm = modelById(GLM_FLASH)!;
     assert.deepEqual({ family: glm.family, pool: glm.pool, line: glm.line, context: glm.contextWindow, fallback: glm.fallback }, { family: "deepseek", pool: "deepseek", line: "glm", context: 1_048_576, fallback: MODEL });
-    // DeepInfra first (ENG-287), then Open Relay, then Liquid (paused).
-    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"], ["liquid", "glm-5.3-flash"]]);
+    // DeepInfra first (ENG-287), then Open Relay.
+    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"]]);
     // $0.50 a person a week, its own cap across both upstreams.
     assert.equal(config["modelPersonWeeklyUsd.glm-5.3-flash"], 0.5);
     // About 15M tokens a week at the ration mix (mostly cache reads).
@@ -201,7 +200,7 @@ describe("Open Relay: what the endpoints say", () => {
     );
     const body = await me(service, token);
     assert.ok(body.models.includes(GLM_FLASH));
-    assert.deepEqual(body.proModels, []);
+    assert.deepEqual(body.proModels.map((model: Record<string, any>) => model.id), [KIMI]);
     assert.equal(body.cappedModels.length, 1);
     const capped = body.cappedModels[0];
     assert.deepEqual({ id: capped.id, provider: capped.provider, access: capped.access, usd: capped.usdPerWeek, fallback: capped.fallback }, { id: GLM_FLASH, provider: "openrelay", access: "free", usd: 0.5, fallback: MODEL });
@@ -210,7 +209,15 @@ describe("Open Relay: what the endpoints say", () => {
     const openrelay = pub.providers.find((provider) => provider.id === "openrelay")!;
     assert.deepEqual(
       { name: openrelay.name, website: openrelay.website, logo: openrelay.logo, models: openrelay.models.map((model: Record<string, any>) => [model.id, model.name, model.family, model.access, model.status, model.clients]) },
-      { name: "Open Relay", website: "https://openrelay.inc/", logo: "/logos/openrelay.svg", models: [[GLM_FLASH, "GLM 5.3 Flash", "glm", "free", "on", ["autopilot", "opencode", "pi", "codex", "grok"]]] },
+      {
+        name: "Open Relay",
+        website: "https://openrelay.inc/",
+        logo: "/logos/openrelay.svg",
+        models: [
+          [KIMI, "Kimi K3.1 Pro", "kimi", "pro", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
+          [GLM_FLASH, "GLM 5.3 Flash", "glm", "free", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
+        ],
+      },
     );
   });
 
@@ -278,12 +285,12 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     assert.equal(pub.providers.find((provider) => provider.id === "openrelay")!.models[0].status, "paused");
   });
 
-  it("out of credit: the 80% alert says where GLM goes, and at 100% (no Liquid here) DeepSeek serves", async () => {
+  it("out of credit: the 80% alert says where GLM goes, and at 100% DeepSeek serves", async () => {
     const { service, token } = await member({ ...ON, OPENRELAY_CREDIT_USD: "0.00004", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "none" });
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     const texts = service.calls.webhooks.map((hook) => String(hook.body.text));
-    assert.ok(texts.some((text) => text.includes("Open Relay credit used") && text.includes("At 100%: GLM 5.3 Flash moves to DeepInfra or Liquid Inference, then DeepSeek V4.1 Flash.") && text.includes("providerCredit.openrelay")), texts.join("\n"));
+    assert.ok(texts.some((text) => text.includes("Open Relay credit used") && text.includes("At 100%: Kimi K3.1 Pro moves to DeepInfra; GLM 5.3 Flash moves to DeepInfra, then DeepSeek V4.1 Flash.") && text.includes("providerCredit.openrelay")), texts.join("\n"));
     const refused = await errorOf(await chat(service, token, GLM_FLASH));
     assert.deepEqual({ reason: refused.reason, resetsAt: refused.resetsAt, alternative: refused.alternative }, { reason: "out_of_credit", resetsAt: null, alternative: MODEL });
     const key = await opencodeKey(service, token);
@@ -339,8 +346,9 @@ describe("Open Relay: speed probes", () => {
     const at = Date.parse("2026-11-04T13:10:00.000Z");
     service.clock.now = at;
     await scheduled(service, PROBE_CRON, at);
-    assert.equal(service.calls.openrelay.length, 1);
-    const probe = service.calls.openrelay[0]!.body;
+    // Kimi K3.1 Pro is probed on Open Relay too; GLM 5.3 Flash is the second probe there.
+    assert.equal(service.calls.openrelay.length, 2);
+    const probe = service.calls.openrelay.find((call) => call.body.model === "openrelay/glm-5.3-flash")!.body;
     assert.deepEqual(
       { model: probe.model, max: probe.max_tokens, stream: probe.stream, messages: probe.messages, user: probe.user },
       { model: "openrelay/glm-5.3-flash", max: PROBE_MAX_TOKENS, stream: true, messages: [{ role: "user", content: PROBE_PROMPT }], user: "dl-speed-probe" },
@@ -351,7 +359,7 @@ describe("Open Relay: speed probes", () => {
     // Signed in again: the clock moved past the first token.
     const view = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: await adminCookie(service) } })).json()) as { providers: Array<Record<string, any>> };
     const openrelay = view.providers.find((provider) => provider.id === "openrelay")!;
-    assert.deepEqual({ balance: openrelay.balanceUsd, used: openrelay.usedUsd, status: openrelay.status, weekly: openrelay.weeklyBudgetUsd }, { balance: 200, used: 0.000012, status: "on", weekly: 25 });
+    assert.deepEqual({ balance: openrelay.balanceUsd, used: openrelay.usedUsd, status: openrelay.status, weekly: openrelay.weeklyBudgetUsd }, { balance: 200, used: 0.000023, status: "on", weekly: 25 });
   });
 
   it("skips Open Relay while it is paused", async () => {

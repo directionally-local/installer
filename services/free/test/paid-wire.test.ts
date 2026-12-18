@@ -25,7 +25,7 @@ const HY4 = "tencent/hy4-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...vars }, { userEmail: true });

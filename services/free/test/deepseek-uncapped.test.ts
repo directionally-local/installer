@@ -19,7 +19,7 @@ import { WEEK_MS, weekStart } from "../src/week.js";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const HY4 = "tencent/hy4-flash";
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
-const KEYS = { OPENAI_API_KEY: "sk_test_dummy", LUMINAL_API_KEY: "sk_test_dummy", LIQUID_INFERENCE_API_KEY: "sk_test_dummy", LIQUID_STATUS: "on" };
+const KEYS = { OPENAI_API_KEY: "sk_test_dummy", LUMINAL_API_KEY: "sk_test_dummy", OPENRELAY_API_KEY: "sk_test_dummy", OPENRELAY_STATUS: "on" };
 const DAY = 86_400_000;
 const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, ...KEYS, ...vars });
 
@@ -224,14 +224,14 @@ describe("ENG-514: the setting on admits experimental DeepSeek", () => {
     assert.equal(service.calls.luminal.length, 1);
   });
 
-  it("falls back from Kimi to DeepSeek without calling Liquid", async () => {
+  it("falls back from Kimi to DeepSeek without calling Open Relay", async () => {
     const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true", PLAN_TOKENS_PLUS_KIMI: "1" });
     await subscribe(service, "plus");
     service.setLuminal(() => completion(luminalUsage(1_000, 100)));
     const response = await chat(service, token, KIMI);
     assert.equal(response.status, 200, await response.clone().text());
     await service.settle();
-    assert.equal(service.calls.liquid.length, 0);
+    assert.equal(service.calls.openrelay.length, 0);
     assert.equal(service.calls.luminal.length, 1);
   });
 });

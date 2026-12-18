@@ -334,7 +334,7 @@ describe("try keys: serving (/v1, /anthropic, /v1/models, /v1/me)", () => {
       assert.equal(error.signIn, true);
       assert.match(error.message, /dl login/);
     }
-    assert.equal(service.calls.liquid.length + service.calls.openrelay.length + service.calls.openai.length, 0, "nothing was sent for another model");
+    assert.equal(service.calls.openrelay.length + service.calls.openai.length, 0, "nothing was sent for another model");
     assert.equal((await chat(service, key.key)).status, 200);
   });
 

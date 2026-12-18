@@ -18,7 +18,7 @@ import { adminCookie } from "./admin-web.js";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const INSIDE = Date.UTC(2026, 10, 28, 15); // the launch offer's window
 const AFTER = Date.UTC(2026, 11, 14, 12); // after it (the offer now ends 13 Dec 07:59:59 UTC)
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 // One request of luminalUsage(4000, 10, 3800) counts 200 + 76 + 10 = 286. A 5,000-token trial
 // (95.5% caching applied) is 321 counted: the second request uses it up.
 const SMALL = { CARD_TRIAL_TOKENS: "5000", NO_CARD_TRIAL_TOKENS: "5000" };

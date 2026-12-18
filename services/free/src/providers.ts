@@ -12,8 +12,8 @@
  * weekly budget used, or a person's opt-in cap reached) its models leave /v1/models and a
  * request for one gets a 402 `provider_limit` naming DeepSeek as the alternative.
  *
- * A model can have more than one upstream (models.ts `backups`: GLM 5.3 Flash on Liquid, then
- * Open Relay). `registryRoute` says which of them can serve it now, in order; the model is
+ * A model can have more than one upstream (models.ts `backups`: GLM 5.3 Flash on Open Relay).
+ * `registryRoute` says which of them can serve it now, in order; the model is
  * blocked only when none can. Such a model's access and per-person cap are its own (models.ts
  * `plans`, `ownCaps`; `modelPersonWeeklyUsd.<key>`), and each upstream can hold it to a weekly
  * share of its credit (`modelWeeklyCredit.<provider>.<key>`), so the models on one provider
@@ -33,8 +33,8 @@ import type { FreeConfig, Prices } from "./config.js";
 import { DEEPSEEK_MODEL, FREE_MODELS, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
 export function mKEY(m: FreeModel): string { return m.id.slice(m.id.lastIndexOf("/") + 1); }
 
-export type ProviderId = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "autoloops";
-export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "liquid", "openrelay", "deepinfra", "fireworks", "autoloops"];
+export type ProviderId = "openai" | "luminal" | "openrelay" | "deepinfra" | "fireworks" | "autoloops";
+export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "openrelay", "deepinfra", "fireworks", "autoloops"];
 
 /** How the service talks to it: OpenAI's Responses API, or chat completions. */
 export type ApiStyle = "openai-chat" | "openai-responses";
@@ -60,7 +60,7 @@ export interface ProviderSpec {
   /**
    * Registry only: the per-person weekly cap (`providerPersonWeeklyUsd.<id>`) holds everyone,
    * whatever the plans and opt-in say. Without it the cap holds only while the provider is opt-in
-   * or Pro-only (Liquid).
+   * or Pro-only.
    */
   capsEveryone?: boolean;
   /**
@@ -76,24 +76,11 @@ export interface ProviderSpec {
   fastTier?: boolean;
   /** Never shown in the public provider list (/v1/providers): a per-person pilot customers can't choose. */
   hidden?: boolean;
-  /** Never named in the public provider view or backups (Liquid Inference, dropped). */
-  retired?: boolean;
 }
 
 export const PROVIDERS: readonly ProviderSpec[] = [
   { id: "openai", name: "OpenAI", website: "https://openai.com/", baseUrl: "https://api.openai.com/v1", apiStyle: "openai-responses", keyEnv: "OPENAI_API_KEY", kind: "legacy" },
   { id: "luminal", name: "Luminal", website: "https://luminal.com/", baseUrl: "https://flash.luminal.cloud/v1", apiStyle: "openai-chat", keyEnv: "LUMINAL_API_KEY", kind: "legacy" },
-  {
-    id: "liquid",
-    name: "Liquid Inference",
-    website: "https://liquidinference.ai/",
-    // OpenAI-compatible: POST /chat/completions, GET /models (https://liquidinference.ai/docs/api.md).
-    baseUrl: "https://router.inference.ai.exchange/v1",
-    apiStyle: "openai-chat",
-    keyEnv: "LIQUID_INFERENCE_API_KEY",
-    kind: "registry",
-    retired: true,
-  },
   {
     id: "openrelay",
     name: "Open Relay",
@@ -146,7 +133,7 @@ export const PROVIDERS: readonly ProviderSpec[] = [
 ];
 
 /** The registry-style providers: the ones with `provider<Setting>.<id>` settings. */
-export type RegistryProviderId = "liquid" | "openrelay" | "deepinfra" | "fireworks" | "autoloops";
+export type RegistryProviderId = "openrelay" | "deepinfra" | "fireworks" | "autoloops";
 
 export function providerSpec(id: ProviderId): ProviderSpec {
   return PROVIDERS.find((provider) => provider.id === id)!;
@@ -195,24 +182,10 @@ export interface ProviderSettings {
 
 /** The settings registry providers keep in the config, by their setting names. */
 export type RegistrySettingsConfig = {
-  "providerStatus.liquid": ProviderStatus;
-  "providerCredit.liquid": number;
-  "providerWeeklyCredit.liquid": number | undefined;
-  "providerPersonWeeklyUsd.liquid": number | undefined;
-  "providerOptIn.liquid": boolean;
-  "providerPlans.liquid": ProviderPlans;
-  "providerModels.liquid": readonly string[];
-  "exchangeAllow.kimi-k3.1-pro": readonly string[];
-  "exchangeMaxPrices.kimi-k3.1-pro": readonly number[];
-  "exchangeAllow.glm-5.3": readonly string[];
-  "exchangeMaxPrices.glm-5.3": readonly number[];
-  "exchangeAllow.glm-5.3-flash": readonly string[];
-  "exchangeMaxPrices.glm-5.3-flash": readonly number[];
-  /** The most of Liquid's weekly credit one model may use (everyone but admins), USD; undefined: no share of its own. */
-  "modelWeeklyCredit.liquid.kimi-k3.1-pro": number | undefined;
-  "modelWeeklyCredit.liquid.glm-5.3-flash": number | undefined;
   /** GLM 5.3 Flash's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
   "modelPersonWeeklyUsd.glm-5.3-flash": number | undefined;
+  /** Kimi K3.1 Pro's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
+  "modelPersonWeeklyUsd.kimi-k3.1-pro": number | undefined;
   "providerStatus.openrelay": ProviderStatus;
   "providerCredit.openrelay": number;
   "providerWeeklyCredit.openrelay": number | undefined;
@@ -294,39 +267,20 @@ export type RegistrySettingsConfig = {
 };
 
 /**
- * The defaults. Liquid: paused until the owner turns it on, $100 of credit, $25 a week, dl Pro
- * only, opt-in, with a $0.25 weekly ration a person (about 140K tokens of Kimi K3.1 Pro). Its $25
- * a week is split so neither model starves the other: Kimi at most $15, GLM 5.3 Flash at most $10
- * (about 300M tokens at the ration mix and munitoai's prices; it costs ~$0.0006 a coding task).
- * GLM 5.3 Flash is free for every plan (models.ts `plans`), whatever `providerPlans.liquid` says.
- * Open Relay: paused until the owner turns it on, $200 of credit, $25 a week (about 8 weeks),
- * every plan, not opt-in; no per-model share of its week until one is set. GLM 5.3 Flash: $0.50 a person a week across both upstreams (about 15M
- * tokens at the ration mix; about 9M if nothing is a cache read). Past it, or past both
- * upstreams' budgets, DeepSeek serves.
+ * The defaults. Open Relay: paused until the owner turns it on, $200 of credit, $25 a week
+ * (about 8 weeks), every plan, not opt-in; no per-model share of its week until one is set.
+ * GLM 5.3 Flash is free for every plan (models.ts `plans`). Its per-person cap is $0.50 a week
+ * across its upstreams (about 15M tokens at the ration mix; about 9M if nothing is a cache
+ * read). Past it, or past its upstreams' budgets, DeepSeek serves. Kimi K3.1 Pro's per-person
+ * cap is $0.25 a week (about 330K tokens at the ration mix).
  * DeepInfra: paused until the owner turns it on, $1,000 of promo credit, $25 a week, every plan,
  * not opt-in, capped a person a week like Open Relay. The second first-choice upstream for
- * DeepSeek and Kimi, after Open Relay; nobody is sent to it first until a share is set, and both
- * its models are on by default (unlike Open Relay's, which are off until listed).
+ * DeepSeek, after Open Relay; nobody is sent to it first until a share is set, and its models
+ * are on by default (unlike Open Relay's, which are off until listed).
  */
 export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
-  "providerStatus.liquid": "paused",
-  "providerCredit.liquid": 100,
-  "providerWeeklyCredit.liquid": 25,
-  "providerPersonWeeklyUsd.liquid": 0.25,
-  "providerOptIn.liquid": true,
-  "providerPlans.liquid": "pro",
-  "providerModels.liquid": providerModels("liquid")
-    .filter((model) => model.enabledByDefault !== false)
-    .map((model) => model.id),
-  "exchangeAllow.kimi-k3.1-pro": exchangeDefaults("kimi-k3.1-pro").allow,
-  "exchangeMaxPrices.kimi-k3.1-pro": pricesList(exchangeDefaults("kimi-k3.1-pro").maxPrices),
-  "exchangeAllow.glm-5.3": exchangeDefaults("glm-5.3").allow,
-  "exchangeMaxPrices.glm-5.3": pricesList(exchangeDefaults("glm-5.3").maxPrices),
-  "exchangeAllow.glm-5.3-flash": exchangeDefaults("glm-5.3-flash").allow,
-  "exchangeMaxPrices.glm-5.3-flash": pricesList(exchangeDefaults("glm-5.3-flash").maxPrices),
-  "modelWeeklyCredit.liquid.kimi-k3.1-pro": 15,
-  "modelWeeklyCredit.liquid.glm-5.3-flash": 10,
   "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
+  "modelPersonWeeklyUsd.kimi-k3.1-pro": 0.25,
   "providerStatus.openrelay": "paused",
   "providerCredit.openrelay": 200,
   "providerWeeklyCredit.openrelay": 25,
@@ -391,16 +345,6 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "percent.force.autoloops.deepseek-v4.1-flash-1017": null,
 };
 
-function exchangeDefaults(upstreamModel: string): { allow: readonly string[]; maxPrices: Prices } {
-  const upstream = FREE_MODELS.flatMap(upstreamsOf).find((entry) => entry.upstreamModel === upstreamModel && entry.exchange);
-  if (!upstream?.exchange) throw new Error(`no exchange defaults for ${upstreamModel}`);
-  return upstream.exchange;
-}
-
-function pricesList(prices: Prices): number[] {
-  return [prices.input, prices.cached, prices.output];
-}
-
 /** The config fields provider settings read. */
 export type ProviderConfig = Pick<FreeConfig, "openaiCreditUsd" | "openaiWeeklyCreditUsd" | "luminalCreditUsd" | "luminalWeeklyCreditUsd"> & RegistrySettingsConfig;
 
@@ -419,17 +363,6 @@ export function providerSettings(config: ProviderConfig, id: ProviderId): Provid
   };
 }
 
-/** The exchange rules sent with a Liquid request for `model`: its sellers and price ceilings. */
-export function exchangeRules(config: RegistrySettingsConfig, model: FreeModel): { allow: readonly string[]; maxPrices: Prices } | undefined {
-  if (!model.exchange) return undefined;
-  const allowKey = `exchangeAllow.${model.upstreamModel}` as keyof RegistrySettingsConfig;
-  const pricesKey = `exchangeMaxPrices.${model.upstreamModel}` as keyof RegistrySettingsConfig;
-  const allow = (config[allowKey] as readonly string[] | undefined) ?? model.exchange.allow;
-  const list = config[pricesKey] as readonly number[] | undefined;
-  const maxPrices = list && list.length === 3 ? { input: list[0]!, cached: list[1]!, output: list[2]! } : model.exchange.maxPrices;
-  return { allow, maxPrices };
-}
-
 /** Whether a provider has its API key. */
 export function providerKey(config: ProviderKeys, id: ProviderId): string | undefined {
   switch (id) {
@@ -437,8 +370,6 @@ export function providerKey(config: ProviderKeys, id: ProviderId): string | unde
       return config.openaiApiKey;
     case "luminal":
       return config.luminalApiKey;
-    case "liquid":
-      return config.liquidApiKey;
     case "openrelay":
       return config.openrelayApiKey;
     case "deepinfra":
@@ -451,7 +382,7 @@ export function providerKey(config: ProviderKeys, id: ProviderId): string | unde
 }
 
 /** The config fields that hold the providers' keys. */
-export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "liquidApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "fireworksApiKey" | "autoloopsApiKey">;
+export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "fireworksApiKey" | "autoloopsApiKey">;
 
 /** Credit numbers for every provider: used since the start (everyone, probes included), and this week by everyone but admins. */
 export interface ProviderSpend {
@@ -461,7 +392,7 @@ export interface ProviderSpend {
   modelWeekUsd?: Partial<Record<string, number>>;
 }
 
-/** The key of one model's spend on one upstream in `ProviderSpend.modelWeekUsd`: "liquid:z-ai/glm-5.3-flash". */
+/** The key of one model's spend on one upstream in `ProviderSpend.modelWeekUsd`: "deepinfra:z-ai/glm-5.3-flash". */
 export function modelSpendKey(provider: string, modelId: string): string {
   return `${provider}:${modelId}`;
 }
@@ -474,7 +405,7 @@ export function modelWeeklyCap(config: Partial<RegistrySettingsConfig>, model: F
 
 /**
  * Who may use a model: its own `plans` (GLM 5.3 Flash: "all"), else its provider's
- * `providerPlans.<id>` (Kimi on Liquid: "pro"). The Pro-only rule is per model, never per provider.
+ * `providerPlans.<id>` (Fireworks: "pro"). The Pro-only rule is per model, never per provider.
  */
 export function modelPlans(config: ProviderConfig, model: FreeModel): ProviderPlans {
   if (model.plans) return model.plans;
@@ -582,8 +513,7 @@ export function registryRoute(config: ProviderConfig & ProviderKeys, model: Free
     .map((upstream) => ({ provider: upstream.provider, block: upstreamBlock(config, model, upstream.provider, spend) }));
   const upstreams = blocks.filter((entry) => entry.block === undefined).map((entry) => entry.provider);
   if (upstreams.length === 0) {
-    // The block named is the model's own provider's before a first-choice upstream's (Kimi:
-    // Liquid's, whatever Open Relay's is).
+    // The block named is the model's own provider's before a first-choice upstream's.
     const own = [...blocks.filter((entry) => entry.provider === model.provider), ...blocks.filter((entry) => entry.provider !== model.provider)];
     const chosen = own.find((entry) => FALLBACK_BLOCKS.includes(entry.block!)) ?? own.find((entry) => entry.block !== "no_key") ?? own[0]!;
     return { upstreams, block: chosen.block!, blockProvider: chosen.provider };
@@ -764,12 +694,11 @@ export const RATION_MIX = { cached: 0.6, input: 0.32, output: 0.08 } as const;
 
 /**
  * About how many tokens `usd` buys of `model` at its credit prices and RATION_MIX, to two
- * significant digits. A model with its own caps (`ownCaps`: GLM 5.3 Flash, served by upstreams
- * at different prices) at its allowance prices instead: its credit prices are the dearest
- * upstream's ceilings, a worst case, not what it usually costs.
+ * significant digits. Credit prices when the model has them (Kimi's own-capped ration stays
+ * ~330K), otherwise its prices (GLM 5.3 Flash has no model-level creditPrices so unchanged).
  */
 export function approxTokens(model: FreeModel, usd: number): number {
-  const prices = model.ownCaps ? model.prices : (model.creditPrices ?? model.prices);
+  const prices = model.creditPrices ?? model.prices;
   const perMillion = RATION_MIX.cached * prices.cached + RATION_MIX.input * prices.input + RATION_MIX.output * prices.output;
   if (!(usd > 0) || !(perMillion > 0)) return 0;
   const tokens = (usd / perMillion) * 1_000_000;
@@ -824,24 +753,21 @@ export function configuredUpstreams(config: ProviderConfig & ProviderKeys, model
 
 /**
  * The upstream a registry model is listed under, or undefined when none is configured: the first
- * configured upstream in routing order that is not retired, else the first configured one.
+ * configured upstream in routing order.
  */
 export function listedUpstream(config: ProviderConfig & ProviderKeys, model: FreeModel): RegistryProviderId | undefined {
-  const configured = configuredUpstreams(config, model);
-  return configured.find((provider) => providerSpec(provider).retired !== true) ?? configured[0];
+  return configuredUpstreams(config, model)[0];
 }
 
 /**
  * The providers public GET /v1/providers should name for `model`, in order: [primary, ...backups],
- * derived from the routing inputs only. A retired provider (Liquid Inference) and a hidden one
- * (Fireworks) are never named. `ownUnready` says the model's own legacy provider (Luminal or
- * OpenAI) is out of credit: it is left out while a first-choice upstream can serve, and still
- * listed when nothing else can.
+ * derived from the routing inputs only. A hidden provider (Fireworks) is never named.
+ * `ownUnready` says the model's own legacy provider (Luminal or OpenAI) is out of credit: it is
+ * left out while a first-choice upstream can serve, and still listed when nothing else can.
  */
 export function publicUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, ownUnready = false): ProviderId[] {
   const named = (provider: ProviderId): boolean =>
     providerSpec(provider).hidden !== true &&
-    providerSpec(provider).retired !== true &&
     providerKey(config, provider) !== undefined &&
     (isRegistryProvider(provider) ? providerSettings(config, provider).models.includes(model.id) : provider === model.provider);
   if (isRegistryProvider(model.provider)) {
@@ -963,151 +889,10 @@ export function providerFallbackNotice(model: FreeModel, block: ProviderBlock, p
   return `${model.name} on ${providerName} is out of ${free}credit; ${fallbackName} serves for now.`;
 }
 
-/** A seller handle on the exchange: letters, digits, spaces and `.-_*`, as `providers.allow` takes them. */
-const SELLER = /^[A-Za-z0-9*][A-Za-z0-9 ._*-]{0,63}$/;
-
-/** Up to 10 seller handles; `[]` lets every seller that passes the other rules compete. */
-export function isSellerList(value: readonly unknown[]): value is string[] {
-  return value.length <= 10 && value.every((entry) => typeof entry === "string" && SELLER.test(entry.trim()));
-}
-
 /** Model ids a registry provider serves (any of them, as its own, a backup or a first choice). */
 export function isRegistryModelList(value: readonly unknown[]): value is string[] {
   const ids = new Set(FREE_MODELS.filter((model) => upstreamsOf(model).some((upstream) => isRegistryProvider(upstream.provider))).map((model) => model.id));
   return value.length <= 50 && value.every((entry) => typeof entry === "string" && ids.has(entry));
-}
-
-/** Three price ceilings, USD per million tokens: input, cache read, output. */
-export function isPriceList(value: readonly unknown[]): value is number[] {
-  return value.length === 3 && value.every((entry) => typeof entry === "number" && Number.isFinite(entry) && entry >= 0 && entry <= 1000);
-}
-
-// ─── Liquid Inference requests ───────────────────────────────────────────────
-
-/**
- * The fields of a client's chat request passed to Liquid. The exchange refuses a parameter no
- * offer supports rather than ignoring it (400 unsupported_parameter), so everything else is
- * dropped: OpenRouter's `provider`, `usage`, `models`, `route`, and any client `exchange` (the
- * rules are the service's). From https://liquidinference.ai/docs/move-from-openrouter.md;
- * `parallel_tool_calls` is left out because the docs don't list it (unverified).
- */
-export const LIQUID_FIELDS = ["messages", "tools", "tool_choice", "response_format", "temperature", "top_p", "stop", "seed", "frequency_penalty", "presence_penalty", "reasoning", "reasoning_effort"] as const;
-
-/** A session id the exchange takes (printable ASCII, at most 256). */
-const SESSION_ID = /^[\x21-\x7e]{1,256}$/;
-
-/**
- * A chat completions body for Liquid: the client's fields above, the exchange's model id, the
- * reservation's output limit, the person's hashed id as `user` (the exchange's end-user
- * guardrails read it), the session id at the top level (verified live: `exchange.session` takes
- * only `sticky`, `pin` and `margin`), and the rules: the allowed sellers, zero retention, the
- * price ceilings, and a sticky session so a conversation stays on the seller that holds its
- * prompt cache (caches are per seller).
- */
-export function liquidPayload(
-  body: Record<string, unknown>,
-  input: { model: FreeModel; maxTokens: number; stream: boolean; user?: string; sessionId?: string | undefined; rules: { allow: readonly string[]; maxPrices: Prices } },
-): Record<string, unknown> {
-  const payload: Record<string, unknown> = { model: input.model.upstreamModel };
-  for (const field of LIQUID_FIELDS) if (body[field] !== undefined) payload[field] = body[field];
-  payload.max_tokens = input.maxTokens;
-  payload.stream = input.stream;
-  if (input.stream) payload.stream_options = { include_usage: true };
-  if (input.user) payload.user = input.user;
-  if (input.sessionId && SESSION_ID.test(input.sessionId)) payload.session_id = input.sessionId;
-  payload.exchange = {
-    ...(input.rules.allow.length > 0 ? { candidates: { providers: { allow: [...input.rules.allow] } } } : {}),
-    privacy: { retention: "none" },
-    limits: {
-      price: {
-        input_usd_per_mtok: input.rules.maxPrices.input,
-        cache_read_usd_per_mtok: input.rules.maxPrices.cached,
-        output_usd_per_mtok: input.rules.maxPrices.output,
-      },
-    },
-    session: { sticky: true },
-  };
-  return payload;
-}
-
-/**
- * The `exchange` block Liquid puts on a response body and on a stream's last chunk. Seen live
- * (2026-11-23): `job_id`, `provider_slug`, `offer_id`, `status`, `created_at`, `charge`, `usage`,
- * `timing`, `addressing`, `failure`. Field names from the OpenAPI schemas ExchangeCharge,
- * ExchangeUsage and ExchangeTiming (https://router.inference.ai.exchange/v1/openapi.json).
- */
-function exchangeBlock(parsed: unknown): Record<string, unknown> | undefined {
-  const block = (parsed as { exchange?: unknown } | null)?.exchange;
-  return block && typeof block === "object" && !Array.isArray(block) ? (block as Record<string, unknown>) : undefined;
-}
-
-function usdField(record: Record<string, unknown> | undefined, key: string): number | undefined {
-  const raw = record?.[key];
-  const value = typeof raw === "string" ? Number(raw) : raw;
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
-/**
- * What the exchange charged for a job. Live, the last chunk's `charge` had no `total_usd`, and
- * `supplier_usd` and `fee_usd` were still 0 (settled later), so in order: `total_usd` when above
- * 0, else `supplier_usd + fee_usd` when above 0, else `estimated_usd` when above 0; undefined
- * otherwise (the caller then charges the price ceilings plus the fee).
- */
-export function exchangeCharge(parsed: unknown): number | undefined {
-  const charge = exchangeBlock(parsed)?.charge as Record<string, unknown> | undefined;
-  if (!charge || typeof charge !== "object") return undefined;
-  const total = usdField(charge, "total_usd");
-  if (total !== undefined && total > 0) return total;
-  const settled = (usdField(charge, "supplier_usd") ?? 0) + (usdField(charge, "fee_usd") ?? 0);
-  if (settled > 0) return settled;
-  const estimated = usdField(charge, "estimated_usd");
-  return estimated !== undefined && estimated > 0 ? estimated : undefined;
-}
-
-/**
- * What the seller metered (`exchange.usage`), as the standard usage names. Live, the standard
- * `usage` chunk of a Kimi stream said `completion_tokens: 0` although text came back, so this is
- * what counts when present. `reasoning_tokens` ("hidden reasoning tokens, billed as output" in the
- * docs) is added to `completion_tokens`: whether the latter already includes it is unverified, and
- * counting it twice can only overcount a reasoning model's output, never undercount it.
- */
-export function exchangeUsage(parsed: unknown): { promptTokens: number; completionTokens: number; cachedTokens: number } | undefined {
-  const usage = exchangeBlock(parsed)?.usage as Record<string, unknown> | undefined;
-  if (!usage || typeof usage !== "object") return undefined;
-  const count = (key: string) => {
-    const value = usage[key];
-    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  };
-  const prompt = count("prompt_tokens");
-  const completion = count("completion_tokens");
-  if (prompt === undefined || completion === undefined) return undefined;
-  return { promptTokens: prompt, completionTokens: completion + (count("reasoning_tokens") ?? 0), cachedTokens: Math.min(prompt, count("cached_tokens") ?? 0) };
-}
-
-/** The seller and the exchange's own timing of a job (`provider_slug`, `timing.ttft_ms`, `timing.tokens_per_second`). */
-export function exchangeFacts(parsed: unknown): { seller?: string; ttftMs?: number; tokensPerSecond?: number } | undefined {
-  const block = exchangeBlock(parsed);
-  if (!block) return undefined;
-  const timing = (block.timing && typeof block.timing === "object" ? block.timing : {}) as Record<string, unknown>;
-  const seller = typeof block.provider_slug === "string" && /^[\x20-\x7e]{1,64}$/.test(block.provider_slug) ? block.provider_slug : undefined;
-  const ttft = usdField(timing, "ttft_ms") ?? usdField(timing, "first_event_ms");
-  const tps = usdField(timing, "tokens_per_second");
-  return { ...(seller ? { seller } : {}), ...(ttft !== undefined ? { ttftMs: Math.round(ttft) } : {}), ...(tps !== undefined ? { tokensPerSecond: tps } : {}) };
-}
-
-/**
- * The usage to charge: the standard `usage`, raised to the exchange's metering where that says
- * more (each count the larger of the two). Either alone when the other is missing.
- */
-export function mergedUsage<T extends { promptTokens: number; completionTokens: number; cachedTokens: number }>(standard: T | undefined, exchange: { promptTokens: number; completionTokens: number; cachedTokens: number } | undefined): T | undefined {
-  if (!exchange) return standard;
-  if (!standard) return { ...exchange, costUsd: undefined } as unknown as T;
-  return {
-    ...standard,
-    promptTokens: Math.max(standard.promptTokens, exchange.promptTokens),
-    completionTokens: Math.max(standard.completionTokens, exchange.completionTokens),
-    cachedTokens: Math.max(standard.cachedTokens, exchange.cachedTokens),
-  };
 }
 
 // ─── Open Relay requests ─────────────────────────────────────────────────────
@@ -1206,7 +991,7 @@ export function contextTooLong(text: string): boolean {
   }
 }
 
-/** What a provider reported it charged for a request: Liquid's `exchange.charge`, or Open Relay's cost. */
+/** What a provider reported it charged for a request: Open Relay's cost. */
 export function reportedCharge(parsed: unknown, header?: string | null): number | undefined {
-  return exchangeCharge(parsed) ?? openRelayCharge(parsed, header);
+  return openRelayCharge(parsed, header);
 }

@@ -1,5 +1,5 @@
 import { parseUsage, streamedOutputTokens, type Usage } from "./quota.js";
-import { exchangeFacts, exchangeUsage, mergedUsage, reportedCharge } from "./providers.js";
+import { reportedCharge } from "./providers.js";
 import { hostOf } from "./routing.js";
 
 /**
@@ -31,10 +31,8 @@ export interface StreamOutcome {
    * for its output. 0 when no content passed.
    */
   outputTokens: number;
-  /** What the provider reported it charged: Liquid's last chunk's `exchange.charge`, Open Relay's `openrelay.cost_nano_usd` (providers.ts reportedCharge); undefined elsewhere. */
+  /** What the provider reported it charged: Open Relay's `openrelay.cost_nano_usd` (providers.ts reportedCharge); undefined elsewhere. */
   chargeUsd?: number;
-  /** Liquid's seller and its own timing of the job (providers.ts exchangeFacts); undefined elsewhere. */
-  exchange?: { seller?: string; ttftMs?: number; tokensPerSecond?: number };
   /** When the stream ended, by `now`. */
   endedAt?: number;
 }
@@ -113,8 +111,6 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
   let chars = 0;
   let chunks = 0;
   let chargeUsd: number | undefined;
-  let metered: ReturnType<typeof exchangeUsage>;
-  let facts: ReturnType<typeof exchangeFacts>;
   let ended = false;
 
   const scan = (final: boolean) => {
@@ -133,8 +129,6 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
         if (found) usage = found;
         host ??= hostOf(parsed);
         chargeUsd = reportedCharge(parsed) ?? chargeUsd;
-        metered = exchangeUsage(parsed) ?? metered;
-        facts = exchangeFacts(parsed) ?? facts;
         if (hasContent(parsed)) {
           firstContentAt ??= now();
           chunks += 1;
@@ -153,8 +147,7 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
   const finish = async () => {
     if (ended) return;
     ended = true;
-    // Liquid's own metering raises the standard usage where it says more (providers.ts mergedUsage).
-    await onEnd({ usage: mergedUsage(usage, metered), errored, upstreamFailed, host, firstContentAt, contentSent: firstContentAt !== undefined, outputTokens: firstContentAt === undefined ? 0 : streamedOutputTokens(chars, chunks), ...(chargeUsd !== undefined ? { chargeUsd } : {}), ...(facts ? { exchange: facts } : {}), endedAt: now() });
+    await onEnd({ usage, errored, upstreamFailed, host, firstContentAt, contentSent: firstContentAt !== undefined, outputTokens: firstContentAt === undefined ? 0 : streamedOutputTokens(chars, chunks), ...(chargeUsd !== undefined ? { chargeUsd } : {}), endedAt: now() });
   };
 
   return new ReadableStream<Uint8Array>({

@@ -7,7 +7,7 @@
 import { ALLOCATOR_MODES, type AllocatorMode } from "./allocator.js";
 import { detectionRulesFrom, type DetectionRules, type DetectionRulesStatus, type ThresholdKey } from "./detection-rules.js";
 import { DEFAULT_WEB_API_URL, DEFAULT_WEB_SIGNUP_URL } from "./web-signup.js";
-import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
+import { isFirstChoicePercent, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
 import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type DataCollection, type Quantization } from "./routing.js";
 
 import { PLAN_COST_DEFAULTS, PLAN_COST_ENV, PLAN_DEFAULTS, PLAN_SETTING_ENV, type PlanCostKey, type PlanSettingsConfig, type StandardPlan } from "./plans.js";
@@ -300,13 +300,6 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   luminalCreditUsd: number;
   /** Free Luminal credit a week the queue protects (LUMINAL_WEEKLY_CREDIT_USD); undefined: no weekly credit budget. */
   luminalWeeklyCreditUsd: number | undefined;
-  /**
-   * Liquid Inference's API key (LIQUID_INFERENCE_API_KEY, a secret). Never logged. Its other
-   * settings are the registry ones (`providerCredit.liquid` and the like, providers.ts).
-   */
-  liquidApiKey: string | undefined;
-  /** Seconds to wait for Liquid's response headers before a transient 503 (LIQUID_FIRST_BYTE_TIMEOUT_SECONDS). */
-  liquidFirstByteTimeoutSeconds: number;
   /**
    * Open Relay's API key (OPENRELAY_API_KEY, a secret, `or_…`). Never logged. Its other settings
    * are the registry ones (`providerCredit.openrelay` and the like, providers.ts).
@@ -908,8 +901,6 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     openRouterPrices: prices(env, "OPENROUTER_PRICE", DEFAULTS.openRouterPrices),
     luminalCreditUsd: amount(env.LUMINAL_CREDIT_USD, DEFAULTS.luminalCreditUsd, "LUMINAL_CREDIT_USD"),
     luminalWeeklyCreditUsd: usd(env.LUMINAL_WEEKLY_CREDIT_USD, DEFAULTS.luminalWeeklyCreditUsd, "LUMINAL_WEEKLY_CREDIT_USD"),
-    liquidApiKey: text(env.LIQUID_INFERENCE_API_KEY),
-    liquidFirstByteTimeoutSeconds: timeoutSeconds(env.LIQUID_FIRST_BYTE_TIMEOUT_SECONDS, 30, "LIQUID_FIRST_BYTE_TIMEOUT_SECONDS"),
     openrelayApiKey: text(env.OPENRELAY_API_KEY),
     openrelayFirstByteTimeoutSeconds: timeoutSeconds(env.OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS, 30, "OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS"),
     deepinfraApiKey: text(env.DEEPINFRA_API_KEY),
@@ -1061,13 +1052,6 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     if (!valid(parts)) throw new ConfigError(`${name} must be ${rule} (got "${raw}").`);
     return parts;
   };
-  const priceList = (name: string, fallback: readonly number[]): readonly number[] => {
-    const raw = text(env[name]);
-    if (raw === undefined) return fallback;
-    const parts = raw.split(",").map((part) => Number(part.trim()));
-    if (!isPriceList(parts)) throw new ConfigError(`${name} must be three prices, input,cached,output USD per million tokens (got "${raw}").`);
-    return parts;
-  };
   const status = (name: string, fallback: ProviderStatus): ProviderStatus => {
     const raw = text(env[name])?.toLowerCase();
     if (raw === undefined) return fallback;
@@ -1095,24 +1079,9 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     if (!ids.every((id) => Number.isSafeInteger(id) && id > 0)) throw new ConfigError(`${name} must be numeric GitHub ids (got "${raw}").`);
     return ids;
   };
-  const sellers = "a comma-separated list of up to 10 seller handles";
   return {
-    "providerStatus.liquid": status("LIQUID_STATUS", d["providerStatus.liquid"]),
-    "providerCredit.liquid": amount(env.LIQUID_CREDIT_USD, d["providerCredit.liquid"], "LIQUID_CREDIT_USD"),
-    "providerWeeklyCredit.liquid": usd(env.LIQUID_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.liquid"]!, "LIQUID_WEEKLY_CREDIT_USD"),
-    "providerPersonWeeklyUsd.liquid": usd(env.LIQUID_PERSON_WEEKLY_USD, d["providerPersonWeeklyUsd.liquid"]!, "LIQUID_PERSON_WEEKLY_USD"),
-    "providerOptIn.liquid": flag(env.LIQUID_OPT_IN, d["providerOptIn.liquid"], "LIQUID_OPT_IN"),
-    "providerPlans.liquid": plans("LIQUID_PLANS", d["providerPlans.liquid"]),
-    "providerModels.liquid": list("LIQUID_MODELS", d["providerModels.liquid"], isRegistryModelList, "a comma-separated list of Liquid model ids"),
-    "exchangeAllow.kimi-k3.1-pro": list("LIQUID_ALLOW_KIMI_K3_1_PRO", d["exchangeAllow.kimi-k3.1-pro"], isSellerList, sellers),
-    "exchangeMaxPrices.kimi-k3.1-pro": priceList("LIQUID_MAX_PRICES_KIMI_K3_1_PRO", d["exchangeMaxPrices.kimi-k3.1-pro"]),
-    "exchangeAllow.glm-5.3": list("LIQUID_ALLOW_GLM_5_3", d["exchangeAllow.glm-5.3"], isSellerList, sellers),
-    "exchangeMaxPrices.glm-5.3": priceList("LIQUID_MAX_PRICES_GLM_5_3", d["exchangeMaxPrices.glm-5.3"]),
-    "exchangeAllow.glm-5.3-flash": list("LIQUID_ALLOW_GLM_5_3_FLASH", d["exchangeAllow.glm-5.3-flash"], isSellerList, sellers),
-    "exchangeMaxPrices.glm-5.3-flash": priceList("LIQUID_MAX_PRICES_GLM_5_3_FLASH", d["exchangeMaxPrices.glm-5.3-flash"]),
-    "modelWeeklyCredit.liquid.kimi-k3.1-pro": usd(env.LIQUID_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.liquid.kimi-k3.1-pro"]!, "LIQUID_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
-    "modelWeeklyCredit.liquid.glm-5.3-flash": usd(env.LIQUID_WEEKLY_CREDIT_GLM_5_3_FLASH, d["modelWeeklyCredit.liquid.glm-5.3-flash"]!, "LIQUID_WEEKLY_CREDIT_GLM_5_3_FLASH"),
     "modelPersonWeeklyUsd.glm-5.3-flash": usd(env.GLM_5_3_FLASH_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.glm-5.3-flash"]!, "GLM_5_3_FLASH_PERSON_WEEKLY_USD"),
+    "modelPersonWeeklyUsd.kimi-k3.1-pro": usd(env.KIMI_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.kimi-k3.1-pro"]!, "KIMI_PERSON_WEEKLY_USD"),
     "providerStatus.openrelay": status("OPENRELAY_STATUS", d["providerStatus.openrelay"]),
     "providerCredit.openrelay": amount(env.OPENRELAY_CREDIT_USD, d["providerCredit.openrelay"], "OPENRELAY_CREDIT_USD"),
     "providerWeeklyCredit.openrelay": usd(env.OPENRELAY_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.openrelay"]!, "OPENRELAY_WEEKLY_CREDIT_USD"),

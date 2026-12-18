@@ -22,7 +22,7 @@ import { signatureHeader } from "../src/stripe.js";
 
 const DAY = 86_400_000;
 const NOW = Date.UTC(2026, 10, 9, 12); // a Monday
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 const PRICE_STARTER = "price_starter_eng546";
 /** CACHED_TOKEN_WEIGHT at the owner's plan mix: a $8 DeepSeek week is ~13 requests of ~$0.62. */
 const VARS = { ...PAID_VARS, ...KEYS, PAID_PLANS: "true", STRIPE_PRICE_STARTER: PRICE_STARTER, CACHED_TOKEN_WEIGHT: "0.02" };

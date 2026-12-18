@@ -9,20 +9,18 @@ import { signatureHeader } from "../src/stripe.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
- * GLM 5.3 Flash's upstreams (models.ts): DeepInfra first (ENG-287), then Open Relay, then Liquid
- * Inference (paused today), then DeepSeek (its `fallback`). A failure before anything reaches the
- * client (429, 5xx, a timeout, "no offer") goes to the next upstream; the last one's failure is
- * the client's. Each attempt is accounted to the upstream that made it. GLM 5.3 Flash is free for
- * everyone though Liquid's other model (Kimi) is a dl Pro perk, and its per-person cap is its own
- * across all its upstreams.
+ * GLM 5.3 Flash's upstreams (models.ts): DeepInfra first (ENG-287), then Open Relay, then
+ * DeepSeek (its `fallback`). A failure before anything reaches the client (429, 5xx, a timeout)
+ * goes to the next upstream; the last one's failure is the client's. Each attempt is accounted to
+ * the upstream that made it. GLM 5.3 Flash is free for everyone though Kimi K3.1 Pro is a dl Pro
+ * perk, and its per-person cap is its own across all its upstreams.
  */
 
 const GLM_FLASH = "z-ai/glm-5.3-flash";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const DI_KEY = "di_test_secret";
 const OPENRELAY_KEY = "or_test_secret";
-const LIQUID_KEY = "sk-architect-test-secret";
-/** DeepInfra and Open Relay with a key and on; Liquid paused, as it is live. */
+/** DeepInfra and Open Relay with a key and on. */
 const ON = { DEEPINFRA_API_KEY: DI_KEY, DEEPINFRA_STATUS: "on", OPENRELAY_API_KEY: OPENRELAY_KEY, OPENRELAY_STATUS: "on" };
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
 const SECRET = "whsec_test_0123456789abcdef";
@@ -65,40 +63,37 @@ async function makePro(service: Service, githubId: number): Promise<void> {
 const rateLimited = () => Response.json({ error: { message: "busy" } }, { status: 429, headers: { "retry-after": "3" } });
 
 describe("GLM 5.3 Flash upstreams: settings", () => {
-  it("is DeepInfra first, then Open Relay, then Liquid, then DeepSeek", () => {
+  it("is DeepInfra first, then Open Relay, then DeepSeek", () => {
     const config = readFreeConfig({ ...BASE_ENV });
     const glm = modelById(GLM_FLASH)!;
     assert.deepEqual([glm.provider, glm.upstreamModel], ["deepinfra", "zai-org/GLM-5.3-Flash"]);
-    assert.deepEqual(glm.backups?.map((entry) => [entry.provider, entry.upstreamModel]), [["openrelay", "openrelay/glm-5.3-flash"], ["liquid", "glm-5.3-flash"]]);
-    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"], ["liquid", "glm-5.3-flash"]]);
+    assert.deepEqual(glm.backups?.map((entry) => [entry.provider, entry.upstreamModel]), [["openrelay", "openrelay/glm-5.3-flash"]]);
+    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"]]);
     assert.equal(glm.fallback, MODEL);
     assert.deepEqual(glm.prices, { input: 0.15, cached: 0.03, output: 0.5 });
     // Its own per-person cap, across all its upstreams.
     assert.equal(personCapUsd(config, glm), 0.5);
     assert.equal(approxTokens(glm, 0.5), 4_700_000);
-    // The Liquid backup keeps the exchange's sellers and ceilings.
-    assert.deepEqual(config["exchangeAllow.glm-5.3-flash"], ["munitoai", "tensorx"]);
-    assert.deepEqual(config["exchangeMaxPrices.glm-5.3-flash"], [0.2, 0.05, 0.5]);
-    // On Open Relay it is Open Relay's wire id, with no exchange rules; its id and budget stay.
+    // On Open Relay it is Open Relay's wire id; its id and budget stay.
     const relay = onUpstream(glm, "openrelay");
-    assert.deepEqual([relay.id, relay.provider, relay.upstreamModel, relay.exchange, relay.family], [GLM_FLASH, "openrelay", "openrelay/glm-5.3-flash", undefined, "deepseek"]);
+    assert.deepEqual([relay.id, relay.provider, relay.upstreamModel, relay.family], [GLM_FLASH, "openrelay", "openrelay/glm-5.3-flash", "deepseek"]);
   });
 
-  it("the Pro-only rule is per model: Kimi is Pro-only on Liquid, GLM 5.3 Flash is free for everyone", () => {
-    const config = readFreeConfig({ ...BASE_ENV, ...ON, LIQUID_INFERENCE_API_KEY: LIQUID_KEY, LIQUID_STATUS: "on" });
+  it("the Pro-only rule is per model: Kimi is Pro-only, GLM 5.3 Flash is free for everyone", () => {
+    const config = readFreeConfig({ ...BASE_ENV, ...ON });
     const glm = modelById(GLM_FLASH)!;
     const kimi = modelById(KIMI)!;
     assert.deepEqual([modelPlans(config, kimi), proOnly(config, kimi), accessOf(config, kimi)], ["pro", true, "pro"]);
     assert.deepEqual([modelPlans(config, glm), proOnly(config, glm), accessOf(config, glm)], ["all", false, "free"]);
     const spend = { usedUsd: {}, weekUsd: {} };
     assert.equal(registryRoute(config, kimi, spend, 0, "free").block, "pro_only");
-    assert.deepEqual(registryRoute(config, glm, spend, 0, "free"), { upstreams: ["deepinfra", "openrelay", "liquid"] });
+    assert.deepEqual(registryRoute(config, glm, spend, 0, "free"), { upstreams: ["deepinfra", "openrelay"] });
   });
 
   it("registryRoute: skips an upstream at its limit, blocks only when none can serve, then the person cap", () => {
     const config = readFreeConfig({ ...BASE_ENV, ...ON });
     const glm = modelById(GLM_FLASH)!;
-    // DeepInfra's whole week used: Open Relay only (Liquid is paused).
+    // DeepInfra's whole week used: Open Relay only.
     assert.deepEqual(registryRoute(config, glm, { usedUsd: {}, weekUsd: { deepinfra: 25 } }).upstreams, ["openrelay"]);
     // Both at a limit: blocked, about DeepInfra (the first upstream).
     assert.deepEqual(registryRoute(config, glm, { usedUsd: {}, weekUsd: { deepinfra: 25, openrelay: 25 } }), { upstreams: [], block: "weekly_budget", blockProvider: "deepinfra" });
@@ -203,19 +198,20 @@ describe("GLM 5.3 Flash upstreams: access", () => {
     assert.ok(capped.some((entry: unknown[]) => JSON.stringify(entry) === JSON.stringify([GLM_FLASH, "deepinfra", "free", 0.5])), JSON.stringify(capped));
   });
 
-  it("Pro's Kimi ration isn't spent by GLM 5.3 Flash, and GLM's cap isn't spent by Kimi", async () => {
-    const { service, token } = await member({ ...ON, ...BILLING, LIQUID_INFERENCE_API_KEY: LIQUID_KEY, LIQUID_STATUS: "on", LIQUID_PERSON_WEEKLY_USD: "0.0005", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "0.0005" });
+  it("Kimi's spend isn't spent by GLM 5.3 Flash, and GLM's cap isn't spent by Kimi", async () => {
+    const { service, token } = await member({ ...ON, ...BILLING, KIMI_PERSON_WEEKLY_USD: "0.0005", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "0.0005" });
     await makePro(service, 100);
-    // GLM's own cap ($0.0005, its own spend key) and Pro's Liquid ration are counted apart: two
-    // GLM requests cost $0.00004 together, and a Kimi request $0.0004 on Liquid.
+    // Each model has its own cap and spend key (models.ts ownCaps): two GLM requests cost
+    // $0.00004 together, and a Kimi request $0.000023 on Open Relay.
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, KIMI)).status, 200);
     const people = db(service).prepare("SELECT provider, usd FROM provider_person_weeks WHERE github_id = 100 ORDER BY provider").all() as Array<{ provider: string; usd: number }>;
     const byProvider = Object.fromEntries(people.map((row) => [row.provider, Math.round(row.usd * 1e6) / 1e6]));
-    assert.equal(byProvider.liquid, 0.000285, "Kimi's ration only");
+    assert.equal(byProvider[`model:${KIMI}`], 0.000023, "Kimi's own cap only");
     assert.equal(byProvider[`model:${GLM_FLASH}`], 0.00004, "GLM's own cap only");
-    assert.equal((await chat(service, token, GLM_FLASH)).status, 200, "GLM isn't held by Kimi's ration");
+    assert.equal(byProvider.openrelay, undefined, "no Open Relay provider-wide row");
+    assert.equal((await chat(service, token, GLM_FLASH)).status, 200, "GLM isn't held by Kimi's spend");
   });
 });
 

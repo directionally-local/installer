@@ -181,15 +181,14 @@ describe("status targets", () => {
     // starts paused, so the suite's other targets are DeepSeek alone.
     const bare = statusTargets(config({ OPENROUTER_API_KEY: "or-test" }));
     assert.deepEqual(bare.map((entry) => [entry.id, entry.providers.join("+")]), [["deepseek", "openrouter"]]);
-    // With Liquid on and keyed, Kimi K3.1 is probed there (the exchange's sellers; a probe is an
-    // admin, so the person's Liquid ration doesn't hold it), and so is GLM 5.3 Flash, whose backup
-    // it is (ENG-604).
-    const cfg = config({ OPENROUTER_API_KEY: "or-test", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
-    assert.deepEqual(Object.fromEntries(statusTargets(cfg).map((entry) => [entry.id, entry.providers.join("+")])), { deepseek: "openrouter", kimi: "liquid", glm: "liquid" });
-    // A model that Liquid isn't the provider of is never probed on it: with Liquid off and keyed,
-    // only the model whose own provider is a registry one (none here) would be.
-    const liquidOff = statusTargets(config({ OPENROUTER_API_KEY: "or-test", LIQUID_INFERENCE_API_KEY: "liq-test" }));
-    assert.deepEqual(liquidOff.map((entry) => entry.id), ["deepseek"]);
+    // With Open Relay on and keyed, Kimi K3.1 is probed there (its own provider), and so is
+    // GLM 5.3 Flash, whose backup it is (ENG-604).
+    const cfg = config({ OPENROUTER_API_KEY: "or-test", OPENRELAY_STATUS: "on", OPENRELAY_API_KEY: "or-test2" });
+    assert.deepEqual(Object.fromEntries(statusTargets(cfg).map((entry) => [entry.id, entry.providers.join("+")])), { deepseek: "openrouter", kimi: "openrelay", glm: "openrelay" });
+    // A model that Open Relay isn't a provider of is never probed on it: with Open Relay paused and
+    // keyed, only the legacy OpenRouter route for DeepSeek is.
+    const relayOff = statusTargets(config({ OPENROUTER_API_KEY: "or-test", OPENRELAY_API_KEY: "or-test2" }));
+    assert.deepEqual(relayOff.map((entry) => entry.id), ["deepseek"]);
     // Fireworks is Fast plans only for DeepSeek: it never becomes a standard DeepSeek probe, only
     // Ultra Fast; as Hy4's backup it is a route everyone gets (ENG-604).
     const fast = statusTargets(config({ LUMINAL_API_KEY: "lum-test", FIREWORKS_API_KEY: "fw-test" }));
@@ -284,9 +283,9 @@ describe("status cron", () => {
     service.setStatusProbe(() => new Response("no", { status: 402 }));
     await scheduled(service, NOW + STATUS_SLOT_MS);
     assert.deepEqual(rows(service, "SELECT ok, error FROM status_minute WHERE at_minute = ?", slotOf(NOW + STATUS_SLOT_MS)), [{ ok: 0, error: "luminal:http_402" }]);
-    // A second target (Kimi on the Pro-only exchange, Liquid) failing with its own status in the
-    // same minute is written too: Kimi is a dl Pro route here, so the page's rows never include it.
-    const mixed = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
+    // A second target (Kimi on Open Relay) failing with its own status in the same minute is
+    // written too: Kimi is a dl Pro route here, so the page's rows never include it.
+    const mixed = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENRELAY_STATUS: "on", OPENRELAY_API_KEY: "or-test" });
     mixed.setStatusProbe((body) => new Response("no", { status: body.model === "moonshotai/kimi-k3.1-pro" ? 402 : 503 }));
     await scheduled(mixed, NOW);
     const wrote = rows<{ target_id: string; error: string }>(mixed, "SELECT target_id, error FROM status_minute ORDER BY target_id");
@@ -301,7 +300,7 @@ describe("GET /admin/status/uptime", () => {
   });
 
   it("shows each target's hourly probes and ok count", async () => {
-    const service = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test" });
+    const service = await createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", OPENRELAY_STATUS: "on", OPENRELAY_API_KEY: "or-test" });
     await scheduled(service, NOW);
     service.setStatusProbe(() => new Response("nope", { status: 500 }));
     await scheduled(service, NOW + STATUS_SLOT_MS);
@@ -310,8 +309,8 @@ describe("GET /admin/status/uptime", () => {
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
     const body = (await response.json()) as { days: Array<{ day: number; hours: Record<string, Array<{ hour: number; probes: number; ok: number }>> }>; targets: Array<{ id: string; probes: number; ok: number }> };
-    // Three targets (Kimi and GLM 5.3 Flash on Liquid), probed each slot; the second slot's 500
-    // fails all three. Per target, not summed: each carries its own probes and ok.
+    // Three targets (Kimi and GLM 5.3 Flash on Open Relay), probed each slot; the second slot's
+    // 500 fails all three. Per target, not summed: each carries its own probes and ok.
     assert.deepEqual(Object.keys(body.days[0]!.hours).sort(), ["deepseek", "glm", "kimi"]);
     const day = body.days.find((entry) => entry.day === dayOf(NOW))!;
     assert.deepEqual(day.hours.deepseek!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
@@ -533,12 +532,12 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
   }
 
   it("probes DeepSeek, Kimi, Hy4 Flash and GLM 5.3 Flash once the Directory switches their providers on", async () => {
-    const { service, admin } = await adminService({ LIQUID_INFERENCE_API_KEY: "liq-test", OPENRELAY_API_KEY: "or-test", DEEPINFRA_API_KEY: "di-test" });
+    const { service, admin } = await adminService({ OPENRELAY_API_KEY: "or-test", DEEPINFRA_API_KEY: "di-test" });
     // The env defaults alone would leave every one of them paused: the override is what turns them on.
     assert.deepEqual((await liveTargets(service)).map((entry) => entry.id), ["deepseek"]);
     const set = await service.request("POST", "/admin/config", {
       headers: { cookie: await adminCookie(service) },
-      body: { "providerStatus.deepinfra": "on", "providerStatus.openrelay": "on", "providerStatus.liquid": "on", "providerModels.liquid": ["moonshotai/kimi-k3.1-pro"] },
+      body: { "providerStatus.deepinfra": "on", "providerStatus.openrelay": "on", "providerModels.openrelay": ["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"] },
     });
     assert.equal(set.status, 200, await set.clone().text());
     const targets = await liveTargets(service);
@@ -546,7 +545,8 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     // share: nobody's route) is left out, Luminal is the route everyone gets.
     assert.deepEqual(Object.fromEntries(targets.map((entry) => [entry.id, entry.providers.join("+")])), {
       deepseek: "luminal",
-      kimi: "liquid",
+      // Kimi: Open Relay (own provider), then DeepInfra (its backup, on and listing it).
+      kimi: "openrelay+deepinfra",
       // GLM 5.3 Flash's own provider, then its Open Relay backup (on, keyed, and listing it).
       glm: "deepinfra+openrelay",
       hy4: "deepinfra",
@@ -574,8 +574,8 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     let seen = 0;
     service.setStatusProbe(() => (seen++ === 0 ? new Response("no", { status: 500 }) : Response.json({ choices: [{ message: { content: "ok" } }] })));
     await scheduled(service, NOW);
-    // DeepSeek's two upstreams, plus GLM 5.3 Flash's Open Relay backup (a route people get).
-    assert.equal(service.calls.statusProbes.length, 3, "DeepSeek's two upstreams and GLM's backup, in parallel");
+    // DeepSeek's two upstreams, plus Kimi's and GLM 5.3 Flash's Open Relay routes.
+    assert.equal(service.calls.statusProbes.length, 4, "DeepSeek's two upstreams and Kimi's and GLM's routes, in parallel");
     const row = rows<{ ok: number; error: string }>(service, "SELECT ok, error FROM status_minute WHERE target_id = 'deepseek'")[0]!;
     assert.equal(row.ok, 0, "one upstream failing fails the model's row, though Luminal answered");
     assert.equal(row.error, "openrelay:http_500", "the error names the failing upstream (the error column, never the page)");
@@ -623,7 +623,7 @@ describe("the probe cadence is one 5-minute slot", () => {
 describe("GET /v1/health/uptime: the site's read key", () => {
   const KEY = "srk_test_read_key_0123456789";
   async function readService(): Promise<Service> {
-    return createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", LIQUID_STATUS: "on", LIQUID_INFERENCE_API_KEY: "liq-test", STATUS_READ_KEY: KEY });
+    return createService({ STATUS_PROBE_KEY: "dlp_test", STATUS_PROBE_ORIGIN: ORIGIN, LUMINAL_API_KEY: "lum-test", OPENROUTER_API_KEY: "", OPENRELAY_STATUS: "on", OPENRELAY_API_KEY: "or-test", STATUS_READ_KEY: KEY });
   }
   const read = (service: Service, path: string, init: { token?: string; headers?: Record<string, string> } = {}) =>
     service.request("GET", path, init);
@@ -664,7 +664,7 @@ describe("GET /v1/health/uptime: the site's read key", () => {
     // The keys are the shape; the target ids are values (as object keys under `hours`).
     assert.deepEqual([...keys].sort(), ["day", "days", "fromDay", "hour", "hours", "id", "name", "now", "ok", "probes", "targets", "toDay", "deepseek", "kimi", "glm"].sort());
     const text = JSON.stringify(body);
-    for (const vendor of ["luminal", "liquid", "deepinfra", "openrelay", "fireworks"]) assert.equal(text.includes(vendor), false, vendor);
+    for (const vendor of ["luminal", "deepinfra", "openrelay", "fireworks"]) assert.equal(text.includes(vendor), false, vendor);
   });
 
   it("refuses days outside 1 to 90 and defaults to 90", async () => {

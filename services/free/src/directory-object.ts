@@ -5825,7 +5825,7 @@ export class DirectoryObject extends DurableObject {
     for (const threshold of hit.mark) this.#markAlert(`${prefix}${threshold}`, now);
     const spec = PROVIDERS.find((entry) => entry.id === provider)!;
     // What happens at 100%, per model that is on here: a model with another upstream moves there
-    // (GLM 5.3 Flash: Liquid ↔ Open Relay), then to its fallback; one with only a fallback hands
+    // (GLM 5.3 Flash: DeepInfra ↔ Open Relay), then to its fallback; one with only a fallback hands
     // over to it; any other is hidden (402 provider_limit).
     const on = providerModels(provider).filter((model) => (isRegistryProvider(provider) ? providerSettings(policy as unknown as ProviderConfig, provider).models.includes(model.id) : true));
     // Another registry upstream counts only while it lists the model (Kimi on Open Relay once listed).

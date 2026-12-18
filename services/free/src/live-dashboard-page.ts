@@ -50,7 +50,6 @@ const PROVIDER_LABELS: Readonly<Record<string, string>> = {
   openrouter: "OpenRouter",
   openai: "OpenAI",
   autoloops: "Autoloops",
-  liquid: "Liquid",
 };
 
 /** A provider id as the dashboard shows it. */

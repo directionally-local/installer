@@ -14,8 +14,8 @@ import { isoDay } from "../src/week.js";
 const KEYS = {
   OPENAI_API_KEY: "sk_test_dummy",
   LUMINAL_API_KEY: "sk_test_dummy",
-  LIQUID_INFERENCE_API_KEY: "sk_test_dummy",
-  LIQUID_STATUS: "on",
+  OPENRELAY_API_KEY: "sk_test_dummy",
+  OPENRELAY_STATUS: "on",
   DL_ONLY: "false",
   SPEED_PROBES: "false",
 };

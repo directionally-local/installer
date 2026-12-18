@@ -61,7 +61,7 @@ describe("DeepSeek split: settings", () => {
     assert.deepEqual(parseSettingsUpdate({ [KEY_NAME]: null }), { changes: [{ key: KEY_NAME, value: undefined }] });
     for (const value of [-1, 101, 10.5, "10", true, { openrelay: 10 }, [10]]) assert.ok("error" in parseSettingsUpdate({ [KEY_NAME]: value }), JSON.stringify(value));
     // No other provider or model has a split: Kimi's Open Relay first choice stays all or nothing.
-    for (const name of ["firstChoicePercent.liquid.deepseek-v4.1-flash-1017", "firstChoicePercent.openrelay.kimi-k3.1-pro", "firstChoicePercent.openrelay.glm-5.3-flash", "firstChoicePercent", "firstChoicePercent.openrelay"]) {
+    for (const name of ["firstChoicePercent.deepinfra.glm-5.3-flash", "firstChoicePercent.openrelay.kimi-k3.1-pro", "firstChoicePercent.openrelay.glm-5.3-flash", "firstChoicePercent", "firstChoicePercent.openrelay"]) {
       assert.ok("error" in parseSettingsUpdate({ [name]: 10 }), name);
     }
     const config = applyOverrides(readFreeConfig(BASE_ENV), readOverrides([{ key: `override:${KEY_NAME}`, value: "25" }]));
@@ -149,12 +149,11 @@ describe("DeepSeek split: routing", () => {
     assert.deepEqual(route(applyOverrides(unforced, { [FORCE_NAME]: true }), canary), { provider: "openrelay", backups: ["luminal"] });
   });
 
-  it("leaves Kimi alone: Open Relay first, then Liquid, for everyone, at any DeepSeek share", () => {
-    const liquid = { LIQUID_INFERENCE_API_KEY: "sk-architect-test-secret", LIQUID_STATUS: "on" };
+  it("leaves Kimi alone: Open Relay, for everyone, at any DeepSeek share", () => {
     const kimi = modelById(KIMI)!;
     for (const percent of [0, 10, 100]) {
-      const config = configWith(percent, liquid);
-      for (const id of ids(200)) assert.deepEqual(route(config, id, NO_SPEND, kimi), { provider: "openrelay", backups: ["liquid"] });
+      const config = configWith(percent);
+      for (const id of ids(200)) assert.deepEqual(route(config, id, NO_SPEND, kimi), { provider: "openrelay", backups: [] });
     }
   });
 });

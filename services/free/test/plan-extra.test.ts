@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { completion, createService, luminalUsage, MODEL, type Service, openRelayCompletion, openRelayUsage } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { countedFactor, countedLimit, planBudget, planLimitFor } from "../src/plans.js";
 import { readPlanExtra } from "../src/plan-extra.js";
@@ -17,7 +17,7 @@ import { DAY_MS, WEEK_MS, weekStart } from "../src/week.js";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const DAY = DAY_MS;
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on" };
 const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, ...vars });
 
 let ips = 0;
@@ -252,7 +252,7 @@ describe("pro-rata upgrade extra: enforcement", () => {
     await upgrade(service, "max", 1);
     // No fallback: a used-up Kimi meter refuses rather than moving to DeepSeek.
     await service.account(100).setPlanFallback(false);
-    service.setLiquid(() => liquidCompletion(luminalUsage(1_000, 10, 900)));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(1_000, 10, 900)));
     // 128 counted: the first request fits the pro-rated Kimi allowance (with the one-request
     // overshoot), the second is refused. Max's whole allowance would have carried several.
     assert.equal((await chat(service, token, KIMI)).status, 200);

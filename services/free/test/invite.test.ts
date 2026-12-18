@@ -187,7 +187,7 @@ describe("ENG-699: dl invite and the /invite page surfaces", () => {
   });
 
   it("the web /invite page counts its own surface; no body stays usage", async () => {
-    const service = await createService({ ...PAID_VARS, PAID_PLANS: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false", OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", REFERRAL_REWARD_REAL_TOKENS: String(REWARD) }, { userEmail: true, email: true });
+    const service = await createService({ ...PAID_VARS, PAID_PLANS: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false", OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", REFERRAL_REWARD_REAL_TOKENS: String(REWARD) }, { userEmail: true, email: true });
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const fragment = await githubRoundTrip(service, { id: 9412, login: "webinvite", email: "webinvite@example.com", createdAt: OLD }, "https://dl.new/signin");
     assert.match(fragment, /^signin=/);
@@ -206,7 +206,7 @@ describe("ENG-699: dl invite and the /invite page surfaces", () => {
 
 describe("ENG-172: the referral page's joined friends, credit earned and named landing", () => {
   it("lists friends who joined with the code, their reward status and the real tokens earned", async () => {
-    const service = await createService({ ...PAID_VARS, PAID_PLANS: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false", OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", REFERRAL_REWARD_REAL_TOKENS: String(REWARD) }, { userEmail: true, email: true });
+    const service = await createService({ ...PAID_VARS, PAID_PLANS: "true", OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false", OPENROUTER_API_KEY: "k", GLOBAL_WEEKLY_USD_CAP: "250", GLOBAL_TOTAL_USD_CAP: "1000", REFERRAL_REWARD_REAL_TOKENS: String(REWARD) }, { userEmail: true, email: true });
     service.setOpenRouter(() => completion(usage(10, 10)));
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const fragment = await githubRoundTrip(service, { id: 9420, login: "pagealice", email: "pagealice@example.com", createdAt: OLD }, "https://dl.new/signin");

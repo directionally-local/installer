@@ -5,7 +5,7 @@ import type { Fetch } from "../../shared/src/github.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
 import { applyOverrides, type Overrides } from "./runtime-config.js";
 import { DEEPSEEK_MODEL, modelById, onUpstream, type FreeModel } from "./models.js";
-import { exchangeRules, firstChoicePercentCapped, isRegistryProvider, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
+import { firstChoicePercentCapped, isRegistryProvider, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
 import { slotOf, type StatusObject, type UptimeReport } from "./status-object.js";
 
 /**
@@ -100,13 +100,12 @@ export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_S
  * registry provider needs a key and "on"; on the conventional route (or as the model's own
  * provider) also its credit and weekly budget (upstreamBlock) and the model on its list
  * (`providerModels.<id>`, else a 400 model_not_allowed); a first choice needs only the first two
- * (firstChoiceUpstreams). An exchange also needs a seller allowed. The legacy ids take a key and
- * credit, as app.ts providerReady reads them.
+ * (firstChoiceUpstreams). The legacy ids take a key and credit, as app.ts providerReady reads
+ * them.
  */
 export function providerServing(config: FreeConfig, provider: string, model: FreeModel, spend: ProviderSpend = EMPTY_SPEND): boolean {
   if (isRegistryProvider(provider)) {
     if (!providerModels(provider).some((served) => served.id === model.id)) return false;
-    if (exchangeRules(config, model)?.allow.length === 0) return false;
     // First choice (app.ts firstChoiceUpstreams): a key and on. The conventional route, and the
     // registry models, also need `providerModels.<id>` (else a 400 model_not_allowed) and credit.
     const ownRoute = model.provider === provider || !(model.firstChoice ?? []).some((upstream) => upstream.provider === provider);
@@ -132,9 +131,9 @@ export function providerServing(config: FreeConfig, provider: string, model: Fre
 export function servingProviders(config: FreeConfig, model: FreeModel, spend: ProviderSpend = EMPTY_SPEND, cooledDown: readonly string[] = [], recentlyOk: readonly { upstream: string; model: string }[] = []): string[] {
   // ENG-385: only this model's own successes exempt an upstream from the canary cap.
   const recentlyOkProviders = recentlyOk.filter((row) => row.model === model.id).map((row) => row.upstream as ProviderId);
-  // A model whose own provider is gone (Kimi's Liquid, dropped 6 Dec) is still served on a registry
-  // provider that lists it (openrelay/, deepinfra/ upstream ids, as /admin/config shows): that is a
-  // route people get, so the row probes it. Pro-only providers serve dl Pro only and never reach here.
+  // A model is also served on any registry provider that lists it (as /admin/config shows): that
+  // is a route people get, so the row probes it. Pro-only providers serve dl Pro only and never
+  // reach here.
   const name = model.id.slice(model.id.lastIndexOf("/") + 1);
   const listedOn = (provider: string) => isRegistryProvider(provider) && providerKey(config, provider) !== undefined
     && providerSettings(config, provider).models.some((entry) => entry === model.id || entry.endsWith("/" + name))

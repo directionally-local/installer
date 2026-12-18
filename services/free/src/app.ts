@@ -120,7 +120,7 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { sendDueClaimEmails } from "./claim-backfill.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
@@ -247,8 +247,6 @@ import type { ModerationLimits } from "./directory-object.js";
 export const VERSION = "0.1.0";
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 export const LUMINAL_URL = "https://flash.luminal.cloud/v1/chat/completions";
-/** Liquid Inference's chat completions (providers.ts). */
-export const LIQUID_URL = `${providerSpec("liquid").baseUrl}/chat/completions`;
 /** Open Relay's chat completions (providers.ts). */
 export const OPENRELAY_URL = `${providerSpec("openrelay").baseUrl}/chat/completions`;
 /** DeepInfra's chat completions (providers.ts): OpenAI-compatible, the body goes as it is. */
@@ -441,8 +439,6 @@ export interface Env {
   OPENROUTER_PRICE_OUTPUT?: string;
   LUMINAL_CREDIT_USD?: string;
   LUMINAL_WEEKLY_CREDIT_USD?: string;
-  /** A secret: Liquid Inference's API key. Never logged. Its settings are LIQUID_* (config.ts registrySettings). */
-  LIQUID_INFERENCE_API_KEY?: string;
   /** A secret: Open Relay's API key (`or_…`). Never logged. Its settings are OPENRELAY_* (config.ts registrySettings). */
   OPENRELAY_API_KEY?: string;
   /** A secret: Autoloops' API key. Never logged. Its settings are AUTOLOOPS_* (config.ts registrySettings). */
@@ -1550,8 +1546,8 @@ function providerCredit(provider: Upstream, config: FreeConfig): number {
  * The model and provider that serve: the requested model on its own provider when that has a
  * key and credit, else its fallback (any OpenAI model → DeepSeek on Luminal). DeepSeek can also
  * be served by OpenRouter, the old upstream, when Luminal has no key. Undefined when nothing can.
- * A registry model is served by the first of its upstreams that can (GLM 5.3 Flash: Liquid, then
- * Open Relay), `model` being it as that upstream serves it (models.ts onUpstream); `backups` are
+ * A registry model is served by the first of its upstreams that can (GLM 5.3 Flash: DeepInfra,
+ * then Open Relay), `model` being it as that upstream serves it (models.ts onUpstream); `backups` are
  * the others that can, in order, for a failure before anything reaches the client. A model with
  * `firstChoice` upstreams is served by the first that can (DeepSeek: Open Relay, when on) for the
  * people in its `firstChoicePercent` split (`personId`, the caller's stable id), with its usual
@@ -3780,9 +3776,9 @@ export interface PublicProviders {
       successRate24h: number | null;
       measuredAt: string | null;
       /**
-       * The other upstreams that serve this model when this one can't (GLM 5.3 Flash under Liquid
-       * Inference: Open Relay), in the order they're tried, each with its own status and measured
-       * speed; absent for a model with one upstream. A model is listed once, under its first.
+       * The other upstreams that serve this model when this one can't (GLM 5.3 Flash on Open
+       * Relay), in the order they're tried, each with its own status and measured speed; absent
+       * for a model with one upstream. A model is listed once, under its first.
        */
       backups?: Array<{
         provider: string;
@@ -3836,8 +3832,8 @@ function publicProviders(gate: Runtime, measures: Record<string, { tokensPerSeco
   }
   const providers: PublicProviders["providers"] = [];
   for (const spec of PROVIDERS) {
-    // A hidden provider (a per-person pilot) or a retired one is never in a public list.
-    if (spec.hidden === true || spec.retired === true) continue;
+    // A hidden provider (a per-person pilot) is never in a public list.
+    if (spec.hidden === true) continue;
     const entries = grouped.get(spec.id);
     if (!entries || entries.length === 0) continue;
     providers.push({
@@ -4499,7 +4495,7 @@ async function cappedModelsView(c: Ctx, config: FreeConfig, githubId: number) {
     return {
       id: model.id,
       name: model.name,
-      // The upstream it's listed under (GLM 5.3 Flash: Liquid while it's configured, else Open Relay).
+      // The upstream it's listed under (GLM 5.3 Flash: DeepInfra while it's configured, else Open Relay).
       provider: listedUpstream(config, model) ?? model.provider,
       access: accessOf(config, model),
       usdPerWeek: cap,
@@ -5935,7 +5931,6 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
     if (provider === "deepinfra") return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "autoloops") return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "fireworks") return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.fireworksFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
-    if (provider === "liquid") return liquidChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId: sessionId ?? sessionKey ?? undefined, started, settle: settleFor, timeoutSeconds: config.liquidFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "luminal") return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance, failingHosts });
   };
@@ -6409,8 +6404,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // budget, or the person's cap: Autopilot gets the 402 below and switches itself (with its own
   // line); another agent launched by dl can't, so its fallback serves the request instead, with
   // `x-dl-fallback` and the reason in `x-dl-notice`.
-  // GLM 5.3 Flash has two upstreams (Liquid, then Open Relay): it's blocked only when neither can
-  // serve; the block names the upstream it is about. Its Pro-only rule and person cap are its own.
+  // GLM 5.3 Flash has two upstreams (DeepInfra, then Open Relay): it's blocked only when neither
+  // can serve; the block names the upstream it is about. Its Pro-only rule and person cap are its own.
   const providerPlan = planServe ? "pro" : await planForProviders(c, gate.config, identity.githubId, [requested]);
   const route = routeFor(requested, gate.config, planServe ? { ...gate, personProviderWeekUsd: {} } : gate, unmetered, providerPlan);
   const block = route.block;
@@ -6982,10 +6977,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
 
   /**
    * What to try next when an attempt fails before anything reaches the client (429, 5xx, a
-   * timeout, Liquid's "no eligible offer"): a model's other upstreams that can serve, in order
-   * (GLM 5.3 Flash: Open Relay after Liquid; DeepSeek and Kimi: their own provider after Open
-   * Relay), then the model's fallback (DeepSeek) when its provider is ready. OpenAI's models have
-   * only the fallback.
+   * timeout): a model's other upstreams that can serve, in order (GLM 5.3 Flash: Open Relay after
+   * DeepInfra; DeepSeek: Luminal after its first choices), then the model's fallback (DeepSeek)
+   * when its provider is ready. OpenAI's models have only the fallback.
    */
   const nextSteps = (model: FreeModel, backups: readonly Upstream[]): Step[] => {
     const requestedModel = modelById(model.id)!;
@@ -7041,11 +7035,6 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
     if (provider === "fireworks") {
       return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.fireworksFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
-    }
-    if (provider === "liquid") {
-      // Liquid keeps a conversation on the seller that holds its prompt cache by session id: Claude
-      // Code's own session id (x-claude-code-session-id, metadata.user_id) when the client sends no x-session-id.
-      return liquidChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId: sessionId ?? sessionKey ?? undefined, started, settle: settleFor, timeoutSeconds: gate.config.liquidFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "luminal") {
       // ENG-511: the last upstream takes the biggest prompts, so its wait grows with the prompt.
@@ -7743,35 +7732,6 @@ async function luminalChat(
 }
 
 /**
- * One request to Liquid Inference (providers.ts): the client's request as `liquidPayload` shapes
- * it, with the model's exchange rules. Failures go back as Luminal's do (transient, with
- * Retry-After), or with `retry` (a model with another upstream: GLM 5.3 Flash → Open Relay) go
- * there; "no eligible offer" (400 `no_eligible_offer`) counts as such a failure. The credit is
- * charged what the exchange reports it charged, when it says.
- */
-async function liquidChat(
-  c: Ctx,
-  input: {
-    model: FreeModel;
-    config: FreeConfig;
-    body: Record<string, unknown>;
-    stream: boolean;
-    maxTokens: number;
-    user: string;
-    sessionId: string | undefined;
-    started: number;
-    settle: Settle;
-    timeoutSeconds: number;
-    reservedAllowance: Allowance;
-    retry?: () => Promise<Response>;
-  },
-): Promise<Response> {
-  const rules = exchangeRules(input.config, input.model)!;
-  const payload = liquidPayload(input.body, { model: input.model, maxTokens: input.maxTokens, stream: input.stream, user: input.user, sessionId: input.sessionId, rules });
-  return compatibleChat(c, { upstream: "liquid", url: LIQUID_URL, key: c.config.liquidApiKey, payload }, input);
-}
-
-/**
  * One request to Open Relay (providers.ts): the client's request as `openRelayPayload` shapes it.
  * Failures go back as Luminal's do (429, 502 and 503 are transient, with Retry-After), or with
  * `retry` (GLM 5.3 Flash: DeepSeek) go there; past a limit the fallback is decided before this (see chat). The credit is charged the cost Open Relay
@@ -7903,15 +7863,15 @@ export function upstreamRequestId(upstream: string, response: Response): string 
 }
 
 /**
- * One chat completions request to Luminal, Liquid, Open Relay, DeepInfra or Fireworks, already in
- * its shape. With
+ * One chat completions request to Luminal, Open Relay, DeepInfra, Fireworks or Autoloops, already
+ * in its shape. With
  * `retry`, a failure before anything reaches the client (429, 5xx, a timeout or network error,
- * Liquid's "no eligible offer", or the provider refusing the service's key) is settled as
- * nothing charged and handed to it instead of going back.
+ * or the provider refusing the service's key) is settled as nothing charged and handed to it
+ * instead of going back.
  */
 async function compatibleChat(
   c: Ctx,
-  target: { upstream: "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "autoloops"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
+  target: { upstream: "luminal" | "openrelay" | "deepinfra" | "fireworks" | "autoloops"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
   input: { model: FreeModel; stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;
@@ -7970,8 +7930,6 @@ async function compatibleChat(
       return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
     }
     if (response.status >= 500) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
-    // Liquid: no seller's offer passes the rules right now (live: 400, code `no_eligible_offer`).
-    if (target.upstream === "liquid" && noEligibleOffer(text)) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_no_offer", outcome: "error", ttfbMs, upstreamId, httpStatus });
     // Open Relay first for a model with a longer context elsewhere (DeepSeek: 384K there, 1M on
     // Luminal): a prompt it can't take goes on to the next upstream. Without one, the 400 goes back.
     if (target.upstream === "openrelay" && input.retry && contextTooLong(text)) {
@@ -8114,19 +8072,13 @@ async function compatibleChat(
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
     }
   }
-  const usage = mergedUsage(parseUsage(parsed?.usage), exchangeUsage(parsed));
+  const usage = parseUsage(parsed?.usage);
   const charge = reportedCharge(parsed, response.headers.get("openrelay-cost-nano-usd"));
   const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}), ...(charge !== undefined ? { creditUsd: charge } : {}) });
   return new Response(text, {
     status: 200,
     headers: { "content-type": contentType || "application/json", "cache-control": "no-store", ...quotaHeaders(allowance) },
   });
-}
-
-/** Whether a Liquid error body says no offer met the request's rules (`error.code` "no_eligible_offer"). */
-export function noEligibleOffer(text: string): boolean {
-  const parsed = parseJson(text) as { error?: { code?: unknown } } | undefined;
-  return parsed?.error?.code === "no_eligible_offer";
 }
 
 /**

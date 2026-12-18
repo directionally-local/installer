@@ -11,7 +11,7 @@ import { adminCookie } from "./admin-web.js";
  * /admin/people/:id. It never touches the plan, tokens or keys.
  */
 
-const KEYS = { OPENAI_API_KEY: "sk_test_dummy", LIQUID_INFERENCE_API_KEY: "sk_test_dummy", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk_test_dummy", OPENRELAY_API_KEY: "sk_test_dummy", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 const NOW = Date.UTC(2026, 11, 16, 10);
 
 async function world(vars: Record<string, string> = {}): Promise<Service> {

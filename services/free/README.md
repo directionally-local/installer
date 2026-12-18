@@ -18,8 +18,9 @@ and sign in to GitHub there. The terminal polls every 5 seconds.
 | `gpt-6.1-sol` | OpenAI | `gpt-6.1-sol` | GPT-6 | `sol`, 10M |
 | `gpt-6-astra` | OpenAI | `gpt-6-astra` | GPT-6 | `astra`, 3M |
 | `deepseek/deepseek-v4.1-flash-1017` | Luminal | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | DeepSeek | `deepseek`, no token cap |
-| `moonshotai/kimi-k3.1-pro` (opt-in) | Liquid Inference | `kimi-k3.1-pro` | DeepSeek (open models) | `deepseek`, no token cap |
-| `z-ai/glm-5.3` (defined, off) | Liquid Inference | `glm-5.3` | DeepSeek (open models) | `deepseek`, no token cap |
+| `moonshotai/kimi-k3.1-pro` (Pro perk) | Open Relay | `openrelay/kimi-k3.1-pro` | DeepSeek (open models) | `deepseek`, no token cap |
+| `z-ai/glm-5.3-flash` | DeepInfra | `zai-org/GLM-5.3-Flash` | DeepSeek (open models) | `deepseek`, no token cap |
+| `tencent/hy4-flash` | DeepInfra | `tencent/Hy4-flash` | DeepSeek (open models) | `deepseek`, no token cap |
 
 - **Two weekly dollar budgets.** Every person has a GPT-6 budget (all GPT-6 models together) and a
   DeepSeek budget. DeepSeek is much cheaper per token for us and fast, so we give far more of it:
@@ -70,26 +71,25 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `luminalCreditUsd` and the weekly ones; `providerCredit.openai`, `providerWeeklyCredit.luminal`
   and so on are aliases that change the same values) and their behaviour when credit runs out
   (OpenAI falls back to DeepSeek; Luminal answers 503 `upstream_credit_exhausted`).
-- **Registry providers** (Liquid Inference, Open Relay and DeepInfra) have the generic runtime settings, per provider:
+- **Registry providers** (Open Relay, DeepInfra, Fireworks and Autoloops) have the generic runtime settings, per provider:
 
-  | setting | Liquid default | Open Relay default | DeepInfra default | |
-  |---|---|---|---|---|
-  | `providerStatus.<id>` | `"paused"` | `"paused"` | `"paused"` | `"on"` or `"paused"`; a provider serves nothing until it's turned on |
-  | `providerCredit.<id>` | 100 | 200 | 1000 | prepaid credit, USD; at or past it the provider is out of credit |
-  | `providerWeeklyCredit.<id>` | 25 | 25 | 25 | the most everyone but admins may spend a week; `"none"` for no budget |
-  | `providerOptIn.<id>` | `true` | `false` | `false` | served only to people who pick its models, never a default or fallback |
-  | `providerPersonWeeklyUsd.<id>` | 0.25 | 0.5 | 0.5 | one person's weekly spend on its models at most: Liquid's while it's opt-in or Pro-only (then it is Pro's weekly Kimi ration), Open Relay's and DeepInfra's always (their specs have `capsEveryone`). Not GLM 5.3 Flash: its cap is its own (below) |
-  | `providerPlans.<id>` | `"pro"` | `"all"` | `"all"` | `"pro"`: dl Pro subscribers (and admins, for testing) only; `"all"`: every plan |
-  | `providerModels.<id>` | `["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]` | `["z-ai/glm-5.3-flash"]` | `["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro"]` | the models that are on there (for GLM 5.3 Flash, each upstream separately) |
+  | setting | Open Relay default | DeepInfra default | |
+  |---|---|---|---|
+  | `providerStatus.<id>` | `"paused"` | `"paused"` | `"on"` or `"paused"`; a provider serves nothing until it's turned on |
+  | `providerCredit.<id>` | 200 | 1000 | prepaid credit, USD; at or past it the provider is out of credit |
+  | `providerWeeklyCredit.<id>` | 25 | 25 | the most everyone but admins may spend a week; `"none"` for no budget |
+  | `providerOptIn.<id>` | `false` | `false` | served only to people who pick its models, never a default or fallback |
+  | `providerPersonWeeklyUsd.<id>` | 0.5 | 0.5 | one person's weekly spend on its models at most (their specs have `capsEveryone`). Not GLM 5.3 Flash or Kimi K3.1 Pro: their caps are their own (below) |
+  | `providerPlans.<id>` | `"all"` | `"all"` | `"pro"`: dl Pro subscribers (and admins, for testing) only; `"all"`: every plan |
+  | `providerModels.<id>` | `["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]` | `["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "tencent/hy4-flash"]` | the models that are on there (for GLM 5.3 Flash, each upstream separately) |
 
-  Each also reads from env (`LIQUID_STATUS`, `LIQUID_CREDIT_USD`, `LIQUID_WEEKLY_CREDIT_USD`,
-  `LIQUID_OPT_IN`, `LIQUID_PERSON_WEEKLY_USD`, `LIQUID_PLANS`, `LIQUID_MODELS`; `OPENRELAY_*`
-  for Open Relay; `DEEPINFRA_STATUS`, `DEEPINFRA_CREDIT_USD`, `DEEPINFRA_WEEKLY_CREDIT_USD`,
-  `DEEPINFRA_OPT_IN`, `DEEPINFRA_PERSON_WEEKLY_USD`, `DEEPINFRA_PLANS`, `DEEPINFRA_MODELS` for
-  DeepInfra), and the key is the `DEEPINFRA_API_KEY` secret. Autoloops reads the ten
-  `AUTOLOOPS_*` names below and its key is the `AUTOLOOPS_API_KEY` secret.
-- **DeepInfra** is the second first-choice upstream of DeepSeek and Kimi K3.1 Pro, after Open
-  Relay and before the model's own provider (models.ts `firstChoice`; set
+  Each also reads from env (`OPENRELAY_*` for Open Relay; `DEEPINFRA_STATUS`,
+  `DEEPINFRA_CREDIT_USD`, `DEEPINFRA_WEEKLY_CREDIT_USD`, `DEEPINFRA_OPT_IN`,
+  `DEEPINFRA_PERSON_WEEKLY_USD`, `DEEPINFRA_PLANS`, `DEEPINFRA_MODELS` for DeepInfra), and the
+  key is the `DEEPINFRA_API_KEY` secret. Autoloops reads the ten `AUTOLOOPS_*` names below and
+  its key is the `AUTOLOOPS_API_KEY` secret.
+- **DeepInfra** is the second first-choice upstream of DeepSeek (after Open Relay) and Kimi
+  K3.1 Pro's backup upstream (models.ts `firstChoice`/`backups`; set
   `firstChoicePercent.deepinfra.<model key>` to send people to it first). It is OpenAI-compatible
   (`https://api.deepinfra.com/v1/openai`), ships switched off, and its models are listed on by
   default, so turning `providerStatus.deepinfra` on is enough. Its credit is charged at its list
@@ -114,18 +114,19 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `FIREWORKS_PERSON_WEEKLY_USD`, `FIREWORKS_OPT_IN`, `FIREWORKS_PLANS`, `FIREWORKS_MODELS`,
   `FIREWORKS_ALLOWLIST` are the env names. Its credit is charged at its list prices
   (1.20 / 0.024 / 4.80 per Mtok).
-- **Kimi is a dl Pro perk** while `providerPlans.liquid` is `"pro"` (the default). The rule is
-  per model (`modelPlans`): `providerPlans.<id>` applies to the provider's models that have no
-  `plans` of their own, and GLM 5.3 Flash has `plans: "all"`, so it stays free for everyone on
-  Liquid. A free account's request for Kimi gets 402 `provider_limit` reason `pro_only`, with
-  `upgradeUrl` (dl.new/account; null while Pro isn't offered), `plans: "pro"` and
+- **Kimi is a dl Pro perk** through `plans: "pro"` on the model itself. The rule is per model
+  (`modelPlans`): `providerPlans.<id>` applies to the provider's models that have no `plans` of
+  their own, and GLM 5.3 Flash has `plans: "all"`, so it stays free for everyone on DeepInfra
+  and Open Relay. A free account's request for Kimi gets 402 `provider_limit` reason `pro_only`,
+  with `upgradeUrl` (dl.new/account; null while Pro isn't offered), `plans: "pro"` and
   `approxTokensPerWeek`:
-  "Kimi K3.1 Pro is a dl Pro perk: about 140K tokens a week, then DeepSeek. Upgrade: https://dl.new/account".
+  "Kimi K3.1 Pro is a dl Pro perk: about 330K tokens a week, then DeepSeek. Upgrade: https://dl.new/account".
   It counts in the refusals (`provider_limit:pro_only`) and as "seen" in Pro's funnel (once a
-  person a day, like every other Pro prompt). Pro gets `providerPersonWeeklyUsd.liquid` a week;
-  past it, reason `person_cap` with `resetsAt`: "You've used this week's Kimi K3.1 Pro with dl
-  Pro (about 140K tokens a week). It resets on Monday 30 Nov, 00:00 UTC; DeepSeek keeps working:
-  /model." Admins pass both. Free accounts don't get Kimi in `/v1/models`; `/v1/providers`
+  person a day, like every other Pro prompt). Pro gets `modelPersonWeeklyUsd.kimi-k3.1-pro` a
+  week (default $0.25, about 330K tokens; `KIMI_PERSON_WEEKLY_USD`); past it, reason
+  `person_cap` with `resetsAt`: "You've used this week's Kimi K3.1 Pro
+  with dl Pro (about 330K tokens a week). It resets on Monday 30 Nov, 00:00 UTC; DeepSeek keeps
+  working: /model." Admins pass both. Free accounts don't get Kimi in `/v1/models`; `/v1/providers`
   marks it `access: "pro"`; `/v1/me` states them upfront in `proModels` (`available`,
   `usdPerWeek`, `approxTokensPerWeek`, for Pro `ration` `{usdPerWeek, usedUsd, remainingUsd,
   approxTokensPerWeek, approxTokensLeft, resetsAt}`, and a `text` line), and Pro's `/v1/models`
@@ -146,12 +147,12 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
 - **When it can't serve** (paused, out of credit, its weekly budget used, or the person's opt-in
   cap reached) its models leave `/v1/models` and a request for one gets the `gpt_limit` shape
   with its own code: HTTP 402
-  `{"error": {"code": "provider_limit", "reason": "paused"|"out_of_credit"|"weekly_budget"|"pro_only"|"person_cap", "provider": "liquid", "family": "deepseek", "resetsAt": <ISO or null>, "alternative": "deepseek/deepseek-v4.1-flash-1017"}}`.
+  `{"error": {"code": "provider_limit", "reason": "paused"|"out_of_credit"|"weekly_budget"|"pro_only"|"person_cap", "provider": "openrelay", "family": "deepseek", "resetsAt": <ISO or null>, "alternative": "deepseek/deepseek-v4.1-flash-1017"}}`.
   Without its key, or with a model off, the model is unknown (`model_not_allowed`), as if it
   weren't defined. `/v1/models` carries each model's `access`: `free`, `trusted` or `opt-in`.
   With plans `"all"`, the `person_cap` and `weekly_budget` messages say when it resets. For a
   paying dl.new plan the messages (and the fallback's `x-dl-notice`) leave out the free-token
-  wording ("Kimi K3.1 on Liquid is paused right now.", not "… paused for free tokens …").
+  wording ("Kimi K3.1 on Open Relay is paused right now.", not "… paused for free tokens …").
 - **A plan's meter full on a retry or fallback.** When a backup upstream or a model's fallback
   can't reserve because the plan's meter for the model it would use is full, the answer is that
   plan's own refusal (402 `plan_limit`, the Free plan's `free_plan_limit`, a no-card trial's
@@ -166,76 +167,34 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
 - **Alerts.** At 50%, 70%, 80% and 100% of a registry provider's credit, one alert each (email
   and webhook), once per balance; the daily digest has a line with its credit left and this week's spend.
 
-### Liquid Inference
-
-[Liquid Inference](https://liquidinference.ai/) is an exchange: each request is auctioned to the
-cheapest seller offer that passes the request's rules. Requests go to
-`https://router.inference.ai.exchange/v1/chat/completions` with only the fields it accepts
-(`messages`, `tools`, `tool_choice`, `response_format`, sampling fields, `reasoning`,
-`reasoning_effort`; it refuses rather than ignores what it doesn't support), the person's hashed
-id as `user`, the session id at the top level (`session_id`), and the service's rules in
-`exchange`:
-
-```json
-{"candidates": {"providers": {"allow": ["deeprelay"]}}, "privacy": {"retention": "none"},
- "limits": {"price": {"input_usd_per_mtok": 2.1, "cache_read_usd_per_mtok": 0.25, "output_usd_per_mtok": 10.5}},
- "session": {"sticky": true}}
-```
-
-Zero retention only; the price ceilings stop a repriced or vanished offer from moving a session
-onto a dear one; `sticky` keeps a session on the seller that holds its prompt cache. The sellers
-and ceilings are runtime settings per model: `exchangeAllow.kimi-k3.1-pro` (a list of seller
-handles, `[]` for any seller that passes the other rules) and `exchangeMaxPrices.kimi-k3.1-pro`
-(`[input, cache read, output]`), and the same for `glm-5.3`. The response, or the stream's last
-chunk, carries an `exchange` block (`job_id`, `provider_slug`, `charge`, `usage`, `timing`, ...).
-The credit is charged what it says: `charge.total_usd` when above 0, else `supplier_usd +
-fee_usd` when above 0 (live, both were still 0 at the end of a stream: they settle later), else
-`estimated_usd`, else the ceilings plus the 5% fee. Tokens are the larger of the standard `usage`
-and the exchange's `usage` (its `reasoning_tokens` added to `completion_tokens`): live, a Kimi
-stream's standard usage said 0 output tokens although text came back. Probes also keep the seller
-(`provider_slug`) and the exchange's own `timing.ttft_ms` and `timing.tokens_per_second`. Failures go back as transient errors with `Retry-After`, like
-Luminal's, for Kimi; GLM 5.3 Flash goes on to Open Relay (below). "No offer met the
-requirements" comes back as HTTP 400 with `error.code` `no_eligible_offer` (seen live on
-2026-11-24) and counts as such a failure (status `upstream_no_offer`).
-
-### GLM 5.3 Flash: Liquid first, Open Relay as the backup
+### GLM 5.3 Flash: DeepInfra first, Open Relay as the backup
 
 GLM 5.3 Flash (`z-ai/glm-5.3-flash`) has two upstreams, tried in order (`src/models.ts`
-`backups`, `upstreamsOf`): Liquid Inference (`glm-5.3-flash`), then Open Relay
-(`openrelay/glm-5.3-flash`). It was the fastest and cheapest model of the 24 Nov 2026 bake-off on
-Liquid (about 275 tokens a second and 0.45 s to the first token), while Open
-Relay rate-limited our key hard.
+`backups`, `upstreamsOf`): DeepInfra (`zai-org/GLM-5.3-Flash`), then Open Relay
+(`openrelay/glm-5.3-flash`).
 
 - **Which upstream.** The first one that can serve (`registryRoute`: a key, on there in
-  `providerModels.<id>`, its credit, its weekly budget, and GLM's own share of it). On a failure
-  before any bytes reach the client (429, 5xx, a first-byte timeout or network error, Liquid's
-  `no_eligible_offer`, or the provider refusing our key) the next one is tried with a fresh
-  reservation, then DeepSeek (its `fallback`, with `x-dl-fallback`). A 400 about the request
-  itself goes back as a 400 `upstream_error` in dl's own words (see "Upstreams: Luminal and OpenRouter"). A stream that has started stays where it is.
-- **Liquid's rules.** Sellers `exchangeAllow.glm-5.3-flash` (`["munitoai", "tensorx"]`: the two
-  that served it in the bake-off with `privacy.retention: "none"`, checked again live;
-  `LIQUID_ALLOW_GLM_5_3_FLASH`) and ceilings `exchangeMaxPrices.glm-5.3-flash` (`[0.2, 0.05,
-  0.5]`, admitting both sellers; `LIQUID_MAX_PRICES_GLM_5_3_FLASH`). The exchange also adds a
-  small fee per million tokens (seen live); its reported charge is what Liquid's credit pays.
-- **Free for everyone.** `plans: "all"` on the model: `providerPlans.liquid` "pro" and Liquid's
-  opt-in don't apply to it (`access: "free"`).
+  `providerModels.<id>`, its credit, its weekly budget). On a failure before any bytes reach the
+  client (429, 5xx, a first-byte timeout or network error, or the provider refusing our key) the
+  next one is tried with a fresh reservation, then DeepSeek (its `fallback`, with
+  `x-dl-fallback`). A 400 about the request itself goes back as a 400 `upstream_error` in dl's
+  own words (see "Upstreams: Luminal and OpenRouter"). A stream that has started stays where it is.
+- **Free for everyone.** `plans: "all"` on the model: provider plans and opt-in don't apply to
+  it (`access: "free"`).
 - **Caps.** One person: `modelPersonWeeklyUsd.glm-5.3-flash` ($0.50 a week, about 15M tokens at
-  the ration mix and Open Relay's list price; `GLM_5_3_FLASH_PERSON_WEEKLY_USD`), Liquid and Open
-  Relay together. Everyone: Liquid's `providerWeeklyCredit.liquid` ($25) is shared with Kimi and
-  split by `modelWeeklyCredit.liquid.glm-5.3-flash` ($10; `LIQUID_WEEKLY_CREDIT_GLM_5_3_FLASH`)
-  and `modelWeeklyCredit.liquid.kimi-k3.1-pro` ($15; `LIQUID_WEEKLY_CREDIT_KIMI_K3_1_PRO`), so
-  neither starves the other; past GLM's share Open Relay serves it (its own $25 a week). Past the
-  person cap or both upstreams' budgets, DeepSeek (Autopilot: 402 `provider_limit`; other agents:
-  served DeepSeek with `x-dl-notice`).
+  the ration mix and Open Relay's list price; `GLM_5_3_FLASH_PERSON_WEEKLY_USD`), across both
+  upstreams together; Kimi K3.1 Pro has its own cap too, `modelPersonWeeklyUsd.kimi-k3.1-pro`
+  ($0.25 a week, about 330K tokens; `KIMI_PERSON_WEEKLY_USD`). Everyone: each upstream's own
+  weekly credit budget
+  (`providerWeeklyCredit.deepinfra`, `providerWeeklyCredit.openrelay`). Past the person cap or
+  both upstreams' budgets, DeepSeek (Autopilot: 402 `provider_limit`; other agents: served
+  DeepSeek with `x-dl-notice`).
 - **What it shows.** `/v1/providers` lists it once, under the first upstream it's configured on
-  (Liquid), with `backups: [{provider, name, website, status, tokensPerSecond, ttftMs,
+  (DeepInfra), with `backups: [{provider, name, website, status, tokensPerSecond, ttftMs,
   successRate24h, measuredAt}]` (Open Relay); each upstream is probed and measured on its own.
   `/v1/models` `owned_by` and `/v1/me` `cappedModels[].provider` name that first upstream. `GET
   /v1/admin/providers` lists, per registry provider, `models` with `role` (`primary` or
   `backup`), whether it's on there, this week's spend and `weeklyShareUsd`.
-
-To turn it on after a deploy: check `providerModels.liquid` includes `z-ai/glm-5.3-flash` (it does
-by default; an override from before this change may not), and `providerStatus.liquid` is `"on"`.
 
 ### Open Relay
 
@@ -263,34 +222,34 @@ Open Relay (its balance or the key's spend cap) goes on to DeepSeek too.
 To turn it on after a deploy: `wrangler secret put OPENRELAY_API_KEY`, check
 `GET /v1/admin/providers`, then `POST /admin/config {"providerStatus.openrelay": "on"}`.
 
-#### Open Relay first for DeepSeek and Kimi
+#### Open Relay for DeepSeek first choice, Kimi K3.1 Pro and GLM 5.3 Flash
 
-Open Relay can also be the first-choice upstream of DeepSeek V4.1 Flash
-(`openrelay/deepseek-v4.1-flash`, 384K context) and Kimi K3.1 Pro
-(`openrelay/kimi-k3.1-pro`, 256K context), in models.ts `firstChoice`. It is off until
-`providerModels.openrelay` lists them (the default list
-leaves them out) and `providerStatus.openrelay` is `"on"`:
+Open Relay is Kimi K3.1 Pro's own upstream (`openrelay/kimi-k3.1-pro`, 256K context, with
+DeepInfra as its backup), GLM 5.3 Flash's backup upstream, and can be the first-choice upstream
+of DeepSeek V4.1 Flash (`openrelay/deepseek-v4.1-flash`, 384K context) in models.ts
+`firstChoice`. DeepSeek is left out of `providerModels.openrelay` by default; Kimi and GLM 5.3
+Flash are in it. `providerStatus.openrelay` `"on"` turns it on:
 
 ```
-POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay": ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro"]}
+POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay": ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]}
 ```
 
-(GLM 5.3 Flash stays off on Open Relay unless it is in the list too.) Then Open Relay serves Kimi
-first, and DeepSeek first for the people in its split (below); the model's usual upstream (DeepSeek: Luminal, or OpenRouter when that is the primary;
-Kimi: Liquid) serves on a failure before anything reaches the client (429, 5xx, a timeout, a 401,
-402 or 403, or a 400 `context_length_exceeded` for a prompt longer than Open Relay takes), and
-whenever Open Relay is past its credit, `providerWeeklyCredit.openrelay` or the model's own share
-of that week (`modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017`,
-`modelWeeklyCredit.openrelay.kimi-k3.1-pro`; none by default). Access, per-person caps and the
-person's allowance stay the model's own (Kimi stays a dl Pro perk with Liquid's ration), and the
-public `/v1/providers` keeps listing each under its own provider. Open Relay's credit is charged
-its reported cost, else the usage at the prices above (cached tokens at the cached price).
+Then Open Relay serves Kimi and DeepSeek first for the people in its split (below); the model's
+usual upstream (DeepSeek: Luminal, or OpenRouter when that is the primary; Kimi: DeepInfra)
+serves on a failure before anything reaches the client (429, 5xx, a timeout, a 401, 402 or 403,
+or a 400 `context_length_exceeded` for a prompt longer than Open Relay takes), and whenever Open
+Relay is past its credit, `providerWeeklyCredit.openrelay` or the model's own share of that week
+(`modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017`, `modelWeeklyCredit.openrelay.kimi-k3.1-pro`;
+none by default). Access, per-person caps and the person's allowance stay the model's own (Kimi
+stays a dl Pro perk), and the public `/v1/providers` keeps listing each under its own provider.
+Open Relay's credit is charged its reported cost, else the usage at the prices above (cached
+tokens at the cached price).
 
 `GET /v1/admin/providers?days=7` has `usage`: per upstream and model over the last `days` UTC days
 (1 to 60), the requests, upstream errors, `freshTokens`, `cachedTokens`, `outputTokens`,
 `cacheHitRate` (cached ÷ all prompt tokens), `creditUsd`, and `atPrices` (the same split into
 fresh, cached and output dollars at that upstream's prices, and `cacheSavedUsd`). Compare the
-`openrelay` and `luminal` rows of DeepSeek, or `openrelay` and `liquid` of Kimi.
+`openrelay` and `luminal` rows of DeepSeek, or `openrelay` and `deepinfra` of Kimi.
 
 DeepSeek is split by person: once it is listed and Open Relay is on, Open Relay serves it first
 only for the share of people in `firstChoicePercent.openrelay.deepseek-v4.1-flash-1017` (a whole
@@ -315,10 +274,10 @@ POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay"
    provider's docs in a comment.
 3. Add its `provider<Setting>.<id>` settings to `RegistrySettingsConfig` and `REGISTRY_DEFAULTS`
    (`providers.ts`), `RUNTIME_SETTINGS` (`runtime-config.ts`) and `registrySettings` (`config.ts`).
-4. Its request shape: an `openai-chat` provider like Luminal, Liquid or Open Relay goes through
-   `compatibleChat` in `app.ts`, and its reported cost (if any) into `reportedCharge`.
-5. Upload its key: `wrangler secret put LIQUID_INFERENCE_API_KEY` (for Liquid; its `keyEnv` for
-   another). Then deploy, check `GET /v1/admin/providers`, and turn it on with
+4. Its request shape: an `openai-chat` provider like Luminal, Open Relay or DeepInfra goes
+   through `compatibleChat` in `app.ts`, and its reported cost (if any) into `reportedCharge`.
+5. Upload its key: `wrangler secret put <its keyEnv>` (for Open Relay, `OPENRELAY_API_KEY`).
+   Then deploy, check `GET /v1/admin/providers`, and turn it on with
    `POST /admin/config {"providerStatus.<id>": "on"}`.
 
 ### Speed probes
@@ -753,11 +712,11 @@ website's: `logo` is only the path.
 
 ```json
 {"updatedAt": "2026-11-23T10:00:00.000Z", "providers": [
-  {"id": "liquid", "name": "Liquid Inference", "website": "https://liquidinference.ai/",
-   "url": "https://liquidinference.ai/?utm_source=dl.new&utm_medium=referral&utm_campaign=providers",
-   "logo": "/logos/liquid.svg",
+  {"id": "openrelay", "name": "Open Relay", "website": "https://openrelay.inc/",
+   "url": "https://openrelay.inc/?utm_source=dl.new&utm_medium=referral&utm_campaign=providers",
+   "logo": "/logos/openrelay.svg",
    "models": [{"id": "moonshotai/kimi-k3.1-pro", "name": "Kimi K3.1 Pro", "family": "kimi", "contextWindow": 1048576,
-               "access": "opt-in", "status": "on", "tokensPerSecond": 142.5, "ttftMs": 950,
+               "access": "pro", "status": "on", "tokensPerSecond": 142.5, "ttftMs": 950,
                "successRate24h": 1, "measuredAt": "2026-11-23T09:50:01.000Z"}]}]}
 ```
 
@@ -1158,7 +1117,7 @@ that start in the same run share one email. `runwayAlerts` false turns them all 
 ```
 dl free tier: runway: weekly cap on pace to be reached (+1 more)   (subject)
 - Weekly cap: $210 of $500 spent this week; at $90 a day it is reached around Fri 13:20 UTC, before the week resets Mon 00:00 UTC (projected $615). Free tokens pause for everyone there.
-- Liquid Inference credit: $12 of $100 left; at the last 24 hours' $6 it runs out in about 2 days (around Sat 09:00 UTC). Top it up or raise providerCredit.liquid once it is.
+- DeepInfra credit: $12 of $100 left; at the last 24 hours' $6 it runs out in about 2 days (around Sat 09:00 UTC). Top it up or raise providerCredit.deepinfra once it is.
 ```
 
 ### Alert email and user email budgets
@@ -2132,9 +2091,9 @@ reservation. When it reports none, the reservation is **never** charged. Instead
 | --- | --- | --- |
 | Failed before any response (429, 5xx, timeout, network error, refused key); the next upstream tries | nothing | nothing |
 | Stream failed or sent an error before any output | nothing | nothing |
-| Client cancelled before any output arrived | nothing | the realistic prompt below, no output (OpenAI bills input on a cancelled stream; Luminal and Liquid don't say; Open Relay: nothing) |
+| Client cancelled before any output arrived | nothing | the realistic prompt below, no output (OpenAI bills input on a cancelled stream; Luminal doesn't say; Open Relay: nothing) |
 | Non-streamed answer that is an error body without usage | nothing | nothing |
-| Stream that sent output, then was cut off (client abort, reset, no last chunk) | a realistic prompt, fully fresh (the cache split is unknown), plus the output streamed, at the model's prices | the same estimate at the provider's prices (Open Relay: nothing; Liquid: its reported charge when it sent one) |
+| Stream that sent output, then was cut off (client abort, reset, no last chunk) | a realistic prompt, fully fresh (the cache split is unknown), plus the output streamed, at the model's prices | the same estimate at the provider's prices (Open Relay: nothing) |
 | Reservation the request never settled (the alarm sweeps it after 30 minutes) | nothing | the realistic prompt, no output |
 
 - **Realistic prompt**: the request body at 4 bytes a token (`REALISTIC_BYTES_PER_TOKEN`), half
@@ -2238,7 +2197,7 @@ the owner can do that by hand.
 - **Global caps (every provider).** `globalWeeklyUsdCap` and `globalTotalUsdCap` count free
   usage (everyone but admins; paid usage and the service's own calls, such as speed probes and
   use descriptions, left out) on every provider: OpenRouter's billed cash plus the credit used on
-  OpenAI, Luminal and each registry provider (Liquid Inference, Open Relay). `/admin/spend` shows
+  OpenAI, Luminal and each registry provider (Open Relay, DeepInfra, Fireworks, Autoloops). `/admin/spend` shows
   the two numbers they compare against as `capWeekUsd` and `capTotalUsd`; `spentUsd` and
   `totalSpentUsd` stay OpenRouter cash. In credit mode the queue also watches the weekly credit
   budget (see the queue).

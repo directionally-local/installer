@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service, openRelayCompletion, openRelayUsage } from "./harness.js";
 import { DL, githubRoundTrip, PAGE_STATE } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { checkoutParams, signatureHeader } from "../src/stripe.js";
@@ -393,10 +393,10 @@ describe("the DeepSeek top-up pack: drawing", () => {
   });
 
   it("a Kimi request at its cap never draws from the pack", async () => {
-    const { service, token } = await world({ LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", PLAN_TOKENS_PLUS_KIMI: "1000", PLAN_TOKENS_PLUS_DEEPSEEK: "1000" });
+    const { service, token } = await world({ OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", PLAN_TOKENS_PLUS_KIMI: "1000", PLAN_TOKENS_PLUS_DEEPSEEK: "1000" });
     await subscribe(service, "plus");
     // Spend both meters first, then add the pack: Kimi and DeepSeek are both at their cap.
-    service.setLiquid(() => liquidCompletion(luminalUsage(2000, 10)));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(2000, 10)));
     assert.equal((await chat(service, token, KIMI)).status, 200);
     await service.settle();
     service.setLuminal(() => big());

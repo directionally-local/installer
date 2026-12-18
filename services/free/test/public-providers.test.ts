@@ -4,8 +4,8 @@ import { createService, MODEL, type Service } from "./harness.js";
 
 /**
  * ENG-754: public GET /v1/providers derives from live routing config (providers.ts publicUpstreams),
- * so it cannot drift: retired Liquid and hidden Fireworks never appear, paused upstreams are not
- * listed, and the first ready upstream in routing order is the primary with the rest as backups.
+ * so it cannot drift: hidden Fireworks never appears, paused upstreams are not listed, and the
+ * first ready upstream in routing order is the primary with the rest as backups.
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
@@ -21,9 +21,6 @@ const LIVE = {
   DEEPINFRA_API_KEY: "di_test_secret",
   DEEPINFRA_STATUS: "on",
   DEEPINFRA_MODELS: [MODEL, KIMI, HY4, GLM_FLASH].join(","),
-  LIQUID_INFERENCE_API_KEY: "sk-liquid-test",
-  LIQUID_STATUS: "on",
-  LIQUID_MODELS: KIMI,
   AUTOLOOPS_API_KEY: "al_test_secret",
   AUTOLOOPS_STATUS: "paused",
   AUTOLOOPS_MODELS: MODEL,
@@ -47,7 +44,7 @@ const modelUnder = (body: { providers: Array<Record<string, any>> }, providerId:
   body.providers.find((provider) => provider.id === providerId)?.models.find((model: Record<string, any>) => model.id === modelId);
 
 describe("GET /v1/providers derives from live routing config (ENG-754)", () => {
-  it("lists the live providers and models, with no retired Liquid, hidden Fireworks or paused Autoloops", async () => {
+  it("lists the live providers and models, with no hidden Fireworks or paused Autoloops", async () => {
     const svc = await service();
     const body = await providers(svc);
     assert.deepEqual(body.providers.map((provider) => provider.id), ["openai", "luminal", "openrelay", "deepinfra"]);
@@ -66,7 +63,6 @@ describe("GET /v1/providers derives from live routing config (ENG-754)", () => {
     for (const model of deepinfra.models) assert.equal(model.backups, undefined);
 
     const text = JSON.stringify(body);
-    assert.ok(!text.includes("liquid"), "retired Liquid is never named");
     assert.ok(!text.includes("fireworks"), "hidden Fireworks is never named");
     assert.ok(!text.includes("autoloops"), "paused Autoloops is never named");
     assert.ok(!body.providers.some((provider) => provider.models.some((model: Record<string, any>) => (model.backups ?? []).some((backup: Record<string, any>) => backup.provider === "autoloops"))));

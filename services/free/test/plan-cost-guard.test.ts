@@ -17,7 +17,7 @@ import { PAID_VARS } from "./paid-fixtures.js";
 
 const DAY = 86_400_000;
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
-const KEYS = { OPENAI_API_KEY: "openai-test-key", LUMINAL_API_KEY: "luminal-test-key", LIQUID_INFERENCE_API_KEY: "liquid-test-key", LIQUID_STATUS: "on" };
+const KEYS = { OPENAI_API_KEY: "openai-test-key", LUMINAL_API_KEY: "luminal-test-key", OPENRELAY_API_KEY: "openrelay-test-key", OPENRELAY_STATUS: "on" };
 const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, ...KEYS, ...vars });
 
 /** The serving upstreams' credit prices (models.ts): DeepInfra's DeepSeek and Luminal's. */
@@ -292,7 +292,7 @@ describe("ENG-317: the guard through the API", () => {
     assert.match(error.message, /Weekly limit reached/);
     // No fallback: the cost refusal is the answer, and no other model was tried.
     assert.equal(service.calls.luminal.length, 1);
-    assert.equal(service.calls.liquid.length, 0);
+    assert.equal(service.calls.openrelay.length, 0);
     assert.equal(service.calls.deepinfra.length, 0);
   });
 

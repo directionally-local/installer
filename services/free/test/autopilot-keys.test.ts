@@ -18,7 +18,7 @@ const { AUTOPILOT_KEY_TTL_MS } = await import("../src/account-object.js");
 
 const SOL = "gpt-6.1-sol";
 const MIN = 60_000;
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 
 async function world() {
   const service = await createService(

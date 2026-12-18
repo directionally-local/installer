@@ -15,7 +15,7 @@ import { adminCookie } from "./admin-web.js";
 
 const NOW = Date.UTC(2026, 10, 26, 9); // a Thursday
 const DAY = 86_400_000;
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 
 function funnelState(): FakeState {
   const state = new FakeState("funnel");
