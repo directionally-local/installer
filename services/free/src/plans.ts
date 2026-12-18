@@ -752,16 +752,23 @@ export function planCostCeiling(plan: Plan, config: PlanSettingsConfig & { planC
 }
 
 /**
- * The refusal for a plan whose week reached its real-token cap (ENG-317). The token numbers are
- * untouched: this is the plan's own week, not a model's allowance.
+ * The refusal for a plan whose week reached its real-token cap (ENG-317, ENG-512). The message
+ * names the cap in real tokens, like /usage, so a heavy-cache user can tell why a bar with room
+ * is refusing; `model` and `realLimit` let planRefusalResponse carry the top-up offer and the
+ * plan_cap email. The token numbers are untouched: this is the plan's own week.
  */
-export function costRefusal(plan: PaidPlan, _config: PlanSettingsConfig & { planCostGuard: CostGuardMode }, now: number): { status: 402; code: "plan_limit"; message: string; details: Record<string, unknown> } {
+export function costRefusal(
+  plan: PaidPlan,
+  config: PlanSettingsConfig & { planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> },
+  now: number,
+): { status: 402; code: "plan_limit"; message: string; details: Record<string, unknown> } {
   const resetsAt = new Date(weekEnd(now)).toISOString();
+  const realLimit = planCostCeiling(plan, config)?.limitRealTokens ?? (config[`planCost.${plan}` as PlanCostKey] as number | undefined) ?? 0;
   return {
     status: 402,
     code: "plan_limit",
-    message: `Weekly limit reached on your ${planName(plan)} plan. Resets Mon 00:00 UTC (in ${timeLeft(now, weekEnd(now))}).`,
-    details: { plan, reason: "cost", resetsAt, retryAfterSeconds: Math.max(1, Math.ceil((weekEnd(now) - now) / 1000)) },
+    message: `You've used this week's ${approxTokens(realLimit)} DeepSeek tokens on ${planName(plan)}. Resets Mon 00:00 UTC (in ${timeLeft(now, weekEnd(now))}).`,
+    details: { plan, model: DEEPSEEK_MODEL, reason: "cost", realLimit, resetsAt, retryAfterSeconds: Math.max(1, Math.ceil((weekEnd(now) - now) / 1000)) },
   };
 }
 

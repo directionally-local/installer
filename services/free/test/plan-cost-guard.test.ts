@@ -289,7 +289,8 @@ describe("ENG-317: the guard through the API", () => {
     assert.equal(error.code, "plan_limit");
     // apiError flattens the refusal's details into `error`, so the reason is `error.reason`.
     assert.equal(error.reason, "cost");
-    assert.match(error.message, /Weekly limit reached/);
+    assert.equal(error.realLimit, 1000);
+    assert.match(error.message, /^You've used this week's ~1K DeepSeek tokens on Max\. Resets Mon 00:00 UTC/);
     // No fallback: the cost refusal is the answer, and no other model was tried.
     assert.equal(service.calls.luminal.length, 1);
     assert.equal(service.calls.openrelay.length, 0);
@@ -418,7 +419,9 @@ describe("ENG-631: the guard's per-plan mode", () => {
     assert.equal(error.code, "plan_limit");
     assert.equal(error.reason, "cost");
     assert.equal(error.plan, "lite");
-    assert.match(error.message, /Weekly limit reached on your Lite plan/);
+    assert.equal(error.model, MODEL);
+    assert.equal(error.realLimit, 25_000_000);
+    assert.match(error.message, /^You've used this week's ~25M DeepSeek tokens on Lite\. Resets Mon 00:00 UTC/);
     // No fallback: the cost refusal is the answer.
     assert.equal(service.calls.luminal.length, callsBefore);
     // The admin views read the per-plan mode.
