@@ -2211,6 +2211,28 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     return { plan: state.freePlan ? "free" : state.tier, realTokens: view.totals.realTokens, requests: view.totals.requests, capped };
   }
 
+  /**
+   * ENG-727: one read-only snapshot for the admin named queries (GET /admin/queries): this week's
+   * plan, real tokens and requests, whether it hit a cap, and the active token grants (packs left
+   * out). Counts only, no content.
+   */
+  async querySnapshot(now: number, config: FreeConfig): Promise<{ plan: string; realTokens: number; requests: number; capped: boolean; grants: Array<{ id: string; tokens: number; used: number; left: number; expiresAt: number }> }> {
+    const usage = await this.weekUsageSummary(now, config);
+    // Only grants (topup-pack.ts bonusKinds): admin grants, claim bonuses and referrals. Packs are
+    // purchases and legacy bare-id rows are old dollar top-ups, not grants.
+    const grants = (await this.tokenGrants(now))
+      .filter((grant) => grant.id.startsWith("grant:") || grant.id.startsWith("claim:") || grant.id.startsWith("ref-"))
+      .map((grant) => ({
+        // ENG-234: a notice claim's id is `claim:<43-char bearer token>`; never return the token.
+        id: grant.id.startsWith("claim:") ? `claim:${grant.id.slice("claim:".length, "claim:".length + 8)}` : grant.id,
+        tokens: grant.tokens,
+        used: grant.used,
+        left: grant.left,
+        expiresAt: grant.expiresAt,
+      }));
+    return { ...usage, grants };
+  }
+
   /** How many keys of one kind (server keys unless said) the account has. */
   async keyCount(kind: KeyKind = "server"): Promise<number> {
     return this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM server_keys WHERE kind = ?", kind).toArray()[0]?.n ?? 0;

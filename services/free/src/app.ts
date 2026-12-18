@@ -15,7 +15,7 @@ import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLimitMessage, toolName } from "./tool-keys.js";
 import type { AuthObject, Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
-import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, isPaidAccountNumber, parseApiKey, parseAutopilotKey } from "./accounts.js";
+import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, isPaidAccountNumber, parseAccountId, parseApiKey, parseAutopilotKey } from "./accounts.js";
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
@@ -138,6 +138,7 @@ import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packF
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
+import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
 import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor, withSeats } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { isDeviceId, newTryKey, parseTryKey, sameDigest, tryClaimedError, tryKeyHint, tryLimitedMessage, tryModelLimitedMessage, tryNetworkRefusal, trySettingsOf, TRY_CLAIMED_MESSAGE, TRY_DATACENTER_MESSAGE, TRY_DAILY_CAP_MESSAGE, TRY_DISABLED_MESSAGE, TRY_KEY_PREFIX, TRY_SOURCE_LIMIT_MESSAGE, TRY_UNSUPPORTED_MESSAGE, type RequestCf, type TryKeyRow, type TryKeyState, type TryLimitReason } from "./try-key.js";
@@ -8371,6 +8372,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
 
   if (method === "GET" && rest === "emails/log") return adminEmailLog(c, config);
   if (method === "GET" && rest === "emails/stats") return adminEmailStats(c);
+  // ENG-727: named read-only cross-account queries for agents (admin-queries.ts).
+  if (rest === "queries" || rest.startsWith("queries/")) return adminQueries(c, rest === "queries" ? undefined : rest.slice("queries/".length), method, now, config);
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
   // ENG-609: sign-ups and paid subscriptions by campaign (first and last touch), full list, and
   // one campaign's last 7 days for the link's owner. Counts only, never an identity.
@@ -8838,8 +8841,18 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     ]);
     const checks = peopleChecks(people, config, now, await directory(c).eventCodeSignups());
     // Filter and page before any account call, so a page costs one account call per person on it.
+    // ENG-727 (Amos): look one account up by login or acct_ id instead of paging everyone.
+    const loginFilter = c.url.searchParams.get("login");
+    const acctFilter = c.url.searchParams.get("acct_id");
+    let acctNumber: number | undefined;
+    if (acctFilter !== null && acctFilter !== "") {
+      acctNumber = parseAccountId(acctFilter.trim());
+      if (acctNumber === undefined) return apiError(400, "invalid_request", "acct_id must be an account id like acct_d3nvsorv85 (GET /admin/people?acct_id=acct_...).");
+    }
+    const loginKey = loginFilter === null ? "" : loginFilter.trim().replace(/^@/, "").toLowerCase();
     const ordered = people
       .filter((person) => (levelFilter === null || person.level === levelFilter) && (!sharedOnly || (networks.get(person.github_id) ?? 0) > 1))
+      .filter((person) => (loginKey === "" || person.login.toLowerCase() === loginKey) && (acctNumber === undefined || person.github_id === acctNumber))
       .sort((a, b) => a.admitted_at - b.admitted_at || a.github_id - b.github_id);
     const from = page.after === undefined ? 0 : ordered.findIndex((person) => peopleCursor(person) > page.after!);
     const slice = from < 0 ? [] : page.limit === undefined ? ordered.slice(from) : ordered.slice(from, from + page.limit);
@@ -9833,6 +9846,56 @@ async function adminFunnelCheckout(c: Ctx): Promise<Response> {
   // like a session created, no redirect, then a retry.
   const summary = { sessions: sessions.length, redirected: sessions.filter((session) => session.redirectedAt !== null).length, clicked: rows.filter((row) => row.event === "checkout_clicked").length };
   return json({ since, until, summary, sessions, rows });
+}
+
+/**
+ * ENG-727: GET /admin/queries (the list) and GET /admin/queries/<name> (one answer). One
+ * directory read plus one call per account to its own plan meter (querySnapshot), at most
+ * ADMIN_PEOPLE_CONCURRENCY at once; every answer carries its source and fetched-at time.
+ * Admins are left out. Counts and logins only: never an email.
+ */
+async function adminQueries(c: Ctx, name: string | undefined, method: string, now: number, config: FreeConfig): Promise<Response> {
+  if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/queries or /admin/queries/<name>.");
+  if (name === undefined) {
+    return json({
+      queries: ADMIN_QUERY_NAMES.map((query) => ({ name: query, description: ADMIN_QUERY_DESCRIPTIONS[query] })),
+      fetchedAt: new Date(now).toISOString(),
+    });
+  }
+  if (!(ADMIN_QUERY_NAMES as readonly string[]).includes(name)) return apiError(404, "not_found", `No query ${JSON.stringify(name)}. GET /admin/queries lists them.`);
+  const rawLimit = c.url.searchParams.get("limit");
+  const limit = rawLimit === null || rawLimit === "" ? 20 : Number(rawLimit);
+  if (name === "top-burners") {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) return apiError(400, "invalid_request", "Use ?limit=1 to 100.");
+  } else if (rawLimit !== null && rawLimit !== "") {
+    return apiError(400, "invalid_request", "limit is only for top-burners.");
+  }
+  const people = await directory(c).listPeople();
+  const snapshots: QueryAccount[] = await mapLimited(people, ADMIN_PEOPLE_CONCURRENCY, async (person) => ({
+    githubId: person.github_id,
+    login: person.login,
+    isAdmin: c.config.adminGithubIds.has(person.github_id),
+    status: person.status,
+    ...(await account(c, person.github_id).querySnapshot(now, config)),
+  }));
+  const factor = countedFactor(config.cachedTokenWeight);
+  const meta = {
+    query: name,
+    fetchedAt: new Date(now).toISOString(),
+    source: "services/free /admin/queries: directory people joined to each account's own weekly plan meter and active grants",
+    countedFactor: factor,
+    units: "realTokens are real tokens (counted / countedFactor); tokens, used and left are counted units",
+  };
+  if (name === "active-grants") {
+    const rows = activeGrantsByCampaign(snapshots, now, factor);
+    return json({ ...meta, total: rows.length, rows });
+  }
+  if (name === "free-over-cap-no-grant") {
+    const rows = freeOverCapNoGrant(snapshots, now);
+    return json({ ...meta, total: rows.length, rows });
+  }
+  const rows = topBurners(snapshots, limit, now, factor);
+  return json({ ...meta, limit, total: rows.length, rows });
 }
 
 async function adminMetrics(c: Ctx): Promise<Response> {
