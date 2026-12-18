@@ -17,6 +17,9 @@
  *                           is the upstream's load), for each upstream's cache hit rate and cost
  *   provider_probes         one row per speed probe (probes.ts): the model, whether it worked,
  *                           time to first token, tokens a second and its cost; 15 days kept
+ *   performance_routing     ENG-781: per model with first-choice upstreams, the active first
+ *                           choice (held with hysteresis), the pending challenger, its streak
+ *                           and when it was last evaluated (DirectoryObject)
  *
  * OpenAI's and Luminal's credit stays in `spend_weeks`, where it always was; `providerSpend`
  * reads both into one view. Counts, times and dollars only: never a prompt or an answer.
@@ -79,6 +82,13 @@ export const PROVIDER_SCHEMA = [
      credit_usd        REAL NOT NULL DEFAULT 0,
      PRIMARY KEY (day, upstream, model)
    ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS performance_routing (
+     model        TEXT NOT NULL PRIMARY KEY,
+     active       TEXT,
+     pending      TEXT,
+     streak       INTEGER NOT NULL DEFAULT 0,
+     evaluated_at INTEGER NOT NULL DEFAULT 0
+   )`,
   `CREATE TABLE IF NOT EXISTS burn_daily (
      day          INTEGER NOT NULL,
      github_id    INTEGER NOT NULL,
@@ -385,6 +395,10 @@ export interface ModelMeasure {
   ttftMs: number | null;
   successRate24h: number | null;
   measuredAt: number | null;
+  /** How many samples the numbers come from: real requests (traffic) or probes. */
+  sampleCount: number;
+  /** Where the numbers came from: real requests ("traffic") or the 10-minute probes ("probes"). */
+  source: "traffic" | "probes";
 }
 
 /** Real requests a model needs in 24 hours before its own numbers replace the probes'. */
@@ -442,6 +456,8 @@ function upstreamMeasure(sql: Sql, modelId: string, provider: string, since: num
       ttftMs: roundTo(median(ttfts), 0),
       successRate24h: roundTo(traffic.filter((row) => row.upstream_error === 0).length / traffic.length, 4),
       measuredAt: traffic[0]!.at,
+      sampleCount: traffic.length,
+      source: "traffic",
     };
   }
   const probes = sql
@@ -459,6 +475,8 @@ function upstreamMeasure(sql: Sql, modelId: string, provider: string, since: num
     ttftMs: roundTo(median(good.map((row) => row.ttft_ms).filter((value): value is number => value !== null)), 0),
     successRate24h: roundTo(good.length / probes.length, 4),
     measuredAt: probes[0]!.at,
+    sampleCount: probes.length,
+    source: "probes",
   };
 }
 

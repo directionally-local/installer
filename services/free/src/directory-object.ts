@@ -25,8 +25,9 @@ import { healthData, type HealthData, type HealthWindow } from "./health-data.js
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
-import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
+import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
 import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
+import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
@@ -565,6 +566,37 @@ export interface Gate {
   cooledDown?: string[];
   /** Upstreams that served a model successfully in the last 24h (ENG-385's canary cap); absent when none. */
   recentlyOk?: Array<{ upstream: string; model: string }>;
+  /** ENG-781: when `performanceRouting` is on, the 24h measures and the active first choice per model; absent when off. */
+  performance?: PerformanceRoutingView;
+}
+
+/** ENG-781: what GET /admin/providers shows about performance routing: inputs, scores, order and the active first choice. */
+export interface PerformanceRoutingAdmin {
+  enabled: boolean;
+  rules: { evaluationIntervalMs: number; switchSpeedMargin: number; switchEvaluations: number; minTrafficRequests: number; minProbes: number };
+  models: Array<{
+    id: string;
+    name: string;
+    active: string | null;
+    pending: string | null;
+    streak: number;
+    evaluatedAt: string | null;
+    /** Measured, eligible upstreams in score order, then the unmeasured ones in their configured order. */
+    order: string[];
+    upstreams: Array<{
+      provider: string;
+      order: number;
+      usable: boolean;
+      tokensPerSecond: number | null;
+      ttftMs: number | null;
+      successRate24h: number | null;
+      sampleCount: number | null;
+      source: string | null;
+      measuredAt: string | null;
+      speedScore: number | null;
+      eligible: boolean;
+    }>;
+  }>;
 }
 
 /** A registry provider's credit for GET /admin/providers: never shown publicly. */
@@ -1686,6 +1718,9 @@ function lowCacheWindowsOf(blocks: ReadonlyArray<{ b: number; n: number; p: numb
 }
 
 export class DirectoryObject extends DurableObject {
+  /** ENG-781: the last modelMeasures read, kept a minute so performance routing doesn't scan traffic on every request. */
+  #performanceMeasuresCache?: { at: number; measures: Map<string, ModelMeasure> };
+
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
@@ -4357,6 +4392,10 @@ export class DirectoryObject extends DurableObject {
     const policy = envPolicy ? applyOverrides(envPolicy, overrides) : undefined;
     if (policy) this.#runWeeklyQueue(now, policy);
     const spend = this.#spendSync(now);
+    const providerSpendView: ProviderSpend = { ...providerSpend(this.ctx.storage.sql, now, spend), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
+    // ENG-781: off by default; on, the active first-choice evaluation runs at most every
+    // PERFORMANCE_EVAL_INTERVAL_MS and the measures are read at most once a minute.
+    const performance = policy?.performanceRouting === true ? this.#performanceRouting(now, policy, providerSpendView) : undefined;
     return {
       paused: this.#paused(),
       weekUsd: spend.capWeekUsd,
@@ -4368,10 +4407,117 @@ export class DirectoryObject extends DurableObject {
       waiting: this.#waitingCount(),
       overrides,
       ...(policy && githubId !== undefined ? { person: this.#personState(githubId, now, policy) } : {}),
-      providerSpend: { ...providerSpend(this.ctx.storage.sql, now, spend), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) },
+      providerSpend: providerSpendView,
       ...(githubId !== undefined ? { personProviderWeekUsd: personProviderWeek(this.ctx.storage.sql, githubId, now) } : {}),
       ...cooledDownProviders(this.ctx.storage.sql, now),
       ...this.#recentlyOk(now),
+      ...(performance ? { performance } : {}),
+    };
+  }
+
+  /** ENG-781: the 24h measures (provider-store.ts modelMeasures), cached in memory for a minute. */
+  #performanceMeasures(now: number): Map<string, ModelMeasure> {
+    const cached = this.#performanceMeasuresCache;
+    if (cached && now - cached.at < PERFORMANCE_MEASURE_TTL_MS && now >= cached.at) return cached.measures;
+    const measures = modelMeasures(this.ctx.storage.sql, now);
+    this.#performanceMeasuresCache = { at: now, measures };
+    return measures;
+  }
+
+  #performanceRows(): Array<{ model: string; active: string | null; pending: string | null; streak: number; evaluated_at: number }> {
+    return this.ctx.storage.sql
+      .exec<{ model: string; active: string | null; pending: string | null; streak: number; evaluated_at: number }>("SELECT model, active, pending, streak, evaluated_at FROM performance_routing")
+      .toArray();
+  }
+
+  /**
+   * ENG-781: the active first choice for each model with first-choice upstreams (hysteresis held
+   * in `performance_routing`), evaluated at most every PERFORMANCE_EVAL_INTERVAL_MS, and the
+   * current measures for every model. Called only while `performanceRouting` is on.
+   */
+  #performanceRouting(now: number, policy: Policy, spend: ProviderSpend): PerformanceRoutingView {
+    const measures = this.#performanceMeasures(now);
+    const rows = new Map(this.#performanceRows().map((row) => [row.model, row]));
+    const config = policy as unknown as ProviderConfig;
+    const active: Partial<Record<string, string>> = {};
+    for (const model of FREE_MODELS) {
+      if (!model.firstChoice || model.firstChoice.length === 0 || model.ultraFastOnly === true) continue;
+      let row = rows.get(model.id);
+      if (!row || now - row.evaluated_at >= PERFORMANCE_EVAL_INTERVAL_MS || now < row.evaluated_at) {
+        const candidates = performanceCandidates(model, measures, (provider) => performanceUsable(config, model, provider, spend));
+        const next = evaluatePerformanceRouting(candidates, { active: row?.active ?? undefined, pending: row?.pending ?? undefined, streak: row?.streak ?? 0 });
+        this.ctx.storage.sql.exec(
+          `INSERT INTO performance_routing (model, active, pending, streak, evaluated_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (model) DO UPDATE SET active = excluded.active, pending = excluded.pending, streak = excluded.streak, evaluated_at = excluded.evaluated_at`,
+          model.id,
+          next.active ?? null,
+          next.pending ?? null,
+          next.streak,
+          now,
+        );
+        row = { model: model.id, active: next.active ?? null, pending: next.pending ?? null, streak: next.streak, evaluated_at: now };
+      }
+      if (row.active) active[model.id] = row.active;
+    }
+    return { measures: Object.fromEntries(measures), active };
+  }
+
+  /** ENG-781: the admin view of performance routing (#providersAdmin), computed on demand. */
+  #performanceAdmin(now: number, policy: Policy): PerformanceRoutingAdmin {
+    const measures = this.#performanceMeasures(now);
+    const spend: ProviderSpend = { ...providerSpend(this.ctx.storage.sql, now, this.#spendSync(now)), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
+    const config = policy as unknown as ProviderConfig;
+    const rows = new Map(this.#performanceRows().map((row) => [row.model, row]));
+    const models: PerformanceRoutingAdmin["models"] = [];
+    for (const model of FREE_MODELS) {
+      if (!model.firstChoice || model.firstChoice.length === 0 || model.ultraFastOnly === true) continue;
+      const row = rows.get(model.id);
+      const upstreams: PerformanceRoutingAdmin["models"][number]["upstreams"] = (model.firstChoice ?? []).map((upstream, order) => {
+        const measure = performanceMeasure(measures, measureKey(model.id, upstream.provider, model.provider));
+        return {
+          provider: upstream.provider as string,
+          order,
+          usable: isRegistryProvider(upstream.provider) ? performanceUsable(config, model, upstream.provider, spend) : false,
+          tokensPerSecond: measure?.tokensPerSecond ?? null,
+          ttftMs: measure?.ttftMs ?? null,
+          successRate24h: measure?.successRate24h ?? null,
+          sampleCount: measure?.sampleCount ?? null,
+          source: measure?.source ?? null,
+          measuredAt: measure?.measuredAt != null ? new Date(measure.measuredAt).toISOString() : null,
+          speedScore: measure ? speedScore(measure) : null,
+          eligible: performanceEligible(measure),
+        };
+      });
+      const measured = upstreams
+        .filter((upstream) => upstream.eligible)
+        .map((upstream) => ({ provider: upstream.provider, order: upstream.order, measure: performanceMeasure(measures, measureKey(model.id, upstream.provider, model.provider))! }))
+        .sort(comparePerformance)
+        .map((upstream) => upstream.provider);
+      const unmeasured = upstreams
+        .filter((upstream) => !upstream.eligible)
+        .sort((a, b) => a.order - b.order)
+        .map((upstream) => upstream.provider);
+      models.push({
+        id: model.id,
+        name: model.name,
+        active: row?.active ?? null,
+        pending: row?.pending ?? null,
+        streak: row?.streak ?? 0,
+        evaluatedAt: row && row.evaluated_at > 0 ? new Date(row.evaluated_at).toISOString() : null,
+        order: [...measured, ...unmeasured],
+        upstreams,
+      });
+    }
+    return {
+      enabled: policy.performanceRouting === true,
+      rules: {
+        evaluationIntervalMs: PERFORMANCE_EVAL_INTERVAL_MS,
+        switchSpeedMargin: PERFORMANCE_SWITCH_SPEED_MARGIN,
+        switchEvaluations: PERFORMANCE_SWITCH_EVALS,
+        minTrafficRequests: TRAFFIC_MIN_REQUESTS,
+        minProbes: PERFORMANCE_MIN_PROBES,
+      },
+      models,
     };
   }
 
@@ -5122,13 +5268,19 @@ export class DirectoryObject extends DurableObject {
 
   /** Measured speed per model over the last 24 hours (provider-store.ts modelMeasures), for /v1/providers. */
   async providerMeasures(now: number): Promise<Record<string, ModelMeasure>> {
-    return Object.fromEntries(modelMeasures(this.ctx.storage.sql, now));
+    return Object.fromEntries(this.#performanceMeasures(now));
   }
 
-  /** GET /admin/providers: each provider's credit, used and left, and the probes since `since`. */
-  async providersAdmin(now: number, envPolicy: Policy, since: number, usageDays = 7): Promise<{ providers: ProviderAdminView[]; probes: ProbeRecord[]; usage: UpstreamModelUsage[] }> {
+  /** GET /admin/providers: each provider's credit, used and left, the probes since `since`, and ENG-781's routing view. */
+  async providersAdmin(now: number, envPolicy: Policy, since: number, usageDays = 7): Promise<{ providers: ProviderAdminView[]; probes: ProbeRecord[]; usage: UpstreamModelUsage[]; routing: PerformanceRoutingAdmin }> {
     const fromDay = Math.floor(now / DAY_MS) - (usageDays - 1);
-    return { providers: this.#providersAdmin(now, this.#policy(envPolicy)), probes: probeHistory(this.ctx.storage.sql, since), usage: upstreamModelUsage(this.ctx.storage.sql, fromDay) };
+    const policy = this.#policy(envPolicy);
+    return {
+      providers: this.#providersAdmin(now, policy),
+      probes: probeHistory(this.ctx.storage.sql, since),
+      usage: upstreamModelUsage(this.ctx.storage.sql, fromDay),
+      routing: this.#performanceAdmin(now, policy),
+    };
   }
 
   #providersAdmin(now: number, policy: Policy): ProviderAdminView[] {

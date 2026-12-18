@@ -203,6 +203,12 @@ export const RUNTIME_SETTINGS = {
   "luminalShortPromptPercent.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "LUMINAL_SHORT_PROMPT_PERCENT_DEEPSEEK_V4_1_FLASH" },
   /** ENG-385: force Open Relay's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
   "percent.force.openrelay.deepseek-v4.1-flash-1017": { kind: "percentForce" },
+  /**
+   * ENG-781: performance-based routing for Standard DeepSeek (default false). On: the best
+   * measured ready first-choice upstream (reliability then speed, with hysteresis) is first for
+   * every caller instead of the `firstChoicePercent` splits; the rest are backups in score order.
+   */
+  performanceRouting: { kind: "flag", env: "PERFORMANCE_ROUTING" },
   /** DeepInfra "on" or "paused" (the default: nobody is served by it until the owner turns it on). */
   "providerStatus.deepinfra": { kind: "providerStatus", env: "DEEPINFRA_STATUS" },
   /** Prepaid DeepInfra credit, USD ($1,000 of promo credit by default). At 80% one alert; at 100% the model's next upstream serves. */

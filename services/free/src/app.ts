@@ -121,6 +121,7 @@ import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
 import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { sendDueClaimEmails } from "./claim-backfill.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
@@ -1363,6 +1364,8 @@ export interface Runtime {
   cooledDown?: string[];
   /** Upstreams that served a model successfully in the last 24h (ENG-385's canary cap). */
   recentlyOk?: ProvidersRecentlyOk;
+  /** ENG-781: measures and active first choices when `performanceRouting` is on. */
+  performance?: PerformanceRoutingView;
 }
 
 /**
@@ -1395,6 +1398,7 @@ export function runtime(c: Ctx): Promise<Runtime> {
           ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
           ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
           ...(gate.recentlyOk ? { recentlyOk: gate.recentlyOk } : {}),
+          ...(gate.performance ? { performance: gate.performance } : {}),
         };
       });
   }
@@ -1407,7 +1411,7 @@ export async function alert(c: Ctx, alerts: readonly Alert[]): Promise<void> {
 }
 
 /** What the provider checks read from the request's runtime view. */
-type ProviderGate = { creditUsedUsd: number; openaiCreditUsedUsd: number; providerSpend?: ProviderSpend; cooledDown?: readonly string[]; recentlyOk?: ProvidersRecentlyOk };
+type ProviderGate = { creditUsedUsd: number; openaiCreditUsedUsd: number; providerSpend?: ProviderSpend; cooledDown?: readonly string[]; recentlyOk?: ProvidersRecentlyOk; performance?: PerformanceRoutingView };
 
 /**
  * Open Relay asked for a wait (a 429 "retry after Ns"): requests skip it for that long (at most
@@ -1632,6 +1636,27 @@ export function routeServing(
     // (`fast`) reaches the gated Ultra-fast upstream; a standard plan never does.
     const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId, fast);
     const usual = usualServing(requested, gate, config);
+    // ENG-781: with `performanceRouting` on, the best measured ready first-choice upstream is
+    // first for every eligible caller (reliability then speed; the active choice held with
+    // hysteresis by the Directory object), replacing the firstChoicePercent splits and the ENG-709
+    // short-prompt share. A Fast plan or an allowlisted pilot (Fireworks) keeps today's gated
+    // routing; with no eligible measure no first-choice upstream is first, only a backup.
+    const performanceOn = config.performanceRouting === true && !fast && !ready.some((provider) => providerSpec(provider).allowlistedOnly === true);
+    if (performanceOn) {
+      const view = gate.performance;
+      const { eligible, unmeasured } = rankPerformance(ready, view?.measures ?? {}, requested);
+      const same = usual && !usual.fallback ? usual : undefined;
+      if (eligible.length > 0) {
+        const held = view?.active?.[requested.id];
+        const first = held !== undefined && (eligible as readonly string[]).includes(held) ? (held as ProviderId) : eligible[0]!;
+        const backups: Upstream[] = [...eligible.filter((provider) => provider !== first), ...unmeasured, ...(same ? [same.provider] : [])];
+        return { model: onUpstream(requested, first), provider: first, fallback: false, backups };
+      }
+      if (same) return ready.length > 0 ? { ...same, backups: [...(same.backups ?? []), ...ready] } : same;
+      const [nextFirst, ...afterFirst] = ready;
+      if (nextFirst) return { model: onUpstream(requested, nextFirst), provider: nextFirst, fallback: false, backups: afterFirst };
+      return usual;
+    }
     // ENG-709: a short prompt from a person in Luminal's sticky share goes to Luminal first, with
     // the ready first-choice upstreams (Open Relay, DeepInfra, ...) as its backups.
     if (!fast && usual && !usual.fallback && usual.provider === "luminal" && luminalShortPromptFor(config, requested, personId, promptTokens)) {
@@ -8564,6 +8589,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       providers: view.providers,
       usage: view.usage,
       probes: view.probes.map((probe) => ({ ...probe, at: new Date(probe.at).toISOString() })),
+      routing: view.routing,
     });
   }
   if (method === "GET" && rest === "tool-usage") {
