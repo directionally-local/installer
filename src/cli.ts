@@ -19,6 +19,7 @@ import { claudeCommand } from "./laptop/claude.js";
 import { freeTierModels, opencodeCommand } from "./laptop/opencode.js";
 import { opencodeHookCommand } from "./laptop/opencode-hook.js";
 import { piHookCommand } from "./laptop/pi-hook.js";
+import { clineHookCommand, codexHookCommand, cursorHookCommand, grokHookCommand } from "./laptop/limit-hooks.js";
 import { piCommand } from "./laptop/pi.js";
 import { codexCommand } from "./laptop/codex.js";
 import { grokCommand } from "./laptop/grok.js";
@@ -152,6 +153,18 @@ On your laptop:
   dl pi hook install            when Pi's own provider hits its usage or rate limit, continue in dl
                           (writes an extension to ~/.pi/agent/extensions after asking)
   dl pi hook remove             take that extension out again
+  dl codex hook install         when Codex hits its usage or rate limit, show how to continue in dl
+                          (adds a hook to ~/.codex/hooks.json after asking; backs it up)
+  dl codex hook remove          take that hook out again
+  dl grok hook install          when Grok Build hits a rate limit, show how to continue in dl
+                          (writes ~/.grok/hooks/dl-limit-note.json after asking)
+  dl grok hook remove           take that hook out again
+  dl cursor hook install        when Cursor stops on a limit error, show how to continue in dl
+                          (adds hooks to ~/.cursor/hooks.json after asking; backs it up)
+  dl cursor hook remove         take those hooks out again
+  dl cline hook install         when a Cline task fails on a limit, show how to continue in dl
+                          (writes ~/.cline/hooks/TaskError.sh after asking)
+  dl cline hook remove          take that hook out again
   dl setup                set up or repair where background tasks run (safe to re-run)
   dl new                  the same as bare dl
   dl status               where your agents run, their provider, model and versions, and what they're doing
@@ -540,6 +553,21 @@ export async function main(
   }
   // `dl pi ARGS`: the same for Pi.
   if (argv[0] === "pi") return (await used("pi"), await (options.pi ?? ((args, commandIO) => piCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
+  // `dl codex|grok|cursor|cline hook install|remove|notify`: note-only limit handoffs (limit-hooks.ts).
+  if ((argv[0] === "codex" || argv[0] === "grok" || argv[0] === "cursor" || argv[0] === "cline") && argv[1] === "hook") {
+    const terminal = options.terminal ?? (process.stdout.isTTY === true);
+    const prompter = options.prompter ?? new TtyPrompter();
+    const color = terminal && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+    const deps = {
+      io: { out: io.out, err: io.err, color },
+      stdin: options.stdin ?? process.stdin,
+      ...(terminal ? { confirm: async (question: string) => !/^n/i.test((await prompter.text(question)).trim()) } : {}),
+    };
+    if (argv[0] === "codex") return await codexHookCommand(argv.slice(2), deps);
+    if (argv[0] === "grok") return await grokHookCommand(argv.slice(2), deps);
+    if (argv[0] === "cursor") return await cursorHookCommand(argv.slice(2), deps);
+    return await clineHookCommand(argv.slice(2), deps);
+  }
   // `dl codex ARGS`: the same for Codex CLI.
   if (argv[0] === "codex") return (await used("codex"), await (options.codex ?? ((args, commandIO) => codexCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
   // `dl grok ARGS`: the same for Grok Build.

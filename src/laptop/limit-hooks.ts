@@ -208,6 +208,7 @@ export async function installCodexHook(deps: LimitHookDeps): Promise<number> {
   }
   const now = deps.now ?? (() => new Date());
   try {
+    await mkdir(dirname(file), { recursive: true });
     const backup = current.exists ? await backupJson(file, now()) : undefined;
     await writeJsonAtomic(file, next.settings);
     io.out(
@@ -503,6 +504,7 @@ export async function installCursorHook(deps: LimitHookDeps): Promise<number> {
   }
   const now = deps.now ?? (() => new Date());
   try {
+    await mkdir(dirname(file), { recursive: true });
     const backup = current.exists ? await backupJson(file, now()) : undefined;
     await writeJsonAtomic(file, next.settings);
     io.out(

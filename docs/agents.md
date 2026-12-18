@@ -135,6 +135,7 @@ curl https://api.dl.new/v1/chat/completions -H "Authorization: Bearer $DL_API_KE
   rules hold: no account-pooling routers, and the same automated abuse checks as in dl.
 - **Your dl sign-in stays dl's:** the sign-in token Autopilot keeps is for Autopilot; other
   tools get their own API key instead, so each can be revoked on its own.
+- **Limit note (Cursor, Cline):** `dl cursor hook install` adds `stop` and `sessionEnd` hooks to `~/.cursor/hooks.json` (after asking; backs it up) that show `Cursor hit its limit. Continue in dl: dl api-key cursor` when Cursor stops on a usage or rate limit error; `dl cline hook install` writes `~/.cline/hooks/TaskError.sh` (after asking) that shows `Cline hit its limit. Continue in dl: dl conductor` when a Cline task fails on a limit (Cline turns hooks off in `--yolo`). `dl cursor hook remove` and `dl cline hook remove` take them out.
 ## OpenCode with free tokens: dl opencode
 
 `dl opencode` starts the [OpenCode](https://opencode.ai) you already have, on the free tier.
@@ -191,7 +192,7 @@ exit code is dl's.
 - **Your settings stay yours:** nothing under `~/.pi` is read or changed. For this run only, Pi
   loads a small extension (`pi -e`, a temporary file removed when Pi exits) that adds the "dl"
   provider; the key is in `DL_FREE_TIER_KEY`, never in a file or on the command line.
-- **Limit switch (plain `pi`):** `dl pi hook install` writes a small Pi extension (`~/.pi/agent/extensions/dl-limit-switch.ts`) that, when one of your own providers stops on a usage or rate limit (HTTP 429 or 402), switches the same Pi session to DeepSeek V4.1 Flash on dl and retries the same prompt there; a limit on dl itself just fails as usual. The extension registers a `dl` provider from your saved dl key (no key in the file) and leaves an existing `dl` provider (such as `dl pi`'s) alone. `dl pi hook remove` takes it out. `dl pi` runs start on dl already, so they don't need it.
+- **Limit switch (plain `pi`):** `dl pi hook install` writes a small Pi extension (`~/.pi/agent/extensions/dl-limit-switch.ts`) that, when one of your own providers stops on a usage or rate limit (HTTP 429 or 402), switches the same Pi session to DeepSeek V4.1 Flash on dl and retries the same prompt there; a limit on dl itself just fails as usual. The extension registers a `dl` provider from your saved dl key (no key in the file) and leaves an existing `dl` provider (such as `dl pi`'s) alone. `dl pi hook remove` takes it out. `dl pi` runs start on dl already, so they don't need it. Tested with Pi 1.10.0.
 - **What dl sends:** the same as `dl opencode`; each Pi session's id goes with its requests.
 ## Codex CLI on your plan: dl codex
 
@@ -211,6 +212,7 @@ plan. Every argument after `codex` goes to it unchanged (`dl codex exec "fix the
   dl passes Codex `-c` overrides that add the "dl" provider (`wire_api = "responses"`) and turn
   off hosted web search (dl has none); your sessions, `codex resume`, MCP servers and AGENTS.md
   work as before. The key is in `DL_API_KEY`, never in a file or on the command line.
+- **Limit note:** `dl codex hook install` adds a `PostModelRequest` hook to `~/.codex/hooks.json` (after asking; backs the file up) that shows `Codex hit its limit. Continue in dl: dl codex` as a terminal notification and window title when a request fails on a usage or rate limit; Codex asks you to trust a new hook once with `/hooks`. `dl codex hook remove` takes it out.
 - **By hand:** the same provider in `~/.codex/config.toml`, with your key from `dl api-key` in
   `DL_API_KEY`:
 
@@ -260,6 +262,7 @@ unchanged (`dl grok -p "fix the test"`), and its exit code is dl's.
   context_window = 1048576
   extra_headers = { "x-dl-harness" = "grok" }
   ```
+- **Limit note:** `dl grok hook install` writes `~/.grok/hooks/dl-limit-note.json` (after asking) with a `StopFailure` hook matched on `rate_limit` that shows `Grok hit its limit. Continue in dl: dl grok` as a terminal notification and window title; `dl grok hook remove` takes it out.
 ## T3 Code with free tokens: dl t3
 
 `dl t3` sets up and opens the [T3 Code](https://github.com/pingdotgg/t3code) desktop app on macOS

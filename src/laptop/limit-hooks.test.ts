@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { main } from "../cli.js";
 import assert from "node:assert/strict";
 import {
   CLINE_HOOK_COMMAND,
@@ -602,4 +603,15 @@ describe("Cline hook", () => {
       assert.equal(cap.err(), "");
     }
   });
+});
+
+describe("dl <agent> hook: cli", () => {
+  for (const agent of ["codex", "grok", "cursor", "cline"]) {
+    it(`dl ${agent} hook reaches the hook command, not the agent binary`, async () => {
+      const cap = capture();
+      const code = await main([agent, "hook", "nope"], cap.io, { terminal: false, recordAgentUse: async () => undefined });
+      assert.equal(code, 2);
+      assert.match(cap.err(), new RegExp(`Usage: dl ${agent} hook install`));
+    });
+  }
 });
