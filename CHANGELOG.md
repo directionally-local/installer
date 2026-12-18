@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.91.0](https://github.com/directionally-local/installer/compare/v0.90.0...v0.91.0) (2026-12-18)
+
+
+### Features
+
+* **dl:** dl pi hook install|remove — continue in dl when Pi's provider hits its limit (ENG-749) ([#915](https://github.com/directionally-local/installer/issues/915)) ([631d913](https://github.com/directionally-local/installer/commit/631d913d9508c63edfaa881a9f5f2b74cdd7a57a))
+* **dl:** note-only limit handoffs for Codex, Grok, Cursor and Cline (ENG-749) ([#917](https://github.com/directionally-local/installer/issues/917)) ([99b49fb](https://github.com/directionally-local/installer/commit/99b49fbcdead24c98b58ad30f5f9740107a217ed))
+* **free:** CI deploy workflow with secret preflight and prod rollback (ENG-405) ([#912](https://github.com/directionally-local/installer/issues/912)) ([7b2f1fb](https://github.com/directionally-local/installer/commit/7b2f1fb2f28221a882dd9ec0b7224a2f9e19e798))
+* **free:** show the email calendar link in broadcast dry run and confirm panel (ENG-763) ([#920](https://github.com/directionally-local/installer/issues/920)) ([4d70cd6](https://github.com/directionally-local/installer/commit/4d70cd6337f1001344c30115822f54680a4f5ff7))
+* **free:** Ultra Fast and Standard at once — two DeepSeek entries and kept plans on a Fast↔Standard switch (ENG-751) ([#904](https://github.com/directionally-local/installer/issues/904)) ([410ba1c](https://github.com/directionally-local/installer/commit/410ba1cc8de46e6ad458ffba56fbf39b5ec6eda6))
+* **free:** waiveCap on POST /admin/emails/broadcast for one-off security emails (ENG-762) ([#919](https://github.com/directionally-local/installer/issues/919)) ([8e1a375](https://github.com/directionally-local/installer/commit/8e1a37526c66803d704c74e338ae98e8b05eae7a))
+
+
+### Bug Fixes
+
+* **deps:** install Autopilot 3.40.0 ([#914](https://github.com/directionally-local/installer/issues/914)) ([efe7fa0](https://github.com/directionally-local/installer/commit/efe7fa086539276fe97f55b632b5c083aad2e6ba))
+* **dl:** require Node 26.15.1 for CVE-2026-143945 in the Node advisory (ENG-760) ([#913](https://github.com/directionally-local/installer/issues/913)) ([9deab68](https://github.com/directionally-local/installer/commit/9deab686c0c358e8576d8b99ef38da07d453f334))
+* **free:** cost-guard refusal names the real-token cap and carries the top-up offer (ENG-512) ([#873](https://github.com/directionally-local/installer/issues/873)) ([b168c32](https://github.com/directionally-local/installer/commit/b168c32900e1f7573de75610017d1a144a947afd))
+* **free:** remove Liquid Inference from routing (ENG-302) ([#911](https://github.com/directionally-local/installer/issues/911)) ([bbed5d0](https://github.com/directionally-local/installer/commit/bbed5d08ccab4ea58a1db31d633c6420b386ba0c))
+* **free:** smoke suite expects the ENG-751 Ultra Fast model id on Fast plans (ENG-765) ([#918](https://github.com/directionally-local/installer/issues/918)) ([c482c12](https://github.com/directionally-local/installer/commit/c482c12b806b792efdbe1e6fae639128cb246ed5))
+
 ## [0.90.0](https://github.com/directionally-local/installer/compare/v0.89.0...v0.90.0) (2026-12-18)
 
 
