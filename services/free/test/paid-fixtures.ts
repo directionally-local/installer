@@ -102,6 +102,8 @@ export class FakeStripe {
   refuseTermsConsent = false;
   /** Set to make the next subscription update fail as a declined card. */
   declineNext = false;
+  /** Set to make the next subscription quantity update fail with a Stripe API error (500). */
+  failNextUpdate = false;
   /** Set to make ending a trial now (the first real charge) fail as a declined card. */
   declineTrialEnd = false;
   /** Set to make ending a trial now fail as a Stripe error (not a decline). */
@@ -203,6 +205,10 @@ export class FakeStripe {
         if (this.declineNext && (form.get("items[0][price]") || form.get("items[0][quantity]"))) {
           this.declineNext = false;
           return Response.json({ error: { message: "Your card was declined.", code: "card_declined" } }, { status: 402 });
+        }
+        if (this.failNextUpdate && form.get("items[0][quantity]")) {
+          this.failNextUpdate = false;
+          return Response.json({ error: { type: "api_error", message: "An error occurred with our connection to Stripe." } }, { status: 500 });
         }
         this.updates.push({ id: subscription.id, form });
         if (form.get("trial_end") === "now") {

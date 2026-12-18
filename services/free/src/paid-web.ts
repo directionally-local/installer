@@ -301,8 +301,8 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   // ENG-745: seats: quantity N on one subscription (default 1). Only Starter, Plus and Max.
   if (body.seats !== undefined && typeof body.seats !== "boolean") return apiError(400, "invalid_request", "Send seats as true or false.");
   const quantity = body.quantity === undefined || body.quantity === null ? 1 : parseSeatQuantity(body.quantity);
-  if (quantity === undefined) return apiError(400, "invalid_quantity", `Send quantity as a whole number of seats from 1 to ${MAX_SEATS}.`);
-  if (quantity > 1 && !planHasSeats(body.plan)) return apiError(400, "seats_not_available", `${PLANS[body.plan].name} doesn't have seats. Seats are for Starter, Plus and Max.`);
+  if (quantity === undefined) return apiError(400, "invalid_quantity", `Send quantity as a whole number of teams from 1 to ${MAX_SEATS}.`);
+  if (quantity > 1 && !planHasSeats(body.plan)) return apiError(400, "seats_not_available", `${PLANS[body.plan].name} doesn't have teams. Teams are for Starter, Plus and Max.`);
   // The seats flow: the /teams page sends `seats: true` with the stepper's quantity (and any
   // quantity above 1 is one too). Only Max skips the launch offer there; a plain Checkout (no
   // flag, quantity 1, e.g. /pricing) keeps it, Max included.
@@ -433,14 +433,14 @@ async function addSeatsToSamePlan(c: Ctx, accountNumber: number, plan: PlanId, q
   if (!billing.subscriptionId || (billing.proState !== "active" && billing.proState !== "past_due") || billing.trialing) return undefined;
   const person = account(c, accountNumber);
   const newSeats = billing.seats + quantity;
-  if (newSeats > MAX_SEATS) return apiError(400, "invalid_quantity", `A subscription can carry at most ${MAX_SEATS} seats.`);
+  if (newSeats > MAX_SEATS) return apiError(400, "invalid_quantity", `A subscription can carry at most ${MAX_SEATS} teams.`);
   try {
     const { amountDueUsd, creditUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
     await person.setSeats(newSeats);
     return json({ url: null, sessionId: null, trial: false, updated: true, plan, seats: newSeats, seatsLabel: seatsLabel(newSeats, plan), amountDueUsd, ...(creditUsd !== null ? { creditUsd } : {}) });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
-    if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change your seats. Try again in a minute.");
+    if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change your teams. Try again in a minute.");
     throw error;
   }
 }
@@ -1850,8 +1850,8 @@ async function billingSeats(c: Ctx): Promise<Response> {
   const person = account(c, caller.account);
   const billing = await person.billing();
   const current = await person.paidPlan(c.now());
-  if (!current || !billing.subscriptionId) return apiError(404, "no_subscription", "This account has no plan to change seats on. Pick one at dl.new.");
-  if (!planHasSeats(current)) return apiError(400, "seats_not_available", `${PLANS[current].name} doesn't have seats. Seats are for Starter, Plus and Max.`);
+  if (!current || !billing.subscriptionId) return apiError(404, "no_subscription", "This account has no plan to change teams on. Pick one at dl.new.");
+  if (!planHasSeats(current)) return apiError(400, "seats_not_available", `${PLANS[current].name} doesn't have teams. Teams are for Starter, Plus and Max.`);
   const hasSeats = body.seats !== undefined && body.seats !== null;
   const hasDelta = body.delta !== undefined && body.delta !== null;
   if (hasSeats === hasDelta) return apiError(400, "invalid_request", "Send {seats: <new total>} or {delta: <±n>}.");
@@ -1862,7 +1862,7 @@ async function billingSeats(c: Ctx): Promise<Response> {
     const delta = typeof body.delta === "number" && Number.isSafeInteger(body.delta) ? body.delta : Number.NaN;
     if (Number.isSafeInteger(delta)) newSeats = parseSeatQuantity(billing.seats + delta);
   }
-  if (newSeats === undefined) return apiError(400, "invalid_quantity", `Send a whole number of 1 to ${MAX_SEATS} seats.`);
+  if (newSeats === undefined) return apiError(400, "invalid_quantity", `Send a whole number of 1 to ${MAX_SEATS} teams.`);
   if (newSeats === billing.seats) {
     return json({ status: "unchanged", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd: 0 });
   }
@@ -1872,7 +1872,7 @@ async function billingSeats(c: Ctx): Promise<Response> {
     return json({ status: "updated", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd, ...(creditUsd !== null ? { creditUsd } : {}) });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
-    if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change the seats. Try again in a minute.");
+    if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change the teams. Try again in a minute.");
     throw error;
   }
 }
