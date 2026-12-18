@@ -3909,14 +3909,62 @@ export interface LowBalanceCheck {
   posted: boolean;
 }
 
+/** Fireworks' real prepaid balance endpoint (ENG-767). */
+const FIREWORKS_BALANCE_URL = "https://api.fireworks.ai/v1/accounts/dlnew/balance";
+
+function balanceNumber(value: unknown): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
 /**
- * ENG-604: the Fireworks balance under its low-balance threshold (`providerLowBalance.fireworks`,
- * $10 by default), on the 10-minute cron and at most one post an hour while it stays under. The
- * balance is `providerCredit.fireworks` minus what we have metered spending on it, all traffic
- * included: Fireworks exposes no balance we can read, and the credit setting is what its routing
- * and credit alerts already count. `force` (the admin endpoint) skips the hourly window so the
- * alert can be proven. Posts to #product-eng mentioning the CTO, and emails it like every other
- * alert. Never throws for a missing Directory; the caller wraps it.
+ * Reads Fireworks' real prepaid balance from its balance API, or undefined when it cannot be
+ * read (timeout, non-200, bad JSON, or missing/non-numeric/non-finite/negative money fields).
+ * Never throws: the caller falls back to the metered formula.
+ */
+async function fetchFireworksBalance(fetcher: Fetch, apiKey: string): Promise<number | undefined> {
+  try {
+    const response = await fetchWithTimeout(
+      fetcher,
+      FIREWORKS_BALANCE_URL,
+      { method: "GET", headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" } },
+      10_000,
+    );
+    if (response === "timeout") return undefined;
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const body = (await response.json()) as { money?: { currencyCode?: unknown; units?: unknown; nanos?: unknown } } | null;
+    const money = body?.money;
+    if (!money || typeof money !== "object") return undefined;
+    if (money.currencyCode !== undefined && money.currencyCode !== "USD") return undefined;
+    // Protobuf JSON leaves out zero fields, so a $0.00 balance can have no units (or no nanos).
+    const units = money.units === undefined ? 0 : balanceNumber(money.units);
+    const nanos = money.nanos === undefined ? 0 : balanceNumber(money.nanos);
+    if (units === undefined || nanos === undefined || units < 0 || nanos < 0) return undefined;
+    const balance = Math.round((units + nanos / 1e9) * 1e6) / 1e6;
+    return Number.isFinite(balance) && balance >= 0 ? balance : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * ENG-604/ENG-767: the Fireworks balance under its low-balance threshold
+ * (`providerLowBalance.fireworks`, $10 by default), on the 10-minute cron and at most one post an
+ * hour while it stays under. When `FIREWORKS_API_KEY` is set the balance is read from Fireworks'
+ * real balance API (`GET /v1/accounts/dlnew/balance`), with `creditUsd` reporting the metered
+ * spend plus that real balance; if the read fails (no key, fetch error, timeout, non-200, invalid
+ * JSON or invalid money fields) it falls back to `providerCredit.fireworks` minus what we have
+ * metered spending on it, all traffic included, clamped at 0. `force` (the admin endpoint) skips
+ * the hourly window so the alert can be proven. Posts to #product-eng mentioning the CTO, and
+ * emails it like every other alert. Never throws for a missing Directory or a failed balance
+ * read; the caller wraps it.
  */
 export async function runProviderLowBalance(env: Env, fetcher: Fetch, now: () => number, force = false): Promise<LowBalanceCheck[]> {
   if (!env.DIRECTORY) return [];
@@ -3924,9 +3972,12 @@ export async function runProviderLowBalance(env: Env, fetcher: Fetch, now: () =>
   const at = now();
   const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), await directoryStub.overrides());
   const thresholdUsd = config["providerLowBalance.fireworks"] ?? 0;
-  const creditUsd = providerSettings(config, "fireworks").creditUsd;
+  const creditSetting = providerSettings(config, "fireworks").creditUsd;
   const usedUsd = (await directoryStub.gate(at)).providerSpend.usedUsd.fireworks ?? 0;
-  const balanceUsd = Math.round(Math.max(0, creditUsd - usedUsd) * 1e6) / 1e6;
+  const apiKey = config.fireworksApiKey;
+  const realBalanceUsd = typeof apiKey === "string" && apiKey.length > 0 ? await fetchFireworksBalance(fetcher, apiKey) : undefined;
+  const balanceUsd = realBalanceUsd ?? Math.round(Math.max(0, creditSetting - usedUsd) * 1e6) / 1e6;
+  const creditUsd = realBalanceUsd === undefined ? creditSetting : Math.round((usedUsd + realBalanceUsd) * 1e6) / 1e6;
   const check: LowBalanceCheck = { provider: "fireworks", creditUsd, usedUsd, balanceUsd, thresholdUsd, below: thresholdUsd > 0 && balanceUsd < thresholdUsd, posted: false };
   if (!check.below) return [check];
   if (!force && !(await directoryStub.claimGuardAlert("low-balance:fireworks", at, LOW_BALANCE_ALERT_WINDOW_MS))) return [check];
