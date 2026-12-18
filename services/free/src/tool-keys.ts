@@ -20,7 +20,10 @@
  * `X-Title`/`HTTP-Referer` headers OpenRouter-style clients send). It is kept as the request's
  * client, `tool:<name>`, so usage and refusals show which tools people use. An unknown client's
  * tool is `tool:other/<token>` where <token> is a short normalized product token (lowercased
- * letters, digits, ".", "_", "-", at most 24 characters), never the header as sent.
+ * letters, digits, ".", "_", "-", at most 24 characters), never the header as sent. A
+ * library-shaped request (openai-sdk, node, …) that carries an X-Title gets
+ * `tool:<library>/<title-token>` so the admin tool report can show which app is behind the
+ * library's User-Agent. Names only: a short normalized product token, never the header as sent.
  */
 
 /** Known tools, in the order they are tested; the first match names the request. */
@@ -49,6 +52,8 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
   ["kimi", /kimi/i],
   ["copilot", /copilot/i],
   ["gemini", /gemini/i],
+  ["omp", /\bomp\b/i],
+  ["minimax-code", /minimax/i],
   ["litellm", /litellm/i],
   ["langchain", /langchain/i],
   ["openai-sdk", /^openai\//i],
@@ -57,6 +62,9 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
   ["python", /python|aiohttp|httpx/i],
   ["node", /node|undici|axios/i],
 ];
+
+/** Library-shaped tools: a User-Agent that names a library, where an X-Title can name the app behind it. */
+const LIBRARY_TOOLS = new Set(["litellm", "langchain", "openai-sdk", "anthropic-sdk", "curl", "python", "node"]);
 
 /**
  * dl's own agents, which say who they are with dl's `x-dl-harness` header (dl pi and dl codex set
@@ -86,20 +94,28 @@ export function toolName(headers: Headers): string {
 }
 
 /**
+ * A short normalized product token from the `x-title` header (never the header as sent): trimmed,
+ * lowercased, at most 24 chars of [a-z0-9._-]; undefined when missing or shorter than 2 chars.
+ */
+export function titleToken(headers: Headers): string | undefined {
+  const title = headers.get("x-title")?.trim().toLowerCase();
+  if (!title) return undefined;
+  const token = title
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "")
+    .slice(0, 24)
+    .replace(/[-._]+$/g, "");
+  return token.length >= 2 ? token : undefined;
+}
+
+/**
  * A short normalized product token for an unknown client (never the header as sent): from `x-title`
  * when it has one, else the first token of the `user-agent`, at most 24 chars of [a-z0-9._-].
  */
 export function unknownToolToken(headers: Headers): string | undefined {
-  const title = headers.get("x-title")?.trim().toLowerCase();
-  if (title) {
-    const token = title
-      .replace(/[^a-z0-9._-]+/g, "-")
-      .replace(/-+/g, "-")
-      .replace(/^[-._]+|[-._]+$/g, "")
-      .slice(0, 24)
-      .replace(/[-._]+$/g, "");
-    if (token.length >= 2) return token;
-  }
+  const title = titleToken(headers);
+  if (title !== undefined) return title;
   const userAgent = headers.get("user-agent");
   if (userAgent) {
     const token = (userAgent.split(/[\s/;:()]/, 1)[0] ?? "")
@@ -112,12 +128,22 @@ export function unknownToolToken(headers: Headers): string | undefined {
   return undefined;
 }
 
-/** The tool a request came from: a known name, or `other/<token>` for an unknown client. */
+/**
+ * The tool a request came from: a known name; `other/<token>` for an unknown client; or
+ * `<library>/<title-token>` for a library-shaped request that carries an X-Title, so the admin
+ * tool report can show which app is behind the library's User-Agent.
+ */
 export function toolLabel(headers: Headers): string {
   const name = toolName(headers);
-  if (name !== "other") return name;
-  const token = unknownToolToken(headers);
-  return token === undefined ? "other" : `other/${token}`;
+  if (name === "other") {
+    const token = unknownToolToken(headers);
+    return token === undefined ? "other" : `other/${token}`;
+  }
+  if (LIBRARY_TOOLS.has(name)) {
+    const title = titleToken(headers);
+    if (title !== undefined) return `${name}/${title}`;
+  }
+  return name;
 }
 
 /** The client recorded on a tool key's requests: `tool:<label>`. */
