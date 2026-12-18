@@ -9,8 +9,9 @@
 //     and the build matches SMOKE_EXPECT_BUILD when set.
 //   - status probes are fresh: GET /v1/health/uptime?days=2 has a probe for every model target in
 //     the last SMOKE_PROBE_MAX_AGE_HOURS (default 1) and a recent probe answered ok.
-//   - GET /v1/plans matches the decisions log: Lite $3/25M, Starter $7, Plus $20, Max $60, the
-//     shared-budget rates (1 / 0.667 / 3.33) and the Fast line ($60/120M, $129/260M, $500/1B).
+//   - GET /v1/plans matches the decisions log (checked 18 Dec 2026): Lite $3/25M, Starter $7,
+//     Plus $20, Max $60, the shared-budget rates (1 / 0.667 / 3.33) and the Fast line
+//     ($60/120M, $129/260M, $500/1B, listing Ultra Fast per ENG-751).
 //   - the sign-in page loads (200, the sign-in title and the GitHub/Google buttons).
 //   - every plan model answers through api.*: DeepSeek, Kimi, Hy4, GLM with SMOKE_API_KEY and
 //     Ultra Fast with SMOKE_FAST_API_KEY (checked to be on a Fast plan), each without an
@@ -34,11 +35,12 @@
 import { readFileSync } from "node:fs";
 
 export const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+export const ULTRAFAST = "deepseek/deepseek-v4.1-flash-ultrafast";
 export const KIMI = "moonshotai/kimi-k3.1-pro";
 export const HY4 = "tencent/hy4-flash";
 export const GLM = "z-ai/glm-5.3-flash";
 
-/** The decisions log's plan table (company/context.md + company/decisions.md, checked 17 Dec 2026). */
+/** The decisions log's plan table (company/context.md + company/decisions.md, checked 18 Dec 2026; the Fast line lists Ultra Fast per ENG-751). */
 export const EXPECTED_PLANS = [
   { id: "lite", name: "Lite", priceUsd: 3, budgetRealUnits: 25_000_000, rates: { deepseek: 1 }, models: { [DEEPSEEK]: 25_000_000 } },
   {
@@ -69,9 +71,9 @@ export const EXPECTED_PLANS = [
 
 /** The Fast line still sold (ENG-346): fast20 is retired from the public catalogue. */
 export const EXPECTED_FAST_PLANS = [
-  { id: "fast60", name: "Fast $60", budgetRealUnits: 120_000_000, models: { [DEEPSEEK]: 120_000_000 } },
-  { id: "fast129", name: "Fast $129", budgetRealUnits: 260_000_000, models: { [DEEPSEEK]: 260_000_000 } },
-  { id: "fast500", name: "Fast $500", budgetRealUnits: 1_000_000_000, models: { [DEEPSEEK]: 1_000_000_000 } },
+  { id: "fast60", name: "Fast $60", budgetRealUnits: 120_000_000, models: { [ULTRAFAST]: 120_000_000 } },
+  { id: "fast129", name: "Fast $129", budgetRealUnits: 260_000_000, models: { [ULTRAFAST]: 260_000_000 } },
+  { id: "fast500", name: "Fast $500", budgetRealUnits: 1_000_000_000, models: { [ULTRAFAST]: 1_000_000_000 } },
 ];
 
 export const REQUIRED_PROBE_TARGETS = ["deepseek", "fast-deepseek", "kimi", "glm", "hy4"];
@@ -393,8 +395,8 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now() } =
     if (me.response.status !== 200) return { ok: false, detail: `GET /v1/me ${statusLine(me.response.status)} ${firstLine(me.text, 100)}` };
     const plan = String(me.body?.plan ?? "");
     if (!plan.startsWith("fast")) return { ok: false, detail: `SMOKE_FAST_API_KEY is on plan ${JSON.stringify(plan)}, expected a Fast plan` };
-    const answer = await chat(config.fastApiKey, DEEPSEEK);
-    return answer.ok ? { ok: true, detail: `ultra fast (${plan}) ${DEEPSEEK}: 200` } : answer;
+    const answer = await chat(config.fastApiKey, ULTRAFAST);
+    return answer.ok ? { ok: true, detail: `ultra fast (${plan}) ${ULTRAFAST}: 200` } : answer;
   });
   // Keep DeepSeek-standalone check ordering clear: the Fast check is its own check above.
 
