@@ -2,12 +2,12 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, NOW, createInvite, createService, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
-import { modelById } from "../src/models.js";
+import { modelById, ULTRAFAST_MODEL } from "../src/models.js";
 import type { StatusTarget } from "../src/status-probe.js";
 import { adminCookie } from "./admin-web.js";
 
 // After the harness: these load cloudflare:workers, which the harness resolves.
-const { STATUS_CRON, classifyContent, probeFailure, probeTarget, probeUnavailable, publicUptimeJson, servingProviders, statusTargets, uptimeJson } = await import("../src/status-probe.js");
+const { STATUS_CRON, STATUS_PROBE_MAX_TOKENS, classifyContent, probeFailure, probeTarget, probeUnavailable, publicUptimeJson, servingProviders, statusTargets, uptimeJson } = await import("../src/status-probe.js");
 
 const { STATUS_DAY_KEEP, STATUS_MINUTE_KEEP_MINUTES, dayOf, hourOf, slotOf, STATUS_SLOT_MS } = await import("../src/status-object.js");
 
@@ -111,7 +111,8 @@ describe("status targets", () => {
     assert.deepEqual(targets.map((entry) => entry.id), ["deepseek", "fast-deepseek", "hy4"]);
     // Fireworks is allowlistedOnly (Fast plans only): never a standard person's DeepSeek route.
     assert.equal(targets[0]!.providers[0], "luminal");
-    assert.equal(targets[1]!.providers[0], "fireworks");
+    assert.equal(targets[1]!.modelId, ULTRAFAST_MODEL);
+    assert.deepEqual(targets[1]!.providers, ["fireworks"]);
     assert.equal(targets[1]!.fast, true);
     // ENG-604: with no DeepInfra key, Hy4's Fireworks backup is the route people get.
     assert.deepEqual(targets[2]!.providers, ["fireworks"]);
@@ -119,6 +120,16 @@ describe("status targets", () => {
 
   it("skips a target whose provider has no key", () => {
     assert.deepEqual(statusTargets(config()), []);
+  });
+
+  it("leaves Ultra Fast out when Fireworks has no key, is paused or is out of credit (ENG-766)", () => {
+    const base = { LUMINAL_API_KEY: "lum-test" };
+    assert.equal(statusTargets(config(base)).some((entry) => entry.id === "fast-deepseek"), false);
+    assert.equal(statusTargets(config({ ...base, FIREWORKS_API_KEY: "fw-test", FIREWORKS_STATUS: "paused" })).some((entry) => entry.id === "fast-deepseek"), false);
+    assert.equal(statusTargets(config({ ...base, FIREWORKS_API_KEY: "fw-test", FIREWORKS_CREDIT_USD: "0" })).some((entry) => entry.id === "fast-deepseek"), false);
+    const ok = statusTargets(config({ ...base, FIREWORKS_API_KEY: "fw-test" })).find((entry) => entry.id === "fast-deepseek")!;
+    assert.equal(ok.modelId, ULTRAFAST_MODEL);
+    assert.deepEqual(ok.providers, ["fireworks"]);
   });
 
   it("counts an upstream as recently ok only for the model it served (ENG-385)", () => {
@@ -205,6 +216,8 @@ describe("status cron", () => {
     assert.deepEqual(targets.map((entry) => [entry.id, entry.providers.join("+")]), [["deepseek", "luminal"]]);
     assert.equal(service.calls.statusProbes.length, targets.length);
     assert.equal(service.calls.statusProbes[0]!.body.model, "deepseek/deepseek-v4.1-flash-1017", "the wire id on OpenRouter, its model id unchanged");
+    assert.equal(service.calls.statusProbes[0]!.body.max_tokens, STATUS_PROBE_MAX_TOKENS);
+    assert.equal(STATUS_PROBE_MAX_TOKENS, 256);
     assert.equal(service.calls.statusProbes[0]!.headers.authorization, "Bearer dlp_test");
     const atMinute = slotOf(NOW);
     assert.deepEqual(rows(service, "SELECT at_minute, target_id, ok FROM status_minute ORDER BY target_id"), [{ at_minute: atMinute, target_id: "deepseek", ok: 1 }]);
@@ -218,6 +231,22 @@ describe("status cron", () => {
     await scheduled(service, NOW + STATUS_SLOT_MS);
     assert.deepEqual(rows(service, "SELECT probes, ok FROM status_hour ORDER BY target_id"), [{ probes: 2, ok: 2 }]);
     assert.deepEqual(rows(service, "SELECT probes, ok FROM status_day ORDER BY target_id"), [{ probes: 2, ok: 2 }]);
+  });
+
+  it("probes Ultra Fast directly on Fireworks with the service's key (ENG-766)", async () => {
+    const service = await statusService({ FIREWORKS_API_KEY: "fw-test" });
+    await scheduled(service, NOW);
+    const fast = statusTargets(readFreeConfig(service.env)).find((entry) => entry.id === "fast-deepseek")!;
+    assert.equal(fast.modelId, ULTRAFAST_MODEL);
+    assert.deepEqual(fast.providers, ["fireworks"]);
+    assert.equal(service.calls.fireworks.length, 1);
+    const call = service.calls.fireworks[0]!;
+    assert.equal(call.body.model, "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast");
+    assert.equal(call.body.max_tokens, STATUS_PROBE_MAX_TOKENS);
+    assert.equal(call.headers.authorization, "Bearer fw-test");
+    // The public origin is not called for Ultra Fast: the probe's key has no Fast plan.
+    assert.equal(service.calls.statusProbes.some((probe) => probe.body.model === ULTRAFAST_MODEL), false);
+    assert.deepEqual(rows(service, "SELECT target_id, ok FROM status_minute WHERE at_minute = ? AND target_id = ?", slotOf(NOW), "fast-deepseek"), [{ target_id: "fast-deepseek", ok: 1 }]);
   });
 
   it("does nothing without a key", async () => {

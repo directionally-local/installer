@@ -365,7 +365,8 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now() } =
     const { response, body, text } = await fetchJson(
       fetchImpl,
       joinUrl(config.apiBase, "/v1/chat/completions"),
-      { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) },
+      // ENG-766: reasoning models spend tokens before content; 8 left deepseek/kimi/glm empty.
+      { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 256, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) },
       config.timeoutMs,
     );
     const content = body?.choices?.[0]?.message?.content;
