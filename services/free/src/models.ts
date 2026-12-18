@@ -203,11 +203,12 @@ export const FREE_MODELS: readonly FreeModel[] = [
       { provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 1.2, cached: 0.024, output: 4.8 } },
       // Open Relay, before Luminal while `providerModels.openrelay` lists it, for the people in
       // `firstChoicePercent.openrelay.deepseek-v4.1-flash-1017` (providers.ts firstChoiceFor). Its prices
-      // (https://openrelay.inc/models/deepseek-v4.1-flash, matched against `cost_nano_usd` on
-      // live requests 2026-11-26); it reports its cost, these count only when it doesn't. Its
-      // context is 384K: a longer prompt goes on to Luminal (a 400 context_length_exceeded).
+      // re-checked 2026-12-18 against https://openrelay.inc/models/deepseek-v4.1-flash (Sync tier) and
+      // matched against `cost_nano_usd` on live requests ($0.18 / $0.004 / $0.80 per 1M; the 26 Nov
+      // values 0.035 / 0.01 / 0.33 were stale); it reports its cost, these count only when it doesn't.
+      // Its context is 384K: a longer prompt goes on to Luminal (a 400 context_length_exceeded).
       // ENG-686: stays on 1017 until Open Relay serves 1214.
-      { provider: "openrelay", upstreamModel: "openrelay/deepseek-v4.1-flash", creditPrices: { input: 0.035, cached: 0.01, output: 0.33 } },
+      { provider: "openrelay", upstreamModel: "openrelay/deepseek-v4.1-flash", creditPrices: { input: 0.18, cached: 0.004, output: 0.80 } },
       // DeepInfra, second (after Open Relay, before Luminal). OpenAI-compatible; ids from
       // https://api.deepinfra.com/v1/openai/models on 2026-12-16 (ENG-686, 1214). Its list prices,
       // USD per million tokens: a 51% promo may apply, but the list price is the safe upper bound.
