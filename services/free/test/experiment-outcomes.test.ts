@@ -189,6 +189,32 @@ describe("experimentOutcomes: R1 (tokens-left line)", () => {
   });
 });
 
+describe("experimentOutcomes: internal accounts", () => {
+  it("leaves internal service accounts out of both cohorts, like the funnel counts", async () => {
+    const service = await world();
+    await admit(service, 401, BASE);
+    await funnel(service, "a1:401", BASE, "a1_assigned", 401, { variant: "treatment" });
+    await admit(service, 402, BASE);
+    await funnel(service, "r1:402", BASE, "r1_assigned", 402, { arm: "control" });
+    const flagged = await service.directory().flagInternalAccount({
+      githubId: 401,
+      name: "eng771 internal",
+      actor: { githubId: 1, login: "owner", now: BASE },
+    });
+    assert.equal(flagged.flagged, true);
+    assert.equal(
+      (await service.directory().flagInternalAccount({ githubId: 402, name: "eng771 internal 2", actor: { githubId: 1, login: "owner", now: BASE } })).flagged,
+      true,
+    );
+
+    const report = await service.directory().experimentOutcomes({ now: NOW, nudgeStartsAt: NUDGE_STARTS });
+    assert.equal(report.a1.arms.treatment.assigned, 0);
+    assert.equal(report.a1.arms.control.assigned, 0);
+    assert.equal(report.r1.arms.treatment.assigned, 0);
+    assert.equal(report.r1.arms.control.assigned, 0);
+  });
+});
+
 describe("versionAtLeast: the R1 version filter", () => {
   it("parses optional v and dotted numeric versions", () => {
     assert.deepEqual(parseVersion("v1.2.3"), { major: 1, minor: 2, patch: 3 });

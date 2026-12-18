@@ -87,7 +87,13 @@ type CohortRow = {
 
 function a1Cohort(sql: Sql): Map<number, CohortEntry> {
   const cohort = new Map<number, CohortEntry>();
-  for (const row of sql.exec<CohortRow>("SELECT account, at, props FROM funnel_events WHERE event = 'a1_assigned' AND account IS NOT NULL ORDER BY at, id").toArray()) {
+  // Internal service accounts drop out, as in GET /admin/funnel's counts, so the arm totals add up
+  // to the funnel's a1_assigned accounts.
+  for (const row of sql
+    .exec<CohortRow>(
+      "SELECT account, at, props FROM funnel_events WHERE event = 'a1_assigned' AND account IS NOT NULL AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account) ORDER BY at, id",
+    )
+    .toArray()) {
     if (cohort.has(row.account)) continue;
     const variant = parseProps(row.props)?.variant;
     if (variant !== "treatment" && variant !== "control") continue;
@@ -98,7 +104,11 @@ function a1Cohort(sql: Sql): Map<number, CohortEntry> {
 
 function r1Cohort(sql: Sql): Map<number, CohortEntry> {
   const cohort = new Map<number, CohortEntry>();
-  for (const row of sql.exec<CohortRow>("SELECT account, at, props FROM funnel_events WHERE event = 'r1_assigned' AND account IS NOT NULL ORDER BY at, id").toArray()) {
+  for (const row of sql
+    .exec<CohortRow>(
+      "SELECT account, at, props FROM funnel_events WHERE event = 'r1_assigned' AND account IS NOT NULL AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account) ORDER BY at, id",
+    )
+    .toArray()) {
     if (cohort.has(row.account)) continue;
     const arm = parseProps(row.props)?.arm;
     if (arm !== "treatment" && arm !== "control") continue;
