@@ -302,15 +302,18 @@ describe("seats: buying the same plan again", () => {
     assert.equal(call.form.get("proration_behavior"), "always_invoice");
     assert.equal((await accountObject(service, account).billing()).seats, 3);
     assert.equal((await accountOf(service, token)).plan.seats, 3);
-    // A signed-in account active on another plan gets no Checkout and no charge: `different_plan`.
+    // ENG-753: a signed-in account active on one plan buying another gets a normal Checkout URL
+    // for the additional plan (list price, its existing Stripe customer), not `different_plan`.
     const sessionsNow = stripe.sessions.size;
-    const other = await checkout(service, { plan: "max", quantity: 1, seats: true }, token);
-    assert.equal(other.status, 409);
+    const other = await checkout(service, { plan: "starter", quantity: 1, seats: true }, token);
+    assert.equal(other.status, 200, await other.clone().text());
     const otherBody = (await other.json()) as Record<string, any>;
-    assert.equal(otherBody.error.code, "different_plan");
-    assert.equal(otherBody.error.message, "You're on Plus — change plans at dl.new/billing.");
-    assert.equal(otherBody.error.plan, "plus");
-    assert.equal(stripe.sessions.size, sessionsNow, "no Checkout was made for the different plan");
+    assert.equal(otherBody.url, `https://checkout.stripe.com/c/pay/${otherBody.sessionId}`);
+    assert.equal(otherBody.trial, false);
+    assert.equal(stripe.sessions.size, sessionsNow + 1, "a Checkout was made for the additional plan");
+    const otherSession = stripe.sessions.get(otherBody.sessionId as string)!;
+    assert.equal(otherSession.coupon, null, "an additional subscription gets list price");
+    assert.equal(otherSession.form.get("customer"), session.customer, "reuses the account's Stripe customer");
   });
 
   it("says teams in the cap and Stripe-error refusals of a same-plan bump", async () => {
@@ -365,15 +368,16 @@ describe("seats: buying the same plan again", () => {
     assert.equal(claimEmails.length, 0);
   });
 
-  it("still refuses a different plan claimed onto an account that has one", async () => {
+  it("claims a different plan onto an account as its own second subscription (ENG-753)", async () => {
     const { service, stripe } = await world();
-    const { token } = await paidAccount(service, stripe, "plus", "other@example.com", 1);
+    const { account, token } = await paidAccount(service, stripe, "plus", "other@example.com", 1);
     const second = await buy(service, stripe, "max", "second@example.com", 1);
     const claimed = await service.request("POST", "/web/checkout/claim", { token, body: { sessionId: second.id }, headers: DL });
-    assert.equal(claimed.status, 409);
-    assert.equal(await errorCode(claimed), "already_subscribed");
-    assert.equal(stripe.subscriptions.get(second.subscription!)!.status, "canceled");
-    assert.equal(stripe.refunds.length, 1);
+    assert.equal(claimed.status, 200, await claimed.clone().text());
+    assert.equal(stripe.subscriptions.get(second.subscription!)!.status, "active");
+    assert.equal(stripe.refunds.length, 0, "no cancel or refund of the second subscription");
+    const subs = await accountObject(service, account).listSubscriptions();
+    assert.deepEqual(subs.filter((sub: any) => sub.state === "active").map((sub: any) => sub.tier).sort(), ["max", "plus"]);
   });
 });
 

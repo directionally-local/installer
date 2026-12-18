@@ -4722,7 +4722,8 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
     // (cancel at period end, from the Customer Portal) or ends without that.
     const ending = (s: { subscriptionId: string | null; proState: string; cancelAtPeriodEnd: boolean }) => s.subscriptionId === input.subscriptionId && (s.proState === "canceled" || s.cancelAtPeriodEnd);
     if (ending(state) && !ending(before)) await countPro(c, "cancelled", githubId);
-    await directory(c).mirrorSubscription({ githubId, state: state.proState, periodEnd: state.periodEnd, eventAt });
+    const summary = await person.subscriptionSummary();
+    await directory(c).mirrorSubscription({ githubId, state: summary.state, periodEnd: summary.periodEnd, eventAt });
     return `pro_${input.state}`;
   };
 

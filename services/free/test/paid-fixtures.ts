@@ -96,6 +96,8 @@ export class FakeStripe {
   invoices = new Map<string, FakeInvoice>();
   customers = new Map<string, Record<string, unknown>>();
   refunds: URLSearchParams[] = [];
+  /** The customer id each billing portal session was opened for (ENG-753). */
+  portalCustomers: string[] = [];
   /** Refunds as the list endpoint returns them (the POST forms stay in `refunds`). */
   refundRecords: Array<{ id: string; amount: number; created: number }> = [];
   /** Set to refuse Checkout's terms consent the way Stripe does without a terms URL in the public details. */
@@ -287,7 +289,10 @@ export class FakeStripe {
       this.refundRecords.push(record);
       return Response.json({ id: record.id, amount: record.amount });
     }
-    if (method === "POST" && path === "/v1/billing_portal/sessions") return Response.json({ id: "bps_1", url: "https://billing.stripe.com/p/session/test_1" });
+    if (method === "POST" && path === "/v1/billing_portal/sessions") {
+      this.portalCustomers.push(String(form.get("customer") ?? ""));
+      return Response.json({ id: "bps_1", url: "https://billing.stripe.com/p/session/test_1" });
+    }
     throw new Error(`fake Stripe: unexpected ${method} ${path}`);
   }
 

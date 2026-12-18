@@ -490,6 +490,7 @@ interface SubscriptionRow {
   kept_tier: string | null;
   kept_until: number | null;
   kept_seats: number | null;
+  customer_id: string | null;
   created_at: number;
   state_at: number;
 }
@@ -508,6 +509,8 @@ export interface SubscriptionState {
   keptTier: PlanId | null;
   keptUntil: number | null;
   keptSeats: number | null;
+  /** The Stripe customer this subscription belongs to (null when unknown, e.g. an old row). */
+  customerId: string | null;
   createdAt: number;
   stateAt: number;
 }
@@ -648,6 +651,7 @@ const SCHEMA = [
      kept_tier            TEXT,
      kept_until           INTEGER,
      kept_seats           INTEGER,
+     customer_id          TEXT,
      created_at           INTEGER NOT NULL DEFAULT 0,
      state_at             INTEGER NOT NULL DEFAULT 0
    )`,
@@ -723,6 +727,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       for (const [column, definition] of [["tier", "TEXT"], ["payment_failed", "INTEGER NOT NULL DEFAULT 0"], ["first_invoice_id", "TEXT"], ["first_paid_at", "INTEGER"], ["refunded_at", "INTEGER"], ["trialing", "INTEGER NOT NULL DEFAULT 0"], ["trial_end", "INTEGER"], ["seats", "INTEGER NOT NULL DEFAULT 1"], ["kept_tier", "TEXT"], ["kept_until", "INTEGER"]] as const) {
         if (!billingColumns.includes(column)) this.ctx.storage.sql.exec(`ALTER TABLE billing ADD COLUMN ${column} ${definition}`);
       }
+      const subscriptionColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('subscriptions')").toArray().map((column) => column.name);
+      if (!subscriptionColumns.includes("customer_id")) this.ctx.storage.sql.exec("ALTER TABLE subscriptions ADD COLUMN customer_id TEXT");
       // ENG-753: move a single-row billing state into subscriptions (idempotent: only while the
       // table has no rows), including ENG-751's kept plan on that subscription.
       this.#migrateSubscriptions();
@@ -1156,12 +1162,13 @@ export class AccountObject extends DurableObject<AccountEnv> {
       seats: number | null;
       kept_tier: string | null;
       kept_until: number | null;
+      customer_id: string | null;
     }>("SELECT * FROM billing WHERE k = 1").toArray()[0];
     if (!row?.subscription_id) return;
     const seats = normalizeSeats(row.seats ?? 1);
     sql.exec(
-      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, created_at, state_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, customer_id, created_at, state_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       row.subscription_id,
       row.tier,
       row.pro_state,
@@ -1174,6 +1181,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       isPaidPlan(row.kept_tier) ? row.kept_tier : null,
       typeof row.kept_until === "number" && Number.isSafeInteger(row.kept_until) ? row.kept_until : null,
       seats,
+      row.customer_id ?? null,
       row.state_at ?? 0,
     );
   }
@@ -1934,12 +1942,15 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * upgrade is recorded here too, so the week's pro-rata extra (ENG-416) is in place before the
    * webhook arrives; the webhook's own record is idempotent.
    */
-  async setTier(tier: PlanId, now: number): Promise<void> {
+  async setTier(tier: PlanId, now: number, subscriptionId?: string): Promise<void> {
     const sql = this.ctx.storage.sql;
     const rows = this.#subscriptionRows();
     if (rows.length > 0) {
       const active = rows.filter((row) => row.state === "active" || row.state === "past_due");
-      const target = active[0] ?? [...rows].sort((a, b) => b.state_at - a.state_at || b.rid - a.rid)[0];
+      const target =
+        (subscriptionId !== undefined ? rows.find((row) => row.subscription_id === subscriptionId) : undefined) ??
+        active[0] ??
+        [...rows].sort((a, b) => b.state_at - a.state_at || b.rid - a.rid)[0];
       if (target !== undefined) {
         const wasPaying = target.state === "active" || target.state === "past_due";
         const from = tierOf(wasPaying, target.tier ?? readMeta(sql, META.tier));
@@ -2032,6 +2043,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         keptTier: isPaidPlan(row.kept_tier) ? row.kept_tier : null,
         keptUntil: typeof row.kept_until === "number" && Number.isSafeInteger(row.kept_until) ? row.kept_until : null,
         keptSeats: typeof row.kept_seats === "number" && Number.isFinite(row.kept_seats) && row.kept_seats >= 1 ? Math.trunc(row.kept_seats) : null,
+        customerId: row.customer_id ?? null,
         createdAt: row.created_at,
         stateAt: row.state_at,
       };
@@ -2058,7 +2070,9 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
   }
 
   async setCustomer(customerId: string): Promise<void> {
-    this.ctx.storage.sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = excluded.customer_id", customerId);
+    // ENG-753: the account keeps its first Stripe customer; a second subscription on another
+    // customer (a signed-out Checkout) records its own on its row instead.
+    this.ctx.storage.sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = COALESCE(billing.customer_id, excluded.customer_id)", customerId);
   }
 
   /**
@@ -2101,6 +2115,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const nextTrialing = input.trial !== undefined ? (input.trial.trialing ? 1 : 0) : existing?.trialing ?? 0;
     const nextTrialEnd = input.trial !== undefined ? (input.trial.trialing ? input.trial.trialEnd : null) : existing?.trial_end ?? null;
     const createdAt = existing?.created_at ?? input.eventAt * 1000;
+    const nextCustomer = existing?.customer_id ?? input.customerId ?? null;
     let keptTier: PaidPlan | null = existing !== undefined && isPaidPlan(existing.kept_tier) ? existing.kept_tier : null;
     let keptUntil: number | null = existing !== undefined && typeof existing.kept_until === "number" && Number.isSafeInteger(existing.kept_until) ? existing.kept_until : null;
     let keptSeats: number | null = existing !== undefined && typeof existing.kept_seats === "number" && Number.isFinite(existing.kept_seats) && existing.kept_seats >= 1 ? Math.trunc(existing.kept_seats) : null;
@@ -2138,12 +2153,12 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       keptSeats = null;
     }
     sql.exec(
-      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, created_at, state_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, customer_id, created_at, state_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(subscription_id) DO UPDATE SET tier = excluded.tier, state = excluded.state, period_end = excluded.period_end,
          cancel_at_period_end = excluded.cancel_at_period_end, seats = excluded.seats, payment_failed = excluded.payment_failed,
          trialing = excluded.trialing, trial_end = excluded.trial_end, kept_tier = excluded.kept_tier,
-         kept_until = excluded.kept_until, kept_seats = excluded.kept_seats, state_at = excluded.state_at`,
+         kept_until = excluded.kept_until, kept_seats = excluded.kept_seats, customer_id = COALESCE(subscriptions.customer_id, excluded.customer_id), state_at = excluded.state_at`,
       input.subscriptionId,
       nextTier,
       input.state,
@@ -2156,11 +2171,12 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       keptTier,
       keptUntil,
       keptSeats,
+      nextCustomer,
       createdAt,
       input.eventAt,
     );
     if (input.customerId !== undefined) {
-      sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = excluded.customer_id", input.customerId);
+      sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = COALESCE(billing.customer_id, excluded.customer_id)", input.customerId);
     }
     this.#recomputeBillingMirror();
     return true;

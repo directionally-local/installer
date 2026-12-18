@@ -10,7 +10,7 @@ import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6
 import type { MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, standardPlanOf, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, standardPlanOf, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -193,6 +193,16 @@ export function planUsageView(input: {
   };
   return {
     plan,
+    /**
+     * ENG-753: every plan the account holds now (one per active/past_due subscription plus any
+     * kept plan), so /usage can list "2 × Plus" or "Plus + Ultra Fast $60" beside the summed bars.
+     */
+    plans: capacityGrants(state).map((grant) => ({
+      plan: grant.tier,
+      name: planName(grant.tier),
+      seats: grant.seats,
+      ...(grant.kept ? { kept: true, until: grant.until !== undefined ? new Date(grant.until).toISOString() : null } : {}),
+    })),
     plansEnforced: config.paidPlans,
     fallback: state.fallback,
     weekStart: new Date(meters.weekStart).toISOString(),

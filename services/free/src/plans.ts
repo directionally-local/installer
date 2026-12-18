@@ -414,13 +414,13 @@ export interface PlanCapacity {
 }
 
 /** The grants a capacity stands for: `plans` when present and non-empty, else the legacy tier + kept plan. */
-export function capacityGrants(capacity: PlanCapacity): PlanGrant[] {
+export function capacityGrants(capacity: PlanCapacity): Array<PlanGrant & { tier: Plan }> {
   if (capacity.plans !== undefined && capacity.plans.length > 0) {
     return capacity.plans
-      .filter((grant) => grant.tier !== "none")
+      .filter((grant): grant is PlanGrant & { tier: Plan } => grant.tier !== "none")
       .map((grant) => ({ ...grant, seats: normalizeSeats(grant.seats) }));
   }
-  const grants: PlanGrant[] = [];
+  const grants: Array<PlanGrant & { tier: Plan }> = [];
   const seats = normalizeSeats(capacity.seats ?? 1);
   if (capacity.tier !== "none") grants.push({ tier: capacity.tier, seats });
   if (capacity.kept !== undefined) grants.push({ tier: capacity.kept.tier, seats, kept: true, until: capacity.kept.until });
