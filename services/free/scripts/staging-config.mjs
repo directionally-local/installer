@@ -1,0 +1,94 @@
+#!/usr/bin/env node
+// ENG-405: derive the staging Worker's wrangler config from prod's, so the two can never drift.
+// One source of truth: services/free/wrangler.cloudflare.jsonc. The staging copy differs only in
+// what must differ:
+//   - name: directionallylocal-free-staging (its own Worker, Durable Objects and data)
+//   - routes: only api-staging.dl.new (no prod custom domains: admin/free.directionallylocal.com)
+//   - SITE_BASE_URL: https://staging.dl.new
+// Everything else (main, compatibility_date, vars, migrations, crons, bindings) stays identical.
+//
+//   node services/free/scripts/staging-config.mjs [--prod=PATH] [--out=PATH]
+//
+// The output defaults to services/free/.wrangler.staging.jsonc (gitignored, written next to the
+// prod config so `main: "src/index.ts"` resolves the same way).
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const STAGING_NAME = "directionallylocal-free-staging";
+export const STAGING_SITE_URL = "https://staging.dl.new";
+export const STAGING_ROUTES = [
+  { pattern: "api-staging.dl.new/v1/*", zone_name: "dl.new" },
+  { pattern: "api-staging.dl.new/anthropic/*", zone_name: "dl.new" },
+];
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_PROD_CONFIG = join(HERE, "..", "wrangler.cloudflare.jsonc");
+export const DEFAULT_OUT = join(HERE, "..", ".wrangler.staging.jsonc");
+
+/** The staging config derived from the prod config object. Does not mutate `prod`. */
+export function stagingConfig(prod) {
+  if (!prod || typeof prod !== "object") throw new Error("prod config is not an object");
+  if (!prod.name) throw new Error("prod config has no name");
+  if (!prod.vars || typeof prod.vars !== "object") throw new Error("prod config has no vars");
+  const out = structuredClone(prod);
+  out.name = STAGING_NAME;
+  out.routes = STAGING_ROUTES.map((route) => ({ ...route }));
+  out.vars = { ...out.vars, SITE_BASE_URL: STAGING_SITE_URL };
+  out.workers_dev = false;
+  return out;
+}
+
+/** Problems with a derived staging config (empty = ok). Used by the workflow's dry-run and tests. */
+export function stagingConfigErrors(config) {
+  const errors = [];
+  if (!config || typeof config !== "object") return ["staging config is not an object"];
+  if (config.name !== STAGING_NAME) errors.push(`name is ${JSON.stringify(config.name)}, expected ${JSON.stringify(STAGING_NAME)}`);
+  if (config.vars?.SITE_BASE_URL !== STAGING_SITE_URL) errors.push(`vars.SITE_BASE_URL is ${JSON.stringify(config.vars?.SITE_BASE_URL)}, expected ${JSON.stringify(STAGING_SITE_URL)}`);
+  const routes = Array.isArray(config.routes) ? config.routes : [];
+  if (JSON.stringify(routes) !== JSON.stringify(STAGING_ROUTES)) errors.push(`routes are ${JSON.stringify(routes)}, expected only ${JSON.stringify(STAGING_ROUTES)}`);
+  const custom = routes.filter((route) => route && route.custom_domain);
+  if (custom.length > 0) errors.push(`staging must not claim prod custom domains: ${custom.map((route) => route.pattern).join(", ")}`);
+  if (config.workers_dev !== false) errors.push("workers_dev must be false");
+  return errors;
+}
+
+export function parseArgs(argv) {
+  const args = { prod: DEFAULT_PROD_CONFIG, out: DEFAULT_OUT, help: false };
+  for (const arg of argv) {
+    if (arg === "--help" || arg === "-h") args.help = true;
+    else if (arg.startsWith("--prod=")) args.prod = arg.slice("--prod=".length);
+    else if (arg.startsWith("--out=")) args.out = arg.slice("--out=".length);
+    else throw new Error(`unknown argument: ${arg}`);
+  }
+  return args;
+}
+
+function main() {
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(`staging-config: ${error.message}`);
+    process.exit(2);
+  }
+  if (args.help) {
+    console.log("Usage: node services/free/scripts/staging-config.mjs [--prod=PATH] [--out=PATH]");
+    return;
+  }
+  const prod = JSON.parse(readFileSync(args.prod, "utf8"));
+  const config = stagingConfig(prod);
+  const errors = stagingConfigErrors(config);
+  if (errors.length > 0) {
+    console.error(`staging-config: refusing to write an invalid staging config: ${errors.join("; ")}`);
+    process.exit(1);
+  }
+  writeFileSync(args.out, `${JSON.stringify(config, null, 2)}\n`);
+  console.log(`staging config written: ${args.out} (${config.name}, ${config.routes.map((route) => route.pattern).join(", ")})`);
+}
+
+const invokedPath = process.argv[1] ? new URL(`file://${process.argv[1].startsWith("/") ? "" : `${process.cwd()}/`}${process.argv[1]}`).href : "";
+if (process.argv[1] && import.meta.url === invokedPath) {
+  main();
+}
