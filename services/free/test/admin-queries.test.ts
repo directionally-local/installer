@@ -90,13 +90,13 @@ describe("GET /admin/queries", () => {
     return { service, cookie };
   }
 
-  it("is admins only and lists the three queries", async () => {
+  it("is admins only and lists the queries", async () => {
     const { service, cookie } = await scenario();
     assert.equal((await service.request("GET", "/admin/queries")).status, 401);
     const response = await service.request("GET", "/admin/queries", { headers: { cookie } });
     assert.equal(response.status, 200);
     const body = (await response.json()) as { queries: Array<{ name: string; description: string }>; fetchedAt: string };
-    assert.deepEqual(body.queries.map((query) => query.name), ["active-grants", "free-over-cap-no-grant", "top-burners", "speed-exposure"]);
+    assert.deepEqual(body.queries.map((query) => query.name), ["active-grants", "free-over-cap-no-grant", "top-burners", "speed-exposure", "account-email-hashes"]);
     assert.equal(body.fetchedAt, new Date(body.fetchedAt).toISOString());
     assert.equal((await service.request("GET", "/admin/queries/nope", { headers: { cookie } })).status, 404);
     assert.equal((await service.request("POST", "/admin/queries", { headers: { cookie } })).status, 405);

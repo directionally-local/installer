@@ -3,7 +3,8 @@
  * questions no single-account lookup could answer ("who holds an active grant", "Free accounts
  * over their cap", "top burners with plan and grant") and resorted to users.csv or guesses.
  * GET /admin/queries lists these; GET /admin/queries/<name> answers one, with its source and
- * fetched-at time. Every row is counts and logins only: no emails.
+ * fetched-at time. The queries return counts and logins only; account-email-hashes returns
+ * email hashes only (never plaintext).
  *
  * The data comes from one pass over the directory's people and each account's own plan meter
  * (AccountObject.querySnapshot): the number is the one the service meters with, never a
@@ -11,7 +12,7 @@
  * plan mix's counted factor, the unit dl.new shows users.
  */
 
-export const ADMIN_QUERY_NAMES = ["active-grants", "free-over-cap-no-grant", "top-burners", "speed-exposure"] as const;
+export const ADMIN_QUERY_NAMES = ["active-grants", "free-over-cap-no-grant", "top-burners", "speed-exposure", "account-email-hashes"] as const;
 export type AdminQueryName = (typeof ADMIN_QUERY_NAMES)[number];
 
 export const ADMIN_QUERY_DESCRIPTIONS: Readonly<Record<AdminQueryName, string>> = {
@@ -19,6 +20,7 @@ export const ADMIN_QUERY_DESCRIPTIONS: Readonly<Record<AdminQueryName, string>> 
   "free-over-cap-no-grant": "Non-admin Free accounts at or over this week's counted cap with no active grant: account, real tokens this week, requests.",
   "top-burners": "Top non-admin accounts by this week's real tokens, with plan and active grants. ?limit=1..100 (default 20).",
   "speed-exposure": "Per-account DeepSeek provider mix and latency by UTC day: upstream, requests, real tokens, failovers, upstream errors, p50 TTFT and median tok/s, plus per-day upstream totals and provider attempts. ?days=1..30 (default 14).",
+  "account-email-hashes": "SHA-256 hex digests of every email tied to a dl.new account (any status), for the outbound exclusion list. Hashes only, never plaintext.",
 };
 
 /** One account's snapshot for the queries (AccountObject.querySnapshot). */
