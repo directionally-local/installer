@@ -419,10 +419,15 @@ describe("the account step: GitHub", () => {
     assert.equal(claimed.account.plan.id, "plus");
     assert.equal(claimed.account.legacy, null);
     assert.equal(await service.account(4242).paidPlan(service.clock.now), "plus");
-    // A second payment onto the same account is refused (the owner refunds it).
+    // ENG-753: a second payment onto the same account becomes its own subscription.
     const extra = await buy(service, stripe, "starter");
     const twice = await service.request("POST", "/web/checkout/claim", { token: body.token, body: { sessionId: extra.id } });
-    assert.equal(await errorCode(twice), "already_subscribed");
+    assert.equal(twice.status, 200, await twice.clone().text());
+    assert.equal(stripe.subscriptions.get(extra.subscription!)!.status, "active");
+    assert.deepEqual(
+      (await service.account(4242).listSubscriptions()).filter((sub: any) => sub.state === "active").map((sub: any) => sub.tier).sort(),
+      ["plus", "starter"],
+    );
   });
 
   it("refuses sign-in for an unknown GitHub account with no payment", async () => {
