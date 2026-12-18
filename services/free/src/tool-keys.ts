@@ -21,7 +21,7 @@
  * client, `tool:<name>`, so usage and refusals show which tools people use. An unknown client's
  * tool is `tool:other/<token>` where <token> is a short normalized product token (lowercased
  * letters, digits, ".", "_", "-", at most 24 characters), never the header as sent. A
- * library-shaped request (openai-sdk, node, …) that carries an X-Title gets
+ * library-shaped request (openai-sdk, ai-sdk, node, …) that carries an X-Title gets
  * `tool:<library>/<title-token>` so the admin tool report can show which app is behind the
  * library's User-Agent. Names only: a short normalized product token, never the header as sent.
  */
@@ -56,6 +56,7 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
   ["pi", /\bpi\b/i],
   ["deepseek-harness", /deepseek[-_ ]?harness/i],
   ["minimax-code", /minimax/i],
+  ["ai-sdk", /\bai-sdk\b/i],
   ["litellm", /litellm/i],
   ["langchain", /langchain/i],
   ["openai-sdk", /^openai\//i],
@@ -66,7 +67,7 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
 ];
 
 /** Library-shaped tools: a User-Agent that names a library, where an X-Title can name the app behind it. */
-const LIBRARY_TOOLS = new Set(["litellm", "langchain", "openai-sdk", "anthropic-sdk", "curl", "python", "node"]);
+const LIBRARY_TOOLS = new Set(["ai-sdk", "litellm", "langchain", "openai-sdk", "anthropic-sdk", "curl", "python", "node"]);
 
 /**
  * dl's own agents, which say who they are with dl's `x-dl-harness` header (dl pi and dl codex set
@@ -143,7 +144,7 @@ export function toolLabel(headers: Headers): string {
   }
   if (LIBRARY_TOOLS.has(name)) {
     const title = titleToken(headers);
-    if (title !== undefined) return `${name}/${title}`;
+    if (title !== undefined && title !== name) return `${name}/${title}`;
   }
   return name;
 }

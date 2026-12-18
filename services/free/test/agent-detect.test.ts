@@ -16,8 +16,10 @@ describe("requestAgent", () => {
     assert.equal(agent({ "user-agent": "Autopilot/3.37.4" }), "autopilot");
   });
 
-  it("keeps a bare undici client in other", () => {
-    assert.equal(agent({ "user-agent": "undici" }), "other");
+  it("names a bare undici client as node, an unknown client as other, and ai-sdk as ai-sdk", () => {
+    assert.equal(agent({ "user-agent": "undici" }), "node");
+    assert.equal(agent({ "user-agent": "Go-http-client/1.1" }), "other");
+    assert.equal(agent({ "user-agent": "ai-sdk/4.0" }), "ai-sdk");
   });
 
   it("names ZCode from the x-title header", () => {
@@ -38,9 +40,10 @@ describe("foldCohorts", () => {
       { week: "2026-11-02", agent: "autopilot", signups: 2, eligible: 2, retained: 1 },
       { week: "2026-11-02", agent: "other", signups: 1, eligible: 1, retained: 0 },
       { week: "2026-11-02", agent: "node", signups: 1, eligible: 1, retained: 0 },
+      { week: "2026-11-02", agent: "ai-sdk", signups: 1, eligible: 1, retained: 0 },
     ]);
     assert.deepEqual(rows.map((row) => row.agent), ["zcode", "autopilot", "other"]);
-    assert.deepEqual(rows.find((row) => row.agent === "other"), { week: "2026-11-02", agent: "other", signups: 2, eligible: 2, retained: 0 });
+    assert.deepEqual(rows.find((row) => row.agent === "other"), { week: "2026-11-02", agent: "other", signups: 3, eligible: 3, retained: 0 });
   });
 
   it("folds only beyond the top five, per week", () => {

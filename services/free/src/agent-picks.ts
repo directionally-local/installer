@@ -50,14 +50,16 @@ export function parseAgentPick(body: unknown): { ok: true; value: AgentPick } | 
 // ─── Which agent sent a request ─────────────────────────────────────────────
 
 /** tool-keys.ts names that are libraries or nothing, not a coding agent. */
-const NOT_AN_AGENT = new Set(["litellm", "langchain", "openai-sdk", "anthropic-sdk", "curl", "python", "node", "other"]);
+const NOT_AN_AGENT = new Set(["ai-sdk", "litellm", "langchain", "openai-sdk", "anthropic-sdk", "curl", "python", "node", "other"]);
 
 /**
  * The coding agent a chat request counts under: a harness key's agent (claude-code, opencode,
  * pi); else dl's `x-dl-harness` hint; else Autopilot for a sign-in's access token or a server key
  * (dl's server mode runs Autopilot); else, for an API key, the agent its User-Agent and
  * OpenRouter-style headers name (autopilot, t3, zcode, claude-code, opencode, crush, cursor, qwen,
- * kimi, copilot, gemini…), "other" for a library or an unknown client (never `other/<token>`).
+ * kimi, copilot, gemini…). A library-shaped tool key returns the library's own name (node,
+ * openai-sdk, python, ai-sdk…), so first_request rows and agent_daily carry the library identity
+ * for the feed's three-class split; an unknown client stays "other" (never `other/<token>`).
  */
 export function requestAgent(input: { harness?: string | undefined; tool: boolean; headers: Headers }): string {
   if (input.harness) return input.harness;
@@ -67,7 +69,7 @@ export function requestAgent(input: { harness?: string | undefined; tool: boolea
   const name = toolName(input.headers);
   // A `claude/x.y` User-Agent is the Claude Code family, not a separate agent.
   if (name === "claude") return "claude-code";
-  return NOT_AN_AGENT.has(name) ? "other" : name;
+  return name;
 }
 
 // ─── Storage (the Directory's SQL) ──────────────────────────────────────────

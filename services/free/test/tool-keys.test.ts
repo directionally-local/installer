@@ -247,6 +247,9 @@ describe("tool-keys.ts", () => {
     assert.equal(name({ "x-title": "Kilo Code" }), "kilo");
     assert.equal(name({ "http-referer": "https://cline.bot" }), "cline");
     assert.equal(name({ "user-agent": "OpenAI/JS 5.0" }), "openai-sdk");
+    assert.equal(name({ "user-agent": "openai/Python 2.0" }), "openai-sdk");
+    assert.equal(name({ "x-title": "ai-sdk", "user-agent": "OpenAI/JS 5.0" }), "ai-sdk");
+    assert.equal(name({ "user-agent": "ai-sdk/4.0" }), "ai-sdk");
     assert.equal(name({ "user-agent": "Anthropic/JS 0.60" }), "anthropic-sdk");
     assert.equal(name({ "user-agent": "QwenCode/0.30.6 (linux; x64)" }), "qwen");
     assert.equal(name({ "x-title": "Qwen Code", "user-agent": "undici" }), "qwen");
@@ -285,6 +288,8 @@ describe("tool-keys.ts", () => {
     assert.equal(client({ "x-title": "Cline", "user-agent": "OpenAI/JS 5.0" }), "tool:cline");
     assert.equal(client({ "user-agent": "undici" }), "tool:node");
     assert.equal(client({ "x-title": "Some App", "user-agent": "node" }), "tool:node/some-app");
+    assert.equal(client({ "x-title": "ai-sdk", "user-agent": "OpenAI/JS 5.0" }), "tool:ai-sdk");
+    assert.equal(client({ "user-agent": "ai-sdk/4.0" }), "tool:ai-sdk");
   });
 
   it("trusts dl's x-dl-harness over the User-Agent when it names a known dl agent", () => {
