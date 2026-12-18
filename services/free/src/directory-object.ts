@@ -2798,6 +2798,20 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-769: every email tied to a dl.new account, any status (free, paid, cancelled, blocked).
+   * Plaintext stays in the DO and the admin query hashes it.
+   */
+  async accountEmailAddresses(): Promise<string[]> {
+    const sql = this.ctx.storage.sql;
+    const rows = sql
+      .exec<{ address: string | null }>(
+        "SELECT email AS address FROM people UNION SELECT email_norm FROM people UNION SELECT subject FROM identities WHERE kind = 'email' UNION SELECT label FROM identities WHERE kind = 'email' UNION SELECT label FROM identities WHERE kind = 'google' UNION SELECT email_norm FROM free_plans UNION SELECT email_norm FROM trials UNION SELECT email FROM paid_checkouts",
+      )
+      .toArray();
+    return rows.map((row) => row.address).filter((value): value is string => typeof value === "string" && value.trim() !== "");
+  }
+
+  /**
    * Stores the contact email from the sign-in step and the updates choice. Only for a person
    * already admitted; false when there is none. The address is trimmed and kept as given.
    */

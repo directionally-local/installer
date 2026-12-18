@@ -2,6 +2,7 @@ import type { DurableObjectNamespace } from "cloudflare:workers";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
 import { adminCampaigns } from "./campaign-readout.js";
+import { adminAccountEmailHashes } from "./account-email-hashes.js";
 import { EXPORT_PATH, exportDurableObjects } from "./export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
@@ -10041,6 +10042,7 @@ async function adminQueries(c: Ctx, name: string | undefined, method: string, no
   } else if (rawLimit !== null && rawLimit !== "") {
     return apiError(400, "invalid_request", "limit is only for top-burners.");
   }
+  if (name === "account-email-hashes") return adminAccountEmailHashes(c, now);
   const people = await directory(c).listPeople();
   const snapshots: QueryAccount[] = await mapLimited(people, ADMIN_PEOPLE_CONCURRENCY, async (person) => ({
     githubId: person.github_id,
