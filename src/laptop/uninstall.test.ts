@@ -689,6 +689,67 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(readFileSync(extension, "utf8"), foreign);
   });
 
+  it("plans and removes dl's Codex and Cursor hooks, leaving foreign entries alone", async () => {
+    const codexFile = join(home, ".codex", "hooks.json");
+    const cursorFile = join(home, ".cursor", "hooks.json");
+    const env = { HOME: home };
+    const codexUser = { hooks: [{ type: "command", command: "my-codex-hook", timeout: 5 }] };
+    write(codexFile, `${JSON.stringify({ hooks: { PostModelRequest: [codexUser, { hooks: [{ type: "command", command: "dl codex hook notify", timeout: 10 }] }] } }, null, 2)}\n`);
+    write(cursorFile, `${JSON.stringify({ version: 1, hooks: { stop: [{ command: "my-cursor-hook", timeout: 5 }, { command: "dl cursor hook notify", timeout: 10 }], sessionEnd: [{ command: "dl cursor hook notify", timeout: 10 }] } }, null, 2)}\n`);
+    assert.equal(laptopUninstallPlan({ env, home }).codexHookSetup, true);
+    assert.equal(laptopUninstallPlan({ env, home }).cursorHookSetup, true);
+    const io = capture();
+    assert.equal(await laptopUninstall(options({ io: io.io, yes: true, env, fetch: fakeFetch().fetch })), 0, io.err());
+    assert.ok(existsSync(codexFile), "the Codex hooks file stays for the user's hook");
+    assert.ok(existsSync(cursorFile), "the Cursor hooks file stays for the user's hook");
+    const codexAfter = readFileSync(codexFile, "utf8");
+    assert.match(codexAfter, /my-codex-hook/);
+    assert.doesNotMatch(codexAfter, /dl codex hook notify/);
+    const cursorAfter = readFileSync(cursorFile, "utf8");
+    assert.match(cursorAfter, /my-cursor-hook/);
+    assert.doesNotMatch(cursorAfter, /dl cursor hook notify/);
+
+    write(codexFile, `${JSON.stringify({ hooks: { PostModelRequest: [codexUser] } }, null, 2)}\n`);
+    write(cursorFile, `${JSON.stringify({ version: 1, hooks: { stop: [{ command: "my-cursor-hook", timeout: 5 }] } }, null, 2)}\n`);
+    const codexBefore = readFileSync(codexFile, "utf8");
+    const cursorBefore = readFileSync(cursorFile, "utf8");
+    assert.equal(laptopUninstallPlan({ env, home }).codexHookSetup, false);
+    assert.equal(laptopUninstallPlan({ env, home }).cursorHookSetup, false);
+    const second = capture();
+    assert.equal(await laptopUninstall(options({ io: second.io, yes: true, env, fetch: fakeFetch().fetch })), 0, second.err());
+    assert.equal(readFileSync(codexFile, "utf8"), codexBefore);
+    assert.equal(readFileSync(cursorFile, "utf8"), cursorBefore);
+    assert.doesNotMatch(second.out(), /Codex hook|Cursor hooks/);
+  });
+
+  it("plans and removes dl's Grok and Cline hook files, leaving foreign ones alone", async () => {
+    const grokFile = join(home, ".grok", "hooks", "dl-limit-note.json");
+    const clineFile = join(home, ".cline", "hooks", "TaskError.sh");
+    const env = { HOME: home };
+    write(grokFile, JSON.stringify({ hooks: { StopFailure: [{ matcher: "rate_limit", hooks: [{ type: "command", command: "dl grok hook notify", timeout: 10 }] }] } }, null, 2) + "\n");
+    write(clineFile, "#!/bin/sh\n# Written by dl (dl cline hook install). Remove with: dl cline hook remove\nexec dl cline hook notify\n");
+    assert.equal(laptopUninstallPlan({ env, home }).grokHookSetup, true);
+    assert.equal(laptopUninstallPlan({ env, home }).clineHookSetup, true);
+    const io = capture();
+    assert.equal(await laptopUninstall(options({ io: io.io, yes: true, env, fetch: fakeFetch().fetch })), 0, io.err());
+    assert.equal(existsSync(grokFile), false, "dl's Grok hook file is removed");
+    assert.equal(existsSync(clineFile), false, "dl's Cline hook file is removed");
+    assert.match(io.out(), /dl's Grok hook/);
+    assert.match(io.out(), /dl's Cline hook/);
+
+    const foreignGrok = JSON.stringify({ hooks: { StopFailure: [{ matcher: "rate_limit", hooks: [{ type: "command", command: "someone-else", timeout: 10 }] }] } }, null, 2) + "\n";
+    const foreignCline = "#!/bin/sh\necho mine\n";
+    write(grokFile, foreignGrok);
+    write(clineFile, foreignCline);
+    assert.equal(laptopUninstallPlan({ env, home }).grokHookSetup, false);
+    assert.equal(laptopUninstallPlan({ env, home }).clineHookSetup, false);
+    const second = capture();
+    assert.equal(await laptopUninstall(options({ io: second.io, yes: true, env, fetch: fakeFetch().fetch })), 0, second.err());
+    assert.equal(readFileSync(grokFile, "utf8"), foreignGrok);
+    assert.equal(readFileSync(clineFile, "utf8"), foreignCline);
+    assert.doesNotMatch(second.out(), /Grok hook|Cline hook/);
+  });
+
   it("localAgentUninstallOptions carries both the home and the supplied env", () => {
     const env = { HOME: home, XDG_CONFIG_HOME: join(home, "xdg") };
     const opts = localAgentUninstallOptions(home, env);

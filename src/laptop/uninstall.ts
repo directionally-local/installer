@@ -26,6 +26,7 @@ import { palette, PlainUi } from "../ui.js";
 import { removeHookQuietly } from "./claude-code-hook.js";
 import { opencodePluginIsOurs, opencodePluginPath, removeOpencodePluginQuietly } from "./opencode-hook.js";
 import { piExtensionIsOurs, piExtensionPath, removePiExtensionQuietly } from "./pi-hook.js";
+import { clineHookIsOurs, clineHookPath, codexHookSetup, codexHooksPath, cursorHookSetup, cursorHooksPath, grokHookIsOurs, grokHookPath, removeClineHookQuietly, removeCodexHookQuietly, removeCursorHookQuietly, removeGrokHookQuietly } from "./limit-hooks.js";
 import { removeSavedRemotes, type RemoteServer } from "./config.js";
 import { autopilotConfigFile, FREE_TIER_DEFAULT_URL, FREE_TIER_PROVIDER } from "./free-tier.js";
 import { GROK_TABLES_BACKUP_SUFFIX, grokConfigPath, removeGrokSetupQuietly, withoutDlModels } from "./grok.js";
@@ -95,6 +96,22 @@ export interface LaptopUninstallPlan {
   piExtension: string;
   /** The extension file is there. */
   piSetup: boolean;
+  /** Codex CLI's hooks file dl adds its limit note hook to (limit-hooks.ts). */
+  codexHooks: string;
+  /** dl's Codex hook is in the file. */
+  codexHookSetup: boolean;
+  /** Grok Build's hook file dl wrote (limit-hooks.ts). */
+  grokHook: string;
+  /** dl's Grok hook file is there. */
+  grokHookSetup: boolean;
+  /** Cursor's hooks file dl adds its limit note hooks to (limit-hooks.ts). */
+  cursorHooks: string;
+  /** dl's Cursor hooks are in the file. */
+  cursorHookSetup: boolean;
+  /** Cline's hook script dl wrote (limit-hooks.ts). */
+  clineHook: string;
+  /** dl's Cline hook script is there. */
+  clineHookSetup: boolean;
   remotesFile: string;
   /** Names of remotes dl setup paired. */
   setupRemotes: string[];
@@ -285,6 +302,10 @@ export function laptopUninstallPlan(options: Pick<LaptopUninstallOptions, "env" 
   const grokConfig = grokConfigPath(resolvedEnv);
   const opencodePlugin = opencodePluginPath(resolvedEnv, home);
   const piExtension = piExtensionPath(resolvedEnv, home);
+  const codexHooks = codexHooksPath(resolvedEnv, home);
+  const grokHook = grokHookPath(resolvedEnv, home);
+  const cursorHooks = cursorHooksPath(resolvedEnv, home);
+  const clineHook = clineHookPath(resolvedEnv, home);
   // remotesPath() falls back to homedir(), which ignores an injected home; resolve it here too
   // so a caller that only answers HOME (tests) never reads or edits the real user's file.
   const remotesFile = resolvedEnv.AUTOPILOT_REMOTES_FILE?.trim()
@@ -309,6 +330,14 @@ export function laptopUninstallPlan(options: Pick<LaptopUninstallOptions, "env" 
     opencodeSetup: opencodePluginIsOurs(opencodePlugin),
     piExtension,
     piSetup: piExtensionIsOurs(piExtension),
+    codexHooks,
+    codexHookSetup: codexHookSetup(codexHooks),
+    grokHook,
+    grokHookSetup: grokHookIsOurs(grokHook),
+    cursorHooks,
+    cursorHookSetup: cursorHookSetup(cursorHooks),
+    clineHook,
+    clineHookSetup: clineHookIsOurs(clineHook),
     remotesFile,
     setupRemotes: setupRemoteNames(remotesFile),
     dlStateDir,
@@ -406,6 +435,10 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
     ...(plan.grokSetup ? [`dl's Grok Build model tables  ${c.dim(show(plan.grokConfig))}`] : []),
     ...(plan.opencodeSetup ? [`dl's OpenCode plugin  ${c.dim(show(plan.opencodePlugin))}`] : []),
     ...(plan.piSetup ? [`dl's Pi extension  ${c.dim(show(plan.piExtension))}`] : []),
+    ...(plan.codexHookSetup ? [`dl's Codex hook  ${c.dim(show(plan.codexHooks))}`] : []),
+    ...(plan.grokHookSetup ? [`dl's Grok hook  ${c.dim(show(plan.grokHook))}`] : []),
+    ...(plan.cursorHookSetup ? [`dl's Cursor hooks  ${c.dim(show(plan.cursorHooks))}`] : []),
+    ...(plan.clineHookSetup ? [`dl's Cline hook  ${c.dim(show(plan.clineHook))}`] : []),
     ...plan.setupRemotes.map((name) => `the "${name}" place in ${show(plan.remotesFile)}  ${c.dim("dl setup")}`),
     ...(exists(plan.dlStateDir) ? [`${show(plan.dlStateDir)}  ${c.dim("dl's agent, model and proxy state")}`] : []),
     ...(options.purge ? plan.autopilotDirs.map((dir) => `${show(dir)}  ${c.dim("Autopilot's settings, sign-ins and history")}`) : []),
@@ -535,6 +568,40 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
       if (await removePiExtensionQuietly(plan.piExtension)) done.push(`removed dl's Pi extension (${show(plan.piExtension)})`);
     } catch (error) {
       problems.push(`couldn't remove ${show(plan.piExtension)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
+    }
+  }
+
+  if (plan.codexHookSetup) {
+    try {
+      const removed = await removeCodexHookQuietly(plan.codexHooks);
+      if (removed) done.push(`removed dl's Codex hook (${show(plan.codexHooks)})`);
+    } catch (error) {
+      problems.push(`couldn't remove ${show(plan.codexHooks)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
+    }
+  }
+
+  if (plan.grokHookSetup) {
+    try {
+      if (await removeGrokHookQuietly(plan.grokHook)) done.push(`removed dl's Grok hook (${show(plan.grokHook)})`);
+    } catch (error) {
+      problems.push(`couldn't remove ${show(plan.grokHook)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
+    }
+  }
+
+  if (plan.cursorHookSetup) {
+    try {
+      const removed = await removeCursorHookQuietly(plan.cursorHooks);
+      if (removed) done.push(`removed dl's Cursor hooks (${show(plan.cursorHooks)})`);
+    } catch (error) {
+      problems.push(`couldn't remove ${show(plan.cursorHooks)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
+    }
+  }
+
+  if (plan.clineHookSetup) {
+    try {
+      if (await removeClineHookQuietly(plan.clineHook)) done.push(`removed dl's Cline hook (${show(plan.clineHook)})`);
+    } catch (error) {
+      problems.push(`couldn't remove ${show(plan.clineHook)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
     }
   }
 
