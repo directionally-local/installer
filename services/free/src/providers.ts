@@ -180,8 +180,16 @@ export interface ProviderSettings {
   models: readonly string[];
 }
 
+
+
 /** The settings registry providers keep in the config, by their setting names. */
 export type RegistrySettingsConfig = {
+  /**
+   * ENG-781: when true, Standard DeepSeek's first choice is the best measured ready first-choice
+   * upstream (reliability then speed, with hysteresis) for every caller, instead of the
+   * `firstChoicePercent` splits. Off (the default): routing is unchanged.
+   */
+  performanceRouting: boolean;
   /** GLM 5.3 Flash's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
   "modelPersonWeeklyUsd.glm-5.3-flash": number | undefined;
   /** Kimi K3.1 Pro's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
@@ -279,6 +287,8 @@ export type RegistrySettingsConfig = {
  * are on by default (unlike Open Relay's, which are off until listed).
  */
 export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
+  // ENG-781: performance routing off: today's firstChoicePercent routing applies.
+  performanceRouting: false,
   "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
   "modelPersonWeeklyUsd.kimi-k3.1-pro": 0.25,
   "providerStatus.openrelay": "paused",

@@ -109,6 +109,7 @@ describe("runtime settings (units)", () => {
       referralBonusTokens: 10_000_000,
       referralBonusCap: 50_000_000,
       primaryUpstream: "openai",
+      performanceRouting: false,
       openaiCreditUsd: 5000,
       openaiWeeklyCreditUsd: 2000,
       openaiFirstByteTimeoutSeconds: 30,
