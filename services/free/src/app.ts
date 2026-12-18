@@ -8464,6 +8464,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return adminCampaigns(c, rest === "campaigns" ? undefined : rest.slice("campaigns/".length));
   }
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
+  if (method === "GET" && rest === "experiments/outcomes") return adminExperimentOutcomes(c);
   if (method === "GET" && rest === "try-keys") return adminTryKeys(c);
   if (method === "GET" && rest === "referrals") {
     // ENG-477: referrals per UTC week in ?from=&to= (ISO dates, default the last 28 days), and the
@@ -9867,6 +9868,16 @@ async function adminConfigView(c: Ctx, extra: Record<string, unknown> = {}): Pro
     },
     log: await directory(c).configLog(),
     ...extra,
+  });
+}
+
+/** ENG-771: GET /admin/experiments/outcomes — per-arm outcome counts for A1 (nudge) and R1 (tokens-left line). Assigned-account cohorts; counts only, no logins. */
+async function adminExperimentOutcomes(c: Ctx): Promise<Response> {
+  const now = c.now();
+  const { config } = await runtime(c);
+  return json({
+    fetchedAt: new Date(now).toISOString(),
+    ...(await directory(c).experimentOutcomes({ now, nudgeStartsAt: config.nudgeExperimentStartsAt ?? 0 })),
   });
 }
 
