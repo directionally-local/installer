@@ -18,6 +18,7 @@ import { claudeCodeCommand, offerHookOnFirstRun } from "./laptop/claude-code-hoo
 import { claudeCommand } from "./laptop/claude.js";
 import { freeTierModels, opencodeCommand } from "./laptop/opencode.js";
 import { opencodeHookCommand } from "./laptop/opencode-hook.js";
+import { piHookCommand } from "./laptop/pi-hook.js";
 import { piCommand } from "./laptop/pi.js";
 import { codexCommand } from "./laptop/codex.js";
 import { grokCommand } from "./laptop/grok.js";
@@ -148,6 +149,9 @@ On your laptop:
                           the same conversation on dl (writes a plugin to ~/.config/opencode/plugins
                           after asking; OpenCode 2 only)
   dl opencode hook remove       take that plugin out again
+  dl pi hook install            when Pi's own provider hits its usage or rate limit, continue in dl
+                          (writes an extension to ~/.pi/agent/extensions after asking)
+  dl pi hook remove             take that extension out again
   dl setup                set up or repair where background tasks run (safe to re-run)
   dl new                  the same as bare dl
   dl status               where your agents run, their provider, model and versions, and what they're doing
@@ -523,6 +527,17 @@ export async function main(
   }
   // `dl opencode ARGS`: the same for OpenCode.
   if (argv[0] === "opencode") return (await used("opencode"), await (options.opencode ?? ((args, commandIO) => opencodeCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
+  // `dl pi hook install|remove`: the Pi extension that continues in dl when the user's own
+  // provider hits its limit (pi-hook.ts).
+  if (argv[0] === "pi" && argv[1] === "hook") {
+    const terminal = options.terminal ?? (process.stdout.isTTY === true);
+    const prompter = options.prompter ?? new TtyPrompter();
+    const color = terminal && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+    return await piHookCommand(argv.slice(2), {
+      io: { out: io.out, err: io.err, color },
+      ...(terminal ? { confirm: async (question: string) => !/^n/i.test((await prompter.text(question)).trim()) } : {}),
+    });
+  }
   // `dl pi ARGS`: the same for Pi.
   if (argv[0] === "pi") return (await used("pi"), await (options.pi ?? ((args, commandIO) => piCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
   // `dl codex ARGS`: the same for Codex CLI.
