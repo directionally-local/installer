@@ -217,9 +217,10 @@ describe("ENG-704: per-person email frequency cap", () => {
       body: { subject: "a quick check-in", text: "hey,\n\nhow is dl going? reply to sina@directionallylocal.com or see https://dl.new/Docs.\n\nsina", audience: "all", dryRun: true, githubIds: [1020, 1021] },
     });
     assert.equal(response.status, 200);
-    const body = (await response.json()) as { count: number; cappedThisWeek: number };
+    const body = (await response.json()) as { count: number; cappedThisWeek: number; calendarUrl: string };
     assert.equal(body.count, 2);
     assert.equal(body.cappedThisWeek, 1);
+    assert.equal(body.calendarUrl, "https://spacesheep.dev/@sina/email-calendar");
   });
 
   it("refused claims do not consume the day's email budget", async () => {

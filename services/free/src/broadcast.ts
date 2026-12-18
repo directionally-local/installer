@@ -42,6 +42,9 @@ export interface BroadcastRequest {
   waiveCap: boolean;
 }
 
+/** The email calendar shown before a broadcast send (Sina's schedule of user emails). */
+export const EMAIL_CALENDAR_URL = "https://spacesheep.dev/@sina/email-calendar";
+
 export const MAX_BROADCAST_SUBJECT = 200;
 export const MAX_BROADCAST_TEXT = 10_000;
 export const MAX_BROADCAST_HTML = 50_000;

@@ -6,7 +6,7 @@ import { isoDay } from "./week.js";
 import type { EarlyAccessLead, PendingAccessRequest } from "./directory-object.js";
 import { providerInquiriesCard, type ProviderInquiry } from "./provider-inquiry.js";
 import { noGithubCard, noGithubCsvRows, type NoGithubReport } from "./no-github.js";
-import { hasCapitals, type BroadcastAudience } from "./broadcast.js";
+import { EMAIL_CALENDAR_URL, hasCapitals, type BroadcastAudience } from "./broadcast.js";
 import { GRANT_LABELS, grantUsdText, MAX_GRANT_LOGINS, MAX_GRANT_USD, type GrantResult } from "./grant.js";
 import { GPU_VENDOR_NAMES, type HealthData } from "./health-data.js";
 import { EVENT_CODE_MAX_DAYS, EVENT_CODE_MAX_USES, type EventCodeRow, type EventCodeStatus } from "./event-codes.js";
@@ -843,7 +843,7 @@ function emailCard(state: ToolsState): string {
       ? `<div class="panel" role="status"><p><span class="big2">${count(preview.count)}</span> ${preview.count === 1 ? "person gets" : "people get"} it now.${sample}</p>${waiting(preview.waitingForTomorrow) ? `<p class="hint">${escapeHtml(waiting(preview.waitingForTomorrow).trim())}</p>` : ""}</div>`
       : "",
     preview && email.confirming
-      ? `<div class="panel confirm" role="alert"><p><strong>Send this to ${plural(preview.count, "person", "people")} now?</strong>${sample}</p>${waiting(preview.waitingForTomorrow) ? `<p class="hint">${escapeHtml(waiting(preview.waitingForTomorrow).trim())}</p>` : ""}${state.emailsOn ? "" : `<p class="msg err">Emails to users are off (the userEmails setting), so this will be refused.</p>`}<div class="row actions"><button class="btn primary" type="submit" name="action" value="send">Yes, send to ${plural(preview.count, "person", "people")}</button><button class="btn" type="submit" name="action" value="cancel">Cancel</button></div></div>`
+      ? `<div class="panel confirm" role="alert"><p><strong>Send this to ${plural(preview.count, "person", "people")} now?</strong>${sample}</p>${waiting(preview.waitingForTomorrow) ? `<p class="hint">${escapeHtml(waiting(preview.waitingForTomorrow).trim())}</p>` : ""}${state.emailsOn ? "" : `<p class="msg err">Emails to users are off (the userEmails setting), so this will be refused.</p>`}<p class="hint">Before you send, check the email calendar: <a href="${EMAIL_CALENDAR_URL}" rel="noopener noreferrer nofollow" target="_blank">${escapeHtml(EMAIL_CALENDAR_URL)}</a></p><div class="row actions"><button class="btn primary" type="submit" name="action" value="send">Yes, send to ${plural(preview.count, "person", "people")}</button><button class="btn" type="submit" name="action" value="cancel">Cancel</button></div></div>`
       : "",
     sent
       ? `<div class="panel" role="status"><dl class="nums"><div><dt>Sent</dt><dd>${count(sent.sent)}</dd></div><div><dt>Waiting for tomorrow</dt><dd>${count(sent.waitingForTomorrow)}</dd></div><div><dt>Remaining</dt><dd>${count(sent.remaining)}</dd></div><div><dt>Failed</dt><dd>${count(sent.failed)}</dd></div></dl>${
