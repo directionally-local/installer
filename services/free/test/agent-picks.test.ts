@@ -70,11 +70,14 @@ describe("requestAgent", () => {
     assert.equal(agent({ "x-title": "pi" }), "pi");
     assert.equal(agent({ "user-agent": "deepseek-harness/0.2" }), "deepseek-harness");
     assert.equal(agent({ "x-title": "MiniMax Code", "user-agent": "OpenAI/JS 5.0" }), "minimax-code");
-    assert.equal(agent({ "x-title": "My Agent", "user-agent": "OpenAI/JS 5.0" }), "other");
+    assert.equal(agent({ "x-title": "My Agent", "user-agent": "OpenAI/JS 5.0" }), "openai-sdk");
     assert.equal(agent({ "user-agent": "Go-http-client/1.1" }), "other");
     assert.equal(agent({ "x-title": "My Cool Agent" }), "other");
-    assert.equal(agent({ "user-agent": "OpenAI/Python 1.99.0" }), "other");
-    assert.equal(agent({ "user-agent": "curl/8.0" }), "other");
+    assert.equal(agent({ "user-agent": "OpenAI/Python 1.99.0" }), "openai-sdk");
+    assert.equal(agent({ "user-agent": "curl/8.0" }), "curl");
+    assert.equal(agent({ "user-agent": "undici" }), "node");
+    assert.equal(agent({ "user-agent": "ai-sdk/4.0" }), "ai-sdk");
+    assert.equal(agent({ "x-title": "ai-sdk", "user-agent": "OpenAI/JS 5.0" }), "ai-sdk");
     assert.equal(agent({}), "other");
     // A hint that isn't one of dl's agents is ignored.
     assert.equal(agent({ "x-dl-harness": "evil", "user-agent": "aider/0.9" }), "aider");
@@ -137,11 +140,27 @@ describe("usage by agent", () => {
     assert.equal((await chat(s, key, { "user-agent": "claude-cli/2.1 (external, cli)" })).status, 200);
     assert.equal((await chat(s, key, { "user-agent": "autopilot/3.40.0" })).status, 200);
     assert.equal((await chat(s, key, { "user-agent": "OpenAI/Python 1.99.0" })).status, 200);
+    assert.equal((await chat(s, key, { "user-agent": "undici" })).status, 200);
     const rows = sql(s)
       .exec("SELECT agent, requests, tokens FROM agent_daily WHERE github_id = 100 AND day = ? ORDER BY agent", Math.floor(NOW / DAY))
       .toArray()
       .map((row: { agent: string; requests: number; tokens: number }) => [row.agent, row.requests, row.tokens > 0]);
-    assert.deepEqual(rows, [["autopilot", 2, true], ["claude-code", 2, true], ["other", 1, true]]);
+    assert.deepEqual(rows, [["autopilot", 2, true], ["claude-code", 2, true], ["node", 1, true], ["openai-sdk", 1, true]]);
+  });
+
+  it("records the library name on the first_request funnel row", async () => {
+    const s = await createService(VARS);
+    const alice = (await s.signIn({ id: 100, login: "alice" })).access_token;
+    const aliceKey = await toolKey(s, alice);
+    assert.equal((await chat(s, aliceKey, { "user-agent": "OpenAI/Python 1.99.0" })).status, 200);
+    const bob = (await s.signIn({ id: 101, login: "bob" })).access_token;
+    const bobKey = await toolKey(s, bob);
+    assert.equal((await chat(s, bobKey)).status, 200);
+    const rows = sql(s)
+      .exec("SELECT account, props FROM funnel_events WHERE event = 'first_request' ORDER BY account")
+      .toArray()
+      .map((row: { account: number; props: string }) => [row.account, JSON.parse(row.props).tool]);
+    assert.deepEqual(rows, [[100, "openai-sdk"], [101, "other"]]);
   });
 
   it("leaves admins out of the rollup", async () => {
