@@ -212,6 +212,113 @@ describe("Fireworks low balance: the 10-minute cron", () => {
   });
 });
 
+describe("Fireworks low balance: real balance API (ENG-767)", () => {
+  const BALANCE_URL = "https://api.fireworks.ai/v1/accounts/dlnew/balance";
+  // 212,764,940 nanos = 0.21276494 USD, so 233 units + nanos / 1e9 rounds to 233.212765.
+  const realBalance = () => Response.json({ money: { currencyCode: "USD", units: "233", nanos: 212764940 } });
+
+  it("reports the real balance from the API, reads credit as used + balance, and posts nothing above the threshold", async () => {
+    const service = await createService({ FIREWORKS_API_KEY: FW_KEY, FIREWORKS_CREDIT_USD: "40", FIREWORKS_LOW_BALANCE_USD: "10", SLACK_ALERT_WEBHOOK_URL: HOOK });
+    const admin = await adminCookie(service);
+    await record(service, { upstream: "fireworks", usd: 35, model: HY4 });
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    service.setExternalFetch((url, init) => {
+      calls.push({ url, init });
+      if (url === BALANCE_URL) return realBalance();
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    const response = await service.request("POST", "/admin/provider-low-balance/check", { headers: { cookie: admin } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { checks: Array<Record<string, any>> };
+    assert.deepEqual(body.checks[0], { provider: "fireworks", creditUsd: 268.212765, usedUsd: 35, balanceUsd: 233.212765, thresholdUsd: 10, below: false, posted: false });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.url, BALANCE_URL);
+    assert.equal(calls[0]!.init.method, "GET");
+    const headers = new Headers(calls[0]!.init.headers);
+    assert.equal(headers.get("authorization"), `Bearer ${FW_KEY}`);
+    assert.equal(headers.get("accept"), "application/json");
+    assert.equal(lowBalanceTexts(service).length, 0);
+  });
+
+  it("alerts with the real balance when the threshold is above it", async () => {
+    const service = await createService({ FIREWORKS_API_KEY: FW_KEY, FIREWORKS_CREDIT_USD: "40", FIREWORKS_LOW_BALANCE_USD: "300", SLACK_ALERT_WEBHOOK_URL: HOOK });
+    const admin = await adminCookie(service);
+    await record(service, { upstream: "fireworks", usd: 35, model: HY4 });
+    service.setExternalFetch((url) => {
+      assert.equal(url, BALANCE_URL);
+      return realBalance();
+    });
+    const response = await service.request("POST", "/admin/provider-low-balance/check", { headers: { cookie: admin } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { checks: Array<Record<string, any>> };
+    assert.deepEqual(body.checks[0], { provider: "fireworks", creditUsd: 268.212765, usedUsd: 35, balanceUsd: 233.212765, thresholdUsd: 300, below: true, posted: true });
+    const sent = lowBalanceTexts(service);
+    assert.equal(sent.length, 1, sent.join("\n"));
+    assert.ok(sent[0]!.includes("$233.21"), sent[0]);
+  });
+
+  it("reads a $0.00 balance whose zero fields protobuf JSON leaves out, and alerts", async () => {
+    const service = await createService({ FIREWORKS_API_KEY: FW_KEY, FIREWORKS_CREDIT_USD: "40", FIREWORKS_LOW_BALANCE_USD: "10", SLACK_ALERT_WEBHOOK_URL: HOOK });
+    const admin = await adminCookie(service);
+    await record(service, { upstream: "fireworks", usd: 35, model: HY4 });
+    service.setExternalFetch((url) => {
+      assert.equal(url, BALANCE_URL);
+      return Response.json({ money: { currencyCode: "USD" } });
+    });
+    const response = await service.request("POST", "/admin/provider-low-balance/check", { headers: { cookie: admin } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { checks: Array<Record<string, any>> };
+    assert.deepEqual(body.checks[0], { provider: "fireworks", creditUsd: 35, usedUsd: 35, balanceUsd: 0, thresholdUsd: 10, below: true, posted: true });
+    const sent = lowBalanceTexts(service);
+    assert.equal(sent.length, 1, sent.join("\n"));
+    assert.ok(sent[0]!.includes("$0 left"), sent[0]);
+  });
+
+  it("falls back to credit minus used on a non-200 response", async () => {
+    const service = await createService({ FIREWORKS_API_KEY: FW_KEY, FIREWORKS_CREDIT_USD: "40", FIREWORKS_LOW_BALANCE_USD: "10", SLACK_ALERT_WEBHOOK_URL: HOOK });
+    const admin = await adminCookie(service);
+    await record(service, { upstream: "fireworks", usd: 35, model: HY4 });
+    service.setExternalFetch((url) => {
+      assert.equal(url, BALANCE_URL);
+      return new Response("boom", { status: 500 });
+    });
+    const response = await service.request("POST", "/admin/provider-low-balance/check", { headers: { cookie: admin } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { checks: Array<Record<string, any>> };
+    assert.deepEqual(body.checks[0], { provider: "fireworks", creditUsd: 40, usedUsd: 35, balanceUsd: 5, thresholdUsd: 10, below: true, posted: true });
+  });
+
+  it("falls back to credit minus used when the fetch throws, without throwing", async () => {
+    const service = await createService({ FIREWORKS_API_KEY: FW_KEY, FIREWORKS_CREDIT_USD: "40", FIREWORKS_LOW_BALANCE_USD: "10", SLACK_ALERT_WEBHOOK_URL: HOOK });
+    const admin = await adminCookie(service);
+    await record(service, { upstream: "fireworks", usd: 35, model: HY4 });
+    service.setExternalFetch((url) => {
+      assert.equal(url, BALANCE_URL);
+      throw new Error("network down");
+    });
+    const response = await service.request("POST", "/admin/provider-low-balance/check", { headers: { cookie: admin } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { checks: Array<Record<string, any>> };
+    assert.deepEqual(body.checks[0], { provider: "fireworks", creditUsd: 40, usedUsd: 35, balanceUsd: 5, thresholdUsd: 10, below: true, posted: true });
+  });
+
+  it("uses the old formula without calling the balance endpoint when FIREWORKS_API_KEY is unset", async () => {
+    const service = await createService({ FIREWORKS_CREDIT_USD: "40", FIREWORKS_LOW_BALANCE_USD: "10", SLACK_ALERT_WEBHOOK_URL: HOOK });
+    const admin = await adminCookie(service);
+    await record(service, { upstream: "fireworks", usd: 35, model: HY4 });
+    const calls: string[] = [];
+    service.setExternalFetch((url) => {
+      calls.push(url);
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    const response = await service.request("POST", "/admin/provider-low-balance/check", { headers: { cookie: admin } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { checks: Array<Record<string, any>> };
+    assert.deepEqual(body.checks[0], { provider: "fireworks", creditUsd: 40, usedUsd: 35, balanceUsd: 5, thresholdUsd: 10, below: true, posted: true });
+    assert.deepEqual(calls, []);
+  });
+});
+
 describe("Fireworks low balance: the admin check", () => {
   it("reports the numbers and posts even inside the hourly window", async () => {
     const service = await createService({ FIREWORKS_CREDIT_USD: "40", FIREWORKS_LOW_BALANCE_USD: "10", SLACK_ALERT_WEBHOOK_URL: HOOK });
