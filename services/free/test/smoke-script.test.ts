@@ -197,9 +197,11 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.equal(result.checks.length, 10);
     assert.deepEqual(result.skipped.map((s) => s.name), ["checkout-test-mode"]);
     assert.equal(calls.some((c) => c.url.startsWith("/web/checkout/plan")), false, "no Checkout Session on prod");
-    const chatModels = calls.filter((c) => c.url === "/v1/chat/completions").map((c) => c.body?.model);
+    const chatCalls = calls.filter((c) => c.url === "/v1/chat/completions");
+    const chatModels = chatCalls.map((c) => c.body?.model);
     assert.equal(chatModels.filter((m) => m === ULTRAFAST).length, 1, "models:fast must call ULTRAFAST");
     assert.equal(chatModels.filter((m) => m === DEEPSEEK).length, 1, "models:deepseek must call DEEPSEEK");
+    assert.ok(chatCalls.length > 0 && chatCalls.every((c) => c.body?.max_tokens === 256), "ENG-766: reasoning models need room before content");
     assert.equal(calls.some((c) => c.url === "/v1/admin/config" && c.headers.authorization === "Bearer admin-jwt-123"), true);
     for (const secret of ["sk_secret_key_123", "sk_fast_secret_456", "refresh-token-123", "status-key-123", "admin-jwt-123"]) {
       assert.equal(JSON.stringify(result).includes(secret), false, secret);

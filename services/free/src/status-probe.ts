@@ -4,8 +4,8 @@ import type { EmailBinding } from "./alerts.js";
 import type { Fetch } from "../../shared/src/github.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
 import { applyOverrides, type Overrides } from "./runtime-config.js";
-import { DEEPSEEK_MODEL, modelById, onUpstream, type FreeModel } from "./models.js";
-import { firstChoicePercentCapped, isRegistryProvider, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
+import { DEEPSEEK_MODEL, modelById, onUpstream, ULTRAFAST_MODEL, type FreeModel } from "./models.js";
+import { firstChoicePercentCapped, isRegistryProvider, providerKey, providerModels, providerSettings, PROVIDERS, ultrafastBlock, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
 import { slotOf, type StatusObject, type UptimeReport } from "./status-object.js";
 
 /**
@@ -20,7 +20,9 @@ import { slotOf, type StatusObject, type UptimeReport } from "./status-object.js
  *
  * The probe's key is one of the admins' API tokens (STATUS_PROBE_KEY, a secret): without it
  * nothing runs. The request goes to STATUS_PROBE_ORIGIN (default https://api.dl.new, the public
- * path), so it is the same route a person's request takes.
+ * path), so it is the same route a person's request takes. Ultra Fast is the exception: the public
+ * Ultra Fast route is gated to Fast-plan accounts and the probe's key has none, so its probe goes
+ * directly to the Fireworks ultra-fast upstream with the service's own Fireworks key (ENG-766).
  */
 
 /**
@@ -36,6 +38,12 @@ export const STATUS_PROBE_DEFAULT_ORIGIN = "https://api.dl.new";
 export const STATUS_PROBE_TIMEOUT_MS = 20_000;
 /** The prompt a probe sends: the shortest answer that proves the model works. */
 export const STATUS_PROBE_PROMPT = "Reply with the single word: ok";
+/**
+ * The probe's output budget. Reasoning models (DeepSeek V4.1 Flash, Kimi K3.1 Pro, the Fireworks
+ * Ultra Fast DeepSeek) spend tokens on reasoning before any content; 8 left content empty
+ * (finish_reason "length"), so the probe failed (ENG-766).
+ */
+export const STATUS_PROBE_MAX_TOKENS = 256;
 /** The probe's user agent: a plain browser signature, never a script one (the edge refuses those). */
 export const STATUS_PROBE_USER_AGENT = "Mozilla/5.0 (compatible; dl status probe; +https://dl.new/health)";
 
@@ -84,10 +92,9 @@ export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_S
   const deepseek = modelById(DEEPSEEK_MODEL);
   if (deepseek) {
     add("deepseek", "DeepSeek V4.1 Flash", deepseek, false);
-    // The Fast plans' upstream serves DeepSeek's own route for a Fast plan (ENG-274); the code
-    // alone names it, and whether it can serve is checked the live way (its credit, its list).
-    const fast = PROVIDERS.find((provider) => provider.fastTier === true);
-    if (fast) add("fast-deepseek", "Ultra Fast", onUpstream(deepseek, fast.id), true);
+    // ENG-751/ENG-766: Ultra Fast is its own model id on the gated Fireworks ultra-fast route;
+    // servingProviders checks the live way (its key, status, credit and budget).
+    add("fast-deepseek", "Ultra Fast", modelById(ULTRAFAST_MODEL), true);
   }
   add("kimi", "Kimi K3.1", modelById("moonshotai/kimi-k3.1-pro"), false);
   add("glm", "GLM 5.3 Flash", modelById("z-ai/glm-5.3-flash"), false);
@@ -140,10 +147,12 @@ export function servingProviders(config: FreeConfig, model: FreeModel, spend: Pr
     && providerSettings(config, provider).plans !== "pro" && providerSettings(config, provider).status === "on"
     && upstreamBlock(config, model, provider, spend) === undefined;
   const ready = (provider: string) => !cooledDown.includes(provider) && (providerServing(config, provider, model, spend) || listedOn(provider));
-  // Ultra Fast's row carries a Fast model whose provider is Fireworks, not on the model's first-choice
-  // list (that list is the standard split): the pilot itself, a key and on.
-  const pilot = PROVIDERS.find((entry) => entry.fastTier === true);
-  if (pilot && model.provider === pilot.id) return providerKey(config, pilot.id) !== undefined && providerSettings(config, pilot.id).status === "on" ? [pilot.id] : [];
+  // ENG-751/ENG-766: the Ultra Fast entry is served only on the gated Fireworks ultra-fast route
+  // (its one firstChoice upstream), never on its placeholder own provider or any other.
+  if (model.ultraFastOnly === true) {
+    const fast = PROVIDERS.find((entry) => entry.fastTier === true);
+    return fast && ultrafastBlock(config, model, spend) === undefined ? [fast.id] : [];
+  }
   if (isRegistryProvider(model.provider)) {
     // ENG-604: a backup upstream is a route people get too (Hy4 Flash's Fireworks), so the page
     // probes it: with DeepInfra paused, Hy4 is served by Fireworks, not dark.
@@ -234,14 +243,34 @@ export async function probeTarget(fetcher: Fetch, config: FreeConfig, target: St
     let response: Response;
     let text: string;
     try {
-      response = await fetcher(`${origin}/v1/chat/completions`, {
-        method: "POST",
-        // A browser-like UA: the edge blocks script-ish user agents outright (an outage looked like
-        // "no data" once because of it, ENG-386), and the probe must pass the same edge a person does.
-        headers: { authorization: `Bearer ${config.statusProbeKey}`, "content-type": "application/json", "user-agent": STATUS_PROBE_USER_AGENT },
-        body: JSON.stringify({ model: target.modelId, messages: [{ role: "user", content: STATUS_PROBE_PROMPT }], max_tokens: 8, stream: false }),
-        signal: controller.signal,
-      });
+      if (target.fast) {
+        // ENG-766: public Ultra Fast is gated to Fast-plan accounts and the probe's key has none
+        // (503 no_upstream), so probe the Fireworks ultra-fast upstream directly with our own key.
+        const fast = PROVIDERS.find((entry) => entry.fastTier === true);
+        const key = providerKey(config, "fireworks");
+        const model = modelById(ULTRAFAST_MODEL);
+        if (!fast || !key || !model) return { ok: false, error: "unreachable" };
+        response = await fetcher(`${fast.baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "user-agent": STATUS_PROBE_USER_AGENT },
+          body: JSON.stringify({
+            model: onUpstream(model, "fireworks").upstreamModel,
+            messages: [{ role: "user", content: STATUS_PROBE_PROMPT }],
+            max_tokens: STATUS_PROBE_MAX_TOKENS,
+            stream: false,
+          }),
+          signal: controller.signal,
+        });
+      } else {
+        response = await fetcher(`${origin}/v1/chat/completions`, {
+          method: "POST",
+          // A browser-like UA: the edge blocks script-ish user agents outright (an outage looked like
+          // "no data" once because of it, ENG-386), and the probe must pass the same edge a person does.
+          headers: { authorization: `Bearer ${config.statusProbeKey}`, "content-type": "application/json", "user-agent": STATUS_PROBE_USER_AGENT },
+          body: JSON.stringify({ model: target.modelId, messages: [{ role: "user", content: STATUS_PROBE_PROMPT }], max_tokens: STATUS_PROBE_MAX_TOKENS, stream: false }),
+          signal: controller.signal,
+        });
+      }
       text = await response.text();
     } catch (error) {
       return { ok: false, error: probeFailure(error, controller.signal.aborted) };
