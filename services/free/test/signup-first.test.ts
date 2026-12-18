@@ -165,3 +165,58 @@ describe("ENG-88 read: usage.signupFirst", () => {
     assert.deepEqual(second.source, [{ source: "unknown", people: 2 }]);
   });
 });
+
+describe("ENG-721 sign-up route x first-touch source", () => {
+  it("breaks each sign-up week down by admitted_via and first-touch source, leaving out blocked, admins and internal accounts", async () => {
+    const service = await createService();
+    const directory = service.directory();
+    const campaign = (source: string, campaign: string) => ({ source, medium: "social", campaign, ref: "" });
+    const admit = (githubId: number, at: number, extra: Record<string, unknown> = {}) =>
+      directory.admit({ githubId, login: `p${githubId}`, isAdmin: false, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, inviteOnly: false, maxActive: 50, now: at, ...extra });
+
+    // Two open sign-ups: one tagged producthunt, one with no tags (NULL -> unknown).
+    await admit(60, MON + 1000, { signupCampaign: campaign("producthunt", "launch") });
+    await admit(61, MON + 2000);
+    // One web sign-up (startFreePlan): admitted_via web, source direct.
+    await directory.startFreePlan({ githubId: 62, login: "p62", email: "p62@example.com", emailNorm: "p62@example.com", signupSource: "direct", now: MON + 3000 });
+    // One invite sign-up: admitted_via invite:<id>.
+    const [{ id, code }] = await directory.createInvites({ count: 1, note: null, createdBy: 1, now: MON + 3500 });
+    await directory.admit({ githubId: 63, login: "p63", isAdmin: false, inviteCode: code, clientDeviceId: null, accountTooNew: false, openAdmission: false, inviteOnly: true, maxActive: 50, now: MON + 4000 });
+    // Excluded in the same week: an admin, a blocked person, and an internal account.
+    await admit(64, MON + 5000, { isAdmin: true });
+    await admit(65, MON + 6000);
+    await directory.setPersonStatus(65, "blocked");
+    await admit(66, MON + 7000);
+    await directory.flagInternalAccount({ githubId: 66, name: "eng721 internal", actor: { githubId: 1, login: "owner", now: MON + 7500 } });
+
+    const data = await metrics(service, "2026-10-26", "2026-10-26");
+    assert.equal(data.signupFirst.length, 1);
+    const week = data.signupFirst[0];
+    assert.equal(week.signupWeek, "2026-10-26");
+    assert.deepEqual(week.via, [
+      {
+        via: "open",
+        people: 2,
+        source: [
+          { source: "producthunt", people: 1 },
+          { source: "unknown", people: 1 },
+        ],
+      },
+      { via: `invite:${id}`, people: 1, source: [{ source: "unknown", people: 1 }] },
+      { via: "web", people: 1, source: [{ source: "direct", people: 1 }] },
+    ]);
+    assert.equal(week.via.some((route: { via: string }) => route.via === "admin"), false, "no admin route");
+    assert.equal(week.via.reduce((sum: number, route: { people: number }) => sum + route.people, 0), 4, "blocked and internal people are not counted");
+    // Existing week fields keep their semantics (all 7 sign-ups, unfiltered).
+    assert.equal(week.signedUp, 7);
+    assert.deepEqual(week.source, [
+      { source: "unknown", people: 5 },
+      { source: "direct", people: 1 },
+      { source: "producthunt", people: 1 },
+    ]);
+    assert.deepEqual(week.campaign, [
+      { campaign: "unknown", people: 6 },
+      { campaign: "launch", people: 1 },
+    ]);
+  });
+});
