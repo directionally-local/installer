@@ -1,6 +1,7 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { buildExportChunk, exportTablePage, isRawTelemetryTable, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
+import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
 import { r1Arm } from "./experiments.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, dlVersionWeek, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport, type DlVersionShare } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
@@ -5453,6 +5454,11 @@ export class DirectoryObject extends DurableObject {
   /** GET /admin/funnel: per-event counts and the accounts created in the window. */
   async funnelReport(since: number, until: number): Promise<ReturnType<typeof readFunnelReport>> {
     return readFunnelReport(this.ctx.storage.sql, { since, until });
+  }
+
+  /** ENG-771: per-arm outcome counts for experiments A1 and R1 (assigned-account cohorts; counts only). */
+  async experimentOutcomes(input: { now: number; nudgeStartsAt: number }): Promise<ExperimentOutcomes> {
+    return experimentOutcomesReport(this.ctx.storage.sql, input);
   }
 
   /** ENG-720: the live business dashboard's funnel counts for today, 7 and 28 days (live-stats.ts). */
