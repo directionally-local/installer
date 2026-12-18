@@ -130,10 +130,12 @@ const PENDING_KINDS: readonly IdentityKind[] = ["github", "google", "email"];
 /** A dl.new web session for an account: a "web" JWT with its own session id (sign-out ends it). */
 async function issueWebSession(c: Ctx, accountNumber: number, login: string): Promise<{ token: string; expiresIn: number }> {
   const iat = Math.floor(c.now() / 1000);
+  const sid = crypto.randomUUID();
   const token = await signJwt(
-    { iss: ISSUER, typ: "web", sub: String(accountNumber), login, sid: crypto.randomUUID(), iat, exp: iat + PAID_WEB_SESSION_TTL_S, jti: crypto.randomUUID() },
+    { iss: ISSUER, typ: "web", sub: String(accountNumber), login, sid, iat, exp: iat + PAID_WEB_SESSION_TTL_S, jti: crypto.randomUUID() },
     await signingKey(c.config),
   );
+  await account(c, accountNumber).recordWebSession(sid, c.now(), (iat + PAID_WEB_SESSION_TTL_S) * 1000);
   return { token, expiresIn: PAID_WEB_SESSION_TTL_S };
 }
 
@@ -179,6 +181,8 @@ const ROUTES: Record<string, PaidRoute> = {
   "/web/auth/google/session": { POST: googleSession },
   "/web/auth/pending/session": { POST: pendingSession },
   "/web/signout": { POST: signOut },
+  "/web/account/sessions/revoke": { POST: revokeSessionsEverywhere },
+  "/web/account/keys/revoke-all": { POST: revokeAllKeys },
   "/web/account": { GET: webAccount },
   "/web/account/notice/claim": { POST: claimAccountNotice },
   "/web/account/email": { POST: contactEmailStart },
@@ -1405,6 +1409,40 @@ async function signOut(c: Ctx): Promise<Response> {
   if (caller instanceof Response) return caller;
   if (caller.sid) await account(c, caller.account).revokeSessions({ sids: [caller.sid], until: caller.exp * 1000, now: c.now() });
   return json({ signedOut: true });
+}
+
+/**
+ * POST /web/account/sessions/revoke {keepCurrent?}: ends every sign-in session of the account —
+ * dl CLI sessions (their refresh tokens are deleted and their access tokens stop at once) and
+ * every dl.new web session — except the calling web session when keepCurrent is true. API keys
+ * are not touched (POST /web/account/keys/revoke-all does that). A user's own sign-out-everywhere;
+ * no admin needed.
+ */
+async function revokeSessionsEverywhere(c: Ctx): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  const body = (await readJson(c)) ?? {};
+  if (body.keepCurrent !== undefined && typeof body.keepCurrent !== "boolean") return apiError(400, "invalid_request", "Send {keepCurrent?: true|false}.");
+  const keepCurrent = body.keepCurrent === true;
+  const now = c.now();
+  const person = account(c, caller.account);
+  const families = await auth(c).revokeAllFor(caller.account);
+  const keep = keepCurrent && caller.sid !== undefined ? caller.sid : undefined;
+  if (keep !== undefined) await person.recordWebSession(keep, now, caller.exp * 1000);
+  const sids = new Set<string>([...families, ...(await person.webSessionSids(now))]);
+  if (keep !== undefined) sids.delete(keep);
+  else if (caller.sid !== undefined) sids.add(caller.sid);
+  const list = [...sids];
+  await person.revokeSessions({ sids: list, until: now + PAID_WEB_SESSION_TTL_S * 1000, notBefore: Math.floor(now / 1000), now });
+  return json({ revoked: true, sessions: list.length, keptCurrent: keep !== undefined });
+}
+
+/** POST /web/account/keys/revoke-all: deletes every API key of the account (dl keys, tool keys, harness and Autopilot keys). */
+async function revokeAllKeys(c: Ctx): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  const keys = await account(c, caller.account).revokeAllKeys();
+  return json({ revoked: keys });
 }
 
 // ─── The account ────────────────────────────────────────────────────────────

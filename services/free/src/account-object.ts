@@ -525,6 +525,11 @@ const SCHEMA = [
      sid        TEXT PRIMARY KEY,
      expires_at INTEGER NOT NULL
    )`,
+  `CREATE TABLE IF NOT EXISTS web_sessions (
+     sid        TEXT PRIMARY KEY,
+     created_at INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS meta (
      key   TEXT PRIMARY KEY,
      value TEXT NOT NULL
@@ -2081,6 +2086,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         // Harness keys minted from that sign-in end with it (they can outlive the record above).
         sql.exec("DELETE FROM harness_keys WHERE sid = ?", sid);
         sql.exec("DELETE FROM autopilot_keys WHERE sid = ?", sid);
+        // A revoked dl.new web session is no longer live.
+        sql.exec("DELETE FROM web_sessions WHERE sid = ?", sid);
       }
       if (input.notBefore !== undefined) sql.exec("DELETE FROM harness_keys WHERE sid IS NULL");
       if (input.notBefore !== undefined) sql.exec("DELETE FROM autopilot_keys WHERE sid IS NULL AND parent IS NULL");
@@ -2088,6 +2095,18 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         sql.exec("INSERT INTO meta (key, value) VALUES ('not_before', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", String(input.notBefore));
       }
     });
+  }
+
+  /** Records a dl.new web session (its JWT's session id) so it can be listed and revoked. */
+  async recordWebSession(sid: string, now: number, expiresAt: number): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM web_sessions WHERE expires_at <= ?", now);
+    sql.exec("INSERT INTO web_sessions (sid, created_at, expires_at) VALUES (?, ?, ?) ON CONFLICT(sid) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)", sid, now, expiresAt);
+  }
+
+  /** The live dl.new web session ids of the account (expired ones are not listed). */
+  async webSessionSids(now: number): Promise<string[]> {
+    return this.ctx.storage.sql.exec<{ sid: string }>("SELECT sid FROM web_sessions WHERE expires_at > ?", now).toArray().map((row) => row.sid);
   }
 
   /**
@@ -2127,9 +2146,15 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
 
   /** Whether an access token from session `sid`, issued at `iat` (Unix seconds), still counts. */
   async sessionAllowed(sid: string | undefined, iat: number): Promise<boolean> {
-    if (sid !== undefined) return this.ctx.storage.sql.exec("SELECT 1 FROM revoked_sessions WHERE sid = ?", sid).toArray().length === 0;
-    const notBefore = Number(this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'not_before'").toArray()[0]?.value ?? "0");
-    return iat > notBefore;
+    const sql = this.ctx.storage.sql;
+    if (sid !== undefined) {
+      if (sql.exec("SELECT 1 FROM revoked_sessions WHERE sid = ?", sid).toArray().length > 0) return false;
+      // A live dl.new web session (recorded when issued) counts until it is revoked or expires.
+      if (sql.exec("SELECT 1 FROM web_sessions WHERE sid = ?", sid).toArray().length > 0) return true;
+    }
+    const row = sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'not_before'").toArray()[0];
+    const notBefore = Number(row?.value ?? "0");
+    return sid === undefined ? iat > notBefore : iat >= notBefore;
   }
 
   /**
