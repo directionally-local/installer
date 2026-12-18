@@ -566,6 +566,18 @@ describe("POST /admin/emails/broadcast", () => {
     assert.equal(parsed.ok && parsed.value.html, "<p>hey</p>", "trimmed");
     const none = parseBroadcast({ subject: "hi", text: "hey", html: "  ", audience: "all", dryRun: true });
     assert.equal(none.ok && none.value.html, undefined);
+    const waived = parseBroadcast({ subject: "hi", text: "hey", audience: "all", dryRun: true, waiveCap: true });
+    assert.ok(waived.ok);
+    assert.equal(waived.value.waiveCap, true);
+    const notWaived = parseBroadcast({ subject: "hi", text: "hey", audience: "all", dryRun: true, waiveCap: false });
+    assert.ok(notWaived.ok);
+    assert.equal(notWaived.value.waiveCap, false);
+    const absent = parseBroadcast({ subject: "hi", text: "hey", audience: "all", dryRun: true });
+    assert.ok(absent.ok);
+    assert.equal(absent.value.waiveCap, false, "absent defaults to false");
+    const invalidWaive = parseBroadcast({ subject: "hi", text: "hey", audience: "all", dryRun: true, waiveCap: "yes" });
+    assert.equal(invalidWaive.ok, false);
+    assert.match(!invalidWaive.ok ? invalidWaive.message : "", /waiveCap is true or false/);
   });
 
   it("puts the stop footer before the last </body> in a full html document, and refuses dash entities", () => {
