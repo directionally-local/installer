@@ -7998,6 +7998,35 @@ export class DirectoryObject extends DurableObject {
       row.sources.set(source, (row.sources.get(source) ?? 0) + 1);
       row.campaigns.set(campaign, (row.campaigns.get(campaign) ?? 0) + 1);
     }
+    // ENG-721: per sign-up week, the sign-up route (people.admitted_via) and within each route
+    // the first-touch source. Real people only: blocked, admins and internal accounts left out.
+    const viaPeople = sql.exec<{ admitted_at: number; admitted_via: string; signup_source: string | null }>(
+      `SELECT p.admitted_at, p.admitted_via, p.signup_source
+       FROM people p
+       WHERE p.admitted_at >= ? AND p.admitted_at < ?
+         AND p.status != 'blocked'
+         AND p.admitted_via != 'admin'
+         AND p.github_id NOT IN (SELECT value FROM json_each(?))
+         AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)`,
+      from,
+      until,
+      JSON.stringify(input.adminIds ?? []),
+    ).toArray();
+    const viaWeeks = new Map<number, Map<string, { people: number; sources: Map<string, number> }>>();
+    for (const person of viaPeople) {
+      const week = weekStart(person.admitted_at);
+      const routes = viaWeeks.get(week) ?? new Map<string, { people: number; sources: Map<string, number> }>();
+      viaWeeks.set(week, routes);
+      const route = routes.get(person.admitted_via) ?? { people: 0, sources: new Map<string, number>() };
+      routes.set(person.admitted_via, route);
+      route.people++;
+      const source = person.signup_source ?? "unknown";
+      route.sources.set(source, (route.sources.get(source) ?? 0) + 1);
+    }
+    const routeBreakdown = (week: number) =>
+      [...(viaWeeks.get(week) ?? new Map<string, { people: number; sources: Map<string, number> }>()).entries()]
+        .sort(([a, x], [b, y]) => y.people - x.people || a.localeCompare(b))
+        .map(([via, route]) => ({ via, people: route.people, source: topCounts(route.sources, "source") }));
     const signupFirst = [...signupWeeks.entries()]
       .sort(([a], [b]) => a - b)
       .map(([week, row]) => ({
@@ -8010,6 +8039,7 @@ export class DirectoryObject extends DurableObject {
         firstAgentFrom: row.agentFrom,
         source: topCounts(row.sources, "source"),
         campaign: topCounts(row.campaigns, "campaign"),
+        via: routeBreakdown(week),
       }));
 
     type TopRow = { github_id: number; login: string | null; is_admin: number; tokens: number; tokens_in: number; cached: number; cost: number; requests: number };
