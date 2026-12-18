@@ -68,7 +68,7 @@ describe("Open Relay first: settings", () => {
     const kimi = modelById(KIMI)!;
     assert.deepEqual(upstreamsOf(deepseek).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["fireworks", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"], ["openrelay", "openrelay/deepseek-v4.1-flash"], ["deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1214"], ["autoloops", "deepseek-v4.1-flash"], ["luminal", "deepseek-ai/DeepSeek-V4.1-Flash-1214"]]);
     assert.deepEqual(upstreamsOf(kimi).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["openrelay", "openrelay/kimi-k3.1-pro"], ["deepinfra", "moonshotai/Kimi-K3.1-Pro"]]);
-    assert.deepEqual(creditPrices(onUpstream(deepseek, "openrelay")), { input: 0.035, cached: 0.01, output: 0.33 });
+    assert.deepEqual(creditPrices(onUpstream(deepseek, "openrelay")), { input: 0.18, cached: 0.004, output: 0.80 });
     assert.deepEqual(creditPrices(onUpstream(kimi, "openrelay")), { input: 0.24, cached: 0.2, output: 7 });
     // The person's allowance prices stay the model's.
     assert.deepEqual(onUpstream(deepseek, "openrelay").prices, deepseek.prices);
@@ -147,7 +147,7 @@ describe("Open Relay first: DeepSeek", () => {
     const { service, token } = await member(FIRST);
     service.setOpenRelay(() => answer(cachedUsage(1_000_000, 800_000, 100_000)));
     assert.equal((await chat(service, token, MODEL)).status, 200);
-    assert.ok(Math.abs(rows(service)[0]!.credit_usd - (200_000 * 0.035 + 800_000 * 0.01 + 100_000 * 0.33) / 1e6) < 1e-9);
+    assert.ok(Math.abs(rows(service)[0]!.credit_usd - (200_000 * 0.18 + 800_000 * 0.004 + 100_000 * 0.80) / 1e6) < 1e-9);
   });
 
   it("on 429, 502, 503 and a too-long prompt, Luminal serves the same model before anything reaches the client", async () => {
@@ -278,7 +278,7 @@ describe("Open Relay first: cache hit rate per upstream", () => {
       { requests: openrelay.requests, errors: openrelay.errors, fresh: openrelay.freshTokens, cached: openrelay.cachedTokens, output: openrelay.outputTokens, hit: openrelay.cacheHitRate, credit: openrelay.creditUsd },
       { requests: 3, errors: 1, fresh: 4_847 + 239, cached: 4_608, output: 29, hit: Math.round((4_608 / 9_694) * 10_000) / 10_000, credit: 0.000234 },
     );
-    assert.deepEqual(openrelay.atPrices, { freshUsd: 0.000178, cachedUsd: 0.000046, outputUsd: 0.00001, cacheSavedUsd: 0.000115 });
+    assert.deepEqual(openrelay.atPrices, { freshUsd: 0.000915, cachedUsd: 0.000018, outputUsd: 0.000023, cacheSavedUsd: 0.000811 });
     const luminal = view.usage.find((row) => row.upstream === "luminal" && row.model === MODEL)!;
     assert.deepEqual({ requests: luminal.requests, cached: luminal.cachedTokens, hit: luminal.cacheHitRate }, { requests: 1, cached: 500, hit: 0.5 });
     const models = view.providers.find((provider) => provider.id === "openrelay")!.models as Array<Record<string, any>>;
