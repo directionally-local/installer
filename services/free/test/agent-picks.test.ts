@@ -66,6 +66,9 @@ describe("requestAgent", () => {
     assert.equal(agent({ "user-agent": "kimi-code-cli/1.0" }), "kimi");
     assert.equal(agent({ "user-agent": "GitHubCopilotChat/0.35.0" }), "copilot");
     assert.equal(agent({ "user-agent": "Cursor/1.9" }), "cursor");
+    assert.equal(agent({ "user-agent": "omp/17.3.7" }), "omp");
+    assert.equal(agent({ "x-title": "MiniMax Code", "user-agent": "OpenAI/JS 5.0" }), "minimax-code");
+    assert.equal(agent({ "x-title": "My Agent", "user-agent": "OpenAI/JS 5.0" }), "other");
     assert.equal(agent({ "user-agent": "Go-http-client/1.1" }), "other");
     assert.equal(agent({ "x-title": "My Cool Agent" }), "other");
     assert.equal(agent({ "user-agent": "OpenAI/Python 1.99.0" }), "other");

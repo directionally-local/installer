@@ -253,6 +253,10 @@ describe("tool-keys.ts", () => {
     assert.equal(name({ "user-agent": "kimi-code-cli/1.0" }), "kimi");
     assert.equal(name({ "user-agent": "GitHubCopilotChat/0.35.0" }), "copilot");
     assert.equal(name({ "user-agent": "gemini-cli" }), "gemini");
+    assert.equal(name({ "user-agent": "omp/17.3.7" }), "omp");
+    assert.equal(name({ "http-referer": "https://omp.sh/" }), "omp");
+    assert.equal(name({ "x-title": "MiniMax Code", "user-agent": "OpenAI/JS 5.0" }), "minimax-code");
+    assert.equal(name({ "user-agent": "MiniMaxCode/0.8.5" }), "minimax-code");
     assert.equal(name({ "user-agent": "autopilot/3.40.0" }), "autopilot");
     assert.equal(name({ "user-agent": "t3code/0.3" }), "t3");
     assert.equal(name({ "x-title": "ZCode" }), "zcode");
@@ -268,6 +272,15 @@ describe("tool-keys.ts", () => {
     assert.equal(client({ "x-dl-harness": "banana", "user-agent": "Go-http-client/1.1" }), "tool:other/go-http-client");
     assert.equal(client({ "user-agent": "weird<client>/1.0 (x)" }), "tool:other/weirdclient");
     assert.equal(toolLabel(new Headers({ "user-agent": "Cursor/1.9" })), "cursor");
+  });
+
+  it("shows which app is behind a library User-Agent from its X-Title", () => {
+    const client = (headers: Record<string, string>) => toolClient(new Headers(headers));
+    assert.equal(client({ "x-title": "My Agent", "user-agent": "OpenAI/JS 5.0" }), "tool:openai-sdk/my-agent");
+    assert.equal(client({ "user-agent": "OpenAI/JS 5.0" }), "tool:openai-sdk");
+    assert.equal(client({ "x-title": "Cline", "user-agent": "OpenAI/JS 5.0" }), "tool:cline");
+    assert.equal(client({ "user-agent": "undici" }), "tool:node");
+    assert.equal(client({ "x-title": "Some App", "user-agent": "node" }), "tool:node/some-app");
   });
 
   it("trusts dl's x-dl-harness over the User-Agent when it names a known dl agent", () => {
