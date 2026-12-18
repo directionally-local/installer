@@ -12,7 +12,7 @@ import { parseTouch, touchFromCampaign, touchFromFlat } from "../src/web-signup.
  * stores. The first touch is written once; the last touch only moves forward.
  */
 
-const KEYS = { OPENAI_API_KEY: "sk_test_dummy", LIQUID_INFERENCE_API_KEY: "sk_test_dummy", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk_test_dummy", OPENRELAY_API_KEY: "sk_test_dummy", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 const NOW = Date.UTC(2026, 11, 10, 10);
 const DAY = 86_400_000;
 

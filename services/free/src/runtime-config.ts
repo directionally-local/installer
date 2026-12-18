@@ -4,7 +4,7 @@ import { isEmailBlocklistEntry } from "./email-guard.js";
 import { BROADCAST_EMAIL_PROVIDERS } from "./email-budget.js";
 import { MAX_TRIAL_DAYS } from "./trials.js";
 import { FREE_PLAN_MODES } from "./free-plan.js";
-import { isFirstChoicePercent, isPriceList, isRegistryModelList, isSellerList, PROVIDER_PLANS, PROVIDER_STATUSES } from "./providers.js";
+import { isFirstChoicePercent, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES } from "./providers.js";
 import { isProviderSlugList, isQuantizationList } from "./routing.js";
 import { isTopupPack } from "./topup-pack.js";
 import { STANDARD_PLANS, type StandardPlan } from "./plans.js";
@@ -160,47 +160,7 @@ export const RUNTIME_SETTINGS = {
   luminalFirstByteTimeoutSeconds: { kind: "seconds", env: "LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS" },
   // Registry providers (providers.ts): `provider<Setting>.<id>`. OpenAI's and Luminal's credit
   // settings keep their names above; `providerCredit.openai` and the like are aliases (ALIASES).
-  /** Liquid Inference "on" or "paused" (the default: it serves nothing until the owner turns it on). */
-  "providerStatus.liquid": { kind: "providerStatus", env: "LIQUID_STATUS" },
-  /** Prepaid Liquid credit, USD; raise it after a top-up. At 80% one alert; at 100% its models are hidden. */
-  "providerCredit.liquid": { kind: "amount", env: "LIQUID_CREDIT_USD" },
-  /** The most Liquid credit everyone but admins may use a week, USD; "none" for no weekly budget. */
-  "providerWeeklyCredit.liquid": { kind: "usd", env: "LIQUID_WEEKLY_CREDIT_USD" },
-  /**
-   * One person's weekly Liquid spend at most, USD, while Liquid is opt-in or Pro-only (then it is
-   * Pro's weekly Kimi ration, shown as "about N tokens"); "none" for no cap.
-   */
-  "providerPersonWeeklyUsd.liquid": { kind: "usd", env: "LIQUID_PERSON_WEEKLY_USD" },
-  /** Liquid opt-in: served only to people who pick its models, held to the per-person cap. */
-  "providerOptIn.liquid": { kind: "flag", env: "LIQUID_OPT_IN" },
-  /**
-   * Who gets Liquid's models: "pro" (the default: dl Pro subscribers and admins; a free account's
-   * request gets 402 provider_limit, reason pro_only, with the Upgrade link) or "all" (every plan,
-   * each held to providerPersonWeeklyUsd.liquid while opt-in). Replaces providerProFirst.liquid.
-   */
-  "providerPlans.liquid": { kind: "providerPlans", env: "LIQUID_PLANS" },
-  /** The Liquid models that are on, by id; [] for none. */
-  "providerModels.liquid": { kind: "models", env: "LIQUID_MODELS" },
-  /** Sellers that may serve Kimi K3.1 Pro on Liquid (exchange `providers.allow`); [] for any that passes the other rules. */
-  "exchangeAllow.kimi-k3.1-pro": { kind: "sellers", env: "LIQUID_ALLOW_KIMI_K3_1_PRO" },
-  /** Kimi K3.1 Pro's price ceilings on Liquid, [input, cache read, output] USD per million tokens. */
-  "exchangeMaxPrices.kimi-k3.1-pro": { kind: "prices", env: "LIQUID_MAX_PRICES_KIMI_K3_1_PRO" },
-  /** Sellers that may serve GLM 5.3 on Liquid. */
-  "exchangeAllow.glm-5.3": { kind: "sellers", env: "LIQUID_ALLOW_GLM_5_3" },
-  /** GLM 5.3's price ceilings on Liquid, [input, cache read, output] USD per million tokens. */
-  "exchangeMaxPrices.glm-5.3": { kind: "prices", env: "LIQUID_MAX_PRICES_GLM_5_3" },
-  /** Sellers that may serve GLM 5.3 Flash on Liquid (default munitoai and tensorx, both zero-retention). */
-  "exchangeAllow.glm-5.3-flash": { kind: "sellers", env: "LIQUID_ALLOW_GLM_5_3_FLASH" },
-  /** GLM 5.3 Flash's price ceilings on Liquid, [input, cache read, output] USD per million tokens. */
-  "exchangeMaxPrices.glm-5.3-flash": { kind: "prices", env: "LIQUID_MAX_PRICES_GLM_5_3_FLASH" },
-  /**
-   * The most of Liquid's weekly credit Kimi K3.1 Pro may use (everyone but admins), USD; past it
-   * Kimi is at its weekly budget while GLM 5.3 Flash still has its share. "none": no share of its own.
-   */
-  "modelWeeklyCredit.liquid.kimi-k3.1-pro": { kind: "usd", env: "LIQUID_WEEKLY_CREDIT_KIMI_K3_1_PRO" },
-  /** The most of Liquid's weekly credit GLM 5.3 Flash may use, USD; past it Open Relay serves GLM 5.3 Flash. "none": no share of its own. */
-  "modelWeeklyCredit.liquid.glm-5.3-flash": { kind: "usd", env: "LIQUID_WEEKLY_CREDIT_GLM_5_3_FLASH" },
-  /** One person's weekly GLM 5.3 Flash spend at most, USD, on every plan, Liquid and Open Relay together; past it DeepSeek serves them until Monday. "none" for no cap. */
+  /** One person's weekly GLM 5.3 Flash spend at most, USD, on every plan, across its upstreams; past it DeepSeek serves them until Monday. "none" for no cap. */
   "modelPersonWeeklyUsd.glm-5.3-flash": { kind: "usd", env: "GLM_5_3_FLASH_PERSON_WEEKLY_USD" },
   /** Open Relay "on" or "paused" (the default: it isn't GLM 5.3 Flash's backup until the owner turns it on). */
   "providerStatus.openrelay": { kind: "providerStatus", env: "OPENRELAY_STATUS" },
@@ -214,17 +174,16 @@ export const RUNTIME_SETTINGS = {
   "providerOptIn.openrelay": { kind: "flag", env: "OPENRELAY_OPT_IN" },
   /** Who gets Open Relay's models: "all" (the default) or "pro". */
   "providerPlans.openrelay": { kind: "providerPlans", env: "OPENRELAY_PLANS" },
-  /** The Open Relay models that are on, by id; [] for none. */
   /**
    * The Open Relay models that are on, by id; [] for none. Kimi K3.1 Pro (moonshotai/kimi-k3.1-pro)
-   * listed here is served by Open Relay first, then by Liquid (models.ts `firstChoice`); DeepSeek
+   * listed here is served by Open Relay, with DeepInfra as its backup; DeepSeek
    * (deepseek/deepseek-v4.1-flash-1017) by Open Relay first only for the people in its
    * `firstChoicePercent` split, and by it as Luminal's backup for everyone else.
    */
   "providerModels.openrelay": { kind: "models", env: "OPENRELAY_MODELS" },
   /** The most of Open Relay's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves DeepSeek. "none": no share of its own. */
   "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": { kind: "usd", env: "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
-  /** The most of Open Relay's weekly budget Kimi K3.1 Pro may use (everyone but admins), USD; past it Liquid serves Kimi. "none": no share of its own. */
+  /** The most of Open Relay's weekly budget Kimi K3.1 Pro may use (everyone but admins), USD; past it DeepInfra serves Kimi. "none": no share of its own. */
   "modelWeeklyCredit.openrelay.kimi-k3.1-pro": { kind: "usd", env: "OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO" },
   /**
    * The share of people, a whole percent 0 to 100, served DeepSeek by Open Relay first; everyone
@@ -258,7 +217,7 @@ export const RUNTIME_SETTINGS = {
   "providerModels.deepinfra": { kind: "models", env: "DEEPINFRA_MODELS" },
   /** The most of DeepInfra's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
   "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": { kind: "usd", env: "DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
-  /** The most of DeepInfra's weekly budget Kimi K3.1 Pro may use (everyone but admins), USD; past it Liquid serves. "none": no share of its own. */
+  /** The most of DeepInfra's weekly budget Kimi K3.1 Pro may use (everyone but admins), USD; past it Kimi's own limits apply. "none": no share of its own. */
   "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": { kind: "usd", env: "DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO" },
   /**
    * The share of people, a whole percent 0 to 100, served DeepSeek by DeepInfra first (after Open
@@ -268,7 +227,7 @@ export const RUNTIME_SETTINGS = {
   "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
   /** ENG-385: force DeepInfra's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
   "percent.force.deepinfra.deepseek-v4.1-flash-1017": { kind: "percentForce" },
-  /** The share of people, a whole percent 0 to 100, served Kimi by DeepInfra first (after Open Relay, before Liquid). 0 (the default): nobody. */
+  /** Unused for Kimi K3.1 Pro now that DeepInfra is its backup upstream, not a first choice; kept so existing config keeps validating. 0 (the default): nobody. */
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO" },
   /** ENG-385: force DeepInfra's Kimi share above the 10% canary cap (true), or clear the force (null). */
   "percent.force.deepinfra.kimi-k3.1-pro": { kind: "percentForce" },
@@ -664,10 +623,6 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       return typeof value === "string" && (PROVIDER_PLANS as readonly string[]).includes(value) ? value : "invalid";
     case "models":
       return Array.isArray(value) && isRegistryModelList(value) ? [...value] : "invalid";
-    case "sellers":
-      return Array.isArray(value) && isSellerList(value) ? value.map((v) => v.trim()) : "invalid";
-    case "prices":
-      return Array.isArray(value) && isPriceList(value) ? [...value] : "invalid";
     case "githubIds": {
       if (!Array.isArray(value) || value.length > 500) return "invalid";
       const ids = value.map((v) => (typeof v === "string" && /^\d{1,16}$/.test(v.trim()) ? Number(v.trim()) : v));
@@ -740,8 +695,6 @@ const RULES: Record<Kind, string> = {
   providerStatus: '"on" or "paused"',
   providerPlans: '"pro" (dl Pro and admins only) or "all"',
   models: 'a list of the provider\'s model ids, e.g. ["moonshotai/kimi-k3.1-pro"], or [] for none',
-  sellers: 'a list of up to 10 seller handles, e.g. ["deeprelay"], or [] for any seller that passes the other rules',
-  prices: "three prices, [input, cache read, output], USD per million tokens",
   githubIds: 'a list of up to 500 numeric GitHub ids, e.g. [12345, 67890], or [] for none',
   couponId: 'a Stripe coupon id (letters, digits, - and _), or "none" to turn the offer off',
   percent: 'a whole percent, 1 to 100',

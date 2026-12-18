@@ -1,20 +1,19 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, exchangeBlock, liquidCompletion, liquidStream, luminalUsage, MODEL, openRelayCompletion, openRelayStream, openRelayUsage, sse, usage, type Service } from "./harness.js";
+import { ADMIN_ID, createService, luminalUsage, MODEL, openRelayCompletion, openRelayStream, openRelayUsage, sse, usage, type Service } from "./harness.js";
 import { clientReply, scrubUpstream } from "../src/client-reply.js";
 
 /**
  * What an upstream says it cost never reaches a client (client-reply.ts): OpenRouter's
- * `usage.cost`, Open Relay's `openrelay` block and cost header, Liquid's `exchange` block, any
- * `cost` block, streamed or not, on /v1/chat/completions and /anthropic. The service still records
- * the cost; the client keeps `model` and the standard `usage` token counts.
+ * `usage.cost`, Open Relay's `openrelay` block and cost header, any `cost` block, streamed or
+ * not, on /v1/chat/completions and /anthropic. The service still records the cost; the client
+ * keeps `model` and the standard `usage` token counts.
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const GLM_FLASH = "z-ai/glm-5.3-flash";
 const OPENRELAY_ON = { OPENRELAY_API_KEY: "or_test_secret", OPENRELAY_STATUS: "on" };
-const LIQUID_ON = { LIQUID_INFERENCE_API_KEY: "sk-liquid-test", LIQUID_STATUS: "on", LIQUID_PLANS: "all" };
 
 /** Field names that would give an upstream's price away (the `model` it reports stays, by decision). */
 const LEAKS = /cost|nano_usd|"usd"|"openrelay"|"exchange"|charge|supplier|"provider"|priced_at|estimated_usd/i;
@@ -66,7 +65,6 @@ describe("scrubUpstream", () => {
       usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cost: 0.001, is_byok: false, cost_details: { upstream_inference_cost: 0.001 }, prompt_tokens_details: { cached_tokens: 40 }, completion_tokens_details: { reasoning_tokens: 3 } },
       cost: COST_BLOCK,
       openrelay: { cost_nano_usd: 23_355, priced_at: "online" },
-      exchange: exchangeBlock(0.0002),
     };
     assert.equal(scrubUpstream(body), true);
     assert.deepEqual(body, {
@@ -156,15 +154,6 @@ describe("no upstream cost reaches a client", () => {
     }
     const credits = (db(service).prepare("SELECT credit_usd FROM requests ORDER BY id").all() as Array<{ credit_usd: number }>).map((row) => row.credit_usd);
     assert.deepEqual(credits, [0.000023355, 0.000023355]);
-  });
-
-  it("Liquid: the exchange block leaves the answer, streamed or not", async () => {
-    const { service, token } = await member(LIQUID_ON);
-    service.setLiquid((body) => (body.stream ? liquidStream(luminalUsage(100, 10), 0.0002) : liquidCompletion(luminalUsage(100, 10), 0.0002)));
-    for (const stream of [false, true]) {
-      const text = await clean(await chat(service, token, KIMI, { stream }));
-      assert.equal(usageOf(text).completion_tokens, 10);
-    }
   });
 
   it("Luminal through /anthropic: no cost in the Claude Code answer, streamed or not", async () => {

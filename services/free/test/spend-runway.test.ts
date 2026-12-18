@@ -57,12 +57,12 @@ async function tick(service: Service, at = service.clock.now): Promise<void> {
 }
 
 describe("global caps: every provider's free spend", () => {
-  it("adds OpenRouter cash and OpenAI, Luminal, Liquid and Open Relay credit; admins and paid usage are left out", async () => {
+  it("adds OpenRouter cash and OpenAI, Luminal, DeepInfra and Open Relay credit; admins and paid usage are left out", async () => {
     const service = await createService({ ALERT_WEBHOOK_URL: HOOK });
     await record(service, { upstream: "openrouter", usd: 1 });
     await record(service, { upstream: "openai", usd: 2 });
     await record(service, { upstream: "luminal", usd: 4 });
-    await record(service, { upstream: "liquid", usd: 8, model: "moonshotai/kimi-k3.1-pro" });
+    await record(service, { upstream: "deepinfra", usd: 8, model: "z-ai/glm-5.3-flash" });
     await record(service, { upstream: "openrelay", usd: 16, model: "z-ai/glm-5.3-flash" });
     // Not counted: an admin's and paid usage, on every provider.
     for (const upstream of ["openrouter", "openai", "luminal", "openrelay"] as const) {
@@ -96,7 +96,7 @@ describe("global caps: every provider's free spend", () => {
     const service = await createService({ OPEN_ADMISSION: "true", ALERT_WEBHOOK_URL: HOOK, GLOBAL_WEEKLY_USD_CAP: "none", GLOBAL_TOTAL_USD_CAP: "20" });
     const { access_token: token } = await service.signIn({ id: 100, login: "alice" });
     await record(service, { upstream: "openai", usd: 12, at: NOW - 14 * DAY });
-    await record(service, { upstream: "liquid", usd: 8, at: NOW - 7 * DAY, model: "moonshotai/kimi-k3.1-pro" });
+    await record(service, { upstream: "deepinfra", usd: 8, at: NOW - 7 * DAY, model: "z-ai/glm-5.3-flash" });
     const response = await service.request("POST", "/v1/chat/completions", { token, ip: "10.8.0.2", body: { model: MODEL, messages: [{ role: "user", content: "hi" }] } });
     assert.equal(response.status, 503);
     assert.equal(((await response.json()) as { error: { code: string } }).error.code, "global_total_budget_reached");
@@ -144,16 +144,16 @@ describe("runway: the checks", () => {
     const providers = [
       { id: "openai", name: "OpenAI", balanceUsd: 5000, usedUsd: 500, dayUsd: 100 }, // 45 days
       { id: "luminal", name: "Luminal", balanceUsd: 2000, usedUsd: 1700, dayUsd: 50 }, // 6 days
-      { id: "liquid", name: "Liquid Inference", balanceUsd: 100, usedUsd: 90, dayUsd: 5 }, // 2 days
+      { id: "deepinfra", name: "DeepInfra", balanceUsd: 100, usedUsd: 90, dayUsd: 5 }, // 2 days
       { id: "openrelay", name: "Open Relay", balanceUsd: 200, usedUsd: 190, dayUsd: 0 }, // no burn
       { id: "none", name: "No balance", balanceUsd: 0, usedUsd: 0, dayUsd: 5 },
     ];
-    assert.deepEqual(keys({ providers }), ["credit:luminal", "credit:liquid"]);
-    assert.deepEqual(keys({ providers, alertDays: 3 }), ["credit:liquid"]);
+    assert.deepEqual(keys({ providers }), ["credit:luminal", "credit:deepinfra"]);
+    assert.deepEqual(keys({ providers, alertDays: 3 }), ["credit:deepinfra"]);
     assert.deepEqual(keys({ providers, alertDays: 0 }), [], "0 turns it off");
     const lines = runwayFindings({ ...base, providers }).map((finding) => finding.line);
     assert.match(lines[0]!, /Luminal credit: \$300 of \$2,000 left; at the last 24 hours' \$50 it runs out in about 6 days/);
-    assert.match(lines[1]!, /providerCredit\.liquid/);
+    assert.match(lines[1]!, /providerCredit\.deepinfra/);
   });
 
   it("reports the total cap within runwayTotalCapShare of its end", () => {
@@ -165,7 +165,7 @@ describe("runway: the checks", () => {
   });
 
   it("puts every new condition in one email", () => {
-    const alert = runwayAlert(runwayFindings({ ...base, weekUsd: 250, totalUsd: 6900, providers: [{ id: "liquid", name: "Liquid Inference", balanceUsd: 100, usedUsd: 90, dayUsd: 5 }] }));
+    const alert = runwayAlert(runwayFindings({ ...base, weekUsd: 250, totalUsd: 6900, providers: [{ id: "deepinfra", name: "DeepInfra", balanceUsd: 100, usedUsd: 90, dayUsd: 5 }] }));
     assert.equal(alert.subject, "dl free tier: runway: weekly cap on pace to be reached (+2 more)");
     assert.equal(alert.text.split("\n").filter((line) => line.startsWith("- ")).length, 3);
   });

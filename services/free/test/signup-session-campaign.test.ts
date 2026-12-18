@@ -13,7 +13,7 @@ import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
  * are identified by `identities`, not by `people.github_id`).
  */
 
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 const NOW = Date.UTC(2026, 11, 10, 10);
 const CAMPAIGN = { source: "lucentcode", medium: "partner", campaign: "lucentcode", ref: "" };
 

@@ -58,7 +58,7 @@ describe("crediting tokens back", () => {
 
   it("gives a Free plan account its week back on the plan's meter, so a refused account can chat again", async () => {
     const NOW = Date.UTC(2026, 10, 26, 9);
-    const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+    const KEYS = { OPENAI_API_KEY: "sk-openai-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
     // 286 counted a request against a 321-counted week (free-plan.test.ts): the 3rd is refused.
     const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" }, { userEmail: true, email: true });
     service.clock.now = NOW;

@@ -1,14 +1,14 @@
 /**
  * What an upstream says about itself never reaches a client: its cost, price, credit or charge
- * (OpenRouter's `usage.cost` and `cost_details`, Open Relay's `openrelay.cost_nano_usd`, Liquid's
- * `exchange` block, any `cost` block), the host that served the request (OpenRouter's `provider`,
- * an error's `metadata`), and headers about any of it. The service reads all of that before this
+ * (OpenRouter's `usage.cost` and `cost_details`, Open Relay's `openrelay.cost_nano_usd`, any
+ * `cost` block), the host that served the request (OpenRouter's `provider`, an error's
+ * `metadata`), and headers about any of it. The service reads all of that before this
  * runs (sse.ts meterStream, the non-streamed settle) and keeps it in its own records; the client
  * gets the answer, the `model` and the standard `usage` token counts, which agents rely on.
  */
 
 /** Top-level fields of a completion or chunk that are the upstream's own, removed whole. */
-const UPSTREAM_FIELDS = new Set(["cost", "openrelay", "exchange", "provider"]);
+const UPSTREAM_FIELDS = new Set(["cost", "openrelay", "provider"]);
 
 /**
  * The top-level fields a chat completion or chunk may carry to a client: OpenAI's, plus `error`
@@ -27,7 +27,7 @@ function isCompletion(value: Record<string, unknown>): boolean {
 const MONEY_KEY = /cost|price|credit|charge|billing|usd|byok/i;
 
 /** A response header about money or the upstream; dl's own `x-dl-*` headers stay. */
-const UPSTREAM_HEADER = /cost|price|credit|charge|billing|openrelay|openrouter|exchange|upstream|provider/i;
+const UPSTREAM_HEADER = /cost|price|credit|charge|billing|openrelay|openrouter|upstream|provider/i;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -67,7 +67,7 @@ export function scrubUpstream(parsed: unknown): boolean {
   // carries its raw answer. dl's own refusals keep their fields: a plan's price is dl's, and
   // `provider` there is the limit's name (provider_limit), which Autopilot reads.
   if (isObject(parsed.error)) {
-    for (const key of ["metadata", "cost", "openrelay", "exchange"]) {
+    for (const key of ["metadata", "cost", "openrelay"]) {
       if (key in parsed.error) {
         delete parsed.error[key];
         changed = true;

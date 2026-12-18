@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, adminSignIn, completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, completion, createService, luminalUsage, MODEL, type Service, openRelayCompletion, openRelayUsage } from "./harness.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { accountObjectName, parseAccountId } from "../src/accounts.js";
 import { DEFAULT_GRANT_DAYS, MAX_GRANT_REAL_TOKENS, parseTokenGrant, TOKEN_GRANT_USAGE } from "../src/grant.js";
@@ -21,7 +21,7 @@ import { realTokenLabel } from "../src/topup-pack.js";
 type TopupRow = { id: string; tokens: number; used: number; created_at: number; expires_at: number; usd: number | null; used_usd: number; model: string | null };
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 // One request of luminalUsage(4000, 10, 3800) counts 200 x 1 + 3800 x 0.02 + 10 = 286.
 // A 5,000 real-token week (95.5% caching applied) is 321 counted: the 3rd request is over.
 const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
@@ -230,7 +230,7 @@ describe("an admin's one-time token grant: never Kimi", () => {
     assert.equal(await service.account(8620).setPlanTier("plus"), true);
     // The fallback off: past Kimi's meter the plan refuses, which is where the grant takes over.
     assert.equal((await service.request("POST", "/v1/plan/fallback", { token, body: { on: false } })).status, 200);
-    service.setLiquid(() => liquidCompletion(luminalUsage(1_000, 10), 0.3));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(1_000, 10)));
     // Use up the plan's week (one budget, ENG-281): 4M uncached counts ~4M, so five requests are
     // past Plus's 300M budget's 19.23M counted and the next DeepSeek request is refused.
     service.setLuminal(() => completion(luminalUsage(4_000_000, 10)));
@@ -245,7 +245,7 @@ describe("an admin's one-time token grant: never Kimi", () => {
     // budget spent, which takes it past its 64 counted tokens.
     const ownKimi = await chat(service, token, KIMI);
     assert.equal(ownKimi.status, 200, await ownKimi.clone().text());
-    assert.equal(service.calls.liquid.length, 1, "Kimi served from its own allowance");
+    assert.equal(service.calls.openrelay.length, 1, "Kimi served from its own allowance");
     await service.settle();
     const kimiUsedUp = await chat(service, token, KIMI);
     assert.equal(kimiUsedUp.status, 402, "Kimi's own meter is used up and the fallback is off");
@@ -257,7 +257,7 @@ describe("an admin's one-time token grant: never Kimi", () => {
 
     const answer = await chat(service, token, KIMI);
     assert.equal(answer.status, 200, await answer.clone().text());
-    assert.equal(service.calls.liquid.length, 1, "Kimi not served again: its own meter is used up");
+    assert.equal(service.calls.openrelay.length, 1, "Kimi not served again: its own meter is used up");
     assert.equal(answer.headers.get("x-dl-fallback"), MODEL, "DeepSeek answered, not the Kimi asked for");
     assert.equal(answer.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
     await service.settle();

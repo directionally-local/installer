@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MODEL, NOW, openaiResponse, responsesUsage, sse, usage, type OpenRouterHandler, type Service } from "./harness.js";
+import { ADMIN_ID, completion, createService, luminalUsage, MODEL, NOW, openaiResponse, responsesUsage, sse, usage, type OpenRouterHandler, type Service, openRelayCompletion, openRelayUsage } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { approxTokens, countedFactor, countedLimit, planBudget, planBudgetMeter, planBudgetRealTokens, planBudgetUsed, planCost, planLimitFor, planLimits, PLAN_DEFAULTS, usdPerMillionReal } from "../src/plans.js";
 import { ULTRAFAST_MODEL, creditPrices, modelById } from "../src/models.js";
@@ -24,7 +24,7 @@ const HY4 = "tencent/hy4-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const SOL = "gpt-6.1-sol";
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on" };
 const DAY = 86_400_000;
 const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, ...vars });
 
@@ -104,9 +104,9 @@ describe("paid plans: the numbers", () => {
   it("costs a fully used Max more than $80 a month: DeepSeek alone at the measured cost", () => {
     const measured = (model: string) => (model === MODEL ? 0.019 : usdPerMillionReal(creditPrices(modelById(model)!)));
     const max = planCost("max", config(), measured);
-    // 1B x $0.019 = $19 a week, $82.33 a month; Kimi's own 4M (ENG-310) x $0.4117 = $1.65 a week, $7.14 a month.
+    // 1B x $0.019 = $19 a week, $82.33 a month; Kimi's own 4M (ENG-310) on Open Relay x $0.249 = $1.00 a week, $4.32 a month.
     assert.equal(Math.round(max.lines[0]!.usdPerMonth * 100) / 100, 82.33);
-    assert.equal(Math.round(max.lines[1]!.usdPerMonth * 100) / 100, 7.14);
+    assert.equal(Math.round(max.lines[1]!.usdPerMonth * 100) / 100, 4.32);
     assert.ok(max.usdPerMonth > 80);
     const atList = planCost("max", config(), (model) => usdPerMillionReal(creditPrices(modelById(model)!)));
     assert.equal(Math.round(atList.lines[0]!.usdPerMonth * 100) / 100, 52.76);
@@ -361,11 +361,11 @@ describe("paid plans: through the API", () => {
     assert.equal(error.code, "provider_limit");
     assert.equal(error.reason, "not_in_plan");
     assert.equal(error.alternative, MODEL);
-    assert.equal(service.calls.liquid.length, 0);
+    assert.equal(service.calls.openrelay.length, 0);
   });
 
   it("words a paused provider for a paying plan without free-tier language", async () => {
-    const { service, token } = await world({ LIQUID_STATUS: "paused" });
+    const { service, token } = await world({ OPENRELAY_STATUS: "paused" });
     await subscribe(service, "plus");
     const refused = await chat(service, token, KIMI);
     assert.equal(refused.status, 402);
@@ -380,13 +380,13 @@ describe("paid plans: through the API", () => {
     const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
     await subscribe(service, "plus");
     // 120,000 fresh tokens: more than the 100,000 counted Kimi tokens this test gives the plan.
-    service.setLiquid(() => liquidCompletion(luminalUsage(120_000, 10), 0.3));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(120_000, 10)));
     const first = await chat(service, token, KIMI);
     assert.equal(first.status, 200);
-    assert.equal(service.calls.liquid.length, 1);
+    assert.equal(service.calls.openrelay.length, 1);
     const second = await chat(service, token, KIMI);
     assert.equal(second.status, 200);
-    assert.equal(service.calls.liquid.length, 1, "DeepSeek served");
+    assert.equal(service.calls.openrelay.length, 1, "DeepSeek served");
     assert.equal(service.calls.luminal.length, 1);
     assert.equal(second.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
     assert.equal(second.headers.get("x-dl-fallback"), MODEL, "the model that answered, not the Kimi asked for");
@@ -404,7 +404,7 @@ describe("paid plans: through the API", () => {
     await subscribe(service, "plus");
     const set = await service.request("POST", "/v1/plan/fallback", { token, ip: ip(), body: { on: false } });
     assert.equal(set.status, 200);
-    service.setLiquid(() => liquidCompletion(luminalUsage(120_000, 10), 0.3));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(120_000, 10)));
     assert.equal((await chat(service, token, KIMI)).status, 200);
     const refused = await chat(service, token, KIMI);
     assert.equal(refused.status, 402);
@@ -418,7 +418,7 @@ describe("paid plans: through the API", () => {
   it("puts the notice first in a stream, as its own chunk, which Claude Code's translation shows as text", async () => {
     const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
     await subscribe(service, "plus");
-    service.setLiquid(() => liquidCompletion(luminalUsage(120_000, 10), 0.3));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(120_000, 10)));
     await chat(service, token, KIMI);
     service.setLuminal(() => sse([JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" } }] }), JSON.stringify({ choices: [], usage: luminalUsage(100, 1) })]));
     const response = await chat(service, token, KIMI, { stream: true });
@@ -484,7 +484,7 @@ describe("paid plans: through the API", () => {
   it("keeps dl Pro's old rules while paidPlans is off", async () => {
     const { service, token } = await world({ PAID_PLANS: "false" });
     await subscribe(service, "starter");
-    service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 0.0001));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
     // Kimi is a Pro perk under the old rules; Starter wouldn't include it.
     assert.equal((await chat(service, token, KIMI)).status, 200);
   });
@@ -498,11 +498,9 @@ describe("paid plans: through the API", () => {
       service.request("POST", "/anthropic/v1/messages", { ip: ip(), headers: { "x-api-key": key, "anthropic-version": "2023-06-01" }, body: { model, max_tokens: 100, metadata: { user_id: "user_1_account_2_session_abcdef12-3456" }, messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] }] } });
     assert.equal((await message("claude-sonnet-4-5")).status, 200);
     assert.equal(service.calls.luminal.at(-1)!.body.model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
-    service.setLiquid(() => liquidCompletion(luminalUsage(100, 10), 0.0001));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10)));
     assert.equal((await message(KIMI)).status, 200);
-    assert.equal(service.calls.liquid.length, 1);
-    // Kimi's prompt cache lives on one seller: Claude Code's session keeps the conversation there.
-    assert.equal(service.calls.liquid[0]!.body.session_id, "abcdef12-3456");
+    assert.equal(service.calls.openrelay.length, 1);
     const view = await usageOf(service, token);
     assert.ok(view.tools.some((row: Record<string, unknown>) => String(row.tool).startsWith("tool:")));
   });
@@ -665,11 +663,11 @@ describe("Kimi K3.1: its own weekly allowance, outside the shared budget (ENG-31
     assert.ok(spent, "the budget is spent");
     const deepseekCalls = service.calls.luminal.length;
     // Kimi still serves from its own allowance (60,000 fresh tokens: 60,010 counted of 96,150).
-    service.setLiquid(() => liquidCompletion(luminalUsage(60_000, 10), 0.3));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(60_000, 10)));
     const kimi = await chat(service, token, KIMI);
     assert.equal(kimi.status, 200, await kimi.clone().text());
     assert.equal(kimi.headers.get("x-dl-fallback"), null);
-    assert.equal(service.calls.liquid.length, 1);
+    assert.equal(service.calls.openrelay.length, 1);
     await service.settle();
     // Past Kimi's allowance the DeepSeek fallback would spend the budget, which is gone: the budget refusal.
     const past = await chat(service, token, KIMI);
@@ -678,7 +676,7 @@ describe("Kimi K3.1: its own weekly allowance, outside the shared budget (ENG-31
     const third = await chat(service, token, KIMI);
     assert.equal(third.status, 402);
     assert.equal((await errorOf(third)).reason, "budget");
-    assert.equal(service.calls.liquid.length, 2);
+    assert.equal(service.calls.openrelay.length, 2);
     assert.equal(service.calls.luminal.length, deepseekCalls, "no DeepSeek fallback past a spent budget");
   });
 });

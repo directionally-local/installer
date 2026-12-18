@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { completion, createService, luminalUsage, MODEL, type Service, openRelayCompletion, openRelayUsage } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { BUDGET_UNITS, budgetAsker, budgetRate, planBudgetUsed } from "../src/plans.js";
 import { backfillBudgetUsage, budgetUsageUnits } from "../src/plan-meter.js";
@@ -20,9 +20,9 @@ const HY4 = "tencent/hy4-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const DAY = 86_400_000;
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on" };
-/** GLM's two live upstreams on, Liquid paused: both fail, so DeepSeek's fallback serves. */
-const GLM_KEYS = { ...KEYS, LIQUID_STATUS: "paused", DEEPINFRA_API_KEY: "di_test", DEEPINFRA_STATUS: "on", OPENRELAY_API_KEY: "or_test", OPENRELAY_STATUS: "on" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on" };
+/** GLM's two live upstreams on, both fail, so DeepSeek's fallback serves. */
+const GLM_KEYS = { ...KEYS, DEEPINFRA_API_KEY: "di_test", DEEPINFRA_STATUS: "on", OPENRELAY_API_KEY: "or_test", OPENRELAY_STATUS: "on" };
 const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, ...KEYS, ...vars });
 
 let ips = 0;
@@ -141,7 +141,7 @@ describe("ENG-428: through the API", () => {
     const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
     await subscribe(service, "plus");
     // 30,000 counted uses up Kimi's 6,410 counted allowance in one request.
-    service.setLiquid(() => liquidCompletion(luminalUsage(30_000, 0), 0.3));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(30_000, 0)));
     assert.equal((await chat(service, token, KIMI)).status, 200);
     service.setLuminal(() => completion(luminalUsage(30_000, 0)));
     const second = await chat(service, token, KIMI);
@@ -155,7 +155,7 @@ describe("ENG-428: through the API", () => {
   it("Kimi served by Kimi draws nothing from the budget", async () => {
     const { service, token } = await world();
     await subscribe(service, "plus");
-    service.setLiquid(() => liquidCompletion(luminalUsage(30_000, 0), 0.3));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(30_000, 0)));
     assert.equal((await chat(service, token, KIMI)).status, 200);
     assert.deepEqual(budgetRows(service), []);
     const state = await service.account(100).planState(service.clock.now, PLAN_METER_MODELS);

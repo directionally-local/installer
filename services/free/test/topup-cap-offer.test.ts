@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { completion, createService, liquidCompletion, luminalUsage, MODEL, type Service } from "./harness.js";
+import { completion, createService, luminalUsage, MODEL, type Service, openRelayCompletion, openRelayUsage } from "./harness.js";
 import { renderUserEmail, USER_EMAILS } from "../src/user-emails.js";
 import { packWeekLimitMessage } from "../src/topup-pack.js";
 
@@ -98,11 +98,11 @@ describe("the cap-hit pack line: a paid plan's 402", () => {
   });
 
   it("a Kimi-only cap with DeepSeek room gets no pack line and no plan_cap email", async () => {
-    const { service, token } = await world({ LIQUID_INFERENCE_API_KEY: "test-liquid", LIQUID_STATUS: "on", PLAN_TOKENS_PLUS_KIMI: "1000" });
+    const { service, token } = await world({ OPENRELAY_API_KEY: "test-openrelay", OPENRELAY_STATUS: "on", PLAN_TOKENS_PLUS_KIMI: "1000" });
     await subscribe(service, "plus");
     // No fallback: a Kimi cap is a refusal, not a DeepSeek request in its place.
     await service.account(100).setPlanFallback(false);
-    service.setLiquid(() => liquidCompletion(luminalUsage(2000, 10)));
+    service.setOpenRelay(() => openRelayCompletion(openRelayUsage(2000, 10)));
     assert.equal((await chat(service, token, KIMI)).status, 200);
     await service.settle();
     const refused = await chat(service, token, KIMI);

@@ -20,7 +20,7 @@ import { adminCookie } from "./admin-web.js";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const NOW = Date.UTC(2026, 10, 26, 9); // a Thursday
 const WEEK = 7 * 86_400_000;
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 // One request of luminalUsage(4000, 10, 3800) counts 200 x 1 + 3800 x 0.02 + 10 = 286. A 5,000
 // real-token week (95.5% caching applied) is 321 counted: the 2nd request crosses 80%, the 3rd is refused.
 const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };

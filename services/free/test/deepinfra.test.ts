@@ -84,7 +84,7 @@ describe("DeepInfra: settings", () => {
     );
     assert.deepEqual(
       upstreamsOf(modelById(KIMI)!).map((upstream) => upstream.provider),
-      ["openrelay", "deepinfra", "liquid"],
+      ["openrelay", "deepinfra"],
     );
   });
 

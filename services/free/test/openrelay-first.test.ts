@@ -1,18 +1,19 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, liquidCompletion, luminalUsage, MODEL, servedRecently, type Service } from "./harness.js";
+import { ADMIN_ID, completion, createService, luminalUsage, MODEL, servedRecently, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { creditPrices, isFirstChoice, modelById, onUpstream, upstreamsOf } from "../src/models.js";
 import { contextTooLong, firstChoiceUpstreams, isRegistryModelList, providerSettings, registryRoute } from "../src/providers.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
- * Open Relay as the first-choice upstream of DeepSeek V4.1 Flash and Kimi K3.1 Pro (models.ts
- * `firstChoice`): off until `providerModels.openrelay` lists them and Open Relay is on; then it
- * serves first, and the model's usual upstream (DeepSeek: Luminal; Kimi: Liquid) serves on a
- * failure before anything reaches the client (429, 5xx, a timeout, a prompt longer than Open
- * Relay takes) or once Open Relay's budget is used. GLM 5.3 Flash stays off unless listed.
+ * Open Relay as the first-choice upstream of DeepSeek V4.1 Flash and the own upstream of Kimi
+ * K3.1 Pro and backup of GLM 5.3 Flash (models.ts): off until `providerModels.openrelay` lists
+ * them and Open Relay is on; then it serves first for DeepSeek (Luminal serves on a failure
+ * before anything reaches the client: 429, 5xx, a timeout, a prompt longer than Open Relay takes)
+ * or once Open Relay's budget is used. Kimi fails over to DeepInfra. GLM 5.3 Flash stays off
+ * unless listed.
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
@@ -21,7 +22,6 @@ const KEY = "or_test_secret";
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
 /** Open Relay on for DeepSeek and Kimi only (GLM 5.3 Flash off), first for everyone on DeepSeek. */
 const FIRST = { OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on", OPENRELAY_MODELS: `${MODEL},${KIMI}`, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" };
-const LIQUID = { LIQUID_INFERENCE_API_KEY: "sk-architect-test-secret", LIQUID_STATUS: "on" };
 
 let ips = 0;
 const ip = () => `10.13.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
@@ -63,22 +63,22 @@ function answer(usage: Record<string, unknown>, costNanoUsd?: number): Response 
 }
 
 describe("Open Relay first: settings", () => {
-  it("is tried before DeepSeek's and Kimi's own upstreams, at its own prices", () => {
+  it("is tried before DeepSeek's own upstream, and serves Kimi and GLM 5.3 Flash, at its own prices", () => {
     const deepseek = modelById(MODEL)!;
     const kimi = modelById(KIMI)!;
     assert.deepEqual(upstreamsOf(deepseek).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["fireworks", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"], ["openrelay", "openrelay/deepseek-v4.1-flash"], ["deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1214"], ["autoloops", "deepseek-v4.1-flash"], ["luminal", "deepseek-ai/DeepSeek-V4.1-Flash-1214"]]);
-    assert.deepEqual(upstreamsOf(kimi).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["openrelay", "openrelay/kimi-k3.1-pro"], ["deepinfra", "moonshotai/Kimi-K3.1-Pro"], ["liquid", "kimi-k3.1-pro"]]);
+    assert.deepEqual(upstreamsOf(kimi).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["openrelay", "openrelay/kimi-k3.1-pro"], ["deepinfra", "moonshotai/Kimi-K3.1-Pro"]]);
     assert.deepEqual(creditPrices(onUpstream(deepseek, "openrelay")), { input: 0.035, cached: 0.01, output: 0.33 });
     assert.deepEqual(creditPrices(onUpstream(kimi, "openrelay")), { input: 0.24, cached: 0.2, output: 7 });
-    // On Open Relay, Kimi carries no exchange rules; the person's allowance prices stay the model's.
-    assert.equal(onUpstream(kimi, "openrelay").exchange, undefined);
+    // The person's allowance prices stay the model's.
     assert.deepEqual(onUpstream(deepseek, "openrelay").prices, deepseek.prices);
     assert.ok(isFirstChoice(deepseek, "openrelay") && !isFirstChoice(deepseek, "luminal"));
+    assert.ok(!isFirstChoice(kimi, "openrelay"), "Kimi's own provider is Open Relay");
   });
 
-  it("is off by default: Open Relay's default models leave them out, and GLM 5.3 Flash stays off when only they are listed", () => {
+  it("is off by default: Open Relay's default models leave DeepSeek out, and GLM 5.3 Flash stays off when only DeepSeek and Kimi are listed", () => {
     const defaults = readFreeConfig({ ...BASE_ENV, OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on" });
-    assert.deepEqual(providerSettings(defaults, "openrelay").models, [GLM_FLASH]);
+    assert.deepEqual(providerSettings(defaults, "openrelay").models, [KIMI, GLM_FLASH]);
     assert.deepEqual(firstChoiceUpstreams(defaults, modelById(MODEL)!, { usedUsd: {}, weekUsd: {} }), []);
     const on = readFreeConfig({ ...BASE_ENV, ...FIRST });
     assert.deepEqual(providerSettings(on, "openrelay").models, [MODEL, KIMI]);
@@ -95,11 +95,11 @@ describe("Open Relay first: settings", () => {
     assert.deepEqual(firstChoiceUpstreams(config, deepseek, { usedUsd: { openrelay: 200 }, weekUsd: {} }), []);
     assert.deepEqual(firstChoiceUpstreams(config, deepseek, { usedUsd: {}, weekUsd: { openrelay: 25 } }), []);
     assert.deepEqual(firstChoiceUpstreams(config, deepseek, { usedUsd: {}, weekUsd: {}, modelWeekUsd: { [`openrelay:${MODEL}`]: 3 } }), []);
-    // Kimi: Liquid serves alone, and the block named is Liquid's own.
+    // Kimi: Open Relay is its own provider, so its block is Kimi's own; no other upstream is configured here.
     const kimi = modelById(KIMI)!;
-    const liquid = readFreeConfig({ ...BASE_ENV, ...FIRST, ...LIQUID });
-    assert.deepEqual(registryRoute(liquid, kimi, { usedUsd: {}, weekUsd: { openrelay: 25 } }).upstreams, ["liquid"]);
-    assert.deepEqual(registryRoute(liquid, kimi, { usedUsd: {}, weekUsd: {} }).upstreams, ["openrelay", "liquid"]);
+    assert.deepEqual(registryRoute(config, kimi, { usedUsd: {}, weekUsd: { openrelay: 25 } }).upstreams, []);
+    assert.deepEqual(registryRoute(config, kimi, { usedUsd: {}, weekUsd: { openrelay: 25 } }).block, "weekly_budget");
+    assert.deepEqual(registryRoute(config, kimi, { usedUsd: {}, weekUsd: {} }).upstreams, ["openrelay"]);
   });
 
   it("knows Open Relay's context error", () => {
@@ -222,36 +222,34 @@ describe("Open Relay first: DeepSeek", () => {
 });
 
 describe("Open Relay first: Kimi K3.1 Pro", () => {
-  it("serves on Open Relay first in its shape, then Liquid on a failure", async () => {
-    const { service, admin } = await member({ ...FIRST, ...LIQUID });
+  it("serves on Open Relay in its shape, then DeepInfra on a failure", async () => {
+    const { service, admin } = await member({ ...FIRST, DEEPINFRA_API_KEY: "di-test", DEEPINFRA_STATUS: "on" });
     service.setOpenRelay(() => answer(cachedUsage(5_000, 4_864, 16), 1_096_560));
     assert.equal((await chat(service, admin, KIMI)).status, 200);
     const sent = service.calls.openrelay[0]!.body;
     assert.equal(sent.model, "openrelay/kimi-k3.1-pro");
-    assert.equal(sent.exchange, undefined);
-    assert.equal(service.calls.liquid.length, 0);
+    assert.equal(service.calls.deepinfra.length, 0);
     service.setOpenRelay(() => Response.json({ error: { type: "api_error" } }, { status: 503 }));
-    service.setLiquid(() => liquidCompletion(luminalUsage(100, 10)));
+    service.setDeepInfra(() => completion(luminalUsage(100, 10)));
     const response = await chat(service, admin, KIMI);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("x-dl-fallback"), null);
     assert.deepEqual(rows(service).map((row) => [row.model, row.upstream, row.status]), [
       [KIMI, "openrelay", "ok"],
       [KIMI, "openrelay", "upstream_error"],
-      [KIMI, "liquid", "ok"],
+      [KIMI, "deepinfra", "ok"],
     ]);
     assert.equal(rows(service)[0]!.credit_usd, 0.00109656);
   });
 
-  it("keeps Kimi a dl Pro perk on Open Relay, and listed under Open Relay (never retired Liquid)", async () => {
-    const { service, token } = await member({ ...FIRST, ...LIQUID });
+  it("keeps Kimi a dl Pro perk on Open Relay, and listed under Open Relay", async () => {
+    const { service, token } = await member(FIRST);
     const refused = await chat(service, token, KIMI);
     assert.equal(refused.status, 402);
     assert.equal(((await refused.json()) as { error: { reason: string } }).error.reason, "pro_only");
     assert.equal(service.calls.openrelay.length, 0);
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
     assert.ok(pub.providers.find((provider) => provider.id === "openrelay")!.models.some((model: Record<string, any>) => model.id === KIMI));
-    assert.equal(pub.providers.some((provider) => provider.id === "liquid"), false);
   });
 
   it("GLM 5.3 Flash stays off on Open Relay while only DeepSeek and Kimi are listed", async () => {
@@ -284,7 +282,7 @@ describe("Open Relay first: cache hit rate per upstream", () => {
     const luminal = view.usage.find((row) => row.upstream === "luminal" && row.model === MODEL)!;
     assert.deepEqual({ requests: luminal.requests, cached: luminal.cachedTokens, hit: luminal.cacheHitRate }, { requests: 1, cached: 500, hit: 0.5 });
     const models = view.providers.find((provider) => provider.id === "openrelay")!.models as Array<Record<string, any>>;
-    assert.deepEqual(models.map((model) => [model.id, model.role, model.on]), [[MODEL, "first", true], [KIMI, "first", true], [GLM_FLASH, "backup", false]]);
+    assert.deepEqual(models.map((model) => [model.id, model.role, model.on]), [[MODEL, "first", true], [KIMI, "primary", true], [GLM_FLASH, "backup", false]]);
     assert.equal((await service.request("GET", "/v1/admin/providers?days=61", { headers: { cookie: await adminCookie(service) } })).status, 400);
   });
 });

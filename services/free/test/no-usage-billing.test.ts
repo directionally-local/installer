@@ -239,7 +239,7 @@ describe("a failed attempt and then a backup", () => {
   });
 
   it("charges only the backup that answered: GLM 5.3 Flash on DeepInfra failing over to Open Relay", async () => {
-    const { service, token } = await member({ OPEN_ADMISSION: "true", DEEPINFRA_API_KEY: "sk-di", DEEPINFRA_STATUS: "on", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", OPENRELAY_API_KEY: "or_test", OPENRELAY_STATUS: "on" });
+    const { service, token } = await member({ OPEN_ADMISSION: "true", DEEPINFRA_API_KEY: "sk-di", DEEPINFRA_STATUS: "on", OPENRELAY_API_KEY: "or_test", OPENRELAY_STATUS: "on" });
     service.setDeepInfra(() => Response.json({ error: { message: "busy" } }, { status: 503 }));
     service.setOpenRelay(() => openRelayCompletion(openRelayUsage(5_000, 100)));
     const response = await chat(service, token, { model: "z-ai/glm-5.3-flash", messages: [{ role: "user", content: "hello" }] });

@@ -17,7 +17,7 @@ import type { FreeConfig } from "./config.js";
 import { creditPrices, onUpstream, type FreeModel } from "./models.js";
 import { toChatStream, toResponsesRequest } from "./openai-responses.js";
 import type { ProbeRecord } from "./provider-store.js";
-import { exchangeRules, isRegistryProvider, liquidPayload, openRelayPayload, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderSpec, type ProviderSpend } from "./providers.js";
+import { isRegistryProvider, openRelayPayload, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderSpec, type ProviderSpend } from "./providers.js";
 import { costAtPrices } from "./quota.js";
 import { meterStream, type StreamOutcome } from "./sse.js";
 
@@ -50,7 +50,7 @@ export function probeTargets(config: FreeConfig, spend: ProviderSpend, at: numbe
     if (providerKey(config, provider.id) === undefined) continue;
     const settings = providerSettings(config, provider.id);
     if (settings.status !== "on" || (spend.usedUsd[provider.id] ?? 0) >= settings.creditUsd) continue;
-    // Every upstream of a model is probed on its own (GLM 5.3 Flash on Liquid and on Open Relay).
+    // Every upstream of a model is probed on its own (GLM 5.3 Flash on DeepInfra and on Open Relay).
     for (const model of providerModels(provider.id)) {
       // ENG-751: the Ultra Fast entry rides the gated ultra-fast route for Fast plans, not a probe.
       if (model.ultraFastOnly === true) continue;
@@ -73,8 +73,6 @@ export function probeRequest(config: FreeConfig, target: ProbeTarget): { url: st
       body: toResponsesRequest({ messages, reasoning: { effort: "low" } }, { model: model.upstreamModel, maxTokens: PROBE_MAX_TOKENS, user: PROBE_USER, stream: true }),
     };
   }
-  const rules = exchangeRules(config, model);
-  if (rules) return { url: `${provider.baseUrl}/chat/completions`, body: liquidPayload({ messages }, { model, maxTokens: PROBE_MAX_TOKENS, stream: true, user: PROBE_USER, rules }) };
   if (provider.id === "openrelay") return { url: `${provider.baseUrl}/chat/completions`, body: openRelayPayload({ messages }, { model, maxTokens: PROBE_MAX_TOKENS, stream: true, user: PROBE_USER }) };
   // Fireworks takes OpenAI's older `max_tokens` (not `max_completion_tokens`).
   if (provider.id === "fireworks") return { url: `${provider.baseUrl}/chat/completions`, body: { model: model.upstreamModel, messages, max_tokens: PROBE_MAX_TOKENS, stream: true, stream_options: { include_usage: true }, user: PROBE_USER } };
@@ -90,7 +88,7 @@ export function probeRequest(config: FreeConfig, target: ProbeTarget): { url: st
 export async function probeOnce(fetcher: Fetch, config: FreeConfig, target: ProbeTarget, now: () => number): Promise<ProbeRecord> {
   const { provider, model } = target;
   const started = now();
-  const failed = (error: string, costUsd = 0, outcome?: StreamOutcome): ProbeRecord => ({ at: started, provider: provider.id, model: model.id, ok: false, ttftMs: null, tokensPerSecond: null, completionTokens: null, costUsd, error, ...reported(outcome) });
+  const failed = (error: string, costUsd = 0, outcome?: StreamOutcome): ProbeRecord => ({ at: started, provider: provider.id, model: model.id, ok: false, ttftMs: null, tokensPerSecond: null, completionTokens: null, costUsd, error });
   const { url, body } = probeRequest(config, target);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
@@ -137,14 +135,9 @@ export async function probeOnce(fetcher: Fetch, config: FreeConfig, target: Prob
     const ttftMs = Math.max(0, outcome.firstContentAt - started);
     const generationMs = (outcome.endedAt ?? now()) - outcome.firstContentAt;
     const tokensPerSecond = generationMs > 0 && usage.completionTokens > 1 ? Math.round(((usage.completionTokens * 1000) / generationMs) * 10) / 10 : null;
-    return { at: started, provider: provider.id, model: model.id, ok: true, ttftMs, tokensPerSecond, completionTokens: usage.completionTokens, costUsd, error: null, ...reported(outcome) };
+    return { at: started, provider: provider.id, model: model.id, ok: true, ttftMs, tokensPerSecond, completionTokens: usage.completionTokens, costUsd, error: null };
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** Liquid's seller and its own timing of the probe, kept beside ours (ours is what /v1/providers shows). */
-function reported(outcome: StreamOutcome | undefined): Pick<ProbeRecord, "seller" | "reportedTtftMs" | "reportedTokensPerSecond"> {
-  const facts = outcome?.exchange;
-  return { seller: facts?.seller ?? null, reportedTtftMs: facts?.ttftMs ?? null, reportedTokensPerSecond: facts?.tokensPerSecond ?? null };
-}

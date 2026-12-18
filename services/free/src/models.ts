@@ -3,9 +3,8 @@
  *
  * The providers (providers.ts), each on its own prepaid credit: OpenAI (the default), Luminal,
  * which serves DeepSeek, DeepInfra, which serves Hy4 Flash and GLM 5.3 Flash while its credit
- * lasts, Liquid Inference, which serves Kimi and GLM 5.3 (off for now) and is GLM 5.3 Flash's
- * last upstream while it is paused, and Open Relay, GLM 5.3 Flash's backup upstream and, when on
- * for them, the first-choice upstream of DeepSeek and Kimi (`firstChoice`). A model's
+ * lasts, and Open Relay, which serves Kimi K3.1 Pro, is GLM 5.3 Flash's backup upstream and,
+ * when on for them, the first-choice upstream of DeepSeek and Kimi (`firstChoice`). A model's
  * `family` is the weekly dollar budget it spends: every GPT-6 model shares the GPT-6 budget, and
  * the open models (DeepSeek, Kimi, GLM, Hy4) share the "deepseek" one, much larger (DeepSeek costs a
  * fraction as much per token). A model's `pool` is its weekly token allowance inside that: Luna, Sol and
@@ -23,23 +22,13 @@
 import type { Prices } from "./config.js";
 
 /** Who serves a model (see providers.ts). OpenRouter stays for the old setting; the free tier doesn't use it. */
-export type Provider = "openai" | "luminal" | "liquid" | "openrelay" | "deepinfra" | "fireworks" | "openrouter" | "autoloops";
+export type Provider = "openai" | "luminal" | "openrelay" | "deepinfra" | "fireworks" | "openrouter" | "autoloops";
 
 /**
  * A model's line, as /v1/providers shows it: what the model is, whoever serves it. Not a
  * budget: DeepSeek, GLM and Kimi all spend the one open-models budget (`family` "deepseek").
  */
 export type ModelLine = "gpt6" | "deepseek" | "glm" | "kimi" | "hy4";
-
-/**
- * A marketplace provider's per-request rules (Liquid Inference): the sellers that may serve the
- * model and the most it may cost, USD per million tokens. Both are runtime settings too
- * (providers.ts `exchangeRules`); these are the defaults.
- */
-export interface ExchangeDefaults {
-  allow: readonly string[];
-  maxPrices: Prices;
-}
 
 /** A weekly token allowance: one per model. */
 export type Pool = "luna" | "sol" | "astra" | "deepseek";
@@ -93,15 +82,13 @@ export interface FreeModel {
   fallback?: string;
   /** What the model is (see ModelLine); the budget is `family`. */
   line: ModelLine;
-  /** Marketplace rules (Liquid Inference only). */
-  exchange?: ExchangeDefaults;
   /** Off until the provider's `providerModels.<id>` setting lists it (default: on). */
   enabledByDefault?: boolean;
   /**
    * More upstreams for the same model, tried in order after its own provider (`provider`,
-   * `upstreamModel`, `exchange`, `creditPrices`): when the one before can't serve (its limits)
-   * or fails before anything reaches the client (429, 5xx, a timeout, no eligible offer). Each is
-   * on while its provider's `providerModels.<id>` lists the model. See `upstreamsOf`.
+   * `upstreamModel`, `creditPrices`): when the one before can't serve (its limits) or fails
+   * before anything reaches the client (429, 5xx, a timeout). Each is on while its provider's
+   * `providerModels.<id>` lists the model. See `upstreamsOf`.
    */
   backups?: readonly ModelUpstream[];
   /**
@@ -120,8 +107,8 @@ export interface FreeModel {
   ultraFastOnly?: boolean;
   /**
    * Who may use it, whatever its providers' `providerPlans.<id>` and opt-in say: "all" keeps a
-   * model free for everyone on a provider whose other models are Pro-only (GLM 5.3 Flash on
-   * Liquid, where Kimi is a Pro perk). Unset: its provider's plans and opt-in decide.
+   * model free for everyone on a provider whose other models are Pro-only. Unset: its provider's
+   * plans and opt-in decide.
    */
   plans?: "all" | "pro";
   /**
@@ -132,11 +119,10 @@ export interface FreeModel {
   ownCaps?: boolean;
 }
 
-/** One upstream of a model: who serves it, under what id, with what marketplace rules and credit prices. */
+/** One upstream of a model: who serves it, under what id, and at what credit prices. */
 export interface ModelUpstream {
   provider: Provider;
   upstreamModel: string;
-  exchange?: ExchangeDefaults;
   /** What this upstream's credit is charged when it doesn't report a cost; the model's `prices` when unset. */
   creditPrices?: Prices;
 }
@@ -255,73 +241,33 @@ export const FREE_MODELS: readonly FreeModel[] = [
     ultraFastOnly: true,
     firstChoice: [{ provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 1.2, cached: 0.024, output: 4.8 } }],
   },
-  // Liquid Inference (an exchange: each request goes to the cheapest seller that passes the
-  // request's rules). Ids, limits and prices from https://liquidinference.ai/models/<id> and the
-  // public offers (https://router.inference.ai.exchange/v1/exchange/offers) on 2026-11-23.
-  // Kimi and GLM 5.3 draw the open-models budget, and both are dl Pro only by default
-  // (`providerPlans.liquid`), with a small weekly ration a person (providers.ts), because the
-  // Liquid credit is small. GLM 5.3 Flash (below) is on Liquid too, free for everyone.
+  // Kimi K3.1 Pro: Open Relay first (its prices, https://openrelay.inc/models/kimi-k3.1-pro,
+  // matched against `cost_nano_usd` on live requests 2026-11-26; its context is 256K, so a longer
+  // prompt goes on to DeepInfra), DeepInfra its backup (its list prices, USD per million tokens;
+  // a 51% promo may apply, the list price is the safe upper bound). Charged at the request's price
+  // ceilings, so a person's open-models week can't stretch further on Kimi than it costs.
+  // Moonshot's list price is $2 / $0.20 / $10.
   {
     id: "moonshotai/kimi-k3.1-pro",
     name: "Kimi K3.1 Pro",
-    provider: "liquid",
-    upstreamModel: "kimi-k3.1-pro",
+    provider: "openrelay",
+    upstreamModel: "openrelay/kimi-k3.1-pro",
     pool: "deepseek",
     family: "deepseek",
-    // Charged at the request's price ceilings (below), so a person's open-models week can't
-    // stretch further on Kimi than it costs. Moonshot's list price is $2 / $0.20 / $10.
     prices: { input: 2.1, cached: 0.25, output: 10.5 },
-    // The credit is charged what the exchange reports (`exchange.charge.total_usd`) when it
-    // says; these, the ceilings plus the 5% exchange fee, only when it doesn't.
-    creditPrices: { input: 2.205, cached: 0.2625, output: 11.025 },
-    // 1,048,576 on every offer seen; 131,072 out on the zero-retention ones.
+    creditPrices: { input: 0.24, cached: 0.2, output: 7 },
     contextWindow: 1_048_576,
     maxOutputTokens: 131_072,
     vision: true,
     // Always reasons; reasoning is billed as output.
     reasoning: true,
     line: "kimi",
-    firstChoice: [
-      // Open Relay, before Liquid while `providerModels.openrelay` lists it. Its prices
-      // (https://openrelay.inc/models/kimi-k3.1-pro, matched against `cost_nano_usd` on live
-      // requests 2026-11-26). Its context is 256K: a longer prompt goes on to Liquid.
-      { provider: "openrelay", upstreamModel: "openrelay/kimi-k3.1-pro", creditPrices: { input: 0.24, cached: 0.2, output: 7 } },
-      // DeepInfra, second (after Open Relay, before Liquid). Its list prices, USD per million
-      // tokens (a 51% promo may apply; the list price is the safe upper bound).
+    // dl Pro only on the free tier (paid plans carry their own Kimi allowance): Open Relay serves
+    // DeepSeek first-choice for everyone, so the model keeps its own Pro rule.
+    plans: "pro",
+    backups: [
       { provider: "deepinfra", upstreamModel: "moonshotai/Kimi-K3.1-Pro", creditPrices: { input: 1.9, cached: 0.19, output: 9.5 } },
     ],
-    exchange: {
-      // Sellers that declare zero retention. Unverified: the handle is as the research saw it
-      // on the providers page; the public offers carry no seller names. `privacy.retention:
-      // "none"` is sent too, so a seller that can't keep it is never eligible either way.
-      allow: ["deeprelay"],
-      maxPrices: { input: 2.1, cached: 0.25, output: 10.5 },
-    },
-  },
-  {
-    id: "z-ai/glm-5.3",
-    name: "GLM 5.3",
-    provider: "liquid",
-    upstreamModel: "glm-5.3",
-    pool: "deepseek",
-    family: "deepseek",
-    prices: { input: 0.15, cached: 0.03, output: 0.6 },
-    creditPrices: { input: 0.1575, cached: 0.0315, output: 0.63 },
-    // 1,048,576 in and 65,536 out on the cheapest zero-retention offer (blackfuel); unverified
-    // for the others.
-    contextWindow: 1_048_576,
-    maxOutputTokens: 65_536,
-    // Text only.
-    vision: false,
-    reasoning: true,
-    line: "glm",
-    exchange: {
-      // Checked by a live request on 2026-11-23 (served by blackfuel).
-      allow: ["blackfuel", "Asari AI"],
-      maxPrices: { input: 0.15, cached: 0.03, output: 0.6 },
-    },
-    // Defined, off: Kimi is the Liquid model the free tier starts with.
-    enabledByDefault: false,
   },
   // GLM 5.3 Flash, in every plan with its own weekly cap (ENG-287). Served by DeepInfra
   // (https://deepinfra.com/zai-org/GLM-5.3-Flash), which lists it live on 2026-12-05; its list
@@ -350,20 +296,6 @@ export const FREE_MODELS: readonly FreeModel[] = [
     backups: [
       // Open Relay: its list price is its credit price; it reports its cost (`openrelay.cost_nano_usd`).
       { provider: "openrelay", upstreamModel: "openrelay/glm-5.3-flash" },
-      // Liquid Inference (paused today), with its own sellers and price ceilings, back when it
-      // returns. Its settings (`exchangeAllow.glm-5.3-flash`, `exchangeMaxPrices...`) stay as they were.
-      {
-        provider: "liquid",
-        upstreamModel: "glm-5.3-flash",
-        exchange: {
-          // The sellers that served it in the 24 Nov bake-off with `privacy.retention: "none"`, both
-          // checked again by a live request on 2026-11-24: munitoai (the cheapest, $0.02765 /
-          // $0.005743 / $0.09571, region "global") and tensorx ($0.20 / $0.05 / $0.50, region "eu").
-          allow: ["munitoai", "tensorx"],
-          // Admits both; the exchange picks the cheapest (munitoai) and keeps a session there.
-          maxPrices: { input: 0.2, cached: 0.05, output: 0.5 },
-        },
-      },
     ],
     plans: "all",
     ownCaps: true,
@@ -401,7 +333,7 @@ export const FREE_MODELS: readonly FreeModel[] = [
 
 /** A model's upstreams in the order they're tried: its `firstChoice`, its own provider, then its `backups`. */
 export function upstreamsOf(model: FreeModel): ModelUpstream[] {
-  const own: ModelUpstream = { provider: model.provider, upstreamModel: model.upstreamModel, ...(model.exchange ? { exchange: model.exchange } : {}), ...(model.creditPrices ? { creditPrices: model.creditPrices } : {}) };
+  const own: ModelUpstream = { provider: model.provider, upstreamModel: model.upstreamModel, ...(model.creditPrices ? { creditPrices: model.creditPrices } : {}) };
   return [...(model.firstChoice ?? []), own, ...(model.backups ?? [])];
 }
 
@@ -411,15 +343,15 @@ function otherUpstreams(model: FreeModel): ModelUpstream[] {
 }
 
 /**
- * The model as one of its upstreams serves it: that provider, wire id, marketplace rules and
- * credit prices; the id, name, prices and budget stay the model's. The model itself for its own provider.
+ * The model as one of its upstreams serves it: that provider, wire id and credit prices; the id,
+ * name, prices and budget stay the model's. The model itself for its own provider.
  */
 export function onUpstream(model: FreeModel, provider: Provider): FreeModel {
   if (provider === model.provider) return model;
   const upstream = otherUpstreams(model).find((entry) => entry.provider === provider);
   if (!upstream) return model;
-  const { exchange: _exchange, creditPrices: _credit, ...rest } = model;
-  return { ...rest, provider: upstream.provider, upstreamModel: upstream.upstreamModel, ...(upstream.exchange ? { exchange: upstream.exchange } : {}), ...(upstream.creditPrices ? { creditPrices: upstream.creditPrices } : {}) };
+  const { creditPrices: _credit, ...rest } = model;
+  return { ...rest, provider: upstream.provider, upstreamModel: upstream.upstreamModel, ...(upstream.creditPrices ? { creditPrices: upstream.creditPrices } : {}) };
 }
 
 /** Whether `provider` is a `firstChoice` upstream of the model: tried before its own provider. */

@@ -16,7 +16,7 @@ import { adminCookie } from "./admin-web.js";
  * still refuses (ENG-52). Both the amount and the switch are runtime settings, off by default.
  */
 
-const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", LIQUID_INFERENCE_API_KEY: "sk-liquid", LIQUID_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 // One request of luminalUsage(4000, 10, 3800) counts 200 x 1 + 3800 x 0.02 + 10 = 286.
 // A 5,000 real-token week (95.5% caching applied) is 321 counted: the 3rd request is over.
 const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };

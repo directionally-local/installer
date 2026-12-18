@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, MODEL, liquidCompletion, luminalUsage, openRelayUsage, servedRecently, sse, type Service } from "./harness.js";
+import { ADMIN_ID, completion, createService, MODEL, luminalUsage, openRelayUsage, servedRecently, sse, type Service } from "./harness.js";
 import { FREE_MODELS, modelById, onUpstream } from "../src/models.js";
 import { cacheKeyOf, openRelayRequest, takesPromptCacheKey } from "../src/providers.js";
 import {
@@ -467,7 +467,7 @@ describe("Open Relay: its 429's wait", () => {
   });
 });
 
-// On the service: Open Relay first for DeepSeek and Kimi, Luminal and Liquid behind.
+// On the service: Open Relay first for DeepSeek and Kimi, Luminal and DeepInfra behind.
 const KEY = "or_test_secret";
 const FIRST = { OPENRELAY_API_KEY: KEY, OPENRELAY_STATUS: "on", OPENRELAY_MODELS: `${MODEL},${KIMI}`, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" };
 let ips = 0;
@@ -562,9 +562,9 @@ describe("Open Relay rules on the service", () => {
     assert.equal(service.calls.openrelay.length, 2);
   });
 
-  it("Kimi: a cooling-down Open Relay gives way to Liquid; no top_logprobs and no max_tokens 0 on Open Relay", async () => {
-    const { service, admin } = await member({ LIQUID_INFERENCE_API_KEY: "sk-architect-test-secret", LIQUID_STATUS: "on" });
-    service.setLiquid(() => liquidCompletion(luminalUsage(100, 10)));
+  it("Kimi: a cooling-down Open Relay gives way to DeepInfra; no top_logprobs and no max_tokens 0 on Open Relay", async () => {
+    const { service, admin } = await member({ DEEPINFRA_API_KEY: "di-test", DEEPINFRA_STATUS: "on" });
+    service.setDeepInfra(() => completion(luminalUsage(100, 10)));
     service.setOpenRelay(() => toolCallAnswer("x"));
     assert.equal((await chat(service, admin, { logprobs: true, top_logprobs: 2, max_tokens: 0 }, KIMI)).status, 200);
     const sent = service.calls.openrelay[0]!.body;
@@ -574,6 +574,6 @@ describe("Open Relay rules on the service", () => {
     assert.equal((await chat(service, admin, {}, KIMI)).status, 200);
     assert.equal((await chat(service, admin, {}, KIMI)).status, 200);
     assert.equal(service.calls.openrelay.length, 2);
-    assert.equal(service.calls.liquid.length, 2);
+    assert.equal(service.calls.deepinfra.length, 2);
   });
 });
