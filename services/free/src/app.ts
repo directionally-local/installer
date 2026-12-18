@@ -19,7 +19,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, i
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
-import { accountView, adminCancelEmails, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
@@ -9606,10 +9606,12 @@ async function setBlocked(c: Ctx, githubId: number, blocked: boolean, actor: { g
   return status;
 }
 
-/** Ends every sign-in session of a person and deletes every key, server and tool (they can sign in again unless blocked). */
+/** Ends every sign-in session of a person (CLI and web) and deletes every key, server and tool (they can sign in again unless blocked). */
 async function revokeTokens(c: Ctx, githubId: number, now: number): Promise<{ sessions: number; serverKeys: number }> {
-  const sessions = await auth(c).revokeAllFor(githubId);
-  await account(c, githubId).revokeSessions({ sids: sessions, until: now + REVOKED_SESSION_TTL_MS, notBefore: Math.floor(now / 1000), now });
+  const families = await auth(c).revokeAllFor(githubId);
+  const web = await account(c, githubId).webSessionSids(now);
+  const sessions = [...new Set([...families, ...web])];
+  await account(c, githubId).revokeSessions({ sids: sessions, until: now + Math.max(REVOKED_SESSION_TTL_MS, PAID_WEB_SESSION_TTL_S * 1000), notBefore: Math.floor(now / 1000), now });
   const serverKeys = await account(c, githubId).revokeAllKeys();
   return { sessions: sessions.length, serverKeys };
 }
