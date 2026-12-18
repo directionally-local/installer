@@ -553,7 +553,7 @@ async function ensureAutomaticUpdates(system: System, ui: Ui): Promise<void> {
   if ((await system.probe("apt-cache", ["policy", "nodejs"])).stdout.includes("deb.nodesource.com")) {
     await system.writeFile(NODE_AUTO_UPDATES, nodeAutoUpdates());
   } else {
-    ui.warn("Node.js isn't from NodeSource here, so it won't update itself; keep it at 22.23.4+, 24.22.1+ or 26.12.1+.");
+    ui.warn("Node.js isn't from NodeSource here, so it won't update itself; keep it at 22.23.4+, 24.22.1+ or 26.15.1+.");
   }
 }
 

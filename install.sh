@@ -420,7 +420,7 @@ node_is_patched() {
   command -v "${1:-node}" >/dev/null 2>&1 || return 1
   "${1:-node}" -e '
     const [major, minor, patch] = process.versions.node.split(".").map(Number);
-    const fixed = { 22: [23, 4], 24: [22, 1], 26: [12, 1] }[major];
+    const fixed = { 22: [23, 4], 24: [22, 1], 26: [15, 1] }[major];
     const ok = major > 26 || (fixed && (minor > fixed[0] || (minor === fixed[0] && patch >= fixed[1])));
     process.exit(ok ? 0 : 1);
   ' 2>/dev/null
@@ -537,7 +537,7 @@ install_own_node() {
   fi
   rm -f "$LOG.node"
   REASON=unpatched
-  node_is_patched "$DL_HOME/node/bin/node" || fail "the Node.js from nodejs.org ($own_version) is missing the CVE-2026-111497 fix"
+  node_is_patched "$DL_HOME/node/bin/node" || fail "the Node.js from nodejs.org ($own_version) is missing the Node.js security fix"
   step_done "Installed Node.js" "$("$DL_HOME/node/bin/node" -v) · in $(tilde "$DL_HOME/node")"
 }
 
@@ -999,8 +999,9 @@ main() {
     quietly "installing curl" as_root apt-get install -y -qq curl ca-certificates
   fi
 
-  # Node must have the fix for CVE-2026-111497 (Brotli RCE via fetch): 22.23.4+, 24.22.1+ or
-  # 26.12.1+, the same rule as Hotcell's engines. A missing or unsupported Node gets 24 LTS
+  # Node must have the fixes for CVE-2026-111497 (Brotli RCE via fetch) and CVE-2026-143945
+  # (JSON.parse memory corruption in Node 26): 22.23.4+, 24.22.1+ or 26.15.1+, the same rule
+  # as this package's engines. A missing or unsupported Node gets 24 LTS
   # (security fixes until April 2028); an unpatched 22, 24 or 26 is upgraded on its own line.
   STAGE=node
   REASON=""
@@ -1011,7 +1012,7 @@ main() {
     add_signed_repo "NodeSource" "$NODESOURCE_KEY_URL" "$NODESOURCE_KEYRING" "$NODESOURCE_FINGERPRINT" \
       "[signed-by=$NODESOURCE_KEYRING] https://deb.nodesource.com/node_${line}.x nodistro main" "$NODESOURCE_LIST"
     quietly "installing Node.js ${line}" as_root apt-get install -y -qq nodejs
-    node_is_patched || fail "Node.js $(node -v 2>/dev/null || echo '?') is still missing the CVE-2026-111497 fix; install 22.23.4+, 24.22.1+ or 26.12.1+ and re-run"
+    node_is_patched || fail "Node.js $(node -v 2>/dev/null || echo '?') is still missing the Node.js security fix; install 22.23.4+, 24.22.1+ or 26.15.1+ and re-run"
     step_done "Installed Node.js" "$(node -v)"
   fi
 
