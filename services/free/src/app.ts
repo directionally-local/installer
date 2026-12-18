@@ -182,7 +182,7 @@ import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
 import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage, type LowCacheWindow } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { adminEmailLog, adminEmailStats, emailLogRoute, normaliseAddress } from "./email-log.js";
-import { BROADCAST_BATCH, broadcastBody, broadcastHtml, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
+import { BROADCAST_BATCH, EMAIL_CALENDAR_URL, broadcastBody, broadcastHtml, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
 import { PROVIDER_REFUSAL_TOP_ACCOUNTS } from "./provider-refusals.js";
 import { allowedReturn, CAMPAIGN_CLIENT_STEPS, campaignFromParams, campaignTotals, isInstallOption, ONE_TIME_CODE, parseCampaign, planFor, touchFromCampaign, WEB_SESSION_TTL_S, WEB_STATE, webCors, webFunnelCsv, type Campaign, type CampaignStep, type WebStep } from "./web-signup.js";
@@ -9391,7 +9391,7 @@ async function adminBroadcast(c: Ctx, config: FreeConfig): Promise<Response> {
 }
 
 type BroadcastOutcome =
-  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; cappedThisWeek: number; waiveCap: boolean; hasCapitals: boolean; hasHtml: boolean; sample: Array<{ githubId: number; login: string; address: string }> }
+  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; cappedThisWeek: number; waiveCap: boolean; hasCapitals: boolean; hasHtml: boolean; calendarUrl: string; sample: Array<{ githubId: number; login: string; address: string }> }
   | { dryRun: false; id: string; provider: string; sent: number; failed: number; skipped: number; remaining: number; waitingForTomorrow: number; stoppedBy: string | null };
 
 async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastRequest): Promise<BroadcastOutcome | AdminFailure> {
@@ -9419,6 +9419,7 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
       waiveCap: request.waiveCap,
       hasCapitals: hasCapitals(request.subject, request.text),
       hasHtml: request.html !== undefined,
+      calendarUrl: EMAIL_CALENDAR_URL,
       sample: ready.slice(0, 3).map((person) => ({ githubId: person.githubId, login: person.login, address: person.email })),
     };
   }

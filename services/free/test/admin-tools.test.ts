@@ -250,11 +250,14 @@ describe("the dashboard's Tools tab", () => {
       const { s, cookie } = await people();
       const preview = await tools(s, cookie, { ...COPY, action: "preview" });
       assert.match(preview.html, /<span class="big2">3<\/span> people get it now\. For example alice, bob, carol\./);
+      assert.doesNotMatch(preview.html, /https:\/\/spacesheep\.dev\/@sina\/email-calendar/, "the calendar link is only on the confirm panel");
       const day = await tools(s, cookie, { ...COPY, from: "2026-11-02", to: "2026-11-02", action: "preview" });
       assert.match(day.html, /<span class="big2">2<\/span> people get it now/);
 
       const confirm = await tools(s, cookie, { ...COPY, action: "confirm" });
       assert.match(confirm.html, /Send this to 3 people now\?/);
+      assert.match(confirm.html, /https:\/\/spacesheep\.dev\/@sina\/email-calendar/);
+      assert.match(confirm.html, />https:\/\/spacesheep\.dev\/@sina\/email-calendar</);
       assert.match(confirm.html, /value="send">Yes, send to 3 people<\/button>/);
       assert.equal(s.calls.userEmail.length, 0, "nothing sent before the confirm");
       const token = confirmOf(confirm.html)!;
