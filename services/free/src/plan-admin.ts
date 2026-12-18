@@ -13,8 +13,8 @@
 import { account, directory, modelAvailable, type Ctx, type Runtime } from "./app.js";
 import type { FreeConfig } from "./config.js";
 import { apiError, json } from "./errors.js";
-import { DEEPSEEK_MODEL, modelById } from "./models.js";
-import { countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, planLimits, withSeats } from "./plans.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, modelById } from "./models.js";
+import { capacityCounted, capacityLimits, countedFactor, isFastPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostCeiling, planForModel, standardPlanOf, withSeats, type Plan } from "./plans.js";
 import { PLAN_METER_MODELS, planRoute, tokenMeter } from "./plan-route.js";
 
 export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConfig, gate: Runtime, now: number): Promise<Response> {
@@ -31,30 +31,42 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
   const meters = await accountObject.meters(now);
   const counted = state.counted;
   const plan = state.tier === "none" ? null : state.tier;
-  const budgetOn = plan !== null && config.planBudgetOn !== false && !isFastPlan(plan) && !stacked;
-  const budget = plan === null || isFastPlan(plan) ? null : planBudget(plan, planConfig, state.extra);
-  const budgetUsed = plan === null ? 0 : planBudgetUsed(plan, counted, planConfig, state.budgetDrawnUnits ?? undefined);
-  const deepseek = modelById(DEEPSEEK_MODEL)!;
-  const routed = plan === null || stacked
+  // ENG-751: both plans' limits when a kept plan holds (Standard models + the Ultra Fast entry).
+  const limits = plan === null ? [] : capacityLimits(state, planConfig, state.extra);
+  // The Standard-line plan (current or kept) carries the shared budget and the real-token guard.
+  const standardPlan: Plan | undefined = standardPlanOf(state);
+  const budgetOn = standardPlan !== undefined && config.planBudgetOn !== false && !isFastPlan(standardPlan) && !stacked;
+  const budget = standardPlan === undefined || isFastPlan(standardPlan) ? null : planBudget(standardPlan, planConfig, state.extra);
+  const budgetUsed = standardPlan === undefined ? 0 : planBudgetUsed(standardPlan, counted, planConfig, state.budgetDrawnUnits ?? undefined);
+  // What the next request for DeepSeek gets: the Standard entry when the account has it, else the
+  // Ultra Fast entry (a Fast-only account), with its own plan and transition-week count.
+  const standardDeepseek = limits.some((entry) => entry.model === DEEPSEEK_MODEL);
+  const routeModel = standardDeepseek ? modelById(DEEPSEEK_MODEL)! : modelById(ULTRAFAST_MODEL)!;
+  const routePlan: Plan | undefined = plan === null ? undefined : (planForModel(state, routeModel.id) ?? plan);
+  const routeState = routeModel.id === ULTRAFAST_MODEL && standardPlan === undefined
+    ? { ...state, counted: { ...state.counted, [ULTRAFAST_MODEL]: capacityCounted(state, ULTRAFAST_MODEL, state.counted) } }
+    : state;
+  const routed = plan === null || routePlan === undefined || stacked
     ? null
-    : await planRoute({ plan, state, requested: deepseek, agent: undefined, config: planConfig, deepseekAvailable: modelAvailable(deepseek, config, gate), gate, grantBonus: (projection) => directory(c).gpt6BonusGrant(githubId, projection), now });
-  const limit = plan === null ? undefined : planLimits(plan, planConfig, state.extra).find((entry) => entry.model === DEEPSEEK_MODEL);
-  const ceiling = plan === null ? undefined : planCostCeiling(plan, planConfig);
+    : await planRoute({ plan: routePlan, state: routeState, requested: routeModel, agent: undefined, config: planConfig, deepseekAvailable: modelAvailable(routeModel, config, gate), gate, grantBonus: (projection) => directory(c).gpt6BonusGrant(githubId, projection), now });
+  const limit = plan === null ? undefined : limits.find((entry) => entry.model === routeModel.id);
+  const routeUsed = capacityCounted(state, routeModel.id, counted);
+  const ceiling = standardPlan === undefined ? undefined : planCostCeiling(standardPlan, planConfig);
   const guard = plan === null ? [] : await accountObject.costGuard(now);
   const mine = guard.find((row) => row.plan === plan);
   const reservation = limit === undefined
     ? null
     : {
         model: limit.model,
-        countedUsed: counted[DEEPSEEK_MODEL] ?? 0,
+        countedUsed: routeUsed,
         countedLimit: limit.countedTokens,
-        usedShare: limit.countedTokens > 0 ? Math.min(1, (counted[DEEPSEEK_MODEL] ?? 0) / limit.countedTokens) : null,
+        usedShare: limit.countedTokens > 0 ? Math.min(1, routeUsed / limit.countedTokens) : null,
         // The meter the request path hands the reservation, budget and real-token guard included (or not).
         meter: tokenMeter(
-          { model: limit.model, name: limit.name, counted: counted[DEEPSEEK_MODEL] ?? 0, limit: limit.countedTokens, realLimit: limit.realTokens },
+          { model: limit.model, name: limit.name, counted: routeUsed, limit: limit.countedTokens, realLimit: limit.realTokens },
           config.cachedTokenWeight,
-          budgetOn ? planBudgetMeter(plan!, planConfig, state.extra) : undefined,
-          planCostCeiling(plan!, planConfig),
+          budgetOn && standardPlan !== undefined ? planBudgetMeter(standardPlan, planConfig, state.extra) : undefined,
+          standardPlan !== undefined ? planCostCeiling(standardPlan, planConfig) : undefined,
         ),
       };
   return json({
@@ -84,9 +96,9 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
       usedReal: budgetUsed / countedFactor(config.cachedTokenWeight),
       rates: budget.rates,
     },
-    models: plan === null ? [] : planLimits(plan, planConfig, state.extra).map((entry) => {
+    models: limits.map((entry) => {
       const row = meters.models.find((meter) => meter.model === entry.model);
-      const used = Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
+      const used = Math.max(0, capacityCounted(state, entry.model, counted) - (row?.trialCounted ?? 0));
       return {
         model: entry.model,
         name: entry.name,

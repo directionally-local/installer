@@ -540,6 +540,23 @@ export function upstreamBlock(config: ProviderConfig & ProviderKeys, model: Free
   return undefined;
 }
 
+/**
+ * ENG-751: whether the gated Fireworks ultra-fast route can serve the Ultra Fast entry now: the
+ * provider is keyed and on, its credit and weekly budget have room. Unlike `upstreamBlock` it
+ * does not require the new model id in `providerModels.fireworks`, since a live override of that
+ * list predates the Ultra Fast entry.
+ */
+export function ultrafastBlock(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend): ProviderBlock | undefined {
+  const settings = providerSettings(config, "fireworks");
+  if (providerKey(config, "fireworks") === undefined) return "no_key";
+  if (settings.status !== "on") return "paused";
+  if ((spend.usedUsd.fireworks ?? 0) >= settings.creditUsd) return "out_of_credit";
+  if (settings.weeklyCreditUsd !== undefined && (spend.weekUsd.fireworks ?? 0) >= settings.weeklyCreditUsd) return "weekly_budget";
+  const share = modelWeeklyCap(config, model, "fireworks");
+  if (share !== undefined && (spend.modelWeekUsd?.[modelSpendKey("fireworks", model.id)] ?? 0) >= share) return "weekly_budget";
+  return undefined;
+}
+
 /** What `registryRoute` says about a model. */
 export interface RegistryRoute {
   /** The upstreams that can serve it now, in the order to try them. */
@@ -788,8 +805,10 @@ function round6(value: number): number {
  * model once one of its upstreams has a key and the model is on there. Before then a registry
  * model is invisible: not in /v1/status, /v1/me or /v1/models, as if it weren't defined.
  */
-export function offeredModels(config: ProviderConfig & ProviderKeys): FreeModel[] {
-  return FREE_MODELS.filter((model) => !isRegistryProvider(model.provider) || listedUpstream(config, model) !== undefined);
+export function offeredModels(config: ProviderConfig & ProviderKeys, options: { ultrafast?: boolean } = {}): FreeModel[] {
+  // ENG-751: the Ultra Fast entry is offered only to an account with Fast-plan capacity (the
+  // caller says so with `ultrafast`); every public or plan-agnostic list leaves it out.
+  return FREE_MODELS.filter((model) => (model.ultraFastOnly !== true || options.ultrafast === true) && (!isRegistryProvider(model.provider) || listedUpstream(config, model) !== undefined));
 }
 
 /**
@@ -1143,7 +1162,8 @@ export function cacheKeyOf(body: Record<string, unknown>, sessionKey?: string | 
  * matching if an id is ever renamed.
  */
 export function takesPromptCacheKey(model: FreeModel): boolean {
-  return model.line === "deepseek";
+  // ENG-751: the Ultra Fast entry is never sent to Open Relay, so it never takes its cache key.
+  return model.line === "deepseek" && model.ultraFastOnly !== true;
 }
 
 function plainOpenRelayPayload(body: Record<string, unknown>, input: { model: FreeModel; maxTokens: number; stream: boolean; user?: string; cacheKey?: string }): Record<string, unknown> {

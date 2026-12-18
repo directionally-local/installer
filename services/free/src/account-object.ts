@@ -46,7 +46,7 @@ import {
   type TrialKind,
   type TrialMeter,
 } from "./trials.js";
-import { BUDGET_UNITS, budgetRate, isPaidPlan, isTeamTier, normalizeSeats, PLAN_CACHED_SHARE, usdPerMillionReal, withSeats, type PlanExtra, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
+import { BUDGET_UNITS, budgetRate, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, PLAN_CACHED_SHARE, usdPerMillionReal, withSeats, type PaidPlan, type PlanExtra, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
 import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 import { planUsageView } from "./plan-usage.js";
@@ -307,6 +307,11 @@ export interface ReserveMeter {
 /** An account's plan state (plans.ts): its tier, since when it pays, and the fallback setting. */
 export interface PlanState {
   tier: PlanTier;
+  /**
+   * ENG-751: a plan kept from a mid-period Standard↔Fast switch, usable until `until` (Unix ms):
+   * the account has both plans' capacity while it holds (billing.kept_tier / kept_until).
+   */
+  kept?: { tier: PaidPlan; until: number };
   /** ENG-745: the subscription's seat quantity (1 for a single membership); allowances scale with it. */
   seats: number;
   /** When the account was first seen paying (Unix ms); null when not paying. */
@@ -457,6 +462,12 @@ export interface BillingState {
   trialEnd: number | null;
   /** ENG-745: the subscription's seat quantity (Stripe item quantity), at least 1. */
   seats: number;
+  /**
+   * ENG-751: the plan a Standard↔Fast switch left behind, kept until `keptUntil` (Unix ms): the
+   * end of the period already paid. Both plans' capacity is usable while it holds. Null when none.
+   */
+  keptTier: PlanId | null;
+  keptUntil: number | null;
 }
 
 /** The account's own settings on dl.new (docs/web-api-paid.md). */
@@ -649,7 +660,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       if (!accountColumns.includes("cached_seen")) this.ctx.storage.sql.exec("ALTER TABLE account ADD COLUMN cached_seen INTEGER NOT NULL DEFAULT 0");
       // dl.new's plans (docs/web-api-paid.md): the tier, a failed renewal, the first payment and its refund.
       const billingColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('billing')").toArray().map((column) => column.name);
-      for (const [column, definition] of [["tier", "TEXT"], ["payment_failed", "INTEGER NOT NULL DEFAULT 0"], ["first_invoice_id", "TEXT"], ["first_paid_at", "INTEGER"], ["refunded_at", "INTEGER"], ["trialing", "INTEGER NOT NULL DEFAULT 0"], ["trial_end", "INTEGER"], ["seats", "INTEGER NOT NULL DEFAULT 1"]] as const) {
+      for (const [column, definition] of [["tier", "TEXT"], ["payment_failed", "INTEGER NOT NULL DEFAULT 0"], ["first_invoice_id", "TEXT"], ["first_paid_at", "INTEGER"], ["refunded_at", "INTEGER"], ["trialing", "INTEGER NOT NULL DEFAULT 0"], ["trial_end", "INTEGER"], ["seats", "INTEGER NOT NULL DEFAULT 1"], ["kept_tier", "TEXT"], ["kept_until", "INTEGER"]] as const) {
         if (!billingColumns.includes(column)) this.ctx.storage.sql.exec(`ALTER TABLE billing ADD COLUMN ${column} ${definition}`);
       }
       // dl.new's API keys (dl_sk_) live with the others; every key before them was a dlk_ key.
@@ -993,7 +1004,25 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const counted: Record<string, number> = {};
     for (const model of models) counted[model] = countedThisWeek(sql, model, now);
     const extra = config !== undefined && tier !== "none" ? planExtraFor(readPlanExtra(sql, now), tier, withSeats(config, seats)) : undefined;
-    return { tier, seats, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() || this.#packOnEndedPlan(now), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, cacheShare: weekCacheShare(sql, now), costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}) };
+    // ENG-751: a plan kept from a mid-period Standard↔Fast switch (none while not paying, or past
+    // its end); a team seat holds its own single tier, so no kept plan then.
+    const kept = team === undefined ? this.#keptPlan(now, paying) : undefined;
+    return { tier, seats, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() || this.#packOnEndedPlan(now), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, cacheShare: weekCacheShare(sql, now), costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}), ...(kept ? { kept } : {}) };
+  }
+
+  /**
+   * ENG-751: the plan kept from a mid-period Standard↔Fast switch, while the subscription is on
+   * and before `kept_until` (Unix ms): `{tier, until}`. An expired row, one on a plan that isn't
+   * active, or one equal to the current tier (superseded) is cleared and reads as none.
+   */
+  #keptPlan(now: number, paying: boolean): { tier: PaidPlan; until: number } | undefined {
+    const billing = this.#billing();
+    if (billing.keptTier === null || billing.keptUntil === null) return undefined;
+    if (!paying || now >= billing.keptUntil || billing.keptTier === billing.tier) {
+      this.ctx.storage.sql.exec("UPDATE billing SET kept_tier = NULL, kept_until = NULL WHERE k = 1");
+      return undefined;
+    }
+    return { tier: billing.keptTier, until: billing.keptUntil };
   }
 
   /** Whether this account number has ever signed in (an empty object is not an account). */
@@ -1612,6 +1641,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         trialing: number | null;
         trial_end: number | null;
         seats: number | null;
+        kept_tier: string | null;
+        kept_until: number | null;
       }>("SELECT * FROM billing WHERE k = 1")
       .toArray()[0];
     return {
@@ -1628,6 +1659,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       trialing: row?.trialing === 1,
       trialEnd: row?.trialing === 1 ? (row?.trial_end ?? null) : null,
       seats: normalizeSeats(row?.seats ?? 1),
+      keptTier: isPaidPlan(row?.kept_tier) ? row!.kept_tier : null,
+      keptUntil: typeof row?.kept_until === "number" && Number.isSafeInteger(row.kept_until) ? row.kept_until : null,
       stateAt: row?.state_at ?? 0,
     };
   }
@@ -1789,8 +1822,17 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       // plan's extra allowance for the rest of the week (ENG-416). The event's own time orders
       // the week, so a delayed webhook still lands in the week it happened.
       if (input.state === "active" && wasPaying && from !== undefined && from !== input.tier) {
-        recordPlanUpgrade(this.ctx.storage.sql, { from, to: input.tier, now: input.eventAt * 1000, periodEnd: input.periodEnd ?? current.periodEnd });
+        const periodEnd = input.periodEnd ?? current.periodEnd;
+        recordPlanUpgrade(this.ctx.storage.sql, { from, to: input.tier, now: input.eventAt * 1000, periodEnd });
+        // ENG-751: a switch across the Standard/Fast line keeps the plan being left until the end
+        // of the period already paid (a portal switch can no longer drop the paid capacity).
+        if (isPaidPlan(from)) this.#applyKeptPlan({ from, to: input.tier, periodEnd, eventAt: input.eventAt });
       }
+    }
+    // A subscription that ended keeps nothing; a new subscription replaces any kept plan from an
+    // earlier one.
+    if (input.state === "canceled" || (input.state === "active" && !wasPaying && current.subscriptionId !== null && current.subscriptionId !== input.subscriptionId)) {
+      this.ctx.storage.sql.exec("UPDATE billing SET kept_tier = NULL, kept_until = NULL WHERE k = 1");
     }
     // ENG-745: seats follow the subscription's quantity; a new subscription without one starts at 1.
     const nextSeats = input.seats !== undefined ? normalizeSeats(input.seats) : current.subscriptionId === input.subscriptionId ? current.seats : 1;
@@ -1798,6 +1840,38 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     if (input.paymentFailed !== undefined) this.ctx.storage.sql.exec("UPDATE billing SET payment_failed = ? WHERE k = 1", input.paymentFailed ? 1 : 0);
     if (input.trial !== undefined) this.ctx.storage.sql.exec("UPDATE billing SET trialing = ?, trial_end = ? WHERE k = 1", input.trial.trialing ? 1 : 0, input.trial.trialing ? input.trial.trialEnd : null);
     return true;
+  }
+
+  /**
+   * ENG-751: keeps the plan a mid-period Standard↔Fast switch leaves behind until the end of the
+   * period already paid (`periodEnd`, Unix ms), so both plans stay usable. A same-line change
+   * leaves the other line's kept plan alone and clears one on its own line (the account is back
+   * on it). Nothing is kept when the period end is unknown or already past.
+   */
+  #applyKeptPlan(input: { from: PaidPlan; to: PaidPlan; periodEnd: number | null | undefined; eventAt: number }): void {
+    if (isFastPlan(input.from) !== isFastPlan(input.to)) {
+      const until = input.periodEnd;
+      if (typeof until === "number" && Number.isFinite(until) && until > input.eventAt * 1000) {
+        this.ctx.storage.sql.exec("UPDATE billing SET kept_tier = ?, kept_until = ? WHERE k = 1", input.from, Math.floor(until));
+      }
+      return;
+    }
+    const billing = this.#billing();
+    if (billing.keptTier !== null && isFastPlan(billing.keptTier) === isFastPlan(input.to)) {
+      this.ctx.storage.sql.exec("UPDATE billing SET kept_tier = NULL, kept_until = NULL WHERE k = 1");
+    }
+  }
+
+  /**
+   * Admin (ENG-751): sets the plan an account keeps until `until` (Unix ms), e.g. a manual
+   * migration or make-good, or clears it with tier null. Stored on billing like a switch's kept plan.
+   */
+  async setKeptPlan(input: { tier: PaidPlan | null; until: number | null }): Promise<void> {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO billing (k, kept_tier, kept_until) VALUES (1, ?, ?) ON CONFLICT(k) DO UPDATE SET kept_tier = excluded.kept_tier, kept_until = excluded.kept_until",
+      input.tier,
+      input.tier === null ? null : input.until,
+    );
   }
 
   /** Adds a dollar top-up (usage dollars) once per id (the Checkout Session). False when it was already added. */

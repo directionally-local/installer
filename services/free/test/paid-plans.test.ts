@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, liquidCompletion, luminalUsage, MODEL, NOW, openaiResponse, responsesUsage, sse, usage, type OpenRouterHandler, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { approxTokens, countedFactor, countedLimit, planBudget, planBudgetMeter, planBudgetRealTokens, planBudgetUsed, planCost, planLimitFor, planLimits, PLAN_DEFAULTS, usdPerMillionReal } from "../src/plans.js";
-import { creditPrices, modelById } from "../src/models.js";
+import { ULTRAFAST_MODEL, creditPrices, modelById } from "../src/models.js";
 import { decide, fallbackNotice, limitMessage, SHARED_BUDGET_HINT, stillAvailableLine, switchHint, timeLeft, warningFor, withNotices } from "../src/plan-limits.js";
 import { bonusBlock, canGrantOneMore, measuredRunRate, projectedSpend, weeksLeft, BONUS_ENDS_AT } from "../src/gpt6-bonus.js";
 import { SAFEGUARD_MODEL } from "../src/presend-guard.js";
@@ -217,7 +217,7 @@ describe("paid plans: the numbers", () => {
     assert.doesNotMatch(lowMessage, /450M|90M/, lowMessage);
     // The Fast line's single model is its whole week, and gets the same sentence.
     const fastCap = countedLimit(40_000_000, cfg.cachedTokenWeight);
-    const fast = decide({ plan: "fast20", requested: MODEL, counted: { [MODEL]: fastCap }, fallback: false, deepseekAvailable: true, config: cfg, now: NOW, week: { share: 0.595, realUsed: 6_150_000 } });
+    const fast = decide({ plan: "fast20", requested: ULTRAFAST_MODEL, counted: { [ULTRAFAST_MODEL]: fastCap }, fallback: false, deepseekAvailable: true, config: cfg, now: NOW, week: { share: 0.595, realUsed: 6_150_000 } });
     assert.equal(
       fast.kind === "refuse" ? fast.message : "",
       "Your Fast $20 week is used up: 6.15M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At this cache rate the same work costs about 7x more tokens. How to fix it, with worked examples: https://dl.new/caching",

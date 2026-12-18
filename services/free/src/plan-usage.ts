@@ -8,9 +8,9 @@
 import type { PlanState } from "./account-object.js";
 import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import type { MeterSnapshot } from "./plan-meter.js";
-import { DEEPSEEK_MODEL } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planLimits, planName, rateDisplay, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isoDay, weekEnd } from "./week.js";
 
 type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean };
@@ -116,8 +116,13 @@ export function planUsageView(input: {
   // ENG-745: a multi-seat subscription's allowances scale with its seat count.
   const config = withSeats(input.config, state.seats);
   const plan: PlanTier = state.tier;
-  const limits = plan === "none" ? [] : planLimits(plan, config, state.extra);
+  // ENG-751: both plans' models when the account holds a kept plan (Standard plan's models +
+  // the Ultra Fast entry); one plan's models otherwise.
+  const limits = plan === "none" ? [] : capacityLimits(state, config, state.extra);
   const rowOf = (model: string) => meters.models.find((row) => row.model === model);
+  // ENG-751 transition week: a Fast-only account's earlier usage was counted under the Standard
+  // DeepSeek id; it is shown on the Ultra Fast bar too (and its own row is left out).
+  const legacyMerged = standardPlanOf(state) === undefined && limits.some((limit) => limit.model === ULTRAFAST_MODEL);
   // ENG-689: grants and top-up packs pay requests the plan meter never sees; their separate
   // display-only meters are merged into the totals, days, tools and model usage below, never
   // into countedUsed or any limit (the bars and cap math stay plan-only).
@@ -125,13 +130,16 @@ export function planUsageView(input: {
   const topupRowOf = (model: string) => topup.models.find((row) => row.model === model);
   const modelView = (model: string, name: string, limit?: { realTokens: number; countedTokens: number }) => {
     const row = rowOf(model);
+    // Only a Fast-only account's earlier DeepSeek count belongs to the Ultra Fast bar (a mixed
+    // account's Standard DeepSeek row is its own meter and must never be added in).
+    const legacy = legacyMerged && model === ULTRAFAST_MODEL ? rowOf(DEEPSEEK_MODEL) : undefined;
     const topupRow = topupRowOf(model);
     // The plan's bar leaves out what a free trial used this week (trials.ts): it never counts against the plan.
-    const counted = Math.max(0, (row?.counted ?? 0) - (limit ? (row?.trialCounted ?? 0) : 0));
+    const counted = Math.max(0, (row?.counted ?? 0) + (legacy?.counted ?? 0) - (limit ? (row?.trialCounted ?? 0) : 0));
     // Display fields include what grants and top-up packs paid (ENG-689); the bar stays plan-only.
-    const cached = (row?.cached ?? 0) + (topupRow?.cached ?? 0);
-    const prompt = (row?.prompt ?? 0) + (topupRow?.prompt ?? 0);
-    const output = (row?.output ?? 0) + (topupRow?.output ?? 0);
+    const cached = (row?.cached ?? 0) + (legacy?.cached ?? 0) + (topupRow?.cached ?? 0);
+    const prompt = (row?.prompt ?? 0) + (legacy?.prompt ?? 0) + (topupRow?.prompt ?? 0);
+    const output = (row?.output ?? 0) + (legacy?.output ?? 0) + (topupRow?.output ?? 0);
     // ENG-514: while the test serves this account uncapped, DeepSeek has no bar (there is no cap).
     const noCap = input.deepseekTest?.uncapped === true && model === DEEPSEEK_MODEL;
     return {
@@ -149,12 +157,13 @@ export function planUsageView(input: {
       output,
       /** This person's caching on the model ("at your caching rate (95.7%)"). */
       cachingPct: pct(cached, prompt),
-      requests: (row?.requests ?? 0) + (topupRow?.requests ?? 0),
-      failovers: (row?.failovers ?? 0) + (topupRow?.failovers ?? 0),
+      requests: (row?.requests ?? 0) + (legacy?.requests ?? 0) + (topupRow?.requests ?? 0),
+      failovers: (row?.failovers ?? 0) + (legacy?.failovers ?? 0) + (topupRow?.failovers ?? 0),
     };
   };
   const models = limits.map((limit) => modelView(limit.model, limit.name, limit));
   for (const row of meters.models) {
+    if (legacyMerged && row.model === DEEPSEEK_MODEL) continue;
     if (!limits.some((limit) => limit.model === row.model) && row.model !== "gpt-6.1-sol") models.push(modelView(row.model, row.model));
   }
   for (const row of topup.models) {
@@ -270,9 +279,12 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
   // ENG-745: seats multiply the plan's limits (bar data and copy).
   const config = withSeats(input.config, state.seats);
   const resetsAt = new Date(weekEnd(now)).toISOString();
-  return planLimits(state.tier, config, state.extra).map((limit) => {
+  // ENG-751: both plans' bars when a kept plan holds (Standard models + Ultra Fast); for a
+  // Fast-only account the transition week's earlier count under the old DeepSeek id is added.
+  return capacityLimits(state, config, state.extra).map((limit) => {
     const row = meters.models.find((entry) => entry.model === limit.model);
-    const countedUsed = Math.max(0, (row?.counted ?? 0) - (row?.trialCounted ?? 0));
+    const legacy = limit.model === ULTRAFAST_MODEL && standardPlanOf(state) === undefined ? meters.models.find((entry) => entry.model === DEEPSEEK_MODEL) : undefined;
+    const countedUsed = Math.max(0, (row?.counted ?? 0) + (legacy?.counted ?? 0) - (row?.trialCounted ?? 0));
     const percent = limit.countedTokens > 0 ? Math.min(100, Math.floor((countedUsed / limit.countedTokens) * 100)) : 100;
     // ENG-514: no bar while the test serves this account uncapped.
     const noCap = input.deepseekTest?.uncapped === true && limit.model === DEEPSEEK_MODEL;
@@ -283,7 +295,7 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
       countedTokensPerWeek: noCap ? null : limit.countedTokens,
       countedUsed,
       /** Real tokens processed (prompt with cached, plus output). */
-      realUsed: (row?.prompt ?? 0) + (row?.output ?? 0),
+      realUsed: (row?.prompt ?? 0) + (row?.output ?? 0) + (legacy?.prompt ?? 0) + (legacy?.output ?? 0),
       /** The bar in real tokens at the plan mix: "19.6M of ~62M". */
       usedAtPlanMix: noCap ? null : limit.countedTokens > 0 ? Math.round((countedUsed / limit.countedTokens) * limit.realTokens) : 0,
       cachingShare: row && row.prompt > 0 ? Math.round((row.cached / row.prompt) * 1000) / 1000 : null,

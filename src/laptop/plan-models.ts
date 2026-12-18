@@ -15,10 +15,13 @@ export const HY4_MODEL = "tencent/hy4-flash";
 /** GLM 5.3 Flash's id on the service (paid plans whose GET /v1/models lists it). */
 export const GLM_MODEL = "z-ai/glm-5.3-flash";
 export const DEEPSEEK_MODEL = DL_DEFAULT_MODEL;
+/** ENG-751: the Ultra Fast entry's id (Fireworks ultra-fast route, a Fast plan's weekly allowance). */
+export const ULTRAFAST_MODEL = "deepseek/deepseek-v4.1-flash-ultrafast";
 
 /** The names users see, as on dl.new: "DeepSeek V4.1 Flash", "Kimi K3.1", "Hy4 Flash", "GLM 5.3 Flash"; else the service's name. */
 export function planModelName(model: { id: string; name?: string }): string {
   if (model.id === DEEPSEEK_MODEL) return "DeepSeek V4.1 Flash";
+  if (model.id === ULTRAFAST_MODEL) return "DeepSeek V4.1 Flash Ultra Fast";
   if (model.id === KIMI_MODEL) return "Kimi K3.1";
   if (model.id === HY4_MODEL) return "Hy4 Flash";
   if (model.id === GLM_MODEL) return "GLM 5.3 Flash";
@@ -28,6 +31,11 @@ export function planModelName(model: { id: string; name?: string }): string {
 /** Whether the key's models include the model with this id. */
 export function hasModel(models: readonly { id: string }[], id: string): boolean {
   return models.some((model) => model.id === id);
+}
+
+/** Whether the key's models include the Ultra Fast entry (a Fast plan, or both plans kept after a switch). */
+export function hasUltrafast(models: readonly { id: string }[]): boolean {
+  return hasModel(models, ULTRAFAST_MODEL);
 }
 
 /** Whether the key's models include Kimi K3.1 (Plus and Max). */
@@ -79,7 +87,7 @@ export function planModelsLine(names: readonly string[], switchHow?: string): st
 
 /** The plan's models in the order users know them: DeepSeek, Kimi, Hy4, GLM, then the rest. */
 export function planOrder<T extends { id: string }>(models: readonly T[]): T[] {
-  const rank = (id: string) => (id === DEEPSEEK_MODEL ? 0 : id === KIMI_MODEL ? 1 : id === HY4_MODEL ? 2 : id === GLM_MODEL ? 3 : 4);
+  const rank = (id: string) => (id === DEEPSEEK_MODEL ? 0 : id === ULTRAFAST_MODEL ? 1 : id === KIMI_MODEL ? 2 : id === HY4_MODEL ? 3 : id === GLM_MODEL ? 4 : 5);
   return [...models].sort((a, b) => rank(a.id) - rank(b.id));
 }
 
@@ -89,9 +97,14 @@ export type ClaudeRole = "opus" | "sonnet" | "haiku" | "fable";
 /**
  * Which of the key's models each Claude Code row is: Opus is Kimi K3.1 when the key lists it,
  * Haiku is Hy4 Flash when listed, Fable is GLM 5.3 Flash when listed, and Sonnet is always
- * DeepSeek. A row whose model isn't listed falls back to DeepSeek.
+ * DeepSeek. A row whose model isn't listed falls back to DeepSeek. ENG-751: a Fast-only account
+ * (the Ultra Fast entry listed, no Standard DeepSeek) gets the Ultra Fast entry on all four rows;
+ * an account listing both keeps the standard rows and claude.ts adds Ultra Fast as its own row.
  */
 export function claudePlanRoles(models: readonly { id: string }[]): Record<ClaudeRole, string> {
+  if (hasUltrafast(models) && !hasModel(models, DEEPSEEK_MODEL)) {
+    return { opus: ULTRAFAST_MODEL, sonnet: ULTRAFAST_MODEL, haiku: ULTRAFAST_MODEL, fable: ULTRAFAST_MODEL };
+  }
   return {
     opus: hasKimi(models) ? KIMI_MODEL : DEEPSEEK_MODEL,
     sonnet: DEEPSEEK_MODEL,

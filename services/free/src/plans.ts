@@ -18,7 +18,7 @@
  * GPT-6 is in no plan. Paying accounts may get GPT-6.1 Sol as a launch bonus (gpt6-bonus.ts).
  */
 
-import { DEEPSEEK_MODEL, creditPrices, modelById, upstreamsOf, type FreeModel, type Provider } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, creditPrices, modelById, upstreamsOf, type FreeModel, type Provider } from "./models.js";
 import type { CostGuardMode, Prices } from "./config.js";
 import { timeLeft, weekEnd } from "./week.js";
 import { TEAM_TIERS, TEAM_TIER_DEFAULTS, isTeamTier, teamTierName, type TeamTier, type TeamTiersConfig } from "./team-plans.js";
@@ -368,7 +368,10 @@ export function planLimits(plan: Plan, config: PlanLimitsConfig, extra?: PlanExt
   if (isTeamTier(plan)) return teamPlanLimits(plan, config);
   return PLAN_MODELS[plan]
     .map((key) => {
-      const model = modelById(PLAN_MODEL_KEYS[key])!;
+      // ENG-751: the Fast line's one model is the Ultra Fast entry (Fireworks ultra-fast route, the
+      // plan's weekly allowance); a Standard plan's DeepSeek is the Standard entry. The setting is
+      // still `planTokens.<fast plan>.deepseek`.
+      const model = modelById(isFastPlan(plan) ? ULTRAFAST_MODEL : PLAN_MODEL_KEYS[key])!;
       const baseReal = config[`planTokens.${plan}.${key}` as keyof PlanSettingsConfig];
       // With an upgrade extra, the week's allowance is the base plan's plus the pro-rated share of
       // the difference, never the target plan's whole allowance (ENG-416).
@@ -381,6 +384,78 @@ export function planLimits(plan: Plan, config: PlanLimitsConfig, extra?: PlanExt
 /** One model's limit on a plan, or undefined when the plan doesn't include it. */
 export function planLimitFor(plan: Plan, modelId: string, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit | undefined {
   return planLimits(plan, config, extra).find((limit) => limit.model === modelId);
+}
+
+// ─── Both plans at once (ENG-751) ────────────────────────────────────────────
+
+/**
+ * What an account's capacity is made of (ENG-751): its current plan, and a plan it is keeping
+ * from a mid-period Standard↔Fast switch until `until` (Unix ms; PlanState.kept, absent when
+ * none is active). Capacity = the current tier + the kept plan while it lasts.
+ */
+export interface PlanCapacity {
+  tier: PlanTier;
+  kept?: { tier: PaidPlan; until: number };
+}
+
+/** Whether the account has Standard-plan capacity now (its current tier or its kept plan). */
+export function hasStandardCapacity(capacity: PlanCapacity): boolean {
+  return standardPlanOf(capacity) !== undefined;
+}
+
+/** Whether the account has Fast-plan (Ultra Fast) capacity now (its current tier or its kept plan). */
+export function hasFastCapacity(capacity: PlanCapacity): boolean {
+  return fastPlanOf(capacity) !== undefined;
+}
+
+/** The Standard-line plan the account holds now (current tier, else kept plan), or undefined. A team tier counts as Standard. */
+export function standardPlanOf(capacity: PlanCapacity): Plan | undefined {
+  if (capacity.tier !== "none" && !isFastPlan(capacity.tier)) return capacity.tier;
+  if (capacity.kept !== undefined && !isFastPlan(capacity.kept.tier)) return capacity.kept.tier;
+  return undefined;
+}
+
+/** The Fast-line plan the account holds now (current tier, else kept plan), or undefined. */
+export function fastPlanOf(capacity: PlanCapacity): FastPlan | undefined {
+  if (capacity.tier !== "none" && isFastPlan(capacity.tier)) return capacity.tier;
+  if (capacity.kept !== undefined && isFastPlan(capacity.kept.tier)) return capacity.kept.tier;
+  return undefined;
+}
+
+/** The plan whose allowance serves `modelId` now: a Fast plan for the Ultra Fast entry, else the Standard plan. */
+export function planForModel(capacity: PlanCapacity, modelId: string): Plan | undefined {
+  return modelId === ULTRAFAST_MODEL ? fastPlanOf(capacity) : standardPlanOf(capacity);
+}
+
+/**
+ * Every model limit the account holds now: its Standard plan's models and its Fast plan's Ultra
+ * Fast entry, in that order (ENG-751). `extra` (the week's pro-rata upgrade extra, ENG-416)
+ * applies only to the current tier, as planExtraFor gives it.
+ */
+export function capacityLimits(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit[] {
+  const limits: PlanModelLimit[] = [];
+  const standard = standardPlanOf(capacity);
+  if (standard !== undefined) limits.push(...planLimits(standard, config, capacity.tier === standard ? extra : undefined));
+  const fast = fastPlanOf(capacity);
+  if (fast !== undefined) limits.push(...planLimits(fast, config, capacity.tier === fast ? extra : undefined));
+  return limits;
+}
+
+/**
+ * ENG-751: the Ultra Fast weekly counter as the account reads it this week. Before the Ultra
+ * Fast entry shipped, a Fast-only account's usage was counted under the Standard DeepSeek id; for
+ * the transition week (an account with no Standard capacity) that counted usage is added, so no
+ * existing Fast account's weekly counter resets at deploy.
+ */
+export function ultrafastCounted(capacity: PlanCapacity, counted: Readonly<Record<string, number>>): number {
+  const own = counted[ULTRAFAST_MODEL] ?? 0;
+  if (hasStandardCapacity(capacity)) return own;
+  return own + (counted[DEEPSEEK_MODEL] ?? 0);
+}
+
+/** One model's meter count under the account's capacity (the Ultra Fast entry merges its transition-week legacy count). */
+export function capacityCounted(capacity: PlanCapacity, modelId: string, counted: Readonly<Record<string, number>>): number {
+  return modelId === ULTRAFAST_MODEL ? ultrafastCounted(capacity, counted) : (counted[modelId] ?? 0);
 }
 
 /**
@@ -548,6 +623,7 @@ export function plansAfter(plan: Plan): readonly Plan[] {
 /** The name users see: "Kimi K3.1" and "DeepSeek V4.1 Flash", without the catalogue's suffixes. */
 export function displayName(model: Pick<FreeModel, "id" | "name">): string {
   if (model.id === DEEPSEEK_MODEL) return "DeepSeek V4.1 Flash";
+  if (model.id === ULTRAFAST_MODEL) return "DeepSeek V4.1 Flash Ultra Fast";
   if (model.id === PLAN_MODEL_KEYS.kimi) return "Kimi K3.1";
   return model.name;
 }

@@ -81,7 +81,7 @@ import {
 } from "./messages.js";
 import { codeAge, confirmPage, consentPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
 import { chargedTokens, costAtPrices, costOf, DEEPSEEK_MAX_OUTPUT_TOKENS, estimateCostUsd, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, realisticPromptTokens, streamedOutputTokens, type Usage } from "./quota.js";
-import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, attemptListPrices, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
+import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, ULTRAFAST_MODEL, attemptListPrices, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { EMAIL_CODE_TTL_MS } from "./paid-auth.js";
 import { normalizeEventCode, parseEventCodeInput, type EventCodeRow } from "./event-codes.js";
@@ -120,7 +120,7 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, exchangeUsage, mergedUsage, exchangeRules, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, liquidPayload, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { sendDueClaimEmails } from "./claim-backfill.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
@@ -139,7 +139,7 @@ import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
-import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planLimitFor, planName as planTitle, upgradeFor, withSeats } from "./plans.js";
+import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, capacityCounted, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudget, planBudgetMeter, planBudgetUsed, planCostAtWorstRoute, planCostCeiling, planForModel, planLimitFor, planName as planTitle, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { isDeviceId, newTryKey, parseTryKey, sameDigest, tryClaimedError, tryKeyHint, tryLimitedMessage, tryModelLimitedMessage, tryNetworkRefusal, trySettingsOf, TRY_CLAIMED_MESSAGE, TRY_DATACENTER_MESSAGE, TRY_DAILY_CAP_MESSAGE, TRY_DISABLED_MESSAGE, TRY_KEY_PREFIX, TRY_SOURCE_LIMIT_MESSAGE, TRY_UNSUPPORTED_MESSAGE, type RequestCf, type TryKeyRow, type TryKeyState, type TryLimitReason } from "./try-key.js";
 import type { ReserveMeter } from "./account-object.js";
@@ -1623,6 +1623,14 @@ export function routeServing(
     }
   }
   if (!isRegistryProvider(requested.provider) && requested.firstChoice) {
+    // ENG-751: the Ultra Fast entry is served only on the gated Fireworks ultra-fast route: no
+    // other first-choice upstream, no own provider (Luminal) and no backups. When Fireworks
+    // can't serve it, nothing can (503), never a silent switch to the Standard route.
+    if (requested.ultraFastOnly === true) {
+      const spend = gate.providerSpend ?? { usedUsd: {}, weekUsd: {} };
+      if (!providerAllows(config, "fireworks", personId, fast) || ultrafastBlock(config, requested, spend) !== undefined) return undefined;
+      return { model: onUpstream(requested, "fireworks"), provider: "fireworks", fallback: false };
+    }
     // The first-choice upstreams that can serve now (on, listed, inside their credit and weekly
     // budgets), split into the ones this person is sent to first and the rest. A Fast plan
     // (`fast`) reaches the gated Ultra-fast upstream; a standard plan never does.
@@ -3815,6 +3823,9 @@ function publicProviders(gate: Runtime, measures: Record<string, { tokensPerSeco
   const spend = gate.providerSpend ?? { usedUsd: {}, weekUsd: {} };
   const grouped = new Map<ProviderId, Array<{ model: FreeModel; upstreams: ProviderId[] }>>();
   for (const model of FREE_MODELS) {
+    // ENG-751: the Ultra Fast entry is not in the public provider list (Fireworks is a hidden
+    // provider; the entry rides the gated ultra-fast route for Fast plans only).
+    if (model.ultraFastOnly === true) continue;
     const ownUnready = model.provider === "luminal" ? gate.creditUsedUsd >= config.luminalCreditUsd : model.provider === "openai" ? gate.openaiCreditUsedUsd >= config.openaiCreditUsd : false;
     const upstreams = publicUpstreams(config, model, spend, ownUnready);
     if (upstreams.length === 0) continue;
@@ -4199,6 +4210,10 @@ async function me(c: Ctx): Promise<Response> {
   const limits = allocated(config, limitsFor(config, person?.bonusTokens, person?.level ?? "full", person?.batchFlagged === true, onTrial(config, identity.githubId, person?.admittedAt), person?.trialBonusTokens), identity.githubId, person, c.now());
   const allowance = await account(c, identity.githubId).allowance(c.now(), limits);
   if (!allowance.exists) return apiError(403, "not_invited", "This GitHub account isn't on the free tier.");
+  // ENG-751: the Ultra Fast entry is offered to an account with Fast-plan capacity (its current
+  // tier or a kept Fast plan); the other offered models are listed as before.
+  const planState = config.paidPlans ? await account(c, identity.githubId).planState(c.now(), [], config) : undefined;
+  const capacityModels = offeredModels(config, { ultrafast: planState !== undefined && hasFastCapacity(planState) });
   // A Pro subscriber isn't waiting for anything; their place is kept if Pro ends.
   const queue = allowance.plan === "pro" ? null : (person?.queue ?? null);
   const view = allowanceView(allowance);
@@ -4241,14 +4256,14 @@ async function me(c: Ctx): Promise<Response> {
             realUsedThisWeek: real(p.usedThisWeek),
             family: familyOfPool(pool),
             resetsAt: new Date(allowance.resetsAt).toISOString(),
-            models: offeredModels(config).filter((model) => model.pool === pool).map((model) => model.id),
+            models: capacityModels.filter((model) => model.pool === pool).map((model) => model.id),
           },
         ];
       }),
     ),
     /** How counted tokens become real ones: the plan mix, its label and the cached-token weight. */
     mix: mixView(config.cachedTokenWeight),
-    models: offeredModels(config).map((model) => model.id),
+    models: capacityModels.map((model) => model.id),
     /**
      * The models only dl Pro gets (providers.ts `plans` "pro"), stated upfront: for each, whether
      * this account may use it, its weekly ration in dollars and about how many tokens, and for
@@ -4845,7 +4860,10 @@ async function referralLookup(c: Ctx, raw: string): Promise<Response> {
  * paused on the free tier, tools reading this (dl opencode, the unknown-model refusal) offer DeepSeek only.
  */
 async function modelsFor(c: Ctx, config: FreeConfig, githubId: number, person: Runtime["person"]): Promise<readonly FreeModel[]> {
-  const listed = await modelsByBudget(c, config, githubId, person);
+  // ENG-751: the Ultra Fast entry is offered only to an account with Fast-plan capacity (its
+  // current tier or a kept Fast plan); the plan filter below then drops what the plan lacks.
+  const planState = await account(c, githubId).planState(c.now(), [], config);
+  const listed = await modelsByBudget(c, config, githubId, person, config.paidPlans === true && hasFastCapacity(planState));
   // A registry provider's model this person can't use now (paused, out of credit, its weekly
   // budget or their opt-in cap used) isn't listed: a request for it gets 402 provider_limit.
   const gate = await runtime(c);
@@ -4856,8 +4874,8 @@ async function modelsFor(c: Ctx, config: FreeConfig, githubId: number, person: R
   return listed.filter((model) => blockFor(model, config, { providerSpend: gate.providerSpend, ...(personProviderWeekUsd ? { personProviderWeekUsd } : {}) }, isAdmin, plan) === undefined);
 }
 
-async function modelsByBudget(c: Ctx, config: FreeConfig, githubId: number, person: Runtime["person"]): Promise<readonly FreeModel[]> {
-  const offered = offeredModels(config);
+async function modelsByBudget(c: Ctx, config: FreeConfig, githubId: number, person: Runtime["person"], ultraFast = false): Promise<readonly FreeModel[]> {
+  const offered = offeredModels(config, { ultrafast: ultraFast });
   if (c.config.adminGithubIds.has(githubId)) return offered;
   // With the trust gate on, GPT-6 is listed only for trusted people, at the trusted budget.
   const trust = await gpt6TrustFor(c, config, githubId);
@@ -4876,15 +4894,21 @@ async function modelsByBudget(c: Ctx, config: FreeConfig, githubId: number, pers
  * Admins and accounts without a plan see the list as it was.
  */
 async function planModels(c: Ctx, config: FreeConfig, githubId: number, isAdmin: boolean, listed: readonly FreeModel[]): Promise<readonly FreeModel[]> {
-  if (!config.paidPlans || isAdmin) return listed;
+  if (!config.paidPlans) return listed;
   const state = await account(c, githubId).planState(c.now(), [], config);
+  // ENG-751: the Ultra Fast entry is listed only with Fast-plan capacity (current or kept); an
+  // account without it never sees a model it would be refused on.
+  const noUltraFast = (models: readonly FreeModel[]) => models.filter((model) => model.ultraFastOnly !== true);
+  if (isAdmin) return listed.filter((model) => model.ultraFastOnly !== true || hasFastCapacity(state));
   if (state.trial?.active) return listed.filter((model) => model.id === DEEPSEEK_MODEL);
   // The Free plan serves DeepSeek V4.1 Flash only (a request for another model is served by
   // DeepSeek with a notice, ENG-287): list only what it serves, as Kimi always is for them.
   if (state.tier === "none" && state.freePlan === true && config.freePlan === "on") return listed.filter((model) => model.id === DEEPSEEK_MODEL);
-  if (state.tier === "none" || !isPlan(state.tier)) return listed;
-  const tier = state.tier;
-  return listed.filter((model) => planLimitFor(tier, model.id, config) !== undefined);
+  if (state.tier === "none" || !isPlan(state.tier)) return noUltraFast(listed);
+  // ENG-751: every model the account holds now: its Standard plan's models and, with Fast-plan
+  // capacity, the Ultra Fast entry (a Fast-only account lists the Ultra Fast entry alone).
+  const limits = capacityLimits(state, config, state.extra);
+  return listed.filter((model) => limits.some((limit) => limit.model === model.id));
 }
 
 /** The models a caller may list, after the plan and client filters: /v1/models and the Anthropic list share it. */
@@ -4906,7 +4930,8 @@ function modelEntry(config: FreeConfig, model: FreeModel, weekUsd: Partial<Recor
   return {
     id: model.id,
     object: "model",
-    owned_by: isRegistryProvider(model.provider) ? (listedUpstream(config, model) ?? model.provider) : model.provider,
+    // The Ultra Fast entry names no upstream (Fireworks is hidden from public lists, ENG-751).
+    owned_by: model.ultraFastOnly === true ? "dl" : isRegistryProvider(model.provider) ? (listedUpstream(config, model) ?? model.provider) : model.provider,
     name: model.name,
     context_window: model.contextWindow,
     max_output_tokens: model.maxOutputTokens,
@@ -6029,9 +6054,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     paidPlan = gate.config.paidPlans && planState.tier !== "none" ? planState.tier : undefined;
     trialMeter = undefined;
   }
-  // A Fast plan (ENG-274): DeepSeek is served by the gated Ultra-fast upstream for this account
-  // only. Standard plans, Free and trials never set it; nothing client-side can ask for it.
-  const fastPlan = paidPlan !== undefined && isFastPlan(paidPlan);
+  // A Fast plan (ENG-274, ENG-751): the Ultra Fast entry is served by the gated Ultra-fast
+  // upstream for this account only. Standard plans, Free and trials never reach it; nothing
+  // client-side can ask for it. An account that switched across the Standard↔Fast line mid-period
+  // keeps the plan it left (planState.kept) until the period it paid for ends: capacity = current
+  // tier + kept plan, so both the Standard and the Ultra Fast entries work at once.
+  const capacity = paidPlan !== undefined && planState !== undefined ? { tier: paidPlan, ...(planState.kept ? { kept: planState.kept } : {}) } : undefined;
+  const standardTier = capacity !== undefined ? standardPlanOf(capacity) : undefined;
+  const fastTier = capacity !== undefined ? fastPlanOf(capacity) : undefined;
   // dl.new's Free plan (free-plan.ts): no plan, on Free, and the switch on. With the switch off a
   // Free account is refused below like any account without a plan.
   let onFree = !unmetered && !trialMeter && planState !== undefined && planState.tier === "none" && planState.freePlan && freePlanOn(gate.config);
@@ -6155,7 +6185,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     return apiError(400, "invalid_request", "`stream` must be true or false.", {}, await headers());
   }
   // A registry provider's model before it has a key or while it's off is as unknown as any other.
-  if (!isAllowedModel(body.model) || !offeredModels(gate.config).some((model) => model.id === body.model)) {
+  // The Ultra Fast entry (ENG-751) isn't in the plan-agnostic offered list; the plan route
+  // refuses it with 402 not_in_plan for an account without Fast capacity.
+  if (!isAllowedModel(body.model) || (!offeredModels(gate.config).some((model) => model.id === body.model) && modelById(body.model)?.ultraFastOnly !== true)) {
     // Only the models this person can use here: DeepSeek, GPT-6 too with a GPT-6 budget and trust.
     const families = harness ? HARNESS_FAMILIES[harness] : FAMILIES;
     const allowed = (await modelsFor(c, gate.config, identity.githubId, gate.person))
@@ -6166,6 +6198,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   let requested = modelById(body.model)!;
   // What the client asked for, whatever serves (a plan's fallback, a provider's failover).
   const asked = requested;
+  // ENG-751: back-compat for Fast-only accounts (no Standard capacity). Existing configs
+  // (dl claude, dl opencode, scripts) call the Standard DeepSeek id; there it keeps routing
+  // ultra-fast from the Fast weekly allowance, as before the two entries existed. Once the
+  // account has Standard capacity, the old id is the Standard entry.
+  if (requested.id === DEEPSEEK_MODEL && fastTier !== undefined && standardTier === undefined) requested = modelById(ULTRAFAST_MODEL)!;
   // Claude Code gets DeepSeek only; OpenCode, Pi and Codex, every model.
   if (harness && !HARNESS_FAMILIES[harness].includes(requested.family)) {
     return apiError(400, "model_not_allowed", `Claude Code through dl is served by ${DEEPSEEK_MODEL} only.`, { allowed: [DEEPSEEK_MODEL] }, await headers());
@@ -6199,7 +6236,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     refusal: { status: 402; code: string; message: string; details: Record<string, unknown> },
     headers: Record<string, string>,
   ): Promise<Response> => {
-    const fixable = refusal.details.reason === "budget" || refusal.details.model === DEEPSEEK_MODEL;
+    // ENG-751: a Fast-only account calling the old Standard id (rewritten to the Ultra Fast entry)
+    // still gets the pack line a Fast plan always had; the Ultra Fast id itself never offers one.
+    const fixable = refusal.details.reason === "budget" || refusal.details.model === DEEPSEEK_MODEL || (asked.id === DEEPSEEK_MODEL && requested.id === ULTRAFAST_MODEL);
     // ENG-514: while the test has this account uncapped, a DeepSeek pack tops up nothing: no
     // offer, no plan_cap email. The refusal itself still carries.
     const testAppliesNow = gate.config.deepseekUncappedTest === true && (paidPlan === "plus" || paidPlan === "max");
@@ -6260,6 +6299,18 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // ENG-428: the model the person asked for, kept before this gate moves `requested` to DeepSeek.
   const askedForBudget = requested.id;
   const deepseekAvailable = () => modelAvailable(modelById(DEEPSEEK_MODEL)!, gate.config, gate);
+  // ENG-751: the plan whose allowance this request draws. The Ultra Fast entry is the Fast
+  // plan's model (current or kept); every other model is the Standard plan's (current or kept).
+  // A Fast-only account asking for another model gets the Fast plan's refusal naming its one
+  // model. `routeState` carries the Ultra Fast transition-week count for a Fast-only account.
+  // A Standard-only account asking for the Ultra Fast id is routed through the Standard plan so
+  // planRoute refuses it (402 not_in_plan); it can never reach the ultra-fast upstream.
+  const requestPlan: PlanTierDef | undefined = paidPlan !== undefined && planState !== undefined && capacity !== undefined
+    ? (requested.id === ULTRAFAST_MODEL ? (fastTier ?? standardTier) : (standardTier ?? fastTier))
+    : undefined;
+  const routeState: PlanState | undefined = planState !== undefined && fastTier !== undefined && standardTier === undefined && capacity !== undefined
+    ? { ...planState, counted: { ...planState.counted, [ULTRAFAST_MODEL]: ultrafastCounted(capacity, planState.counted) } }
+    : planState;
   if (trialMeter) {
     // The trial serves DeepSeek V4.1 Flash only: any other model falls back to it with a notice
     // ("Kimi K3.1 starts when your plan starts."), whatever the fallback setting says. It is the
@@ -6296,10 +6347,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       bonus: false,
     };
     requested = modelById(DEEPSEEK_MODEL)!;
-  } else if (paidPlan && planState) {
+  } else if (paidPlan && planState && capacity !== undefined && requestPlan !== undefined && routeState !== undefined) {
     const routed = await planRoute({
-      plan: paidPlan,
-      state: planState,
+      plan: requestPlan,
+      state: routeState,
       requested,
       agent,
       config: gate.config,
@@ -6315,14 +6366,28 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     let served = routed;
     // A refused Kimi/Hy4/GLM request never serves from a DeepSeek top-up pack (ENG-366): packs are
     // DeepSeek requests' only. Admin grants still carry another model past its meter, on DeepSeek.
-    if (served.kind === "refuse" && requested.family === "deepseek" && deepseekAvailable() && (await person.grantTokensLeft(c.now(), { packs: requested.id === DEEPSEEK_MODEL })) > 0) {
-      const view = meterFor(paidPlan, DEEPSEEK_MODEL, planState.counted[DEEPSEEK_MODEL] ?? 0, gate.config, planState.extra);
+    // An admin grant carries a refused model past its meter on DeepSeek (a DeepSeek pack only a
+    // DeepSeek request, ENG-366). ENG-751: grants and packs stay on the Standard entry. A Fast-only
+    // account calling the old Standard id (asked, rewritten to Ultra Fast) keeps the carry it had
+    // before (served on Standard DeepSeek over the Standard route); a request for the Ultra Fast id
+    // itself is never silently served from the Standard allowance.
+    const legacyFastCarry = requested.id === ULTRAFAST_MODEL && asked.id === DEEPSEEK_MODEL;
+    const grantCarry = requested.id === ULTRAFAST_MODEL && !legacyFastCarry
+      ? 0
+      : await person.grantTokensLeft(c.now(), { packs: requested.id === DEEPSEEK_MODEL || legacyFastCarry });
+    if (served.kind === "refuse" && requested.family === "deepseek" && deepseekAvailable() && grantCarry > 0) {
+      const grantPlan = standardTier;
+      const view = grantPlan !== undefined
+        ? meterFor(grantPlan, DEEPSEEK_MODEL, routeState.counted[DEEPSEEK_MODEL] ?? 0, gate.config, planState.extra)
+        : { model: DEEPSEEK_MODEL, name: planDisplayName(modelById(DEEPSEEK_MODEL)!), counted: routeState.counted[DEEPSEEK_MODEL] ?? 0, limit: 0, realLimit: 0 };
       if (view) {
-        const meter = tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra), planCostCeiling(paidPlan, gate.config));
+        const budget = grantPlan !== undefined && gate.config.planBudgetOn !== false && !isFastPlan(grantPlan) ? planBudgetMeter(grantPlan, gate.config, planState.extra) : undefined;
+        const meter = tokenMeter(view, gate.config.cachedTokenWeight, budget, grantPlan !== undefined ? planCostCeiling(grantPlan, gate.config) : undefined);
+        const uncappedTest = deepseekTest?.uncapped === true && requested.id !== ULTRAFAST_MODEL ? deepseekTest : undefined;
         served = {
           kind: "serve",
           model: DEEPSEEK_MODEL,
-          meter: deepseekTest?.uncapped ? { ...meter, test: { guardUsd: deepseekTest.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) } : meter,
+          meter: uncappedTest ? { ...meter, test: { guardUsd: uncappedTest.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) } : meter,
           view,
           notices: [],
           ...(requested.id !== DEEPSEEK_MODEL ? { serveNotice: planFallbackNotice(planDisplayName(requested), planDisplayName(modelById(DEEPSEEK_MODEL)!)) } : {}),
@@ -6462,7 +6527,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const promptTokens = realisticPromptTokens(promptEstimate);
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId, fastPlan, planState?.team !== undefined, promptTokens);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens);
   if (!serving) {
     if (providerExhausted(requested.provider, gate.config, gate)) {
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
@@ -6529,9 +6594,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (planServe && freeMeter) return modelId === planServe.model ? planServe.meter : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
     if (!planServe || !paidPlan || !planState) return undefined;
     if (modelId === planServe.model) return allowTest ? planServe.meter : stripTest(planServe.meter);
-    const view = meterFor(paidPlan, modelId, planState.counted[modelId] ?? 0, gate.config, planState.extra);
+    // ENG-751: a retry, failover or fallback is held to the meter of the plan that owns its model
+    // (the kept plan included), with the transition-week count for the Ultra Fast entry.
+    const servingState = routeState ?? planState;
+    const meterPlan = capacity !== undefined ? planForModel(capacity, modelId) : undefined;
+    if (meterPlan === undefined || capacity === undefined) return { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
+    const view = meterFor(meterPlan, modelId, capacityCounted(capacity, modelId, servingState.counted), gate.config, servingState.extra);
     if (!view) return { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
-    let meter = tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(paidPlan, gate.config, planState.extra), planCostCeiling(paidPlan, gate.config));
+    let meter = tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : planBudgetMeter(meterPlan, gate.config, servingState.extra), planCostCeiling(meterPlan, gate.config));
     if (deepseekTest?.uncapped && allowTest) {
       if (modelId === DEEPSEEK_MODEL) {
         meter = { ...meter, test: { guardUsd: deepseekTest.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) };
@@ -6601,21 +6671,19 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       await countLimitHit("trial_used_up");
       return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, quota);
     }
-    if (!paidPlan || !planState || failed.meter.kind !== "tokens") return undefined;
-    const view = meterFor(paidPlan, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config, planState.extra);
+    if (!paidPlan || !planState || !capacity || failed.meter.kind !== "tokens") return undefined;
+    const servingState = routeState ?? planState;
+    const meterPlan = planForModel(capacity, failed.meter.model) ?? paidPlan;
+    const view = meterFor(meterPlan, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config, servingState.extra);
     if (!view) return undefined;
-    const refusal = limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra, { share: planState.cacheShare ?? null, realUsed: planState.costTokensUsed });
+    const refusal = limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, servingState.counted, undefined, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed });
     await countLimitHit(`plan_limit:${failed.meter.model}`);
     return planRefusalResponse(refusal, quota);
   };
   let reservation = await reserveFor(pool, serving);
-  // A Fast plan's request paid from a top-up (ENG-366: a DeepSeek pack, or an admin grant) goes
-  // over the Standard route, never the Ultra-fast upstream (ENG-274): that upstream is for the
-  // plan's own week. The reservation keeps its topup source; only the upstream changes.
-  if (reservation.ok && fastPlan && reservation.source === "topup") {
-    const standard = servingModel(effective, gate, gate.config, identity.githubId, false, planState?.team !== undefined, promptTokens);
-    if (standard) serving = standard;
-  }
+  // Top-ups (a DeepSeek pack or an admin grant) are the Standard entry's only (ENG-366, ENG-751):
+  // they serve only the Standard DeepSeek model (AccountObject.reserve), which routes Standard
+  // already, so an Ultra Fast request never serves from one over the ultra-fast route.
   // The trial filled up between the read and the reservation (requests in parallel).
   if (!reservation.ok && reservation.code === "plan_limit" && trialMeter) {
     if (trialMeter.kind === "nocard") {
@@ -6638,14 +6706,15 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // The meter filled up between the plan's read and the reservation (requests in parallel):
   // DeepSeek in its place when allowed, else the plan's refusal.
-  if (!reservation.ok && reservation.code === "plan_limit" && planServe && paidPlan && planState) {
-    const next = afterMeterFull({ plan: paidPlan, state: planState, served: planServe, deepseekAvailable: deepseekAvailable(), config: gate.config, now: c.now() });
+  if (!reservation.ok && reservation.code === "plan_limit" && planServe && paidPlan && planState && requestPlan !== undefined) {
+    const servingState = routeState ?? planState;
+    const next = afterMeterFull({ plan: requestPlan, state: servingState, served: planServe, deepseekAvailable: deepseekAvailable(), config: gate.config, now: c.now() });
     if (next.kind === "refuse") {
       await countLimitHit(`plan_limit:${next.details.model ?? requested}`);
       return planRefusalResponse(next, quotaHeaders(reservation.allowance));
     }
     const nextModel = modelById(next.model)!;
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, fastPlan, planState?.team !== undefined, promptTokens);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens);
     if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     planServe = next;
     requested = nextModel;
@@ -6660,8 +6729,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         await countLimitHit("plan_limit:cost");
         return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quotaHeaders(reservation.allowance));
       }
-      const view = meterFor(paidPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config, planState.extra);
-      const refusal = view ? limitRefusal(paidPlan, view, c.now(), gate.config, planState.fallback, planState.counted, undefined, planState.extra, { share: planState.cacheShare ?? null, realUsed: planState.costTokensUsed }) : undefined;
+      const meterPlan = (capacity !== undefined ? planForModel(capacity, next.model) : undefined) ?? paidPlan;
+      const view = meterFor(meterPlan, next.model, Number.MAX_SAFE_INTEGER, gate.config, servingState.extra);
+      const refusal = view ? limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, servingState.counted, undefined, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }) : undefined;
       if (refusal) return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
     }
   }
@@ -7029,13 +7099,18 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (await person.claimPlanNotice(`serve:${asked.id}:${session}`, c.now())) notices.push(planServe.serveNotice);
   }
   const budgetOn = gate.config.planBudgetOn !== false;
-  const standardBudget = budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan);
+  // ENG-751: the warnings belong to the plan that served the request (the kept plan included):
+  // the Standard plan's shared budget on a Standard request, the Fast plan's own meter on an
+  // Ultra Fast one.
+  const servedPlan = requestPlan ?? paidPlan;
+  const servedState = routeState ?? planState;
+  const standardBudget = budgetOn && servedPlan !== undefined && !isFastPlan(servedPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
-  if (budgetOn && paidPlan !== undefined && !isFastPlan(paidPlan) && planServe && planState && !planServe.bonus) {
-    const warnDrawn = deepseekTest?.uncapped === true && stopLossRefusalReason === undefined && planState.budgetDrawnUnits !== undefined
-      ? Math.max(0, planState.budgetDrawnUnits - planState.deepseekTestBudgetUnits)
-      : planState.budgetDrawnUnits ?? undefined;
-    budgetWarn = budgetWarning(paidPlan, planState.counted, gate.config, warnDrawn, 0.8, planState.extra);
+  if (budgetOn && servedPlan !== undefined && !isFastPlan(servedPlan) && planServe && servedState && !planServe.bonus) {
+    const warnDrawn = deepseekTest?.uncapped === true && stopLossRefusalReason === undefined && servedState.budgetDrawnUnits !== undefined
+      ? Math.max(0, servedState.budgetDrawnUnits - servedState.deepseekTestBudgetUnits)
+      : servedState.budgetDrawnUnits ?? undefined;
+    budgetWarn = budgetWarning(servedPlan, servedState.counted, gate.config, warnDrawn, 0.8, servedState.extra);
   }
   const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
   const warning = budgetWarn ? budgetWarn.text : dueWarn;
@@ -7043,7 +7118,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
     // The Fast line keeps its own meter's share (DeepSeek only); plan_80 still needs the plan for its allowances.
-    const values = budgetWarn ? budgetWarn.values : planServe?.view && paidPlan ? { ...warningEmailValues(planServe.view), plan: paidPlan, allowances: planAllowanceText(paidPlan, gate.config, planState?.extra) } : undefined;
+    const values = budgetWarn ? budgetWarn.values : planServe?.view && servedPlan ? { ...warningEmailValues(planServe.view), plan: servedPlan, allowances: planAllowanceText(servedPlan, gate.config, servedState?.extra) } : undefined;
     if (values) {
       const period = budgetWarn !== undefined ? `${weekStart(c.now())}:budget` : `${weekStart(c.now())}:${planServe!.view!.model}`;
       const task = userEmail(c, gate.config, "plan_80", identity.githubId, period, { planWarning: values });
@@ -9007,7 +9082,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ githubId, revoked });
   }
 
-  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|delete|reset|internal))?$/.exec(rest);
+  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|kept-plan|delete|reset|internal))?$/.exec(rest);
   if (match) {
     const githubId = Number(match[1]);
     const action = match[2];
@@ -9077,6 +9152,27 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if ((action === "block" || action === "unblock") && method === "POST") {
       const status = await setBlocked(c, githubId, action === "block", actor);
       return status ? json({ githubId, status }) : apiError(404, "not_found", "No such person.");
+    }
+    if (action === "kept-plan" && method === "POST") {
+      // ENG-751: sets or clears the plan an account keeps until a date. A mid-period Standard↔Fast
+      // switch keeps the old plan itself (applySubscription); this admin route is for a manual
+      // migration or goodwill (e.g. Ultra Fast alongside Plus until a date).
+      const body = (await readJson(c)) ?? {};
+      const tier = body.tier;
+      if (tier !== null && !isPaidPlan(tier)) return apiError(400, "invalid_request", 'Send {tier: "fast60" | "fast129" | "fast500" | "plus" | ..., until: "<ISO date>"} or {tier: null}.');
+      if (!(await directory(c).getPerson(githubId))) return apiError(404, "not_found", "No such person.");
+      const account_ = account(c, githubId);
+      if (tier === null) {
+        await account_.setKeptPlan({ tier: null, until: null });
+        return json({ githubId, keptPlan: null });
+      }
+      const parsed = typeof body.until === "string" ? Date.parse(body.until) : Number.NaN;
+      if (!Number.isFinite(parsed)) return apiError(400, "invalid_request", 'Send {until: "<ISO date>"} for a kept plan.');
+      const until = Math.floor(parsed);
+      if (until <= now) return apiError(400, "invalid_request", "until is in the past.");
+      if (until > now + 366 * 24 * 60 * 60 * 1000) return apiError(400, "invalid_request", "until is more than a year away.");
+      await account_.setKeptPlan({ tier, until });
+      return json({ githubId, keptPlan: { tier, until: new Date(until).toISOString() } });
     }
     if (action === "plan" && method === "POST") {
       // A complimentary plan without Stripe (ENG-26): put one person on a paid plan until a date,

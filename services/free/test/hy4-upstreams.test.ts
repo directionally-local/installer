@@ -101,9 +101,9 @@ describe("Hy4 Flash upstreams: settings", () => {
     assert.deepEqual(fireworks.creditPrices, { input: 0.07, cached: 0.003, output: 0.281 });
   });
 
-  it("lists Hy4 and DeepSeek in the default providerModels.fireworks", () => {
+  it("lists Hy4, DeepSeek and the Ultra Fast entry in the default providerModels.fireworks", () => {
     const config = readFreeConfig({ ...BASE_ENV });
-    assert.deepEqual(config["providerModels.fireworks"], [MODEL, HY4]);
+    assert.deepEqual(config["providerModels.fireworks"], [MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", HY4]);
   });
 });
 

@@ -477,9 +477,13 @@ describe("ENG-588 the last upstream is never paused", () => {
     const service = await createService({ OPEN_ADMISSION: "true", ...WITH_DEEPINFRA, FIREWORKS_API_KEY: "fw_test_secret", GITHUB_CLIENT_ID: "gh-client", GITHUB_CLIENT_SECRET: "gh-secret", TOKEN_SIGNING_KEY: SIGNING_KEY });
     const admin = await adminCookie(service);
     const post = (body: Record<string, unknown>) => service.request("POST", "/admin/config", { headers: { cookie: admin }, body });
-    // While DeepInfra serves Hy4, Fireworks is only its backup: pausing it takes no model's last
-    // upstream away.
-    assert.equal((await post({ "providerStatus.fireworks": "paused" })).status, 200);
+    // ENG-751: Fireworks is now the Ultra Fast entry's only upstream, so even while DeepInfra
+    // serves Hy4 a plain pause is refused (the warning names DeepSeek V4.1 Flash Ultra Fast) and
+    // an operator who means it forces it.
+    const engines = await post({ "providerStatus.fireworks": "paused" });
+    assert.equal(engines.status, 409);
+    assert.match(((await engines.json()) as any).error.message, /DeepSeek V4\.1 Flash Ultra Fast/);
+    assert.equal((await post({ "providerStatus.fireworks": "paused", force: true })).status, 200);
     assert.equal((await post({ "providerStatus.fireworks": "on" })).status, 200);
     // DeepInfra forced off: Hy4's only upstream is Fireworks now.
     assert.equal((await post({ "providerStatus.deepinfra": "paused", force: true })).status, 200);
