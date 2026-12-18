@@ -5,8 +5,10 @@ import { FOOTER } from "./user-emails.js";
 
 /**
  * One-off emails from the owner to a filtered set of people (check-ins):
- * POST /admin/emails/broadcast {subject, text, audience, signedUpFrom?, signedUpTo?, dryRun, skipIfSent?, githubIds?}.
+ * POST /admin/emails/broadcast {subject, text, audience, signedUpFrom?, signedUpTo?, dryRun, skipIfSent?, githubIds?, waiveCap?}.
  * With githubIds, only those accounts are candidates; every other rule still applies to them.
+ * An optional waiveCap (admin-only one-off exception) skips ENG-704's per-person email cap for
+ * this broadcast only.
  * The copy has no em or en dashes (refused). It is usually lowercase like user-emails.ts, but
  * capitals aren't refused: proper nouns ("GPT-6", "OpenAI") are fine, and the dashboard only
  * notes "has capitals". Its id is a hash of the subject and text (and the html, when there is
@@ -32,6 +34,12 @@ export interface BroadcastRequest {
   skipIfSent: string | null;
   /** Only these accounts (GitHub ids) are candidates, still filtered by every other rule; null for no list. */
   githubIds?: number[] | null;
+  /**
+   * Admin-only one-off exception; true skips ENG-704's per-person email cap (same-day, weekly,
+   * paid fortnight) for this broadcast only; dedupe, active/stop/admin filters, attempt rule and
+   * daily budget still apply.
+   */
+  waiveCap: boolean;
 }
 
 export const MAX_BROADCAST_SUBJECT = 200;
@@ -104,7 +112,7 @@ function parseTime(value: unknown, endOfDay: boolean): number | null | "invalid"
 
 export function parseBroadcast(body: Record<string, unknown>): { ok: true; value: BroadcastRequest } | { ok: false; message: string } {
   const usage =
-    'Send {subject, text, html?, audience: "full" | "basic" | "starter" | "all", signedUpFrom?, signedUpTo?, dryRun: true | false, skipIfSent?, githubIds?}; the dates are "YYYY-MM-DD" or ISO times.';
+    'Send {subject, text, html?, audience: "full" | "basic" | "starter" | "all", signedUpFrom?, signedUpTo?, dryRun: true | false, skipIfSent?, githubIds?, waiveCap?: true | false}; the dates are "YYYY-MM-DD" or ISO times.';
   const { audience, dryRun } = body;
   const copy = parseCopy(body.subject, body.text, body.html);
   if (!copy.ok) return { ok: false, message: copy.message };
@@ -117,7 +125,8 @@ export function parseBroadcast(body: Record<string, unknown>): { ok: true; value
   if (skip !== undefined && skip !== null && (typeof skip !== "string" || !/^b[0-9a-f]{16}$/.test(skip))) return { ok: false, message: `${usage} skipIfSent is an earlier broadcast's id.` };
   const githubIds = parseGithubIds(body.githubIds);
   if (githubIds === "invalid") return { ok: false, message: `${usage} githubIds is a list of 1 to ${MAX_BROADCAST_GITHUB_IDS} GitHub account ids (positive whole numbers).` };
-  return { ok: true, value: { subject: copy.subject, text: copy.text, ...(copy.html !== undefined ? { html: copy.html } : {}), audience, from, to, dryRun, skipIfSent: typeof skip === "string" ? skip : null, githubIds } };
+  if (body.waiveCap !== undefined && typeof body.waiveCap !== "boolean") return { ok: false, message: `${usage} waiveCap is true or false.` };
+  return { ok: true, value: { subject: copy.subject, text: copy.text, ...(copy.html !== undefined ? { html: copy.html } : {}), audience, from, to, dryRun, skipIfSent: typeof skip === "string" ? skip : null, githubIds, waiveCap: body.waiveCap === true } };
 }
 
 /** An optional explicit recipient list: 1 to MAX_BROADCAST_GITHUB_IDS positive integer ids, duplicates dropped. */

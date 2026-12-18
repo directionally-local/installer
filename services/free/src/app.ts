@@ -9371,14 +9371,16 @@ async function sendTestEmail(c: Ctx, adminId: number, body: Record<string, unkno
 }
 
 /**
- * POST /admin/emails/broadcast {subject, text, html?, audience, signedUpFrom?, signedUpTo?, dryRun, skipIfSent?, githubIds?}: a
+ * POST /admin/emails/broadcast {subject, text, html?, audience, signedUpFrom?, signedUpTo?, dryRun, skipIfSent?, githubIds?, waiveCap?}: a
  * one-off email, see broadcast.ts, to active people of the audience's level who signed up in the
  * range (and, with githubIds, are on that list). Never to blocked or suspended accounts, people who pressed stop, or admins; each gets the
  * stop link and the List-Unsubscribe headers, and the html body (when there is one) the same stop
  * link in its footer. The broadcast's id (a hash of subject and text, and the html when there is
  * one) is recorded per person, so a retried call never sends twice; the one-a-day cap applies, and
  * people already emailed today are left for a call tomorrow. At most BROADCAST_BATCH sends per
- * call, paced like the daily run; call again for the rest. dryRun sends nothing.
+ * call, paced like the daily run; call again for the rest. dryRun sends nothing. waiveCap is an
+ * admin-only one-off exception; true skips the per-person email cap (same-day/weekly/paid
+ * fortnight) for this broadcast, for one-off security emails.
  */
 async function adminBroadcast(c: Ctx, config: FreeConfig): Promise<Response> {
   const body = await readJson(c);
@@ -9389,7 +9391,7 @@ async function adminBroadcast(c: Ctx, config: FreeConfig): Promise<Response> {
 }
 
 type BroadcastOutcome =
-  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; cappedThisWeek: number; hasCapitals: boolean; hasHtml: boolean; sample: Array<{ githubId: number; login: string; address: string }> }
+  | { dryRun: true; id: string; provider: string | null; count: number; waitingForTomorrow: number; cappedThisWeek: number; waiveCap: boolean; hasCapitals: boolean; hasHtml: boolean; sample: Array<{ githubId: number; login: string; address: string }> }
   | { dryRun: false; id: string; provider: string; sent: number; failed: number; skipped: number; remaining: number; waitingForTomorrow: number; stoppedBy: string | null };
 
 async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastRequest): Promise<BroadcastOutcome | AdminFailure> {
@@ -9402,8 +9404,8 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
   const filter = { adminIds: [...c.config.adminGithubIds], includeAdmins: config.userEmailsToAdmins };
   const everyone = await directory(c).broadcastAudience({ id, audience: request.audience, from: request.from, to: request.to, now: c.now(), skipIfSent: request.skipIfSent, ...filter });
   const audience = onlyListed(everyone, request.githubIds);
-  const ready = audience.filter((person) => !person.emailedToday);
-  const waiting = audience.length - ready.length;
+  const ready = request.waiveCap ? audience : audience.filter((person) => !person.emailedToday);
+  const waiting = request.waiveCap ? 0 : audience.length - ready.length;
   if (request.dryRun) {
     // ENG-704: how many of the ready audience are already at the weekly cap, in one query.
     const cappedThisWeek = await directory(c).countAtCap(ready.map((person) => person.githubId), c.now());
@@ -9414,6 +9416,7 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
       count: ready.length,
       waitingForTomorrow: waiting,
       cappedThisWeek,
+      waiveCap: request.waiveCap,
       hasCapitals: hasCapitals(request.subject, request.text),
       hasHtml: request.html !== undefined,
       sample: ready.slice(0, 3).map((person) => ({ githubId: person.githubId, login: person.login, address: person.email })),
@@ -9434,7 +9437,7 @@ async function runBroadcast(c: Ctx, config: FreeConfig, request: BroadcastReques
   const batch = ready.slice(0, Math.min(BROADCAST_BATCH, room));
   for (const [index, person] of batch.entries()) {
     const plan = await c.env.ACCOUNT.getByName(accountObjectName(person.githubId)).planState(c.now(), [], config);
-    const claim = await directory(c).claimBroadcast({ githubId: person.githubId, id, now: c.now(), skipIfSent: request.skipIfSent, budget, budgetClass, paid: plan.tier !== "none", ...filter });
+    const claim = await directory(c).claimBroadcast({ githubId: person.githubId, id, now: c.now(), skipIfSent: request.skipIfSent, budget, budgetClass, paid: plan.tier !== "none", ...(request.waiveCap ? { waiveCap: true } : {}), ...filter });
     if (!claim) {
       skipped++;
       continue;

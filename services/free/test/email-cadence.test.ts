@@ -285,4 +285,85 @@ describe("ENG-704: per-person email frequency cap", () => {
     assert.equal(await claim(s, 1010, "week_80", "w1", TUE), undefined);
     assert.ok(await claim(s, 1010, "week_80", "w1", TUE, { allowWhenCapped: true }));
   });
+
+  it("waiveCap true skips the same-day and weekly broadcast caps for one broadcast", async () => {
+    const s = await service();
+    await admit(s, 1050, "waive-weekly");
+    assert.ok(await broadcast(s, 1050, "b1", MON));
+    await finish(s, 1050, "broadcast", "b1", MON);
+    assert.ok(await broadcast(s, 1050, "b2", WED, { waiveCap: true }), "a broadcast 2 days after the last one");
+    assert.equal((await s.directory().emailCapSkips(WED)).broadcast ?? 0, 0, "no broadcast cap skip recorded");
+
+    await admit(s, 1051, "waive-same-day");
+    assert.ok(await claim(s, 1051, "didnt_start", "", TUE));
+    await finish(s, 1051, "didnt_start", "", TUE);
+    assert.ok(await broadcast(s, 1051, "b1", TUE, { waiveCap: true }), "same day as a counted email");
+    assert.equal((await s.directory().emailCapSkips(TUE)).broadcast ?? 0, 0, "no broadcast cap skip recorded");
+  });
+
+  it("waiveCap false or absent still refuses the same-day and weekly broadcast caps and records the skip", async () => {
+    const s = await service();
+    await admit(s, 1052, "no-waive-weekly");
+    assert.ok(await broadcast(s, 1052, "b1", MON));
+    await finish(s, 1052, "broadcast", "b1", MON);
+    assert.equal(await broadcast(s, 1052, "b2", WED, { waiveCap: false }), undefined, "weekly cap with waiveCap false");
+    assert.equal((await s.directory().emailCapSkips(WED)).broadcast, 1);
+
+    await admit(s, 1053, "no-waive-same-day");
+    assert.ok(await claim(s, 1053, "didnt_start", "", TUE));
+    await finish(s, 1053, "didnt_start", "", TUE);
+    assert.equal(await broadcast(s, 1053, "b1", TUE), undefined, "same-day cap without waiveCap");
+    assert.equal((await s.directory().emailCapSkips(TUE)).broadcast, 1);
+  });
+
+  it("waiveCap true still applies the day's email budget", async () => {
+    const s = await service();
+    await admit(s, 1054, "budget-waive");
+    const budget = { dailyMax: 0, transactionalReserve: 0, codesMax: 0, resendBulkMax: 0 };
+    assert.equal(await broadcast(s, 1054, "b1", MON, { waiveCap: true, budget, budgetClass: "bulk" }), undefined, "no bulk room");
+    assert.ok(await broadcast(s, 1054, "b1", MON, { waiveCap: true, budgetClass: "bulk" }), "with room the same claim goes");
+  });
+
+  it("waiveCap true still dedupes the same broadcast id", async () => {
+    const s = await service();
+    await admit(s, 1055, "dedupe-waive");
+    assert.ok(await broadcast(s, 1055, "b1", MON, { waiveCap: true }));
+    await finish(s, 1055, "broadcast", "b1", MON);
+    assert.equal(await broadcast(s, 1055, "b1", MON + HOUR, { waiveCap: true }), undefined, "the same broadcast id is not sent twice");
+  });
+
+  it("waiveCap true includes emailed-today people in the dry run and still reports the cap", async () => {
+    const s = await createService({ OPEN_ADMISSION: "true" }, { userEmail: true });
+    await s.signIn({ id: ADMIN_ID, login: "owner" });
+    await admit(s, 1060, "capped");
+    await admit(s, 1061, "today");
+    assert.ok(await broadcast(s, 1060, "b1", MON));
+    await finish(s, 1060, "broadcast", "b1", MON);
+    assert.ok(await claim(s, 1060, "didnt_start", "", TUE));
+    await finish(s, 1060, "didnt_start", "", TUE);
+    assert.ok(await claim(s, 1061, "didnt_start", "", WED));
+    await finish(s, 1061, "didnt_start", "", WED);
+    s.clock.now = WED;
+    const cookie = await adminCookie(s);
+    const body = {
+      subject: "a quick check-in",
+      text: "hey,\n\nhow is dl going? reply to sina@directionallylocal.com or see https://dl.new/Docs.\n\nsina",
+      audience: "all",
+      dryRun: true,
+      githubIds: [1060, 1061],
+    };
+    const waived = await s.request("POST", "/admin/emails/broadcast", { headers: { cookie }, body: { ...body, waiveCap: true } });
+    assert.equal(waived.status, 200);
+    const wb = (await waived.json()) as { count: number; waitingForTomorrow: number; cappedThisWeek: number; waiveCap: boolean };
+    assert.equal(wb.waiveCap, true);
+    assert.equal(wb.waitingForTomorrow, 0);
+    assert.equal(wb.count, 2, "includes the person who already had a counted email today");
+    assert.equal(wb.cappedThisWeek, 1, "still reports the capped person");
+    const plain = await s.request("POST", "/admin/emails/broadcast", { headers: { cookie }, body });
+    assert.equal(plain.status, 200);
+    const pb = (await plain.json()) as { count: number; waitingForTomorrow: number; cappedThisWeek: number; waiveCap: boolean };
+    assert.equal(pb.waiveCap, false);
+    assert.equal(pb.count, 1, "excludes the emailed-today person");
+    assert.equal(pb.waitingForTomorrow, 1);
+  });
 });

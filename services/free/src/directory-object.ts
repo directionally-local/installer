@@ -3464,9 +3464,11 @@ export class DirectoryObject extends DurableObject {
    * Reserves broadcast `id` for one person, like `claimUserEmail`: re-checks that they are
    * active, have an email, haven't pressed stop and had no counted email today, and that this broadcast
    * hasn't gone to them (a failed one may be tried again, 3 attempts in all; a claim left
-   * pending for an hour counts as failed). Atomic, so two calls can't both send it.
+   * pending for an hour counts as failed). Atomic, so two calls can't both send it. With
+   * waiveCap true (admin-only one-off exception), the ENG-704 per-person cap checks (same-day,
+   * weekly, paid fortnight) are skipped for this broadcast; everything else still applies.
    */
-  async claimBroadcast(input: { githubId: number; id: string; now: number; adminIds: number[]; includeAdmins: boolean; skipIfSent?: string | null; budget?: EmailBudget; budgetClass?: "bulk" | "resend_bulk"; paid?: boolean }): Promise<BroadcastClaim | undefined> {
+  async claimBroadcast(input: { githubId: number; id: string; now: number; adminIds: number[]; includeAdmins: boolean; skipIfSent?: string | null; budget?: EmailBudget; budgetClass?: "bulk" | "resend_bulk"; paid?: boolean; waiveCap?: boolean }): Promise<BroadcastClaim | undefined> {
     const sql = this.ctx.storage.sql;
     const day = Math.floor(input.now / DAY_MS);
     return this.ctx.storage.transactionSync((): BroadcastClaim | undefined => {
@@ -3483,21 +3485,23 @@ export class DirectoryObject extends DurableObject {
       // ENG-704: exempt kinds count for nothing, the same-day rule included; a counted email
       // today (another broadcast or a capped automatic one) holds this one for tomorrow.
       const withinFirstWeek = person.admitted_at !== null && input.now - person.admitted_at <= 7 * DAY_MS;
-      if (hasCountedEmailToday(sql, input.githubId, day, withinFirstWeek)) {
-        recordEmailCapSkip(sql, day, "broadcast");
-        return undefined;
-      }
-      // ENG-704: at most one broadcast per person per rolling 7 days, and for paid accounts at
-      // most one per rolling fortnight. A retry of this same broadcast id is not blocked by its
-      // own row. Caps are checked before the day's budget, so a refused send takes nothing.
-      const cap = emailCapFactsSql(sql, input.githubId, input.now, input.id);
-      if (cap.plannedThisWeek >= 1) {
-        recordEmailCapSkip(sql, day, "broadcast");
-        return undefined;
-      }
-      if (input.paid === true && cap.plannedThisFortnight >= 1) {
-        recordEmailCapSkip(sql, day, "broadcast");
-        return undefined;
+      if (input.waiveCap !== true) {
+        if (hasCountedEmailToday(sql, input.githubId, day, withinFirstWeek)) {
+          recordEmailCapSkip(sql, day, "broadcast");
+          return undefined;
+        }
+        // ENG-704: at most one broadcast per person per rolling 7 days, and for paid accounts at
+        // most one per rolling fortnight. A retry of this same broadcast id is not blocked by its
+        // own row. Caps are checked before the day's budget, so a refused send takes nothing.
+        const cap = emailCapFactsSql(sql, input.githubId, input.now, input.id);
+        if (cap.plannedThisWeek >= 1) {
+          recordEmailCapSkip(sql, day, "broadcast");
+          return undefined;
+        }
+        if (input.paid === true && cap.plannedThisFortnight >= 1) {
+          recordEmailCapSkip(sql, day, "broadcast");
+          return undefined;
+        }
       }
       if (input.budget && !takeEmailBudget(sql, input.budgetClass ?? "bulk", day, input.budget)) return undefined;
       sql.exec(
