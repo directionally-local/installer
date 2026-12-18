@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
-import { forTool, toolName } from "../src/tool-keys.js";
+import { forTool, toolClient, toolLabel, toolName } from "../src/tool-keys.js";
 import { AUTOPILOT_ONLY_REASON } from "../src/gpt6-clients.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -215,10 +215,15 @@ describe("tool keys: using them", () => {
     await chat(service, key);
     await chat(service, key, {}, { "user-agent": "OpenAI/Python 1.99.0", "x-title": "Cline" });
     await chat(service, key, {}, { "user-agent": "aider/0.90" });
+    await chat(service, key, {}, { "user-agent": "Go-http-client/1.1" });
+    await chat(service, key, {}, {});
     const rows = service.directory().ctx.storage.sql.exec("SELECT harness FROM requests WHERE github_id = 100 ORDER BY id").toArray().map((row: { harness: string }) => row.harness);
-    assert.deepEqual(rows, ["tool:cursor", "tool:cline", "tool:aider"]);
+    assert.deepEqual(rows, ["tool:cursor", "tool:cline", "tool:aider", "tool:other/go-http-client", "tool:other"]);
     const usage = (await (await service.request("GET", "/admin/tool-usage", { headers: { cookie: await adminCookie(service) } })).json()) as { tools: Array<{ tool: string; requests: number; people: number }> };
-    assert.deepEqual(usage.tools.map((row) => [row.tool, row.requests, row.people]).sort(), [["aider", 1, 1], ["cline", 1, 1], ["cursor", 1, 1]]);
+    assert.deepEqual(
+      usage.tools.map((row) => [row.tool, row.requests, row.people]).sort(),
+      [["aider", 1, 1], ["cline", 1, 1], ["cursor", 1, 1], ["other", 1, 1], ["other/go-http-client", 1, 1]],
+    );
   });
 
   it("records dl's x-dl-harness as a tool key's tool, ahead of the User-Agent", async () => {
@@ -243,7 +248,26 @@ describe("tool-keys.ts", () => {
     assert.equal(name({ "http-referer": "https://cline.bot" }), "cline");
     assert.equal(name({ "user-agent": "OpenAI/JS 5.0" }), "openai-sdk");
     assert.equal(name({ "user-agent": "Anthropic/JS 0.60" }), "anthropic-sdk");
+    assert.equal(name({ "user-agent": "QwenCode/0.30.6 (linux; x64)" }), "qwen");
+    assert.equal(name({ "x-title": "Qwen Code", "user-agent": "undici" }), "qwen");
+    assert.equal(name({ "user-agent": "kimi-code-cli/1.0" }), "kimi");
+    assert.equal(name({ "user-agent": "GitHubCopilotChat/0.35.0" }), "copilot");
+    assert.equal(name({ "user-agent": "gemini-cli" }), "gemini");
+    assert.equal(name({ "user-agent": "autopilot/3.40.0" }), "autopilot");
+    assert.equal(name({ "user-agent": "t3code/0.3" }), "t3");
+    assert.equal(name({ "x-title": "ZCode" }), "zcode");
     assert.equal(name({}), "other");
+  });
+
+  it("labels unknown clients with a short normalized product token, never the header as sent", () => {
+    const client = (headers: Record<string, string>) => toolClient(new Headers(headers));
+    assert.equal(client({ "user-agent": "Go-http-client/1.1" }), "tool:other/go-http-client");
+    assert.equal(client({ "x-title": "My Cool Agent" }), "tool:other/my-cool-agent");
+    assert.equal(client({}), "tool:other");
+    assert.equal(client({ "x-title": "a".repeat(60) }), "tool:other/" + "a".repeat(24));
+    assert.equal(client({ "x-dl-harness": "banana", "user-agent": "Go-http-client/1.1" }), "tool:other/go-http-client");
+    assert.equal(client({ "user-agent": "weird<client>/1.0 (x)" }), "tool:other/weirdclient");
+    assert.equal(toolLabel(new Headers({ "user-agent": "Cursor/1.9" })), "cursor");
   });
 
   it("trusts dl's x-dl-harness over the User-Agent when it names a known dl agent", () => {
