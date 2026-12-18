@@ -26,7 +26,7 @@ import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAler
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
 import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
-import { DEEPSEEK_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
@@ -799,6 +799,50 @@ export interface ProviderReport {
       upstreamId: string | null;
     }[];
   }[];
+}
+
+/** One non-admin account's DeepSeek provider mix on one UTC day (ENG-774). */
+export interface SpeedExposureRow {
+  githubId: number;
+  login: string | null;
+  day: string;
+  upstream: string;
+  requests: number;
+  realTokens: number;
+  failovers: number;
+  upstreamErrors: number;
+  ttftP50Ms: number | null;
+  medianToksPerSec: number | null;
+}
+
+/** All non-admin accounts' DeepSeek provider mix on one UTC day for one upstream (ENG-774). */
+export interface SpeedExposureTotal {
+  day: string;
+  upstream: string;
+  accounts: number;
+  requests: number;
+  realTokens: number;
+  failovers: number;
+  upstreamErrors: number;
+  ttftP50Ms: number | null;
+  medianToksPerSec: number | null;
+  requestShare: number | null;
+  tokenShare: number | null;
+}
+
+/** One account's provider attempts from the ENG-514 ledger on one UTC day. */
+export interface SpeedExposureAttempt {
+  githubId: number;
+  login: string | null;
+  day: string;
+  upstream: string;
+  attempts: number;
+}
+
+export interface SpeedExposureData {
+  rows: SpeedExposureRow[];
+  totals: SpeedExposureTotal[];
+  attempts: SpeedExposureAttempt[];
 }
 
 /**
@@ -4851,6 +4895,224 @@ export class DirectoryObject extends DurableObject {
     }
 
     return { weeks, providers };
+  }
+
+  /**
+   * ENG-774: per-account and per-day DeepSeek provider mix (upstream, requests, real tokens,
+   * failovers, upstream errors, p50 TTFT and median tok/s), plus per-day upstream totals and the
+   * ENG-514 provider_attempts ledger. SQL only, non-admin accounts, DeepSeek models only.
+   */
+  async speedExposure(input: { since: number; until: number }): Promise<SpeedExposureData> {
+    const sql = this.ctx.storage.sql;
+    const since = input.since;
+    const until = input.until;
+
+    // Query A: per-account, per-UTC-day, per-upstream aggregates.
+    const aggRows = sql
+      .exec<{
+        github_id: number;
+        login: string | null;
+        day: number;
+        upstream: string;
+        requests: number;
+        real_tokens: number;
+        failovers: number;
+        upstream_errors: number;
+      }>(
+        `SELECT r.github_id AS github_id, p.login AS login, CAST(r.at / 86400000 AS INTEGER) AS day, r.upstream AS upstream,
+           COUNT(*) AS requests,
+           SUM(r.prompt_tokens + r.completion_tokens) AS real_tokens,
+           SUM(r.failover) AS failovers,
+           SUM(r.upstream_error) AS upstream_errors
+         FROM requests r LEFT JOIN people p ON p.github_id = r.github_id
+         WHERE r.at >= ? AND r.at < ? AND r.is_admin = 0 AND r.model IN (?, ?)
+         GROUP BY r.github_id, CAST(r.at / 86400000 AS INTEGER), r.upstream
+         ORDER BY day, r.github_id, r.upstream`,
+        since,
+        until,
+        DEEPSEEK_MODEL,
+        ULTRAFAST_MODEL,
+      )
+      .toArray();
+
+    // Query B: nearest-rank p50 TTFT per account, UTC day and upstream.
+    const ttftRows = sql
+      .exec<{ github_id: number; day: number; upstream: string; ttft_p50: number }>(
+        `SELECT github_id, day, upstream, MAX(ttft_ms) AS ttft_p50 FROM (
+           SELECT github_id, CAST(at / 86400000 AS INTEGER) AS day, upstream, ttft_ms,
+             ROW_NUMBER() OVER (PARTITION BY github_id, CAST(at / 86400000 AS INTEGER), upstream ORDER BY ttft_ms) AS rn,
+             COUNT(*) OVER (PARTITION BY github_id, CAST(at / 86400000 AS INTEGER), upstream) AS n
+           FROM requests
+           WHERE at >= ? AND at < ? AND is_admin = 0 AND model IN (?, ?) AND status = 'ok' AND ttft_ms IS NOT NULL
+         ) WHERE rn = (n + 1) / 2 GROUP BY github_id, day, upstream`,
+        since,
+        until,
+        DEEPSEEK_MODEL,
+        ULTRAFAST_MODEL,
+      )
+      .toArray();
+
+    // Query C: median estimated tok/s per account, UTC day and upstream (two-middle average).
+    const speedRows = sql
+      .exec<{ github_id: number; day: number; upstream: string; median_toks_per_sec: number }>(
+        `SELECT github_id, day, upstream, AVG(speed) AS median_toks_per_sec FROM (
+           SELECT github_id, CAST(at / 86400000 AS INTEGER) AS day, upstream,
+             completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0) AS speed,
+             ROW_NUMBER() OVER (PARTITION BY github_id, CAST(at / 86400000 AS INTEGER), upstream ORDER BY completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0)) AS rn,
+             COUNT(*) OVER (PARTITION BY github_id, CAST(at / 86400000 AS INTEGER), upstream) AS n
+           FROM requests
+           WHERE at >= ? AND at < ? AND is_admin = 0 AND model IN (?, ?) AND status = 'ok' AND completion_tokens >= 100
+             AND latency_ms IS NOT NULL AND ttft_ms IS NOT NULL AND latency_ms > ttft_ms
+         ) WHERE rn IN ((n + 1) / 2, (n + 2) / 2) GROUP BY github_id, day, upstream`,
+        since,
+        until,
+        DEEPSEEK_MODEL,
+        ULTRAFAST_MODEL,
+      )
+      .toArray();
+
+    // Query D: per-UTC-day, per-upstream totals across all non-admin accounts.
+    const totalRows = sql
+      .exec<{
+        day: number;
+        upstream: string;
+        accounts: number;
+        requests: number;
+        real_tokens: number;
+        failovers: number;
+        upstream_errors: number;
+      }>(
+        `SELECT CAST(r.at / 86400000 AS INTEGER) AS day, r.upstream AS upstream,
+           COUNT(DISTINCT r.github_id) AS accounts,
+           COUNT(*) AS requests,
+           SUM(r.prompt_tokens + r.completion_tokens) AS real_tokens,
+           SUM(r.failover) AS failovers,
+           SUM(r.upstream_error) AS upstream_errors
+         FROM requests r
+         WHERE r.at >= ? AND r.at < ? AND r.is_admin = 0 AND r.model IN (?, ?)
+         GROUP BY day, upstream
+         ORDER BY day, upstream`,
+        since,
+        until,
+        DEEPSEEK_MODEL,
+        ULTRAFAST_MODEL,
+      )
+      .toArray();
+
+    const totalTtftRows = sql
+      .exec<{ day: number; upstream: string; ttft_p50: number }>(
+        `SELECT day, upstream, MAX(ttft_ms) AS ttft_p50 FROM (
+           SELECT CAST(at / 86400000 AS INTEGER) AS day, upstream, ttft_ms,
+             ROW_NUMBER() OVER (PARTITION BY CAST(at / 86400000 AS INTEGER), upstream ORDER BY ttft_ms) AS rn,
+             COUNT(*) OVER (PARTITION BY CAST(at / 86400000 AS INTEGER), upstream) AS n
+           FROM requests
+           WHERE at >= ? AND at < ? AND is_admin = 0 AND model IN (?, ?) AND status = 'ok' AND ttft_ms IS NOT NULL
+         ) WHERE rn = (n + 1) / 2 GROUP BY day, upstream`,
+        since,
+        until,
+        DEEPSEEK_MODEL,
+        ULTRAFAST_MODEL,
+      )
+      .toArray();
+
+    const totalSpeedRows = sql
+      .exec<{ day: number; upstream: string; median_toks_per_sec: number }>(
+        `SELECT day, upstream, AVG(speed) AS median_toks_per_sec FROM (
+           SELECT CAST(at / 86400000 AS INTEGER) AS day, upstream,
+             completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0) AS speed,
+             ROW_NUMBER() OVER (PARTITION BY CAST(at / 86400000 AS INTEGER), upstream ORDER BY completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0)) AS rn,
+             COUNT(*) OVER (PARTITION BY CAST(at / 86400000 AS INTEGER), upstream) AS n
+           FROM requests
+           WHERE at >= ? AND at < ? AND is_admin = 0 AND model IN (?, ?) AND status = 'ok' AND completion_tokens >= 100
+             AND latency_ms IS NOT NULL AND ttft_ms IS NOT NULL AND latency_ms > ttft_ms
+         ) WHERE rn IN ((n + 1) / 2, (n + 2) / 2) GROUP BY day, upstream`,
+        since,
+        until,
+        DEEPSEEK_MODEL,
+        ULTRAFAST_MODEL,
+      )
+      .toArray();
+
+    // Query E: attempts from the ENG-514 ledger.
+    const attemptRows = sql
+      .exec<{ github_id: number; login: string | null; day: number; upstream: string; attempts: number }>(
+        `SELECT a.github_id AS github_id, p.login AS login, CAST(a.at / 86400000 AS INTEGER) AS day, a.provider AS upstream, COUNT(*) AS attempts
+         FROM provider_attempts a LEFT JOIN people p ON p.github_id = a.github_id
+         WHERE a.at >= ? AND a.at < ? AND a.is_admin = 0 AND a.model IN (?, ?)
+         GROUP BY a.github_id, CAST(a.at / 86400000 AS INTEGER), a.provider
+         ORDER BY day, a.github_id, a.provider`,
+        since,
+        until,
+        DEEPSEEK_MODEL,
+        ULTRAFAST_MODEL,
+      )
+      .toArray();
+
+    const rowKey = (githubId: number, day: number, upstream: string) => `${githubId}:${day}:${upstream}`;
+    const ttftByKey = new Map<string, number>();
+    for (const row of ttftRows) ttftByKey.set(rowKey(row.github_id, row.day, row.upstream), row.ttft_p50);
+    const speedByKey = new Map<string, number>();
+    for (const row of speedRows) speedByKey.set(rowKey(row.github_id, row.day, row.upstream), row.median_toks_per_sec);
+
+    const round2 = (value: number | null): number | null => (value === null ? null : Math.round(value * 100) / 100);
+    const rows: SpeedExposureRow[] = aggRows.map((row) => {
+      const key = rowKey(row.github_id, row.day, row.upstream);
+      return {
+        githubId: row.github_id,
+        login: row.login,
+        day: isoDay(row.day * DAY_MS),
+        upstream: row.upstream,
+        requests: row.requests,
+        realTokens: row.real_tokens,
+        failovers: row.failovers,
+        upstreamErrors: row.upstream_errors,
+        ttftP50Ms: ttftByKey.get(key) ?? null,
+        medianToksPerSec: round2(speedByKey.get(key) ?? null),
+      };
+    });
+    rows.sort((a, b) => a.day.localeCompare(b.day) || a.githubId - b.githubId || a.upstream.localeCompare(b.upstream));
+
+    const dayRequests = new Map<number, number>();
+    const dayTokens = new Map<number, number>();
+    for (const row of totalRows) {
+      dayRequests.set(row.day, (dayRequests.get(row.day) ?? 0) + row.requests);
+      dayTokens.set(row.day, (dayTokens.get(row.day) ?? 0) + row.real_tokens);
+    }
+    const totalKey = (day: number, upstream: string) => `${day}:${upstream}`;
+    const totalTtftByKey = new Map<string, number>();
+    for (const row of totalTtftRows) totalTtftByKey.set(totalKey(row.day, row.upstream), row.ttft_p50);
+    const totalSpeedByKey = new Map<string, number>();
+    for (const row of totalSpeedRows) totalSpeedByKey.set(totalKey(row.day, row.upstream), row.median_toks_per_sec);
+    const totals: SpeedExposureTotal[] = totalRows.map((row) => {
+      const key = totalKey(row.day, row.upstream);
+      const requestsThatDay = dayRequests.get(row.day) ?? 0;
+      const tokensThatDay = dayTokens.get(row.day) ?? 0;
+      return {
+        day: isoDay(row.day * DAY_MS),
+        upstream: row.upstream,
+        accounts: row.accounts,
+        requests: row.requests,
+        realTokens: row.real_tokens,
+        failovers: row.failovers,
+        upstreamErrors: row.upstream_errors,
+        ttftP50Ms: totalTtftByKey.get(key) ?? null,
+        medianToksPerSec: round2(totalSpeedByKey.get(key) ?? null),
+        requestShare: requestsThatDay > 0 ? Math.round((row.requests / requestsThatDay) * 10000) / 10000 : null,
+        tokenShare: tokensThatDay > 0 ? Math.round((row.real_tokens / tokensThatDay) * 10000) / 10000 : null,
+      };
+    });
+    totals.sort((a, b) => a.day.localeCompare(b.day) || a.upstream.localeCompare(b.upstream));
+
+    const attempts: SpeedExposureAttempt[] = attemptRows.map((row) => ({
+      githubId: row.github_id,
+      login: row.login,
+      day: isoDay(row.day * DAY_MS),
+      upstream: row.upstream,
+      attempts: row.attempts,
+    }));
+    attempts.sort((a, b) => a.day.localeCompare(b.day) || a.githubId - b.githubId || a.upstream.localeCompare(b.upstream));
+
+    return { rows, totals, attempts };
   }
 
   async personProviderWeek(githubId: number, now: number): Promise<Partial<Record<string, number>>> {

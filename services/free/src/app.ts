@@ -9974,6 +9974,31 @@ async function adminQueries(c: Ctx, name: string | undefined, method: string, no
   if (!(ADMIN_QUERY_NAMES as readonly string[]).includes(name)) return apiError(404, "not_found", `No query ${JSON.stringify(name)}. GET /admin/queries lists them.`);
   const rawLimit = c.url.searchParams.get("limit");
   const limit = rawLimit === null || rawLimit === "" ? 20 : Number(rawLimit);
+  const rawDays = c.url.searchParams.get("days");
+  if (name === "speed-exposure") {
+    if (rawLimit !== null && rawLimit !== "") return apiError(400, "invalid_request", "limit is only for top-burners.");
+    const days = rawDays === null || rawDays === "" ? 14 : Number(rawDays);
+    if (!Number.isInteger(days) || days < 1 || days > 30) return apiError(400, "invalid_request", "Use ?days=1 to 30.");
+    const todayDay = Math.floor(now / DAY_MS);
+    const fromDay = todayDay - (days - 1);
+    const since = fromDay * DAY_MS;
+    const until = now;
+    const { rows, totals, attempts } = await directory(c).speedExposure({ since, until });
+    return json({
+      query: "speed-exposure",
+      fetchedAt: new Date(now).toISOString(),
+      source: "services/free /admin/queries: requests table aggregates (upstream, failover, ttft_ms, latency_ms) and the ENG-514 provider_attempts ledger, per non-admin account per UTC day, DeepSeek models only",
+      units: "realTokens = prompt_tokens + completion_tokens (the /admin/people figure); ttftP50Ms = nearest-rank p50 over status=ok rows with ttft_ms; medianToksPerSec = median completion_tokens / ((latency_ms - ttft_ms) / 1000) over status=ok rows with completion_tokens >= 100 and latency_ms > ttft_ms; requestShare/tokenShare are the upstream's share of that UTC day's DeepSeek requests/realTokens (0..1); attempts are provider_attempts ledger rows",
+      days,
+      since: new Date(since).toISOString(),
+      until: new Date(until).toISOString(),
+      total: rows.length,
+      rows,
+      totals,
+      attempts,
+    });
+  }
+  if (rawDays !== null && rawDays !== "") return apiError(400, "invalid_request", "days is only for speed-exposure.");
   if (name === "top-burners") {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) return apiError(400, "invalid_request", "Use ?limit=1 to 100.");
   } else if (rawLimit !== null && rawLimit !== "") {

@@ -11,13 +11,14 @@
  * plan mix's counted factor, the unit dl.new shows users.
  */
 
-export const ADMIN_QUERY_NAMES = ["active-grants", "free-over-cap-no-grant", "top-burners"] as const;
+export const ADMIN_QUERY_NAMES = ["active-grants", "free-over-cap-no-grant", "top-burners", "speed-exposure"] as const;
 export type AdminQueryName = (typeof ADMIN_QUERY_NAMES)[number];
 
 export const ADMIN_QUERY_DESCRIPTIONS: Readonly<Record<AdminQueryName, string>> = {
   "active-grants": "Active token grants (admin grants and referral rewards) grouped by campaign: accounts, grants, tokens counted and real.",
   "free-over-cap-no-grant": "Non-admin Free accounts at or over this week's counted cap with no active grant: account, real tokens this week, requests.",
   "top-burners": "Top non-admin accounts by this week's real tokens, with plan and active grants. ?limit=1..100 (default 20).",
+  "speed-exposure": "Per-account DeepSeek provider mix and latency by UTC day: upstream, requests, real tokens, failovers, upstream errors, p50 TTFT and median tok/s, plus per-day upstream totals and provider attempts. ?days=1..30 (default 14).",
 };
 
 /** One account's snapshot for the queries (AccountObject.querySnapshot). */
