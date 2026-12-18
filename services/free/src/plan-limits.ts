@@ -7,9 +7,9 @@
  */
 
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, modelById } from "./models.js";
-import { allowanceTokens, approxTokens, budgetRate, capacityBudget, capacityGrants, capacityLimitFor, capacityLimits, countedFactor, countedLimit, isBudgetModel, isFastPlan, isPaidPlan, planSharesBudget, PLAN_MODEL_KEYS, displayName, planBudgetUsed, planLimitFor, planLimits, planName, seatsForPlan, upgradeFor, withSeats, PLAN_MIX, PLAN_MIX_LABEL, type Plan, type PlanCapacity, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, budgetRate, capacityBudget, capacityGrants, capacityLimitFor, capacityLimits, countedFactor, countedLimit, isBudgetModel, isFastPlan, isPaidPlan, planForModel, planSharesBudget, PLAN_MODEL_KEYS, displayName, planBudgetUsed, planLimitFor, planLimits, planName, seatsForPlan, upgradeFor, withSeats, PLAN_MIX, PLAN_MIX_LABEL, type Plan, type PlanCapacity, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
 import { timeLeft, weekEnd } from "./week.js";
-import { PLANS, PLAN_GUIDE_URL, planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
+import { PLANS, PLAN_GUIDE_URL, capacityAllowanceText, planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
 /**
  * How a standard plan's one weekly budget is explained wherever a share of it is shown (the budget
@@ -272,11 +272,14 @@ export function decide(input: {
   week?: OwnWeek;
   now: number;
 }): PlanDecision {
-  const { plan, requested, config, now } = input;
-  const fullCapacity: PlanCapacity = input.capacity ?? { tier: plan };
+  const { plan: requestedPlan, requested, config, now } = input;
+  const fullCapacity: PlanCapacity = input.capacity ?? { tier: requestedPlan };
   // The Ultra Fast id draws only on Fast grants; Standard requests draw on Standard grants (and
   // the summed capacity keeps the two lines apart).
   const capacity = capacityForRequest(fullCapacity, requested);
+  // ENG-753: the plan that owns the requested meter (the Fast line's plan for Ultra Fast, the
+  // Standard line's for every other model); the caller's plan is only the fallback.
+  const plan = planForModel(fullCapacity, requested) ?? requestedPlan;
   const model = modelById(requested);
   const name = model ? displayName(model) : requested;
   const resetsAt = new Date(weekEnd(now)).toISOString();
@@ -341,7 +344,7 @@ export function decide(input: {
  * allowances come from planAllowanceText(plan, config) - the same words as dl.new/pricing and
  * every other surface - so the message names only the models this plan includes.
  */
-export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: Plan, config: PlanDecisionConfig, upgrade?: { plan: Plan; realTokens: number; model: string }, available?: string, extra?: PlanExtra, lowCache?: string): string {
+export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: Plan, config: PlanDecisionConfig, upgrade?: { plan: Plan; realTokens: number; model: string }, available?: string, extra?: PlanExtra, lowCache?: string, allowance?: string): string {
   // ENG-490: a below-mix cache week gets its own numbers and no bigger plan's figure.
   if (lowCache) return `${lowCache}${available ? ` ${available}.` : ""}`;
   const share = limitReal > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / limitReal) * 100))) : 100;
@@ -350,7 +353,7 @@ export function budgetMessage(usedReal: number, limitReal: number, now: number, 
   // The shared-budget explanation only fits a plan whose budget more than one model draws on. On
   // Lite (DeepSeek only, ENG-454) it would name models the plan doesn't include.
   const hint = planSharesBudget(plan) ? ` ${SHARED_BUDGET_HINT}` : "";
-  const base = `Weekly budget used: ${share}%. ${planAllowanceText(plan, config, extra)}.${hint} Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+  const base = `Weekly budget used: ${share}%. ${allowance ?? planAllowanceText(plan, config, extra)}.${hint} Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
   const next = available ? ` ${available}.` : "";
   return `${base}${next}${upgrade ? ` Upgrade to ${planName(upgrade.plan)} for ${allowanceTokens(upgrade.realTokens)} ${rateName(upgrade.model)} a week: ${UPGRADE_SHOWN}` : ""}`;
 }
@@ -375,11 +378,13 @@ export function budgetRefusal(
   const usedReal = usedUnits / countedFactor(config.cachedTokenWeight);
   const available = counted ? capacityStillAvailableLine(capacityValue, counted, config, meter.model, drawn, extra) : undefined;
   const lowCache = lowCacheNote(week, plan, config);
+  // ENG-753: the allowance sentence is the account's summed capacity, not one plan's.
+  const allowance = capacityAllowanceText(capacityValue, config, extra);
   return {
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: budgetMessage(usedReal, budget.realUnits, now, plan, copyConfig, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens, model: meter.model } : undefined, available, extra, lowCache),
+    message: budgetMessage(usedReal, budget.realUnits, now, plan, copyConfig, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens, model: meter.model } : undefined, available, extra, lowCache, allowance),
     details: {
       plan,
       model: meter.model,

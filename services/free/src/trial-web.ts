@@ -230,7 +230,9 @@ export async function convertTrial(c: Ctx, accountNumber: number): Promise<Conve
   }
   const state = planState(subscription.status);
   await person.applySubscription({ subscriptionId, state, periodEnd: periodEnd(subscription), cancelAtPeriodEnd: cancelsAtPeriodEnd(subscription), eventAt: Math.floor(now / 1000), trial: subscriptionTrial(subscription), paymentFailed: false });
-  await directory(c).mirrorSubscription({ githubId: accountNumber, state, periodEnd: periodEnd(subscription), eventAt: Math.floor(now / 1000) });
+  // ENG-753: mirror the account's whole subscription state (any other active subscription included).
+  const summary = await person.subscriptionSummary();
+  await directory(c).mirrorSubscription({ githubId: accountNumber, state: summary.state, periodEnd: summary.periodEnd, eventAt: Math.floor(now / 1000) });
   if (subscription.status === "trialing") {
     await person.releaseTrialConversion();
     return "failed";

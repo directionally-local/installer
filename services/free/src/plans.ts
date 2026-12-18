@@ -326,6 +326,8 @@ export interface PlanExtra {
   baseTier: PaidPlan;
   /** The plan the extra is computed for (the current plan). */
   targetTier: PaidPlan;
+  /** ENG-753: the subscription that upgraded; absent on rows from before several subscriptions (first grant of targetTier). */
+  subscriptionId?: string;
   /** The share of the difference unlocked (0..1), fixed at the first upgrade. */
   fraction: number;
   /** The base plan's weekly budget in real tokens: the allowance the week started with. */
@@ -484,15 +486,26 @@ export function planForModel(capacity: PlanCapacity, modelId: string): Plan | un
  * per model. `extra` (the week's pro-rata upgrade extra, ENG-416) applies only to the grant whose
  * tier is its target, as planExtraFor gives it.
  */
+/**
+ * ENG-753: whether this grant takes the week's pro-rata upgrade extra: the upgraded subscription's
+ * own grant when the row names one, else (old rows) the first grant of the target tier.
+ */
+function grantTakesExtra(grant: PlanGrant & { tier: Plan }, extra: PlanExtra | undefined, applied: boolean): boolean {
+  if (extra === undefined || applied || grant.tier !== extra.targetTier) return false;
+  return extra.subscriptionId === undefined || grant.subscriptionId === extra.subscriptionId;
+}
+
 export function capacityLimits(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit[] {
   const grants = capacityGrants(capacity);
   // Standard models first, then the Ultra Fast entry (the order the single-plan UI has always used).
   const ordered = [...grants.filter((grant) => !isFastPlan(grant.tier)), ...grants.filter((grant) => isFastPlan(grant.tier))];
   const totals = new Map<string, { model: string; name: string; realTokens: number }>();
   const order: string[] = [];
+  let extraApplied = false;
   for (const grant of ordered) {
     const grantConfig = withSeats(config, grant.seats);
-    const grantExtra = extra !== undefined && grant.tier === extra.targetTier ? extra : undefined;
+    const grantExtra = grantTakesExtra(grant, extra, extraApplied) ? extra : undefined;
+    if (grantExtra !== undefined) extraApplied = true;
     for (const limit of planLimits(grant.tier, grantConfig, grantExtra)) {
       const existing = totals.get(limit.model);
       if (existing) existing.realTokens += limit.realTokens;
@@ -522,9 +535,11 @@ export function capacityBudget(capacity: PlanCapacity, config: PlanLimitsConfig,
   const grants = capacityGrants(capacity).filter((grant) => !isFastPlan(grant.tier));
   if (grants.length === 0) return undefined;
   let realUnits = 0;
+  let extraApplied = false;
   for (const grant of grants) {
     const grantConfig = withSeats(config, grant.seats);
-    const grantExtra = extra !== undefined && grant.tier === extra.targetTier ? extra : undefined;
+    const grantExtra = grantTakesExtra(grant, extra, extraApplied) ? extra : undefined;
+    if (grantExtra !== undefined) extraApplied = true;
     realUnits += planBudget(grant.tier, grantConfig, grantExtra).realUnits;
   }
   return { realUnits, countedUnits: countedLimit(realUnits, config.cachedTokenWeight), rates: PLAN_MODEL_RATES };

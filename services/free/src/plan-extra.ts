@@ -29,14 +29,17 @@ export interface PlanExtraRow {
   base_tier: string;
   fraction: number;
   target_tier: string;
+  /** ENG-753: the subscription that upgraded (null on rows from before several subscriptions existed). */
+  subscription_id: string | null;
 }
 
 export const PLAN_EXTRA_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS plan_extra (
-     week_start  INTEGER PRIMARY KEY,
-     base_tier   TEXT NOT NULL,
-     fraction    REAL NOT NULL,
-     target_tier TEXT NOT NULL
+     week_start      INTEGER PRIMARY KEY,
+     base_tier       TEXT NOT NULL,
+     fraction        REAL NOT NULL,
+     target_tier     TEXT NOT NULL,
+     subscription_id TEXT
    )`,
 ];
 
@@ -47,7 +50,7 @@ function clamp01(value: number): number {
 
 /** This week's upgrade row, or undefined when the account didn't upgrade this week. */
 export function readPlanExtra(sql: PlanExtraSql, now: number): PlanExtraRow | undefined {
-  return sql.exec<PlanExtraRow>("SELECT week_start, base_tier, fraction, target_tier FROM plan_extra WHERE week_start = ?", weekStart(now)).toArray()[0];
+  return sql.exec<PlanExtraRow>("SELECT week_start, base_tier, fraction, target_tier, subscription_id FROM plan_extra WHERE week_start = ?", weekStart(now)).toArray()[0];
 }
 
 /**
@@ -56,7 +59,7 @@ export function readPlanExtra(sql: PlanExtraSql, now: number): PlanExtraRow | un
  * can't lower it). A new subscription (no plan before), a downgrade, or a move between the
  * standard and Fast lines records nothing: the account gets the plan's whole allowance.
  */
-export function recordPlanUpgrade(sql: PlanExtraSql, input: { from: PlanTier | undefined; to: PaidPlan; now: number; periodEnd: number | null | undefined }): void {
+export function recordPlanUpgrade(sql: PlanExtraSql, input: { from: PlanTier | undefined; to: PaidPlan; now: number; periodEnd: number | null | undefined; subscriptionId?: string }): void {
   const { from, to, now } = input;
   if (from === undefined || !isPaidPlan(from) || from === to) return;
   if (isFastPlan(from) !== isFastPlan(to)) return;
@@ -64,15 +67,16 @@ export function recordPlanUpgrade(sql: PlanExtraSql, input: { from: PlanTier | u
   const week = weekStart(now);
   // Days left in the billing period over a week, capped at a full week. No period end: a full week.
   const fraction = input.periodEnd === null || input.periodEnd === undefined ? 1 : clamp01((input.periodEnd - now) / WEEK_MS);
-  const existing = sql.exec<{ base_tier: string; fraction: number; target_tier: string }>("SELECT base_tier, fraction, target_tier FROM plan_extra WHERE week_start = ?", week).toArray()[0];
+  const existing = sql.exec<{ base_tier: string; fraction: number; target_tier: string; subscription_id: string | null }>("SELECT base_tier, fraction, target_tier, subscription_id FROM plan_extra WHERE week_start = ?", week).toArray()[0];
   if (existing) {
     // The base and fraction are fixed at the first upgrade this week; a later upgrade only moves
-    // the target, and a replay of an older event never lowers it.
+    // the target, and a replay of an older event never lowers it. ENG-753: the upgraded
+    // subscription is recorded too, so the extra applies to its grant only.
     const target = isPaidPlan(existing.target_tier) ? existing.target_tier : to;
-    if (isUpgrade(target, to)) sql.exec("UPDATE plan_extra SET target_tier = ? WHERE week_start = ?", to, week);
+    if (isUpgrade(target, to)) sql.exec("UPDATE plan_extra SET target_tier = ?, subscription_id = COALESCE(?, subscription_id) WHERE week_start = ?", to, input.subscriptionId ?? null, week);
     return;
   }
-  sql.exec("INSERT INTO plan_extra (week_start, base_tier, fraction, target_tier) VALUES (?, ?, ?, ?)", week, from, fraction, to);
+  sql.exec("INSERT INTO plan_extra (week_start, base_tier, fraction, target_tier, subscription_id) VALUES (?, ?, ?, ?, ?)", week, from, fraction, to, input.subscriptionId ?? null);
 }
 
 /**
@@ -106,5 +110,5 @@ export function planExtraFor(row: PlanExtraRow | undefined, plan: Plan, config: 
     if (extra > 0) modelRealTokens[limit.model] = extra;
   }
   if (budgetRealTokens <= 0 && Object.keys(modelRealTokens).length === 0) return undefined;
-  return { baseTier: base, targetTier: plan, fraction, baseBudgetRealTokens, budgetRealTokens, baseModelRealTokens, modelRealTokens };
+  return { baseTier: base, targetTier: plan, ...(row.subscription_id ? { subscriptionId: row.subscription_id } : {}), fraction, baseBudgetRealTokens, budgetRealTokens, baseModelRealTokens, modelRealTokens };
 }

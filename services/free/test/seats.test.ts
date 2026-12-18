@@ -371,7 +371,10 @@ describe("seats: buying the same plan again", () => {
   it("claims a different plan onto an account as its own second subscription (ENG-753)", async () => {
     const { service, stripe } = await world();
     const { account, token } = await paidAccount(service, stripe, "plus", "other@example.com", 1);
-    const second = await buy(service, stripe, "max", "second@example.com", 1);
+    const checkout = await service.request("POST", "/web/checkout/plan", { token, body: { plan: "max" }, headers: DL });
+    assert.equal(checkout.status, 200, await checkout.clone().text());
+    const { sessionId } = (await checkout.json()) as { sessionId: string };
+    const second = stripe.pay(sessionId, "second@example.com");
     const claimed = await service.request("POST", "/web/checkout/claim", { token, body: { sessionId: second.id }, headers: DL });
     assert.equal(claimed.status, 200, await claimed.clone().text());
     assert.equal(stripe.subscriptions.get(second.subscription!)!.status, "active");
