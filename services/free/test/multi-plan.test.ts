@@ -4,10 +4,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
 import { DL, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { accountObjectName, parseAccountId } from "../src/accounts.js";
-import { PLAN_DEFAULTS, capacityBudget, capacityCostCeiling, capacityLimits } from "../src/plans.js";
+import { BUDGET_UNITS, PLAN_DEFAULTS, capacityBudget, capacityCostCeiling, capacityLimits } from "../src/plans.js";
 import { ULTRAFAST_MODEL } from "../src/models.js";
 import { adminCookie } from "./admin-web.js";
 import { USER_EMAILS } from "../src/user-emails.js";
+import { decide } from "../src/plan-limits.js";
+import { WEEK_MS } from "../src/week.js";
 
 /**
  * ENG-753: multiple paid subscriptions on one account. Every subscription has its own row in
@@ -46,7 +48,19 @@ async function paidAccount(service: Service, stripe: FakeStripe, plan: string, e
 }
 
 async function claimPlan(service: Service, stripe: FakeStripe, token: string, plan: string, email = "pat@example.com", quantity?: number) {
-  const session = await buyPlan(service, stripe, plan, email, quantity);
+  // ENG-753: an additional subscription is bought signed-in (list price, existing customer).
+  const response = await service.request("POST", "/web/checkout/plan", { token, body: { plan, ...(quantity !== undefined ? { quantity } : {}) }, headers: DL });
+  assert.equal(response.status, 200, await response.clone().text());
+  const { sessionId } = (await response.json()) as { sessionId: string };
+  const session = stripe.pay(sessionId, email);
+  const claim = await service.request("POST", "/web/checkout/claim", { token, body: { sessionId: session.id }, headers: DL });
+  assert.equal(claim.status, 200, await claim.clone().text());
+  return { session, body: (await claim.json()) as any };
+}
+
+/** A second subscription bought signed out (no coupon: Fast plans never take the launch offer), which makes its own Stripe customer. */
+async function claimPlanSignedOut(service: Service, stripe: FakeStripe, token: string, plan: string, email = "pat@example.com") {
+  const session = await buyPlan(service, stripe, plan, email);
   const claim = await service.request("POST", "/web/checkout/claim", { token, body: { sessionId: session.id }, headers: DL });
   assert.equal(claim.status, 200, await claim.clone().text());
   return { session, body: (await claim.json()) as any };
@@ -216,7 +230,10 @@ describe("ENG-753: the claim path", () => {
   it("claims a second plan without cancelling or refunding, with both periods present", async () => {
     const { service, stripe } = await world();
     const { session: first, account, token } = await paidAccount(service, stripe, "plus", "claim2@example.com");
-    const second = await buyPlan(service, stripe, "starter", "claim2@example.com");
+    const checkout = await service.request("POST", "/web/checkout/plan", { token, body: { plan: "starter" }, headers: DL });
+    assert.equal(checkout.status, 200, await checkout.clone().text());
+    const { sessionId } = (await checkout.json()) as { sessionId: string };
+    const second = stripe.pay(sessionId, "claim2@example.com");
     const deletesBefore = service.calls.stripe.filter((call) => call.method === "DELETE").length;
     const claim = await service.request("POST", "/web/checkout/claim", { token, body: { sessionId: second.id }, headers: DL });
     assert.equal(claim.status, 200, await claim.clone().text());
@@ -470,7 +487,7 @@ describe("ENG-753: billing portal and upgrade target one subscription", () => {
     const { service, stripe } = await world();
     const paid = await paidAccount(service, stripe, "plus", "portal@example.com");
     // A signed-out second Checkout makes its own Stripe customer; the claim records it on its row.
-    const second = await claimPlan(service, stripe, paid.token, "starter", "portal2@example.com");
+    const second = await claimPlanSignedOut(service, stripe, paid.token, "fast60", "portal2@example.com");
     assert.notEqual(second.session.customer, paid.session.customer, "two different Stripe customers");
     const primary = await service.request("POST", "/web/billing/portal", { token: paid.token, headers: DL });
     assert.equal(primary.status, 200, await primary.clone().text());
@@ -542,5 +559,173 @@ describe("ENG-753: cancel_why on one of two subscriptions", () => {
     const last = await webhook(service, "customer.subscription.deleted", stripe.subscriptionObject(plusSub));
     assert.equal(last.status, 200);
     assert.equal(cancelMails().length, 1);
+  });
+});
+
+describe("ENG-753: /web/billing/seats targets one subscription", () => {
+  it("bumps the primary when it sells teams and refuses a Fast subscription named explicitly", async () => {
+    const { service, stripe } = await world();
+    const paid = await paidAccount(service, stripe, "plus", "seats-multi@example.com");
+    const fast = await claimPlan(service, stripe, paid.token, "fast60", "seats-multi@example.com");
+    const plusBump = await service.request("POST", "/web/billing/seats", { token: paid.token, body: { seats: 2 }, headers: DL });
+    assert.equal(plusBump.status, 200, await plusBump.clone().text());
+    assert.deepEqual(await plusBump.json(), { status: "updated", plan: "plus", seats: 2, seatsLabel: "2 × Plus", amountDueUsd: 0 });
+    assert.equal(stripe.subscriptions.get(paid.session.subscription!)!.quantity, 2);
+    assert.equal(stripe.subscriptions.get(fast.session.subscription!)!.quantity, 1);
+    const fastTry = await service.request("POST", "/web/billing/seats", { token: paid.token, body: { seats: 2, subscriptionId: fast.session.subscription }, headers: DL });
+    assert.equal(fastTry.status, 400);
+    assert.equal(await errorCode(fastTry), "seats_not_available");
+  });
+
+  it("picks the single teams-eligible row when the primary is Fast, and asks for subscriptionId when two are eligible", async () => {
+    const { service, stripe } = await world();
+    const fastFirst = await paidAccount(service, stripe, "fast60", "seats-fast@example.com");
+    const plus = await claimPlan(service, stripe, fastFirst.token, "plus", "seats-fast@example.com");
+    const bumped = await service.request("POST", "/web/billing/seats", { token: fastFirst.token, body: { delta: 1 }, headers: DL });
+    assert.equal(bumped.status, 200, await bumped.clone().text());
+    const body = (await bumped.json()) as any;
+    assert.equal(body.plan, "plus");
+    assert.equal(body.seats, 2);
+    assert.equal(stripe.subscriptions.get(plus.session.subscription!)!.quantity, 2);
+    assert.equal(stripe.subscriptions.get(fastFirst.session.subscription!)!.quantity, 1);
+    const starter = await claimPlan(service, stripe, fastFirst.token, "starter", "seats-fast@example.com");
+    const ambiguous = await service.request("POST", "/web/billing/seats", { token: fastFirst.token, body: { seats: 2 }, headers: DL });
+    assert.equal(ambiguous.status, 400);
+    assert.equal(await errorCode(ambiguous), "subscription_required");
+    const named = await service.request("POST", "/web/billing/seats", { token: fastFirst.token, body: { delta: 1, subscriptionId: starter.session.subscription }, headers: DL });
+    assert.equal(named.status, 200, await named.clone().text());
+    assert.equal(((await named.json()) as any).plan, "starter");
+    assert.equal(stripe.subscriptions.get(starter.session.subscription!)!.quantity, 2);
+    assert.equal(stripe.subscriptions.get(plus.session.subscription!)!.quantity, 2);
+  });
+});
+
+describe("ENG-753: signed-out launch-coupon second Checkout is closed at claim", () => {
+  it("cancels, refunds and refuses a couponed signed-out second Checkout; a full-price one claims", async () => {
+    const { service, stripe } = await world();
+    const paid = await paidAccount(service, stripe, "plus", "coupon2@example.com");
+    const couponed = await buyPlan(service, stripe, "starter", "coupon2@example.com");
+    assert.notEqual(couponed.coupon, null, "the signed-out Starter Checkout carried the launch coupon");
+    const refused = await service.request("POST", "/web/checkout/claim", { token: paid.token, body: { sessionId: couponed.id }, headers: DL });
+    assert.equal(refused.status, 409);
+    assert.equal(await errorCode(refused), "already_subscribed");
+    assert.equal(stripe.subscriptions.get(couponed.subscription!)!.status, "canceled");
+    assert.equal(stripe.refunds.length, 1);
+    assert.equal(stripe.refunds[0]!.get("payment_intent"), `pi_for_${stripe.subscriptions.get(couponed.subscription!)!.latest_invoice}`);
+    assert.equal(stripe.refunds[0]!.get("reason"), "duplicate");
+    const afterRefusal = await accountObject(service, paid.account).listSubscriptions();
+    assert.equal(afterRefusal.length, 1, "no second row was added");
+    // A signed-out Fast Checkout has no coupon (Fast plans never take the launch offer) and claims.
+    const fast = await buyPlan(service, stripe, "fast60", "coupon2@example.com");
+    assert.equal(fast.coupon, null);
+    const claimed = await service.request("POST", "/web/checkout/claim", { token: paid.token, body: { sessionId: fast.id }, headers: DL });
+    assert.equal(claimed.status, 200, await claimed.clone().text());
+    const subs = await accountObject(service, paid.account).listSubscriptions();
+    assert.deepEqual(subs.filter((row: any) => row.state === "active").map((row: any) => row.tier).sort(), ["fast60", "plus"]);
+  });
+});
+
+describe("ENG-753: pro-rata upgrade extra belongs to the upgraded subscription", () => {
+  const cfg = { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02, planCostGuard: "observe" as const };
+
+  it("applies the extra to that subscription's grant only, not to another grant of the same tier", async () => {
+    const { service, stripe } = await world();
+    const paid = await paidAccount(service, stripe, "plus", "extra2@example.com");
+    const starter = await claimPlan(service, stripe, paid.token, "starter", "extra2@example.com");
+    service.clock.now += 60_000;
+    const starterSub = stripe.subscriptions.get(starter.session.subscription!)!;
+    starterSub.price = PRICES.plus;
+    // 3 days left in the paid period: the pro-rata share is 3/7 of the upgrade's difference.
+    starterSub.current_period_end = Math.floor((service.clock.now + 3 * DAY) / 1000);
+    const updated = await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(starterSub));
+    assert.equal(updated.body.outcome, "plan_active");
+    const person = accountObject(service, paid.account);
+    const state = await person.planState(service.clock.now, [], cfg);
+    assert.ok(state.extra, "the extra is on the upgraded subscription");
+    assert.equal(state.extra!.subscriptionId, starter.session.subscription);
+    assert.equal(state.extra!.targetTier, "plus");
+    const fraction = state.extra!.fraction;
+    assert.ok(fraction > 0 && fraction < 1, `fraction ${fraction}`);
+    const withExtra = capacityLimits(state, cfg, state.extra);
+    const without = capacityLimits(state, cfg);
+    const ds = (limits: any[]) => limits.find((limit) => limit.model === DEEPSEEK)!.realTokens;
+    // The untouched Plus keeps its full 300M; only Starter->Plus gets 62M + (300M - 62M) * fraction.
+    const expectedDs = 300_000_000 + 62_000_000 + (300_000_000 - 62_000_000) * fraction;
+    assert.ok(Math.abs(ds(withExtra) - expectedDs) < 1, `${ds(withExtra)} vs ${expectedDs}`);
+    assert.equal(ds(without), 600_000_000);
+    const budgetWith = capacityBudget(state, cfg, state.extra)!;
+    const budgetWithout = capacityBudget(state, cfg)!;
+    const expectedBudget = 300_000_000 + 66_666_667 + (300_000_000 - 66_666_667) * fraction;
+    assert.ok(Math.abs(budgetWith.realUnits - expectedBudget) < 1, `${budgetWith.realUnits} vs ${expectedBudget}`);
+    assert.equal(budgetWithout.realUnits, 600_000_000);
+  });
+
+  it("keeps the extra when another subscription is on a higher plan", async () => {
+    const { service, stripe } = await world();
+    const maxFirst = await paidAccount(service, stripe, "max", "extramax@example.com");
+    const starter = await claimPlan(service, stripe, maxFirst.token, "starter", "extramax@example.com");
+    service.clock.now += 60_000;
+    const starterSub = stripe.subscriptions.get(starter.session.subscription!)!;
+    starterSub.price = PRICES.plus;
+    const updated = await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(starterSub));
+    assert.equal(updated.body.outcome, "plan_active");
+    const state = await accountObject(service, maxFirst.account).planState(service.clock.now, [], cfg);
+    assert.equal(state.tier, "max");
+    assert.ok(state.extra, "the extra is not lost when its tier is not the highest");
+    assert.equal(state.extra!.subscriptionId, starter.session.subscription);
+    assert.equal(state.extra!.targetTier, "plus");
+  });
+});
+
+describe("ENG-753: refusal and plan_cap copy for several subscriptions", () => {
+  const cfg = { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02, planBudgetOn: true, planCostGuard: "observe" as const };
+
+  it("builds the budget refusal from the summed capacity and names the plan that owns the meter", () => {
+    const twoPlus = { tier: "plus" as const, plans: [{ tier: "plus" as const, seats: 1, subscriptionId: "sub_a" }, { tier: "plus" as const, seats: 1, subscriptionId: "sub_b" }] };
+    const budgetUnits = capacityBudget(twoPlus, cfg)!.countedUnits;
+    const refused = decide({ plan: "plus", capacity: twoPlus, requested: DEEPSEEK, counted: {}, budgetDrawnUnits: budgetUnits * BUDGET_UNITS, fallback: true, deepseekAvailable: true, config: cfg, now: INSIDE });
+    assert.equal(refused.kind, "refuse");
+    if (refused.kind !== "refuse") return;
+    assert.match(refused.message, /600M DeepSeek/);
+    assert.doesNotMatch(refused.message, /300M DeepSeek/);
+    assert.equal(refused.details.plan, "plus");
+    // Fast + Plus: a Standard budget refusal names Plus and the summed allowances, with an upgrade line.
+    const mixed = { tier: "fast60" as const, plans: [{ tier: "plus" as const, seats: 1, subscriptionId: "sub_p" }, { tier: "fast60" as const, seats: 1, subscriptionId: "sub_f" }] };
+    const mixedUnits = capacityBudget(mixed, cfg)!.countedUnits;
+    const standardRefused = decide({ plan: "fast60", capacity: mixed, requested: DEEPSEEK, counted: {}, budgetDrawnUnits: mixedUnits * BUDGET_UNITS, fallback: true, deepseekAvailable: true, config: cfg, now: INSIDE });
+    assert.equal(standardRefused.kind, "refuse");
+    if (standardRefused.kind !== "refuse") return;
+    assert.match(standardRefused.message, /300M DeepSeek/);
+    assert.match(standardRefused.message, /120M DeepSeek Ultra Fast on top/);
+    assert.equal(standardRefused.details.plan, "plus");
+    assert.equal(standardRefused.details.upgradePlan, "max");
+  });
+
+  it("names the Fast plan on an Ultra Fast refusal in a mixed account", () => {
+    const mixed = { tier: "fast60" as const, plans: [{ tier: "plus" as const, seats: 1, subscriptionId: "sub_p" }, { tier: "fast60" as const, seats: 1, subscriptionId: "sub_f" }] };
+    const limit = capacityLimits(mixed, cfg).find((entry) => entry.model === ULTRAFAST_MODEL)!;
+    const refused = decide({ plan: "fast60", capacity: mixed, requested: ULTRAFAST_MODEL, counted: { [ULTRAFAST_MODEL]: limit.countedTokens }, fallback: true, deepseekAvailable: true, config: cfg, now: INSIDE });
+    assert.equal(refused.kind, "refuse");
+    if (refused.kind !== "refuse") return;
+    assert.equal(refused.details.plan, "fast60");
+    assert.match(refused.message, /Ultra Fast/);
+  });
+
+  it("plan_cap copy names the plan that owns the capped meter (Plus, not the Fast subscription)", async () => {
+    const { service, stripe } = await world({ PLAN_TOKENS_PLUS_DEEPSEEK: "1000" });
+    const paid = await paidAccount(service, stripe, "plus", "capcopy@example.com");
+    await claimPlan(service, stripe, paid.token, "fast60", "capcopy@example.com");
+    const key = await apiKey(service, paid.token);
+    service.setLuminal(() => completion(luminalUsage(2000, 10)));
+    assert.equal((await chat(service, key, DEEPSEEK)).status, 200);
+    await service.settle();
+    const refused = await chat(service, key, DEEPSEEK);
+    assert.equal(refused.status, 402, await refused.clone().text());
+    await service.settle();
+    const error = ((await refused.json()) as any).error;
+    assert.ok(!String(error.message).includes("standard speed, not ultra-fast"), String(error.message));
+    const mails = service.calls.userEmail.filter((mail) => mail.subject === "your dl tokens for this week are used up");
+    assert.equal(mails.length, 1, JSON.stringify(service.calls.userEmail.map((m) => m.subject)));
+    assert.match(String(mails[0]!.text), /on your Plus plan/);
   });
 });

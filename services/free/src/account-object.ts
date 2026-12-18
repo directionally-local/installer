@@ -666,6 +666,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       for (const statement of DEEPSEEK_TEST_SCHEMA) this.ctx.storage.sql.exec(statement);
       // The week's pro-rata upgrade extra (ENG-416): one row per week, reset with the plan budget.
       for (const statement of PLAN_EXTRA_SCHEMA) this.ctx.storage.sql.exec(statement);
+      const extraColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('plan_extra')").toArray().map((column) => column.name);
+      if (!extraColumns.includes("subscription_id")) this.ctx.storage.sql.exec("ALTER TABLE plan_extra ADD COLUMN subscription_id TEXT");
       migrateMeters(this.ctx.storage.sql);
       // Weeks recorded before budget_usage shipped read as planBudgetUsed computed them (ENG-428).
       backfillBudgetUsage(this.ctx.storage.sql);
@@ -1079,7 +1081,18 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const counted: Record<string, number> = {};
     for (const model of models) counted[model] = countedThisWeek(sql, model, now);
-    const extra = config !== undefined && tier !== "none" ? planExtraFor(readPlanExtra(sql, now), tier, withSeats(config, seats)) : undefined;
+    // ENG-753: the week's pro-rata extra belongs to the subscription that upgraded: computed for
+    // that grant's tier and seats, so it survives when another plan is higher and applies to its
+    // grant only (no subscription id on an old row: the target tier at the top seats).
+    let extra: PlanExtra | undefined;
+    if (config !== undefined && tier !== "none") {
+      const extraRow = readPlanExtra(sql, now);
+      if (extraRow !== undefined) {
+        const upgraded = extraRow.subscription_id !== null ? built.grants.find((grant) => grant.subscriptionId === extraRow.subscription_id && grant.kept !== true) : undefined;
+        const extraTier = upgraded !== undefined ? upgraded.tier : isPaidPlan(extraRow.target_tier) ? extraRow.target_tier : undefined;
+        if (extraTier !== undefined && extraTier !== "none") extra = planExtraFor(extraRow, extraTier, withSeats(config, upgraded !== undefined ? upgraded.seats : seats));
+      }
+    }
     // ENG-751: a plan kept from a mid-period Standard↔Fast switch (none while not paying, or past
     // its end); a team seat holds its own single tier, so no kept plan then.
     const kept = team === undefined ? built.kept : undefined;
@@ -1956,7 +1969,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         const from = tierOf(wasPaying, target.tier ?? readMeta(sql, META.tier));
         sql.exec("UPDATE subscriptions SET tier = ? WHERE subscription_id = ?", tier, target.subscription_id);
         if (wasPaying && from !== tier) {
-          recordPlanUpgrade(sql, { from, to: tier, now, periodEnd: target.period_end });
+          recordPlanUpgrade(sql, { from, to: tier, now, periodEnd: target.period_end, subscriptionId: target.subscription_id });
         }
         this.#recomputeBillingMirror();
         return;
@@ -2125,7 +2138,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       // the week, so a delayed webhook still lands in the week it happened.
       if (input.state === "active" && wasPaying && from !== undefined && from !== input.tier) {
         const periodEnd = input.periodEnd ?? existing?.period_end;
-        recordPlanUpgrade(sql, { from, to: input.tier, now: input.eventAt * 1000, periodEnd });
+        recordPlanUpgrade(sql, { from, to: input.tier, now: input.eventAt * 1000, periodEnd, subscriptionId: input.subscriptionId });
         // ENG-751: a switch across the Standard/Fast line keeps the plan being left until the end
         // of the period already paid, on this subscription's own row.
         if (isPaidPlan(from)) {

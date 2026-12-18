@@ -658,6 +658,19 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
         if (merged) return merged;
       }
     }
+    // ENG-753: an additional subscription is list price. A signed-out Checkout made while the
+    // launch coupon was active carries that discount (Stripe applied it before the account was
+    // known): cancel it, refund its payment and refuse the claim, like a trial below.
+    if (checkout.promo !== null) {
+      const done = checkout.subscriptionId
+        ? await cancelOrphan(c, { subscriptionId: checkout.subscriptionId, sessionId: checkout.sessionId, reason: "duplicate", email: checkout.email, account: accountNumber, refundInvoice: checkout.amountCents > 0 ? (idOf(checkout.subscription?.latest_invoice) ?? null) : null })
+        : undefined;
+      if (done?.ended) {
+        const refunded = done.refundedCents !== null ? " and refunded its payment (it shows on your card in 5 to 10 days)" : "";
+        return apiError(409, "already_subscribed", `This account already has a plan, so we cancelled the second subscription${refunded}. Additional plans are at list price; manage your plan at dl.new/billing.`);
+      }
+      return apiError(409, "already_subscribed", "This account already has a plan. Manage it at dl.new/billing; write to contact@directionallylocal.com about the second payment and we'll refund it.");
+    }
     // ENG-753: a $0 card-trial Checkout claimed onto an account already paying: a trial only exists
     // on a first subscription, so the orphan is cancelled and the claim refused.
     if (checkout.trial !== null) {
@@ -1958,9 +1971,32 @@ async function billingSeats(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const person = account(c, caller.account);
   const billing = await person.billing();
-  const current = await person.paidPlan(c.now());
-  if (!current || !billing.subscriptionId) return apiError(404, "no_subscription", "This account has no plan to change teams on. Pick one at dl.new.");
+  // ENG-753: target one subscription row. `subscriptionId` names it; without it the primary is
+  // used when its plan sells teams, else the single teams-eligible subscription, else 400
+  // subscription_required.
+  const active = (await person.listSubscriptions()).filter((row) => (row.state === "active" || row.state === "past_due") && row.tier !== null);
+  if (active.length === 0) return apiError(404, "no_subscription", "This account has no plan to change teams on. Pick one at dl.new.");
+  const requested = typeof body.subscriptionId === "string" && body.subscriptionId.length > 0 ? body.subscriptionId : undefined;
+  let target = requested !== undefined ? active.find((row) => row.subscriptionId === requested) : undefined;
+  if (requested !== undefined && target === undefined) return apiError(404, "no_subscription", "No active subscription with that id on this account.");
+  if (target === undefined) {
+    const primary = active.find((row) => row.subscriptionId === billing.subscriptionId) ?? active[0]!;
+    if (primary.tier !== null && planHasSeats(primary.tier)) target = primary;
+    else {
+      const eligible = active.filter((row) => row.tier !== null && planHasSeats(row.tier));
+      if (eligible.length === 1) target = eligible[0]!;
+      else if (eligible.length === 0) {
+        const plan = primary.tier;
+        return apiError(400, "seats_not_available", plan === null ? "This account has no plan with teams." : `${PLANS[plan].name} doesn't have teams. Teams are for Starter, Plus and Max.`);
+      } else {
+        return apiError(400, "subscription_required", "Send the subscriptionId of the plan to change teams on.", { subscriptions: eligible.map((row) => ({ subscriptionId: row.subscriptionId, plan: row.tier })) });
+      }
+    }
+  }
+  const current = target.tier;
+  if (current === null) return apiError(404, "no_subscription", "This account has no plan to change teams on. Pick one at dl.new.");
   if (!planHasSeats(current)) return apiError(400, "seats_not_available", `${PLANS[current].name} doesn't have teams. Teams are for Starter, Plus and Max.`);
+  const currentSeats = target.seats;
   const hasSeats = body.seats !== undefined && body.seats !== null;
   const hasDelta = body.delta !== undefined && body.delta !== null;
   if (hasSeats === hasDelta) return apiError(400, "invalid_request", "Send {seats: <new total>} or {delta: <±n>}.");
@@ -1969,15 +2005,15 @@ async function billingSeats(c: Ctx): Promise<Response> {
     newSeats = parseSeatQuantity(body.seats);
   } else {
     const delta = typeof body.delta === "number" && Number.isSafeInteger(body.delta) ? body.delta : Number.NaN;
-    if (Number.isSafeInteger(delta)) newSeats = parseSeatQuantity(billing.seats + delta);
+    if (Number.isSafeInteger(delta)) newSeats = parseSeatQuantity(currentSeats + delta);
   }
   if (newSeats === undefined) return apiError(400, "invalid_quantity", `Send a whole number of 1 to ${MAX_SEATS} teams.`);
-  if (newSeats === billing.seats) {
+  if (newSeats === currentSeats) {
     return json({ status: "unchanged", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd: 0 });
   }
   try {
-    const { amountDueUsd, creditUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
-    await person.setSeats(newSeats);
+    const { amountDueUsd, creditUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: target.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
+    await person.setSeats(newSeats, target.subscriptionId);
     return json({ status: "updated", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd, ...(creditUsd !== null ? { creditUsd } : {}) });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
@@ -3023,7 +3059,7 @@ async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: n
     let current: { tier: PlanId | undefined; status: unknown; cancels: boolean; customerId: string | null } | undefined;
     let skip: ReturnType<typeof inviterSkip> = undefined;
     for (const row of rows) {
-      const candidate = await referrerSubscription(c, key, row, billing.customerId);
+      const candidate = await referrerSubscription(c, key, row, row.customerId ?? billing.customerId);
       const candidateSkip = inviterSkip({ tier: candidate.tier, status: candidate.status, cancels: candidate.cancels, internal: inviter.referrerInternal });
       if (candidateSkip === undefined) {
         current = candidate;

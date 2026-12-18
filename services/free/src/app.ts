@@ -147,7 +147,7 @@ import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
 import { DEEPSEEK_TEST_ENDED_LINE, deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { budgetWarning, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPlan, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { budgetWarning, capacityAllowanceText, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPlan, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -6225,6 +6225,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // ENG-751: a Fast-only account calling the old Standard id (rewritten to the Ultra Fast entry)
     // still gets the pack line a Fast plan always had; the Ultra Fast id itself never offers one.
     const fixable = refusal.details.reason === "budget" || refusal.details.model === DEEPSEEK_MODEL || (asked.id === DEEPSEEK_MODEL && requested.id === ULTRAFAST_MODEL);
+    // ENG-753: the plan that owns the refused meter (the refusal's own plan), never just the
+    // highest active plan: a Standard budget refusal on a Fast+Standard account names Standard.
+    const refusalPlan: PlanTierDef | undefined = isPlanId(refusal.details.plan) ? refusal.details.plan : paidPlan;
     // ENG-514: while the test has this account uncapped, a DeepSeek pack tops up nothing: no
     // offer, no plan_cap email. The refusal itself still carries.
     const testAppliesNow = gate.config.deepseekUncappedTest === true && (paidPlan === "plus" || paidPlan === "max");
@@ -6233,7 +6236,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         ? deepseekTestEffective({ plan: paidPlan, on: true, latchGuardUsd: planState.deepseekTestLatchGuardUsd ?? 0, spendUsd: planState.deepseekTestSpendUsd ?? 0, now: c.now(), coordinator: await stopLossState(c.env, c.now()) })?.uncapped === true
         : false;
     // ENG-454 slice 2: the account's own plan's pack (Lite: $2/50M; Starter and up: $20/1B).
-    const forPlan = gate.config.topupPacks.filter((candidate) => packSellsTo(candidate, paidPlan));
+    const forPlan = gate.config.topupPacks.filter((candidate) => packSellsTo(candidate, refusalPlan ?? paidPlan));
     const pack =
       !uncappedNow && paidPlan && planState && planState.trial?.active !== true && gate.config.stripe.secretKey !== undefined && forPlan.length > 0 && fixable
         ? forPlan.reduce((best, next) => (next.realDeepseekTokens > best.realDeepseekTokens ? next : best))
@@ -6252,15 +6255,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const limitReal =
       capacityLimitFor(capacity ?? { tier: paidPlan }, modelId, gate.config)?.realTokens ??
       realFromCounted(Number(refusal.details.countedLimit ?? 0), gate.config.cachedTokenWeight);
+    const copyPlan = refusalPlan ?? paidPlan;
     const used =
       refusal.details.reason === "budget"
-        ? `you've used this week's budget on your ${planTitle(paidPlan)} plan`
-        : `you've used all ${planApproxTokens(limitReal)} ${modelName} tokens on your ${planTitle(paidPlan)} plan`;
+        ? `you've used this week's budget on your ${planTitle(copyPlan)} plan`
+        : `you've used all ${planApproxTokens(limitReal)} ${modelName} tokens on your ${planTitle(copyPlan)} plan`;
     const values: PlanCapValues = {
       used,
       pack: `${packTokenLabel(pack.realDeepseekTokens)} DeepSeek tokens for $${pack.usd}`,
       checkoutUrl: url,
-      upgrade: upgradeFor(paidPlan, modelId, withSeats(gate.config, planState.seats)) !== undefined ? "\n2. or move up a plan: https://dl.new/billing" : "",
+      upgrade: upgradeFor(copyPlan, modelId, withSeats(gate.config, planState.seats)) !== undefined ? "\n2. or move up a plan: https://dl.new/billing" : "",
     };
     const task = userEmail(c, gate.config, "plan_cap", identity.githubId, String(weekStart(c.now())), { planCap: values }).catch(() => "failed");
     if (c.background) c.background(task);
@@ -6268,7 +6272,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     return apiError(
       refusal.status,
       refusal.code,
-      `${testCappedMessage(refusal.message)} Need more now? ${packOfferLine(pack, c.now(), isFastPlan(paidPlan))}: ${url}`,
+      `${testCappedMessage(refusal.message)} Need more now? ${packOfferLine(pack, c.now(), isFastPlan(refusalPlan ?? paidPlan))}: ${url}`,
       { ...refusal.details, topup: { url, pack: pack.id, usd: pack.usd, realTokens: pack.realDeepseekTokens, goodUntil } },
       headers,
     );
@@ -6645,7 +6649,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // draws on the same plan week, so the cost refusal is the answer. The guard is on the standard
     // plans only (planCostCeiling), never a team tier: a team's caps are its own per-model meters.
     if (failed.cost && paidPlan && isPaidPlan(paidPlan)) {
-      const refusal = costRefusal(paidPlan, gate.config, c.now());
+      const refusal = costRefusal(standardTier !== undefined && isPaidPlan(standardTier) ? standardTier : paidPlan, gate.config, c.now());
       await countLimitHit("plan_limit:cost");
       return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quota);
     }
@@ -6708,7 +6712,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!reservation.ok && reservation.code === "plan_limit") {
       // Standard plans only (ENG-317): a team tier never carries the cost guard.
       if (reservation.cost && isPaidPlan(paidPlan)) {
-        const refusal = costRefusal(paidPlan, gate.config, c.now());
+        const refusal = costRefusal(standardTier !== undefined && isPaidPlan(standardTier) ? standardTier : paidPlan, gate.config, c.now());
         await countLimitHit("plan_limit:cost");
         return apiError(refusal.status, refusal.code, testCappedMessage(refusal.message), refusal.details, quotaHeaders(reservation.allowance));
       }
@@ -7095,8 +7099,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (warning && warnKey !== undefined && answered.status === 200 && (await person.claimPlanNotice(warnKey, c.now()))) {
     notices.push(warning);
     // The Fast line keeps its own meter's share (DeepSeek only); plan_80 still needs the plan for its allowances.
-    const copyConfig = servedPlan ? withSeats(gate.config, seatsForPlan(servedState ?? { tier: servedPlan }, servedPlan)) : gate.config;
-    const values = budgetWarn ? budgetWarn.values : planServe?.view && servedPlan ? { ...warningEmailValues(planServe.view), plan: servedPlan, allowances: planAllowanceText(servedPlan, copyConfig, servedState?.extra) } : undefined;
+    // ENG-753: the summed capacity's allowances, not one plan's (identical for a single plan).
+    const values = budgetWarn ? budgetWarn.values : planServe?.view && servedPlan ? { ...warningEmailValues(planServe.view), plan: servedPlan, allowances: capacityAllowanceText(servedState ?? { tier: servedPlan }, gate.config, servedState?.extra) } : undefined;
     if (values) {
       const period = budgetWarn !== undefined ? `${weekStart(c.now())}:budget` : `${weekStart(c.now())}:${planServe!.view!.model}`;
       const task = userEmail(c, gate.config, "plan_80", identity.githubId, period, { planWarning: values });
