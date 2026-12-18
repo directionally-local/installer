@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEEPSEEK,
+  ULTRAFAST,
   EXPECTED_FAST_PLANS,
   EXPECTED_PLANS,
   PROD_HOSTS,
@@ -150,6 +151,12 @@ describe("planCatalogErrors: /v1/plans against the decisions log", () => {
     fast20.fastPlans.unshift({ id: "fast20", name: "Fast $20", budget: { realUnits: 40_000_000, rates: { deepseek: 1 } }, models: [{ model: DEEPSEEK, realTokensPerWeek: 40_000_000 }] });
     assert.match(planCatalogErrors(fast20).join("\n"), /fastPlans is fast20,fast60,fast129,fast500/);
 
+    const standardOnFast = validCatalog();
+    standardOnFast.fastPlans[0]!.models = [{ model: DEEPSEEK, realTokensPerWeek: 120_000_000 }];
+    const standardOnFastErrors = planCatalogErrors(standardOnFast).join("\n");
+    assert.match(standardOnFastErrors, /fast plan fast60: missing model deepseek\/deepseek-v4\.1-flash-ultrafast/);
+    assert.match(standardOnFastErrors, /fast plan fast60: unexpected model deepseek\/deepseek-v4\.1-flash-1017/);
+
     const oldLabel = validCatalog();
     oldLabel.mix.label = "(95.5% caching applied)";
     assert.match(planCatalogErrors(oldLabel).join("\n"), /mix\.label/);
@@ -190,6 +197,9 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.equal(result.checks.length, 10);
     assert.deepEqual(result.skipped.map((s) => s.name), ["checkout-test-mode"]);
     assert.equal(calls.some((c) => c.url.startsWith("/web/checkout/plan")), false, "no Checkout Session on prod");
+    const chatModels = calls.filter((c) => c.url === "/v1/chat/completions").map((c) => c.body?.model);
+    assert.equal(chatModels.filter((m) => m === ULTRAFAST).length, 1, "models:fast must call ULTRAFAST");
+    assert.equal(chatModels.filter((m) => m === DEEPSEEK).length, 1, "models:deepseek must call DEEPSEEK");
     assert.equal(calls.some((c) => c.url === "/v1/admin/config" && c.headers.authorization === "Bearer admin-jwt-123"), true);
     for (const secret of ["sk_secret_key_123", "sk_fast_secret_456", "refresh-token-123", "status-key-123", "admin-jwt-123"]) {
       assert.equal(JSON.stringify(result).includes(secret), false, secret);

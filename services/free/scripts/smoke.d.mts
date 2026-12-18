@@ -1,4 +1,5 @@
 export const DEEPSEEK: string;
+export const ULTRAFAST: string;
 export const KIMI: string;
 export const HY4: string;
 export const GLM: string;
