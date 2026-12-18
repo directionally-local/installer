@@ -10,6 +10,7 @@ import { hookEntry, installHook } from "./claude-code-hook.js";
 import { removeSavedRemotes, saveRemote } from "./config.js";
 import { DL_TABLE_MARKER, setGrokModels } from "./grok.js";
 import { MARKER } from "./opencode-hook.js";
+import { MARKER as PI_MARKER } from "./pi-hook.js";
 import { t3RemoveCommand, t3SetupCommand } from "./t3-setup.js";
 import { laptopUninstall, laptopUninstallPlan, isDlSetupRemote, localAgentUninstallOptions, RC_MARKER, withoutRcLines, type LaptopUninstallOptions } from "./uninstall.js";
 
@@ -667,6 +668,25 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await laptopUninstall(options({ io: second.io, yes: true, fetch: fakeFetch().fetch })), 0, second.err());
     assert.doesNotMatch(second.out(), /OpenCode plugin/);
     assert.equal(readFileSync(plugin, "utf8"), foreign);
+  });
+
+  it("plans and removes only dl's own Pi extension, leaving a foreign one alone", async () => {
+    const extension = join(home, ".pi", "agent", "extensions", "dl-limit-switch.ts");
+    const env = { HOME: home };
+    write(extension, `${PI_MARKER}\nexport default {}\n`);
+    assert.equal(laptopUninstallPlan({ env, home }).piSetup, true);
+    const io = capture();
+    assert.equal(await laptopUninstall(options({ io: io.io, yes: true, env, fetch: fakeFetch().fetch })), 0, io.err());
+    assert.ok(!existsSync(extension), "dl's extension is removed");
+    assert.match(io.out(), /dl's Pi extension/);
+
+    const foreign = "// someone else's extension\n";
+    write(extension, foreign);
+    assert.equal(laptopUninstallPlan({ env, home }).piSetup, false);
+    const second = capture();
+    assert.equal(await laptopUninstall(options({ io: second.io, yes: true, env, fetch: fakeFetch().fetch })), 0, second.err());
+    assert.doesNotMatch(second.out(), /Pi extension/);
+    assert.equal(readFileSync(extension, "utf8"), foreign);
   });
 
   it("localAgentUninstallOptions carries both the home and the supplied env", () => {

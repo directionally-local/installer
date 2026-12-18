@@ -191,6 +191,7 @@ exit code is dl's.
 - **Your settings stay yours:** nothing under `~/.pi` is read or changed. For this run only, Pi
   loads a small extension (`pi -e`, a temporary file removed when Pi exits) that adds the "dl"
   provider; the key is in `DL_FREE_TIER_KEY`, never in a file or on the command line.
+- **Limit switch (plain `pi`):** `dl pi hook install` writes a small Pi extension (`~/.pi/agent/extensions/dl-limit-switch.ts`) that, when one of your own providers stops on a usage or rate limit (HTTP 429 or 402), switches the same Pi session to DeepSeek V4.1 Flash on dl and retries the same prompt there; a limit on dl itself just fails as usual. The extension registers a `dl` provider from your saved dl key (no key in the file) and leaves an existing `dl` provider (such as `dl pi`'s) alone. `dl pi hook remove` takes it out. `dl pi` runs start on dl already, so they don't need it.
 - **What dl sends:** the same as `dl opencode`; each Pi session's id goes with its requests.
 ## Codex CLI on your plan: dl codex
 
