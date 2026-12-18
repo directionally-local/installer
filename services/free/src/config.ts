@@ -1081,6 +1081,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
   };
   return {
     "modelPersonWeeklyUsd.glm-5.3-flash": usd(env.GLM_5_3_FLASH_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.glm-5.3-flash"]!, "GLM_5_3_FLASH_PERSON_WEEKLY_USD"),
+    "modelPersonWeeklyUsd.kimi-k3.1-pro": usd(env.KIMI_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.kimi-k3.1-pro"]!, "KIMI_PERSON_WEEKLY_USD"),
     "providerStatus.openrelay": status("OPENRELAY_STATUS", d["providerStatus.openrelay"]),
     "providerCredit.openrelay": amount(env.OPENRELAY_CREDIT_USD, d["providerCredit.openrelay"], "OPENRELAY_CREDIT_USD"),
     "providerWeeklyCredit.openrelay": usd(env.OPENRELAY_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.openrelay"]!, "OPENRELAY_WEEKLY_CREDIT_USD"),

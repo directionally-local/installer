@@ -198,18 +198,19 @@ describe("GLM 5.3 Flash upstreams: access", () => {
     assert.ok(capped.some((entry: unknown[]) => JSON.stringify(entry) === JSON.stringify([GLM_FLASH, "deepinfra", "free", 0.5])), JSON.stringify(capped));
   });
 
-  it("Kimi's Open Relay spend isn't spent by GLM 5.3 Flash, and GLM's cap isn't spent by Kimi", async () => {
-    const { service, token } = await member({ ...ON, ...BILLING, OPENRELAY_PERSON_WEEKLY_USD: "0.0005", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "0.0005" });
+  it("Kimi's spend isn't spent by GLM 5.3 Flash, and GLM's cap isn't spent by Kimi", async () => {
+    const { service, token } = await member({ ...ON, ...BILLING, KIMI_PERSON_WEEKLY_USD: "0.0005", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "0.0005" });
     await makePro(service, 100);
-    // GLM's own cap ($0.0005, its own spend key) and Open Relay's person cap are counted apart:
-    // two GLM requests cost $0.00004 together, and a Kimi request $0.000023 on Open Relay.
+    // Each model has its own cap and spend key (models.ts ownCaps): two GLM requests cost
+    // $0.00004 together, and a Kimi request $0.000023 on Open Relay.
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, KIMI)).status, 200);
     const people = db(service).prepare("SELECT provider, usd FROM provider_person_weeks WHERE github_id = 100 ORDER BY provider").all() as Array<{ provider: string; usd: number }>;
     const byProvider = Object.fromEntries(people.map((row) => [row.provider, Math.round(row.usd * 1e6) / 1e6]));
-    assert.equal(byProvider.openrelay, 0.000023, "Kimi's Open Relay spend only");
+    assert.equal(byProvider[`model:${KIMI}`], 0.000023, "Kimi's own cap only");
     assert.equal(byProvider[`model:${GLM_FLASH}`], 0.00004, "GLM's own cap only");
+    assert.equal(byProvider.openrelay, undefined, "no Open Relay provider-wide row");
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200, "GLM isn't held by Kimi's spend");
   });
 });

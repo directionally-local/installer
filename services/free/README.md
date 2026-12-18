@@ -79,7 +79,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   | `providerCredit.<id>` | 200 | 1000 | prepaid credit, USD; at or past it the provider is out of credit |
   | `providerWeeklyCredit.<id>` | 25 | 25 | the most everyone but admins may spend a week; `"none"` for no budget |
   | `providerOptIn.<id>` | `false` | `false` | served only to people who pick its models, never a default or fallback |
-  | `providerPersonWeeklyUsd.<id>` | 0.5 | 0.5 | one person's weekly spend on its models at most (their specs have `capsEveryone`). Not GLM 5.3 Flash: its cap is its own (below) |
+  | `providerPersonWeeklyUsd.<id>` | 0.5 | 0.5 | one person's weekly spend on its models at most (their specs have `capsEveryone`). Not GLM 5.3 Flash or Kimi K3.1 Pro: their caps are their own (below) |
   | `providerPlans.<id>` | `"all"` | `"all"` | `"pro"`: dl Pro subscribers (and admins, for testing) only; `"all"`: every plan |
   | `providerModels.<id>` | `["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]` | `["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "tencent/hy4-flash"]` | the models that are on there (for GLM 5.3 Flash, each upstream separately) |
 
@@ -122,8 +122,9 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `approxTokensPerWeek`:
   "Kimi K3.1 Pro is a dl Pro perk: about 330K tokens a week, then DeepSeek. Upgrade: https://dl.new/account".
   It counts in the refusals (`provider_limit:pro_only`) and as "seen" in Pro's funnel (once a
-  person a day, like every other Pro prompt). Pro gets `providerPersonWeeklyUsd.openrelay` a
-  week; past it, reason `person_cap` with `resetsAt`: "You've used this week's Kimi K3.1 Pro
+  person a day, like every other Pro prompt). Pro gets `modelPersonWeeklyUsd.kimi-k3.1-pro` a
+  week (default $0.25, about 330K tokens; `KIMI_PERSON_WEEKLY_USD`); past it, reason
+  `person_cap` with `resetsAt`: "You've used this week's Kimi K3.1 Pro
   with dl Pro (about 330K tokens a week). It resets on Monday 30 Nov, 00:00 UTC; DeepSeek keeps
   working: /model." Admins pass both. Free accounts don't get Kimi in `/v1/models`; `/v1/providers`
   marks it `access: "pro"`; `/v1/me` states them upfront in `proModels` (`available`,
@@ -182,7 +183,9 @@ GLM 5.3 Flash (`z-ai/glm-5.3-flash`) has two upstreams, tried in order (`src/mod
   it (`access: "free"`).
 - **Caps.** One person: `modelPersonWeeklyUsd.glm-5.3-flash` ($0.50 a week, about 15M tokens at
   the ration mix and Open Relay's list price; `GLM_5_3_FLASH_PERSON_WEEKLY_USD`), across both
-  upstreams together. Everyone: each upstream's own weekly credit budget
+  upstreams together; Kimi K3.1 Pro has its own cap too, `modelPersonWeeklyUsd.kimi-k3.1-pro`
+  ($0.25 a week, about 330K tokens; `KIMI_PERSON_WEEKLY_USD`). Everyone: each upstream's own
+  weekly credit budget
   (`providerWeeklyCredit.deepinfra`, `providerWeeklyCredit.openrelay`). Past the person cap or
   both upstreams' budgets, DeepSeek (Autopilot: 402 `provider_limit`; other agents: served
   DeepSeek with `x-dl-notice`).

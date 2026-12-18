@@ -116,6 +116,7 @@ describe("runtime settings (units)", () => {
       luminalWeeklyCreditUsd: 250,
       luminalFirstByteTimeoutSeconds: 12,
       "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
+      "modelPersonWeeklyUsd.kimi-k3.1-pro": 0.25,
       "providerStatus.openrelay": "paused",
       "providerCredit.openrelay": 200,
       "providerWeeklyCredit.openrelay": 25,

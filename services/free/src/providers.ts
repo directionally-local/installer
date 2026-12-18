@@ -184,6 +184,8 @@ export interface ProviderSettings {
 export type RegistrySettingsConfig = {
   /** GLM 5.3 Flash's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
   "modelPersonWeeklyUsd.glm-5.3-flash": number | undefined;
+  /** Kimi K3.1 Pro's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
+  "modelPersonWeeklyUsd.kimi-k3.1-pro": number | undefined;
   "providerStatus.openrelay": ProviderStatus;
   "providerCredit.openrelay": number;
   "providerWeeklyCredit.openrelay": number | undefined;
@@ -269,7 +271,8 @@ export type RegistrySettingsConfig = {
  * (about 8 weeks), every plan, not opt-in; no per-model share of its week until one is set.
  * GLM 5.3 Flash is free for every plan (models.ts `plans`). Its per-person cap is $0.50 a week
  * across its upstreams (about 15M tokens at the ration mix; about 9M if nothing is a cache
- * read). Past it, or past its upstreams' budgets, DeepSeek serves.
+ * read). Past it, or past its upstreams' budgets, DeepSeek serves. Kimi K3.1 Pro's per-person
+ * cap is $0.25 a week (about 330K tokens at the ration mix).
  * DeepInfra: paused until the owner turns it on, $1,000 of promo credit, $25 a week, every plan,
  * not opt-in, capped a person a week like Open Relay. The second first-choice upstream for
  * DeepSeek, after Open Relay; nobody is sent to it first until a share is set, and its models
@@ -277,6 +280,7 @@ export type RegistrySettingsConfig = {
  */
 export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
+  "modelPersonWeeklyUsd.kimi-k3.1-pro": 0.25,
   "providerStatus.openrelay": "paused",
   "providerCredit.openrelay": 200,
   "providerWeeklyCredit.openrelay": 25,
@@ -690,12 +694,11 @@ export const RATION_MIX = { cached: 0.6, input: 0.32, output: 0.08 } as const;
 
 /**
  * About how many tokens `usd` buys of `model` at its credit prices and RATION_MIX, to two
- * significant digits. A model with its own caps (`ownCaps`: GLM 5.3 Flash, served by upstreams
- * at different prices) at its allowance prices instead: its credit prices are the dearest
- * upstream's ceilings, a worst case, not what it usually costs.
+ * significant digits. Credit prices when the model has them (Kimi's own-capped ration stays
+ * ~330K), otherwise its prices (GLM 5.3 Flash has no model-level creditPrices so unchanged).
  */
 export function approxTokens(model: FreeModel, usd: number): number {
-  const prices = model.ownCaps ? model.prices : (model.creditPrices ?? model.prices);
+  const prices = model.creditPrices ?? model.prices;
   const perMillion = RATION_MIX.cached * prices.cached + RATION_MIX.input * prices.input + RATION_MIX.output * prices.output;
   if (!(usd > 0) || !(perMillion > 0)) return 0;
   const tokens = (usd / perMillion) * 1_000_000;

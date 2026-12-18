@@ -204,7 +204,7 @@ describe("dl Pro and the shared open-models budget", () => {
   });
 
   it("with every plan let in, still holds Pro to the provider's per-person cap", async () => {
-    const { service, token } = await member({ ...BILLING, ...RELAY_ON, OPENRELAY_PERSON_WEEKLY_USD: "0.001" });
+    const { service, token } = await member({ ...BILLING, ...RELAY_ON, KIMI_PERSON_WEEKLY_USD: "0.001" });
     await makePro(service, 100);
     service.setOpenRelay(() => openRelayCompletion(openRelayUsage(1_000, 10), 2_000_000));
     assert.equal((await chat(service, token, KIMI)).status, 200);
@@ -218,8 +218,8 @@ describe("dl Pro and the shared open-models budget", () => {
 describe("Kimi is a dl Pro perk (models.ts plans \"pro\")", () => {
   const SECRET = "whsec_test_0123456789abcdef";
   const BILLING = { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: SECRET, STRIPE_PRICE_TOPUP: "price_topup123" };
-  /** Open Relay on with a $0.25 a person weekly ration. */
-  const PRO_ONLY = { OPENRELAY_API_KEY: RELAY_KEY, OPENRELAY_STATUS: "on", OPENRELAY_PERSON_WEEKLY_USD: "0.25" };
+  /** Open Relay on; Kimi's own per-person cap defaults to $0.25 a week. */
+  const PRO_ONLY = { OPENRELAY_API_KEY: RELAY_KEY, OPENRELAY_STATUS: "on" };
   const PERK = "Kimi K3.1 Pro is a dl Pro perk: about 330K tokens a week, then DeepSeek. Upgrade: https://dl.new/account";
 
   async function makePro(service: Service, githubId: number): Promise<void> {
@@ -320,6 +320,21 @@ describe("Kimi is a dl Pro perk (models.ts plans \"pro\")", () => {
     assert.ok("error" in parseSettingsUpdate({ "providerPlans.openrelay": "free" }));
     assert.throws(() => readFreeConfig({ ...BASE_ENV, OPENRELAY_PLANS: "everyone" }), /OPENRELAY_PLANS must be "pro" or "all"/);
     assert.equal(providerSettings(readFreeConfig(BASE_ENV), "openrelay").plans, "all");
+  });
+
+  it("holds Pro to Kimi's own $0.25 cap even when Open Relay's per-person cap is higher", async () => {
+    const env = { ...BILLING, ...RELAY_ON, OPENRELAY_PERSON_WEEKLY_USD: "2" };
+    const { service, token } = await member(env);
+    await makePro(service, 100);
+    const me = await meOf(service, token);
+    assert.equal(me.proModels[0].usdPerWeek, 0.25);
+    assert.equal(me.proModels[0].approxTokensPerWeek, 330_000);
+    const { service: freeService, token: freeToken } = await member(env);
+    const refused = await chat(freeService, freeToken, KIMI);
+    assert.equal(refused.status, 402);
+    const error = await errorOf(refused);
+    assert.equal(error.reason, "pro_only");
+    assert.equal(error.approxTokensPerWeek, 330_000);
   });
 
   it("registryBlock: pro_only for a free account after the provider-wide blocks, before the ration", () => {

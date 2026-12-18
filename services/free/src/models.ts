@@ -263,8 +263,10 @@ export const FREE_MODELS: readonly FreeModel[] = [
     reasoning: true,
     line: "kimi",
     // dl Pro only on the free tier (paid plans carry their own Kimi allowance): Open Relay serves
-    // DeepSeek first-choice for everyone, so the model keeps its own Pro rule.
+    // DeepSeek first-choice for everyone, so the model keeps its own Pro rule. Its per-person cap
+    // is its own (modelPersonWeeklyUsd.kimi-k3.1-pro).
     plans: "pro",
+    ownCaps: true,
     backups: [
       { provider: "deepinfra", upstreamModel: "moonshotai/Kimi-K3.1-Pro", creditPrices: { input: 1.9, cached: 0.19, output: 9.5 } },
     ],

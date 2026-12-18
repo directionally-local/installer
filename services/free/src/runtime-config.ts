@@ -162,13 +162,15 @@ export const RUNTIME_SETTINGS = {
   // settings keep their names above; `providerCredit.openai` and the like are aliases (ALIASES).
   /** One person's weekly GLM 5.3 Flash spend at most, USD, on every plan, across its upstreams; past it DeepSeek serves them until Monday. "none" for no cap. */
   "modelPersonWeeklyUsd.glm-5.3-flash": { kind: "usd", env: "GLM_5_3_FLASH_PERSON_WEEKLY_USD" },
+  /** One person's weekly Kimi K3.1 Pro spend at most, USD, on every plan, across its upstreams; "none" for no cap. */
+  "modelPersonWeeklyUsd.kimi-k3.1-pro": { kind: "usd", env: "KIMI_PERSON_WEEKLY_USD" },
   /** Open Relay "on" or "paused" (the default: it isn't GLM 5.3 Flash's backup until the owner turns it on). */
   "providerStatus.openrelay": { kind: "providerStatus", env: "OPENRELAY_STATUS" },
   /** Prepaid Open Relay credit, USD (the key's own spend cap is the hard stop). At 80% one alert; at 100% DeepSeek serves instead. */
   "providerCredit.openrelay": { kind: "amount", env: "OPENRELAY_CREDIT_USD" },
   /** The most Open Relay credit everyone but admins may use a week, USD; past it DeepSeek serves until Monday. "none" for no weekly budget. */
   "providerWeeklyCredit.openrelay": { kind: "usd", env: "OPENRELAY_WEEKLY_CREDIT_USD" },
-  /** One person's weekly Open Relay spend at most, USD, on every plan, on its models without a cap of their own (GLM 5.3 Flash has modelPersonWeeklyUsd.glm-5.3-flash). "none" for no cap. */
+  /** One person's weekly Open Relay spend at most, USD, on every plan, on its models without a cap of their own (GLM 5.3 Flash has modelPersonWeeklyUsd.glm-5.3-flash, Kimi K3.1 Pro modelPersonWeeklyUsd.kimi-k3.1-pro). "none" for no cap. */
   "providerPersonWeeklyUsd.openrelay": { kind: "usd", env: "OPENRELAY_PERSON_WEEKLY_USD" },
   /** Open Relay opt-in (default false: GLM 5.3 Flash is listed for everyone). */
   "providerOptIn.openrelay": { kind: "flag", env: "OPENRELAY_OPT_IN" },
