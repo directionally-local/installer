@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.92.0](https://github.com/directionally-local/installer/compare/v0.91.0...v0.92.0) (2026-12-19)
+
+
+### Features
+
+* **free:** account email hashes admin query for outbound exclusion list (ENG-769) ([#933](https://github.com/directionally-local/installer/issues/933)) ([c2b14e7](https://github.com/directionally-local/installer/commit/c2b14e7fd955403e2251940614b4a246f4125cb9))
+* **free:** multiple paid subscriptions on one account — summed allowances, second-plan checkout and claim (ENG-753) ([#925](https://github.com/directionally-local/installer/issues/925)) ([227edef](https://github.com/directionally-local/installer/commit/227edef00944227008a9ef385bde6c1d582345b6))
+* **free:** name omp and MiniMax Code; show the X-Title behind library User-Agents (ENG-477) ([#924](https://github.com/directionally-local/installer/issues/924)) ([df21b2a](https://github.com/directionally-local/installer/commit/df21b2a7675f5bf2e85816de2c14bf8d32eaa1c7))
+* **free:** name plain Pi and DeepSeek Harness in tool tracking (ENG-477) ([#930](https://github.com/directionally-local/installer/issues/930)) ([cb29df8](https://github.com/directionally-local/installer/commit/cb29df8c178baf6c4196f2ed56a9615d507d7758))
+* **free:** per-arm experiment outcomes for A1 and R1 (ENG-771) ([#928](https://github.com/directionally-local/installer/issues/928)) ([c28b5b3](https://github.com/directionally-local/installer/commit/c28b5b3618d47769d7515414299621124935beb6))
+* **free:** performance-based provider routing behind a flag (ENG-781) ([#934](https://github.com/directionally-local/installer/issues/934)) ([7bf29d6](https://github.com/directionally-local/installer/commit/7bf29d632d0f7a8613ce3c3042860798b2358a3e))
+* **free:** record library/SDK clients under their own name in agent tracking (ENG-788) ([#937](https://github.com/directionally-local/installer/issues/937)) ([d86dcb7](https://github.com/directionally-local/installer/commit/d86dcb75e6f617c74866f65b74a8747b4b7aa477))
+* **free:** sign-up route × first-touch source per week in metrics (ENG-721) ([#927](https://github.com/directionally-local/installer/issues/927)) ([b97e8b7](https://github.com/directionally-local/installer/commit/b97e8b737d426d045394294a9d846823fa6a8c07))
+* **free:** speed-exposure admin query for per-account DeepSeek provider mix and latency (ENG-774) ([#926](https://github.com/directionally-local/installer/issues/926)) ([961369e](https://github.com/directionally-local/installer/commit/961369e26b9bbdf305dac8bfcb76c674c747cfc9))
+* **tools:** DeepSeek V4.1 Flash provider speed benchmark harness (ENG-782) ([#935](https://github.com/directionally-local/installer/issues/935)) ([00bf038](https://github.com/directionally-local/installer/commit/00bf038f2ded0e4a42e748fbf125dacfa6e0d848))
+
+
+### Bug Fixes
+
+* **deps:** install Autopilot 3.40.1 ([#929](https://github.com/directionally-local/installer/issues/929)) ([d12eede](https://github.com/directionally-local/installer/commit/d12eedebbc2bb010527dcd06487ba458277599c3))
+* **free:** exclude internal accounts from experiment outcome cohorts (ENG-771) ([#932](https://github.com/directionally-local/installer/issues/932)) ([5ac2675](https://github.com/directionally-local/installer/commit/5ac26753a19baa3bfdc7ded75a32b9d862ceeba6))
+* **free:** Open Relay DeepSeek credit prices to the live Sync rate (ENG-770) ([#922](https://github.com/directionally-local/installer/issues/922)) ([be480ea](https://github.com/directionally-local/installer/commit/be480ea6a2f500b4edc9a284340e842a2be5397f))
+* **free:** read Fireworks real balance for low-balance alert (ENG-767) ([#921](https://github.com/directionally-local/installer/issues/921)) ([5d52d21](https://github.com/directionally-local/installer/commit/5d52d212127dd95eb0c6cda4cf095c63c8010778))
+* **free:** split account-email-hashes queries for DO SQLite compound-SELECT limit (ENG-769) ([#936](https://github.com/directionally-local/installer/issues/936)) ([1af97be](https://github.com/directionally-local/installer/commit/1af97bef52eb68e1f83bf28e5342ca91b5327fec))
+* **free:** status uptime probes for reasoning models; probe Ultra Fast on Fireworks (ENG-766) ([#931](https://github.com/directionally-local/installer/issues/931)) ([d2bcf61](https://github.com/directionally-local/installer/commit/d2bcf6162242b27237c5eecebed8f8a55ee35a56))
+
 ## [0.91.0](https://github.com/directionally-local/installer/compare/v0.90.0...v0.91.0) (2026-12-18)
 
 
