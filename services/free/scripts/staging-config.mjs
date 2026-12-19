@@ -27,6 +27,9 @@ export const STAGING_ROUTES = [
   { pattern: "api-staging.dl.new/v1/*", zone_name: "dl.new" },
   { pattern: "api-staging.dl.new/anthropic/*", zone_name: "dl.new" },
   { pattern: "api-staging.dl.new/health", zone_name: "dl.new" },
+  // The seed timer and smoke bootstrap use the Worker's authenticated admin/web APIs.
+  { pattern: "api-staging.dl.new/admin/*", zone_name: "dl.new" },
+  { pattern: "api-staging.dl.new/web/*", zone_name: "dl.new" },
 ];
 
 const HERE = dirname(fileURLToPath(import.meta.url));

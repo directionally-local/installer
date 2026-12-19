@@ -130,6 +130,14 @@ describe("staging config derived from prod", () => {
     assert.deepEqual(stagingConfigErrors(staging), []);
   });
 
+  it("routes the seed and smoke bootstrap APIs to the staging Worker", () => {
+    const staging = stagingConfig(prod);
+    for (const path of ["admin/*", "web/*"]) {
+      assert.ok(staging.routes.some((route: { pattern: string; zone_name?: string }) =>
+        route.pattern === `api-staging.dl.new/${path}` && route.zone_name === "dl.new"), path);
+    }
+  });
+
   it("stagingConfigErrors catches a leaked prod route, wrong name or wrong site URL", () => {
     const good = stagingConfig(prod);
     assert.match(stagingConfigErrors({ ...good, routes: [{ pattern: "api.dl.new/v1/*", zone_name: "dl.new" }] }).join("; "), /routes are/);
