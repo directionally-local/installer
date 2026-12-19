@@ -22,7 +22,7 @@
 import type { Prices } from "./config.js";
 
 /** Who serves a model (see providers.ts). OpenRouter stays for the old setting; the free tier doesn't use it. */
-export type Provider = "openai" | "luminal" | "openrelay" | "deepinfra" | "fireworks" | "openrouter" | "autoloops";
+export type Provider = "openai" | "luminal" | "openrelay" | "deepinfra" | "relace" | "fireworks" | "openrouter" | "autoloops";
 
 /**
  * A model's line, as /v1/providers shows it: what the model is, whoever serves it. Not a
@@ -213,6 +213,9 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // https://api.deepinfra.com/v1/openai/models on 2026-12-16 (ENG-686, 1214). Its list prices,
       // USD per million tokens: a 51% promo may apply, but the list price is the safe upper bound.
       { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.2, cached: 0.006, output: 0.6 } },
+      // ENG-819: Relace after Open Relay and DeepInfra, before Luminal; OpenAI-compatible; prices
+      // verified 19 Dec from provider /v1/models.
+      { provider: "relace", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.075, cached: 0.0015, output: 0.30 } },
       // ENG-785: Autoloops no longer serves DeepSeek (its firstChoice entry was removed).
     ],
   },
