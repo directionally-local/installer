@@ -263,38 +263,30 @@ describe("plan webhooks", () => {
 describe("orphaned subscriptions", () => {
   const orphanAlerts = (service: Service) => service.calls.emails.filter((message) => message.raw.includes("Subject: dl.new: orphaned plan subscription cancelled"));
 
-  it("cancels and refunds a second payment claimed onto an account that has a plan", async () => {
+  it("claims a second plan onto an account that already has one as its own subscription (ENG-753)", async () => {
     const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com", GROWTH_WEBHOOK_URL: GROWTH });
-    const { token, account } = await paidAccount(service, stripe, "plus");
+    const { session, token, account } = await paidAccount(service, stripe, "plus");
     const extra = await buy(service, stripe, "starter", "pat@example.com");
     const twice = await service.request("POST", "/web/checkout/claim", { token, body: { sessionId: extra.id }, headers: DL });
-    assert.equal(twice.status, 409);
-    const error = ((await twice.json()) as any).error;
-    assert.equal(error.code, "already_subscribed");
-    assert.match(error.message, /we cancelled the second subscription and refunded its payment/);
-    const duplicate = stripe.subscriptions.get(extra.subscription!)!;
-    assert.equal(duplicate.status, "canceled");
-    assert.equal(stripe.refunds.length, 1);
-    assert.equal(stripe.refunds[0]!.get("payment_intent"), `pi_for_${duplicate.latest_invoice}`);
-    assert.equal(stripe.refunds[0]!.get("reason"), "duplicate");
-    assert.equal(orphanAlerts(service).length, 1);
-    assert.match(orphanAlerts(service)[0]!.raw, /\(duplicate\)/);
-    // Money left: #growth hears it, with the amount, why, and Valerie tagged (ENG-560).
-    const refundLines = growthPosts(service).filter((text) => text.startsWith("Refund"));
-    assert.equal(refundLines.length, 1, growthPosts(service).join("\n---\n"));
-    assert.equal(refundLines[0], "Refund — $7 (duplicate)\nMoney out, not revenue.\ncc <@U0CN6QB1P8Q>");
-    // Never the customer's email, name, account or Stripe ids.
-    assert.ok(!refundLines[0]!.includes("pat@example.com"), refundLines[0]);
-    assert.ok(!refundLines[0]!.includes("cus_"), refundLines[0]);
-    assert.ok(!refundLines[0]!.includes("sub_"), refundLines[0]);
-    // The account keeps its plan.
+    assert.equal(twice.status, 200, await twice.clone().text());
+    const body = (await twice.json()) as any;
+    assert.equal(body.claimed.plan, "starter");
+    // Neither subscription is cancelled or refunded; both rows are active until their own period_end.
+    assert.equal(stripe.subscriptions.get(session.subscription!)!.status, "active");
+    assert.equal(stripe.subscriptions.get(extra.subscription!)!.status, "active");
+    assert.equal(stripe.refunds.length, 0);
+    assert.equal(service.calls.stripe.filter((call) => call.method === "DELETE").length, 0);
+    assert.equal(orphanAlerts(service).length, 0);
+    assert.deepEqual(growthPosts(service).filter((text) => text.startsWith("Refund")), []);
+    const subs = await accountObject(service, account).listSubscriptions();
+    assert.equal(subs.length, 2);
+    assert.deepEqual(subs.filter((sub: any) => sub.state === "active").map((sub: any) => sub.tier).sort(), ["plus", "starter"]);
+    assert.ok(subs.every((sub: any) => sub.periodEnd !== null), "both periods present");
     assert.equal(await accountObject(service, account).paidPlan(service.clock.now), "plus");
-    // Trying again doesn't refund, cancel or alert twice.
-    const again = await service.request("POST", "/web/checkout/claim", { token, body: { sessionId: extra.id }, headers: DL });
-    assert.equal(await errorCode(again), "already_subscribed");
-    assert.equal(service.calls.stripe.filter((call) => call.method === "DELETE").length, 1);
-    assert.equal(orphanAlerts(service).length, 1);
-    assert.equal(growthPosts(service).filter((text) => text.startsWith("Refund")).length, 1);
+    // The account view lists both plans; `plan` stays the primary (oldest active).
+    const view = (await (await service.request("GET", "/web/account", { token })).json()) as any;
+    assert.deepEqual(view.plans.map((plan: any) => plan.id).sort(), ["plus", "starter"]);
+    assert.equal(view.plan.id, "plus");
   });
 
   it("cancels the subscription of a payment nobody claimed in 7 days, without refunding it", async () => {

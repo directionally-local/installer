@@ -46,7 +46,7 @@ import {
   type TrialKind,
   type TrialMeter,
 } from "./trials.js";
-import { BUDGET_UNITS, budgetRate, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, PLAN_CACHED_SHARE, usdPerMillionReal, withSeats, type PaidPlan, type PlanExtra, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
+import { BUDGET_UNITS, budgetRate, highestPlanOf, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, PLAN_CACHED_SHARE, usdPerMillionReal, withSeats, type PaidPlan, type PlanExtra, type PlanGrant, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
 import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 import { planUsageView } from "./plan-usage.js";
@@ -309,11 +309,16 @@ export interface PlanState {
   tier: PlanTier;
   /**
    * ENG-751: a plan kept from a mid-period Standard↔Fast switch, usable until `until` (Unix ms):
-   * the account has both plans' capacity while it holds (billing.kept_tier / kept_until).
+   * the account has both plans' capacity while it holds (per-subscription kept_tier / kept_until).
    */
   kept?: { tier: PaidPlan; until: number };
-  /** ENG-745: the subscription's seat quantity (1 for a single membership); allowances scale with it. */
+  /** ENG-745: the highest active subscription's seat quantity (1 for a single membership). */
   seats: number;
+  /**
+   * ENG-753: every plan grant the account holds now: one per active/past_due subscription (each
+   * with its own seats) plus any kept plan still inside its until. Entitlements sum these.
+   */
+  plans: PlanGrant[];
   /** When the account was first seen paying (Unix ms); null when not paying. */
   paidSince: number | null;
   /** Whether a model at its limit falls back to DeepSeek (the default) rather than refusing. */
@@ -470,6 +475,46 @@ export interface BillingState {
   keptUntil: number | null;
 }
 
+/** One row of the subscriptions table (ENG-753). */
+interface SubscriptionRow {
+  rid: number;
+  subscription_id: string;
+  tier: string | null;
+  state: string;
+  period_end: number | null;
+  cancel_at_period_end: number;
+  seats: number | null;
+  payment_failed: number;
+  trialing: number | null;
+  trial_end: number | null;
+  kept_tier: string | null;
+  kept_until: number | null;
+  kept_seats: number | null;
+  customer_id: string | null;
+  created_at: number;
+  state_at: number;
+}
+
+/** ENG-753: one subscription row as the account pages and admin views read it. */
+export interface SubscriptionState {
+  subscriptionId: string;
+  tier: PlanId | null;
+  state: "active" | "past_due" | "canceled";
+  periodEnd: number | null;
+  cancelAtPeriodEnd: boolean;
+  seats: number;
+  paymentFailed: boolean;
+  trialing: boolean;
+  trialEnd: number | null;
+  keptTier: PlanId | null;
+  keptUntil: number | null;
+  keptSeats: number | null;
+  /** The Stripe customer this subscription belongs to (null when unknown, e.g. an old row). */
+  customerId: string | null;
+  createdAt: number;
+  stateAt: number;
+}
+
 /** The account's own settings on dl.new (docs/web-api-paid.md). */
 export interface AccountSettings {
   /** At a model's weekly limit, move to DeepSeek while it has allowance (default on); off: a limit error. */
@@ -591,6 +636,25 @@ const SCHEMA = [
      try_key_id TEXT PRIMARY KEY,
      at         INTEGER NOT NULL
    ) WITHOUT ROWID`,
+  // ENG-753: every paid Stripe subscription on the account. billing stays the derived mirror of
+  // the primary (oldest active/past_due) row so every single-row reader keeps working.
+  `CREATE TABLE IF NOT EXISTS subscriptions (
+     subscription_id      TEXT PRIMARY KEY,
+     tier                 TEXT,
+     state                TEXT NOT NULL DEFAULT 'none',
+     period_end           INTEGER,
+     cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
+     seats                INTEGER NOT NULL DEFAULT 1,
+     payment_failed       INTEGER NOT NULL DEFAULT 0,
+     trialing             INTEGER NOT NULL DEFAULT 0,
+     trial_end            INTEGER,
+     kept_tier            TEXT,
+     kept_until           INTEGER,
+     kept_seats           INTEGER,
+     customer_id          TEXT,
+     created_at           INTEGER NOT NULL DEFAULT 0,
+     state_at             INTEGER NOT NULL DEFAULT 0
+   )`,
 ];
 
 export class AccountObject extends DurableObject<AccountEnv> {
@@ -602,6 +666,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       for (const statement of DEEPSEEK_TEST_SCHEMA) this.ctx.storage.sql.exec(statement);
       // The week's pro-rata upgrade extra (ENG-416): one row per week, reset with the plan budget.
       for (const statement of PLAN_EXTRA_SCHEMA) this.ctx.storage.sql.exec(statement);
+      const extraColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('plan_extra')").toArray().map((column) => column.name);
+      if (!extraColumns.includes("subscription_id")) this.ctx.storage.sql.exec("ALTER TABLE plan_extra ADD COLUMN subscription_id TEXT");
       migrateMeters(this.ctx.storage.sql);
       // Weeks recorded before budget_usage shipped read as planBudgetUsed computed them (ENG-428).
       backfillBudgetUsage(this.ctx.storage.sql);
@@ -663,6 +729,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
       for (const [column, definition] of [["tier", "TEXT"], ["payment_failed", "INTEGER NOT NULL DEFAULT 0"], ["first_invoice_id", "TEXT"], ["first_paid_at", "INTEGER"], ["refunded_at", "INTEGER"], ["trialing", "INTEGER NOT NULL DEFAULT 0"], ["trial_end", "INTEGER"], ["seats", "INTEGER NOT NULL DEFAULT 1"], ["kept_tier", "TEXT"], ["kept_until", "INTEGER"]] as const) {
         if (!billingColumns.includes(column)) this.ctx.storage.sql.exec(`ALTER TABLE billing ADD COLUMN ${column} ${definition}`);
       }
+      const subscriptionColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('subscriptions')").toArray().map((column) => column.name);
+      if (!subscriptionColumns.includes("customer_id")) this.ctx.storage.sql.exec("ALTER TABLE subscriptions ADD COLUMN customer_id TEXT");
+      // ENG-753: move a single-row billing state into subscriptions (idempotent: only while the
+      // table has no rows), including ENG-751's kept plan on that subscription.
+      this.#migrateSubscriptions();
       // dl.new's API keys (dl_sk_) live with the others; every key before them was a dlk_ key.
       if (!keyColumns.includes("format")) this.ctx.storage.sql.exec("ALTER TABLE server_keys ADD COLUMN format TEXT NOT NULL DEFAULT 'dlk'");
       if (!keyColumns.includes("hint")) this.ctx.storage.sql.exec("ALTER TABLE server_keys ADD COLUMN hint TEXT");
@@ -988,10 +1059,17 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const paying = this.#row() !== undefined && this.#plan(now) === "pro";
     // A team seat (ENG-189) is set by hand, not by billing: while it holds, its tier is the plan.
     const team = this.#teamSeat(now);
-    const tier = team !== undefined ? team.tier : tierOf(paying, (await this.paidPlan(now)) ?? readMeta(sql, META.tier));
-    // ENG-745: a paid subscription's seat quantity scales its allowances, budget and caps. A team
-    // seat is per seat by its tier alone, and a non-paying account has no seats.
-    const seats = team === undefined && paying && tier !== "none" ? this.#billing().seats : 1;
+    // ENG-753: one grant per active/past_due subscription (each with its own seats) plus every
+    // kept plan still inside its until. Expired/superseded kept plans are cleared on their row.
+    const built = this.#planGrants(now, paying, team);
+    if (built.cleared) this.#recomputeBillingMirror();
+    const activeGrants = built.grants.filter((grant) => grant.kept !== true);
+    const highest = highestPlanOf(activeGrants);
+    const tier = team !== undefined ? team.tier : highest !== undefined ? highest : tierOf(paying, (await this.paidPlan(now)) ?? readMeta(sql, META.tier));
+    // ENG-745: seats come from the highest active plan's grant; a team seat is per seat by its
+    // tier alone, and a non-paying account has no seats.
+    const topGrant = highest !== undefined ? activeGrants.find((grant) => grant.tier === highest) : undefined;
+    const seats = team !== undefined ? 1 : topGrant !== undefined ? topGrant.seats : paying && tier !== "none" ? this.#billing().seats : 1;
     let paidSince: number | null = null;
     if (paying) {
       const stored = Number(readMeta(sql, META.paidSince));
@@ -1003,26 +1081,162 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const counted: Record<string, number> = {};
     for (const model of models) counted[model] = countedThisWeek(sql, model, now);
-    const extra = config !== undefined && tier !== "none" ? planExtraFor(readPlanExtra(sql, now), tier, withSeats(config, seats)) : undefined;
+    // ENG-753: the week's pro-rata extra belongs to the subscription that upgraded: computed for
+    // that grant's tier and seats, so it survives when another plan is higher and applies to its
+    // grant only (no subscription id on an old row: the target tier at the top seats).
+    let extra: PlanExtra | undefined;
+    if (config !== undefined && tier !== "none") {
+      const extraRow = readPlanExtra(sql, now);
+      if (extraRow !== undefined) {
+        const upgraded = extraRow.subscription_id !== null ? built.grants.find((grant) => grant.subscriptionId === extraRow.subscription_id && grant.kept !== true) : undefined;
+        const extraTier = upgraded !== undefined ? upgraded.tier : isPaidPlan(extraRow.target_tier) ? extraRow.target_tier : undefined;
+        if (extraTier !== undefined && extraTier !== "none") extra = planExtraFor(extraRow, extraTier, withSeats(config, upgraded !== undefined ? upgraded.seats : seats));
+      }
+    }
     // ENG-751: a plan kept from a mid-period Standard↔Fast switch (none while not paying, or past
     // its end); a team seat holds its own single tier, so no kept plan then.
-    const kept = team === undefined ? this.#keptPlan(now, paying) : undefined;
-    return { tier, seats, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() || this.#packOnEndedPlan(now), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, cacheShare: weekCacheShare(sql, now), costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}), ...(kept ? { kept } : {}) };
+    const kept = team === undefined ? built.kept : undefined;
+    return { tier, seats, plans: built.grants, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() || this.#packOnEndedPlan(now), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, cacheShare: weekCacheShare(sql, now), costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}), ...(kept ? { kept } : {}) };
+  }
+
+  /** ENG-753: every subscription row, oldest first (rowid breaks a same-second tie). */
+  #subscriptionRows(): SubscriptionRow[] {
+    return this.ctx.storage.sql.exec<SubscriptionRow>("SELECT rowid AS rid, * FROM subscriptions ORDER BY created_at ASC, rid ASC").toArray();
+  }
+
+  /** Whether one subscription row is paying now (same rules as the old single-row #plan). */
+  #rowOn(row: SubscriptionRow, now: number, firstPaidAt: number | null, trialKind: string | undefined): boolean {
+    // Past due keeps a plan on while Stripe retries, but only once something was paid: a card
+    // trial whose first real charge failed never gets the plan (trials.ts).
+    const pastDueOn = row.tier !== null && row.state === "past_due" && (firstPaidAt !== null || trialKind !== "card");
+    const on = row.state === "active" || pastDueOn;
+    const grace = row.state === "active" && row.cancel_at_period_end === 1 ? 0 : PRO_GRACE_MS;
+    return on && (row.period_end === null || now < row.period_end + grace);
   }
 
   /**
-   * ENG-751: the plan kept from a mid-period Standard↔Fast switch, while the subscription is on
-   * and before `kept_until` (Unix ms): `{tier, until}`. An expired row, one on a plan that isn't
-   * active, or one equal to the current tier (superseded) is cleared and reads as none.
+   * ENG-753: the plan grants from the subscription rows. Every active/past_due subscription makes
+   * one grant (scaled by its own seats); a kept plan inside its kept_until adds a second. Expired,
+   * superseded or inactive-row kept plans are cleared (cleared tells planState to refresh billing).
    */
-  #keptPlan(now: number, paying: boolean): { tier: PaidPlan; until: number } | undefined {
-    const billing = this.#billing();
-    if (billing.keptTier === null || billing.keptUntil === null) return undefined;
-    if (!paying || now >= billing.keptUntil || billing.keptTier === billing.tier) {
-      this.ctx.storage.sql.exec("UPDATE billing SET kept_tier = NULL, kept_until = NULL WHERE k = 1");
-      return undefined;
+  #planGrants(now: number, paying: boolean, team: { id: string; tier: TeamTier; until: number | null } | undefined): { grants: PlanGrant[]; kept?: { tier: PaidPlan; until: number }; cleared: boolean } {
+    const sql = this.ctx.storage.sql;
+    if (team !== undefined) return { grants: [{ tier: team.tier, seats: 1 }], cleared: false };
+    const rows = this.#subscriptionRows();
+    if (rows.length === 0) return { grants: [], cleared: false };
+    const firstPaidAt = this.#billing().firstPaidAt;
+    const trialKind = readAccountTrial(sql, now)?.kind;
+    const stored = readMeta(sql, META.tier);
+    const fallbackTier: PaidPlan = isPaidPlan(stored) ? stored : "starter";
+    const grants: PlanGrant[] = [];
+    let kept: { tier: PaidPlan; until: number } | undefined;
+    let cleared = false;
+    const clearKept = (subscriptionId: string) => {
+      sql.exec("UPDATE subscriptions SET kept_tier = NULL, kept_until = NULL, kept_seats = NULL WHERE subscription_id = ?", subscriptionId);
+      cleared = true;
+    };
+    for (const row of rows) {
+      const on = paying && this.#rowOn(row, now, firstPaidAt, trialKind);
+      if (!on) {
+        if (row.kept_tier !== null || row.kept_until !== null || row.kept_seats !== null) clearKept(row.subscription_id);
+        continue;
+      }
+      const tier: PaidPlan = isPaidPlan(row.tier) ? row.tier : fallbackTier;
+      const seats = normalizeSeats(row.seats);
+      grants.push({ tier, seats, subscriptionId: row.subscription_id });
+      if (isPaidPlan(row.kept_tier) && typeof row.kept_until === "number" && Number.isSafeInteger(row.kept_until)) {
+        if (now >= row.kept_until || row.kept_tier === tier) {
+          clearKept(row.subscription_id);
+        } else {
+          const keptSeats = typeof row.kept_seats === "number" && Number.isFinite(row.kept_seats) && row.kept_seats >= 1 ? Math.trunc(row.kept_seats) : seats;
+          grants.push({ tier: row.kept_tier, seats: keptSeats, subscriptionId: row.subscription_id, kept: true, until: row.kept_until });
+          if (kept === undefined) kept = { tier: row.kept_tier, until: row.kept_until };
+        }
+      }
     }
-    return { tier: billing.keptTier, until: billing.keptUntil };
+    return { grants, ...(kept ? { kept } : {}), cleared };
+  }
+
+  /** ENG-753: moves a single-row billing state into subscriptions once (only while the table is empty). */
+  #migrateSubscriptions(): void {
+    const sql = this.ctx.storage.sql;
+    const count = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM subscriptions").toArray()[0]?.n ?? 0;
+    if (count > 0) return;
+    const row = sql.exec<{
+      subscription_id: string | null;
+      pro_state: string;
+      period_end: number | null;
+      cancel_at_period_end: number;
+      state_at: number;
+      tier: string | null;
+      payment_failed: number | null;
+      trialing: number | null;
+      trial_end: number | null;
+      seats: number | null;
+      kept_tier: string | null;
+      kept_until: number | null;
+      customer_id: string | null;
+    }>("SELECT * FROM billing WHERE k = 1").toArray()[0];
+    if (!row?.subscription_id) return;
+    const seats = normalizeSeats(row.seats ?? 1);
+    sql.exec(
+      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, customer_id, created_at, state_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      row.subscription_id,
+      row.tier,
+      row.pro_state,
+      row.period_end,
+      row.cancel_at_period_end ? 1 : 0,
+      seats,
+      row.payment_failed ? 1 : 0,
+      row.trialing ? 1 : 0,
+      row.trial_end,
+      isPaidPlan(row.kept_tier) ? row.kept_tier : null,
+      typeof row.kept_until === "number" && Number.isSafeInteger(row.kept_until) ? row.kept_until : null,
+      seats,
+      row.customer_id ?? null,
+      row.state_at ?? 0,
+    );
+  }
+
+  /**
+   * ENG-753: recomputes billing's subscription fields as a mirror of the primary subscription:
+   * the oldest active/past_due row (lowest created_at), else the most recently canceled row (the
+   * ended-plan state as before). Account-level fields (customer, first invoice, refunded_at) stay.
+   */
+  #recomputeBillingMirror(): void {
+    const sql = this.ctx.storage.sql;
+    const rows = this.#subscriptionRows();
+    const active = rows.filter((row) => row.state === "active" || row.state === "past_due");
+    const primary = active[0] ?? [...rows].sort((a, b) => b.state_at - a.state_at || b.rid - a.rid)[0];
+    if (primary === undefined) {
+      sql.exec(
+        `INSERT INTO billing (k, subscription_id, pro_state, period_end, cancel_at_period_end, tier, seats, kept_tier, kept_until, trialing, trial_end, payment_failed, state_at)
+         VALUES (1, NULL, 'none', NULL, 0, NULL, 1, NULL, NULL, 0, NULL, 0, 0)
+         ON CONFLICT(k) DO UPDATE SET subscription_id = NULL, pro_state = 'none', period_end = NULL, cancel_at_period_end = 0, tier = NULL, seats = 1, kept_tier = NULL, kept_until = NULL, trialing = 0, trial_end = NULL, payment_failed = 0, state_at = 0`,
+      );
+      return;
+    }
+    sql.exec(
+      `INSERT INTO billing (k, subscription_id, pro_state, period_end, cancel_at_period_end, tier, seats, kept_tier, kept_until, trialing, trial_end, payment_failed, state_at)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(k) DO UPDATE SET subscription_id = excluded.subscription_id, pro_state = excluded.pro_state, period_end = excluded.period_end,
+         cancel_at_period_end = excluded.cancel_at_period_end, tier = excluded.tier, seats = excluded.seats, kept_tier = excluded.kept_tier,
+         kept_until = excluded.kept_until, trialing = excluded.trialing, trial_end = excluded.trial_end, payment_failed = excluded.payment_failed,
+         state_at = excluded.state_at`,
+      primary.subscription_id,
+      primary.state,
+      primary.period_end,
+      primary.cancel_at_period_end ? 1 : 0,
+      primary.tier,
+      normalizeSeats(primary.seats),
+      isPaidPlan(primary.kept_tier) ? primary.kept_tier : null,
+      typeof primary.kept_until === "number" && Number.isSafeInteger(primary.kept_until) ? primary.kept_until : null,
+      primary.trialing ? 1 : 0,
+      primary.trial_end,
+      primary.payment_failed ? 1 : 0,
+      primary.state_at,
+    );
   }
 
   /** Whether this account number has ever signed in (an empty object is not an account). */
@@ -1697,6 +1911,14 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * dl.new plan (a tier) also stays on while past due: Stripe's retries decide when it ends.
    */
   #plan(now: number): Plan {
+    // ENG-753: any active/past_due subscription row that is still inside its own period keeps the
+    // account paying; the billing row mirrors the primary one, so the single-row rule stays below.
+    const rows = this.#subscriptionRows();
+    if (rows.length > 0) {
+      const firstPaidAt = this.#billing().firstPaidAt;
+      const trialKind = readAccountTrial(this.ctx.storage.sql, now)?.kind;
+      return rows.some((row) => this.#rowOn(row, now, firstPaidAt, trialKind)) ? "pro" : "free";
+    }
     const billing = this.#billing();
     // Past due keeps a plan on while Stripe retries, but only once something was paid: a card
     // trial whose first real charge failed never gets the plan (trials.ts).
@@ -1710,8 +1932,20 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     return on && (billing.periodEnd === null || now < billing.periodEnd + grace) ? "pro" : "free";
   }
 
-  /** dl.new's plan now: the tier while the subscription is on (see #plan), else null. */
+  /** dl.new's plan now: the highest active subscription's tier while it is on (see #plan), else null. */
   async paidPlan(now: number): Promise<PlanId | null> {
+    const rows = this.#subscriptionRows();
+    if (rows.length > 0) {
+      const firstPaidAt = this.#billing().firstPaidAt;
+      const trialKind = readAccountTrial(this.ctx.storage.sql, now)?.kind;
+      const grants: PlanGrant[] = [];
+      for (const row of rows) {
+        if (!this.#rowOn(row, now, firstPaidAt, trialKind)) continue;
+        if (isPlanId(row.tier)) grants.push({ tier: row.tier, seats: normalizeSeats(row.seats) });
+      }
+      const highest = highestPlanOf(grants);
+      return highest !== undefined && isPlanId(highest) ? highest : null;
+    }
     const billing = this.#billing();
     return billing.tier !== null && this.#plan(now) === "pro" ? billing.tier : null;
   }
@@ -1721,19 +1955,52 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * upgrade is recorded here too, so the week's pro-rata extra (ENG-416) is in place before the
    * webhook arrives; the webhook's own record is idempotent.
    */
-  async setTier(tier: PlanId, now: number): Promise<void> {
+  async setTier(tier: PlanId, now: number, subscriptionId?: string): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const rows = this.#subscriptionRows();
+    if (rows.length > 0) {
+      const active = rows.filter((row) => row.state === "active" || row.state === "past_due");
+      const target =
+        (subscriptionId !== undefined ? rows.find((row) => row.subscription_id === subscriptionId) : undefined) ??
+        active[0] ??
+        [...rows].sort((a, b) => b.state_at - a.state_at || b.rid - a.rid)[0];
+      if (target !== undefined) {
+        const wasPaying = target.state === "active" || target.state === "past_due";
+        const from = tierOf(wasPaying, target.tier ?? readMeta(sql, META.tier));
+        sql.exec("UPDATE subscriptions SET tier = ? WHERE subscription_id = ?", tier, target.subscription_id);
+        if (wasPaying && from !== tier) {
+          recordPlanUpgrade(sql, { from, to: tier, now, periodEnd: target.period_end, subscriptionId: target.subscription_id });
+        }
+        this.#recomputeBillingMirror();
+        return;
+      }
+    }
     const current = this.#billing();
     const wasPaying = current.proState === "active" || current.proState === "past_due";
-    const from = tierOf(wasPaying, current.tier ?? readMeta(this.ctx.storage.sql, META.tier));
-    this.ctx.storage.sql.exec("INSERT INTO billing (k, tier) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET tier = excluded.tier", tier);
+    const from = tierOf(wasPaying, current.tier ?? readMeta(sql, META.tier));
+    sql.exec("INSERT INTO billing (k, tier) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET tier = excluded.tier", tier);
     if (wasPaying && from !== tier) {
-      recordPlanUpgrade(this.ctx.storage.sql, { from, to: tier, now, periodEnd: current.periodEnd });
+      recordPlanUpgrade(sql, { from, to: tier, now, periodEnd: current.periodEnd });
     }
   }
 
-  /** ENG-745: records the subscription's seat quantity at once (the webhook confirms it). */
-  async setSeats(seats: number): Promise<void> {
-    this.ctx.storage.sql.exec("INSERT INTO billing (k, seats) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET seats = excluded.seats", normalizeSeats(seats));
+  /** ENG-745: records a subscription's seat quantity at once (the webhook confirms it). */
+  async setSeats(seats: number, subscriptionId?: string): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const rows = this.#subscriptionRows();
+    if (rows.length > 0) {
+      const active = rows.filter((row) => row.state === "active" || row.state === "past_due");
+      const target =
+        (subscriptionId !== undefined ? rows.find((row) => row.subscription_id === subscriptionId) : undefined) ??
+        active[0] ??
+        [...rows].sort((a, b) => b.state_at - a.state_at || b.rid - a.rid)[0];
+      if (target !== undefined) {
+        sql.exec("UPDATE subscriptions SET seats = ? WHERE subscription_id = ?", normalizeSeats(seats), target.subscription_id);
+        this.#recomputeBillingMirror();
+        return;
+      }
+    }
+    sql.exec("INSERT INTO billing (k, seats) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET seats = excluded.seats", normalizeSeats(seats));
   }
 
   /** The subscription's first paid invoice, once: it starts the refund window. */
@@ -1769,21 +2036,69 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     return state;
   }
 
-  async setCustomer(customerId: string): Promise<void> {
-    this.ctx.storage.sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = excluded.customer_id", customerId);
+  /** ENG-753: every subscription row on the account (active, past_due and canceled), oldest first. */
+  async listSubscriptions(): Promise<SubscriptionState[]> {
+    const rows = this.#subscriptionRows();
+    const stored = readMeta(this.ctx.storage.sql, META.tier);
+    const fallback: PlanId = isPlanId(stored) ? stored : "starter";
+    return rows.map((row) => {
+      const active = row.state === "active" || row.state === "past_due";
+      return {
+        subscriptionId: row.subscription_id,
+        tier: isPlanId(row.tier) ? row.tier : active ? fallback : null,
+        state: row.state === "active" || row.state === "past_due" ? row.state : "canceled",
+        periodEnd: row.period_end,
+        cancelAtPeriodEnd: row.cancel_at_period_end === 1,
+        seats: normalizeSeats(row.seats),
+        paymentFailed: row.payment_failed === 1,
+        trialing: row.trialing === 1,
+        trialEnd: row.trialing === 1 ? row.trial_end : null,
+        keptTier: isPaidPlan(row.kept_tier) ? row.kept_tier : null,
+        keptUntil: typeof row.kept_until === "number" && Number.isSafeInteger(row.kept_until) ? row.kept_until : null,
+        keptSeats: typeof row.kept_seats === "number" && Number.isFinite(row.kept_seats) && row.kept_seats >= 1 ? Math.trunc(row.kept_seats) : null,
+        customerId: row.customer_id ?? null,
+        createdAt: row.created_at,
+        stateAt: row.state_at,
+      };
+    });
   }
 
   /**
-   * Applies a subscription state from a webhook. Ignored when an event newer than this one was
-   * applied already, or when it is about another subscription than the current one and doesn't
-   * start it (a late cancel of an old subscription can't end a new one). A failed payment is
-   * `past_due`: back to free, never to no access.
+   * ENG-753: the account-level state for the Directory's mirror: active if any subscription is
+   * active (else past_due), and the latest period end among them; canceled when none is on.
+   */
+  async subscriptionSummary(): Promise<{ state: "active" | "past_due" | "canceled"; periodEnd: number | null }> {
+    const rows = this.#subscriptionRows();
+    const on = rows.filter((row) => row.state === "active" || row.state === "past_due");
+    if (on.length > 0) {
+      const periodEnds = on.map((row) => row.period_end).filter((value): value is number => typeof value === "number");
+      return {
+        state: on.some((row) => row.state === "active") ? "active" : "past_due",
+        periodEnd: periodEnds.length > 0 ? Math.max(...periodEnds) : null,
+      };
+    }
+    if (rows.length === 0) return { state: "canceled", periodEnd: null };
+    const latest = [...rows].sort((a, b) => b.state_at - a.state_at || b.rid - a.rid)[0]!;
+    return { state: "canceled", periodEnd: latest.period_end };
+  }
+
+  async setCustomer(customerId: string): Promise<void> {
+    // ENG-753: the account keeps its first Stripe customer; a second subscription on another
+    // customer (a signed-out Checkout) records its own on its row instead.
+    this.ctx.storage.sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = COALESCE(billing.customer_id, excluded.customer_id)", customerId);
+  }
+
+  /**
+   * Applies a subscription state from a webhook or claim, keyed on its own subscription row
+   * (ENG-753). Ignored when an event newer than this one was applied to that row already. A
+   * late event for an old subscription only touches its row and cannot clobber another active
+   * subscription; billing is recomputed as the primary row's mirror afterwards.
    */
   async applySubscription(input: {
     subscriptionId: string;
     state: "active" | "past_due" | "canceled";
     periodEnd: number | null | undefined;
-    /** Stripe's cancel_at_period_end; undefined keeps the stored one (false for another subscription). */
+    /** Stripe's cancel_at_period_end; undefined keeps the stored one (false for a new subscription). */
     cancelAtPeriodEnd?: boolean;
     customerId?: string;
     eventAt: number;
@@ -1796,78 +2111,121 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     /** ENG-745: the subscription's seat quantity; undefined keeps it on the same subscription, 1 on a new one. */
     seats?: number;
   }): Promise<boolean> {
-    const current = this.#billing();
-    if (input.eventAt < current.stateAt) return false;
-    if (current.subscriptionId && current.subscriptionId !== input.subscriptionId && input.state !== "active" && current.proState === "active") return false;
-    // The plan before this event, for the week's pro-rata upgrade extra (ENG-416): a subscription
-    // that wasn't paying before is a new plan, not an upgrade, and gets the whole allowance. The
-    // tier may live in meta (setPlanTier) before the first webhook writes billing's.
-    const wasPaying = current.proState === "active" || current.proState === "past_due";
-    const from = tierOf(wasPaying, current.tier ?? readMeta(this.ctx.storage.sql, META.tier));
-    this.ctx.storage.sql.exec(
-      `INSERT INTO billing (k, customer_id, subscription_id, pro_state, period_end, cancel_at_period_end, state_at) VALUES (1, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(k) DO UPDATE SET customer_id = COALESCE(excluded.customer_id, customer_id), subscription_id = excluded.subscription_id,
-         pro_state = excluded.pro_state, period_end = COALESCE(excluded.period_end, period_end),
-         cancel_at_period_end = excluded.cancel_at_period_end, state_at = excluded.state_at`,
-      input.customerId ?? current.customerId,
-      input.subscriptionId,
-      input.state,
-      input.periodEnd === undefined ? null : input.periodEnd,
-      (input.cancelAtPeriodEnd ?? (current.subscriptionId === input.subscriptionId && current.cancelAtPeriodEnd)) ? 1 : 0,
-      input.eventAt,
-    );
+    const sql = this.ctx.storage.sql;
+    const rows = this.#subscriptionRows();
+    const existing = rows.find((row) => row.subscription_id === input.subscriptionId);
+    if (existing !== undefined && input.eventAt < existing.state_at) return false;
+    // The plan before this event on THIS subscription, for the week's pro-rata upgrade extra
+    // (ENG-416) and the kept plan (ENG-751): a new subscription or one that wasn't paying before
+    // is a new plan, not an upgrade, and gets the whole allowance.
+    const wasPaying = existing !== undefined && (existing.state === "active" || existing.state === "past_due");
+    const from = existing !== undefined ? tierOf(wasPaying, existing.tier ?? readMeta(sql, META.tier)) : undefined;
+    const nextTier = input.tier ?? existing?.tier ?? null;
+    const nextSeats = input.seats !== undefined ? normalizeSeats(input.seats) : existing !== undefined ? normalizeSeats(existing.seats) : 1;
+    const nextPeriodEnd = input.periodEnd ?? existing?.period_end ?? null;
+    const nextCancel = input.cancelAtPeriodEnd ?? (existing !== undefined ? existing.cancel_at_period_end === 1 : false);
+    const nextPaymentFailed = input.paymentFailed !== undefined ? (input.paymentFailed ? 1 : 0) : existing?.payment_failed ?? 0;
+    const nextTrialing = input.trial !== undefined ? (input.trial.trialing ? 1 : 0) : existing?.trialing ?? 0;
+    const nextTrialEnd = input.trial !== undefined ? (input.trial.trialing ? input.trial.trialEnd : null) : existing?.trial_end ?? null;
+    const createdAt = existing?.created_at ?? input.eventAt * 1000;
+    const nextCustomer = existing?.customer_id ?? input.customerId ?? null;
+    let keptTier: PaidPlan | null = existing !== undefined && isPaidPlan(existing.kept_tier) ? existing.kept_tier : null;
+    let keptUntil: number | null = existing !== undefined && typeof existing.kept_until === "number" && Number.isSafeInteger(existing.kept_until) ? existing.kept_until : null;
+    let keptSeats: number | null = existing !== undefined && typeof existing.kept_seats === "number" && Number.isFinite(existing.kept_seats) && existing.kept_seats >= 1 ? Math.trunc(existing.kept_seats) : null;
     if (input.tier !== undefined) {
-      this.ctx.storage.sql.exec("UPDATE billing SET tier = ? WHERE k = 1", input.tier);
       // An upgrade within the billing period unlocks only its pro-rated share of the bigger
       // plan's extra allowance for the rest of the week (ENG-416). The event's own time orders
       // the week, so a delayed webhook still lands in the week it happened.
       if (input.state === "active" && wasPaying && from !== undefined && from !== input.tier) {
-        const periodEnd = input.periodEnd ?? current.periodEnd;
-        recordPlanUpgrade(this.ctx.storage.sql, { from, to: input.tier, now: input.eventAt * 1000, periodEnd });
+        const periodEnd = input.periodEnd ?? existing?.period_end;
+        recordPlanUpgrade(sql, { from, to: input.tier, now: input.eventAt * 1000, periodEnd, subscriptionId: input.subscriptionId });
         // ENG-751: a switch across the Standard/Fast line keeps the plan being left until the end
-        // of the period already paid (a portal switch can no longer drop the paid capacity).
-        if (isPaidPlan(from)) this.#applyKeptPlan({ from, to: input.tier, periodEnd, eventAt: input.eventAt });
+        // of the period already paid, on this subscription's own row.
+        if (isPaidPlan(from)) {
+          if (isFastPlan(from) !== isFastPlan(input.tier)) {
+            const until = input.periodEnd ?? existing?.period_end;
+            if (typeof until === "number" && Number.isFinite(until) && until > input.eventAt * 1000) {
+              keptTier = from;
+              keptUntil = Math.floor(until);
+              keptSeats = existing !== undefined ? normalizeSeats(existing.seats) : nextSeats;
+            }
+          } else if (keptTier !== null && isFastPlan(keptTier) === isFastPlan(input.tier)) {
+            // A same-line change leaves the other line's kept plan alone and clears one on its own
+            // line (the subscription is back on it).
+            keptTier = null;
+            keptUntil = null;
+            keptSeats = null;
+          }
+        }
       }
     }
-    // A subscription that ended keeps nothing; a new subscription replaces any kept plan from an
-    // earlier one.
-    if (input.state === "canceled" || (input.state === "active" && !wasPaying && current.subscriptionId !== null && current.subscriptionId !== input.subscriptionId)) {
-      this.ctx.storage.sql.exec("UPDATE billing SET kept_tier = NULL, kept_until = NULL WHERE k = 1");
+    // A subscription that ended keeps nothing.
+    if (input.state === "canceled") {
+      keptTier = null;
+      keptUntil = null;
+      keptSeats = null;
     }
-    // ENG-745: seats follow the subscription's quantity; a new subscription without one starts at 1.
-    const nextSeats = input.seats !== undefined ? normalizeSeats(input.seats) : current.subscriptionId === input.subscriptionId ? current.seats : 1;
-    this.ctx.storage.sql.exec("UPDATE billing SET seats = ? WHERE k = 1", nextSeats);
-    if (input.paymentFailed !== undefined) this.ctx.storage.sql.exec("UPDATE billing SET payment_failed = ? WHERE k = 1", input.paymentFailed ? 1 : 0);
-    if (input.trial !== undefined) this.ctx.storage.sql.exec("UPDATE billing SET trialing = ?, trial_end = ? WHERE k = 1", input.trial.trialing ? 1 : 0, input.trial.trialing ? input.trial.trialEnd : null);
+    sql.exec(
+      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, customer_id, created_at, state_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(subscription_id) DO UPDATE SET tier = excluded.tier, state = excluded.state, period_end = excluded.period_end,
+         cancel_at_period_end = excluded.cancel_at_period_end, seats = excluded.seats, payment_failed = excluded.payment_failed,
+         trialing = excluded.trialing, trial_end = excluded.trial_end, kept_tier = excluded.kept_tier,
+         kept_until = excluded.kept_until, kept_seats = excluded.kept_seats, customer_id = COALESCE(subscriptions.customer_id, excluded.customer_id), state_at = excluded.state_at`,
+      input.subscriptionId,
+      nextTier,
+      input.state,
+      nextPeriodEnd,
+      nextCancel ? 1 : 0,
+      nextSeats,
+      nextPaymentFailed,
+      nextTrialing,
+      nextTrialEnd,
+      keptTier,
+      keptUntil,
+      keptSeats,
+      nextCustomer,
+      createdAt,
+      input.eventAt,
+    );
+    if (input.customerId !== undefined) {
+      sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = COALESCE(billing.customer_id, excluded.customer_id)", input.customerId);
+    }
+    this.#recomputeBillingMirror();
     return true;
   }
 
   /**
-   * ENG-751: keeps the plan a mid-period Standard↔Fast switch leaves behind until the end of the
-   * period already paid (`periodEnd`, Unix ms), so both plans stay usable. A same-line change
-   * leaves the other line's kept plan alone and clears one on its own line (the account is back
-   * on it). Nothing is kept when the period end is unknown or already past.
-   */
-  #applyKeptPlan(input: { from: PaidPlan; to: PaidPlan; periodEnd: number | null | undefined; eventAt: number }): void {
-    if (isFastPlan(input.from) !== isFastPlan(input.to)) {
-      const until = input.periodEnd;
-      if (typeof until === "number" && Number.isFinite(until) && until > input.eventAt * 1000) {
-        this.ctx.storage.sql.exec("UPDATE billing SET kept_tier = ?, kept_until = ? WHERE k = 1", input.from, Math.floor(until));
-      }
-      return;
-    }
-    const billing = this.#billing();
-    if (billing.keptTier !== null && isFastPlan(billing.keptTier) === isFastPlan(input.to)) {
-      this.ctx.storage.sql.exec("UPDATE billing SET kept_tier = NULL, kept_until = NULL WHERE k = 1");
-    }
-  }
-
-  /**
    * Admin (ENG-751): sets the plan an account keeps until `until` (Unix ms), e.g. a manual
-   * migration or make-good, or clears it with tier null. Stored on billing like a switch's kept plan.
+   * migration or make-good, or clears it with tier null. Written on the primary subscription row
+   * (or `subscriptionId`) and mirrored onto billing when that row is primary.
    */
-  async setKeptPlan(input: { tier: PaidPlan | null; until: number | null }): Promise<void> {
-    this.ctx.storage.sql.exec(
+  async setKeptPlan(input: { tier: PaidPlan | null; until: number | null; subscriptionId?: string }): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const rows = this.#subscriptionRows();
+    if (rows.length > 0) {
+      const active = rows.filter((row) => row.state === "active" || row.state === "past_due");
+      const target =
+        (input.subscriptionId !== undefined ? rows.find((row) => row.subscription_id === input.subscriptionId) : undefined) ??
+        active[0] ??
+        [...rows].sort((a, b) => b.state_at - a.state_at || b.rid - a.rid)[0];
+      if (target !== undefined) {
+        if (input.tier === null) {
+          sql.exec("UPDATE subscriptions SET kept_tier = NULL, kept_until = NULL, kept_seats = NULL WHERE subscription_id = ?", target.subscription_id);
+        } else {
+          sql.exec(
+            "UPDATE subscriptions SET kept_tier = ?, kept_until = ?, kept_seats = ? WHERE subscription_id = ?",
+            input.tier,
+            input.until,
+            normalizeSeats(target.seats),
+            target.subscription_id,
+          );
+        }
+        this.#recomputeBillingMirror();
+        return;
+      }
+    }
+    sql.exec(
       "INSERT INTO billing (k, kept_tier, kept_until) VALUES (1, ?, ?) ON CONFLICT(k) DO UPDATE SET kept_tier = excluded.kept_tier, kept_until = excluded.kept_until",
       input.tier,
       input.tier === null ? null : input.until,

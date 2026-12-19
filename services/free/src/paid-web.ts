@@ -46,7 +46,7 @@ import {
   type Ctx,
 } from "./app.js";
 import { accountIdOf, emailHint, isPaidAccountNumber, keyHint, parseAccountId, type IdentityKind } from "./accounts.js";
-import type { BillingState, ServerKeyView } from "./account-object.js";
+import type { BillingState, ServerKeyView, SubscriptionState } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -285,14 +285,17 @@ async function optionalAccount(c: Ctx): Promise<number | undefined> {
 /**
  * POST /web/checkout/plan {plan, quantity?, campaign?} → {url, sessionId, trial, seats}: Stripe
  * Checkout, no account needed. With a web session (Authorization: Bearer), an account that had a
- * card trial gets none. ENG-745: `quantity` (1..MAX_SEATS, default 1) is the number of seats on
- * one subscription; seats are sold on Starter, Plus and Max. A signed-in account that is active
- * on the SAME plan (not trialing) doesn't get a second Checkout: the existing subscription's
- * quantity goes up by `quantity` seats, prorated, and the answer is `{updated: true, seats, …}`
- * with no `url`. A different plan still goes through Checkout and is refused at the claim as
- * before. `campaign`: dl.new's first-touch link campaign ({source, medium, campaign, ref},
- * web-signup.ts): its tags go on the Checkout's metadata and it counts as `checkout_started`.
- * Attribution only: the price, coupon and trial are the same with or without it.
+ * card trial gets none, and one already on an active paid plan gets no card trial and no launch
+ * coupon (a trial and the launch offer are for a first subscription). ENG-753: a signed-in
+ * account active on one plan can buy another plan: a normal Checkout on its existing Stripe
+ * customer at list price, which becomes a second subscription at the claim. ENG-745:
+ * `quantity` (1..MAX_SEATS, default 1) is the number of seats on one subscription; seats are sold
+ * on Starter, Plus and Max. A signed-in account active on the SAME plan (not trialing) doesn't
+ * get a second Checkout: that plan's subscription quantity goes up by `quantity` seats,
+ * prorated, and the answer is `{updated: true, seats, …}` with no `url`. `campaign`: dl.new's
+ * first-touch link campaign ({source, medium, campaign, ref}, web-signup.ts): its tags go on the
+ * Checkout's metadata and it counts as `checkout_started`. Attribution only: the price, coupon
+ * and trial are the same with or without it.
  */
 async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const retry = await limited(c, `paid:checkout:ip:${c.ipNet}`, PAID_LIMITS.checkoutIp);
@@ -329,39 +332,40 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const hasAttribution = Object.keys(attribution).length > 0;
   const plan = body.plan;
   const { config } = await runtime(c);
+  // ENG-695: a referral visit already gets a free month, so the launch offer doesn't stack on it.
+  const referral = referralVisit(firstTouch ?? campaign);
+  const signedIn = await optionalAccount(c);
+  let signedInCustomer: string | undefined;
+  let signedInActive = false;
+  if (signedIn !== undefined) {
+    const signedInPerson = account(c, signedIn);
+    const [signedInBilling, signedInPlan] = await Promise.all([signedInPerson.billing(), signedInPerson.plan(c.now())]);
+    signedInCustomer = signedInBilling.customerId ?? undefined;
+    signedInActive = signedInPlan === "pro";
+    // ENG-745: on the same plan, that plan's existing subscription takes the seats, prorated,
+    // with no new Checkout; only a signed-out buyer (or a same-plan trial) gets a Checkout `url`.
+    if (planHasSeats(plan)) {
+      const added = await addSeatsToSamePlan(c, signedIn, plan, quantity);
+      if (added) return added;
+    }
+  }
   // The launch offer: inside its window the coupon goes on the Checkout, no code to type — on the
   // Standard plans only. The Fast plans are never discounted: their route costs about 10% of the
   // price at full use, so 50% off loses money (Sina, 6 Dec). Lite is excluded too (ENG-454): $3 is
   // already the low price the offer exists to beat.
-  // ENG-695: a referral visit already gets a free month, so the launch offer doesn't stack on it.
-  const referral = referralVisit(firstTouch ?? campaign);
   // ENG-745: Max seats never get the 50% launch offer (guard the seats flow to skip promo when
   // plan=max); Starter and Plus keep it at any N (the whole first invoice). Fast and Lite never had it.
-  let coupon = isFastPlan(plan) || isLitePlan(plan) || referral || (plan === "max" && seatsFlow) ? undefined : activePromoCoupon(config, c.now());
-  // ENG-745: with a valid web session, an account active on another plan gets no second Checkout
-  // (it would charge first and be refused at the claim): answer `different_plan` and send them to
-  // /billing. On the same plan, the existing subscription takes the seats, prorated, with no new
-  // Checkout either; only a signed-out buyer (or a same-plan trial) gets a Checkout `url`.
-  const signedIn = await optionalAccount(c);
-  if (signedIn !== undefined) {
-    const signedInPerson = account(c, signedIn);
-    const [signedInBilling, currentPlan] = await Promise.all([signedInPerson.billing(), signedInPerson.paidPlan(c.now())]);
-    if (currentPlan !== null && currentPlan !== plan) {
-      return apiError(409, "different_plan", `You're on ${planName(currentPlan)} — change plans at dl.new/billing.`, { plan: currentPlan });
-    }
-    if (currentPlan === plan && planHasSeats(plan)) {
-      const added = await addSeatsToSamePlan(c, signedIn, plan, quantity, signedInBilling);
-      if (added) return added;
-    }
-  }
+  // ENG-753: an account already paying for a plan gets list price on an additional subscription.
+  let coupon = isFastPlan(plan) || isLitePlan(plan) || referral || (plan === "max" && seatsFlow) || signedInActive ? undefined : activePromoCoupon(config, c.now());
   // A card trial (trials.ts) while its budget has room: $0 now, and the offer's coupon goes on the
   // Checkout too (shown there, kept for the first paid invoice) and is recorded as promo_eligible
   // so trial end re-applies it if it's gone. Seat purchases (quantity above 1) take no card trial:
   // a team trial is a later PR (ENG-745).
   // One card trial per account: a signed-in account that had one isn't offered another (a signed-out
   // one can't be told apart until the claim, which then starts the plan at once: startCardTrialOnClaim).
+  // ENG-753: a card trial only exists on a first subscription, so an account already paying gets none.
   const hadTrial = signedIn !== undefined && (await directory(c).hadOtherCardTrial(signedIn, ""));
-  const trialOn = quantity === 1 && !hadTrial && (await directory(c).trialBudgets(config, c.now())).card.available;
+  const trialOn = quantity === 1 && !hadTrial && !signedInActive && (await directory(c).trialBudgets(config, c.now())).card.available;
   const trial = trialOn
     ? { days: config.cardTrialDays, ...(coupon ? { promoEligible: coupon, offerText: trialOfferText(PLANS[plan].priceUsd, config.promoPercentOff, config.cardTrialTokens, config.cardTrialDays) } : {}) }
     : undefined;
@@ -377,6 +381,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       ...(termsConsent ? { termsConsent } : {}),
       ...(withCoupon ? { coupon: withCoupon } : {}),
       ...(trial ? { trial } : {}),
+      ...(signedInCustomer ? { customer: signedInCustomer } : {}),
       idempotencyKey: crypto.randomUUID(),
     });
   const start = async (termsConsent: string | undefined) => {
@@ -428,19 +433,21 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
 }
 
 /**
- * ENG-745: a signed-in account buying seats on the plan it already has (active or past_due, not
- * trialing) bumps that subscription's quantity by `quantity`, prorated and invoiced now. Returns
- * the answer, or undefined when it can't bump (trialing: the normal Checkout path decides).
+ * ENG-745/ENG-753: a signed-in account buying seats on the plan it already has (active or
+ * past_due, not trialing) bumps that plan's subscription quantity by `quantity`, prorated and
+ * invoiced now. The subscription row is found in the account's subscriptions, so another plan's
+ * subscription is never touched. Returns the answer, or undefined when it can't bump (trialing,
+ * or no active row on that plan: the normal Checkout path decides).
  */
-async function addSeatsToSamePlan(c: Ctx, accountNumber: number, plan: PlanId, quantity: number, billing: BillingState): Promise<Response | undefined> {
-  // Active or past_due (a failed card doesn't block buying seats); never a trial.
-  if (!billing.subscriptionId || (billing.proState !== "active" && billing.proState !== "past_due") || billing.trialing) return undefined;
+async function addSeatsToSamePlan(c: Ctx, accountNumber: number, plan: PlanId, quantity: number): Promise<Response | undefined> {
   const person = account(c, accountNumber);
-  const newSeats = billing.seats + quantity;
+  const row = (await person.listSubscriptions()).find((sub) => sub.tier === plan && (sub.state === "active" || sub.state === "past_due") && !sub.trialing);
+  if (row === undefined) return undefined;
+  const newSeats = row.seats + quantity;
   if (newSeats > MAX_SEATS) return apiError(400, "invalid_quantity", `A subscription can carry at most ${MAX_SEATS} teams.`);
   try {
-    const { amountDueUsd, creditUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
-    await person.setSeats(newSeats);
+    const { amountDueUsd, creditUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: row.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
+    await person.setSeats(newSeats, row.subscriptionId);
     return json({ url: null, sessionId: null, trial: false, updated: true, plan, seats: newSeats, seatsLabel: seatsLabel(newSeats, plan), amountDueUsd, ...(creditUsd !== null ? { creditUsd } : {}) });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
@@ -622,40 +629,62 @@ interface ClaimResult {
 
 /**
  * Links a verified Checkout to an account: the customer and subscription, the plan, the Stripe
- * customer's email. Idempotent for the same account; refused when another account has it or the
- * account already has a plan on another subscription.
+ * customer's email. Idempotent for the same account; refused when another account has it.
+ * ENG-753: an account already paying for one subscription can claim another plan's Checkout: its
+ * subscription gets its own row and both stay active until their own period_end. A same-plan seats
+ * Checkout still merges into that plan's existing subscription (ENG-745), and a $0 card-trial
+ * Checkout onto a paying account is cancelled and refused (a trial only exists on a first
+ * subscription).
  */
 async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCheckout, email: string | null): Promise<ClaimResult | Response> {
   if (checkout.claimedBy !== null && checkout.claimedBy !== accountNumber) return apiError(409, "checkout_claimed", "This payment is already linked to another dl.new account. Sign in with that one.");
   const person = account(c, accountNumber);
-  const billing = await person.billing();
-  const hasOther = billing.subscriptionId !== null && billing.subscriptionId !== checkout.subscriptionId && (await person.plan(c.now())) === "pro";
+  const paying = (await person.plan(c.now())) === "pro";
+  const subscriptions = await person.listSubscriptions();
+  const hasOther = paying && subscriptions.some((sub) => (sub.state === "active" || sub.state === "past_due") && sub.subscriptionId !== checkout.subscriptionId);
   if (hasOther) {
-    // ENG-745: buying the SAME plan onto an account active on it adds the seats to its existing
-    // subscription (prorated) instead of the duplicate cancel+refund below. The second Checkout's
-    // subscription is cancelled and its payment refunded; the account keeps its plan and gains seats.
+    // ENG-745: buying the SAME plan onto an account active on it adds the seats to that plan's
+    // existing subscription (prorated). The second Checkout's subscription is cancelled and its
+    // payment refunded; the account keeps its plan and gains seats.
     if (
-      billing.tier === checkout.plan &&
-      billing.subscriptionId !== null &&
-      (billing.proState === "active" || billing.proState === "past_due") &&
-      !billing.trialing &&
+      checkout.trial === null &&
       planHasSeats(checkout.plan) &&
       checkout.subscriptionId !== null &&
-      checkout.seats > 0 &&
-      billing.seats + checkout.seats <= MAX_SEATS
+      checkout.seats > 0
     ) {
-      const merged = await mergeSamePlanSeats(c, accountNumber, billing, checkout);
-      if (merged) return merged;
+      const same = subscriptions.find((sub) => (sub.state === "active" || sub.state === "past_due") && sub.tier === checkout.plan && !sub.trialing);
+      if (same !== undefined && same.seats + checkout.seats <= MAX_SEATS) {
+        const merged = await mergeSamePlanSeats(c, accountNumber, { subscriptionId: same.subscriptionId, seats: same.seats }, checkout);
+        if (merged) return merged;
+      }
     }
-    // A second plan on an account that has one: its subscription is cancelled now and its payment refunded.
-    const done = checkout.subscriptionId
-      ? await cancelOrphan(c, { subscriptionId: checkout.subscriptionId, sessionId: checkout.sessionId, reason: "duplicate", email: checkout.email, account: accountNumber, refundInvoice: checkout.amountCents > 0 ? (idOf(checkout.subscription?.latest_invoice) ?? null) : null })
-      : undefined;
-    if (done?.ended) {
-      const refunded = done.refundedCents !== null ? " and refunded its payment (it shows on your card in 5 to 10 days)" : "";
-      return apiError(409, "already_subscribed", `This account already has a plan, so we cancelled the second subscription${refunded}. Manage your plan at dl.new/billing.`);
+    // ENG-753: an additional subscription is list price. A signed-out Checkout made while the
+    // launch coupon was active carries that discount (Stripe applied it before the account was
+    // known): cancel it, refund its payment and refuse the claim, like a trial below.
+    if (checkout.promo !== null) {
+      const done = checkout.subscriptionId
+        ? await cancelOrphan(c, { subscriptionId: checkout.subscriptionId, sessionId: checkout.sessionId, reason: "duplicate", email: checkout.email, account: accountNumber, refundInvoice: checkout.amountCents > 0 ? (idOf(checkout.subscription?.latest_invoice) ?? null) : null })
+        : undefined;
+      if (done?.ended) {
+        const refunded = done.refundedCents !== null ? " and refunded its payment (it shows on your card in 5 to 10 days)" : "";
+        return apiError(409, "already_subscribed", `This account already has a plan, so we cancelled the second subscription${refunded}. Additional plans are at list price; manage your plan at dl.new/billing.`);
+      }
+      return apiError(409, "already_subscribed", "This account already has a plan. Manage it at dl.new/billing; write to contact@directionallylocal.com about the second payment and we'll refund it.");
     }
-    return apiError(409, "already_subscribed", "This account already has a plan. Manage it at dl.new/billing; write to contact@directionallylocal.com about the second payment and we'll refund it.");
+    // ENG-753: a $0 card-trial Checkout claimed onto an account already paying: a trial only exists
+    // on a first subscription, so the orphan is cancelled and the claim refused.
+    if (checkout.trial !== null) {
+      const done = checkout.subscriptionId
+        ? await cancelOrphan(c, { subscriptionId: checkout.subscriptionId, sessionId: checkout.sessionId, reason: "duplicate", email: checkout.email, account: accountNumber, refundInvoice: checkout.amountCents > 0 ? (idOf(checkout.subscription?.latest_invoice) ?? null) : null })
+        : undefined;
+      if (done?.ended) {
+        const refunded = done.refundedCents !== null ? " and refunded its payment (it shows on your card in 5 to 10 days)" : "";
+        return apiError(409, "already_subscribed", `This account already has a plan, so we cancelled the second subscription${refunded}. Manage your plan at dl.new/billing.`);
+      }
+      return apiError(409, "already_subscribed", "This account already has a plan. Manage it at dl.new/billing; write to contact@directionallylocal.com about the second payment and we'll refund it.");
+    }
+    // ENG-753: an additional paid plan: no cancel or refund; the normal path below records and
+    // claims this Checkout and inserts its subscription's own row.
   }
   const dir = directory(c);
   await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, seats: checkout.seats, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}) });
@@ -710,7 +739,8 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
       paymentFailed: false,
       ...(subscription ? { trial: subscriptionTrial(subscription) } : checkout.trial ? { trial: { trialing: true, trialEnd: null } } : {}),
     });
-    await dir.mirrorSubscription({ githubId: accountNumber, state, periodEnd: end, eventAt: Math.floor(c.now() / 1000) });
+    const summary = await person.subscriptionSummary();
+    await dir.mirrorSubscription({ githubId: accountNumber, state: summary.state, periodEnd: summary.periodEnd, eventAt: Math.floor(c.now() / 1000) });
     const invoiceId = idOf(subscription?.latest_invoice);
     // A card trial: nothing was paid (the $0 trial invoice is no payment); the trial's meter starts.
     const trialing = checkout.trial !== null && (subscription === null || subscription.status === "trialing");
@@ -747,36 +777,36 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
 }
 
 /**
- * ENG-745: a signed-in account active on the same plan claimed a second Checkout. The existing
- * subscription's quantity goes up by the bought seats (prorated, invoiced now); the second
- * Checkout's subscription is cancelled and its payment refunded, and the checkout is recorded as
- * claimed so its webhook sends no claim email. Undefined when Stripe refused (the caller then
- * falls back to the duplicate cancel+refund and 409, as before), never throws.
+ * ENG-745/ENG-753: a signed-in account active on the same plan claimed a second Checkout. The
+ * existing subscription's quantity goes up by the bought seats (prorated, invoiced now); the
+ * second Checkout's subscription is cancelled and its payment refunded, and the checkout is
+ * recorded as claimed so its webhook sends no claim email. Undefined when Stripe refused, never
+ * throws.
  */
 async function mergeSamePlanSeats(
   c: Ctx,
   accountNumber: number,
-  billing: BillingState,
+  existing: { subscriptionId: string; seats: number },
   checkout: VerifiedCheckout,
 ): Promise<ClaimResult | undefined> {
   const key = c.config.stripe.secretKey;
-  if (!key || billing.subscriptionId === null || checkout.subscriptionId === null) return undefined;
+  if (!key || checkout.subscriptionId === null) return undefined;
   try {
     // The second Checkout's subscription and payment go back first: the account never ends up on two.
     const invoiceId = checkout.amountCents > 0 ? (idOf(checkout.subscription?.latest_invoice) ?? null) : null;
     const done = await cancelOrphan(c, { subscriptionId: checkout.subscriptionId, sessionId: checkout.sessionId, reason: "duplicate", email: checkout.email, account: accountNumber, refundInvoice: invoiceId });
     if (!done?.ended) return undefined;
-    const newSeats = billing.seats + checkout.seats;
-    await updateSubscriptionQuantity(c.fetch, key, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: `merge-seats-${checkout.sessionId}` });
+    const newSeats = existing.seats + checkout.seats;
+    await updateSubscriptionQuantity(c.fetch, key, { subscriptionId: existing.subscriptionId, quantity: newSeats, idempotencyKey: `merge-seats-${checkout.sessionId}` });
     const person = account(c, accountNumber);
-    await person.setSeats(newSeats);
+    await person.setSeats(newSeats, existing.subscriptionId);
     const dir = directory(c);
     await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, seats: checkout.seats, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}) });
     await dir.claimPaidCheckout(checkout.sessionId, accountNumber, c.now());
     return { plan: checkout.plan, sessionId: checkout.sessionId, seats: newSeats, merged: true };
   } catch (error) {
     console.error("paid: merging same-plan seats failed", error instanceof StripeError ? error.status : error instanceof Error ? error.name : "error");
-    await alert(c, [{ subject: "dl.new: same-plan seat merge failed at claim", text: `Account ${accountIdOf(accountNumber)} claimed ${checkout.plan} Checkout ${checkout.sessionId} while active on subscription ${billing.subscriptionId}; merging the seats failed. Check both subscriptions in Stripe.` }]);
+    await alert(c, [{ subject: "dl.new: same-plan seat merge failed at claim", text: `Account ${accountIdOf(accountNumber)} claimed ${checkout.plan} Checkout ${checkout.sessionId} while active on subscription ${existing.subscriptionId}; merging the seats failed. Check both subscriptions in Stripe.` }]);
     return undefined;
   }
 }
@@ -1512,7 +1542,7 @@ export async function accountView(c: Ctx, accountNumber: number) {
   const { config } = await runtime(c);
 
   const person = account(c, accountNumber);
-  const [stored, identities, billing, settings, plan, gate, bars, noticeRow, grants, packsThisWeek] = await Promise.all([
+  const [stored, identities, billing, settings, plan, gate, bars, noticeRow, grants, packsThisWeek, subscriptions] = await Promise.all([
     directory(c).getPerson(accountNumber),
     directory(c).identities(accountNumber),
     person.billing(),
@@ -1524,6 +1554,7 @@ export async function accountView(c: Ctx, accountNumber: number) {
     person.tokenGrants(c.now()),
     // ENG-471: the packs granted this week (Monday 00:00 UTC), for the /usage card's ceiling.
     person.packsGrantedSince(weekStart(c.now())),
+    person.listSubscriptions(),
   ]);
   // ENG-479: the /usage page's invite line, for any account with a code while the reward is on.
   // ENG-172: alongside it, the /invite page's referral history: who joined with the code, whether
@@ -1573,6 +1604,26 @@ export async function accountView(c: Ctx, accountNumber: number) {
       : { realTokensLeft: Math.round(extraLeft / countedFactor(gate.config.cachedTokenWeight)), expiresAt: new Date(earliest.expiresAt).toISOString() };
   // ENG-121: what each bonus still holds, one row each, so the /usage page can list them.
   const bonuses = bonusRows(grants, gate.config.cachedTokenWeight);
+  const upgradeFor = (planTier: PlanId | null) =>
+    (planTier === null ? PLAN_IDS.filter((id) => isPlanOnSale(id)) : (plansAfter(planTier) as readonly PlanId[])).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd }));
+  // ENG-753: one entry per active/past_due subscription, each with its own tier, period and
+  // upgrades; the top-level `plan` stays the primary subscription for back-compat.
+  const plans = subscriptions
+    .filter((sub): sub is SubscriptionState & { tier: PlanId } => (sub.state === "active" || sub.state === "past_due") && sub.tier !== null)
+    .map((sub) => ({
+      subscriptionId: sub.subscriptionId,
+      id: sub.tier,
+      name: PLANS[sub.tier].name,
+      priceUsd: PLANS[sub.tier].priceUsd,
+      status: sub.state,
+      periodEnd: sub.periodEnd === null ? null : new Date(sub.periodEnd).toISOString(),
+      cancelAtPeriodEnd: sub.cancelAtPeriodEnd,
+      paymentFailed: sub.paymentFailed,
+      trialing: sub.trialing,
+      seats: sub.seats,
+      keptUntil: sub.keptUntil === null ? null : new Date(sub.keptUntil).toISOString(),
+      upgrade: upgradeFor(sub.tier),
+    }));
   return {
     accountId: accountIdOf(accountNumber),
     email: stored?.email ?? null,
@@ -1586,6 +1637,8 @@ export async function accountView(c: Ctx, accountNumber: number) {
           : { kind: "email", email: identity.label ?? identity.subject },
     ),
     plan: current,
+    // ENG-753: every active/past_due subscription on the account (one entry each).
+    plans,
     // ENG-751: a plan kept until the paid period ends after a mid-period Standard↔Fast switch.
     keptPlan: bars.state.kept ? { plan: bars.state.kept.tier, name: PLANS[bars.state.kept.tier].name, until: new Date(bars.state.kept.until).toISOString() } : null,
     legacy: isPaidAccountNumber(accountNumber) || billing.tier !== null ? null : { plan },
@@ -1827,10 +1880,21 @@ async function billingPortal(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);
   if (caller instanceof Response) return caller;
   if (!billingOn(c)) return billingUnavailable();
-  const billing = await account(c, caller.account).billing();
-  if (!billing.customerId) return apiError(404, "no_billing_account", "There is nothing to manage yet: this account hasn't paid for a plan.");
+  const body = (await readJson(c)) ?? {};
+  const person = account(c, caller.account);
+  const billing = await person.billing();
+  // ENG-753: an account with several subscriptions may have more than one Stripe customer (a
+  // signed-out Checkout makes its own); `subscriptionId` opens the portal for that subscription's
+  // customer, defaulting to the primary customer.
+  let customer = billing.customerId;
+  if (typeof body.subscriptionId === "string" && body.subscriptionId.length > 0) {
+    const sub = (await person.listSubscriptions()).find((row) => row.subscriptionId === body.subscriptionId);
+    if (sub === undefined) return apiError(404, "no_subscription", "No subscription with that id on this account.");
+    customer = sub.customerId ?? customer;
+  }
+  if (!customer) return apiError(404, "no_billing_account", "There is nothing to manage yet: this account hasn't paid for a plan.");
   try {
-    const session = await stripeRequest(c.fetch, c.config.stripe.secretKey!, "POST", "/v1/billing_portal/sessions", { customer: billing.customerId, return_url: `${webOrigin(c)}/billing` });
+    const session = await stripeRequest(c.fetch, c.config.stripe.secretKey!, "POST", "/v1/billing_portal/sessions", { customer, return_url: `${webOrigin(c)}/billing` });
     if (typeof session.url !== "string") return apiError(502, "billing_error", "Stripe couldn't open the billing portal. Try again in a minute.");
     return json({ url: session.url });
   } catch (error) {
@@ -1839,35 +1903,53 @@ async function billingPortal(c: Ctx): Promise<Response> {
   }
 }
 
-/** POST /web/billing/upgrade {plan}: the subscription moves up now, prorated and invoiced at once. */
+/** POST /web/billing/upgrade {plan, subscriptionId?}: one subscription moves up now, prorated and invoiced at once. ENG-753: `subscriptionId` picks it on an account with several; without it the primary is used when it can move to `plan`, else the single eligible subscription. */
 async function billingUpgrade(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);
   if (caller instanceof Response) return caller;
   const body = (await readJson(c)) ?? {};
   if (!isPlanId(body.plan)) return apiError(400, "invalid_plan", 'Send {plan: "plus" | "max"}.');
-  const price = planPrice(c, body.plan);
+  const plan = body.plan;
+  const price = planPrice(c, plan);
   if (!billingOn(c) || !price) return billingUnavailable();
   const person = account(c, caller.account);
   const billing = await person.billing();
-  const current = await person.paidPlan(c.now());
-  if (!current || !billing.subscriptionId) return apiError(404, "no_subscription", "This account has no plan to upgrade. Pick one at dl.new.");
-  if (!isUpgrade(current, body.plan)) return apiError(400, "not_an_upgrade", `You're on ${PLANS[current].name}. To move to a smaller plan, use Manage billing.`);
+  const active = (await person.listSubscriptions()).filter((row) => (row.state === "active" || row.state === "past_due") && row.tier !== null);
+  if (active.length === 0) return apiError(404, "no_subscription", "This account has no plan to upgrade. Pick one at dl.new.");
+  const requested = typeof body.subscriptionId === "string" && body.subscriptionId.length > 0 ? body.subscriptionId : undefined;
+  let target = requested !== undefined ? active.find((row) => row.subscriptionId === requested) : undefined;
+  if (requested !== undefined && target === undefined) return apiError(404, "no_subscription", "No active subscription with that id on this account.");
+  if (target === undefined) {
+    const eligible = active.filter((row) => row.tier !== null && isUpgrade(row.tier, plan));
+    if (eligible.length === 0) {
+      const current = (active.find((row) => row.subscriptionId === billing.subscriptionId) ?? active[0]!).tier;
+      if (current === null) return apiError(400, "not_an_upgrade", "That plan can't be upgraded. Pick one at dl.new/billing.");
+      return apiError(400, "not_an_upgrade", `You're on ${PLANS[current].name}. To move to a smaller plan, use Manage billing.`);
+    }
+    target = eligible.find((row) => row.subscriptionId === billing.subscriptionId) ?? eligible[0]!;
+    if (eligible.length > 1 && eligible[0]!.subscriptionId !== billing.subscriptionId) {
+      return apiError(400, "subscription_required", "Send the subscriptionId of the plan to upgrade.", { subscriptions: eligible.map((row) => ({ subscriptionId: row.subscriptionId, plan: row.tier })) });
+    }
+  }
+  const current = target.tier!;
+  if (!isUpgrade(current, plan)) return apiError(400, "not_an_upgrade", `You're on ${PLANS[current].name}. To move to a smaller plan, use Manage billing.`);
   const key = c.config.stripe.secretKey!;
+  const subscriptionId = target.subscriptionId;
   try {
-    const subscription = await stripeRequest(c.fetch, key, "GET", `/v1/subscriptions/${billing.subscriptionId}`);
+    const subscription = await stripeRequest(c.fetch, key, "GET", `/v1/subscriptions/${subscriptionId}`);
     const itemId = idOf(subscription.items?.data?.[0]);
     if (!itemId) return apiError(502, "billing_error", "Stripe didn't return the subscription. Try again in a minute.");
     const updated = await stripeRequest(
       c.fetch,
       key,
       "POST",
-      `/v1/subscriptions/${billing.subscriptionId}`,
-      { items: [{ id: itemId, price }], proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", metadata: { plan: body.plan } },
-      `upgrade-${billing.subscriptionId}-${body.plan}-${Math.floor(c.now() / 60_000)}`,
+      `/v1/subscriptions/${subscriptionId}`,
+      { items: [{ id: itemId, price }], proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", metadata: { plan } },
+      `upgrade-${subscriptionId}-${plan}-${Math.floor(c.now() / 60_000)}`,
     );
-    await person.setTier(body.plan, c.now());
+    await person.setTier(plan, c.now(), subscriptionId);
     const due = typeof updated.latest_invoice === "object" && updated.latest_invoice !== null && typeof updated.latest_invoice.amount_paid === "number" ? updated.latest_invoice.amount_paid / 100 : null;
-    return json({ plan: body.plan, status: "upgraded", amountDueUsd: due });
+    return json({ plan, status: "upgraded", amountDueUsd: due });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
     if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change the plan. Try again in a minute.");
@@ -1889,9 +1971,32 @@ async function billingSeats(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const person = account(c, caller.account);
   const billing = await person.billing();
-  const current = await person.paidPlan(c.now());
-  if (!current || !billing.subscriptionId) return apiError(404, "no_subscription", "This account has no plan to change teams on. Pick one at dl.new.");
+  // ENG-753: target one subscription row. `subscriptionId` names it; without it the primary is
+  // used when its plan sells teams, else the single teams-eligible subscription, else 400
+  // subscription_required.
+  const active = (await person.listSubscriptions()).filter((row) => (row.state === "active" || row.state === "past_due") && row.tier !== null);
+  if (active.length === 0) return apiError(404, "no_subscription", "This account has no plan to change teams on. Pick one at dl.new.");
+  const requested = typeof body.subscriptionId === "string" && body.subscriptionId.length > 0 ? body.subscriptionId : undefined;
+  let target = requested !== undefined ? active.find((row) => row.subscriptionId === requested) : undefined;
+  if (requested !== undefined && target === undefined) return apiError(404, "no_subscription", "No active subscription with that id on this account.");
+  if (target === undefined) {
+    const primary = active.find((row) => row.subscriptionId === billing.subscriptionId) ?? active[0]!;
+    if (primary.tier !== null && planHasSeats(primary.tier)) target = primary;
+    else {
+      const eligible = active.filter((row) => row.tier !== null && planHasSeats(row.tier));
+      if (eligible.length === 1) target = eligible[0]!;
+      else if (eligible.length === 0) {
+        const plan = primary.tier;
+        return apiError(400, "seats_not_available", plan === null ? "This account has no plan with teams." : `${PLANS[plan].name} doesn't have teams. Teams are for Starter, Plus and Max.`);
+      } else {
+        return apiError(400, "subscription_required", "Send the subscriptionId of the plan to change teams on.", { subscriptions: eligible.map((row) => ({ subscriptionId: row.subscriptionId, plan: row.tier })) });
+      }
+    }
+  }
+  const current = target.tier;
+  if (current === null) return apiError(404, "no_subscription", "This account has no plan to change teams on. Pick one at dl.new.");
   if (!planHasSeats(current)) return apiError(400, "seats_not_available", `${PLANS[current].name} doesn't have teams. Teams are for Starter, Plus and Max.`);
+  const currentSeats = target.seats;
   const hasSeats = body.seats !== undefined && body.seats !== null;
   const hasDelta = body.delta !== undefined && body.delta !== null;
   if (hasSeats === hasDelta) return apiError(400, "invalid_request", "Send {seats: <new total>} or {delta: <±n>}.");
@@ -1900,15 +2005,15 @@ async function billingSeats(c: Ctx): Promise<Response> {
     newSeats = parseSeatQuantity(body.seats);
   } else {
     const delta = typeof body.delta === "number" && Number.isSafeInteger(body.delta) ? body.delta : Number.NaN;
-    if (Number.isSafeInteger(delta)) newSeats = parseSeatQuantity(billing.seats + delta);
+    if (Number.isSafeInteger(delta)) newSeats = parseSeatQuantity(currentSeats + delta);
   }
   if (newSeats === undefined) return apiError(400, "invalid_quantity", `Send a whole number of 1 to ${MAX_SEATS} teams.`);
-  if (newSeats === billing.seats) {
+  if (newSeats === currentSeats) {
     return json({ status: "unchanged", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd: 0 });
   }
   try {
-    const { amountDueUsd, creditUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: billing.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
-    await person.setSeats(newSeats);
+    const { amountDueUsd, creditUsd } = await updateSubscriptionQuantity(c.fetch, c.config.stripe.secretKey!, { subscriptionId: target.subscriptionId, quantity: newSeats, idempotencyKey: crypto.randomUUID() });
+    await person.setSeats(newSeats, target.subscriptionId);
     return json({ status: "updated", plan: current, seats: newSeats, seatsLabel: seatsLabel(newSeats, current), amountDueUsd, ...(creditUsd !== null ? { creditUsd } : {}) });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
@@ -1984,8 +2089,8 @@ async function limitsReached(c: Ctx, accountNumber: number, plan: PlanId, config
     }
     return base;
   };
-  // ENG-751: both plans' limits when the account keeps a plan from a Standard↔Fast switch.
-  return capacityLimits(state, withSeats(config, state.seats), state.extra)
+  // ENG-751/ENG-753: every grant's limits, each scaled by its own seats inside capacityLimits.
+  return capacityLimits(state, config, state.extra)
     .filter((limit) => limit.countedTokens > 0 && planCounted(limit.model) >= limit.countedTokens)
     .map((limit) => limit.name);
 }
@@ -2682,13 +2787,14 @@ export async function adminCancelEmails(c: Ctx, method: string, config: FreeConf
           skipped.admin += 1;
           continue;
         }
-        // A renewal now running means the account has an active subscription that isn't the one
-        // being cancelled here: it resubscribed, or moved plans. The same subscription is never
-        // "renewing" in this list: Stripe dates a scheduled cancellation in `cancel_at` and keeps
-        // `cancel_at_period_end` false in this API version, so the billing mirror reads renewing
-        // for a subscription that is actually set to cancel.
-        const billing = await account(c, owner).billing();
-        if (billing.proState === "active" && !billing.cancelAtPeriodEnd && billing.subscriptionId !== id) {
+        // A renewal now running means the account has another active subscription besides the one
+        // being cancelled here: it resubscribed, or moved plans (ENG-753: any active row with a
+        // different id counts). The same subscription is never "renewing" in this list: Stripe
+        // dates a scheduled cancellation in `cancel_at` and keeps `cancel_at_period_end` false in
+        // this API version, so its own row reads renewing.
+        const subs = await account(c, owner).listSubscriptions();
+        const otherActive = subs.some((sub) => (sub.state === "active" || sub.state === "past_due") && sub.tier !== null && sub.subscriptionId !== id);
+        if (otherActive) {
           skipped.renewed += 1;
           continue;
         }
@@ -2718,7 +2824,12 @@ export async function adminCancelEmails(c: Ctx, method: string, config: FreeConf
   return json({ sinceDays, dryRun, considered, sent, wouldSend, failed, skipped });
 }
 
-/** POST /admin/paid/refund {accountId | sessionId, force?}: the first payment back in full, and the subscription cancelled now. */
+/**
+ * POST /admin/paid/refund {accountId | sessionId, subscriptionId?, force?}: the subscription's
+ * first payment back in full, and that subscription cancelled now. ENG-753: `subscriptionId`
+ * picks one of the account's subscriptions (default the primary); the account-level refunded mark
+ * is written only once no other active/past_due subscription remains.
+ */
 async function adminRefund(c: Ctx): Promise<Response> {
   if (!billingOn(c)) return billingUnavailable();
   const body = (await readJson(c)) ?? {};
@@ -2735,15 +2846,24 @@ async function adminRefund(c: Ctx): Promise<Response> {
   const person = accountNumber === undefined ? undefined : account(c, accountNumber);
   const billing = person ? await person.billing() : undefined;
   if (billing?.refundedAt) return apiError(409, "already_refunded", "This account's first payment was already refunded.");
-  const subscriptionId = billing?.subscriptionId ?? row?.subscription_id ?? null;
+  const requested = typeof body.subscriptionId === "string" && body.subscriptionId.length > 0 ? body.subscriptionId : undefined;
+  const subscriptionId = requested ?? billing?.subscriptionId ?? row?.subscription_id ?? null;
   if (!subscriptionId) return apiError(404, "no_subscription", "No subscription to refund.");
-  const paidAt = billing?.firstPaidAt ?? row?.paid_at ?? (accountNumber !== undefined ? (await dir.firstCheckoutOf(accountNumber))?.paid_at : undefined) ?? null;
+  const subs = person ? await person.listSubscriptions() : [];
+  const subRow = subs.find((sub) => sub.subscriptionId === subscriptionId);
+  const isPrimary = billing?.subscriptionId === subscriptionId;
+  const checkout = row?.subscription_id === subscriptionId ? row : await dir.paidCheckoutBySubscription(subscriptionId);
+  const paidAt =
+    (isPrimary ? billing?.firstPaidAt ?? null : checkout?.paid_at ?? subRow?.createdAt ?? null) ??
+    row?.paid_at ??
+    (isPrimary && accountNumber !== undefined ? (await dir.firstCheckoutOf(accountNumber))?.paid_at : undefined) ??
+    null;
   if (!force) {
     const { config } = await runtime(c);
     const hours = config.refundWindowHours;
-    const tier = billing?.tier ?? (row && isPlanId(row.plan) ? row.plan : null);
+    const tier = subRow?.tier ?? (isPrimary ? billing?.tier ?? null : null) ?? (row && isPlanId(row.plan) ? row.plan : null);
     const reached = accountNumber !== undefined && tier !== null ? await limitsReached(c, accountNumber, tier, config) : [];
-    const withdrawal = withdrawalFrom(row?.subscription_id === subscriptionId ? row : await dir.paidCheckoutBySubscription(subscriptionId));
+    const withdrawal = withdrawalFrom(checkout);
     const block = refundBlock({ firstPaidAt: paidAt, now: c.now(), hours, limitsReached: reached, withdrawalFrom: withdrawal });
     if (block === "window_passed") {
       return apiError(409, "refund_window_passed", `The first payment is more than ${refundWindowText(hours)} old. Send {"force": true} to refund anyway.`, { reason: REFUND_BLOCK_TEXT.window_passed });
@@ -2753,7 +2873,9 @@ async function adminRefund(c: Ctx): Promise<Response> {
     }
   }
   try {
-    let invoiceId = billing?.firstInvoiceId ?? null;
+    // The account's first invoice id belongs to the primary subscription; another subscription's
+    // invoice comes from Stripe itself.
+    let invoiceId = isPrimary ? billing?.firstInvoiceId ?? null : null;
     if (!invoiceId) invoiceId = idOf((await stripeRequest(c.fetch, key, "GET", `/v1/subscriptions/${subscriptionId}`)).latest_invoice) ?? null;
     if (!invoiceId) return apiError(404, "no_payment", "Stripe has no invoice for this subscription.");
     const payment = await invoicePayment(c.fetch, key, invoiceId);
@@ -2767,10 +2889,15 @@ async function adminRefund(c: Ctx): Promise<Response> {
     });
     await cancelSubscription(c.fetch, key, subscriptionId);
     if (person && accountNumber !== undefined) {
-      await person.markRefunded(c.now());
-      await person.applySubscription({ subscriptionId, state: "canceled", periodEnd: null, eventAt: Math.floor(c.now() / 1000) });
-      await dir.markRefunded(accountNumber, c.now());
-      await dir.mirrorSubscription({ githubId: accountNumber, state: "canceled", periodEnd: null, eventAt: Math.floor(c.now() / 1000) });
+      const eventAt = Math.floor(c.now() / 1000);
+      await person.applySubscription({ subscriptionId, state: "canceled", periodEnd: null, eventAt });
+      const remaining = (await person.listSubscriptions()).some((sub) => sub.subscriptionId !== subscriptionId && (sub.state === "active" || sub.state === "past_due"));
+      if (!remaining) {
+        await person.markRefunded(c.now());
+        await dir.markRefunded(accountNumber, c.now());
+      }
+      const summary = await person.subscriptionSummary();
+      await dir.mirrorSubscription({ githubId: accountNumber, state: summary.state, periodEnd: summary.periodEnd, eventAt });
     }
     // The refund itself, recorded after it went through: by the charge it refunded (else the
     // subscription), so a retried admin call writes nothing more.
@@ -2925,12 +3052,24 @@ async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: n
     const inviter = await dir.referralInviter(owner);
     if (!inviter) return false;
     const referrer = account(c, inviter.referrerId);
-    // The inviter's billing, from Stripe itself, so a renewal in the same batch counts.
+    // The inviter's subscriptions, from Stripe itself, so a renewal in the same batch counts.
+    // ENG-753: any active renewing Standard subscription on the inviter earns the month.
     const billing = await referrer.billing();
-    const current = await referrerSubscription(c, key, billing);
-    const skip = inviterSkip({ tier: current.tier, status: current.status, cancels: current.cancels, internal: inviter.referrerInternal });
-    if (skip !== undefined) {
-      console.log(`referral months: invoice ${decision.invoiceId} for ${owner}: inviter ${inviter.referrerId} skipped (${skip})`);
+    const rows = (await referrer.listSubscriptions()).filter((sub) => (sub.state === "active" || sub.state === "past_due") && sub.tier !== null && !isFastPlan(sub.tier));
+    let current: { tier: PlanId | undefined; status: unknown; cancels: boolean; customerId: string | null } | undefined;
+    let skip: ReturnType<typeof inviterSkip> = undefined;
+    for (const row of rows) {
+      const candidate = await referrerSubscription(c, key, row, row.customerId ?? billing.customerId);
+      const candidateSkip = inviterSkip({ tier: candidate.tier, status: candidate.status, cancels: candidate.cancels, internal: inviter.referrerInternal });
+      if (candidateSkip === undefined) {
+        current = candidate;
+        skip = undefined;
+        break;
+      }
+      if (skip === undefined) skip = candidateSkip;
+    }
+    if (current === undefined) {
+      console.log(`referral months: invoice ${decision.invoiceId} for ${owner}: inviter ${inviter.referrerId} skipped (${skip ?? "not_paying"})`);
       return false;
     }
     const inviteeCents = Math.round(PLANS[decision.tier].priceUsd * 100);
@@ -2958,12 +3097,11 @@ async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: n
   }
 }
 
-/** The inviter's current subscription for ENG-695, from Stripe when there is one (else the account's billing state). */
-async function referrerSubscription(c: Ctx, key: string, billing: BillingState): Promise<{ tier: PlanId | undefined; status: unknown; cancels: boolean; customerId: string | null }> {
-  const from = { tier: billing.tier ?? undefined, status: billing.proState === "none" ? undefined : billing.proState === "past_due" ? "past_due" : "active", cancels: billing.cancelAtPeriodEnd, customerId: billing.customerId };
-  if (billing.subscriptionId === null) return from;
+/** The inviter's subscription row for ENG-695, from Stripe when there is one (else the row's account state). */
+async function referrerSubscription(c: Ctx, key: string, row: SubscriptionState, customerId: string | null): Promise<{ tier: PlanId | undefined; status: unknown; cancels: boolean; customerId: string | null }> {
+  const from = { tier: row.tier ?? undefined, status: row.state === "past_due" ? "past_due" : "active", cancels: row.cancelAtPeriodEnd, customerId };
   try {
-    const subscription = await stripeRequest(c.fetch, key, "GET", `/v1/subscriptions/${encodeURIComponent(billing.subscriptionId)}`);
+    const subscription = await stripeRequest(c.fetch, key, "GET", `/v1/subscriptions/${encodeURIComponent(row.subscriptionId)}`);
     return { ...from, tier: planOfPrice((c.config.stripe.prices ?? {}) as Partial<Record<PlanId, string>>, subscriptionPrice(subscription)) ?? from.tier, status: subscription.status, cancels: cancelsAtPeriodEnd(subscription) };
   } catch (error) {
     if (error instanceof StripeError) return from;
@@ -3071,7 +3209,11 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // The plan the invoice charges for: a prorated change's credit line for the old plan doesn't count.
       const tier = invoiceChargedPrices(object).map((price) => planOfPrice(prices, price)).find((plan): plan is PlanId => plan !== undefined);
       if (event.type === "invoice.payment_failed") {
-        await person.applySubscription({ subscriptionId, state: "past_due", periodEnd: undefined, eventAt: event.created, paymentFailed: true });
+        const applied = await person.applySubscription({ subscriptionId, state: "past_due", periodEnd: undefined, eventAt: event.created, paymentFailed: true });
+        if (applied) {
+          const summary = await person.subscriptionSummary();
+          await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
+        }
         return "plan_past_due";
       }
       const end = invoicePeriodEnd(object);
@@ -3094,7 +3236,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // Money taken while a card trial is open: the trial is over and the plan started (trials.ts).
       if (amount > 0) await trialFromInvoice(c, owner, object, subscriptionId);
       if (amount === 0 && object.billing_reason === "subscription_create") return applied ? "plan_trial_invoice" : "stale";
-      const billed = tier ?? (await person.billing()).tier;
+      const billed = tier ?? (await person.listSubscriptions()).find((sub) => sub.subscriptionId === subscriptionId)?.tier ?? (await person.billing()).tier;
       // Recorded for the revenue numbers; the owner's email is owner-payment-alerts.ts's.
       await dir.recordPayment({
         id: String(object.id),
@@ -3105,7 +3247,10 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         renewal: object.billing_reason === "subscription_cycle",
         ...(billed ? { product: PLANS[billed].name } : {}),
       });
-      if (applied) await dir.mirrorSubscription({ githubId: owner, state: "active", periodEnd: end, eventAt: event.created });
+      if (applied) {
+        const summary = await person.subscriptionSummary();
+        await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
+      }
       const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount);
       return applied ? (freeMonthly ? "plan_active_referral_month" : "plan_active") : "stale";
     }
@@ -3134,8 +3279,12 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       const end = periodEnd(object);
       // ENG-745: the subscription's item quantity keeps the account's seats in sync (add/remove,
       // Stripe Dashboard, a portal quantity change).
-      const applied = await account(c, owner).applySubscription({ subscriptionId: object.id, state, periodEnd: end, cancelAtPeriodEnd: cancelsAtPeriodEnd(object), eventAt: event.created, seats: subscriptionQuantity(object), ...(tier ? { tier } : {}), trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object) });
-      if (applied) await dir.mirrorSubscription({ githubId: owner, state, periodEnd: end, eventAt: event.created });
+      const person = account(c, owner);
+      const applied = await person.applySubscription({ subscriptionId: object.id, state, periodEnd: end, cancelAtPeriodEnd: cancelsAtPeriodEnd(object), eventAt: event.created, seats: subscriptionQuantity(object), ...(tier ? { tier } : {}), trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object) });
+      if (applied) {
+        const summary = await person.subscriptionSummary();
+        await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
+      }
       // Churn: the subscription ended (cancelled now, or at its period end). One row per
       // subscription id, however many times Stripe delivers the event.
       if (applied && event.type === "customer.subscription.deleted") {
@@ -3145,8 +3294,12 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       if (applied) await trialFromSubscription(c, owner, object, event.type === "customer.subscription.deleted");
       // The founder's follow-up after a cancellation (cancel_why): on the event that sets the
       // subscription to cancel at its period end, or ends it. Never on the update that undoes a
-      // cancellation, and never twice (the claim is keyed on the subscription id).
-      if (applied) await sendCancelEmail(c, owner, object, tier, event.type);
+      // cancellation, and never twice (the claim is keyed on the subscription id). ENG-753: not
+      // when the account keeps another active subscription (it didn't churn).
+      if (applied) {
+        const others = (await person.listSubscriptions()).some((sub) => sub.subscriptionId !== object.id && (sub.state === "active" || sub.state === "past_due"));
+        if (!others) await sendCancelEmail(c, owner, object, tier, event.type);
+      }
       return applied ? `plan_${state}` : "stale";
     }
   }

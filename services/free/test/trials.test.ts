@@ -409,8 +409,16 @@ describe("trials: a card trial in use", () => {
   it("offers no trial at Checkout to a signed-in account that had one", async () => {
     const { service, stripe } = await world();
     const first = await trialAccount(service, stripe, "starter", "again@example.com");
-    // ENG-745: a signed-in account with a current plan gets no second Checkout (`different_plan`);
-    // once the trial's subscription has ended, it can buy a plan again and gets no second trial.
+    // ENG-753: a signed-in account active on one plan buying another gets a Checkout, but no card
+    // trial and no launch coupon: both are for a first subscription.
+    const active = await service.request("POST", "/web/checkout/plan", { token: first.token, body: { plan: "plus" }, headers: DL });
+    assert.equal(active.status, 200, await active.clone().text());
+    const activeBody = (await active.json()) as { sessionId: string; trial: boolean };
+    assert.equal(activeBody.trial, false);
+    const activeForm = stripe.sessions.get(activeBody.sessionId)!.form;
+    assert.equal(activeForm.get("subscription_data[trial_period_days]"), null);
+    assert.equal(activeForm.get("discounts[0][coupon]"), null);
+    // Once the trial's subscription has ended, it can buy a plan again and gets no second trial.
     stripe.subscriptions.get(first.subscriptionId)!.status = "canceled";
     await webhook(service, "customer.subscription.deleted", stripe.subscriptionObject(stripe.subscriptions.get(first.subscriptionId)!));
     const signedIn = await service.request("POST", "/web/checkout/plan", { token: first.token, body: { plan: "plus" }, headers: DL });

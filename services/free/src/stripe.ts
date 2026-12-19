@@ -353,7 +353,7 @@ export async function stripeRequest(
  * (trial-web.ts) puts it back if the subscription has no discount left by then.
  * `trial.offerText`: Checkout's line above the button (`custom_text.submit`) explaining when.
  */
-export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number }): Record<string, unknown> {
+export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; customer?: string }): Record<string, unknown> {
   // ENG-745: seats: the subscription's line item carries `quantity` (default 1) and the metadata
   // records it when above 1, so the claim and the webhooks know the seat count.
   const quantity = typeof input.quantity === "number" && Number.isSafeInteger(input.quantity) && input.quantity >= 1 ? input.quantity : 1;
@@ -367,6 +367,8 @@ export function planCheckoutParams(input: { plan: string; price: string; success
       line_items: [{ price: input.price, quantity }],
       success_url: input.successUrl,
       cancel_url: input.cancelUrl,
+      // ENG-753: an additional subscription for a signed-in account reuses its Stripe customer.
+      ...(input.customer ? { customer: input.customer } : {}),
       // Stripe takes either `discounts` or `allow_promotion_codes`, never both; codes stay off either way.
       ...(input.coupon ? { discounts: [{ coupon: input.coupon }] } : { allow_promotion_codes: false }),
       payment_method_collection: "always",
@@ -393,6 +395,8 @@ export function planCheckoutParams(input: { plan: string; price: string; success
     line_items: [{ price: input.price, quantity }],
     success_url: input.successUrl,
     cancel_url: input.cancelUrl,
+    // ENG-753: an additional subscription for a signed-in account reuses its Stripe customer.
+    ...(input.customer ? { customer: input.customer } : {}),
     // The launch offer's coupon (duration "once": the first invoice only), applied without a code.
     // Stripe takes either `discounts` or `allow_promotion_codes`, never both; codes stay off either way.
     ...(input.coupon ? { discounts: [{ coupon: input.coupon }] } : { allow_promotion_codes: false }),
@@ -441,7 +445,7 @@ export function termsAccepted(session: Record<string, any>): boolean {
   return session.consent?.terms_of_service === "accepted";
 }
 
-export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; idempotencyKey: string }): Promise<{ id: string; url: string }> {
+export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; customer?: string; idempotencyKey: string }): Promise<{ id: string; url: string }> {
   const session = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/checkout/sessions", planCheckoutParams(input), input.idempotencyKey);
   if (typeof session.url !== "string" || typeof session.id !== "string") throw new StripeError("Stripe didn't return a Checkout URL.", 502);
   return { id: session.id, url: session.url };

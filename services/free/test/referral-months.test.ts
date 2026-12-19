@@ -196,6 +196,53 @@ describe("referral months: the webhook", () => {
     assert.equal(credits(service).length, 2);
   });
 
+  it("accepts an inviter whose active Standard subscription is alongside a Fast one (ENG-753)", async () => {
+    const { service, stripe } = await world();
+    await cliSignUp(service, GH.buyer);
+    const fastCheckout = await service.request("POST", "/web/checkout/plan", { body: { plan: "fast60" }, headers: DL });
+    assert.equal(fastCheckout.status, 200, await fastCheckout.clone().text());
+    const fastSession = stripe.pay(((await fastCheckout.json()) as { sessionId: string }).sessionId);
+    const signedIn = await webSession(service, GH.buyer, { sessionId: fastSession.id });
+    assert.equal(signedIn.created, false);
+    const plusCheckout = await service.request("POST", "/web/checkout/plan", { token: signedIn.token, body: { plan: "plus" }, headers: DL });
+    assert.equal(plusCheckout.status, 200, await plusCheckout.clone().text());
+    const plusSession = stripe.pay(((await plusCheckout.json()) as { sessionId: string }).sessionId);
+    const claimed = await service.request("POST", "/web/checkout/claim", { token: signedIn.token, body: { sessionId: plusSession.id }, headers: DL });
+    assert.equal(claimed.status, 200, await claimed.clone().text());
+    // The inviter's primary is Fast; the Standard subscription is the second row and still earns the month.
+    const referred = await referredFriend(service, stripe, GH.buyer, GH.friend, "plus");
+    const made = credits(service).map(credit);
+    const inviterCredit = made.find((entry) => entry.customer !== referred.session.customer);
+    assert.ok(inviterCredit, "the inviter's Standard subscription is credited");
+    assert.equal(inviterCredit.amount, -2000);
+    assert.equal(inviterCredit.key, `ref-month-inviter-${stripe.subscriptions.get(referred.session.subscription!)!.latest_invoice}`);
+  });
+
+  it("credits the inviter on the qualifying Standard subscription's own Stripe customer (ENG-753)", async () => {
+    const { service, stripe } = await world({ PROMO_COUPON_ID: "none" });
+    await cliSignUp(service, GH.buyer);
+    // Fast primary on the account's first Stripe customer.
+    const fastCheckout = await service.request("POST", "/web/checkout/plan", { body: { plan: "fast60" }, headers: DL });
+    assert.equal(fastCheckout.status, 200, await fastCheckout.clone().text());
+    const fastSession = stripe.pay(((await fastCheckout.json()) as { sessionId: string }).sessionId);
+    const signedIn = await webSession(service, GH.buyer, { sessionId: fastSession.id });
+    assert.equal(signedIn.created, false);
+    // A signed-out Standard Checkout makes its own Stripe customer; claiming it adds the second subscription.
+    const plusCheckout = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL });
+    assert.equal(plusCheckout.status, 200, await plusCheckout.clone().text());
+    const plusSession = stripe.pay(((await plusCheckout.json()) as { sessionId: string }).sessionId);
+    assert.notEqual(plusSession.customer, fastSession.customer);
+    const claimed = await service.request("POST", "/web/checkout/claim", { token: signedIn.token, body: { sessionId: plusSession.id }, headers: DL });
+    assert.equal(claimed.status, 200, await claimed.clone().text());
+    const referred = await referredFriend(service, stripe, GH.buyer, GH.friend, "plus");
+    const made = credits(service).map(credit);
+    const inviterCredit = made.find((entry) => entry.customer !== referred.session.customer);
+    assert.ok(inviterCredit, "the inviter's Standard subscription is credited");
+    assert.equal(inviterCredit.customer, plusSession.customer, "the qualifying row's customer, not the account's primary customer");
+    assert.equal(inviterCredit.amount, -2000);
+    assert.equal(inviterCredit.key, `ref-month-inviter-${stripe.subscriptions.get(referred.session.subscription!)!.latest_invoice}`);
+  });
+
   it("a $0 invoice (a card trial's start) earns nothing", async () => {
     const { service, stripe } = await world();
     await payingInviter(service, stripe);

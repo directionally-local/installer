@@ -12,7 +12,8 @@
  * CACHING_LABEL; what is enforced is counted tokens.
  */
 
-import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, countedFactor, countedLimit, isFastPlan, isLitePlan, isBudgetModelKey, planBudget, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type Plan, type PlanExtra, type PlanLimitsConfig, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { FAST_PLANS, FAST_PLANS_ON_SALE, PAID_PLANS, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, allowanceTokens, approxTokens, capacityBudget, capacityLimits, countedFactor, countedLimit, isFastPlan, isLitePlan, isBudgetModelKey, planBudget, planBudgetRealTokens, planBudgetUsed, planLimits, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, rateDisplay, rateText, type Plan, type PlanCapacity, type PlanExtra, type PlanLimitsConfig, type PlanModelKey, type PlanModelLimit, type PlanSettingsConfig } from "./plans.js";
+import { ULTRAFAST_MODEL } from "./models.js";
 import { TEAM_TIERS, isTeamTier } from "./team-plans.js";
 
 /** The rate helpers live in plans.ts; re-exported so every copy surface imports them from here. */
@@ -92,16 +93,21 @@ export function budgetWarning(
   drawn?: number,
   warnShare = 0.8,
   extra?: PlanExtra,
+  capacity?: PlanCapacity,
 ): { text: string; values: { plan: Plan; share: string; allowances: string } } | undefined {
   if (isFastPlan(plan)) return undefined;
-  const budget = planBudget(plan, config, extra);
+  const capacityValue: PlanCapacity = capacity ?? { tier: plan };
+  const budget = capacityBudget(capacityValue, config, extra);
+  if (budget === undefined) return undefined;
   const limit = budget.countedUnits;
   const used = planBudgetUsed(plan, counted, config, drawn);
   if (limit <= 0 || used < limit * warnShare || used >= limit) return undefined;
   const share = String(Math.min(99, Math.max(Math.floor(warnShare * 100), Math.floor((used / limit) * 100))));
+  // ENG-753: the summed allowances across the account's grants, not one plan's.
+  const allowance = capacityAllowanceText(capacityValue, config, extra);
   return {
-    text: `Weekly budget: ${share}% used. ${planAllowanceText(plan, config, extra)}. Resets Mon 00:00 UTC.`,
-    values: { plan, share, allowances: planAllowanceText(plan, config, extra) },
+    text: `Weekly budget: ${share}% used. ${allowance}. Resets Mon 00:00 UTC.`,
+    values: { plan, share, allowances: allowance },
   };
 }
 
@@ -206,6 +212,21 @@ export function rateName(model: string): string {
  * GLM a week, plus 1.5M Kimi on top": the budget models in plan order, then the models outside
  * the budget (Kimi K3.1, ENG-310) on top.
  */
+/**
+ * ENG-753: the account's summed allowances as a refusal/warning sentence, from capacityLimits:
+ * "300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top" — identical to
+ * planAllowanceText for a single plan; a Fast-only account keeps its single figure.
+ */
+export function capacityAllowanceText(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): string {
+  const limits = capacityLimits(capacity, config, extra);
+  const budgetLimits = limits.filter((limit) => inBudget(limit.model));
+  const ownLimits = limits.filter((limit) => !inBudget(limit.model));
+  if (budgetLimits.length === 0) return limits.map((limit) => `${limit.name} ${approxTokens(limit.realTokens)}/week`).join(", ");
+  const menu = budgetLimits.map((limit) => `${allowanceTokens(limit.realTokens)} ${rateName(limit.model)}`).join(", or ");
+  const own = ownLimits.length > 0 ? `, plus ${ownLimits.map((limit) => `${allowanceTokens(limit.realTokens)} ${limit.model === ULTRAFAST_MODEL ? "DeepSeek Ultra Fast" : rateName(limit.model)}`).join(" and ")} on top` : "";
+  return `${menu} a week${own}`;
+}
+
 export function planAllowanceText(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): string {
   const limits = planLimits(plan, config, extra);
   // ENG-751: the Fast line's one model is the Ultra Fast entry (not a budget-model id), so it
