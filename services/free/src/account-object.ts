@@ -2704,22 +2704,42 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * Creates a named key of one kind (a server key unless said). The secret is returned here once;
    * only its hash is kept. `max`: that kind's keys per account (MAX_SERVER_KEYS for server keys).
    */
-  async createKey(input: { name: string; now: number; kind?: KeyKind; max?: number; format?: KeyFormat; weeklyLimit?: number | null }): Promise<CreateKeyResult> {
-    const row = this.#row();
-    if (!row) return { ok: false, code: "not_invited" };
-    if (row.status === "blocked") return { ok: false, code: "blocked" };
-    if (row.status === "suspended") return { ok: false, code: "suspended" };
+  async createKey(input: { name: string; now: number; kind?: KeyKind; max?: number; format?: KeyFormat; weeklyLimit?: number | null; autoName?: boolean }): Promise<CreateKeyResult> {
     const kind = input.kind ?? "server";
     const max = input.max ?? MAX_SERVER_KEYS;
     const sql = this.ctx.storage.sql;
-    if ((await this.keyCount(kind)) >= max) return { ok: false, code: "key_limit_reached", max };
-    if (sql.exec("SELECT 1 FROM server_keys WHERE name = ?", input.name).toArray().length > 0) return { ok: false, code: "key_name_taken" };
     const id = [...crypto.getRandomValues(new Uint8Array(6))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
     const secret = randomToken();
+    const hash = await sha256Hex(secret);
     const format = input.format ?? "dlk";
     const hint = format === "dl_sk" ? secret.slice(-4) : null;
     const weeklyLimit = input.weeklyLimit ?? null;
-    sql.exec("INSERT INTO server_keys (id, name, key_hash, created_at, kind, format, hint, weekly_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, input.name, await sha256Hex(secret), input.now, kind, format, hint, weeklyLimit);
+    // No await between checking the account/cap/name and inserting: concurrent RPCs must not
+    // exceed the cap or race a name's UNIQUE constraint while hashing a fresh secret.
+    const allocated = this.ctx.storage.transactionSync(() => {
+      const row = this.#row();
+      if (!row) return { ok: false, code: "not_invited" } as const;
+      if (row.status === "blocked") return { ok: false, code: "blocked" } as const;
+      if (row.status === "suspended") return { ok: false, code: "suspended" } as const;
+      const count = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM server_keys WHERE kind = ?", kind).toArray()[0]?.n ?? 0;
+      if (count >= max) return { ok: false, code: "key_limit_reached", max } as const;
+      let name = input.name;
+      if (input.autoName) {
+        // Names are labels, never key identity. At most N stored names can occupy the first
+        // N+1 candidates, including names owned by the other key kind. Revocation deletes rows.
+        const names = new Set(sql.exec<{ name: string }>("SELECT name FROM server_keys").toArray().map((key) => key.name));
+        for (let suffix = 2; names.has(name); suffix++) {
+          const tail = ` (${suffix})`;
+          name = `${input.name.slice(0, 64 - tail.length)}${tail}`;
+        }
+      } else if (sql.exec("SELECT 1 FROM server_keys WHERE name = ?", name).toArray().length > 0) {
+        return { ok: false, code: "key_name_taken" } as const;
+      }
+      sql.exec("INSERT INTO server_keys (id, name, key_hash, created_at, kind, format, hint, weekly_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, name, hash, input.now, kind, format, hint, weeklyLimit);
+      return { ok: true, row, name } as const;
+    });
+    if (!allocated.ok) return allocated;
+    const { row, name } = allocated;
     // The funnel row (funnel-events.ts). app.ts createKey writes the same id after this call; INSERT OR IGNORE keeps it one row.
     // A lost count never costs the person a key they can't see again.
     try {
@@ -2728,7 +2748,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       console.error("funnel: key_created write failed", error instanceof Error ? error.name : "error");
     }
     const key = format === "dl_sk" ? formatApiKey(row.github_id, id, secret) : `dlk_${row.github_id}_${id}_${secret}`;
-    return { ok: true, key, view: { id, name: input.name, kind, createdAt: input.now, lastUsedAt: null, lastTool: null, format, hint, weeklyLimit } };
+    return { ok: true, key, view: { id, name, kind, createdAt: input.now, lastUsedAt: null, lastTool: null, format, hint, weeklyLimit } };
   }
 
   async listKeys(): Promise<ServerKeyView[]> {

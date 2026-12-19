@@ -3085,7 +3085,7 @@ async function keys(c: Ctx, rest: string, method: string): Promise<Response> {
  * setting for a tool key, `serverKeysAllowed` for a server key), the per-kind limit, the
  * account's state. `revokeHint`: how to revoke one, for the limit's message.
  */
-export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind: KeyKind, revokeHint: string, format: KeyFormat = "dlk", rawWeeklyLimit?: unknown): Promise<Response> {
+export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind: KeyKind, revokeHint: string, format: KeyFormat = "dlk", rawWeeklyLimit?: unknown, cliIssuance?: { beforeCreate: () => void }): Promise<Response> {
   const name = typeof rawName === "string" ? rawName.trim() : "";
   if (!KEY_NAME.test(name)) return apiError(400, "invalid_request", kind === "tool" ? "Send {name}: 1 to 64 printable characters, e.g. the tool's name." : "Send {name}: 1 to 64 printable characters, e.g. the server's hostname.");
   let weeklyLimit: number | null = null;
@@ -3109,7 +3109,10 @@ export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind
   } else if (stored?.status === "active" && !(await serverKeysAllowed(c, githubId, stored))) {
     return serverKeysUnavailable();
   }
-  const created = await person.createKey({ name, now: c.now(), kind, max, format, weeklyLimit });
+  // Internal CLI-only option, never taken from the request body. The callback distinguishes
+  // preflight read errors (safe to retry) from an ambiguous key-creation RPC outcome.
+  cliIssuance?.beforeCreate();
+  const created = await person.createKey({ name, now: c.now(), kind, max, format, weeklyLimit, autoName: cliIssuance !== undefined });
   if (created.ok) {
     // The account object wrote the same funnel row; INSERT OR IGNORE keeps it one.
     await recordFunnel(c, { id: `key:${githubId}:${created.view.id}`, at: c.now(), event: "key_created", account: githubId, props: { via: kind } });

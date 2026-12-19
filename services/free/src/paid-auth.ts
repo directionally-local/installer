@@ -340,7 +340,7 @@ interface CliLoginRow {
   user_code: string;
   tool: string;
   device_name: string | null;
-  status: CliLoginStatus;
+  status: CliLoginStatus | "issuing";
   account: number | null;
   created_at: number;
   expires_at: number;
@@ -377,7 +377,7 @@ export async function startCliLogin(sql: Sql, input: { tool: string; deviceName:
 export function cliLogin(sql: Sql, userCode: string, now: number): CliLoginView | undefined {
   const row = sql.exec<CliLoginRow>("SELECT * FROM cli_logins WHERE user_code = ?", userCode).toArray()[0];
   if (!row) return undefined;
-  return { userCode: row.user_code, tool: row.tool, deviceName: row.device_name, status: row.expires_at <= now ? "expired" : row.status, createdAt: row.created_at, expiresAt: row.expires_at };
+  return { userCode: row.user_code, tool: row.tool, deviceName: row.device_name, status: row.expires_at <= now ? "expired" : row.status === "issuing" ? "approved" : row.status, createdAt: row.created_at, expiresAt: row.expires_at };
 }
 
 /** The browser's answer, once, while pending. */
@@ -395,7 +395,7 @@ export type CliPoll =
   | { status: "pending" | "slow_down" | "denied" | "expired" }
   | { status: "approved"; account: number; tool: string; deviceName: string | null; tryClaim: "claimed" | "refused" | null };
 
-/** The CLI's poll. An approved login is handed over once and then gone. */
+/** Claims an approved login for one issuer. Unknown outcomes stay claimed until expiry. */
 export async function pollCliLogin(sql: Sql, input: { loginId: string; now: number }): Promise<CliPoll> {
   const loginHash = await sha256Hex(input.loginId);
   const row = sql.exec<CliLoginRow>("SELECT * FROM cli_logins WHERE login_hash = ?", loginHash).toArray()[0];
@@ -405,10 +405,11 @@ export async function pollCliLogin(sql: Sql, input: { loginId: string; now: numb
     return { status: "denied" };
   }
   if (row.status === "approved" && row.account !== null) {
-    sql.exec("DELETE FROM cli_logins WHERE login_hash = ?", loginHash);
+    sql.exec("UPDATE cli_logins SET status = 'issuing' WHERE login_hash = ?", loginHash);
     const tryClaim = row.try_key_hash === null ? null : row.try_claim === "claimed" ? "claimed" : "refused";
     return { status: "approved", account: row.account, tool: row.tool, deviceName: row.device_name, tryClaim };
   }
+  if (row.status === "issuing") return { status: "slow_down" };
   const tooSoon = row.last_poll_at !== null && input.now - row.last_poll_at < CLI_LOGIN_INTERVAL_S * 1000 - 250;
   sql.exec("UPDATE cli_logins SET last_poll_at = ? WHERE login_hash = ?", input.now, loginHash);
   return { status: tooSoon ? "slow_down" : "pending" };
@@ -463,3 +464,13 @@ export function latestSigninEmailCapture(sql: Sql, input: { emailNorm: string; n
   if (!row) return undefined;
   return { to: row.to_addr, purpose: row.purpose, subject: row.subject, text: row.body, capturedAt: row.captured_at, expiresAt: row.expires_at };
 }
+
+/** Release only a known no-key outcome; success or an ambiguous RPC outcome consumes consent.
+ * No raw key is stored or recoverable. A crashed issuer fails closed until this short-lived row expires.
+ */
+export async function finishCliLogin(sql: Sql, input: { loginId: string; retry: boolean }): Promise<void> {
+  const hash = await sha256Hex(input.loginId);
+  if (input.retry) sql.exec("UPDATE cli_logins SET status = 'approved' WHERE login_hash = ? AND status = 'issuing'", hash);
+  else sql.exec("DELETE FROM cli_logins WHERE login_hash = ? AND status = 'issuing'", hash);
+}
+
