@@ -461,9 +461,10 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
   } else {
     await guard("models:fast", async () => {
       if (!config.fastApiKey) return { ok: false, detail: "missing SMOKE_FAST_API_KEY (or SMOKE_FAST_API_KEY_FILE)" };
-      const me = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/me"), { headers: { authorization: `Bearer ${config.fastApiKey}` } }, config.timeoutMs);
-      if (me.response.status !== 200) return { ok: false, detail: `GET /v1/me ${statusLine(me.response.status)} ${firstLine(me.text, 100)}` };
-      const plan = String(me.body?.plan ?? "");
+      // /v1/me deliberately reports only free/pro; /v1/usage exposes the actual paid tier.
+      const usage = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/usage"), { headers: { authorization: `Bearer ${config.fastApiKey}` } }, config.timeoutMs);
+      if (usage.response.status !== 200) return { ok: false, detail: `GET /v1/usage ${statusLine(usage.response.status)} ${firstLine(usage.text, 100)}` };
+      const plan = String(usage.body?.plan ?? "");
       if (!plan.startsWith("fast")) return { ok: false, detail: `SMOKE_FAST_API_KEY is on plan ${JSON.stringify(plan)}, expected a Fast plan` };
       const answer = await chat(config.fastApiKey, ULTRAFAST);
       return answer.ok ? { ok: true, detail: `ultra fast (${plan}) ${ULTRAFAST}: 200` } : answer;
