@@ -320,7 +320,7 @@ async function webFree(
  * harness's default `gh:<n>` (a GitHub id). The referral grants land there.
  */
 const freeGrants = async (service: Service, accountNumber: number) =>
-  ((service.namespaces as any).ACCOUNT.getByName(`acct:${accountNumber}`).tokenGrants(service.clock.now)) as Promise<Array<{ id: string }>>;
+  ((service.namespaces as any).ACCOUNT.getByName(`acct:${accountNumber}`).tokenGrants(service.clock.now)) as Promise<Array<{ id: string; tokens: number; model: string | null; left: number }>>;
 
 describe("the Free plan: an invite link in the browser (ENG-111)", () => {
   it("records the invite and pays both sides on the friend's first request; the new link is the GitHub login", async () => {
@@ -397,5 +397,135 @@ describe("the Free plan: an invite link in the browser (ENG-111)", () => {
     const second = (await adminView(service, admin, account.account)).referral.link;
     assert.equal(first, "https://dl.new/r/stable");
     assert.equal(second, first);
+  });
+});
+
+// ─── The Free plan: a terminal sign-up through an invite link (ENG-792) ──────
+
+/**
+ * A Free-plan sign-up from the terminal (ENG-152): the device flow with `freePlanDeviceSignIn`
+ * on, a verified GitHub email and an old account. The account is a dl.new one (`acct_…`), so
+ * everything below addresses it by the number the Directory resolved, never the GitHub id.
+ */
+async function deviceFree(
+  service: Service,
+  user: { id: number; login: string; email: string },
+  options: { ref?: string; ip: string },
+): Promise<{ account: number; tokens: Tokens }> {
+  const request = from(service, options.ip);
+  const body: Record<string, unknown> = {};
+  if (options.ref) body.referral_code = options.ref;
+  const issued = (await (await request("POST", "/v1/device/code", { body })).json()) as { device_code: string; user_code: string };
+  const { state, cookie } = await authorize(request, issued.user_code);
+  const page = (await finishGitHub(request, { createdAt: OLD, ...user }, state, cookie)).page;
+  const token = await request("POST", "/v1/device/token", { body: { device_code: issued.device_code } });
+  assert.equal(token.status, 200, `${user.login}: ${page}`);
+  const tokens = (await token.json()) as Tokens;
+  const account = await service.directory().resolveIdentity("github", String(user.id), service.clock.now);
+  if (account === undefined) assert.fail(`${user.login}: no account`);
+  return { account, tokens };
+}
+
+/** A Free world with the terminal sign-in on and the default 10M week (two chats fit). */
+async function freeDeviceWorld(): Promise<{ service: Service; admin: string }> {
+  const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN: "on", FREE_PLAN_DEVICE_SIGN_IN: "true" }, { userEmail: true, email: true });
+  service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+  const admin = await adminCookie(service);
+  return { service, admin };
+}
+
+/** The referral_rewards rows for one referred account, read from the Directory's own table. */
+function rewardRows(service: Service, account: number): unknown[] {
+  const db = (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: { prepare(sql: string): { all(...args: unknown[]): unknown[] } } } }).state.db;
+  return db.prepare("SELECT referred_id FROM referral_rewards WHERE referred_id = ?").all(account);
+}
+
+describe("the Free plan: a terminal sign-up through an invite link (ENG-792)", () => {
+  it("records the invite and pays both sides on the friend's first request, once", async () => {
+    const { service, admin } = await freeDeviceWorld();
+    await setConfig(service, admin, { freePlan: "on", freePlanDeviceSignIn: true, referralRewardRealTokens: REWARD });
+    const referrer = await deviceFree(service, { id: 9201, login: "termref", email: "termref@example.com" }, { ip: "198.51.100.101" });
+    const code = await service.directory().referralCode(referrer.account);
+    assert.equal(code, "termref", "a Free account's link is its GitHub login");
+    const friend = await deviceFree(service, { id: 9202, login: "termpal", email: "termpal@example.com" }, { ref: code, ip: "198.51.100.102" });
+    // The referral row is there at once, keyed by the account number, and nothing is paid yet.
+    const joined = await service.directory().referralJoined(referrer.account);
+    assert.equal(joined.length, 1, JSON.stringify(joined));
+    assert.equal(joined[0]!.referredId, friend.account);
+    assert.equal(joined[0]!.rewarded, false);
+    assert.equal((await freeGrants(service, referrer.account)).length, 0);
+    assert.equal((await freeGrants(service, friend.account)).length, 0);
+
+    // The friend's first request, through a dl.new key for the same account (the terminal's
+    // access token is the GitHub id's, so the account's own key is what chats).
+    const web = await webFree(service, { id: 9202, login: "termpal", email: "termpal@example.com" }, { ref: code, ip: "198.51.100.102" });
+    assert.equal(web.account, friend.account);
+    assert.equal(web.body.created, false, "the repeat sign-in made no second account");
+    assert.equal((await service.directory().referralJoined(referrer.account)).length, 1, "and no second referral");
+    assert.equal((await chat(service, web.key)).status, 200);
+    const toReferrer = await freeGrants(service, referrer.account);
+    const toReferred = await freeGrants(service, friend.account);
+    assert.deepEqual(toReferrer.map((grant) => grant.id), [`ref-${friend.account}`]);
+    assert.deepEqual(toReferred.map((grant) => grant.id), [`ref-welcome-${friend.account}`]);
+    for (const grant of [...toReferrer, ...toReferred]) {
+      assert.equal(grant.tokens, REWARD_COUNTED, "real 100M at the plan mix, counted");
+      assert.equal(grant.model, MODEL, "scoped to DeepSeek");
+      assert.equal(grant.left, REWARD_COUNTED);
+    }
+
+    // A second request grants nothing more.
+    assert.equal((await chat(service, web.key)).status, 200);
+    assert.equal((await freeGrants(service, referrer.account)).length, 1);
+    assert.equal((await freeGrants(service, friend.account)).length, 1);
+    const view = await adminView(service, admin, referrer.account);
+    assert.equal(view.referral.joined, 1);
+    assert.equal(view.referral.rewards, 1);
+  });
+
+  it("ignores a terminal sign-up with no code or an unknown code", async () => {
+    const { service, admin } = await freeDeviceWorld();
+    await setConfig(service, admin, { freePlan: "on", freePlanDeviceSignIn: true, referralRewardRealTokens: REWARD });
+    const referrer = await deviceFree(service, { id: 9211, login: "negref", email: "negref@example.com" }, { ip: "198.51.100.111" });
+    const code = await service.directory().referralCode(referrer.account);
+    assert.equal(code, "negref");
+    const cases = [
+      { user: { id: 9212, login: "negpal", email: "negpal@example.com" }, ip: "198.51.100.112", ref: undefined },
+      { user: { id: 9213, login: "negunk", email: "negunk@example.com" }, ip: "198.51.100.113", ref: "nosuchperson" },
+      { user: { id: 9214, login: "neginv", email: "neginv@example.com" }, ip: "198.51.100.114", ref: "no_such!" },
+    ];
+    for (const entry of cases) {
+      const account = await deviceFree(service, entry.user, { ...(entry.ref ? { ref: entry.ref } : {}), ip: entry.ip });
+      const web = await webFree(service, entry.user, { ip: entry.ip });
+      assert.equal(web.account, account.account);
+      assert.equal((await chat(service, web.key)).status, 200);
+      assert.equal((await freeGrants(service, account.account)).length, 0, `${entry.user.login} was paid`);
+    }
+    assert.equal((await service.directory().referralJoined(referrer.account)).length, 0);
+    assert.equal((await freeGrants(service, referrer.account)).length, 0);
+  });
+
+  it("does not pay a referral row recorded after the first request", async () => {
+    const { service, admin } = await freeDeviceWorld();
+    await setConfig(service, admin, { freePlan: "on", freePlanDeviceSignIn: true, referralRewardRealTokens: REWARD });
+    const referrer = await deviceFree(service, { id: 9221, login: "lateref", email: "lateref@example.com" }, { ip: "198.51.100.121" });
+    const code = await service.directory().referralCode(referrer.account);
+    assert.equal(code, "lateref");
+    const late = await deviceFree(service, { id: 9222, login: "latepal", email: "latepal@example.com" }, { ip: "198.51.100.122" });
+    const web = await webFree(service, { id: 9222, login: "latepal", email: "latepal@example.com" }, { ip: "198.51.100.122" });
+    // The first request is served with no referral row: nothing is paid.
+    assert.equal((await chat(service, web.key)).status, 200);
+    assert.equal((await freeGrants(service, referrer.account)).length, 0);
+    assert.equal((await freeGrants(service, late.account)).length, 0);
+    // The row arrives late, after the first request. With requests = 1 it is still eligible...
+    await service.directory().recordFreePlanSignup({ githubId: late.account, login: "latepal", code, now: service.clock.now });
+    assert.equal((await service.directory().referralJoined(referrer.account)).length, 1);
+    assert.deepEqual(await service.directory().pendingReferralReward({ forId: late.account, max: 10 }), { referrerId: referrer.account });
+    // ...but the second settled request raises requests to 2, so it must not auto-pay.
+    assert.equal((await chat(service, web.key)).status, 200);
+    assert.equal(await service.directory().pendingReferralReward({ forId: late.account, max: 10 }), undefined);
+    assert.equal((await freeGrants(service, referrer.account)).length, 0);
+    assert.equal((await freeGrants(service, late.account)).length, 0);
+    assert.equal(rewardRows(service, late.account).length, 0);
+    assert.equal((await service.directory().referralJoined(referrer.account))[0]!.rewarded, false);
   });
 });
