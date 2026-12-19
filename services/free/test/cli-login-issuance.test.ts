@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import { createService, errorCode, MODEL, type Service } from "./harness.js";
 import { buy, emailSignIn, FakeStripe, PAID_VARS } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { browserSignIn, dlKeyOrSignIn, forgetDlKey, readDlKey } from "../../../src/laptop/dl-key.js";
 
 type Started = { loginId: string; userCode: string };
 type Issued = { key: string; keyId: string };
@@ -228,6 +232,46 @@ describe("CLI login issuance", () => {
     assert.equal((await make()).status, 201);
     assert.equal(await errorCode(await make()), "key_name_taken");
     assert.equal(await person.keyCount("tool"), 1);
+  });
+
+  it("round-trips logout, browser sign-in, 0600 persistence and a mock launch across eight cycles", async (t) => {
+    const { service, token, person } = await world();
+    const home = await mkdtemp(join(tmpdir(), "cli-issuance-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const env = { HOME: home, XDG_CONFIG_HOME: home };
+    const path = join(home, "directionallylocal", "dl-key.json");
+    const output: string[] = [];
+    const io = { out: (text: string) => output.push(text), err: (text: string) => output.push(text) };
+    const bridge = async (url: string, init: RequestInit) => {
+      const route = new URL(url).pathname;
+      const response = await service.request("POST", route, { body: JSON.parse(String(init.body)) });
+      if (route.endsWith("/start")) {
+        const start = await response.clone().json() as Started;
+        assert.equal((await service.request("POST", `/web/cli-login/${start.userCode}/approve`, { token })).status, 200);
+      }
+      return response;
+    };
+    const ids = new Set<string>();
+    for (let cycle = 0; cycle < 8; cycle++) {
+      await forgetDlKey(env, path);
+      assert.equal(await readDlKey(env, path), undefined);
+      const key = await browserSignIn(io, {
+        env, path, deviceName: "fixture-box", headless: true, image: null, intro: false, spin: false,
+        fetch: bridge, now: () => service.clock.now, sleep: async (ms) => { service.clock.now += ms; },
+      });
+      assert.ok(key);
+      assert.ok(key.keyId);
+      ids.add(key.keyId);
+      assert.equal((await stat(path)).mode & 0o777, 0o600);
+      const saved = await readDlKey(env, path);
+      assert.ok(saved?.key === key.key, "fresh key persisted intact");
+      const launch = await dlKeyOrSignIn(io, { env, path, interactive: false, fetch: async () => assert.fail("saved-key launch must not log in again") });
+      assert.ok(launch);
+      assert.equal((await chat(service, launch.key)).status, 200);
+      assert.ok(output.every((line) => !line.includes(key.key)), "sign-in never prints a raw key");
+    }
+    assert.equal(ids.size, 8);
+    assert.equal(await person.keyCount("tool"), 8, "logout does not silently revoke another working key");
   });
 
   it("keeps long device labels within 64 characters under collisions", async () => {
