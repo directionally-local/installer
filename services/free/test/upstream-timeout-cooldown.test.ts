@@ -69,6 +69,14 @@ describe("ENG-662: a first-byte timeout cools the upstream for that model", () =
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"], ["luminal", "ok"]]);
     assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`]);
 
+    const breakdown = await service.directory().upstreamFailureBreakdown(service.clock.now);
+    assert.deepEqual(breakdown, [{ upstream: "openrelay", model: MODEL, timeouts: 1, providerFailures: 0 }]);
+    const attempts = db(service).prepare("SELECT upstream, SUM(requests) AS requests, SUM(failures) AS failures FROM upstream_failure_minutes GROUP BY upstream ORDER BY upstream").all();
+    assert.deepEqual(attempts.map((row) => ({ ...row })), [
+      { upstream: "luminal", requests: 1, failures: 0 },
+      { upstream: "openrelay", requests: 1, failures: 1 },
+    ], "failed attempt and successful fallback each count once; safety still includes the timeout");
+
     const second = await chat(service, token);
     assert.equal(second.status, 200);
     assert.equal(service.calls.openrelay.length, 1, "Open Relay is not tried while cooled");

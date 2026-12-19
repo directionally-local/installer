@@ -186,6 +186,17 @@ export const ROUTING_SAFETY_SCHEMA = [
      failures INTEGER NOT NULL,
      PRIMARY KEY (minute, upstream, model)
    ) WITHOUT ROWID`,
+  // ENG-821: additive observations, separate from the unchanged auto-pause counters.
+  // Minute first in the primary key bounds cron reads without scanning raw requests.
+  `CREATE TABLE IF NOT EXISTS upstream_failure_observations (
+     minute INTEGER NOT NULL,
+     upstream TEXT NOT NULL,
+     model TEXT NOT NULL,
+     timeouts INTEGER NOT NULL,
+     content_timeouts INTEGER NOT NULL,
+     provider_failures INTEGER NOT NULL,
+     PRIMARY KEY (minute, upstream, model)
+   ) WITHOUT ROWID`,
   // The last time an upstream served a model successfully: the canary cap's 24h exemption.
   `CREATE TABLE IF NOT EXISTS upstream_last_ok (
      upstream TEXT NOT NULL,

@@ -1,4 +1,5 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
+import { weeklyBudgets, type ModelAvailability } from "./internal-alerts.js";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
 import { adminCampaigns } from "./campaign-readout.js";
@@ -600,6 +601,11 @@ export function createHandler(options: HandlerOptions = {}): {
           await runUpstreamSafety(env, fetcher, now);
         } catch (error) {
           console.error("upstream safety: run failed", error instanceof Error ? error.name : "error");
+        }
+        try {
+          await runInternalAlerts(env, fetcher, now);
+        } catch (error) {
+          console.error("internal routing alerts: run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-604: the Fireworks balance, at most one post an hour while it stays under its
         // low-balance threshold (Hy4's second upstream and the Fast plans both draw on it).
@@ -4047,9 +4053,11 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
   const result = await directoryStub.checkUpstreamSafety(at);
   const config = applyOverrides(envConfig, await directoryStub.overrides());
   const target = { config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now };
-  const send = async (alert: Alert, slackText: string) => {
-    await deliver(target, [alert]);
-    if (slack) void postSlackText(slack, slackText, fetcher, 5000, "upstream safety");
+  // Apply queued safety actions before optional reporting RPCs or network delivery.
+  // A reporting failure or older Directory must not prevent an existing safety action.
+  const pending: Array<{ alert: Alert; slackText: string; decisions: typeof result.decisions }> = [];
+  const send = async (alert: Alert, slackText: string, decisions: typeof result.decisions) => {
+    pending.push({ alert, slackText, decisions });
   };
   const queue = await directoryStub.takeAutoPauseQueue(at);
   // ENG-588: 2+ distinct upstreams failing in one check is most likely our side (a bad request
@@ -4061,7 +4069,8 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
     }
     if (await directoryStub.claimGuardAlert("correlated-failure", at, GUARD_ALERT_WINDOW_MS)) {
       const alert = correlatedFailureAlert(result.decisions);
-      await send(alert, alert.subject);
+      alert.text += "\n" + result.decisions.map((d) => d.slack).join("\n");
+      await send(alert, alert.subject + "\n" + alert.text, result.decisions);
     }
   } else if (queue.length > 0) {
     // ENG-588: never the last upstream of a model. The spend says which upstreams are out of credit.
@@ -4082,7 +4091,9 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
         await directoryStub.dropAutoPause(job.upstream, job.model, job.queueId);
         if (await directoryStub.claimGuardAlert(`last-upstream:${job.upstream}`, at, GUARD_ALERT_WINDOW_MS)) {
           const alert = lastUpstreamAlert(job.upstream, job.model, dark.map((model) => model.name));
-          await send(alert, alert.subject);
+          const decision = result.decisions.find((d) => d.upstream === job.upstream && d.model === job.model);
+          if (decision) alert.text += "\n" + decision.slack;
+          await send(alert, alert.subject + "\n" + alert.text, decision ? [decision] : []);
         }
         continue;
       }
@@ -4090,8 +4101,35 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
       pausedThisRun.add(job.upstream);
       const decision = result.decisions.find((entry) => entry.upstream === job.upstream && entry.model === job.model);
       if (!decision) continue;
-      await send(autoPauseAlert(decision), decision.slack);
+      await send(autoPauseAlert(decision), decision.slack, [decision]);
     }
+  }
+  try {
+    // Method absence during a rolling deploy is as harmless as a failed reporting read.
+    const breakdown = typeof directoryStub.upstreamFailureBreakdown === "function"
+      ? await directoryStub.upstreamFailureBreakdown(at, 10) : [];
+    for (const row of breakdown) {
+      const line = row.upstream + " / " + row.model + ": our first-byte timeouts: " + row.timeouts + "; provider failures/rate limits: " + row.providerFailures + (row.contentTimeouts ? "; our content-head timeouts: " + row.contentTimeouts : "") + ". Reporting window: last 10 minute buckets. Auto-pause policy and counting are unchanged.";
+      const covered = pending.filter((p) => p.decisions.some((d) => d.upstream === row.upstream && d.model === row.model));
+      for (const notice of covered) {
+        notice.alert.text += "\nReporting separately: " + line;
+        notice.slackText += "\nReporting separately: " + line;
+      }
+      if (row.timeouts + (row.contentTimeouts ?? 0) <= 0) continue;
+      // Mark covered pairs too, avoiding an extra timeout-only page on the next tick.
+      const claimed = await directoryStub.claimGuardAlert("first-byte-timeout:" + row.upstream + ":" + row.model, at, GUARD_ALERT_WINDOW_MS);
+      if (covered.length === 0 && claimed) {
+        const alert: Alert = { subject: "dl router: upstream timeout observations on " + row.upstream + " / " + row.model, text: line + " Observational only; no routing settings were changed." };
+        await deliver(target, [alert]);
+        if (env.PRODUCT_ENG_WEBHOOK_URL) await postSlackText(env.PRODUCT_ENG_WEBHOOK_URL, PRODUCT_ENG_OWNER_MENTION + " " + alert.subject + "\n" + alert.text, fetcher, 5000, "first-byte timeouts");
+      }
+    }
+  } catch (error) {
+    console.error("upstream safety: failure breakdown unavailable", error instanceof Error ? error.name : "error");
+  }
+  for (const { alert, slackText } of pending) {
+    await deliver(target, [alert]);
+    if (slack) await postSlackText(slack, slackText, fetcher, 5000, "upstream safety");
   }
   // ENG-571: a notice means users are seeing errors now (sustained, 15 minutes, at least 15%,
   // once per model per hour), so it stays immediate: email plus one line to #product-eng. Never
@@ -4110,6 +4148,43 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
     }
   } catch (error) {
     console.error("upstream safety: user-error roll-up failed", error instanceof Error ? error.name : "error");
+  }
+}
+
+/** ENG-821: global routing eligibility, never a particular caller's refusal. */
+export function modelAvailability(config: FreeConfig, gate: ProviderGate): ModelAvailability[] {
+  return FREE_MODELS.filter((model) => {
+    if (model.ultraFastOnly) return true; // Fast-plan product, checked as a Fast route below.
+    if (!isRegistryProvider(model.provider)) return model.enabledByDefault !== false;
+    // Missing keys and pauses must not hide enabled models from the check.
+    return upstreamsOf(model).some(({ provider }) => isRegistryProvider(provider) && providerSettings(config, provider).models.includes(model.id));
+  }).map((model) => {
+    const spend = gate.providerSpend ?? { usedUsd: {}, weekUsd: {} };
+    let route = routeServing(model, gate, config, undefined, model.ultraFastOnly === true);
+    const block = isRegistryProvider(model.provider) ? registryRoute(config, model, spend).block : undefined;
+    // Match the registry fallback rule without caller-specific access gates.
+    if (!route && block && FALLBACK_BLOCKS.includes(block) && model.fallback) {
+      const backup = modelById(model.fallback);
+      if (backup) route = routeServing(backup, gate, config);
+    }
+    const detail = route
+      ? "Usable route: " + route.provider + " / " + route.model.id + (route.model.id !== model.id ? " (fallback)." : ".")
+      : upstreamsOf(model).map(({ provider }) => provider + ": " + (isProviderId(provider) ? upstreamBlock(config, model, provider, spend) ?? "not eligible for this route" : "no usable route")).join("; ");
+    return { model: model.id, name: model.name, usable: route !== undefined, detail };
+  });
+}
+
+export async function runInternalAlerts(env: Env, fetcher: Fetch, now: () => number): Promise<void> {
+  const at = now();
+  const stub = env.DIRECTORY.getByName("directory");
+  const gate = await stub.gate(at);
+  const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), gate.overrides);
+  const alerts = await stub.internalRoutingAlerts(at, modelAvailability(config, gate), weeklyBudgets(config, gate.providerSpend));
+  await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, alerts);
+  if (env.PRODUCT_ENG_WEBHOOK_URL) {
+    for (const alert of alerts) {
+      await postSlackText(env.PRODUCT_ENG_WEBHOOK_URL, PRODUCT_ENG_OWNER_MENTION + " " + alert.subject + "\n" + alert.text, fetcher, 5000, "internal routing alerts");
+    }
   }
 }
 
