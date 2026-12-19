@@ -1,0 +1,31 @@
+export const DEFAULT_PROD_URL: string;
+export const DEFAULT_STAGING_URL: string;
+export const STRIP_KEYS: Record<string, string>;
+export const STRIP_PREFIXES: ReadonlyArray<[string, string]>;
+export const STRIP_PATTERNS: ReadonlyArray<[string, string]>;
+export const ALIASES: Record<string, string>;
+export function stripReason(key: unknown): string | undefined;
+export function canonicalKey(key: string): string;
+export function seedPlan(prodOverrides: unknown): { kept: Record<string, unknown>; stripped: Array<{ key: string; reason: string }> };
+export function staleOverrideKeys(stagingOverrides: unknown, keptKeys: Iterable<string>): string[];
+export function parseArgs(argv: string[]): { prodUrl: string; stagingUrl: string; dryRun: boolean; json: boolean; help: boolean };
+export function guardErrors(urls: { prodUrl: string; stagingUrl: string }): string[];
+export function adminBearer(fetchImpl: typeof fetch, baseUrl: string, creds: { token?: string; refreshToken?: string }): Promise<string>;
+export function namedSetting(errorText: unknown): string | undefined;
+export function seedStaging(input: {
+  prodUrl: string;
+  stagingUrl: string;
+  prod: { token?: string; refreshToken?: string };
+  staging: { token?: string; refreshToken?: string };
+  fetchImpl?: typeof fetch;
+  dryRun?: boolean;
+}): Promise<{
+  prodOverrides: number;
+  copied: number;
+  copiedKeys: string[];
+  stripped: Array<{ key: string; reason: string }>;
+  skipped: Array<{ key: string; error: string }>;
+  cleared: number;
+  clearedKeys: string[];
+  dryRun: boolean;
+}>;

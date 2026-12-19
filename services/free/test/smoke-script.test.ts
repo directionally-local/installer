@@ -14,10 +14,12 @@ import {
   isProdHost,
   parseArgs,
   planCatalogErrors,
+  planModelIds,
   probeFreshnessErrors,
   readConfig,
   runSmoke,
   stagingGuardErrors,
+  waitForFreshProbes,
 } from "../scripts/smoke.mjs";
 
 /**
@@ -75,7 +77,7 @@ interface Recorded {
 }
 
 /** A fake dl.new whose endpoints pass the smoke suite, recording each request. */
-function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number } = {}) {
+function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; fallbackPlanModel?: string } = {}) {
   const calls: Recorded[] = [];
   const fetchImpl = async (input: any, init: any = {}) => {
     const url = new URL(String(input));
@@ -96,6 +98,8 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
     if (url.pathname === "/v1/chat/completions") {
       const model = body?.model;
       if (model === overrides.failModel) return json({ error: { code: "upstream_unavailable", message: "model down" } }, 503);
+      if (model === overrides.failPlanModel && body?.max_tokens === 1) return json({ error: { code: "upstream_unavailable", message: "model down" } }, 503);
+      if (model === overrides.fallbackPlanModel && body?.max_tokens === 1) return json({ choices: [{ message: { content: "" } }] }, 200, { "x-dl-fallback": DEEPSEEK });
       return json({ choices: [{ message: { content: "ok" } }] }, 200, model === overrides.fallbackModel ? { "x-dl-fallback": DEEPSEEK } : {});
     }
     if (url.pathname === "/admin/session") {
@@ -194,14 +198,24 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     const { calls, fetchImpl, cfg } = fakeSite();
     const result = await runSmoke(cfg, { fetchImpl, now: NOW });
     assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
-    assert.equal(result.checks.length, 10);
+    assert.equal(result.checks.length, 15, "10 checks + one 1-token probe per model id in /v1/plans (5)");
     assert.deepEqual(result.skipped.map((s) => s.name), ["checkout-test-mode"]);
     assert.equal(calls.some((c) => c.url.startsWith("/web/checkout/plan")), false, "no Checkout Session on prod");
     const chatCalls = calls.filter((c) => c.url === "/v1/chat/completions");
-    const chatModels = chatCalls.map((c) => c.body?.model);
-    assert.equal(chatModels.filter((m) => m === ULTRAFAST).length, 1, "models:fast must call ULTRAFAST");
-    assert.equal(chatModels.filter((m) => m === DEEPSEEK).length, 1, "models:deepseek must call DEEPSEEK");
-    assert.ok(chatCalls.length > 0 && chatCalls.every((c) => c.body?.max_tokens === 256), "ENG-766: reasoning models need room before content");
+    const fullCalls = chatCalls.filter((c) => c.body?.max_tokens === 256);
+    const oneTokenCalls = chatCalls.filter((c) => c.body?.max_tokens === 1);
+    const fullModels = fullCalls.map((c) => c.body?.model);
+    assert.equal(fullModels.filter((m) => m === ULTRAFAST).length, 1, "models:fast must call ULTRAFAST");
+    assert.equal(fullModels.filter((m) => m === DEEPSEEK).length, 1, "models:deepseek must call DEEPSEEK");
+    assert.equal(fullCalls.length, 5, "ENG-766: reasoning models need room before content");
+    // Every model id /v1/plans lists gets a 1-token request (ENG-802), Fast ids with the Fast key.
+    assert.deepEqual(oneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4-flash", "z-ai/glm-5.3-flash"].sort());
+    for (const call of oneTokenCalls) {
+      const expectedKey = call.body?.model === ULTRAFAST ? "Bearer sk_fast_secret_456" : "Bearer sk_secret_key_123";
+      assert.equal(call.headers.authorization, expectedKey, call.body?.model);
+    }
+    assert.equal(result.checks.find((c) => c.name === `models:plan:${DEEPSEEK}`)?.ok, true);
+    assert.equal(result.checks.find((c) => c.name === `models:plan:${ULTRAFAST}`)?.ok, true);
     assert.equal(calls.some((c) => c.url === "/v1/admin/config" && c.headers.authorization === "Bearer admin-jwt-123"), true);
     for (const secret of ["sk_secret_key_123", "sk_fast_secret_456", "refresh-token-123", "status-key-123", "admin-jwt-123"]) {
       assert.equal(JSON.stringify(result).includes(secret), false, secret);
@@ -223,6 +237,37 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     const wrongPlan = await runSmoke(notFast.cfg, { fetchImpl: notFast.fetchImpl, now: NOW });
     assert.equal(wrongPlan.ok, false);
     assert.match(wrongPlan.checks.find((c) => c.name === "models:fast")!.detail, /expected a Fast plan/);
+  });
+
+  it("fails the 1-token probe of a plan model id that is dead or falls back (ENG-802)", async () => {
+    const dead = fakeSite({ failPlanModel: DEEPSEEK });
+    const deadResult = await runSmoke(dead.cfg, { fetchImpl: dead.fetchImpl, now: NOW });
+    assert.equal(deadResult.ok, false);
+    const check = deadResult.checks.find((c) => c.name === `models:plan:${DEEPSEEK}`)!;
+    assert.equal(check.ok, false);
+    assert.match(check.detail, /503/);
+    assert.equal(deadResult.checks.find((c) => c.name === "models:deepseek")?.ok, true, "the 256-token check still passed; the 1-token probe caught it");
+
+    const fellBack = fakeSite({ fallbackPlanModel: ULTRAFAST });
+    const fallbackResult = await runSmoke(fellBack.cfg, { fetchImpl: fellBack.fetchImpl, now: NOW });
+    assert.equal(fallbackResult.ok, false);
+    assert.match(fallbackResult.checks.find((c) => c.name === `models:plan:${ULTRAFAST}`)!.detail, /fell back to deepseek/);
+
+    // A renamed id listed in /v1/plans gets probed too, whatever it is.
+    const renamed = fakeSite();
+    const renamedFetch = async (input: any, init: any = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/plans") {
+        const body = validCatalog();
+        const renamedEntry = structuredClone(body);
+        renamedEntry.plans[0]!.models = renamedEntry.plans[0]!.models.map((m: any) => ({ ...m, model: "deepseek/deepseek-v4.1-flash-9999" }));
+        return new Response(JSON.stringify(renamedEntry), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return renamed.fetchImpl(input, init);
+    };
+    const renamedResult = await runSmoke(renamed.cfg, { fetchImpl: renamedFetch, now: NOW });
+    assert.equal(renamedResult.ok, false, "a renamed id fails the plans check");
+    assert.equal(renamedResult.checks.some((c) => c.name === "models:plan:deepseek/deepseek-v4.1-flash-9999" && c.ok), true, "the renamed id is probed and answers in the fake");
   });
 
   it("fails admin config when the refresh token is rejected or the config does not read", async () => {
@@ -361,7 +406,74 @@ describe("readConfig and CLI args", () => {
       help: false,
       apiBase: "https://api-staging.dl.new",
       siteUrl: "https://staging.dl.new",
+      waitProbes: 0,
     });
+    assert.equal(parseArgs(["--wait-probes=420"]).waitProbes, 420);
+    assert.equal(readConfig({}, parseArgs(["--wait-probes=420"])).waitProbesSeconds, 420);
+    assert.throws(() => parseArgs(["--wait-probes=soon"]), /--wait-probes/);
+    assert.throws(() => parseArgs(["--wait-probes=-1"]), /--wait-probes/);
     assert.throws(() => parseArgs(["--nope"]), /unknown argument/);
+  });
+});
+
+describe("planModelIds: every model id /v1/plans lists", () => {
+  it("collects each unique id once, marking Fast-plan ids", () => {
+    assert.deepEqual(planModelIds(validCatalog()), [
+      { model: DEEPSEEK, fast: false },
+      { model: "tencent/hy4-flash", fast: false },
+      { model: "z-ai/glm-5.3-flash", fast: false },
+      { model: "moonshotai/kimi-k3.1-pro", fast: false },
+      { model: ULTRAFAST, fast: true },
+    ]);
+    assert.deepEqual(planModelIds(undefined), []);
+    assert.deepEqual(planModelIds({ plans: [{ models: [{ model: "a" }, { model: "a" }] }], fastPlans: [{ models: [{ model: "a" }, { model: "b" }] }] }), [
+      { model: "a", fast: true },
+      { model: "b", fast: true },
+    ]);
+  });
+});
+
+describe("waitForFreshProbes: wait for a fresh staging Worker's first status probes", () => {
+  it("polls until the probes are fresh, then returns true", async () => {
+    let t = NOW;
+    let calls = 0;
+    const fetchImpl = async (input: any) => {
+      const url = new URL(String(input));
+      calls++;
+      if (url.pathname === "/v1/health/uptime" && calls < 3) {
+        // Two poll rounds before the first probe slot exists.
+        return new Response(JSON.stringify({ targets: REQUIRED_PROBE_TARGETS.map((id) => ({ id, name: id, probes: 0, ok: 0 })), days: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify(validProbes(t)), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const ok = await waitForFreshProbes(
+      { ...readConfig({ SMOKE_STATUS_READ_KEY: "k" }, parseArgs([])), apiBase: "https://api-staging.dl.new", waitProbesSeconds: 60 },
+      { fetchImpl, clock: () => t, sleep: async (ms: number) => { t += ms; }, maxMs: 60_000 },
+    );
+    assert.equal(ok, true);
+    assert.equal(calls, 3);
+  });
+
+  it("gives up at the deadline and reports false", async () => {
+    let t = NOW;
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls++;
+      return new Response(JSON.stringify({ targets: [], days: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const ok = await waitForFreshProbes(
+      { ...readConfig({ SMOKE_STATUS_READ_KEY: "k" }, parseArgs([])), apiBase: "https://api-staging.dl.new", waitProbesSeconds: 30 },
+      { fetchImpl, clock: () => t, sleep: async (ms: number) => { t += ms; }, maxMs: 30_000 },
+    );
+    assert.equal(ok, false);
+    assert.equal(calls, 3, "polled at 0s, 15s and 30s");
+  });
+
+  it("does nothing without a status read key or a wait", async () => {
+    let calls = 0;
+    const fetchImpl = async () => { calls++; return new Response("{}", { status: 200 }); };
+    assert.equal(await waitForFreshProbes({ ...readConfig({}, parseArgs([])), waitProbesSeconds: 60 }, { fetchImpl }), false);
+    assert.equal(await waitForFreshProbes({ ...readConfig({ SMOKE_STATUS_READ_KEY: "k" }, parseArgs([])), waitProbesSeconds: 0 }, { fetchImpl }), false);
+    assert.equal(calls, 0);
   });
 });

@@ -1,0 +1,325 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  ALIASES,
+  DEFAULT_PROD_URL,
+  DEFAULT_STAGING_URL,
+  STRIP_KEYS,
+  canonicalKey,
+  guardErrors,
+  namedSetting,
+  parseArgs,
+  seedPlan,
+  seedStaging,
+  staleOverrideKeys,
+  stripReason,
+} from "../scripts/seed-staging-config.mjs";
+
+/**
+ * ENG-802: the prod-settings seed for staging. Its strip list is the security boundary: nothing
+ * per-user or secret-like may ever be POSTed to staging, and stale staging overrides are cleared
+ * so staging mirrors prod.
+ */
+
+/** A prod-shaped overrides object: routing/product settings plus every kind of per-user value. */
+function prodOverrides(): Record<string, unknown> {
+  return {
+    weeklyTokens: 50_000_000,
+    freePlan: "on",
+    openAdmission: true,
+    "providerModels.deepinfra": ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro"],
+    "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100,
+    "providerPersonWeeklyUsd.autoloops": null,
+    promoEndsAt: 1797839999000,
+    topupPacks: [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }],
+    // per-user / account-keyed: never copied
+    blockedEmails: ["someone@example.com", "@bad.example"],
+    moderationAllowlist: ["ra-co88", "1310875066593800"],
+    freePlanAllowlist: ["noahfarb1027-cmd"],
+    freeForever: [186923637],
+    "providerAllowlist.fireworks": [12345],
+    planStackedUntil: { "1158749342438678": 1799177636000 },
+    tryKeyBlockedIps: ["203.0.113.0/24"],
+    tryKeyInternalDevices: ["eng706-live-tor"],
+    pilotEmails: ["pilot@example.com"],
+    e2eAllowlist: ["e2e@example.com"],
+    // live Stripe object id: never copied
+    promoCouponId: "dlnew-dec21-50",
+  };
+}
+
+describe("strip list: secret-like and per-user settings are never copied", () => {
+  it("drops every per-user setting by name with its reason", () => {
+    for (const key of [
+      "blockedEmails",
+      "moderationAllowlist",
+      "freePlanAllowlist",
+      "freeForever",
+      "providerAllowlist.fireworks",
+      "planStackedUntil",
+      "tryKeyBlockedIps",
+      "tryKeyInternalDevices",
+      "pilotEmails",
+      "e2eAllowlist",
+      "promoCouponId",
+    ]) {
+      assert.equal(typeof stripReason(key), "string", `${key} must be stripped`);
+    }
+    assert.equal(stripReason("blockedEmails"), "emails");
+    assert.equal(stripReason("planStackedUntil"), "account ids");
+    assert.equal(stripReason("providerAllowlist.fireworks"), "account ids");
+    assert.equal(stripReason("promoCouponId"), "live Stripe object id");
+    for (const key of Object.keys(STRIP_KEYS)) assert.equal(typeof stripReason(key), "string", key);
+  });
+
+  it("strips any setting whose name looks like a secret or an allowlist (defense in depth)", () => {
+    for (const key of ["stripeSecretKey", "adminPassword", "providerCredential", "alertWebhookUrl", "someApiKey", "privateNote", "authBearer", "modelAllowlist", "x_api_key"]) {
+      assert.equal(typeof stripReason(key), "string", `${key} must be stripped`);
+    }
+  });
+
+  it("keeps ordinary routing and product settings", () => {
+    for (const key of ["weeklyTokens", "freePlan", "openAdmission", "providerModels.deepinfra", "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017", "providerPersonWeeklyUsd.autoloops", "promoEndsAt", "promoLabel", "topupPacks", "planTokens.plus.kimi", "cardTrial"]) {
+      assert.equal(stripReason(key), undefined, `${key} must be kept`);
+    }
+  });
+});
+
+describe("seedPlan: split prod's overrides", () => {
+  it("keeps the settings, strips the rest, and sends null as none", () => {
+    const overrides = prodOverrides();
+    const before = JSON.stringify(overrides);
+    const { kept, stripped } = seedPlan(overrides);
+    assert.equal(JSON.stringify(overrides), before, "seedPlan must not mutate prod's overrides");
+    assert.equal(kept.weeklyTokens, 50_000_000);
+    assert.equal(kept["providerModels.deepinfra"], overrides["providerModels.deepinfra"]);
+    assert.equal(kept["providerPersonWeeklyUsd.autoloops"], "none", "a stored null becomes none (null would clear the override)");
+    assert.equal("blockedEmails" in kept, false);
+    assert.equal("promoCouponId" in kept, false);
+    assert.equal("planStackedUntil" in kept, false);
+    const strippedKeys = stripped.map((s) => s.key).sort();
+    assert.deepEqual(strippedKeys, [
+      "blockedEmails",
+      "e2eAllowlist",
+      "freeForever",
+      "freePlanAllowlist",
+      "moderationAllowlist",
+      "pilotEmails",
+      "planStackedUntil",
+      "promoCouponId",
+      "providerAllowlist.fireworks",
+      "tryKeyBlockedIps",
+      "tryKeyInternalDevices",
+    ]);
+    for (const s of stripped) assert.equal(typeof s.reason, "string");
+  });
+
+  it("handles a missing or non-object overrides field", () => {
+    assert.deepEqual(seedPlan(undefined), { kept: {}, stripped: [] });
+    assert.deepEqual(seedPlan([]), { kept: {}, stripped: [] });
+  });
+});
+
+describe("staleOverrideKeys: staging mirrors prod exactly", () => {
+  it("clears staging overrides prod does not have", () => {
+    const { kept } = seedPlan(prodOverrides());
+    const staging = { weeklyTokens: 1, "providerStatus.deepinfra": "on", blockedEmails: ["x@example.com"] };
+    assert.deepEqual(staleOverrideKeys(staging, Object.keys(kept)).sort(), ["blockedEmails", "providerStatus.deepinfra"]);
+  });
+
+  it("treats old setting aliases as their canonical setting on both sides", () => {
+    assert.equal(ALIASES["firstChoicePercent.openrelay.deepseek-v4.1-flash-1017"], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214");
+    assert.equal(canonicalKey("firstChoicePercent.openrelay.deepseek-v4.1-flash-1017"), "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214");
+    // Prod keeps the old 1017 alias; staging stores the canonical 1214 setting: not stale.
+    assert.deepEqual(staleOverrideKeys({ "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214": 100 }, ["firstChoicePercent.openrelay.deepseek-v4.1-flash-1017"]), []);
+    // And the other way round.
+    assert.deepEqual(staleOverrideKeys({ "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100 }, ["firstChoicePercent.openrelay.deepseek-v4.1-flash-1214"]), []);
+  });
+});
+
+describe("guardErrors and namedSetting", () => {
+  it("refuses a prod host as the staging URL and identical URLs", () => {
+    assert.deepEqual(guardErrors({ prodUrl: DEFAULT_PROD_URL, stagingUrl: DEFAULT_STAGING_URL }), []);
+    assert.match(guardErrors({ prodUrl: DEFAULT_PROD_URL, stagingUrl: "https://api.dl.new" }).join("; "), /production host/);
+    assert.match(guardErrors({ prodUrl: DEFAULT_PROD_URL, stagingUrl: "https://free.directionallylocal.com" }).join("; "), /production host/);
+    assert.match(guardErrors({ prodUrl: DEFAULT_STAGING_URL, stagingUrl: DEFAULT_STAGING_URL }).join("; "), /same/);
+  });
+
+  it("parses the setting name out of an admin config error", () => {
+    assert.equal(namedSetting('"someOldSetting" isn\'t a runtime setting. Use weeklyTokens, ...'), "someOldSetting");
+    assert.equal(namedSetting("weeklyTokens must be a whole number of tokens, 0 to 9000000000000000 (or null to go back to the env value)."), "weeklyTokens");
+    assert.equal(namedSetting("Something else went wrong."), undefined);
+  });
+});
+
+interface Recorded {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: any;
+}
+
+interface AdminConfig {
+  overrides: Record<string, unknown>;
+}
+
+/** Fake prod + staging admin servers. Prod answers GET /admin/config; staging answers GET/POST. */
+function fakeAdmin(prodConfig: AdminConfig, stagingConfig: AdminConfig, options: { rejectSetting?: string; stagingRequiresToken?: string; prodRequiresToken?: string; refreshToken?: string } = {}) {
+  const calls: Recorded[] = [];
+  const fetchImpl = async (input: any, init: any = {}) => {
+    const url = new URL(String(input));
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(init.headers ?? {})) headers[k.toLowerCase()] = String(v);
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ url: url.origin + url.pathname, method: init.method ?? "GET", headers, body });
+    const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+    const isProd = url.hostname === "prod.test";
+    const expected = isProd ? (options.prodRequiresToken ?? "prod-token") : (options.stagingRequiresToken ?? "staging-token");
+    if (url.pathname === "/admin/session" && init.method === "POST") {
+      if (body?.refresh_token !== (options.refreshToken ?? "refresh-123")) return json({ error: { code: "invalid_grant", message: "bad refresh" } }, 401);
+      return json({ access_token: expected, token_type: "Bearer", expires_in: 3600 });
+    }
+    if (url.pathname === "/admin/config") {
+      if (headers.authorization !== `Bearer ${expected}`) return json({ error: { code: "invalid_token", message: "Admins only: sign in at /admin." } }, 401);
+      if (isProd) {
+        if ((init.method ?? "GET") !== "GET") return json({ error: { code: "method_not_allowed", message: "read only" } }, 405);
+        return json(prodConfig);
+      }
+      if (init.method === "POST") {
+        if (options.rejectSetting && options.rejectSetting in (body ?? {})) {
+          return json({ error: { code: "invalid_request", message: `"${options.rejectSetting}" isn't a runtime setting. Use weeklyTokens, ...` } }, 400);
+        }
+        for (const [key, value] of Object.entries(body ?? {})) {
+          if (value === null) delete stagingConfig.overrides[key];
+          else stagingConfig.overrides[key] = value;
+        }
+      }
+      return json(stagingConfig);
+    }
+    return json({ error: { code: "not_found", message: url.pathname } }, 404);
+  };
+  return { calls, fetchImpl };
+}
+
+describe("seedStaging: end to end against fake prod and staging", () => {
+  it("copies prod's safe settings, strips per-user ones, clears stale staging overrides and never sends a secret", async () => {
+    const prod: AdminConfig = { overrides: prodOverrides() };
+    const staging: AdminConfig = { overrides: { weeklyTokens: 1, "providerStatus.deepinfra": "on", blockedEmails: ["old@example.com"] } };
+    const { calls, fetchImpl } = fakeAdmin(prod, staging);
+    const summary = await seedStaging({
+      prodUrl: "https://prod.test",
+      stagingUrl: "https://staging.test",
+      prod: { token: "prod-token" },
+      staging: { token: "staging-token" },
+      fetchImpl,
+    });
+
+    assert.equal(summary.prodOverrides, 19);
+    // kept: weeklyTokens, freePlan, openAdmission, providerModels.deepinfra, firstChoicePercent (old alias), providerPersonWeeklyUsd.autoloops, promoEndsAt, topupPacks
+    assert.equal(summary.copied, 8);
+    assert.equal(summary.stripped.length, 11);
+    assert.deepEqual(summary.clearedKeys.sort(), ["blockedEmails", "providerStatus.deepinfra"]);
+
+    const posts = calls.filter((c) => c.url === "https://staging.test/admin/config" && c.method === "POST");
+    assert.equal(posts.length, 2, "one POST for the kept settings, one to clear the stale overrides");
+    const copied = posts[0]!.body;
+    for (const key of ["blockedEmails", "moderationAllowlist", "freePlanAllowlist", "freeForever", "providerAllowlist.fireworks", "planStackedUntil", "tryKeyBlockedIps", "tryKeyInternalDevices", "pilotEmails", "e2eAllowlist", "promoCouponId"]) {
+      assert.equal(key in copied, false, `${key} must never be POSTed to staging`);
+    }
+    assert.equal(copied["providerPersonWeeklyUsd.autoloops"], "none");
+    assert.equal(copied["providerModels.deepinfra"][0], "deepseek/deepseek-v4.1-flash-1017");
+    assert.deepEqual(posts[1]!.body, { blockedEmails: null, "providerStatus.deepinfra": null });
+    assert.equal("old@example.com" in staging.overrides, false);
+    // The tokens are never part of the summary.
+    assert.equal(JSON.stringify(summary).includes("prod-token"), false);
+    assert.equal(JSON.stringify(summary).includes("staging-token"), false);
+    // Staging ends up with exactly the kept settings (plus the alias-keyed one).
+    assert.equal(staging.overrides.weeklyTokens, 50_000_000);
+    assert.equal(staging.overrides["providerPersonWeeklyUsd.autoloops"], "none");
+  });
+
+  it("exchanges refresh tokens at /admin/session when no bearer token is given", async () => {
+    const prod: AdminConfig = { overrides: { weeklyTokens: 50_000_000 } };
+    const staging: AdminConfig = { overrides: {} };
+    const { calls, fetchImpl } = fakeAdmin(prod, staging);
+    const summary = await seedStaging({
+      prodUrl: "https://prod.test",
+      stagingUrl: "https://staging.test",
+      prod: { refreshToken: "refresh-123" },
+      staging: { refreshToken: "refresh-123" },
+      fetchImpl,
+    });
+    assert.equal(summary.copied, 1);
+    assert.equal(calls.filter((c) => c.url.endsWith("/admin/session")).length, 2);
+  });
+
+  it("drops one setting staging refuses (an old name) and copies the rest", async () => {
+    const prod: AdminConfig = { overrides: { weeklyTokens: 50_000_000, someOldSetting: 1, freePlan: "on" } };
+    const staging: AdminConfig = { overrides: {} };
+    const { calls, fetchImpl } = fakeAdmin(prod, staging, { rejectSetting: "someOldSetting" });
+    const summary = await seedStaging({
+      prodUrl: "https://prod.test",
+      stagingUrl: "https://staging.test",
+      prod: { token: "prod-token" },
+      staging: { token: "staging-token" },
+      fetchImpl,
+    });
+    assert.equal(summary.copied, 2);
+    assert.equal(summary.skipped.length, 1);
+    assert.equal(summary.skipped[0]!.key, "someOldSetting");
+    assert.match(summary.skipped[0]!.error, /isn't a runtime setting/);
+    assert.equal(staging.overrides.weeklyTokens, 50_000_000);
+    assert.equal("someOldSetting" in staging.overrides, false);
+    assert.equal(calls.filter((c) => c.method === "POST").length, 2, "the failed batch, the retry, then no clear needed");
+  });
+
+  it("fails loudly when the prod or staging credential is missing or refused", async () => {
+    const { fetchImpl } = fakeAdmin({ overrides: {} }, { overrides: {} });
+    await assert.rejects(
+      seedStaging({ prodUrl: "https://prod.test", stagingUrl: "https://staging.test", prod: {}, staging: { token: "staging-token" }, fetchImpl }),
+      /no prod admin credential/,
+    );
+    await assert.rejects(
+      seedStaging({ prodUrl: "https://prod.test", stagingUrl: "https://staging.test", prod: { token: "wrong" }, staging: { token: "staging-token" }, fetchImpl }),
+      /GET https:\/\/prod\.test\/admin\/config 401/,
+    );
+    await assert.rejects(
+      seedStaging({ prodUrl: "https://prod.test", stagingUrl: "https://staging.test", prod: { token: "prod-token" }, staging: { token: "wrong" }, fetchImpl }),
+      /GET https:\/\/staging\.test\/admin\/config 401/,
+    );
+    await assert.rejects(
+      seedStaging({ prodUrl: "https://prod.test", stagingUrl: "https://api.dl.new", prod: { token: "prod-token" }, staging: { token: "staging-token" }, fetchImpl }),
+      /production host/,
+    );
+  });
+
+  it("dry run reports what it would do without writing to staging", async () => {
+    const staging: AdminConfig = { overrides: { weeklyTokens: 1, "providerStatus.deepinfra": "on" } };
+    const { calls, fetchImpl } = fakeAdmin({ overrides: prodOverrides() }, staging);
+    const summary = await seedStaging({
+      prodUrl: "https://prod.test",
+      stagingUrl: "https://staging.test",
+      prod: { token: "prod-token" },
+      staging: { token: "staging-token" },
+      fetchImpl,
+      dryRun: true,
+    });
+    assert.equal(summary.copied, 8);
+    assert.deepEqual(summary.clearedKeys, ["providerStatus.deepinfra"]);
+    assert.equal(calls.some((c) => c.method === "POST"), false);
+    assert.equal(staging.overrides["providerStatus.deepinfra"], "on");
+  });
+
+  it("parses its CLI flags", () => {
+    assert.deepEqual(parseArgs(["--prod-url=https://p.test", "--staging-url=https://s.test", "--dry-run", "--json"]), {
+      prodUrl: "https://p.test",
+      stagingUrl: "https://s.test",
+      dryRun: true,
+      json: true,
+      help: false,
+    });
+    assert.equal(parseArgs([]).prodUrl, DEFAULT_PROD_URL);
+    assert.equal(parseArgs([]).stagingUrl, DEFAULT_STAGING_URL);
+    assert.throws(() => parseArgs(["--nope"]), /unknown argument/);
+  });
+});

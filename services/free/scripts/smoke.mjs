@@ -16,6 +16,11 @@
 //   - every plan model answers through api.*: DeepSeek, Kimi, Hy4, GLM with SMOKE_API_KEY and
 //     Ultra Fast with SMOKE_FAST_API_KEY (checked to be on a Fast plan), each without an
 //     x-dl-fallback header (a model that fell back is not answering).
+//   - every model id /v1/plans lists answers a 1-token request (max_tokens: 1, 200 and no
+//     x-dl-fallback; empty content is expected at 1 token), so a renamed or dead id fails here
+//     before it reaches prod (ENG-802). Fast-plan ids use SMOKE_FAST_API_KEY, the rest SMOKE_API_KEY.
+//   - --wait-probes=SECONDS waits before the checks until the status probes are fresh (a fresh
+//     staging Worker gets its first probes from the 5-minute cron trigger).
 //   - admin config reads: GET /v1/admin/config with an admin bearer (SMOKE_ADMIN_TOKEN) or a
 //     refresh token exchanged at POST /admin/session (SMOKE_ADMIN_REFRESH_TOKEN).
 //   - --staging only: POST /web/checkout/plan creates a Stripe TEST-mode Checkout Session
@@ -224,16 +229,58 @@ export function stagingGuardErrors(config) {
 
 /** Parse argv for the CLI. Only the flags this script owns. */
 export function parseArgs(argv) {
-  const args = { staging: false, json: false, help: false, apiBase: undefined, siteUrl: undefined };
+  const args = { staging: false, json: false, help: false, apiBase: undefined, siteUrl: undefined, waitProbes: 0 };
   for (const arg of argv) {
     if (arg === "--staging") args.staging = true;
     else if (arg === "--json") args.json = true;
     else if (arg === "--help" || arg === "-h") args.help = true;
     else if (arg.startsWith("--api-base=")) args.apiBase = arg.slice("--api-base=".length);
     else if (arg.startsWith("--site-url=")) args.siteUrl = arg.slice("--site-url=".length);
-    else throw new Error(`unknown argument: ${arg}`);
+    else if (arg.startsWith("--wait-probes=")) {
+      const seconds = Number(arg.slice("--wait-probes=".length));
+      if (!Number.isFinite(seconds) || seconds < 0) throw new Error("--wait-probes must be a number of seconds (0 or more)");
+      args.waitProbes = seconds;
+    } else throw new Error(`unknown argument: ${arg}`);
   }
   return args;
+}
+
+/** Every model id /v1/plans lists, in order: [{ model, fast }] (fast: listed on a Fast plan). */
+export function planModelIds(catalog) {
+  const byModel = new Map();
+  const add = (entry, fast) => {
+    if (!entry || typeof entry.model !== "string" || entry.model === "") return;
+    const existing = byModel.get(entry.model);
+    if (existing === undefined) byModel.set(entry.model, { model: entry.model, fast });
+    else if (fast) existing.fast = true;
+  };
+  for (const plan of Array.isArray(catalog?.plans) ? catalog.plans : []) {
+    for (const entry of Array.isArray(plan?.models) ? plan.models : []) add(entry, false);
+  }
+  for (const plan of Array.isArray(catalog?.fastPlans) ? catalog.fastPlans : []) {
+    for (const entry of Array.isArray(plan?.models) ? plan.models : []) add(entry, true);
+  }
+  return [...byModel.values()];
+}
+
+/**
+ * Poll GET /v1/health/uptime?days=2 until the status probes are fresh for every target, or
+ * `maxMs` elapses. Never throws; the status-probes check reports the final state.
+ */
+export async function waitForFreshProbes(config, { fetchImpl = fetch, clock = () => Date.now(), sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), maxMs = config.waitProbesSeconds * 1000 } = {}) {
+  if (!config.statusReadKey || !(maxMs > 0)) return false;
+  const deadline = clock() + maxMs;
+  for (;;) {
+    try {
+      const { response, body } = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/health/uptime?days=2"), { headers: { authorization: `Bearer ${config.statusReadKey}`, "cache-control": "no-cache" } }, config.timeoutMs);
+      if (response.status === 200 && probeFreshnessErrors(body, clock(), config.probeMaxAgeHours).length === 0) return true;
+    } catch {
+      // a not-yet-reachable Worker or a timeout: keep polling until the deadline
+    }
+    const left = deadline - clock();
+    if (left <= 0) return false;
+    await sleep(Math.min(15_000, left));
+  }
 }
 
 /** Read a credential from the env value or its *_FILE path (never echoed). */
@@ -258,6 +305,7 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     expectBuild: String(env.SMOKE_EXPECT_BUILD ?? "").trim(),
     probeMaxAgeHours: Number.isFinite(Number(env.SMOKE_PROBE_MAX_AGE_HOURS)) && Number(env.SMOKE_PROBE_MAX_AGE_HOURS) > 0 ? Number(env.SMOKE_PROBE_MAX_AGE_HOURS) : 1,
     timeoutMs: Number.isFinite(Number(env.SMOKE_TIMEOUT_MS)) && Number(env.SMOKE_TIMEOUT_MS) > 0 ? Number(env.SMOKE_TIMEOUT_MS) : 60_000,
+    waitProbesSeconds: Number.isFinite(args.waitProbes) && args.waitProbes > 0 ? args.waitProbes : 0,
     apiKey: credential(env, "SMOKE_API_KEY"),
     fastApiKey: credential(env, "SMOKE_FAST_API_KEY"),
     adminToken: credential(env, "SMOKE_ADMIN_TOKEN"),
@@ -282,13 +330,14 @@ async function fetchJson(fetchImpl, url, init, timeoutMs) {
  * Run every check and return { ok, checks: [{ name, ok, detail }], skipped: [{ name, detail }] }.
  * `fetchImpl` is injectable for tests; `now` is injectable for the probe freshness check.
  */
-export async function runSmoke(config, { fetchImpl = fetch, now = Date.now() } = {}) {
+export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), clock = () => Date.now(), sleep } = {}) {
   // Staging mode writes (the test-mode Checkout Session), so refuse before any request when the
   // API or site is production. This is the default --staging run: both default hosts are prod.
   if (config.staging) {
     const guardErrors = stagingGuardErrors(config);
     if (guardErrors.length) return { ok: false, checks: [{ name: "staging-guard", ok: false, detail: guardErrors.join("; ") }], skipped: [] };
   }
+  if (config.waitProbesSeconds > 0) await waitForFreshProbes(config, { fetchImpl, clock, ...(sleep ? { sleep } : {}) });
   const checks = [];
   const skipped = [];
   const record = (name, ok, detail) => {
@@ -334,9 +383,11 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now() } =
   });
 
   // 3. /v1/plans matches the decisions log.
+  let catalog;
   await guard("plans", async () => {
     const { response, body, text } = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/plans"), {}, config.timeoutMs);
     if (response.status !== 200) return { ok: false, detail: `GET /v1/plans ${statusLine(response.status)} ${firstLine(text, 100)}` };
+    if (body && typeof body === "object") catalog = body;
     const problems = planCatalogErrors(body);
     if (problems.length) return { ok: false, detail: problems.join("; ") };
     const standard = body.plans.map((p) => `${p.id} $${p.priceUsd}`).join(", ");
@@ -401,6 +452,34 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now() } =
   });
   // Keep DeepSeek-standalone check ordering clear: the Fast check is its own check above.
 
+  // 5b. Every model id /v1/plans lists answers a 1-token request: a renamed or dead id fails here.
+  const planModels = planModelIds(catalog);
+  if (planModels.length === 0) {
+    await guard("models:plan-ids", async () => ({ ok: false, detail: "no model ids in /v1/plans (the plans check above failed)" }));
+  } else {
+    for (const { model, fast } of planModels) {
+      await guard(`models:plan:${model}`, async () => {
+        const key = fast ? config.fastApiKey : config.apiKey;
+        if (!key) return { ok: false, detail: `missing ${fast ? "SMOKE_FAST_API_KEY" : "SMOKE_API_KEY"}` };
+        const { response, body, text } = await fetchJson(
+          fetchImpl,
+          joinUrl(config.apiBase, "/v1/chat/completions"),
+          // 1 token: no content is expected (reasoning models spend tokens before content); this
+          // proves the id routes and answers without falling back.
+          { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) },
+          config.timeoutMs,
+        );
+        const fallback = response.headers.get("x-dl-fallback");
+        if (response.status !== 200) {
+          const error = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
+          return { ok: false, detail: `${model}: ${statusLine(response.status)} ${error}` };
+        }
+        if (fallback) return { ok: false, detail: `${model}: fell back to ${fallback} (x-dl-fallback)` };
+        return { ok: true, detail: `${model}: 200 (1 token)` };
+      });
+    }
+  }
+
   // 6. Admin config reads.
   await guard("admin-config", async () => {
     let token = config.adminToken;
@@ -461,7 +540,7 @@ async function main() {
     process.exit(2);
   }
   if (args.help) {
-    console.log("Usage: node services/free/scripts/smoke.mjs [--staging] [--json] [--api-base=URL] [--site-url=URL]");
+    console.log("Usage: node services/free/scripts/smoke.mjs [--staging] [--json] [--api-base=URL] [--site-url=URL] [--wait-probes=SECONDS]");
     console.log("See the header of services/free/scripts/smoke.mjs for the env vars and checks.");
     return;
   }
