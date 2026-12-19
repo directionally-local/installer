@@ -8878,6 +8878,16 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       providerRefusals: await directory(c).providerRefusalAccounts({ since: now - days * DAY_MS, limit: PROVIDER_REFUSAL_TOP_ACCOUNTS, adminIds: [...c.config.adminGithubIds] }),
     });
   }
+  if (method === "GET" && rest === "customer-supplier-cost.json") {
+    const sinceRaw = c.url.searchParams.get("since");
+    const untilRaw = c.url.searchParams.get("until");
+    const since = Number(sinceRaw);
+    const until = Number(untilRaw);
+    if (!sinceRaw?.trim() || !untilRaw?.trim() || !Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || since >= until || until - since > 60 * DAY_MS || until > now) {
+      return apiError(400, "invalid_request", "Use integer epoch ms, 0 <= since < until <= now, window <= 60 days.");
+    }
+    return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays }));
+  }
   if (method === "GET" && rest === "provider-report.json") {
     // Per-upstream, per-week aggregates for a provider report. ?since= and ?until= are epoch ms,
     // required, integers, until > since, window <= 60 days.
