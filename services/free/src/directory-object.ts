@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isRawTelemetryTable, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
@@ -24,7 +25,7 @@ import { capHitHistory, dailyCohorts, dashboardData, installBreakdown, median, n
 import type { CleanEvent, GpuCount } from "./events.js";
 import { healthData, type HealthData, type HealthWindow } from "./health-data.js";
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
-import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
+import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, queueStartedAlert, totalSpendAlert, weeklySpendAlert, type Alert, type DigestUsage, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { DIRECTORY_MODEL_COLUMNS, hasLegacyDirectoryKeys, hasStoredModelId, MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
 import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
@@ -5818,8 +5819,8 @@ export class DirectoryObject extends DurableObject {
   /**
    * Logs one request. With the effective settings (`policy`), also returns the alerts it
    * triggered: free spend crossing a threshold of either cap, the host's failure rate over
-   * the last hour passing 20%, or Luminal slowing people down (or back to normal), which
-   * needs `serving` for the email. Each one is marked sent here, so it fires once.
+   * the last hour passing 20%, and credit/spend milestones. Each is marked sent here.
+   * The optional legacy `serving` argument is retained for rolling RPC compatibility.
    */
   async recordRequest(record: RequestRecord, policy?: Policy, serving?: ServingContext): Promise<Alert[]> {
     const alerts: Alert[] = [];
@@ -6037,6 +6038,19 @@ export class DirectoryObject extends DurableObject {
           failed,
         );
         this.ctx.storage.sql.exec("DELETE FROM upstream_failure_minutes WHERE minute < ?", minute - 60);
+        // Reporting only: one observation per recorded attempt, with timeouts disjoint from
+        // provider failures. Never subtract timeouts from the existing safety counts above.
+        if (failed || outcome === "timeout") {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO upstream_failure_observations (minute, upstream, model, timeouts, content_timeouts, provider_failures) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (minute, upstream, model) DO UPDATE SET timeouts = timeouts + excluded.timeouts, content_timeouts = content_timeouts + excluded.content_timeouts, provider_failures = provider_failures + excluded.provider_failures`,
+            minute, upstream, record.model,
+            outcome === "timeout" && record.ttfbMs == null ? 1 : 0,
+            outcome === "timeout" && record.ttfbMs != null ? 1 : 0,
+            outcome !== "timeout" && failed ? 1 : 0,
+          );
+        }
+        this.ctx.storage.sql.exec("DELETE FROM upstream_failure_observations WHERE minute < ?", minute - 60);
         // ENG-571: the user-visible signal. A request the client answered counts once, and one that
         // ended in an error the client saw counts as a failure too: a request the router served
         // after a failover is not an error. Admin traffic and abandoned requests never count.
@@ -6076,7 +6090,7 @@ export class DirectoryObject extends DurableObject {
         this.ctx.storage.sql.exec("DELETE FROM upstream_timings WHERE at < ?", record.at - TIMINGS_MAX_AGE_MS);
       }
       if (upstream === "luminal") {
-        this.ctx.storage.sql.exec("INSERT INTO luminal_outcomes (at, github_id, outcome) VALUES (?, ?, ?)", record.at, record.githubId, outcome);
+        // Legacy luminal_outcomes schema retained, but no longer written.
         if (policy && credit > 0) alerts.push(...this.#creditAlerts(record.at, policy, "luminal"));
       }
       if (upstream === "openai" && policy && openaiCredit > 0) alerts.push(...this.#creditAlerts(record.at, policy, "openai"));
@@ -6085,12 +6099,7 @@ export class DirectoryObject extends DurableObject {
         const milestone = this.#milestoneAlert(record.at);
         if (milestone) alerts.push(milestone);
       }
-      // Every request checks, whoever served it: after a switch to OpenRouter, OpenRouter's
-      // traffic is what notices the 30 quiet minutes that end a slow-down.
-      if (policy && serving) {
-        const slow = this.#luminalSlowAlert(record.at, serving);
-        if (slow) alerts.push(slow);
-      }
+      // ENG-821: retired Luminal-only slowdown/recovery emissions; multi-provider safety owns incidents.
       if (record.host) {
         const failed = record.hostFailure ? 1 : 0;
         this.ctx.storage.sql.exec(
@@ -6321,7 +6330,12 @@ export class DirectoryObject extends DurableObject {
    */
   #milestoneAlert(now: number): Alert | undefined {
     const spend = this.#spendSync(now);
-    const cashUsd = spend.totalSpentUsd + spend.adminTotalSpentUsd;
+    const cash = this.ctx.storage.sql.exec<{ total: number; week: number }>(
+      "SELECT COALESCE(SUM(usd + admin_usd + paid_usd + internal_usd), 0) AS total, COALESCE(SUM(CASE WHEN week_start = ? THEN usd + admin_usd + paid_usd + internal_usd ELSE 0 END), 0) AS week FROM spend_weeks", weekStart(now),
+    ).one();
+    const cashUsd = cash.total;
+    const providerTotals = providerSpend(this.ctx.storage.sql, now, spend).usedUsd;
+    const registryWeek = this.ctx.storage.sql.exec<{ usd: number }>("SELECT COALESCE(SUM(credit_usd), 0) AS usd FROM provider_credit_weeks WHERE week_start = ? AND provider != 'openrouter'", weekStart(now)).one().usd;
     const registry = this.ctx.storage.sql.exec<{ usd: number | null }>("SELECT SUM(credit_usd) AS usd FROM provider_credit_weeks WHERE provider != 'openrouter'").toArray()[0]?.usd ?? 0;
     const totalUsd = spend.openaiCreditUsedUsd + spend.creditUsedUsd + registry + cashUsd;
     const hit = milestoneCrossed(totalUsd, this.#sentThresholds("spend-milestone:"));
@@ -6330,7 +6344,7 @@ export class DirectoryObject extends DurableObject {
     const week = weekStart(now);
     const top = this.ctx.storage.sql
       .exec<{ login: string | null; github_id: number; usd: number }>(
-        `SELECT p.login AS login, r.github_id AS github_id, SUM(r.credit_usd) AS usd FROM requests r LEFT JOIN people p ON p.github_id = r.github_id
+        `SELECT p.login AS login, r.github_id AS github_id, SUM(CASE WHEN r.upstream = 'openrouter' THEN r.cost_usd ELSE r.credit_usd END) AS usd FROM requests r LEFT JOIN people p ON p.github_id = r.github_id
          WHERE r.at >= ? AND r.is_admin = 0 GROUP BY r.github_id ORDER BY usd DESC LIMIT 3`,
         week,
       )
@@ -6343,7 +6357,8 @@ export class DirectoryObject extends DurableObject {
       openaiUsd: spend.openaiCreditUsedUsd,
       luminalUsd: spend.creditUsedUsd,
       cashUsd,
-      weekUsd: spend.openaiCreditWeekUsd + spend.creditWeekUsd + spend.spentUsd + spend.adminSpentUsd,
+      weekUsd: spend.openaiCreditWeekUsd + spend.creditWeekUsd + registryWeek + cash.week,
+      providers: PROVIDERS.filter((p) => p.id !== "openrouter").map((p) => ({ name: p.name, usd: providerTotals[p.id] ?? 0 })),
       top,
     });
   }
@@ -6972,50 +6987,17 @@ export class DirectoryObject extends DurableObject {
     return creditPausedAlert(provider === "openai" ? spend.openaiCreditUsedUsd : spend.creditUsedUsd, balance, provider === "openai" ? "OpenAI" : "Luminal");
   }
 
-  /** Luminal's outcomes since `since` (exclusive), admins included. */
-  #luminalWindow(since: number): LuminalWindow {
-    const row = this.ctx.storage.sql
-      .exec<{ requests: number; rate_limited: number | null; errors: number | null; timeouts: number | null; people: number }>(
-        `SELECT COUNT(*) AS requests,
-                SUM(outcome = 'rate_limited') AS rate_limited, SUM(outcome = 'error') AS errors, SUM(outcome = 'timeout') AS timeouts,
-                COUNT(DISTINCT CASE WHEN outcome != 'ok' THEN github_id END) AS people
-         FROM luminal_outcomes WHERE at > ?`,
-        since,
-      )
-      .one();
-    return { requests: row.requests, rateLimited: row.rate_limited ?? 0, errors: row.errors ?? 0, timeouts: row.timeouts ?? 0, people: row.people };
+  /** ENG-821: durable dedupe only; observations contain no API keys or caller state. */
+  async internalRoutingAlerts(now: number, models: ModelAvailability[], budgets: WeeklyBudget[]): Promise<Alert[]> {
+    return this.ctx.storage.transactionSync(() => internalAlerts(this.ctx.storage.sql, now, models, budgets));
   }
 
-  /**
-   * Luminal slowing people down, over the last 10 minutes: 10% or more of at least 10 requests
-   * rate limited or failed, or 3 people hit. One email, then at most one more every 30
-   * minutes while it lasts; then one "back to normal" when the window is under 2% (with at
-   * least 10 requests) or nothing failed for 30 minutes after the last email. The incident is
-   * the `luminal-slow:open` key (its time is when it opened); each email is a key with a
-   * 30-minute bucket, and the recovery is keyed by the incident.
-   */
-  #luminalSlowAlert(now: number, serving: ServingContext): Alert | undefined {
-    const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM luminal_outcomes WHERE at <= ?", now - 3_600_000);
-    sql.exec("DELETE FROM alerts_sent WHERE key LIKE 'luminal-slow:%:%' AND at < ?", now - DAY_MS);
-    const window = this.#luminalWindow(now - SLOW_WINDOW_MS);
-    const opened = sql.exec<{ at: number }>("SELECT at FROM alerts_sent WHERE key = 'luminal-slow:open'").toArray()[0]?.at;
-    if (luminalSlow(window)) {
-      const last = sql.exec<{ at: number | null }>("SELECT MAX(at) AS at FROM alerts_sent WHERE key LIKE 'luminal-slow:alert:%'").one().at;
-      if (opened !== undefined && last !== null && now - last < SLOW_REPEAT_MS) return undefined;
-      if (!this.#markAlert(`luminal-slow:alert:${Math.floor(now / SLOW_REPEAT_MS)}`, now)) return undefined;
-      if (opened === undefined) this.#markAlert("luminal-slow:open", now);
-      return luminalSlowAlert(window, serving);
-    }
-    if (opened === undefined) return undefined;
-    const last = sql.exec<{ at: number | null }>("SELECT MAX(at) AS at FROM alerts_sent WHERE key LIKE 'luminal-slow:alert:%'").one().at ?? opened;
-    const quiet = this.#luminalWindow(now - SLOW_QUIET_MS);
-    const recovered =
-      (window.requests >= SLOW_MIN_REQUESTS && failuresOf(window) / window.requests < SLOW_RECOVERED_SHARE) || (now - last >= SLOW_QUIET_MS && failuresOf(quiet) === 0);
-    if (!recovered) return undefined;
-    sql.exec("DELETE FROM alerts_sent WHERE key = 'luminal-slow:open'");
-    if (!this.#markAlert(`luminal-slow:recovered:${opened}`, now)) return undefined;
-    return luminalRecoveredAlert({ window, quietRequests: quiet.requests, openedAt: opened, now }, serving);
+  /** Reporting only, over indexed minute buckets. No raw-log backfill; safety is unchanged. */
+  async upstreamFailureBreakdown(now: number, windowMinutes = 2): Promise<Array<{ upstream: string; model: string; timeouts: number; providerFailures: number; contentTimeouts?: number }>> {
+    return this.ctx.storage.sql.exec<{ upstream: string; model: string; timeouts: number; providerFailures: number; contentTimeouts: number }>(
+      "SELECT upstream, model, SUM(timeouts) AS timeouts, SUM(provider_failures) AS providerFailures, SUM(content_timeouts) AS contentTimeouts FROM upstream_failure_observations WHERE minute > ? AND minute <= ? GROUP BY upstream, model",
+      Math.floor(now / 60_000) - Math.max(1, Math.min(60, Math.floor(windowMinutes) || 2)), Math.floor(now / 60_000),
+    ).toArray().map(({ contentTimeouts, ...row }) => ({ ...row, ...(contentTimeouts > 0 ? { contentTimeouts } : {}) }));
   }
 
   /**
@@ -7078,7 +7060,7 @@ export class DirectoryObject extends DurableObject {
     const budget = creditBudget(policy);
     const weekCredit = budget.balanceUsd === policy.openaiCreditUsd && policy.openaiConfigured ? spend.openaiFreeCreditWeekUsd : spend.freeCreditWeekUsd;
     if (creditMode(policy) && budget.weeklyUsd !== undefined && weekCredit >= policy.queueThreshold * budget.weeklyUsd) {
-      return queueStartedAlert(weekCredit, budget.weeklyUsd, "credit");
+      return queueStartedAlert(weekCredit, budget.weeklyUsd, "credit", budget.provider === "openai" ? "OpenAI" : "Luminal");
     }
     return queueStartedAlert(spend.capWeekUsd, policy.globalWeeklyUsdCap);
   }
@@ -7978,9 +7960,8 @@ export class DirectoryObject extends DurableObject {
       },
       credit: { balanceUsd: policy.luminalCreditUsd, leftUsd: Math.max(0, round(policy.luminalCreditUsd - live.creditUsedUsd)) },
       providers: this.#providersAdmin(now, policy)
-        // OpenAI and Luminal have their own lines; a registry provider once it's on or has spent.
-        // A hidden provider (a per-person pilot) is never in the digest.
-        .filter((provider) => provider.kind === "registry" && providerSpec(provider.id).hidden !== true && (provider.status === "on" || provider.usedUsd > 0))
+        // Internal digest: include every provider that spent, even hidden pilots, and keyed OpenAI.
+        .filter((provider) => provider.id !== "luminal" && (provider.usedUsd > 0 || (provider.id === "openai" && policy.openaiConfigured) || (provider.kind === "registry" && providerSpec(provider.id).hidden !== true && provider.status === "on")))
         .map((provider) => ({ name: provider.name, status: provider.status, balanceUsd: provider.balanceUsd, leftUsd: provider.leftUsd, weekUsd: provider.userWeekUsd, weeklyUsd: provider.weeklyBudgetUsd ?? undefined })),
       queueWaiting: data.queue.waiting,
       paused: envPaused || this.#paused(),
@@ -8009,9 +7990,8 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * Requests and tokens of everyone but admins in [from, until), and the Luminal credit free
-   * usage took (as spend_weeks counts it). OpenRouter cash is everyone's, admins and paid
-   * usage included: the free tier runs on Luminal credit alone, so any of it is news.
+   * Requests and tokens of everyone but admins in [from, until), with free credit per provider.
+   * OpenRouter cash is all traffic, admins and paid usage included, explicitly labelled.
    */
   #usage(from: number, until: number): DigestUsage {
     const row = this.ctx.storage.sql
@@ -8031,6 +8011,9 @@ export class DirectoryObject extends DurableObject {
       tokensCached: row?.cached ?? 0,
       tokensOut: row?.tokens_out ?? 0,
       freeCreditUsd: round(row?.credit ?? 0),
+      providerCreditUsd: this.ctx.storage.sql.exec<{ upstream: string; usd: number }>(
+        "SELECT upstream, SUM(credit_usd) AS usd FROM requests WHERE at >= ? AND at < ? AND is_admin = 0 AND paid = 0 AND upstream != 'openrouter' GROUP BY upstream ORDER BY upstream", from, until,
+      ).toArray().map((r) => ({ name: PROVIDERS.find((p) => p.id === r.upstream)?.name ?? r.upstream, usd: round(r.usd) })),
       openRouterUsd: round(row?.cash ?? 0),
     };
   }
