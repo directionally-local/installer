@@ -1,0 +1,144 @@
+export const ASH_MENTION: string;
+export const PROBE_USER_AGENT: string;
+export const DEFAULT_MIN_REQUESTS: number;
+export const GRAPHQL_URL: string;
+export const TRAFFIC_QUERY: string;
+export function parseArgs(argv: string[]): {
+  config: string;
+  apiBase?: string;
+  healthBase?: string;
+  siteUrl?: string;
+  migrationsChanged: boolean;
+  gateSeconds?: string;
+  fullGateSeconds?: string;
+  probeIntervalSeconds?: string;
+  trafficIntervalSeconds?: string;
+  minRequests?: string;
+  skipSmoke: boolean;
+  noSlack: boolean;
+  cleanup: boolean;
+  stateFile?: string;
+  help: boolean;
+};
+export function deriveApiBase(wranglerConfig: Record<string, unknown>): string | undefined;
+export function deriveHealthBase(wranglerConfig: Record<string, unknown>): string | undefined;
+export function readConfig(env?: Record<string, string | undefined>, args?: ReturnType<typeof parseArgs>): {
+  config: string;
+  scriptName: string;
+  wranglerConfig: Record<string, any>;
+  staging: boolean;
+  environment: string;
+  apiBase: string;
+  healthBase: string;
+  siteUrl: string;
+  migrationsChanged: boolean;
+  wrangler: string;
+  gateSeconds: number;
+  fullGateSeconds: number;
+  probeIntervalSeconds: number;
+  trafficIntervalSeconds: number;
+  minRequests: number;
+  probeTimeoutMs: number;
+  skipSmoke: boolean;
+  noSlack: boolean;
+  cleanup: boolean;
+  stateFile: string;
+  accountId: string;
+  apiToken: string;
+  apiKey: string;
+  fastApiKey: string;
+  claudeKey: string;
+  slackWebhook: string;
+};
+export function versionOverrideHeader(scriptName: string, versionId: string): Record<string, string>;
+export function modelProbesFromPlans(body: unknown): Array<{ model: string; keyKind: "standard" | "fast" }>;
+export function parseDeploymentVersions(json: unknown): Array<{ versionId: string; percentage: number }>;
+export function parseDeploymentStatus(json: unknown): { versionId: string; percentage: number } | null;
+export function parseUploadedVersionId(output: string): string | null;
+export function parseVersionList(json: unknown): Array<{ id: string; createdOn: string }>;
+export function pickNewVersionId(entries: Array<{ id: string; createdOn: string }>, excludeId: string | null): string | null;
+export function rollbackCommand(config: { wrangler: string; config: string }, currentVersionId: string): string;
+export function isExceptionStatus(status: unknown): boolean;
+export function summarizeTraffic(
+  rows: unknown,
+  versionIds?: readonly string[],
+): Record<string, { requests: number; exceptions: number; serverErrors: number }>;
+export function evaluateGate(input?: {
+  probes?: Array<{ name: string; consecutiveFailures?: number; lastDetail?: string }>;
+  newTraffic?: { requests?: number; exceptions?: number; serverErrors?: number };
+  currentTraffic?: { requests?: number; exceptions?: number; serverErrors?: number };
+  minRequests?: number;
+  compareTraffic?: boolean;
+  trafficChecks?: { polls?: number; failures?: number; consecutiveFailures?: number; lastError?: string };
+  probeRequestsOk?: number;
+  final?: boolean;
+}): { ok: boolean; failures: Array<{ check: string; detail: string }>; notes: string[] };
+export function buildSlackText(info: Record<string, any>): string;
+export function queryTraffic(options: {
+  accountId: string;
+  apiToken: string;
+  scriptName: string;
+  from: number;
+  to: number;
+  fetchImpl?: typeof fetch;
+}): Promise<unknown[]>;
+export function runProbeRound(options: {
+  config: ReturnType<typeof readConfig>;
+  versionId: string;
+  modelList?: Array<{ model: string; keyKind: "standard" | "fast" }>;
+  fetchImpl?: typeof fetch;
+}): Promise<{ results: Array<{ name: string; ok: boolean; detail: string }>; modelList: Array<{ model: string; keyKind: "standard" | "fast" }> }>;
+export function runGate(options: {
+  config: ReturnType<typeof readConfig>;
+  mode: "split" | "full";
+  currentVersionId: string | null;
+  newVersionId: string;
+  deps: Record<string, any>;
+  log?: (line: string) => void;
+}): Promise<{
+  ok: boolean;
+  cancelled?: boolean;
+  failures: Array<{ check: string; detail: string }>;
+  notes: string[];
+  probes: Array<{ name: string; consecutiveFailures: number; lastDetail: string }>;
+  newTraffic: { requests: number; exceptions: number; serverErrors: number };
+  currentTraffic: { requests: number; exceptions: number; serverErrors: number };
+  probeRounds: number;
+  trafficPolls: number;
+  trafficPollFailures: number;
+  probeOkRequests: number;
+  probeRequestsSent: number;
+  elapsedMs: number;
+}>;
+export function runCanary(
+  config: ReturnType<typeof readConfig>,
+  deps?: Record<string, any>,
+): Promise<{
+  ok: boolean;
+  stage: string;
+  mode?: string;
+  currentVersionId: string | null;
+  newVersionId: string | null;
+  failures?: Array<{ check: string; detail: string }>;
+  error?: string;
+  gate?: {
+    ok: boolean;
+    cancelled?: boolean;
+    failures: Array<{ check: string; detail: string }>;
+    notes: string[];
+    probes: Array<{ name: string; consecutiveFailures: number; lastDetail: string }>;
+    newTraffic: { requests: number; exceptions: number; serverErrors: number };
+    currentTraffic: { requests: number; exceptions: number; serverErrors: number };
+    probeRounds: number;
+    trafficPolls: number;
+    trafficPollFailures: number;
+    probeOkRequests: number;
+    probeRequestsSent: number;
+    elapsedMs: number;
+  };
+}>;
+export function readStateFile(stateFile: string): Record<string, any>;
+export function runCleanup(
+  config: ReturnType<typeof readConfig>,
+  deps?: Record<string, any>,
+): Promise<{ ok: boolean; rolledBack: boolean }>;

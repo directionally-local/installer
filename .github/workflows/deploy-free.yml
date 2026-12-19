@@ -1,8 +1,15 @@
-# ENG-405: CI deploy for services/free — main → staging → smoke → one-click approval → prod → smoke, with rollback.
+# ENG-405 + ENG-803: CI deploy for services/free — main → staging → smoke → prod canary → smoke, with rollback.
 #
 # Runs after the CI workflow succeeds on main (never in parallel with it) and only for changes that
 # can affect the Worker (services/free, services/shared, the lockfile, tsconfig, this file). Also
-# runnable by hand from the Actions tab.
+# runnable by hand from the Actions tab:
+#   - workflow_dispatch input `staging_only`: skip the prod job even when FREE_CI_DEPLOY is on.
+#   - workflow_dispatch input `staging_canary`: the staging job deploys through canary.mjs (upload
+#     → 5% → 10-min gate → 100% or rollback) instead of a plain `wrangler deploy`.
+#   - workflow_dispatch input `full_deploy` (or a `Deploy: full` commit trailer): skip the 5%
+#     split and do a full deploy at 100% with the 5-min forced-probe gate — the escape hatch for
+#     a new Durable Object method, which a split would break on version skew. `migrations` in the
+#     wrangler config changing also takes the full path automatically.
 #
 # Rollout switch (ENG-802): automatic deploys (workflow_run on main) only run when the repo
 # variable FREE_CI_DEPLOY is 'true'. A manual workflow_dispatch always runs the staging job, so
@@ -19,8 +26,15 @@
 # pushes prod's /admin/config overrides to staging every 5 minutes, no secrets or per-user keys)
 # → smoke (every model id /v1/plans lists gets a 1-token request).
 #
-# Rollback: if the prod deploy succeeded and the post-deploy smoke or secret preflight fails, the
-# previous prod version is restored with `wrangler rollback`.
+# Prod deploy (ENG-803 / ENG-801): the prod job is a canary, not a plain `wrangler deploy`.
+# services/free/scripts/canary.mjs uploads a new version, sends 5% of traffic to it for 10 min
+# while forcing probes on the new version and comparing exceptions/5xx per version against the
+# current version, then promotes it to 100% or rolls back to <current>@100% and posts to
+# #product-eng. It also runs the smoke suite after the promote and rolls back if the smoke fails.
+# A commit that changes `migrations` in the wrangler config skips the split (full deploy + forced
+# probes for 5 min). A cancelled or failed job is rolled back by canary.mjs (SIGTERM handler) and
+# by the `if: cancelled() || failure()` cleanup step. Rollback by hand:
+#   npx --yes wrangler@4.156.2 versions deploy <version-id>@100% -y -c services/free/wrangler.cloudflare.jsonc
 
 name: Deploy services/free
 
@@ -30,6 +44,19 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      staging_only:
+        description: "Run only the staging job (no prod deploy)"
+        type: boolean
+        default: false
+      staging_canary:
+        description: "Deploy staging through canary.mjs (5% -> 10-min gate -> 100% or rollback)"
+        type: boolean
+        default: false
+      full_deploy:
+        description: "Skip the 5% split: full deploy at 100% + 5-min forced-probe gate (also: 'Deploy: full' commit trailer)"
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-free
@@ -53,6 +80,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       run: ${{ steps.diff.outputs.run }}
+      migrations: ${{ steps.diff.outputs.migrations }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,23 +89,54 @@ jobs:
       - id: diff
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          changed="$(git diff --name-only HEAD^1 HEAD)"
-          echo "changed files:"
-          printf '%s\n' "$changed"
-          if printf '%s\n' "$changed" | grep -qE '^(services/free/|services/shared/|package\.json$|package-lock\.json$|tsconfig[^/]*\.json$|\.github/workflows/deploy-free\.yml$)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
+            run=true
           else
-            echo "run=false" >> "$GITHUB_OUTPUT"
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            echo "changed files:"
+            printf '%s\n' "$changed"
+            if printf '%s\n' "$changed" | grep -qE '^(services/free/|services/shared/|package\.json$|package-lock\.json$|tsconfig[^/]*\.json$|\.github/workflows/deploy-free\.yml$)'; then
+              run=true
+            else
+              run=false
+            fi
           fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          # ENG-803: a change to `migrations` in the wrangler config cannot be a gradual (split)
+          # deploy: a Durable Object migration applies to the Worker as a whole. The canary then
+          # deploys at 100% and gates on forced probes only. Unknown diff -> true (safe).
+          migrations=true
+          if git rev-parse -q --verify "HEAD^1^{commit}" >/dev/null 2>&1 && git cat-file -e "HEAD^1:services/free/wrangler.cloudflare.jsonc" 2>/dev/null; then
+            migrations="$(node -e '
+              const { execFileSync } = require("node:child_process");
+              const read = (rev) => { try { return JSON.parse(execFileSync("git", ["show", rev + ":services/free/wrangler.cloudflare.jsonc"], { encoding: "utf8" })); } catch { return null; } };
+              const prev = read(process.argv[1]);
+              const cur = read("HEAD");
+              if (!cur) { process.stdout.write("true"); process.exit(0); }
+              const a = JSON.stringify(prev ? prev.migrations ?? null : null);
+              const b = JSON.stringify(cur.migrations ?? null);
+              process.stdout.write(a === b ? "false" : "true");
+            ' HEAD^1)"
+          fi
+          [ "$migrations" = "false" ] || migrations=true
+          # ENG-803 review: full-deploy escape hatch for a new Durable Object method (a split
+          # would fail on DO version skew): the `Deploy: full` commit trailer or the `full_deploy`
+          # dispatch input. Both mean the same as a migrations change: no split.
+          if [ "$migrations" != "true" ] && [ "${{ inputs.full_deploy }}" = "true" ]; then
+            migrations=true
+            echo "full deploy override: workflow_dispatch full_deploy=true"
+          fi
+          if [ "$migrations" != "true" ] && git log -1 --format=%B | grep -qiE '^Deploy:[[:space:]]*full[[:space:]]*$'; then
+            migrations=true
+            echo "full deploy override: Deploy: full commit trailer"
+          fi
+          echo "migrations=$migrations" >> "$GITHUB_OUTPUT"
+          echo "migrations changed / full deploy: $migrations"
 
   staging:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     environment: staging
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,10 +171,25 @@ jobs:
       - name: Derive the staging config from prod's (same vars, staging name/routes)
         run: node services/free/scripts/staging-config.mjs
       - name: Deploy to staging
+        if: inputs.staging_canary != true
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: npx --yes "$WRANGLER" deploy -c "$STAGING_CONFIG"
+      # ENG-803: staging canary (dispatch with staging_canary=true), same script as prod. The
+      # staging job's own smoke step runs after this one; --skip-smoke here keeps the canary's
+      # smoke from racing the staging settings seed.
+      - name: Canary deploy to staging (5% → 10-min gate → 100% or rollback)
+        if: inputs.staging_canary == true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
+          SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
+          SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
+          PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
+        run: |
+          node services/free/scripts/canary.mjs --config="$STAGING_CONFIG" --skip-smoke --state-file="$RUNNER_TEMP/canary-state.json" ${{ needs.changes.outputs.migrations == 'true' && '--migrations-changed' || '' }}
       - name: Preflight — staging Worker has its required secrets
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -133,12 +207,26 @@ jobs:
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           SMOKE_STRIPE_TEST_KEY: ${{ secrets.SMOKE_STRIPE_TEST_KEY }}
         run: node services/free/scripts/smoke.mjs --staging --api-base=https://api-staging.dl.new --site-url=https://staging.dl.new --wait-probes=420
+      # ENG-803 review: a cancelled or failed staging job must not leave a split behind.
+      - name: Canary cleanup — put the previous staging version back if a canary was interrupted
+        if: cancelled() || failure()
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
+        run: |
+          if [ -f "$STAGING_CONFIG" ]; then node services/free/scripts/canary.mjs --config="$STAGING_CONFIG" --cleanup --state-file="$RUNNER_TEMP/canary-state.json"; else echo "no staging config; skipping cleanup"; fi
 
   prod:
     needs: [changes, staging]
-    if: needs.changes.outputs.run == 'true' && (vars.FREE_CI_DEPLOY == 'true' || github.event_name != 'workflow_dispatch')
+    if: >-
+      needs.changes.outputs.run == 'true' &&
+      (vars.FREE_CI_DEPLOY == 'true' || github.event_name != 'workflow_dispatch') &&
+      inputs.staging_only != true
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
+    # No required reviewers on this environment (ENG-801 CTO call): merge is the approval, the
+    # canary is the gate.
     environment: production
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -159,29 +247,28 @@ jobs:
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
         run: node services/free/scripts/preflight.mjs --ci --allow-no-admin
-      - name: Deploy to prod
-        id: deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes "$WRANGLER" deploy -c "$PROD_CONFIG"
+      # Secrets belong to the Worker, not to a version, so check them before moving any traffic.
       - name: Preflight — prod Worker has its required secrets
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: node services/free/scripts/preflight.mjs --worker --config="$PROD_CONFIG"
-      - name: Smoke prod (read-only)
-        id: smoke
-        env:
-          SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
-          SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
-          SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
-        run: |
-          sleep 10
-          node services/free/scripts/smoke.mjs
-      - name: Roll back prod on smoke failure
-        if: failure() && steps.deploy.outcome == 'success'
+      - name: Canary deploy to prod (5% → 10-min gate → 100% or rollback + #product-eng post)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes "$WRANGLER" rollback -c "$PROD_CONFIG" --yes -m "smoke failed after deploy of ${{ github.event.workflow_run.head_sha || github.sha }}"
+          SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
+          SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
+          SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
+          PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
+        run: |
+          node services/free/scripts/canary.mjs --config="$PROD_CONFIG" --state-file="$RUNNER_TEMP/canary-state.json" ${{ needs.changes.outputs.migrations == 'true' && '--migrations-changed' || '' }}
+      # ENG-803 review: last-resort guard. If the job was cancelled, timed out or failed while a
+      # split was live (the SIGTERM handler did not finish), put <current>@100% back.
+      - name: Canary cleanup — put the previous version back if the canary was interrupted
+        if: cancelled() || failure()
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
+        run: node services/free/scripts/canary.mjs --config="$PROD_CONFIG" --cleanup --state-file="$RUNNER_TEMP/canary-state.json"

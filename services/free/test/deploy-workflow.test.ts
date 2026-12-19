@@ -176,13 +176,14 @@ describe("deploy-free workflow", () => {
     assert.match(workflow, /needs: \[changes, staging\]/);
   });
 
-  it("gates prod on the production environment (one-click approval) and rolls back when prod smoke fails", () => {
+  it("gates prod on the production environment (no required reviewers) and deploys through the canary", () => {
     const prodJob = workflow.slice(prodAt);
     assert.match(prodJob, /environment: production/);
-    assert.ok(prodJob.indexOf("deploy -c \"$PROD_CONFIG\"") < prodJob.indexOf("smoke.mjs"), "prod smoke runs after the prod deploy");
-    assert.match(prodJob, /if: failure\(\) && steps\.deploy\.outcome == 'success'/);
-    assert.match(prodJob, /rollback -c "\$PROD_CONFIG" --yes/);
-    assert.ok(prodJob.indexOf("smoke.mjs") < prodJob.indexOf("rollback -c"), "rollback step comes after the prod smoke");
+    assert.match(prodJob, /canary\.mjs --config="\$PROD_CONFIG"/);
+    assert.match(prodJob, /PRODUCT_ENG_WEBHOOK_URL: \$\{\{ secrets\.PRODUCT_ENG_WEBHOOK_URL \}\}/);
+    assert.match(prodJob, /needs\.changes\.outputs\.migrations == 'true' && '--migrations-changed' \|\| ''/);
+    assert.equal(prodJob.includes('deploy -c "$PROD_CONFIG"'), false, "no plain wrangler deploy to prod");
+    assert.match(prodJob, /inputs\.staging_only != true/);
   });
 
   it("can be proven green by a manual dispatch before FREE_CI_DEPLOY is set, without touching prod (ENG-802)", () => {
@@ -190,7 +191,30 @@ describe("deploy-free workflow", () => {
     assert.match(workflow, /\(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name == 'workflow_dispatch'\)/);
     // While the switch is off, a manual dispatch skips the prod job; workflow_run only runs with the switch on.
     const prodJob = workflow.slice(prodAt);
-    assert.match(prodJob, /if: needs\.changes\.outputs\.run == 'true' && \(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name != 'workflow_dispatch'\)/);
+    assert.match(prodJob, /needs\.changes\.outputs\.run == 'true' &&\s+\(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name != 'workflow_dispatch'\)/);
+    assert.match(prodJob, /inputs\.staging_only != true/);
+  });
+
+  it("computes whether migrations changed and runs the canary on staging behind staging_canary", () => {
+    assert.match(workflow, /migrations: \$\{\{ steps\.diff\.outputs\.migrations \}\}/);
+    assert.match(workflow, /migrations=\$migrations/);
+    assert.match(workflow, /staging_only:/);
+    assert.match(workflow, /staging_canary:/);
+    const stagingJob = workflow.slice(stagingAt, prodAt);
+    assert.match(stagingJob, /if: inputs\.staging_canary != true/);
+    assert.match(stagingJob, /if: inputs\.staging_canary == true/);
+    assert.match(stagingJob, /canary\.mjs --config="\$STAGING_CONFIG" --skip-smoke/);
+  });
+
+  it("has the full-deploy escape hatch (dispatch input and Deploy: full commit trailer) and the cleanup step", () => {
+    assert.match(workflow, /full_deploy:/);
+    assert.match(workflow, /inputs\.full_deploy/);
+    assert.match(workflow, /grep -qiE '\^Deploy:\[\[:space:\]\]\*full/);
+    assert.match(workflow, /--state-file="\$RUNNER_TEMP\/canary-state\.json"/);
+    assert.match(workflow, /if: cancelled\(\) \|\| failure\(\)/);
+    assert.equal(workflow.split("--cleanup --state-file").length - 1, 2, "one cleanup step in staging and one in prod");
+    const prodJob = workflow.slice(prodAt);
+    assert.match(prodJob, /canary\.mjs --config="\$PROD_CONFIG" --cleanup --state-file="\$RUNNER_TEMP\/canary-state\.json"/);
   });
 
   it("mints a staging admin token from the staging key, checks the dl-test seed freshness, then smokes staging (ENG-802)", () => {
