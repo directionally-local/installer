@@ -1,4 +1,5 @@
 export const ASH_MENTION: string;
+export const PROBE_USER_AGENT: string;
 export const DEFAULT_MIN_REQUESTS: number;
 export const GRAPHQL_URL: string;
 export const TRAFFIC_QUERY: string;
@@ -15,6 +16,8 @@ export function parseArgs(argv: string[]): {
   minRequests?: string;
   skipSmoke: boolean;
   noSlack: boolean;
+  cleanup: boolean;
+  stateFile?: string;
   help: boolean;
 };
 export function deriveApiBase(wranglerConfig: Record<string, unknown>): string | undefined;
@@ -38,6 +41,8 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   probeTimeoutMs: number;
   skipSmoke: boolean;
   noSlack: boolean;
+  cleanup: boolean;
+  stateFile: string;
   accountId: string;
   apiToken: string;
   apiKey: string;
@@ -47,6 +52,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
 };
 export function versionOverrideHeader(scriptName: string, versionId: string): Record<string, string>;
 export function modelProbesFromPlans(body: unknown): Array<{ model: string; keyKind: "standard" | "fast" }>;
+export function parseDeploymentVersions(json: unknown): Array<{ versionId: string; percentage: number }>;
 export function parseDeploymentStatus(json: unknown): { versionId: string; percentage: number } | null;
 export function parseUploadedVersionId(output: string): string | null;
 export function parseVersionList(json: unknown): Array<{ id: string; createdOn: string }>;
@@ -63,6 +69,9 @@ export function evaluateGate(input?: {
   currentTraffic?: { requests?: number; exceptions?: number; serverErrors?: number };
   minRequests?: number;
   compareTraffic?: boolean;
+  trafficChecks?: { polls?: number; failures?: number; consecutiveFailures?: number; lastError?: string };
+  probeRequestsOk?: number;
+  final?: boolean;
 }): { ok: boolean; failures: Array<{ check: string; detail: string }>; notes: string[] };
 export function buildSlackText(info: Record<string, any>): string;
 export function queryTraffic(options: {
@@ -88,6 +97,7 @@ export function runGate(options: {
   log?: (line: string) => void;
 }): Promise<{
   ok: boolean;
+  cancelled?: boolean;
   failures: Array<{ check: string; detail: string }>;
   notes: string[];
   probes: Array<{ name: string; consecutiveFailures: number; lastDetail: string }>;
@@ -95,6 +105,9 @@ export function runGate(options: {
   currentTraffic: { requests: number; exceptions: number; serverErrors: number };
   probeRounds: number;
   trafficPolls: number;
+  trafficPollFailures: number;
+  probeOkRequests: number;
+  probeRequestsSent: number;
   elapsedMs: number;
 }>;
 export function runCanary(
@@ -110,6 +123,7 @@ export function runCanary(
   error?: string;
   gate?: {
     ok: boolean;
+    cancelled?: boolean;
     failures: Array<{ check: string; detail: string }>;
     notes: string[];
     probes: Array<{ name: string; consecutiveFailures: number; lastDetail: string }>;
@@ -117,6 +131,14 @@ export function runCanary(
     currentTraffic: { requests: number; exceptions: number; serverErrors: number };
     probeRounds: number;
     trafficPolls: number;
+    trafficPollFailures: number;
+    probeOkRequests: number;
+    probeRequestsSent: number;
     elapsedMs: number;
   };
 }>;
+export function readStateFile(stateFile: string): Record<string, any>;
+export function runCleanup(
+  config: ReturnType<typeof readConfig>,
+  deps?: Record<string, any>,
+): Promise<{ ok: boolean; rolledBack: boolean }>;

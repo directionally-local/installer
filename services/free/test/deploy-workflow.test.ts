@@ -201,8 +201,9 @@ describe("deploy-free workflow", () => {
     // The changes job allows a manual dispatch even while the rollout switch is off.
     assert.match(workflow, /\(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name == 'workflow_dispatch'\)/);
     // While the switch is off, a manual dispatch skips the prod job; workflow_run only runs with the switch on.
+    // staging_only skips prod too (ENG-803), so the two conditions both sit on the prod `if:`.
     const prodJob = workflow.slice(prodAt);
-    assert.match(prodJob, /if: needs\.changes\.outputs\.run == 'true' && \(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name != 'workflow_dispatch'\)/);
+    assert.match(prodJob, /if: needs\.changes\.outputs\.run == 'true' && inputs\.staging_only != true && \(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name != 'workflow_dispatch'\)/);
   });
 
   it("mints a staging admin token from the staging key, checks the dl-test seed freshness, then smokes staging (ENG-802)", () => {
@@ -239,5 +240,17 @@ describe("deploy-free workflow", () => {
     // The staging job still mints from the staging signing key only.
     assert.match(stagingJob, /mint-admin-token\.mjs --key-env=ADMIN_SIGNING_KEY --id-env=ADMIN_GITHUB_ID --login-env=ADMIN_LOGIN --out=SMOKE_ADMIN_TOKEN/);
     assert.equal(stagingJob.includes("PROD_ADMIN"), false);
+  });
+
+  it("has the full-deploy escape hatch (dispatch input and Deploy: full commit trailer) and the cleanup step", () => {
+    assert.match(workflow, /full_deploy:/);
+    assert.match(workflow, /inputs\.full_deploy/);
+    assert.match(workflow, /grep -qiE '\^Deploy:\[\[:space:\]\]\*full/);
+    assert.match(workflow, /--state-file="\$RUNNER_TEMP\/canary-state\.json"/);
+    assert.match(workflow, /if: cancelled\(\) \|\| failure\(\)/);
+    assert.equal(workflow.split("--cleanup --state-file").length - 1, 2, "one cleanup step in staging and one in prod");
+    const prodJob = workflow.slice(prodAt);
+    assert.match(prodJob, /canary\.mjs --config="\$PROD_CONFIG" --cleanup --state-file="\$RUNNER_TEMP\/canary-state\.json"/);
+    assert.match(prodJob, /PRODUCT_ENG_WEBHOOK_URL: \$\{\{ secrets\.PRODUCT_ENG_WEBHOOK_URL \}\}/);
   });
 });
