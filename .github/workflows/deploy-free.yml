@@ -187,7 +187,6 @@ jobs:
           SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
           SMOKE_ADMIN_REFRESH_TOKEN: ${{ secrets.SMOKE_ADMIN_REFRESH_TOKEN }}
-          SMOKE_ADMIN_TOKEN: ${{ secrets.SMOKE_ADMIN_TOKEN }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
         run: |
