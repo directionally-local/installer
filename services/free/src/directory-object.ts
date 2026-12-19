@@ -2803,12 +2803,24 @@ export class DirectoryObject extends DurableObject {
    */
   async accountEmailAddresses(): Promise<string[]> {
     const sql = this.ctx.storage.sql;
-    const rows = sql
-      .exec<{ address: string | null }>(
-        "SELECT email AS address FROM people UNION SELECT email_norm FROM people UNION SELECT subject FROM identities WHERE kind = 'email' UNION SELECT label FROM identities WHERE kind = 'email' UNION SELECT label FROM identities WHERE kind = 'google' UNION SELECT email_norm FROM free_plans UNION SELECT email_norm FROM trials UNION SELECT email FROM paid_checkouts",
-      )
-      .toArray();
-    return rows.map((row) => row.address).filter((value): value is string => typeof value === "string" && value.trim() !== "");
+    // Separate single-table SELECTs: Durable Object SQLite has a low compound-SELECT term limit.
+    const queries = [
+      "SELECT email AS address FROM people WHERE email IS NOT NULL AND email <> ''",
+      "SELECT email_norm AS address FROM people WHERE email_norm IS NOT NULL AND email_norm <> ''",
+      "SELECT subject AS address FROM identities WHERE kind = 'email' AND subject IS NOT NULL AND subject <> ''",
+      "SELECT label AS address FROM identities WHERE kind = 'email' AND label IS NOT NULL AND label <> ''",
+      "SELECT label AS address FROM identities WHERE kind = 'google' AND label IS NOT NULL AND label <> ''",
+      "SELECT email_norm AS address FROM free_plans WHERE email_norm IS NOT NULL AND email_norm <> ''",
+      "SELECT email_norm AS address FROM trials WHERE email_norm IS NOT NULL AND email_norm <> ''",
+      "SELECT email AS address FROM paid_checkouts WHERE email IS NOT NULL AND email <> ''",
+    ];
+    const addresses: string[] = [];
+    for (const query of queries) {
+      for (const row of sql.exec<{ address: string | null }>(query).toArray()) {
+        if (typeof row.address === "string" && row.address.trim() !== "") addresses.push(row.address);
+      }
+    }
+    return addresses;
   }
 
   /**
