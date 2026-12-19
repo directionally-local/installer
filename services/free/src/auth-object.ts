@@ -14,6 +14,7 @@ import {
   cliLogin,
   decideCliLogin,
   dropEmailCode,
+  finishCliLogin,
   isAccountOAuthState,
   issueAccountHandoff,
   issueEmailCode,
@@ -859,6 +860,10 @@ export class AuthObject extends DurableObject {
 
   async pollCliLogin(input: { loginId: string; now: number }): Promise<CliPoll> {
     return pollCliLogin(this.ctx.storage.sql, input);
+  }
+
+  async finishCliLogin(input: { loginId: string; retry: boolean }): Promise<void> {
+    return finishCliLogin(this.ctx.storage.sql, input);
   }
 
   async issueSession(identity: Identity, now: number): Promise<{ refreshToken: string; family: string }> {
