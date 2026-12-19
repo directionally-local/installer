@@ -17,7 +17,7 @@ import type { FreeConfig } from "./config.js";
 import { creditPrices, onUpstream, type FreeModel } from "./models.js";
 import { toChatStream, toResponsesRequest } from "./openai-responses.js";
 import type { ProbeRecord } from "./provider-store.js";
-import { isRegistryProvider, openRelayPayload, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderSpec, type ProviderSpend } from "./providers.js";
+import { isRegistryProvider, openRouterPayload, openRelayPayload, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderSpec, type ProviderSpend } from "./providers.js";
 import { costAtPrices } from "./quota.js";
 import { meterStream, type StreamOutcome } from "./sse.js";
 
@@ -73,6 +73,7 @@ export function probeRequest(config: FreeConfig, target: ProbeTarget): { url: st
       body: toResponsesRequest({ messages, reasoning: { effort: "low" } }, { model: model.upstreamModel, maxTokens: PROBE_MAX_TOKENS, user: PROBE_USER, stream: true }),
     };
   }
+  if (provider.id === "openrouter") return { url: `${provider.baseUrl}/chat/completions`, body: openRouterPayload({ messages }, { model, maxTokens: PROBE_MAX_TOKENS, stream: true }) };
   if (provider.id === "openrelay") return { url: `${provider.baseUrl}/chat/completions`, body: openRelayPayload({ messages }, { model, maxTokens: PROBE_MAX_TOKENS, stream: true, user: PROBE_USER }) };
   // Fireworks takes OpenAI's older `max_tokens` (not `max_completion_tokens`).
   if (provider.id === "fireworks") return { url: `${provider.baseUrl}/chat/completions`, body: { model: model.upstreamModel, messages, max_tokens: PROBE_MAX_TOKENS, stream: true, stream_options: { include_usage: true }, user: PROBE_USER } };
@@ -89,6 +90,8 @@ export async function probeOnce(fetcher: Fetch, config: FreeConfig, target: Prob
   const { provider, model } = target;
   const started = now();
   const failed = (error: string, costUsd = 0, outcome?: StreamOutcome): ProbeRecord => ({ at: started, provider: provider.id, model: model.id, ok: false, ttftMs: null, tokensPerSecond: null, completionTokens: null, costUsd, error });
+  // A stale or direct probe target must not bypass the registry route's off switch.
+  if (provider.id === "openrouter" && upstreamBlock(config, model, provider.id, { usedUsd: {}, weekUsd: {} }) !== undefined) return failed("provider_unavailable");
   const { url, body } = probeRequest(config, target);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);

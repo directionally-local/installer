@@ -1083,6 +1083,13 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     return ids;
   };
   return {
+    "providerStatus.openrouter": status("OPENROUTER_STATUS", d["providerStatus.openrouter"]),
+    "providerCredit.openrouter": amount(env.OPENROUTER_CREDIT_USD, d["providerCredit.openrouter"], "OPENROUTER_CREDIT_USD"),
+    "providerWeeklyCredit.openrouter": usd(env.OPENROUTER_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.openrouter"]!, "OPENROUTER_WEEKLY_CREDIT_USD"),
+    "providerPersonWeeklyUsd.openrouter": usd(env.OPENROUTER_PERSON_WEEKLY_USD, d["providerPersonWeeklyUsd.openrouter"]!, "OPENROUTER_PERSON_WEEKLY_USD"),
+    "providerOptIn.openrouter": flag(env.OPENROUTER_OPT_IN, d["providerOptIn.openrouter"], "OPENROUTER_OPT_IN"),
+    "providerPlans.openrouter": plans("OPENROUTER_PLANS", d["providerPlans.openrouter"]),
+    "providerModels.openrouter": list("OPENROUTER_MODELS", d["providerModels.openrouter"], isRegistryModelList, "a comma-separated list of OpenRouter model ids"),
     performanceRouting: flag(env.PERFORMANCE_ROUTING, d.performanceRouting, "PERFORMANCE_ROUTING"),
     "modelPersonWeeklyUsd.glm-5.3-flash": usd(env.GLM_5_3_FLASH_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.glm-5.3-flash"]!, "GLM_5_3_FLASH_PERSON_WEEKLY_USD"),
     "modelPersonWeeklyUsd.kimi-k3.1-pro": usd(env.KIMI_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.kimi-k3.1-pro"]!, "KIMI_PERSON_WEEKLY_USD"),

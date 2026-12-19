@@ -21,7 +21,7 @@
 
 import type { Prices } from "./config.js";
 
-/** Who serves a model (see providers.ts). OpenRouter stays for the old setting; the free tier doesn't use it. */
+/** Who serves a model (see providers.ts). */
 export type Provider = "openai" | "luminal" | "openrelay" | "deepinfra" | "fireworks" | "openrouter" | "autoloops";
 
 /**
@@ -215,6 +215,8 @@ export const FREE_MODELS: readonly FreeModel[] = [
       { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.2, cached: 0.006, output: 0.6 } },
       // ENG-785: Autoloops no longer serves DeepSeek (its firstChoice entry was removed).
     ],
+    // ENG-816: cash-backed last resort, never a performance-ranked first choice.
+    backups: [{ provider: "openrouter", upstreamModel: "deepseek/deepseek-v4.1-flash-1214" }],
   },
   // ENG-751: the Ultra Fast entry, the second DeepSeek model id. DeepSeek V4.1 Flash on the gated
   // Fireworks ultra-fast route only (never the Standard upstreams), drawn from a Fast plan's

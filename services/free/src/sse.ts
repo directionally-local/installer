@@ -31,7 +31,7 @@ export interface StreamOutcome {
    * for its output. 0 when no content passed.
    */
   outputTokens: number;
-  /** What the provider reported it charged: Open Relay's `openrelay.cost_nano_usd` (providers.ts reportedCharge); undefined elsewhere. */
+  /** Actual cash charge: Open Relay's `openrelay.cost_nano_usd` or OpenRouter's `usage.cost`; undefined when absent. */
   chargeUsd?: number;
   /** When the stream ended, by `now`. */
   endedAt?: number;

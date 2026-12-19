@@ -80,7 +80,7 @@ describe("DeepInfra: settings", () => {
   it("is the second first-choice upstream of DeepSeek and Kimi, after Open Relay", () => {
     assert.deepEqual(
       upstreamsOf(modelById(MODEL)!).map((upstream) => upstream.provider),
-      ["fireworks", "openrelay", "deepinfra", "luminal"],
+      ["fireworks", "openrelay", "deepinfra", "luminal", "openrouter"],
     );
     assert.deepEqual(
       upstreamsOf(modelById(KIMI)!).map((upstream) => upstream.provider),

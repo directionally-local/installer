@@ -33,8 +33,8 @@ import type { FreeConfig, Prices } from "./config.js";
 import { DEEPSEEK_MODEL, FREE_MODELS, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
 export function mKEY(m: FreeModel): string { return m.id.slice(m.id.lastIndexOf("/") + 1); }
 
-export type ProviderId = "openai" | "luminal" | "openrelay" | "deepinfra" | "fireworks" | "autoloops";
-export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "openrelay", "deepinfra", "fireworks", "autoloops"];
+export type ProviderId = "openai" | "luminal" | "openrelay" | "deepinfra" | "fireworks" | "autoloops" | "openrouter";
+export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "openrelay", "deepinfra", "fireworks", "autoloops", "openrouter"];
 
 /** How the service talks to it: OpenAI's Responses API, or chat completions. */
 export type ApiStyle = "openai-chat" | "openai-responses";
@@ -130,10 +130,11 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     kind: "registry",
     capsEveryone: true,
   },
+  { id: "openrouter", name: "OpenRouter", website: "https://openrouter.ai/", baseUrl: "https://openrouter.ai/api/v1", apiStyle: "openai-chat", keyEnv: "OPENROUTER_API_KEY", kind: "registry" },
 ];
 
 /** The registry-style providers: the ones with `provider<Setting>.<id>` settings. */
-export type RegistryProviderId = "openrelay" | "deepinfra" | "fireworks" | "autoloops";
+export type RegistryProviderId = "openrelay" | "deepinfra" | "fireworks" | "autoloops" | "openrouter";
 
 export function providerSpec(id: ProviderId): ProviderSpec {
   return PROVIDERS.find((provider) => provider.id === id)!;
@@ -184,6 +185,13 @@ export interface ProviderSettings {
 
 /** The settings registry providers keep in the config, by their setting names. */
 export type RegistrySettingsConfig = {
+  "providerStatus.openrouter": ProviderStatus;
+  "providerCredit.openrouter": number;
+  "providerWeeklyCredit.openrouter": number | undefined;
+  "providerPersonWeeklyUsd.openrouter": number | undefined;
+  "providerOptIn.openrouter": boolean;
+  "providerPlans.openrouter": ProviderPlans;
+  "providerModels.openrouter": readonly string[];
   /**
    * ENG-781: when true, Standard DeepSeek's first choice is the best measured ready first-choice
    * upstream (reliability then speed, with hysteresis) for every caller, instead of the
@@ -292,6 +300,13 @@ export type RegistrySettingsConfig = {
  * are on by default (unlike Open Relay's, which are off until listed).
  */
 export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
+  "providerStatus.openrouter": "paused",
+  "providerCredit.openrouter": 0,
+  "providerWeeklyCredit.openrouter": 0,
+  "providerPersonWeeklyUsd.openrouter": undefined,
+  "providerOptIn.openrouter": false,
+  "providerPlans.openrouter": "all",
+  "providerModels.openrouter": [DEEPSEEK_MODEL],
   // ENG-781: performance routing off: today's firstChoicePercent routing applies.
   performanceRouting: false,
   "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
@@ -394,11 +409,13 @@ export function providerKey(config: ProviderKeys, id: ProviderId): string | unde
       return config.fireworksApiKey;
     case "autoloops":
       return config.autoloopsApiKey;
+    case "openrouter":
+      return config.openRouterApiKey;
   }
 }
 
 /** The config fields that hold the providers' keys. */
-export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "fireworksApiKey" | "autoloopsApiKey">;
+export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "fireworksApiKey" | "autoloopsApiKey" | "openRouterApiKey">;
 
 /** Credit numbers for every provider: used since the start (everyone, probes included), and this week by everyone but admins. */
 export interface ProviderSpend {
@@ -1007,7 +1024,22 @@ export function contextTooLong(text: string): boolean {
   }
 }
 
-/** What a provider reported it charged for a request: Open Relay's cost. */
+/** OpenRouter reports actual USD, including valid zero-cost requests. */
+export function openRouterCharge(parsed: unknown): number | undefined {
+  const cost = (parsed as { usage?: { cost?: unknown } } | null)?.usage?.cost;
+  return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+}
+
+/** Registry OpenRouter requests never permit another host or client routing/identity fields. */
+export function openRouterPayload(body: Record<string, unknown>, input: { model: FreeModel; maxTokens: number; stream: boolean }): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  for (const field of OPENRELAY_FIELDS) if (body[field] !== undefined) payload[field] = body[field];
+  return { ...payload, model: input.model.upstreamModel, max_tokens: input.maxTokens, stream: input.stream,
+    usage: { include: true }, ...(input.stream ? { stream_options: { include_usage: true } } : {}),
+    provider: { order: ["DeepInfra"], only: ["DeepInfra"], allow_fallbacks: false, data_collection: "deny", zdr: true } };
+}
+
+/** Actual provider cash cost, never the person's token-price allowance. */
 export function reportedCharge(parsed: unknown, header?: string | null): number | undefined {
-  return openRelayCharge(parsed, header);
+  return openRouterCharge(parsed) ?? openRelayCharge(parsed, header);
 }

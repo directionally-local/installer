@@ -258,6 +258,14 @@ export const RUNTIME_SETTINGS = {
   "providerLowBalance.fireworks": { kind: "amount", env: "FIREWORKS_LOW_BALANCE_USD" },
   /** The account numbers (personId) the Fireworks Ultra-fast pilot serves, and only they; [] (the default) serves nobody. */
   "providerAllowlist.fireworks": { kind: "githubIds", env: "FIREWORKS_ALLOWLIST" },
+  /** OpenRouter registry "on" or "paused" (the default); independent of the explicit legacy route. */
+  "providerStatus.openrouter": { kind: "providerStatus", env: "OPENROUTER_STATUS" },
+  "providerCredit.openrouter": { kind: "amount", env: "OPENROUTER_CREDIT_USD" },
+  "providerWeeklyCredit.openrouter": { kind: "usd", env: "OPENROUTER_WEEKLY_CREDIT_USD" },
+  "providerPersonWeeklyUsd.openrouter": { kind: "usd", env: "OPENROUTER_PERSON_WEEKLY_USD" },
+  "providerOptIn.openrouter": { kind: "flag", env: "OPENROUTER_OPT_IN" },
+  "providerPlans.openrouter": { kind: "providerPlans", env: "OPENROUTER_PLANS" },
+  "providerModels.openrouter": { kind: "models", env: "OPENROUTER_MODELS" },
   /** Autoloops "on" or "paused" (the default: registered but off, so it receives no traffic). */
   "providerStatus.autoloops": { kind: "providerStatus", env: "AUTOLOOPS_STATUS" },
   /** Prepaid Autoloops credit, USD (set in live config). At 80% one alert; at 100% the model's next upstream serves. */
