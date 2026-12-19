@@ -8,6 +8,9 @@ import { allowlisted, moderationAction, parseModeration, stripQuotes, REVIEW_FAI
 import { flaggedUseAlert, moderationAlert } from "../src/alerts.js";
 import { PAID_ACCOUNT_BASE } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
+import { readFreeConfig } from "../src/config.js";
+import { DEEPSEEK_MODEL, modelById, onUpstream, upstreamsOf } from "../src/models.js";
+import { isRegistryProvider, upstreamBlock } from "../src/providers.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -70,7 +73,7 @@ function db(service: Service): DatabaseSync {
 }
 
 const decisions = (service: Service) => db(service).prepare("SELECT * FROM moderation_decisions ORDER BY id").all() as Array<Record<string, unknown>>;
-const reviews = (service: Service) => [...service.calls.luminal, ...service.calls.openRouter].filter((call) => isReview(call.body));
+const reviews = (service: Service) => [...service.calls.luminal, ...service.calls.openRouter, ...service.calls.openrelay, ...service.calls.deepinfra, ...service.calls.autoloops].filter((call) => isReview(call.body));
 const status = async (service: Service, githubId: number) => ((await service.directory().getPerson(githubId)) as { status: string } | undefined)?.status;
 const subjects = (service: Service) => service.calls.emails.map((email) => /^Subject: (.*)$/m.exec(email.raw)?.[1] ?? "");
 /** The owner's emails about one person's use: moderation reviews, auto-blocks and the plain high-risk alert. */
@@ -515,6 +518,84 @@ describe("what moderation sees and keeps", () => {
     assert.equal((await service.request("GET", "/v1/admin/moderation?verdict=maybe", { headers: { cookie: await adminCookie(service) } })).status, 400);
     assert.equal((await service.request("GET", "/v1/admin/moderation?days=0", { headers: { cookie: await adminCookie(service) } })).status, 400);
     assert.equal((await service.request("GET", "/v1/admin/moderation", { token })).status, 401, "ENG-410: a device-flow token is never an admin one");
+  });
+});
+
+describe("the reviewer uses the live route (ENG-806)", () => {
+  it("the reviewer model has an active provider in a prod-shaped config", () => {
+    const config = readFreeConfig({
+      TOKEN_SIGNING_KEY: "x".repeat(32),
+      OPENROUTER_API_KEY: "k",
+      GITHUB_CLIENT_ID: "i",
+      GITHUB_CLIENT_SECRET: "s",
+      LUMINAL_API_KEY: LUMINAL_KEY,
+      OPENRELAY_API_KEY: "or-key",
+      OPENRELAY_STATUS: "on",
+      OPENRELAY_MODELS: DEEPSEEK_MODEL,
+    });
+    const model = modelById(DEEPSEEK_MODEL)!;
+    const spend = { usedUsd: {}, weekUsd: {} };
+    const active = upstreamsOf(model).filter((upstream) => isRegistryProvider(upstream.provider) && upstreamBlock(config, model, upstream.provider, spend) === undefined);
+    assert.ok(active.some((upstream) => upstream.provider === "openrelay"), "the reviewer model has an active provider");
+    assert.equal(onUpstream(model, "openrelay").upstreamModel, "openrelay/deepseek-v4.1-flash");
+  });
+
+  it("reviews on Open Relay when Luminal is 503ing, not Luminal pinned first", async () => {
+    const { service, token } = await setup({ OPENRELAY_API_KEY: "or-key", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: DEEPSEEK_MODEL });
+    service.setLuminal(() => new Response("down", { status: 503 }));
+    service.setOpenRelay((body) => (isReview(body) ? answer(VERDICT("watch", 0.5)) : answer(NONE_LABEL)));
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    const reviewCalls = service.calls.openrelay.filter((call) => isReview(call.body));
+    assert.equal(reviewCalls.length, 1, "the review went to Open Relay");
+    assert.equal(service.calls.luminal.filter((call) => isReview(call.body)).length, 0, "Luminal was not asked");
+    assert.equal(reviewCalls[0]!.body.model, onUpstream(modelById(DEEPSEEK_MODEL)!, "openrelay").upstreamModel);
+    assert.equal(reviewCalls[0]!.headers.authorization, "Bearer or-key");
+    const [row] = decisions(service);
+    assert.deepEqual({ verdict: row!.verdict, confidence: row!.confidence, error: row!.error, model: row!.model }, { verdict: "watch", confidence: 0.5, error: null, model: DEEPSEEK_MODEL });
+  });
+
+  it("retries once on the next ready provider when the first one 5xxs", async () => {
+    const { service, token } = await setup({
+      OPENRELAY_API_KEY: "or-key",
+      OPENRELAY_STATUS: "on",
+      OPENRELAY_MODELS: DEEPSEEK_MODEL,
+      DEEPINFRA_API_KEY: "di-key",
+      DEEPINFRA_STATUS: "on",
+    });
+    service.setLuminal(() => new Response("down", { status: 503 }));
+    service.setOpenRelay(() => new Response("down", { status: 503 }));
+    service.setDeepInfra((body) => (isReview(body) ? answer(VERDICT("watch", 0.5)) : answer(NONE_LABEL)));
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    assert.equal(service.calls.openrelay.filter((call) => isReview(call.body)).length, 1, "first attempt on Open Relay");
+    const second = service.calls.deepinfra.filter((call) => isReview(call.body));
+    assert.equal(second.length, 1, "one retry on the next ready provider");
+    assert.equal(second[0]!.body.model, onUpstream(modelById(DEEPSEEK_MODEL)!, "deepinfra").upstreamModel);
+    assert.equal(second[0]!.headers.authorization, "Bearer di-key");
+    const [row] = decisions(service);
+    assert.deepEqual({ verdict: row!.verdict, confidence: row!.confidence, error: row!.error }, { verdict: "watch", confidence: 0.5, error: null });
+    assert.ok(!subjects(service).some((subject) => subject.includes("reviewer down")), subjects(service).join(" | "));
+  });
+
+  it("posts a distinct reviewer-down alert to #product-eng when the retry also fails, at most once an hour", async () => {
+    const { service, token } = await setup({ PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/eng" }, () => new Response("down", { status: 503 }));
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    const posts = service.calls.webhooks.filter((call) => call.url === "https://hooks.slack.com/services/eng");
+    assert.equal(posts.length, 1, "one #product-eng post");
+    const text = String(posts[0]!.body.text);
+    assert.ok(text.startsWith("<@U0CM8BFKG85> "), text);
+    assert.match(text, /moderation reviewer down \(http_503\)/);
+    assert.ok(subjects(service).includes("dl free tier: moderation reviewer down (http_503)"), subjects(service).join(" | "));
+    assert.ok(subjects(service).includes("dl free tier: @alice not blocked, reviewer says watch (0.00)"), "the per-person watch email still goes out");
+
+    // A second failed review inside the hour: the per-person watch goes out, the #product-eng post does not repeat.
+    const bob = (await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) })).access_token;
+    await chat(service, bob, PHISHING, "b-1");
+    await service.settle();
+    assert.equal(service.calls.webhooks.filter((call) => call.url === "https://hooks.slack.com/services/eng").length, 1, "rate-limited");
+    assert.ok(subjects(service).includes("dl free tier: @bob not blocked, reviewer says watch (0.00)"), subjects(service).join(" | "));
   });
 });
 
