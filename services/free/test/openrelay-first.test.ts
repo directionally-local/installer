@@ -66,7 +66,7 @@ describe("Open Relay first: settings", () => {
   it("is tried before DeepSeek's own upstream, and serves Kimi and GLM 5.3 Flash, at its own prices", () => {
     const deepseek = modelById(MODEL)!;
     const kimi = modelById(KIMI)!;
-    assert.deepEqual(upstreamsOf(deepseek).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["fireworks", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"], ["openrelay", "openrelay/deepseek-v4.1-flash"], ["deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1214"], ["relace", "deepseek-ai/DeepSeek-V4.1-Flash-1214"], ["luminal", "deepseek-ai/DeepSeek-V4.1-Flash-1214"]]);
+    assert.deepEqual(upstreamsOf(deepseek).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["fireworks", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"], ["openrelay", "openrelay/deepseek-v4.1-flash"], ["deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1214"], ["relace", "deepseek-ai/DeepSeek-V4.1-Flash-1214"], ["luminal", "deepseek-ai/DeepSeek-V4.1-Flash-1214"], ["openrouter", "deepseek/deepseek-v4.1-flash-1214"]]);
     assert.deepEqual(upstreamsOf(kimi).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["openrelay", "openrelay/kimi-k3.1-pro"], ["deepinfra", "moonshotai/Kimi-K3.1-Pro"]]);
     assert.deepEqual(creditPrices(onUpstream(deepseek, "openrelay")), { input: 0.18, cached: 0.004, output: 0.80 });
     assert.deepEqual(creditPrices(onUpstream(kimi, "openrelay")), { input: 0.24, cached: 0.2, output: 7 });

@@ -121,7 +121,7 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { sendDueClaimEmails } from "./claim-backfill.js";
@@ -1597,8 +1597,21 @@ export function isCooledDown(cooled: readonly string[], provider: string, modelI
   return cooled.includes(provider) || cooled.includes(`${provider}:${modelId}`);
 }
 
-/** servingModel before cooling-down upstreams are skipped. */
+/** Append the cash-backed registry route only for Standard, after all existing ready upstreams. */
 export function routeServing(
+  ...args: Parameters<typeof routeServingCore>
+): ReturnType<typeof routeServingCore> {
+  const [requested, gate, config, , fast = false] = args;
+  const serving = routeServingCore(...args);
+  if (requested.id !== DEEPSEEK_MODEL || fast || config.primaryUpstream === "openrouter" ||
+      upstreamBlock(config, requested, "openrouter", gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }) !== undefined) return serving;
+  if (serving?.provider === "openrouter") return serving;
+  if (!serving) return { model: onUpstream(requested, "openrouter"), provider: "openrouter", fallback: false };
+  return { ...serving, backups: [...(serving.backups ?? []).filter((provider) => provider !== "openrouter"), "openrouter"] };
+}
+
+/** servingModel before cooling-down upstreams are skipped or the last resort is appended. */
+function routeServingCore(
   requested: FreeModel,
   gate: ProviderGate,
   config: FreeConfig,
@@ -1709,7 +1722,7 @@ function usualServing(
   const backup = fallbackOf(requested.id);
   if (backup && providerReady(backup.provider, config, gate)) return { model: backup, provider: backup.provider, fallback: true };
   // DeepSeek can also be served by OpenRouter, the old upstream, when Luminal has no key at all.
-  if (requested.provider === "luminal" && !config.luminalApiKey && config.openRouterApiKey) return { model: requested, provider: "openrouter", fallback: false };
+  if (requested.provider === "luminal" && !config.luminalApiKey && config.openRouterApiKey && config["providerStatus.openrouter"] !== "on") return { model: requested, provider: "openrouter", fallback: false };
   return undefined;
 }
 
@@ -6016,6 +6029,9 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
     if (provider === "autoloops") return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "fireworks") return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.fireworksFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "luminal") return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "openrouter" && registryOpenRouterModel(model, config)) {
+      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    }
     return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance, failingHosts });
   };
   const first = await reserveTry(serving.model, serving.provider);
@@ -6993,7 +7009,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       record,
       policy: policyOf(gate.config),
       serving: servingContext(c, gate.config, model, gate.providerSpend),
-      credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: attemptListPrices(model, provider) },
+      credit: { ...(provider === "openrouter" && registryOpenRouterModel(model, gate.config) ? { cash: true } : {}), ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: attemptListPrices(model, provider) },
     })) as Awaited<ReturnType<AccountObject["settle"]>> & { ledger?: { actualUsd: number; shadowUsd: number; incrementalUsd: number; estimated: number; uncapped: number } };
     if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
     // ENG-615: a provider's refusal, counted per day, upstream, model, status and account. The
@@ -7123,6 +7139,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (provider === "luminal") {
       // ENG-511: the last upstream takes the biggest prompts, so its wait grows with the prompt.
       return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(gate.config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+    }
+    if (provider === "openrouter" && registryOpenRouterModel(model, gate.config)) {
+      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance: res.allowance, failingHosts });
   };
@@ -8055,16 +8074,25 @@ export function upstreamRequestId(upstream: string, response: Response): string 
   return value ? value.slice(0, 200) : null;
 }
 
-/**
- * One chat completions request to Luminal, Open Relay, DeepInfra, Relace, Fireworks or Autoloops,
- * already in its shape. With
- * `retry`, a failure before anything reaches the client (429, 5xx, a timeout or network error,
- * or the provider refusing the service's key) is settled as nothing charged and handed to it
- * instead of going back.
- */
+/** A registry wire model is distinct from the explicit or implicit legacy OpenRouter route. */
+function registryOpenRouterModel(model: FreeModel, config: FreeConfig): boolean {
+  return config.primaryUpstream !== "openrouter" && config["providerStatus.openrouter"] === "on" &&
+    model.upstreamModel === "deepseek/deepseek-v4.1-flash-1214";
+}
+
+/** The registry route is pinned; never accept caller-supplied routing or privacy overrides. */
+async function registryOpenRouterChat(c: Ctx, input: { model: FreeModel; body: Record<string, unknown>; stream: boolean; maxTokens: number; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> }): Promise<Response> {
+  if (["provider", "route", "models", "transforms", "allow_fallbacks", "data_collection", "zdr"].some((key) => Object.hasOwn(input.body, key))) {
+    const allowance = await input.settle(undefined, "invalid_request", { chargeNothing: true });
+    return apiError(400, "invalid_request", "Client routing and privacy overrides are not supported on this route.", {}, quotaHeaders(allowance));
+  }
+  return compatibleChat(c, { upstream: "openrouter", url: OPENROUTER_URL, key: c.config.openRouterApiKey, payload: openRouterPayload(input.body, input) }, input);
+}
+
+/** A pre-shaped chat completion, retrying transient failures before any output reaches the client. */
 async function compatibleChat(
   c: Ctx,
-  target: { upstream: "luminal" | "openrelay" | "deepinfra" | "relace" | "fireworks" | "autoloops"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
+  target: { upstream: "luminal" | "openrelay" | "deepinfra" | "relace" | "fireworks" | "autoloops" | "openrouter"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
   input: { model: FreeModel; stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;

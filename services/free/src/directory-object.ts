@@ -6287,7 +6287,7 @@ export class DirectoryObject extends DurableObject {
   #milestoneAlert(now: number): Alert | undefined {
     const spend = this.#spendSync(now);
     const cashUsd = spend.totalSpentUsd + spend.adminTotalSpentUsd;
-    const registry = this.ctx.storage.sql.exec<{ usd: number | null }>("SELECT SUM(credit_usd) AS usd FROM provider_credit_weeks").toArray()[0]?.usd ?? 0;
+    const registry = this.ctx.storage.sql.exec<{ usd: number | null }>("SELECT SUM(credit_usd) AS usd FROM provider_credit_weeks WHERE provider != 'openrouter'").toArray()[0]?.usd ?? 0;
     const totalUsd = spend.openaiCreditUsedUsd + spend.creditUsedUsd + registry + cashUsd;
     const hit = milestoneCrossed(totalUsd, this.#sentThresholds("spend-milestone:"));
     if (!hit) return undefined;

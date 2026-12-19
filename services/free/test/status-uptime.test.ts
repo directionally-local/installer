@@ -188,18 +188,20 @@ describe("status targets", () => {
   });
 
   it("names only what it probes: a model with no upstream is left out, never labeled as a paused one", () => {
-    // The harness keys OpenRouter (DeepSeek's legacy route), nothing else; every registry provider
-    // starts paused, so the suite's other targets are DeepSeek alone.
+    // A legacy OpenRouter key alone does not enable its registry uptime target: the registry
+    // starts paused, so no model is probed until a registry route or Luminal is available.
     const bare = statusTargets(config({ OPENROUTER_API_KEY: "or-test" }));
-    assert.deepEqual(bare.map((entry) => [entry.id, entry.providers.join("+")]), [["deepseek", "openrouter"]]);
+    assert.deepEqual(bare, []);
+    const enabled = statusTargets(config({ OPENROUTER_API_KEY: "sk_test_openrouter", OPENROUTER_STATUS: "on", OPENROUTER_CREDIT_USD: "100", OPENROUTER_WEEKLY_CREDIT_USD: "10" }));
+    assert.deepEqual(enabled.map((entry) => [entry.id, entry.providers.join("+")]), [["deepseek", "openrouter"]]);
     // With Open Relay on and keyed, Kimi K3.1 is probed there (its own provider), and so is
     // GLM 5.3 Flash, whose backup it is (ENG-604).
     const cfg = config({ OPENROUTER_API_KEY: "or-test", OPENRELAY_STATUS: "on", OPENRELAY_API_KEY: "or-test2" });
-    assert.deepEqual(Object.fromEntries(statusTargets(cfg).map((entry) => [entry.id, entry.providers.join("+")])), { deepseek: "openrouter", kimi: "openrelay", glm: "openrelay" });
-    // A model that Open Relay isn't a provider of is never probed on it: with Open Relay paused and
-    // keyed, only the legacy OpenRouter route for DeepSeek is.
+    assert.deepEqual(Object.fromEntries(statusTargets(cfg).map((entry) => [entry.id, entry.providers.join("+")])), { kimi: "openrelay", glm: "openrelay" });
+    // A paused Open Relay key enables no targets either; the legacy OpenRouter key still
+    // does not bypass its paused registry.
     const relayOff = statusTargets(config({ OPENROUTER_API_KEY: "or-test", OPENRELAY_API_KEY: "or-test2" }));
-    assert.deepEqual(relayOff.map((entry) => entry.id), ["deepseek"]);
+    assert.deepEqual(relayOff, []);
     // Fireworks is Fast plans only for DeepSeek: it never becomes a standard DeepSeek probe, only
     // Ultra Fast; as Hy4's backup it is a route everyone gets (ENG-604).
     const fast = statusTargets(config({ LUMINAL_API_KEY: "lum-test", FIREWORKS_API_KEY: "fw-test" }));
