@@ -45,6 +45,8 @@ import { chatUiCommand } from "./chat-ui.js";
 import { openSession, startHere, type SessionInput } from "./laptop/session.js";
 import { AUTOPILOT_ID, detectAgents, type DetectedAgent } from "./laptop/agent-catalog.js";
 import { ensureAutopilot } from "./laptop/autopilot-install.js";
+import { freeTierAccessToken } from "./laptop/free-tier-token.js";
+import { launchDlKey, type LaunchAuthDeps } from "./laptop/launch-auth.js";
 import { browserSignIn, dlKeyOrSignIn, forgetDlKey, maskKey, planName, readDlKey, reportAgentRequest, type AgentRequest, type DlKey } from "./laptop/dl-key.js";
 import { tryKeyOver } from "./laptop/try-key.js";
 import { firstTokens } from "./laptop/onboarding.js";
@@ -329,6 +331,8 @@ export interface MainOptions {
   codex?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl grok`; the real one unless replaced. */
   grok?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
+  /** Saved-key verification transport; the real fetch unless replaced (tests). */
+  keyFetch?: LaunchAuthDeps["fetch"];
   /** `dl api-key`; the real one unless replaced. */
   apiKey?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl usage`; the real one unless replaced. */
@@ -496,6 +500,11 @@ export async function main(
   },
   options: MainOptions = {},
 ): Promise<number> {
+  const authDeps: AutopilotOnKeyDeps = {
+    readKey: options.dlKey, fetch: options.keyFetch, terminal: options.terminal,
+    ...(options.signIn ? { signIn: () => options.signIn!(io) } : {}),
+    weekStatus,
+  };
   // `dl claude ARGS`: every argument after `claude` is Claude Code's, flags included. Each of these
   // becomes the agent bare dl offers first ("last used").
   // Each also counts as a pick for router tracking (agent-pick.ts), sent without waiting.
@@ -576,7 +585,7 @@ export async function main(
   if (argv[0] === "autopilot") {
     await used(AUTOPILOT_ID);
     const color = (options.terminal ?? process.stdout.isTTY === true) && !process.env.NO_COLOR && process.env.TERM !== "dumb";
-    return await autopilotOnKey({ cwd: process.cwd(), ...(argv.length > 1 ? { args: argv.slice(1) } : {}), forceAutopilot: true, ...options.session }, { out: io.out, err: io.err, color }, { weekStatus });
+    return await autopilotOnKey({ cwd: process.cwd(), ...(argv.length > 1 ? { args: argv.slice(1) } : {}), forceAutopilot: true, ...options.session }, { out: io.out, err: io.err, color }, authDeps);
   }
   // `dl agents`: how to start each coding agent found here on dl (`dl claude`, …); --plain is
   // for the install script, which ends with these lines instead of starting dl.
@@ -751,7 +760,7 @@ export async function main(
         io.err("  dl --from-claude-code needs a terminal.\n");
         return 2;
       }
-      return await autopilotOnKey({ ...sessionInput(values, ["--from-claude-code", ...passthrough], { continue: false }), forceAutopilot: true }, laptopIO, { weekStatus });
+      return await autopilotOnKey({ ...sessionInput(values, ["--from-claude-code", ...passthrough], { continue: false }), forceAutopilot: true }, laptopIO, authDeps);
     }
     switch (command) {
       case "agent": {
@@ -840,13 +849,13 @@ export async function main(
               // (router.ts): sign in, pick an agent found here, open it. `dl -- ARGS` and -m are
               // Autopilot's, and a GPU box keeps its own agent on its own model (dl agent).
               const toAutopilot = passthrough.length > 0 || values.model !== undefined;
-              const gpu = terminal && !toAutopilot ? await (options.gpuBox ?? gpuBox)() : false;
+              const gpu = !input.forceAutopilot ? await (options.gpuBox ?? gpuBox)() : false;
               if (terminal && !toAutopilot && !gpu) {
                 return await (options.router ?? routerHome)(routerDeps(options, laptopIO), { continue: values.continue === true, ...(values["skip-check"] === true ? { skipCheck: true } : {}) });
               }
               // The GPU first run, as before; one line on where the agent picker is once it's done.
               if (gpu === "first-run") io.err(`  ${colors.dim(GPU_FIRST_RUN_HINT)}\n`);
-              return await autopilotOnKey(input, laptopIO, { weekStatus });
+              return await autopilotOnKey(input, laptopIO, { ...authDeps, localOnly: Boolean(gpu) });
             }
           }
           // A laptop connected to places gets its own overview (`dl status` shows it from anywhere);
@@ -965,10 +974,12 @@ export async function main(
       case "new": {
         // An alias of bare dl for a release: a new conversation, the old one keeps running.
         if ((await loadRemotes()).length === 0) {
-          if (terminal && passthrough.length === 0 && values.model === undefined && !values.server && !(await (options.gpuBox ?? gpuBox)())) {
+          const input = sessionInput(values, passthrough, { continue: false });
+          const gpu = !values.server && !input.forceAutopilot ? await (options.gpuBox ?? gpuBox)() : false;
+          if (terminal && passthrough.length === 0 && values.model === undefined && !values.server && !gpu) {
             return await (options.router ?? routerHome)(routerDeps(options, laptopIO), {});
           }
-          if ((terminal || passthrough.length > 0) && !values.server) return await autopilotOnKey(sessionInput(values, passthrough, { continue: false }), laptopIO);
+          if ((terminal || passthrough.length > 0) && !values.server) return await autopilotOnKey(input, laptopIO, { ...authDeps, localOnly: Boolean(gpu) });
           io.err(`  dl new starts a new session in a terminal: dl\n`);
           return 1;
         }
@@ -1342,13 +1353,19 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
       remember: (answer) => saveSettings({ claudeCodeHookOffer: answer }),
       ask: (question) => prompter.text(question),
     })),
-    signIn: () => options.dlKey
-      ? options.dlKey().then(async (key) => key ?? (options.signIn ? options.signIn(io) : undefined))
-      : dlKeyOrSignIn(io, { migrate: () => dlKeyFromFreeTier(io) }),
+    signIn: async () => {
+      const key = await (options.dlKey ?? (() => readDlKey()))();
+      return launchDlKey(key, io, {
+        terminal: interactive, fetch: options.keyFetch,
+        signIn: () => options.signIn ? options.signIn(io) : key
+          ? browserSignIn(io, { intro: false })
+          : dlKeyOrSignIn(io, { interactive, terminal: interactive, migrate: () => dlKeyFromFreeTier(io) }),
+      });
+    },
     detect: options.detectAgents ?? (() => detectAgents()),
     autopilotInstalled: async () => Boolean(await (options.session?.autopilot ?? findAutopilot)()),
     launch: (command, args) => commands[command](args, launchIO),
-    autopilot: (_key, run) => autopilotOnKey({ cwd: process.cwd(), forceAutopilot: true, ...(run.continue ? { continue: true } : {}), ...options.session }, io),
+    autopilot: (key, run) => autopilotOnKey({ cwd: process.cwd(), forceAutopilot: true, ...(run.continue ? { continue: true } : {}), ...options.session }, io, { key }),
     report: options.reportAgent ?? ((request, key) => reportAgentRequest(request, { key: key.key })),
     // Router tracking: sent with the router's key, never waited on. Tests that replace the agents found get no real sends.
     pick: options.reportPick ?? (options.detectAgents ? () => undefined : (pick, key) => void sendAgentPick(pick, key)),
@@ -1384,7 +1401,11 @@ async function offerClaudeCodeLimitNote(io: { out: (text: string) => void; err: 
 }
 
 /** What autopilotOnKey reads and runs; the real ones unless replaced (tests). */
-export interface AutopilotOnKeyDeps {
+export interface AutopilotOnKeyDeps extends LaunchAuthDeps {
+  /** GPU routing (including its first run) uses this box, not a dl account. */
+  localOnly?: boolean;
+  /** Already acquired by the router in this invocation. */
+  key?: DlKey;
   readKey?: () => Promise<DlKey | undefined>;
   provider?: (file: string) => Promise<string | undefined>;
   start?: typeof startHere;
@@ -1405,7 +1426,27 @@ export async function autopilotOnKey(
   io: { out: (text: string) => void; err: (text: string) => void; color?: boolean },
   deps: AutopilotOnKeyDeps = {},
 ): Promise<number> {
-  const key = await (deps.readKey ?? (() => readDlKey()))().catch(() => undefined);
+  const startLocal = () => (deps.start ?? startHere)({ ...(input.autopilot ? {} : { autopilot: () => ensureAutopilot(io) }), ...input }, io);
+  if (!input.forceAutopilot && (deps.localOnly || (input.localModel && await input.localModel().catch(() => undefined)))) return startLocal();
+  let saved = deps.key ?? await (deps.readKey ?? (() => readDlKey()))().catch(() => undefined);
+  const own = await (deps.provider ?? autopilotProvider)(autopilotConfigFile());
+  // A saved BYOK/local provider remains usable without a dl account.
+  const independent = own && own !== "directionally-local";
+  const offline = input.args?.length === 1 && ["--help", "-h", "--version", "-v"].includes(input.args[0]!);
+  if (offline) return startLocal();
+  if (independent) {
+    if (saved) Object.assign(process.env, autopilotKeyEnv(saved, own));
+    return startLocal();
+  }
+  const terminal = deps.terminal ?? (process.stdin.isTTY === true && process.stderr.isTTY === true);
+  // A saved legacy sign-in can still run without minting a new dl key in a pipe.
+  if (!saved && !terminal && (await freeTierAccessToken({ env: deps.env })).ok) return startLocal();
+  if (!saved && terminal) saved = await dlKeyFromFreeTier(io);
+  const key = deps.key ?? await launchDlKey(saved, io, {
+    ...deps,
+    signIn: deps.signIn ?? (() => saved ? browserSignIn(io, { intro: false }) : dlKeyOrSignIn(io, { terminal })),
+  });
+  if (!key) return 1;
   // Experiment R1 (ENG-478): one line for treatment accounts, on stderr so a script's stdout is
   // only the agent's answer. Silent on failure, and never waited on past its own timeout.
   if (key && deps.weekStatus) {
@@ -1413,8 +1454,7 @@ export async function autopilotOnKey(
     if (line) io.err(`  ${line}\n`);
   }
   const start = () => (deps.start ?? startHere)({ ...(input.autopilot ? {} : { autopilot: () => ensureAutopilot(io) }), ...(key ? { invite: { origin: key.baseUrl, key: key.key } } : {}), ...input }, io);
-  if (!key) return await start();
-  Object.assign(process.env, autopilotKeyEnv(key, await (deps.provider ?? autopilotProvider)(autopilotConfigFile())));
+  Object.assign(process.env, autopilotKeyEnv(key, own));
   // An Autopilot-only key in place of the dl key, refreshed while Autopilot runs (autopilot-key.ts):
   // GPT-6 and the plans' launch bonus are served in Autopilot only.
   const version = input.autopilot ? undefined : (installedAutopilotVersion() ?? (await pathAutopilotVersion().catch(() => undefined)));

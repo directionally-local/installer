@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 import { autopilotAuth, installedAutopilotVersion, pathAutopilotVersion, type AutopilotAuth, type AutopilotCommand } from "./autopilot.js";
 import { ensureAutopilot } from "./autopilot-install.js";
 import { withAutopilotKey } from "./autopilot-key.js";
+import { freeTierAccessToken } from "./free-tier-token.js";
+import { launchDlKey, type LaunchAuthDeps } from "./launch-auth.js";
 import { readDlKey, type DlKey } from "./dl-key.js";
 import { autopilotConfigFile } from "./free-tier.js";
 import { autopilotKeyEnv, autopilotProvider } from "./router.js";
@@ -44,7 +46,7 @@ export const ZED_KEY = "agent_servers";
 
 type Env = Record<string, string | undefined>;
 
-export interface AcpDeps {
+export interface AcpDeps extends LaunchAuthDeps {
   autopilot?: () => Promise<AutopilotCommand | undefined>;
   /** Whether this Autopilot has `acp`; checked (version, else its help) unless replaced. */
   supportsAcp?: (autopilot: AutopilotCommand) => Promise<boolean>;
@@ -122,9 +124,21 @@ export async function acpCommand(args: string[], io: LaptopIO, deps: AcpDeps = {
   const env = await autopilotEnv(deps.env ?? process.env);
   const run = () => (deps.run ?? realRun)(autopilot.command, [...autopilot.args, "acp", ...args], env);
   // The person's dl key, as plain dl starts Autopilot (GPT-6 is served in Autopilot only, so an
-  // Autopilot key stands in for the dl key while it runs). No saved key: Autopilot as it is.
-  const key = await handDlKey(env, deps);
-  if (!key) return await run();
+  // Autopilot key stands in for the dl key while it runs). Keep a saved BYOK/local provider;
+  // otherwise acquire dl's sign-in before starting the editor protocol.
+  const saved = await (deps.readKey ?? (() => readDlKey(env)))();
+  const own = await (deps.provider ?? autopilotProvider)(autopilotConfigFile(env as NodeJS.ProcessEnv));
+  if (args[0] === "--login" || (args.length === 1 && ["--help", "-h", "--version", "-v"].includes(args[0]!))) return run();
+  if (own && own !== "directionally-local") {
+    if (saved) Object.assign(env, autopilotKeyEnv(saved, own));
+    return run();
+  }
+  const terminal = deps.terminal ?? (process.stdin.isTTY === true && process.stderr.isTTY === true);
+  if (!saved && !terminal && (await freeTierAccessToken({ env })).ok) return run();
+  // ACP owns stdout; even interactive browser instructions must go to stderr.
+  const key = await launchDlKey(saved, { out: io.err, err: io.err }, { ...deps, env });
+  if (!key) return 1;
+  Object.assign(env, autopilotKeyEnv(key, own));
   return await (deps.withKey ?? withAutopilotKey)(key, await autopilotVersion(deps), env, run);
 }
 

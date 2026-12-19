@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { GPU_FIRST_RUN_HINT, main, splitPassthrough, type MainOptions } from "../cli.js";
 import { PATHS } from "../layout.js";
@@ -827,7 +827,17 @@ const plainText = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 describe("dl the first time on a laptop", () => {
   let plain: FakePlainAutopilot;
   let setups: SetupOptions[];
-  beforeEach(() => { plain = new FakePlainAutopilot(); setups = []; });
+  afterEach(() => mock.restoreAll());
+  beforeEach(() => {
+    plain = new FakePlainAutopilot();
+    setups = [];
+    const realFetch = globalThis.fetch;
+    mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url.startsWith("http://127.0.0.1:")) return realFetch(url, init);
+      assert.ok(["https://session.example.test/v1/me?week=1&r1=1", "https://session.example.test/v1/invite/shown"].includes(url), "unexpected network request: " + url);
+      return Response.json({});
+    });
+  });
 
   /** main() as a laptop with nothing set up sees it: not root, no server state, fakes for Autopilot and setup. */
   const laptop = (prompter?: ScriptedPrompter, extra: Partial<MainOptions> = {}): MainOptions => ({
@@ -841,6 +851,11 @@ describe("dl the first time on a laptop", () => {
     gpuBox: async () => true,
     detectAgents: async () => [],
     dlKey: async () => undefined,
+    signIn: async () => ({ key: "sk_test_session", plan: null, baseUrl: "https://session.example.test", anthropicBaseUrl: "https://session.example.test/anthropic", savedAt: "" }),
+    keyFetch: async (url) => {
+      assert.equal(url, "https://session.example.test/v1/me");
+      return new Response(null, { status: 200 });
+    },
     ...(prompter ? { prompter } : {}),
     ...extra,
   });

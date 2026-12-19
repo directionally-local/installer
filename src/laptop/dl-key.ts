@@ -354,18 +354,22 @@ export async function browserSignIn(io: SignInIO, deps: SignInDeps = {}): Promis
  */
 export async function dlKeyOrSignIn(io: SignInIO, deps: SignInDeps & { interactive?: boolean; read?: () => Promise<DlKey | undefined>; migrate?: () => Promise<DlKey | undefined> } = {}): Promise<DlKey | undefined> {
   const env = deps.env ?? process.env;
+  const terminal = deps.interactive !== false && (deps.terminal ?? deps.interactive ?? (process.stdin.isTTY === true && process.stderr.isTTY === true));
   const saved = await (deps.read ?? (() => readDlKey(env, deps.path)))();
   if (saved) {
     // An expired or spent try key is claimed through the normal browser sign-in; no new try key.
     if (saved.unclaimed === true && (await tryKeyOver(saved, { fetch: deps.fetch, now: deps.now }))) {
-      if (deps.interactive === false) return undefined;
+      if (!terminal) return undefined;
       return browserSignIn(io, { ...deps, claimKey: saved.key });
     }
     return saved;
   }
+  if (!terminal) {
+    io.err("  dl needs you signed in. Run dl login in a terminal, then retry this command.\n");
+    return undefined;
+  }
   const migrated = await deps.migrate?.().catch(() => undefined);
   if (migrated) return migrated;
-  if (deps.interactive === false) return undefined;
   // First run: try an unclaimed try key (no browser sign-in); a refusal falls back to sign-in.
   // The caller says the try key's line (try-key.ts sayTryKey), once per launch.
   const tried = await (deps.requestTryKey ?? (() => requestTryKey({ env, fetch: deps.fetch, now: deps.now, terminal: deps.terminal })))().catch(() => undefined);

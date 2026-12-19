@@ -133,7 +133,7 @@ describe("dl codex", () => {
     const code = await codexCommand([], out.io, deps({ fetch: service.fetch, spawn: spawned.spawn, token: undefined, dlKey: async () => ({ key: DL_KEY, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic" }) as never }));
     assert.equal(code, 0, out.err());
     // The plan is read too, for the provider's name (dl (Plus) on a paid plan).
-    assert.deepEqual(service.calls.map((call) => `${call.method} ${call.url}`).sort(), ["GET https://api.dl.new/v1/me", "GET https://api.dl.new/v1/models"]);
+    assert.deepEqual(service.calls.map((call) => `${call.method} ${call.url}`).sort(), ["GET https://api.dl.new/v1/me", "GET https://api.dl.new/v1/me", "GET https://api.dl.new/v1/models"]);
     const run = spawned.started[0]!;
     assert.equal((run.options.env as Record<string, string>)[KEY_ENV], DL_KEY);
     assert.equal(overrides(run.args)["model_providers.dl.base_url"], '"https://api.dl.new/v1"');

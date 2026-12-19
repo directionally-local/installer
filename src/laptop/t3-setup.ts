@@ -4,6 +4,7 @@ import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL, SAME_AS_OPUS_PREFIX } from "./claude.js";
+import { launchDlKey, type LaunchAuthDeps } from "./launch-auth.js";
 import { browserSignIn, dlKeyPath, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
 import { FREE_TIER_MODELS, freeTierModels } from "./opencode.js";
 import { claudePlanRoles, planModelLabel, planModelName, planOrder } from "./plan-models.js";
@@ -97,6 +98,7 @@ export interface T3SetupDeps {
   signIn?: (io: SignInIO) => Promise<DlKey | undefined>;
   /** Whether there's a terminal to sign in on; stdin and stderr being TTYs unless replaced. */
   terminal?: boolean;
+  fetch?: LaunchAuthDeps["fetch"];
   /** The models the key may use (GET /v1/models); freeTierModels unless replaced. */
   models?: (key: DlKey) => Promise<readonly { id: string }[]>;
   /** The DeepSeek-only filter for a try key; try-key.ts deepseekOnly unless replaced (tests). */
@@ -633,20 +635,11 @@ export async function t3SetupCommand(args: string[], io: T3SetupIO, deps: T3Setu
     return 1;
   }
 
-  let key = await (deps.readDlKey ?? (() => readDlKey(r.env)))();
-  if (!key) {
-    const terminal = deps.terminal ?? (process.stdin.isTTY === true && process.stderr.isTTY === true);
-    if (!terminal) {
-      io.err("dl needs you signed in to add dl claude to T3 Code. Run dl once to sign in, then run dl t3 setup again.\n");
-      return 1;
-    }
-    key = await (deps.signIn ?? ((signInIO) => browserSignIn(signInIO, { env: r.env })))({
-      out: io.out,
-      err: io.err,
-      ...(io.color === undefined ? {} : { color: io.color }),
-    });
-    if (!key) return 1;
-  }
+  const key = await launchDlKey(await (deps.readDlKey ?? (() => readDlKey(r.env)))(), io, {
+    env: r.env, terminal: deps.terminal, fetch: deps.fetch,
+    signIn: () => (deps.signIn ?? ((signInIO) => browserSignIn(signInIO, { env: r.env })))(io),
+  });
+  if (!key) return 1;
   const listed = await (deps.models ?? defaultModels)(key);
   // A try key serves DeepSeek alone (402 try_model_limited for any other model), and reads Free-like.
   const only = key.unclaimed === true ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;

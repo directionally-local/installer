@@ -317,6 +317,7 @@ describe("dl claude", () => {
     const child = fakeSpawn();
     const { io, out } = capture();
     const code = await claudeCommand([], io, deps({
+      terminal: true,
       token: async () => (signedIn ? { ok: true, origin: ORIGIN, accessToken: "access-2" } : { ok: false, reason: "signed_out" }),
       signIn: async () => (signedIn = true),
       fetch: fakeService().fetch,
@@ -330,7 +331,7 @@ describe("dl claude", () => {
   it("stops without starting Claude Code when sign-in fails or the service refuses the key", async () => {
     const child = fakeSpawn();
     const { io, err } = capture();
-    assert.equal(await claudeCommand([], io, deps({ token: async () => ({ ok: false, reason: "signed_out" }), signIn: async () => false, spawn: child.spawn })), 1);
+    assert.equal(await claudeCommand([], io, deps({ terminal: true, token: async () => ({ ok: false, reason: "signed_out" }), signIn: async () => false, spawn: child.spawn })), 1);
     const refused = fakeService(403, { error: { code: "harness_not_allowed", message: "Free tokens in Claude Code are switched off for now." } });
     assert.equal(await claudeCommand([], io, deps({ fetch: refused.fetch, spawn: child.spawn })), 1);
     assert.match(err(), /switched off for now/);
@@ -705,7 +706,7 @@ describe("dl claude on a dl key (dl's own sign-in)", () => {
       spawn: child.spawn,
     }));
     assert.equal(code, 0);
-    assert.deepEqual(service.calls.map((call) => `${call.method} ${call.url}`).sort(), ["GET https://api.dl.new/v1/me", "GET https://api.dl.new/v1/models"], "nothing to mint, refresh, revoke or count; only the key's plan and models");
+    assert.deepEqual(service.calls.map((call) => `${call.method} ${call.url}`).sort(), ["GET https://api.dl.new/v1/me", "GET https://api.dl.new/v1/me", "GET https://api.dl.new/v1/models"], "nothing to mint, refresh, revoke or count; only key validation, plan and models");
     const env = child.started[0]!.options.env as Record<string, string>;
     assert.equal(env.ANTHROPIC_BASE_URL, "https://api.dl.new/anthropic");
     assert.equal(env.ANTHROPIC_AUTH_TOKEN, "dl_sk_0123456789abcdef");
@@ -716,6 +717,7 @@ describe("dl claude on a dl key (dl's own sign-in)", () => {
     const child = fakeSpawn({ code: 0 });
     const { io, out } = capture();
     const code = await claudeCommand([], io, deps({
+      terminal: true,
       dlKey: async () => key,
       token: async () => ({ ok: false, reason: "signed_out" }),
       signIn: async () => { key = { key: "dl_sk_new0123456789", plan: null, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }; return true; },

@@ -252,6 +252,7 @@ describe("dl opencode", () => {
     const child = fakeSpawn();
     const { io, out } = capture();
     const code = await opencodeCommand([], io, deps({
+      terminal: true,
       token: async () => (signedIn ? { ok: true, origin: ORIGIN, accessToken: "access-2" } : { ok: false, reason: "signed_out" }),
       signIn: async () => (signedIn = true),
       fetch: fakeService().fetch,
@@ -262,7 +263,7 @@ describe("dl opencode", () => {
     assert.equal(child.started.length, 1);
 
     const failed = capture();
-    assert.equal(await opencodeCommand([], failed.io, deps({ token: async () => ({ ok: false, reason: "signed_out" }), signIn: async () => false, spawn: child.spawn })), 1);
+    assert.equal(await opencodeCommand([], failed.io, deps({ terminal: true, token: async () => ({ ok: false, reason: "signed_out" }), signIn: async () => false, spawn: child.spawn })), 1);
     assert.match(failed.err(), /so dl opencode can't start/);
     assert.equal(child.started.length, 1);
   });

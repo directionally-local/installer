@@ -352,7 +352,7 @@ describe("dl grok", () => {
       }),
     );
     assert.equal(code, 0, out.err());
-    assert.deepEqual(service.calls.map((call) => `${call.method} ${new URL(call.url).pathname}`).sort(), ["GET /v1/me", "GET /v1/models"]);
+    assert.deepEqual(service.calls.map((call) => `${call.method} ${new URL(call.url).pathname}`).sort(), ["GET /v1/me", "GET /v1/me", "GET /v1/models"]);
     const text = spawned.started[0]!.configText!;
     assert.equal(text.includes(DL_KEY), false);
     assert.ok(text.includes('env_key = "DL_GROK_API_KEY"'));

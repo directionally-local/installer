@@ -5,6 +5,7 @@ import { spawnAgent, type TerminalProbe } from "./agent-stdio.js";
 import { agentSpawn, onPath } from "./executable.js";
 import { findAutopilot, type AutopilotCommand } from "./autopilot.js";
 import { freeTierAccessToken, type FreeTierToken } from "./free-tier-token.js";
+import { launchDlKey } from "./launch-auth.js";
 import { browserSignIn, dlKeyPlan, readDlKey, saveDlKey, type DlKey } from "./dl-key.js";
 import { deepseekOnly, requestTryKey, sayTryKey, tryKeyOver } from "./try-key.js";
 import { palette } from "../ui.js";
@@ -239,6 +240,16 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
     return 1;
   }
 
+  // Diagnostics do not need an account or provider configuration.
+  if (args.length === 1 && ["--help", "-h", "--version", "-v"].includes(args[0]!)) {
+    const plan = agentSpawn(binary, args, hostPlatform, env);
+    const child = spawnAgent(plan.command, plan.args, { stdio: "inherit", env: env as NodeJS.ProcessEnv, cwd: deps.cwd ?? process.cwd(), ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
+    return new Promise<number>((resolve) => {
+      child.on("error", () => resolve(1));
+      child.on("exit", (code) => resolve(code ?? 1));
+    });
+  }
+
   // dl's own sign-in (a dl key from dl.new) first; an older Autopilot free tier sign-in still
   // works where there's no dl key; with neither, dl's browser sign-in runs now.
   // (A test that replaces `token` tests that older path alone.)
@@ -246,19 +257,46 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   const getToken = deps.token ?? (() => freeTierAccessToken({ env }));
   let dlKey = await readKey();
   let token: FreeTierToken | undefined;
+  const loginKey = async () => {
+    if (deps.signIn) return await deps.signIn() ? readKey() : undefined;
+    return browserSignIn(io, { env, intro: false });
+  };
+  if (dlKey && !dlKey.unclaimed) {
+    dlKey = await launchDlKey(dlKey, io, { env, terminal: deps.terminal, fetch: call, signIn: loginKey });
+    if (!dlKey) return 1;
+  }
+  const signIn = async () => {
+    // Older tokens still refresh through their existing sign-in workflow.
+    if (deps.token) {
+      if (!(deps.terminal ?? (process.stdin.isTTY === true && process.stderr.isTTY === true))) {
+        await launchDlKey(undefined, io, { terminal: false });
+        return false;
+      }
+      const signedIn = await (deps.signIn ?? (() => browserSignIn(io, { env, intro: false }).then(Boolean)))();
+      if (signedIn) dlKey = await readKey();
+      return signedIn;
+    }
+    dlKey = await launchDlKey(undefined, io, { env, terminal: deps.terminal, signIn: loginKey });
+    return Boolean(dlKey);
+  };
   // A saved try key that has run out (expired or spent): claim it through the normal sign-in.
   if (dlKey?.unclaimed === true && (await (deps.tryKeyOver ?? tryKeyOver)(dlKey).catch(() => false))) {
     io.out(`  Your free try tokens have run out. Signing in keeps your usage and adds your Free plan's 10M tokens a week.\n`);
-    if (!(await (deps.signIn ?? (() => browserSignIn(io, { env, intro: false }).then(Boolean)))())) {
+    if (!(await signIn())) {
       io.err(`  Not signed in, so ${command} can't start. Run ${command} again to retry.\n`);
       return 1;
     }
-    dlKey = await readKey();
+    dlKey ??= await readKey();
     if (!dlKey) token = await getToken();
   }
   if (!dlKey) {
     if (!token) token = await getToken();
     if (!token.ok && token.reason === "signed_out") {
+      // Refuse before even an injected try-key request can create credentials.
+      if (!(deps.terminal ?? (process.stdin.isTTY === true && process.stderr.isTTY === true))) {
+        await launchDlKey(undefined, io, { terminal: false });
+        return 1;
+      }
       // First run: try an unclaimed try key (no browser sign-in); a refusal falls back to sign-in.
       // A test that replaces `token` tests the older path alone, so it never asks for a try key.
       const tried = deps.token ? undefined : await (deps.requestTryKey ?? (() => requestTryKey({ env, terminal: deps.terminal })))().catch(() => undefined);
@@ -268,11 +306,11 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
         dlKey = tried;
       } else {
         io.out(`  ${command} uses your dl sign-in. Signing in first.\n`);
-        if (!(await (deps.signIn ?? (() => browserSignIn(io, { env, intro: false }).then(Boolean)))())) {
+        if (!(await signIn())) {
           io.err(`  Not signed in, so ${command} can't start. Run ${command} again to retry.\n`);
           return 1;
         }
-        dlKey = await readKey();
+        dlKey ??= await readKey();
         if (!dlKey) token = await getToken();
       }
     }
@@ -381,7 +419,7 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   const divert = diagnostics?.when(prepared.args, deps.stdoutIsTerminal ?? process.stdout.isTTY === true) === true;
   // DL_HARNESS tells dl doctor this process's provider variables were set by dl for this run, not left behind by hand.
   const spawnPlan = agentSpawn(binary, prepared.args, hostPlatform, prepared.env as Env);
-  const child = spawnAgent(spawnPlan.command, spawnPlan.args, { stdio: divert ? ["inherit", "pipe", "inherit"] : "inherit", env: { ...prepared.env, DL_HARNESS: spec.harness } as NodeJS.ProcessEnv, ...(spawnPlan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
+  const child = spawnAgent(spawnPlan.command, spawnPlan.args, { cwd: deps.cwd ?? process.cwd(), stdio: divert ? ["inherit", "pipe", "inherit"] : "inherit", env: { ...prepared.env, DL_HARNESS: spec.harness } as NodeJS.ProcessEnv, ...(spawnPlan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
   let drained: Promise<void> = Promise.resolve();
   if (divert && diagnostics && child.stdout) {
     const lines = diverter(diagnostics.prefix, io.out, io.err);
