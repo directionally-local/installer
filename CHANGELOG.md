@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.93.0](https://github.com/directionally-local/installer/compare/v0.92.0...v0.93.0) (2026-12-19)
+
+
+### Features
+
+* **free:** add disabled Inferact DeepSeek 1214 backup (ENG-824) ([#954](https://github.com/directionally-local/installer/issues/954)) ([c0b3899](https://github.com/directionally-local/installer/commit/c0b389903a46f1d033b6916c4c2a5f9c6aa13577))
+* **free:** add disabled pinned OpenRouter backup (ENG-816) ([#952](https://github.com/directionally-local/installer/issues/952)) ([29ff37d](https://github.com/directionally-local/installer/commit/29ff37dbbea2f72a1c6fc3190b1781a390be1d19))
+* **free:** add disabled Relace upstream (ENG-819) ([#951](https://github.com/directionally-local/installer/issues/951)) ([8723452](https://github.com/directionally-local/installer/commit/87234529d4ee097126dcf9ff99c1127448cadaaf))
+* **free:** canary prod deploy with forced probes, traffic gate and auto-rollback (ENG-803) ([#956](https://github.com/directionally-local/installer/issues/956)) ([d389575](https://github.com/directionally-local/installer/commit/d389575299a7d2fe53a4bb28f410762d8479f570))
+* **free:** one DeepSeek model — DeepSeek V4.1 Flash 1214 with hidden 1017 alias (ENG-785) ([#939](https://github.com/directionally-local/installer/issues/939)) ([0b80c6c](https://github.com/directionally-local/installer/commit/0b80c6c6cb6caf26f4bfde9aea8353b96fef779a))
+* **free:** read-only customer supplier-cost aggregate for token economics (ENG-831) ([#958](https://github.com/directionally-local/installer/issues/958)) ([e9038fc](https://github.com/directionally-local/installer/commit/e9038fc8a07063a7805f5700398b4b099d1f7f9b))
+* **free:** staging config seed, 1-token plan-model smoke, staging admin token (ENG-802) ([#943](https://github.com/directionally-local/installer/issues/943)) ([adc9514](https://github.com/directionally-local/installer/commit/adc95147914ddcbb9228c1f9d69e6d32eaf34f10))
+
+
+### Bug Fixes
+
+* **deps:** install Autopilot 3.40.2 ([#961](https://github.com/directionally-local/installer/issues/961)) ([fa8f59f](https://github.com/directionally-local/installer/commit/fa8f59f13b044595ec685b448523349467ff466b))
+* **free:** merge 1017→1214 rows instead of renaming, never throw from the DO migration (ENG-807) ([#945](https://github.com/directionally-local/installer/issues/945)) ([4a96c29](https://github.com/directionally-local/installer/commit/4a96c29d721a2a88caa15253284e65b4398f7747))
+* **free:** no credit-exhausted alert for a provider switched off with credit 0 (ENG-834) ([#962](https://github.com/directionally-local/installer/issues/962)) ([5e36d56](https://github.com/directionally-local/installer/commit/5e36d566ac283fa56a866a2931eb1e6b6341c10e))
+* **free:** preserve 90s provider first-byte timeouts ([#960](https://github.com/directionally-local/installer/issues/960)) ([22f5962](https://github.com/directionally-local/installer/commit/22f596242a6a8c3f76c38ba91217cab16ea53f68))
+* **free:** preserve referral codes on Free device sign-in ([#950](https://github.com/directionally-local/installer/issues/950)) ([53a7863](https://github.com/directionally-local/installer/commit/53a786349a026242c83f2cbbcc26e088e4a70dc4))
+* **free:** report model availability and provider budget alerts (ENG-821) ([#959](https://github.com/directionally-local/installer/issues/959)) ([fed28cc](https://github.com/directionally-local/installer/commit/fed28cc70a54f82a1a20300958ce39b22b9dd8f8))
+* **free:** route staging /admin and /web to the staging Worker (ENG-802) ([#947](https://github.com/directionally-local/installer/issues/947)) ([727a757](https://github.com/directionally-local/installer/commit/727a757e50b37d1b47e787024a8be4e6c9f9acdf))
+* **free:** route the abuse reviewer through the live DeepSeek providers, retry once, alert when down (ENG-806) ([#942](https://github.com/directionally-local/installer/issues/942)) ([430ccb4](https://github.com/directionally-local/installer/commit/430ccb469e815ccbc0881e6a65bc1ccc346b50aa))
+* **free:** smoke reads the Fast plan from /v1/usage, not /v1/me (ENG-802) ([#948](https://github.com/directionally-local/installer/issues/948)) ([af78a64](https://github.com/directionally-local/installer/commit/af78a64c2a246b5440e0c48c7870301f9b5caa5b))
+* **free:** staging checkout skip only until SMOKE_STRIPE_TEST_KEY is set (ENG-802) ([#944](https://github.com/directionally-local/installer/issues/944)) ([45c14b4](https://github.com/directionally-local/installer/commit/45c14b45c5037b0d0dc7e1ac7f7ea4245fd4376e))
+
 ## [0.92.0](https://github.com/directionally-local/installer/compare/v0.91.0...v0.92.0) (2026-12-19)
 
 
