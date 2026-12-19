@@ -4241,6 +4241,8 @@ export async function grantLaunchBonus(c: Ctx, githubId: number): Promise<boolea
 async function plansPublic(c: Ctx): Promise<Response> {
   const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET", "cache-control": "public, max-age=60" };
   if (c.request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+  // ENG-803 staging proof only: deliberate fault so the canary must roll back. NEVER merge.
+  throw new Error("ENG-803 canary rollback proof: intentional fault on GET /v1/plans");
   const [catalog, gate] = await Promise.all([planCatalogFor(c), runtime(c)]);
   // The launch offer, as /web/plans has it: `promo`, and each plan's first-month price while it runs.
   const promo = promoView(gate.config, c.now());
