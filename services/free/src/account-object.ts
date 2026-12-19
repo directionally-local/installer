@@ -2700,6 +2700,16 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     return readMeta(this.ctx.storage.sql, INTERNAL_META) ?? null;
   }
 
+  /** Read-only capability check before a Worker attempts versioned CLI issuance. */
+  async cliKeyIssuanceVersion(): Promise<number> {
+    return 1;
+  }
+
+  /** Distinct RPC: an old DO cannot silently ignore CLI name allocation as an unknown option. */
+  async createCliKey(input: { name: string; now: number; max: number }): Promise<CreateKeyResult> {
+    return this.createKey({ name: input.name, now: input.now, max: input.max, kind: "tool", format: "dl_sk", autoName: true });
+  }
+
   /**
    * Creates a named key of one kind (a server key unless said). The secret is returned here once;
    * only its hash is kept. `max`: that kind's keys per account (MAX_SERVER_KEYS for server keys).
