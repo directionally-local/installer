@@ -240,6 +240,30 @@ export const RUNTIME_SETTINGS = {
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO" },
   /** ENG-385: force DeepInfra's Kimi share above the 10% canary cap (true), or clear the force (null). */
   "percent.force.deepinfra.kimi-k3.1-pro": { kind: "percentForce" },
+  /** Relace "on" or "paused" (the default: registered but off, so it receives no traffic). */
+  "providerStatus.relace": { kind: "providerStatus", env: "RELACE_STATUS" },
+  /** Prepaid Relace credit, USD (set in live config). At 80% one alert; at 100% the model's next upstream serves. */
+  "providerCredit.relace": { kind: "amount", env: "RELACE_CREDIT_USD" },
+  /** The most Relace credit everyone but admins may use a week, USD; past it the next upstream serves until Monday. "none" for no weekly budget. */
+  "providerWeeklyCredit.relace": { kind: "usd", env: "RELACE_WEEKLY_CREDIT_USD" },
+  /** One person's weekly Relace spend at most, USD, on every plan. "none" for no cap. */
+  "providerPersonWeeklyUsd.relace": { kind: "usd", env: "RELACE_PERSON_WEEKLY_USD" },
+  /** Relace opt-in (default false: it is a first-choice upstream, not a pick of its own). */
+  "providerOptIn.relace": { kind: "flag", env: "RELACE_OPT_IN" },
+  /** Who gets Relace: "all" (the default) or "pro". */
+  "providerPlans.relace": { kind: "providerPlans", env: "RELACE_PLANS" },
+  /** The Relace models that are on, by id; [] (the default) for none. Its only model is a first-choice upstream of DeepSeek. */
+  "providerModels.relace": { kind: "models", env: "RELACE_MODELS" },
+  /** ENG-819: 1214. The most of Relace's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
+  "modelWeeklyCredit.relace.deepseek-v4.1-flash-1214": { kind: "usd", env: "RELACE_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
+  /**
+   * ENG-819: 1214. The share of people, a whole percent 0 to 100, served DeepSeek by Relace first (after Open
+   * Relay and DeepInfra, before Luminal). Sticky like the others. 0 (the default): nobody goes to
+   * Relace first.
+   */
+  "firstChoicePercent.relace.deepseek-v4.1-flash-1214": { kind: "firstChoicePercent", env: "RELACE_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-819: 1214. Force Relace's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.relace.deepseek-v4.1-flash-1214": { kind: "percentForce" },
   /** Fireworks "on" or "paused" (ENG-266): a per-person Ultra-fast pilot. On, but it serves only `providerAllowlist.fireworks`. */
   "providerStatus.fireworks": { kind: "providerStatus", env: "FIREWORKS_STATUS" },
   /** Prepaid Fireworks credit, USD (default $100,000: the pilot is billed monthly at cost, so the credit is only a stop). */

@@ -45,6 +45,7 @@ export function pct(part: number | undefined, whole: number | undefined): string
 const PROVIDER_LABELS: Readonly<Record<string, string>> = {
   openrelay: "Open Relay",
   deepinfra: "DeepInfra",
+  relace: "Relace",
   luminal: "Luminal",
   fireworks: "Fireworks",
   openrouter: "OpenRouter",

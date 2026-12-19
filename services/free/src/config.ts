@@ -316,6 +316,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   /** Seconds to wait for DeepInfra's response headers before a transient 503 (DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS). */
   deepinfraFirstByteTimeoutSeconds: number;
   /**
+   * Relace's API key (RELACE_API_KEY, a secret). Never logged. Its other settings are the
+   * registry ones (`providerCredit.relace` and the like, providers.ts).
+   */
+  relaceApiKey: string | undefined;
+  /** Seconds to wait for Relace's response headers before a transient 503 (RELACE_FIRST_BYTE_TIMEOUT_SECONDS). */
+  relaceFirstByteTimeoutSeconds: number;
+  /**
    * Fireworks' API key (FIREWORKS_API_KEY, a secret), for the per-person Ultra-fast pilot (ENG-266).
    * Never logged. Its other settings are the registry ones (`providerAllowlist.fireworks` and the like).
    */
@@ -906,6 +913,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     openrelayFirstByteTimeoutSeconds: timeoutSeconds(env.OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS, 30, "OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS"),
     deepinfraApiKey: text(env.DEEPINFRA_API_KEY),
     deepinfraFirstByteTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS, 30, "DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS"),
+    relaceApiKey: text(env.RELACE_API_KEY),
+    relaceFirstByteTimeoutSeconds: timeoutSeconds(env.RELACE_FIRST_BYTE_TIMEOUT_SECONDS, 30, "RELACE_FIRST_BYTE_TIMEOUT_SECONDS"),
     fireworksApiKey: text(env.FIREWORKS_API_KEY),
     fireworksFirstByteTimeoutSeconds: timeoutSeconds(env.FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS"),
     autoloopsApiKey: text(env.AUTOLOOPS_API_KEY),
@@ -1112,6 +1121,16 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "percent.force.deepinfra.deepseek-v4.1-flash-1214": d["percent.force.deepinfra.deepseek-v4.1-flash-1214"],
     "firstChoicePercent.deepinfra.kimi-k3.1-pro": share("DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO", d["firstChoicePercent.deepinfra.kimi-k3.1-pro"]),
     "percent.force.deepinfra.kimi-k3.1-pro": d["percent.force.deepinfra.kimi-k3.1-pro"],
+    "providerStatus.relace": status("RELACE_STATUS", d["providerStatus.relace"]),
+    "providerCredit.relace": amount(env.RELACE_CREDIT_USD, d["providerCredit.relace"], "RELACE_CREDIT_USD"),
+    "providerWeeklyCredit.relace": usd(env.RELACE_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.relace"]!, "RELACE_WEEKLY_CREDIT_USD"),
+    "providerPersonWeeklyUsd.relace": usd(env.RELACE_PERSON_WEEKLY_USD, d["providerPersonWeeklyUsd.relace"]!, "RELACE_PERSON_WEEKLY_USD"),
+    "providerOptIn.relace": flag(env.RELACE_OPT_IN, d["providerOptIn.relace"], "RELACE_OPT_IN"),
+    "providerPlans.relace": plans("RELACE_PLANS", d["providerPlans.relace"]),
+    "providerModels.relace": list("RELACE_MODELS", d["providerModels.relace"], isRegistryModelList, "a comma-separated list of Relace model ids"),
+    "modelWeeklyCredit.relace.deepseek-v4.1-flash-1214": usd(env.RELACE_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.relace.deepseek-v4.1-flash-1214"]!, "RELACE_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
+    "firstChoicePercent.relace.deepseek-v4.1-flash-1214": share("RELACE_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.relace.deepseek-v4.1-flash-1214"]),
+    "percent.force.relace.deepseek-v4.1-flash-1214": d["percent.force.relace.deepseek-v4.1-flash-1214"],
     "providerStatus.fireworks": status("FIREWORKS_STATUS", d["providerStatus.fireworks"]),
     "providerCredit.fireworks": amount(env.FIREWORKS_CREDIT_USD, d["providerCredit.fireworks"], "FIREWORKS_CREDIT_USD"),
     "providerWeeklyCredit.fireworks": usd(env.FIREWORKS_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.fireworks"]!, "FIREWORKS_WEEKLY_CREDIT_USD"),

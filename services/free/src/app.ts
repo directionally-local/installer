@@ -253,6 +253,8 @@ export const LUMINAL_URL = "https://flash.luminal.cloud/v1/chat/completions";
 export const OPENRELAY_URL = `${providerSpec("openrelay").baseUrl}/chat/completions`;
 /** DeepInfra's chat completions (providers.ts): OpenAI-compatible, the body goes as it is. */
 export const DEEPINFRA_URL = `${providerSpec("deepinfra").baseUrl}/chat/completions`;
+/** Relace's chat completions (providers.ts, ENG-819): OpenAI-compatible, the body goes as it is. */
+export const RELACE_URL = `${providerSpec("relace").baseUrl}/chat/completions`;
 /** Fireworks' chat completions (providers.ts): OpenAI-compatible (ENG-266 per-person pilot). */
 export const FIREWORKS_URL = `${providerSpec("fireworks").baseUrl}/chat/completions`;
 /** Autoloops' chat completions (providers.ts): OpenAI-compatible. */
@@ -6010,6 +6012,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
       return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.openrelayFirstByteTimeoutSeconds, reservedAllowance, ...(cacheKey ? { cacheKey } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "deepinfra") return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "relace") return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.relaceFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "autoloops") return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "fireworks") return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.fireworksFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "luminal") return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
@@ -7108,6 +7111,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (provider === "deepinfra") {
       return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
+    if (provider === "relace") {
+      return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.relaceFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+    }
     if (provider === "autoloops") {
       return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.autoloopsFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
@@ -7463,7 +7469,11 @@ function internalDeepseekProviders(model: FreeModel, config: FreeConfig, gate: P
   return providers;
 }
 
-/** The registry providers an internal DeepSeek call can reach directly, and their chat completions URL. */
+/**
+ * The registry providers an internal DeepSeek call can reach directly, and their chat completions URL.
+ * ENG-819: Relace is left out on purpose: internal use-description/moderation traffic stays on
+ * providers already listed on /trust until trust/privacy copy adds Relace.
+ */
 const INTERNAL_REGISTRY_URLS: Partial<Record<RegistryProviderId, string>> = { openrelay: OPENRELAY_URL, deepinfra: DEEPINFRA_URL, autoloops: AUTOLOOPS_URL };
 
 /**
@@ -7939,6 +7949,32 @@ async function deepinfraChat(
 }
 
 /**
+ * One request to Relace (providers.ts, ENG-819): OpenAI-compatible, so the client's body goes as
+ * it is with the model's wire id and the reserved output cap, like DeepInfra's. Failures go back
+ * as Luminal's do (429, 502 and 503 are transient, with Retry-After), or with `retry` go to the
+ * next upstream; past a limit the fallback is decided before this (see chat). The credit is
+ * charged the usage at the upstream's `creditPrices`.
+ */
+async function relaceChat(
+  c: Ctx,
+  input: {
+    model: FreeModel;
+    body: Record<string, unknown>;
+    stream: boolean;
+    maxTokens: number;
+    user: string;
+    started: number;
+    settle: Settle;
+    timeoutSeconds: number;
+    reservedAllowance: Allowance;
+    retry?: () => Promise<Response>;
+  },
+): Promise<Response> {
+  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_completion_tokens: input.maxTokens, user: input.user };
+  return compatibleChat(c, { upstream: "relace", url: RELACE_URL, key: c.config.relaceApiKey, payload }, input);
+}
+
+/**
  * One request to Autoloops (providers.ts): OpenAI-compatible chat completions. The client's body
  * goes as it is with the model's wire id and the reserved output cap as `max_tokens` (the
  * spelling Autoloops takes; `max_completion_tokens` is dropped). Its hidden reasoning is turned
@@ -8006,26 +8042,29 @@ async function fireworksChat(
 
 /**
  * The upstream's own request id from its response headers (ENG-668): Luminal's
- * `x-luminal-request-id`, everyone else's `x-request-id`. NULL when absent; never a failure.
+ * `x-luminal-request-id`, Relace's `x-relace-request-id`, everyone else's `x-request-id`.
+ * NULL when absent; never a failure.
  */
 export function upstreamRequestId(upstream: string, response: Response): string | null {
   const raw = upstream === "luminal"
     ? (response.headers.get("x-luminal-request-id") ?? response.headers.get("x-request-id"))
-    : response.headers.get("x-request-id");
+    : upstream === "relace"
+      ? (response.headers.get("x-relace-request-id") ?? response.headers.get("x-request-id"))
+      : response.headers.get("x-request-id");
   const value = raw?.trim();
   return value ? value.slice(0, 200) : null;
 }
 
 /**
- * One chat completions request to Luminal, Open Relay, DeepInfra, Fireworks or Autoloops, already
- * in its shape. With
+ * One chat completions request to Luminal, Open Relay, DeepInfra, Relace, Fireworks or Autoloops,
+ * already in its shape. With
  * `retry`, a failure before anything reaches the client (429, 5xx, a timeout or network error,
  * or the provider refusing the service's key) is settled as nothing charged and handed to it
  * instead of going back.
  */
 async function compatibleChat(
   c: Ctx,
-  target: { upstream: "luminal" | "openrelay" | "deepinfra" | "fireworks" | "autoloops"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
+  target: { upstream: "luminal" | "openrelay" | "deepinfra" | "relace" | "fireworks" | "autoloops"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
   input: { model: FreeModel; stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;
