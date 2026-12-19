@@ -94,7 +94,8 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
       if (headers.authorization !== "Bearer status-key-123") return json({ error: { code: "unauthorized", message: "bad key" } }, 401);
       return json(validProbes(NOW), 200, { "cache-control": "no-store" });
     }
-    if (url.pathname === "/v1/me") return json({ plan: overrides.fastPlan ?? "fast60" });
+    if (url.pathname === "/v1/me") return json({ plan: "pro" });
+    if (url.pathname === "/v1/usage") return json({ plan: overrides.fastPlan ?? "fast60" });
     if (url.pathname === "/v1/chat/completions") {
       const model = body?.model;
       if (model === overrides.failModel) return json({ error: { code: "upstream_unavailable", message: "model down" } }, 503);
@@ -220,6 +221,14 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     for (const secret of ["sk_secret_key_123", "sk_fast_secret_456", "refresh-token-123", "status-key-123", "admin-jwt-123"]) {
       assert.equal(JSON.stringify(result).includes(secret), false, secret);
     }
+  });
+
+  it("checks the actual Fast tier from usage, not the coarse free/pro me response", async () => {
+    const site = fakeSite();
+    const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.checks.find((c) => c.name === "models:fast")?.ok, true);
+    assert.ok(site.calls.some((call) => call.url === "/v1/usage"));
+    assert.equal(site.calls.some((call) => call.url === "/v1/me"), false);
   });
 
   it("fails a model that is down, falls back, or when the Fast key is not on a Fast plan", async () => {
