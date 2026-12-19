@@ -24,6 +24,7 @@ const FULL_CI_ENV: Record<string, string> = {
   SMOKE_FAST_API_KEY: "smoke-fast-key-value",
   SMOKE_ADMIN_REFRESH_TOKEN: "admin-refresh-value",
   SMOKE_STATUS_READ_KEY: "status-read-value",
+  PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.example/product-eng",
 };
 
 describe("preflight --ci", () => {
@@ -31,6 +32,12 @@ describe("preflight --ci", () => {
     assert.deepEqual(ciPreflightErrors(FULL_CI_ENV), []);
     assert.equal(REQUIRED_CI_VARS.includes("CLOUDFLARE_API_TOKEN"), true);
     assert.equal(REQUIRED_CI_VARS.includes("SMOKE_STATUS_READ_KEY"), true);
+    assert.equal(REQUIRED_CI_VARS.includes("PRODUCT_ENG_WEBHOOK_URL"), true);
+  });
+
+  it("reports a missing PRODUCT_ENG_WEBHOOK_URL (the canary rollback post needs it)", () => {
+    assert.deepEqual(ciPreflightErrors({ ...FULL_CI_ENV, PRODUCT_ENG_WEBHOOK_URL: "" }), ["PRODUCT_ENG_WEBHOOK_URL"]);
+    assert.deepEqual(ciPreflightErrors({ ...FULL_CI_ENV, PRODUCT_ENG_WEBHOOK_URL: undefined }), ["PRODUCT_ENG_WEBHOOK_URL"]);
   });
 
   it("names every missing secret and treats empty/whitespace as missing", () => {
@@ -108,6 +115,7 @@ describe("staging config derived from prod", () => {
       assert.equal(String(route.pattern).includes("directionallylocal.com"), false);
     }
     assert.match(staging.routes[0].pattern, /^api-staging\.dl\.new\//);
+    assert.equal(staging.routes.some((route) => route.pattern === "api-staging.dl.new/health" && route.zone_name === "dl.new"), true, "staging routes /health for the canary probe");
     assert.deepEqual(stagingConfigErrors(staging), []);
   });
 
@@ -142,7 +150,7 @@ describe("deploy-free workflow", () => {
   it("preflights CI secrets and Worker secrets in both jobs", () => {
     assert.equal(workflow.split("preflight.mjs --ci").length - 1, 2, "one --ci preflight in staging and one in prod");
     assert.equal(workflow.split("preflight.mjs --worker").length - 1, 2, "one --worker preflight in staging and one in prod");
-    for (const name of ["SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_STATUS_READ_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]) {
+    for (const name of ["SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_STATUS_READ_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "PRODUCT_ENG_WEBHOOK_URL"]) {
       assert.match(workflow, new RegExp(`secrets\\.${name}`), name);
     }
   });

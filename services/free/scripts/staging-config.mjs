@@ -3,7 +3,9 @@
 // One source of truth: services/free/wrangler.cloudflare.jsonc. The staging copy differs only in
 // what must differ:
 //   - name: directionallylocal-free-staging (its own Worker, Durable Objects and data)
-//   - routes: only api-staging.dl.new (no prod custom domains: admin/free.directionallylocal.com)
+//   - routes: only api-staging.dl.new (no prod custom domains: admin/free.directionallylocal.com);
+//     /health is its own route because the canary's forced /health probe needs it on the API host
+//     (api.dl.new/health is a 301 to dl.new; prod's /health lives on free.directionallylocal.com)
 //   - SITE_BASE_URL: https://staging.dl.new
 // Everything else (main, compatibility_date, vars, migrations, crons, bindings) stays identical.
 //
@@ -21,6 +23,7 @@ export const STAGING_SITE_URL = "https://staging.dl.new";
 export const STAGING_ROUTES = [
   { pattern: "api-staging.dl.new/v1/*", zone_name: "dl.new" },
   { pattern: "api-staging.dl.new/anthropic/*", zone_name: "dl.new" },
+  { pattern: "api-staging.dl.new/health", zone_name: "dl.new" },
 ];
 
 const HERE = dirname(fileURLToPath(import.meta.url));

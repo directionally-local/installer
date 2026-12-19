@@ -7,7 +7,8 @@
 //
 // --ci      checks the GitHub Actions secrets/vars the deploy-free workflow passes to the deploy
 //           and smoke steps (each GitHub environment, staging and production, carries its own
-//           values): Cloudflare credentials + the SMOKE_* credentials.
+//           values): Cloudflare credentials, the SMOKE_* credentials and the #product-eng Slack
+//           webhook (PRODUCT_ENG_WEBHOOK_URL: the canary's rollback post).
 // --worker  checks the deployed Worker has its required secrets (wrangler secret list): a missing
 //           secret on a fresh Worker or after an explicit delete fails here, not hours later
 //           (STATUS_PROBE_KEY and STATUS_READ_KEY were both missing silently once; ALERT_EMAIL_TO
@@ -17,7 +18,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 
 /** Secrets/vars the CI deploy workflow reads from the GitHub environment (staging or production). */
-export const REQUIRED_CI_VARS = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_STATUS_READ_KEY"];
+export const REQUIRED_CI_VARS = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_STATUS_READ_KEY", "PRODUCT_ENG_WEBHOOK_URL"];
 
 /** One-of groups: the smoke suite accepts either an admin bearer or an admin refresh token. */
 export const REQUIRED_CI_ONE_OF = [["SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_ADMIN_TOKEN"]];
