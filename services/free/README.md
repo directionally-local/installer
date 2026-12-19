@@ -75,7 +75,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `luminalCreditUsd` and the weekly ones; `providerCredit.openai`, `providerWeeklyCredit.luminal`
   and so on are aliases that change the same values) and their behaviour when credit runs out
   (OpenAI falls back to DeepSeek; Luminal answers 503 `upstream_credit_exhausted`).
-- **Registry providers** (Open Relay, DeepInfra, Fireworks and Autoloops) have the generic runtime settings, per provider:
+- **Registry providers** (Open Relay, DeepInfra, Relace, Fireworks and Autoloops) have the generic runtime settings, per provider:
 
   | setting | Open Relay default | DeepInfra default | |
   |---|---|---|---|
@@ -98,6 +98,17 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   (`https://api.deepinfra.com/v1/openai`), ships switched off, and its models are listed on by
   default, so turning `providerStatus.deepinfra` on is enough. Its credit is charged at its list
   prices (0.20 / 0.006 / 0.60 per Mtok on DeepSeek, a promo may make the real bill lower).
+- **Relace** is the third first-choice upstream of DeepSeek (after Open Relay and DeepInfra,
+  before Luminal; models.ts `firstChoice`). It is OpenAI-compatible
+  (`https://models.relace.ai/v1`), ships paused with $0 of credit and no models on by default
+  (`providerModels.relace` is `[]` because its only model is a firstChoice upstream), so nothing
+  changes until it is turned on and its percent/share is set. The secret is `RELACE_API_KEY`; the
+  env names are `RELACE_STATUS`, `RELACE_CREDIT_USD`, `RELACE_WEEKLY_CREDIT_USD`,
+  `RELACE_PERSON_WEEKLY_USD`, `RELACE_OPT_IN`, `RELACE_PLANS`, `RELACE_MODELS`,
+  `RELACE_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH`,
+  `RELACE_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH` and
+  `RELACE_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is charged at its list prices
+  (0.075 / 0.0015 / 0.30 per Mtok).
 - **Autoloops** is registered but paused by default, so it receives zero traffic. It is
   OpenAI-compatible (`https://api.autoloops.ai/v1`), but it no longer serves DeepSeek: its
   DeepSeek upstream was dropped from DeepSeek routing (ENG-785), and its settings are kept only so
@@ -2202,7 +2213,7 @@ the owner can do that by hand.
 - **Global caps (every provider).** `globalWeeklyUsdCap` and `globalTotalUsdCap` count free
   usage (everyone but admins; paid usage and the service's own calls, such as speed probes and
   use descriptions, left out) on every provider: OpenRouter's billed cash plus the credit used on
-  OpenAI, Luminal and each registry provider (Open Relay, DeepInfra, Fireworks, Autoloops). `/admin/spend` shows
+  OpenAI, Luminal and each registry provider (Open Relay, DeepInfra, Relace, Fireworks, Autoloops). `/admin/spend` shows
   the two numbers they compare against as `capWeekUsd` and `capTotalUsd`; `spentUsd` and
   `totalSpentUsd` stay OpenRouter cash. In credit mode the queue also watches the weekly credit
   budget (see the queue).
