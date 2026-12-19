@@ -2995,8 +2995,17 @@ export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind
   }
   // Internal CLI-only option, never taken from the request body. The callback distinguishes
   // preflight read errors (safe to retry) from an ambiguous key-creation RPC outcome.
+  if (cliIssuance) {
+    try {
+      if (await person.cliKeyIssuanceVersion() !== 1) throw new Error("unsupported CLI issuance");
+    } catch {
+      return apiError(503, "login_upgrading", "Sign-in is temporarily unavailable while the service updates. Try again shortly.", { retryable: true });
+    }
+  }
   cliIssuance?.beforeCreate();
-  const created = await person.createKey({ name, now: c.now(), kind, max, format, autoName: cliIssuance !== undefined });
+  const created = cliIssuance
+    ? await person.createCliKey({ name, now: c.now(), max })
+    : await person.createKey({ name, now: c.now(), kind, max, format });
   if (created.ok) {
     // The account object wrote the same funnel row; INSERT OR IGNORE keeps it one.
     await recordFunnel(c, { id: `key:${githubId}:${created.view.id}`, at: c.now(), event: "key_created", account: githubId, props: { via: kind } });

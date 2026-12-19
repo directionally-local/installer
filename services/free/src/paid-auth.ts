@@ -23,6 +23,7 @@ const HANDOFF_TTL_MS = 5 * 60_000;
 export const CLI_LOGIN_TTL_MS = 10 * 60_000;
 /** How often the CLI may poll (seconds). */
 export const CLI_LOGIN_INTERVAL_S = 2;
+const CLI_LOGIN_COLUMNS = "login_hash, user_code, tool, device_name, status, account, created_at, expires_at, last_poll_at, try_key_hash, try_claim";
 
 export const PAID_AUTH_SCHEMA = [
   // `purpose`: "signin" (sign-up and sign-in) or "change:<account>" (a contact-email change, bound to that account).
@@ -69,7 +70,9 @@ export const PAID_AUTH_SCHEMA = [
      email      TEXT NOT NULL,
      expires_at INTEGER NOT NULL
    )`,
-  `CREATE TABLE IF NOT EXISTS cli_logins (
+  // Claims live separately: an old AuthObject sees a claimed login as consumed, never as
+  // an unknown status that it might poll indefinitely after rollback. No raw keys are stored.
+  ...["cli_logins", "cli_login_issuance"].map((table) => `CREATE TABLE IF NOT EXISTS ${table} (
      login_hash   TEXT PRIMARY KEY,
      user_code    TEXT NOT NULL UNIQUE,
      tool         TEXT NOT NULL,
@@ -80,8 +83,8 @@ export const PAID_AUTH_SCHEMA = [
      expires_at   INTEGER NOT NULL,
      last_poll_at INTEGER,
      try_key_hash TEXT,
-     try_claim    TEXT
-   )`,
+     try_claim    TEXT${table === "cli_login_issuance" ? ", claim_id TEXT NOT NULL" : ""}
+   )`),
   // Staging-only capture of sign-in code emails (SIGNIN_EMAIL_CAPTURE): never written in prod.
   `CREATE TABLE IF NOT EXISTS signin_email_capture (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -109,6 +112,7 @@ export function prunePaidAuth(sql: Sql, now: number): void {
   sql.exec("DELETE FROM account_oauth WHERE expires_at <= ?", now);
   sql.exec("DELETE FROM account_handoffs WHERE expires_at <= ?", now);
   sql.exec("DELETE FROM cli_logins WHERE expires_at <= ?", now);
+  sql.exec("DELETE FROM cli_login_issuance WHERE expires_at <= ?", now);
   sql.exec("DELETE FROM google_oauth WHERE expires_at <= ?", now);
   sql.exec("DELETE FROM google_handoffs WHERE expires_at <= ?", now);
   sql.exec("DELETE FROM signin_email_capture WHERE expires_at <= ?", now);
@@ -116,7 +120,7 @@ export function prunePaidAuth(sql: Sql, now: number): void {
 
 export function pendingPaidAuth(sql: Sql): number {
   return (
-    sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM email_codes) + (SELECT COUNT(*) FROM account_oauth) + (SELECT COUNT(*) FROM account_handoffs) + (SELECT COUNT(*) FROM cli_logins) + (SELECT COUNT(*) FROM google_oauth) + (SELECT COUNT(*) FROM google_handoffs) + (SELECT COUNT(*) FROM signin_email_capture) AS n").toArray()[0]?.n ?? 0
+    sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM email_codes) + (SELECT COUNT(*) FROM account_oauth) + (SELECT COUNT(*) FROM account_handoffs) + (SELECT COUNT(*) FROM cli_logins) + (SELECT COUNT(*) FROM cli_login_issuance) + (SELECT COUNT(*) FROM google_oauth) + (SELECT COUNT(*) FROM google_handoffs) + (SELECT COUNT(*) FROM signin_email_capture) AS n").toArray()[0]?.n ?? 0
   );
 }
 
@@ -338,7 +342,7 @@ interface CliLoginRow {
   user_code: string;
   tool: string;
   device_name: string | null;
-  status: CliLoginStatus | "issuing";
+  status: CliLoginStatus;
   account: number | null;
   created_at: number;
   expires_at: number;
@@ -352,7 +356,7 @@ export async function startCliLogin(sql: Sql, input: { tool: string; deviceName:
   const expiresAt = input.now + CLI_LOGIN_TTL_MS;
   for (let attempt = 0; ; attempt++) {
     const userCode = newUserCode();
-    if (sql.exec("SELECT 1 FROM cli_logins WHERE user_code = ?", userCode).toArray().length > 0) {
+    if (sql.exec("SELECT 1 FROM cli_logins WHERE user_code = ? UNION ALL SELECT 1 FROM cli_login_issuance WHERE user_code = ?", userCode, userCode).toArray().length > 0) {
       if (attempt > 20) throw new Error("Couldn't find a free user code.");
       continue;
     }
@@ -371,15 +375,18 @@ export async function startCliLogin(sql: Sql, input: { tool: string; deviceName:
 }
 
 export function cliLogin(sql: Sql, userCode: string, now: number): CliLoginView | undefined {
-  const row = sql.exec<CliLoginRow>("SELECT * FROM cli_logins WHERE user_code = ?", userCode).toArray()[0];
+  const row = sql.exec<CliLoginRow>(`SELECT ${CLI_LOGIN_COLUMNS} FROM cli_logins WHERE user_code = ? UNION ALL SELECT ${CLI_LOGIN_COLUMNS} FROM cli_login_issuance WHERE user_code = ? LIMIT 1`, userCode, userCode).toArray()[0];
   if (!row) return undefined;
-  return { userCode: row.user_code, tool: row.tool, deviceName: row.device_name, status: row.expires_at <= now ? "expired" : row.status === "issuing" ? "approved" : row.status, createdAt: row.created_at, expiresAt: row.expires_at };
+  return { userCode: row.user_code, tool: row.tool, deviceName: row.device_name, status: row.expires_at <= now ? "expired" : row.status, createdAt: row.created_at, expiresAt: row.expires_at };
 }
 
 /** The browser's answer, once, while pending. */
 export function decideCliLogin(sql: Sql, input: { userCode: string; account: number; approve: boolean; now: number }): "approved" | "denied" | "missing" | "expired" | "decided" {
   const row = sql.exec<CliLoginRow>("SELECT * FROM cli_logins WHERE user_code = ?", input.userCode).toArray()[0];
-  if (!row) return "missing";
+  if (!row) {
+    const claimed = sql.exec<CliLoginRow>("SELECT * FROM cli_login_issuance WHERE user_code = ?", input.userCode).toArray()[0];
+    return claimed ? claimed.expires_at <= input.now ? "expired" : "decided" : "missing";
+  }
   if (row.expires_at <= input.now) return "expired";
   if (row.status !== "pending") return "decided";
   const status = input.approve ? "approved" : "denied";
@@ -389,23 +396,36 @@ export function decideCliLogin(sql: Sql, input: { userCode: string; account: num
 
 export type CliPoll =
   | { status: "pending" | "slow_down" | "denied" | "expired" }
-  | { status: "approved"; account: number; tool: string; deviceName: string | null; tryClaim: "claimed" | "refused" | null };
+  | { status: "approved"; account: number; tool: string; deviceName: string | null; tryClaim: "claimed" | "refused" | null; claimId?: string };
 
-/** Claims an approved login for one issuer. Unknown outcomes stay claimed until expiry. */
+/** Legacy RPC contract: approval is consumed at poll, exactly as before the issuance protocol. */
 export async function pollCliLogin(sql: Sql, input: { loginId: string; now: number }): Promise<CliPoll> {
-  const loginHash = await sha256Hex(input.loginId);
+  return pollCliLoginHash(sql, { loginHash: await sha256Hex(input.loginId), now: input.now });
+}
+
+/** New RPC only. Called inside an AuthObject transaction, after hashing the bearer. */
+export function claimCliLogin(sql: Sql, input: { loginHash: string; now: number; claimId: string }): CliPoll {
+  return pollCliLoginHash(sql, input);
+}
+
+function pollCliLoginHash(sql: Sql, input: { loginHash: string; now: number; claimId?: string }): CliPoll {
+  const loginHash = input.loginHash;
   const row = sql.exec<CliLoginRow>("SELECT * FROM cli_logins WHERE login_hash = ?", loginHash).toArray()[0];
-  if (!row || row.expires_at <= input.now) return { status: "expired" };
+  if (!row) {
+    const claimed = input.claimId ? sql.exec<CliLoginRow>("SELECT * FROM cli_login_issuance WHERE login_hash = ?", loginHash).toArray()[0] : undefined;
+    return { status: claimed && claimed.expires_at > input.now ? "slow_down" : "expired" };
+  }
+  if (row.expires_at <= input.now) return { status: "expired" };
   if (row.status === "denied") {
     sql.exec("DELETE FROM cli_logins WHERE login_hash = ?", loginHash);
     return { status: "denied" };
   }
   if (row.status === "approved" && row.account !== null) {
-    sql.exec("UPDATE cli_logins SET status = 'issuing' WHERE login_hash = ?", loginHash);
+    if (input.claimId) sql.exec(`INSERT INTO cli_login_issuance (${CLI_LOGIN_COLUMNS}, claim_id) SELECT ${CLI_LOGIN_COLUMNS}, ? FROM cli_logins WHERE login_hash = ?`, input.claimId, loginHash);
+    sql.exec("DELETE FROM cli_logins WHERE login_hash = ?", loginHash);
     const tryClaim = row.try_key_hash === null ? null : row.try_claim === "claimed" ? "claimed" : "refused";
-    return { status: "approved", account: row.account, tool: row.tool, deviceName: row.device_name, tryClaim };
+    return { status: "approved", account: row.account, tool: row.tool, deviceName: row.device_name, tryClaim, ...(input.claimId ? { claimId: input.claimId } : {}) };
   }
-  if (row.status === "issuing") return { status: "slow_down" };
   const tooSoon = row.last_poll_at !== null && input.now - row.last_poll_at < CLI_LOGIN_INTERVAL_S * 1000 - 250;
   sql.exec("UPDATE cli_logins SET last_poll_at = ? WHERE login_hash = ?", input.now, loginHash);
   return { status: tooSoon ? "slow_down" : "pending" };
@@ -455,12 +475,11 @@ export function latestSigninEmailCapture(sql: Sql, input: { emailNorm: string; n
   return { to: row.to_addr, purpose: row.purpose, subject: row.subject, text: row.body, capturedAt: row.captured_at, expiresAt: row.expires_at };
 }
 
-/** Release only a known no-key outcome; success or an ambiguous RPC outcome consumes consent.
- * No raw key is stored or recoverable. A crashed issuer fails closed until this short-lived row expires.
+/** Transactional release only for a known no-key outcome. Unknown outcomes consume consent.
+ * INSERT, not REPLACE: a legacy-created user-code collision must fail closed, never overwrite.
  */
-export async function finishCliLogin(sql: Sql, input: { loginId: string; retry: boolean }): Promise<void> {
-  const hash = await sha256Hex(input.loginId);
-  if (input.retry) sql.exec("UPDATE cli_logins SET status = 'approved' WHERE login_hash = ? AND status = 'issuing'", hash);
-  else sql.exec("DELETE FROM cli_logins WHERE login_hash = ? AND status = 'issuing'", hash);
+export function finishCliLogin(sql: Sql, input: { loginHash: string; claimId: string; retry: boolean }): void {
+  if (input.retry) sql.exec(`INSERT INTO cli_logins (${CLI_LOGIN_COLUMNS}) SELECT ${CLI_LOGIN_COLUMNS} FROM cli_login_issuance WHERE login_hash = ? AND claim_id = ?`, input.loginHash, input.claimId);
+  sql.exec("DELETE FROM cli_login_issuance WHERE login_hash = ? AND claim_id = ?", input.loginHash, input.claimId);
 }
 

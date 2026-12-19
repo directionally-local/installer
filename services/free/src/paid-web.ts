@@ -2140,7 +2140,14 @@ async function cliPoll(c: Ctx): Promise<Response> {
   if (retry !== undefined) return rateLimited(retry);
   const body = (await readJson(c)) ?? {};
   if (typeof body.loginId !== "string" || !LOGIN_ID.test(body.loginId)) return apiError(400, "invalid_request", "Send {loginId}.");
-  const polled = await auth(c).pollCliLogin({ loginId: body.loginId, now: c.now() });
+  let polled;
+  try {
+    // A distinct RPC is the capability boundary: an old AuthObject fails before consuming
+    // approval. Never call legacy poll as a fallback; it cannot recover a failed issuance.
+    polled = await auth(c).claimCliLogin({ loginId: body.loginId, now: c.now() });
+  } catch {
+    return apiError(503, "login_upgrading", "Sign-in is temporarily unavailable while the service updates. Try again shortly.", { retryable: true });
+  }
   switch (polled.status) {
     case "pending":
       return apiError(428, "authorization_pending", "Waiting for you to approve the sign-in in your browser.", { interval: CLI_LOGIN_INTERVAL_S });
@@ -2151,6 +2158,7 @@ async function cliPoll(c: Ctx): Promise<Response> {
     case "expired":
       return apiError(410, "expired_token", "This sign-in expired. Run the command again.");
   }
+  if (!polled.claimId) return apiError(503, "login_upgrading", "Sign-in is temporarily unavailable while the service updates. Try again shortly.", { retryable: true });
   // One persisted issuer owns this approval. Retry only when we know no key was created;
   // an interrupted/ambiguous create must never recover an old secret or mint a second key.
   let retryIssuance = true;
@@ -2175,9 +2183,9 @@ async function cliPoll(c: Ctx): Promise<Response> {
     const key = await made.json() as { id: string; key: string };
     return json({ key: key.key, keyId: key.id, accountId: accountIdOf(polled.account), plan, baseUrl: apiBase, anthropicBaseUrl: `${apiBase}/anthropic`, login, email: person?.email ?? null, ...(polled.tryClaim !== null ? { tryClaim: polled.tryClaim } : {}) });
   } finally {
-    // A failed acknowledgement leaves 'issuing' durable and cannot enable another issuer.
+    // A failed acknowledgement leaves the separate claim durable and cannot enable another issuer.
     // In particular, do not throw away a successfully issued key's only response for cleanup.
-    await auth(c).finishCliLogin({ loginId: body.loginId, retry: retryIssuance }).catch(() => console.error("CLI login completion failed"));
+    await auth(c).finishCliLogin({ loginId: body.loginId, claimId: polled.claimId, retry: retryIssuance }).catch(() => console.error("CLI login completion failed"));
   }
 }
 
