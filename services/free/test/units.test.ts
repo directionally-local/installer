@@ -95,7 +95,7 @@ describe("usage", () => {
   });
 
   it("allows only the dated model", () => {
-    assert.equal(isAllowedModel("deepseek/deepseek-v4.1-flash-1017"), true);
+    assert.equal(isAllowedModel("deepseek/deepseek-v4.1-flash-1214"), true);
     assert.equal(isAllowedModel("deepseek/deepseek-v4.1-flash"), false);
   });
 });

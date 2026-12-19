@@ -66,7 +66,7 @@ describe("GET /v1/status", () => {
       { id: "gpt-6-luna", available: false },
       { id: "gpt-6.1-sol", available: false },
       { id: "gpt-6-astra", available: false },
-      { id: "deepseek/deepseek-v4.1-flash-1017", available: true },
+      { id: "deepseek/deepseek-v4.1-flash-1214", available: true },
       { id: "moonshotai/kimi-k3.1-pro", available: true },
       { id: "z-ai/glm-5.3-flash", available: true },
       { id: "tencent/hy4-flash", available: true },

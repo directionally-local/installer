@@ -66,7 +66,7 @@ describe("PDFs as text", () => {
 
   it("swaps Responses PDF input_files (data URLs) for input_text", async () => {
     const request = {
-      model: "deepseek/deepseek-v4.1-flash-1017",
+      model: "deepseek/deepseek-v4.1-flash-1214",
       input: [{ type: "message", role: "user", content: [{ type: "input_file", filename: "spec.pdf", file_data: `data:application/pdf;base64,${onePagePdf("charlie page")}` }, { type: "input_text", text: "what is it?" }] }],
     };
     await inlineResponsesPdfs(request);

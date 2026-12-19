@@ -128,7 +128,7 @@ describe("the weekly dollar cap with requests in flight", () => {
       ["basic", BASIC],
       ["starter", STARTER],
     ];
-    const models = ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "deepseek/deepseek-v4.1-flash-1017"];
+    const models = ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "deepseek/deepseek-v4.1-flash-1214"];
     let id = 1000;
     for (const [level, base] of levels) {
       for (const model of models) {

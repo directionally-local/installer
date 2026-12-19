@@ -385,7 +385,7 @@ export interface ReadyHere {
   setUp?: boolean;
   /** The free tier account line ("@login · 49.9M of 50M tokens left this week · resets Mon 09:00"), when Autopilot uses the free tier. */
   freeTier?: string;
-  /** The chosen free model with its provider and speed ("DeepSeek V4.1 Flash · Luminal · ~85 tok/s"), when Autopilot uses the free tier. */
+  /** The chosen free model with its provider and speed ("DeepSeek V4.1 Flash 1214 · Luminal · ~85 tok/s"), when Autopilot uses the free tier. */
   freeModel?: string;
   /** dl's own sign-in ("Starter plan · key dl_sk_…ab12"); undefined when not signed in. */
   account?: string;

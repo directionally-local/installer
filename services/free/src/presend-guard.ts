@@ -38,7 +38,7 @@ export const SAFEGUARD_MAX_TOKENS = 400;
 export const GUARD_INPUT_CHARS = 12_000;
 
 /** The refusal's message (code gpt_limit). Says nothing about why: the reason code is logged. */
-export const GUARD_GPT6_MESSAGE = "GPT-6 can't take this request on the free tier. DeepSeek V4.1 Flash still works: switch with /model.";
+export const GUARD_GPT6_MESSAGE = "GPT-6 can't take this request on the free tier. DeepSeek V4.1 Flash 1214 still works: switch with /model.";
 
 /** The daily counters (Directory `gpt6_guard_daily`), as /admin/metrics shows them. */
 export const GUARD_OUTCOMES = ["passed", "flagged_openai", "flagged_safeguard", "error"] as const;

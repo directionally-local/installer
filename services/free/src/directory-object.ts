@@ -26,14 +26,14 @@ import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
-import { firstChoicePercent, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
+import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
-import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
+import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
-import { applyOverrides, readOverrides, type Overrides, type SettingChange } from "./runtime-config.js";
+import { ALIASES, applyOverrides, readOverrides, type Overrides, type SettingChange } from "./runtime-config.js";
 import { ALLOCATOR_MODEL, ALLOCATOR_REASON_CHARS, type AllocatorFacts, type AllocatorOutcome, type AllocatorState, type FinishInput } from "./allocator.js";
 import { allocatorCounts, allocatorDaily, allocatorDecisions, allocatorFacts, allocatorGrace, allocatorState, allocatorStates, allocatorStatus, claimAllocation, ensureAllocatorSchema, finishAllocation, type AllocatorCounts, type AllocatorRow } from "./allocator-store.js";
 import { levelChecks, levelFor, type BasicRule, type GithubSignals, type Level, type LevelReason, type LevelThresholds, type SignalThresholds } from "./admission.js";
@@ -1642,6 +1642,8 @@ const RAW_ROLLUPS_READY = "rollup:raw_log";
 const BURN_DAILY_READY = "burn_daily:backfilled";
 /** Set in `settings` once stored moderation evidence bullets are emptied and quotes cut from stored reasons. */
 const MODERATION_NO_QUOTES = "privacy:moderation_no_quotes";
+/** ENG-785: set in `settings` once stored model ids have moved from the 1017 alias to 1214. */
+const MODEL_ID_1214 = "model_id_1214";
 /** Rows of each raw table one `pruneRawLogs` call deletes at most: a short write, so requests queue behind it briefly. */
 export const PRUNE_BATCH_ROWS = 2000;
 
@@ -1742,6 +1744,7 @@ export class DirectoryObject extends DurableObject {
       if (added.has("try_keys.carried_at")) {
         this.ctx.storage.sql.exec("UPDATE try_keys SET carried_at = claimed_at WHERE claimed_by IS NOT NULL AND carried_at IS NULL");
       }
+      this.#migrateModelId();
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
       // ENG-88: the first request's time, taken from the same `first_request` funnel rows the
       // service has written since 2 Dec, for accounts whose stored time is still NULL (the
@@ -1828,6 +1831,64 @@ export class DirectoryObject extends DurableObject {
         if (reason !== row.reason) sql.exec("UPDATE allocator_decisions SET reason = ? WHERE id = ?", reason, row.id);
       }
       sql.exec("INSERT INTO settings (key, value) VALUES (?, '1')", MODERATION_NO_QUOTES);
+    });
+  }
+
+  /**
+   * ENG-785: one-time move of the Standard DeepSeek model id from 1017 to 1214 in every stored
+   * row that names a model (requests, probes, rollups, routing state, shares, cooldowns), so no
+   * measure, cap or stat resets.
+   */
+  #migrateModelId(): void {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", MODEL_ID_1214).toArray().length > 0) return;
+    const oldId = DEEPSEEK_ALIAS_MODEL;
+    const newId = DEEPSEEK_MODEL;
+    this.ctx.storage.transactionSync(() => {
+      const hasColumn = (table: string, column: string): boolean =>
+        sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().some((row) => row.name === column);
+      const update = (table: string, column: string): void => {
+        if (!hasColumn(table, column)) return;
+        sql.exec(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`, newId, oldId);
+      };
+      update("requests", "model");
+      update("requests", "asked_model");
+      update("provider_probes", "model");
+      update("upstream_model_daily", "model");
+      update("burn_daily", "model");
+      update("provider_refusals_daily", "model");
+      update("upstream_last_ok", "model");
+      update("performance_routing", "model");
+      update("upstream_failure_minutes", "model");
+      update("auto_pause", "model");
+      update("auto_pause_lift", "model");
+      update("poor_model_alert", "model");
+      update("user_error_minutes", "model");
+      update("user_error_notices", "model");
+      update("use_descriptions", "model");
+      update("moderation_decisions", "model");
+      update("provider_attempts", "model");
+      // share_weeks.share is "<provider>:<model id>".
+      const suffix = `:${oldId}`;
+      for (const row of sql.exec<{ week_start: number; share: string }>("SELECT week_start, share FROM share_weeks WHERE share LIKE ?", `%${suffix}`).toArray()) {
+        if (!row.share.endsWith(suffix)) continue;
+        sql.exec("UPDATE share_weeks SET share = ? WHERE week_start = ? AND share = ?", row.share.slice(0, -suffix.length) + `:${newId}`, row.week_start, row.share);
+      }
+      // Cooldown keys in settings: "cooldown:<provider>:<model id>".
+      for (const row of sql.exec<{ key: string }>("SELECT key FROM settings WHERE key LIKE ?", `cooldown:%:${oldId}`).toArray()) {
+        if (!row.key.endsWith(`:${oldId}`)) continue;
+        sql.exec("UPDATE settings SET key = ? WHERE key = ?", row.key.slice(0, -oldId.length) + newId, row.key);
+      }
+      // Stored overrides under the old 1017 setting names move to the 1214 names.
+      for (const [alias, canonical] of Object.entries(ALIASES)) {
+        if (!alias.includes("deepseek-v4.1-flash-1017")) continue;
+        const oldKey = `override:${alias}`;
+        const newKey = `override:${canonical}`;
+        if (sql.exec("SELECT 1 FROM settings WHERE key = ?", oldKey).toArray().length === 0) continue;
+        if (sql.exec("SELECT 1 FROM settings WHERE key = ?", newKey).toArray().length > 0) sql.exec("DELETE FROM settings WHERE key = ?", oldKey);
+        else sql.exec("UPDATE settings SET key = ? WHERE key = ?", newKey, oldKey);
+      }
+      sql.exec("INSERT INTO settings (key, value) VALUES (?, '1')", MODEL_ID_1214);
     });
   }
 
@@ -4498,12 +4559,19 @@ export class DirectoryObject extends DurableObject {
     for (const model of FREE_MODELS) {
       if (!model.firstChoice || model.firstChoice.length === 0 || model.ultraFastOnly === true) continue;
       const row = rows.get(model.id);
-      const upstreams: PerformanceRoutingAdmin["models"][number]["upstreams"] = (model.firstChoice ?? []).map((upstream, order) => {
-        const measure = performanceMeasure(measures, measureKey(model.id, upstream.provider, model.provider));
+      const entries: Array<{ provider: ProviderId; order: number }> = (model.firstChoice ?? [])
+        .map((upstream, order) => ({ provider: upstream.provider, order }))
+        .filter((entry): entry is { provider: ProviderId; order: number } => isProviderId(entry.provider));
+      // ENG-785: the model's own provider (Luminal for Standard DeepSeek) is a 1214 provider too.
+      if (!isRegistryProvider(model.provider) && isProviderId(model.provider) && providerSpec(model.provider).allowlistedOnly !== true) {
+        entries.push({ provider: model.provider, order: (model.firstChoice ?? []).length });
+      }
+      const upstreams: PerformanceRoutingAdmin["models"][number]["upstreams"] = entries.map(({ provider, order }) => {
+        const measure = performanceMeasure(measures, measureKey(model.id, provider, model.provider));
         return {
-          provider: upstream.provider as string,
+          provider: provider as string,
           order,
-          usable: isRegistryProvider(upstream.provider) ? performanceUsable(config, model, upstream.provider, spend) : false,
+          usable: performanceUsable(config, model, provider, spend),
           tokensPerSecond: measure?.tokensPerSecond ?? null,
           ttftMs: measure?.ttftMs ?? null,
           successRate24h: measure?.successRate24h ?? null,

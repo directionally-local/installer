@@ -10,7 +10,7 @@ import { adminCookie } from "./admin-web.js";
 
 /**
  * The sticky per-person split of DeepSeek between Luminal and Open Relay
- * (`firstChoicePercent.openrelay.deepseek-v4.1-flash-1017`): the people whose place in the split
+ * (`firstChoicePercent.openrelay.deepseek-v4.1-flash-1214`): the people whose place in the split
  * (a hash of their id) is under the percent get Open Relay first, everyone else Luminal first,
  * each with the other as its backup. 0 by default: nobody goes to Open Relay first.
  */
@@ -18,9 +18,9 @@ import { adminCookie } from "./admin-web.js";
 // After the harness, which stubs the cloudflare: modules app.ts imports.
 const { routeServing } = await import("../src/app.js");
 
-const KEY_NAME = "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017";
+const KEY_NAME = "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214";
 // ENG-385: a share above the 10% canary cap routes as written only when forced.
-const FORCE_NAME = "percent.force.openrelay.deepseek-v4.1-flash-1017";
+const FORCE_NAME = "percent.force.openrelay.deepseek-v4.1-flash-1214";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32), LUMINAL_API_KEY: "lum-test" };
 /** Open Relay on and DeepSeek listed on it: the split decides who gets it first. */

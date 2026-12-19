@@ -381,7 +381,7 @@ export function usageText(view: UsageView, options: { now?: number; timeZone?: s
   const color = options.color;
   const lines = [`  ${color ? color.bold(`@${view.login} · ${view.plan}`) : `@${view.login} · ${view.plan}`}`, ""];
   if (view.notice) lines.push(`  ${view.notice}`);
-  // One label column, wide enough for "GPT-6 bonus"; a longer model name ("DeepSeek V4.1 Flash")
+  // One label column, wide enough for "GPT-6 bonus"; a longer model name ("DeepSeek V4.1 Flash 1214")
   // runs on with a single space rather than pushing its numbers out of line.
   const label = (name: string) => (name.length < LABEL_WIDTH ? name.padEnd(LABEL_WIDTH) : `${name} `);
   for (const model of view.models) {

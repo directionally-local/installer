@@ -21,7 +21,7 @@ export const AUTOPILOT_ONLY_REASON = "autopilot_only";
  * The restriction comes from the model provider's approval, not from a preference for Autopilot.
  */
 export function autopilotOnlyMessage(modelName = "GPT-6.1 Sol"): string {
-  return `${modelName} is available in Autopilot for now; other agents use DeepSeek V4.1 Flash.`;
+  return `${modelName} is available in Autopilot for now; other agents use DeepSeek V4.1 Flash 1214.`;
 }
 export const AUTOPILOT_ONLY_MESSAGE = autopilotOnlyMessage();
 

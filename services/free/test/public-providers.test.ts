@@ -51,7 +51,7 @@ describe("GET /v1/providers derives from live routing config (ENG-754)", () => {
 
     const deepseek = modelUnder(body, "luminal", MODEL);
     assert.ok(deepseek);
-    assert.deepEqual([deepseek.id, deepseek.name], [MODEL, "DeepSeek V4.1 Flash"]);
+    assert.deepEqual([deepseek.id, deepseek.name], [MODEL, "DeepSeek V4.1 Flash 1214"]);
     assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => [backup.provider, backup.status]), [["deepinfra", "on"]]);
 
     const kimi = modelUnder(body, "openrelay", KIMI);

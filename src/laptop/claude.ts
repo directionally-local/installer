@@ -32,12 +32,12 @@ import { deepseekOnly } from "./try-key.js";
  * serves DeepSeek for any Claude model name; an open-model id it names exactly goes through the
  * plan.
  */
-export const CLAUDE_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+export const CLAUDE_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 /** On a plan with Kimi (its id in the key's /v1/models), Claude Code's Opus is Kimi K3.1. */
 export const CLAUDE_OPUS_KIMI = KIMI_MODEL;
 /** How a collapsed row is named: the model it repeats, after this prefix ("Same as Opus: dl / …"). */
 export const SAME_AS_OPUS_PREFIX = "Same as Opus: ";
-/** The models' real context window (DeepSeek V4.1 Flash and Kimi K3.1: 1M), declared to Claude Code, which doesn't know them. */
+/** The models' real context window (DeepSeek V4.1 Flash 1214 and Kimi K3.1: 1M), declared to Claude Code, which doesn't know them. */
 export const CLAUDE_CONTEXT_WINDOW = 1_048_576;
 export const HARNESS = "claude-code" as const;
 /** The official install command, printed when `claude` isn't on PATH. */
@@ -148,8 +148,8 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     if (id === CLAUDE_MODEL) {
       if (allDeepSeek) return sameModel(role);
       return role === "Sonnet"
-        ? "On your dl plan · Sonnet: DeepSeek V4.1 Flash, the default, from your weekly budget"
-        : `On your dl plan · ${role}: DeepSeek V4.1 Flash, from your weekly budget`;
+        ? "On your dl plan · Sonnet: DeepSeek V4.1 Flash 1214, the default, from your weekly budget"
+        : `On your dl plan · ${role}: DeepSeek V4.1 Flash 1214, from your weekly budget`;
     }
     if (role === "Opus") return "On your dl plan · Opus: Kimi K3.1, its own weekly allowance";
     if (role === "Haiku") return "On your dl plan · Haiku: Hy4 Flash, from your weekly budget";
@@ -161,8 +161,8 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
   const row = (role: "Opus" | "Sonnet" | "Haiku" | "Fable") => {
     if (free) {
       return role === "Opus"
-        ? { name: deepseek, note: "On your dl plan · Opus: DeepSeek V4.1 Flash, the only model on Free" }
-        : { name: `${SAME_AS_OPUS_PREFIX}${deepseek}`, note: `${SAME_AS_OPUS_PREFIX}DeepSeek V4.1 Flash` };
+        ? { name: deepseek, note: "On your dl plan · Opus: DeepSeek V4.1 Flash 1214, the only model on Free" }
+        : { name: `${SAME_AS_OPUS_PREFIX}${deepseek}`, note: `${SAME_AS_OPUS_PREFIX}DeepSeek V4.1 Flash 1214` };
     }
     return { name: planModelLabel({ id: roles[role.toLowerCase() as ClaudeRole] }, plan), note: paidNote(role) };
   };

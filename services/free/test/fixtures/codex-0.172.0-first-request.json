@@ -16,7 +16,7 @@
   "user-agent": "codex_exec/0.172.0 (Ubuntu 24.4.0; aarch64) unknown (codex_exec; 0.172.0)"
  },
  "body": {
-  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "model": "deepseek/deepseek-v4.1-flash-1214",
   "stream": true,
   "input": [
    {

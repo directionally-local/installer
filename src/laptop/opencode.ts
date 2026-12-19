@@ -14,7 +14,7 @@ import { deepseekOnly } from "./try-key.js";
  *
  * OpenCode speaks the OpenAI-compatible chat completions API, which the free tier serves to
  * Autopilot, with the same allowance, caps and refusals as Autopilot's (the whole allowance by
- * default). It gets DeepSeek V4.1 Flash: GPT-6 is available in Autopilot for now (the service's
+ * default). It gets DeepSeek V4.1 Flash 1214: GPT-6 is available in Autopilot for now (the service's
  * `gpt6Clients`), so it isn't offered here; the service's /v1/models says what a run may use.
  *
  * How it's configured, for this run only and without touching any OpenCode file:
@@ -22,7 +22,7 @@ import { deepseekOnly } from "./try-key.js";
  *    person's global and project files. It adds a provider "dl" (`@ai-sdk/openai-compatible`,
  *    `baseURL` the service's /v1), lists the free tier's models with their context and output
  *    limits, capped at OPENCODE_CONTEXT_LIMIT for context, and makes
- *    dl/deepseek/deepseek-v4.1-flash-1017 the model (and for titles). Their own providers and
+ *    dl/deepseek/deepseek-v4.1-flash-1214 the model (and for titles). Their own providers and
  *    settings stay; they can switch to them in /models as usual. It's the OpenCode 1 config shape,
  *    which OpenCode 2 reads unchanged (and maps the package to its built-in compatible runtime).
  *    OpenCode 2's migration guide says the V1 config format remains supported; its schema marks
@@ -92,12 +92,12 @@ export interface FreeTierModel {
  * now. dl asks the service first, so a model opened to other agents shows up without a new dl.
  */
 export const FREE_TIER_MODELS: readonly FreeTierModel[] = [
-  { id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+  { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
 ];
-/** OpenCode's default model under "dl": DeepSeek V4.1 Flash. */
-export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+/** OpenCode's default model under "dl": DeepSeek V4.1 Flash 1214. */
+export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 /** The cheap model OpenCode uses for session titles, summaries and compaction. */
-export const SMALL_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+export const SMALL_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 /** The hidden OpenCode agents that run the small model: session titles, summaries and context compaction. */
 export const SMALL_MODEL_AGENTS = ["title", "summary", "compaction"] as const;
 /**
@@ -113,7 +113,7 @@ type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 /**
  * OpenCode's inline config for this run (the OpenCode 1 shape, which OpenCode 2 reads too).
- * Model display names are dl's full labels ("dl / DeepSeek V4.1 Flash (Free)"); `model` is dl's
+ * Model display names are dl's full labels ("dl / DeepSeek V4.1 Flash 1214 (Free)"); `model` is dl's
  * default (DeepSeek, or the first model the key may use), never one of the person's providers.
  * The small model is always DeepSeek: `small_model` for OpenCode 1 and the `agent` entries for
  * OpenCode 2, where titles, summaries and compaction run as hidden agents (ENG-504).
@@ -262,7 +262,7 @@ export function opencodeLaunch(deps: OpencodeDeps = {}): HarnessLaunch {
       // A try key serves DeepSeek alone (402 try_model_limited for any other model).
       const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
       const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
-      // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash (Free)"): no paid-plan copy.
+      // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash 1214 (Free)"): no paid-plan copy.
       const effectivePlan = tryKey ? null : plan;
       const major = majorVersion(version);
       // OpenCode 2 gets the limit-switch plugin for this run only, from a temp dir removed after

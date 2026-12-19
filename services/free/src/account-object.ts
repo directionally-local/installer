@@ -4,7 +4,7 @@ import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.j
 import type { DirectoryObject, RequestRecord } from "./directory-object.js";
 import type { Policy } from "./queue.js";
 import type { Alert, ServingContext } from "./alerts.js";
-import { DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, RATE_VERSION, attemptListPrices, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
+import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, RATE_VERSION, attemptListPrices, canonicalModelId, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
 import type { ProviderAttempt } from "./provider-ledger.js";
 import type { StopLossObject } from "./stop-loss-object.js";
 import type { CostGuardMode, FreeConfig, Upstream } from "./config.js";
@@ -737,6 +737,29 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // dl.new's API keys (dl_sk_) live with the others; every key before them was a dlk_ key.
       if (!keyColumns.includes("format")) this.ctx.storage.sql.exec("ALTER TABLE server_keys ADD COLUMN format TEXT NOT NULL DEFAULT 'dlk'");
       if (!keyColumns.includes("hint")) this.ctx.storage.sql.exec("ALTER TABLE server_keys ADD COLUMN hint TEXT");
+      // ENG-785: one-time move of the Standard DeepSeek model id from 1017 to 1214 in every
+      // stored meter, reservation and top-up, so no week's usage or budget resets.
+      if (readMeta(this.ctx.storage.sql, "model_id_1214") !== "1") {
+        this.ctx.storage.transactionSync(() => {
+          const sql = this.ctx.storage.sql;
+          const oldId = DEEPSEEK_ALIAS_MODEL;
+          const newId = DEEPSEEK_MODEL;
+          for (const [table, column] of [
+            ["model_usage", "model"],
+            ["model_usage_daily", "model"],
+            ["topup_usage", "model"],
+            ["topup_usage_daily", "model"],
+            ["budget_usage", "model"],
+            ["reservations", "model"],
+            ["topups", "model"],
+          ] as const) {
+            const columns = sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray();
+            if (!columns.some((existing) => existing.name === column)) continue;
+            sql.exec(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`, newId, oldId);
+          }
+          writeMeta(sql, "model_id_1214", "1");
+        });
+      }
     });
   }
 
@@ -814,7 +837,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
     /** ENG-514 slice 2: the plan's normal DeepSeek counted-token cap, for the incremental split. */
     shadowCapCounted?: number;
   }): Promise<ReserveResult> {
-    const result = await this.#reserve(input);
+    // ENG-785: the old Standard DeepSeek id is a hidden alias of the 1214 model.
+    const normalized = input.model !== undefined ? { ...input, model: canonicalModelId(input.model) } : input;
+    const result = await this.#reserve(normalized);
     if (!result.ok) return result;
     // A personal notice due today (personal-notice.ts) rides on the reservation the request makes
     // anyway: only then does the request path call claimPersonalNotice. ENG-719: the admin-grant
@@ -2261,9 +2286,11 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     real?: { countedPerReal: number };
   }): Promise<{ created: boolean; tokens: number; used: number; expiresAt: number }> {
     const stored = input.real ? Math.round(input.tokens * input.real.countedPerReal) : input.tokens;
+    // ENG-785: the old Standard DeepSeek id is a hidden alias of the 1214 model.
+    const model = input.model !== undefined ? canonicalModelId(input.model) : undefined;
     const created =
       this.ctx.storage.sql
-        .exec("INSERT INTO topups (id, tokens, used, created_at, expires_at, model, real) VALUES (?, ?, 0, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id", input.id, stored, input.createdAt, input.expiresAt, input.model ?? null, input.real ? 1 : 0)
+        .exec("INSERT INTO topups (id, tokens, used, created_at, expires_at, model, real) VALUES (?, ?, 0, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id", input.id, stored, input.createdAt, input.expiresAt, model ?? null, input.real ? 1 : 0)
         .toArray().length > 0;
     if (created && input.id.startsWith("grant:") && !input.id.startsWith("grant:auto-cap-")) markGrantNoticePending(this.ctx.storage.sql);
     const row = this.ctx.storage.sql.exec<{ tokens: number; used: number; expires_at: number }>("SELECT tokens, used, expires_at FROM topups WHERE id = ?", input.id).toArray()[0];

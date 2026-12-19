@@ -16,7 +16,7 @@ import { autopilotConfigPaths } from "./credentials.js";
  */
 
 /** The last resort when neither -m, a saved model, the place's default nor Autopilot names one; used only if the place offers it. */
-export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 
 export interface Settings {
   /** The model last chosen, for places without one of their own. */

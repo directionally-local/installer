@@ -162,7 +162,7 @@ describe("dl on a laptop", () => {
     assert.match(String(fake.created[0]?.patch), /\+local edit/);
     assert.equal(fake.created[0]?.model, DEFAULT_MODEL, "not the first in the catalog");
     const text = runIO.text();
-    assert.match(text, /Sending to box: me\/app at [0-9a-f]{7} \+ 1 local change {2}deepseek\/deepseek-v4\.1-flash-1017\n/);
+    assert.match(text, /Sending to box: me\/app at [0-9a-f]{7} \+ 1 local change {2}deepseek\/deepseek-v4\.1-flash-1214\n/);
     assert.match(text, /✓ Started 3f2a9c1e on box/);
     assert.match(text, /› shell npm test/);
     assert.match(text, /Fixed the flaky test\./);
@@ -282,7 +282,7 @@ describe("dl on a laptop", () => {
     assert.equal(await sent({}), DEFAULT_MODEL);
     await assert.rejects(() => sent({ model: "someone/not-offered" }), /doesn't offer someone\/not-offered\. Pick one: dl run -m <model> "task" {2}\(or dl model, for the provider's list\)/);
     fake.models = ["01-ai/yi-large", "test/model"];
-    await assert.rejects(() => sent({ autopilotModel: async () => "someone/not-offered" }), /doesn't offer your model \(someone\/not-offered\) or deepseek\/deepseek-v4\.1-flash-1017\. Pick one: dl run -m <model>/);
+    await assert.rejects(() => sent({ autopilotModel: async () => "someone/not-offered" }), /doesn't offer your model \(someone\/not-offered\) or deepseek\/deepseek-v4\.1-flash-1214\. Pick one: dl run -m <model>/);
   });
 
   it("chooses the model in order, and explains how to pick when none fits", () => {
@@ -298,8 +298,8 @@ describe("dl on a laptop", () => {
     assert.equal(pickModel(deepseek, undefined, "someone/not-offered"), "deepseek-v4-pro");
     assert.throws(() => pickModel({ ...deepseek, models: [] }, undefined, undefined), /offers no models; check its DeepSeek key \(dl provider\)/);
     assert.throws(() => pickModel(deepseek, "gpt-6", undefined), /doesn't offer gpt-6\. Pick one: dl run -m <model> "task" {2}\(or dl model, for DeepSeek's list\)/);
-    assert.throws(() => pickModel(["01-ai/yi-large"], undefined, undefined), /doesn't offer deepseek\/deepseek-v4\.1-flash-1017\. Pick one: dl run -m <model> "task" {2}\(or dl model, for the provider's list\)/);
-    assert.throws(() => pickModel(["01-ai/yi-large"], undefined, DEFAULT_MODEL), /doesn't offer deepseek\/deepseek-v4\.1-flash-1017\. Pick one/);
+    assert.throws(() => pickModel(["01-ai/yi-large"], undefined, undefined), /doesn't offer deepseek\/deepseek-v4\.1-flash-1214\. Pick one: dl run -m <model> "task" {2}\(or dl model, for the provider's list\)/);
+    assert.throws(() => pickModel(["01-ai/yi-large"], undefined, DEFAULT_MODEL), /doesn't offer deepseek\/deepseek-v4\.1-flash-1214\. Pick one/);
     assert.throws(() => pickModel([], undefined, undefined), /offers no models/);
   });
 
@@ -367,7 +367,7 @@ describe("dl on a laptop", () => {
     const home = capture();
     assert.equal(await laptopHome(home, undefined, async (name) => name === "box" ? "test/model" : undefined, { ssh: async () => ({ code: 1, stdout: "", stderr: "" }), laptop: "3.0.2", hotcell: "0.1.38", local: async () => ({ autopilot: "3.0.1", hotcell: "0.1.30" }) }), true);
     assert.match(home.text(), /Coding agents that run on this computer or your own server/);
-    assert.match(home.text(), /Model +box · test\/model +dl model · dl provider\n +this-computer · deepseek\/deepseek-v4\.1-flash-1017\n/, "each place's model");
+    assert.match(home.text(), /Model +box · test\/model +dl model · dl provider\n +this-computer · deepseek\/deepseek-v4\.1-flash-1214\n/, "each place's model");
     assert.match(home.text(), /Runs on +○ box http:\/\/127\.0\.0\.1:\d+, ● this-computer this computer +dl servers · dl use NAME/);
     assert.match(home.text(), /Autopilot +3\.0\.2 here · box \? · this-computer 3\.0\.1\n/, "the laptop's version next to each place's");
     assert.match(home.text(), /Hotcell +0\.1\.38 here · box \? · this-computer 0\.1\.30\n/, "the pinned Hotcell next to each place's");

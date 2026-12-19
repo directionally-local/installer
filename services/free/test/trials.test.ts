@@ -244,7 +244,7 @@ describe("trials: a card trial in use", () => {
     const { token, key } = await trialAccount(service, stripe, "plus");
     const kimi = await chat(service, key, KIMI);
     assert.equal(kimi.status, 200, await kimi.clone().text());
-    assert.match(kimi.headers.get("x-dl-notice") ?? "", /Kimi K3\.1 starts when your plan starts\. Now using DeepSeek V4\.1 Flash\./);
+    assert.match(kimi.headers.get("x-dl-notice") ?? "", /Kimi K3\.1 starts when your plan starts\. Now using DeepSeek V4\.1 Flash 1214\./);
     assert.match(await content(kimi), /^\[dl\.new\] Kimi K3\.1 starts when your plan starts\./);
     assert.equal(kimi.headers.get("x-dl-fallback"), MODEL, "DeepSeek answered, not the Kimi asked for");
     const me = await account(service, token);
@@ -500,7 +500,7 @@ describe("trials: the no-card trial", () => {
     const key = ((await made.json()) as { key: string }).key;
     const kimi = await chat(service, key, KIMI);
     assert.equal(kimi.status, 200, await kimi.clone().text());
-    assert.match(kimi.headers.get("x-dl-notice") ?? "", /Kimi K3\.1 isn't in the free trial\. Now using DeepSeek V4\.1 Flash\./);
+    assert.match(kimi.headers.get("x-dl-notice") ?? "", /Kimi K3\.1 isn't in the free trial\. Now using DeepSeek V4\.1 Flash 1214\./);
   });
 
   it("stops at its size with the owner's message, after the 80% notice in the tool", async () => {

@@ -21,7 +21,7 @@ const SECRET = "whsec_test_0123456789abcdef";
 const BILLING = { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: SECRET, STRIPE_PRICE_TOPUP: "price_topup123", OPEN_ADMISSION: "true" };
 const PROMPT = "You've hit this week's free limit. dl Pro: $7/month for higher limits and early access to new models.";
 /** The prompt on a refusal: the same, naming the limit that ran out. */
-const SPEND_PROMPT = PROMPT.replace("free limit.", "free $8 spending limit on DeepSeek V4.1 Flash.");
+const SPEND_PROMPT = PROMPT.replace("free limit.", "free $8 spending limit on DeepSeek V4.1 Flash 1214.");
 const PAGE = "https://dl.new/start";
 const ORIGIN = "https://dl.new";
 const STATE = "page-state-0123456789abcdef";

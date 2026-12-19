@@ -17,7 +17,7 @@ import { adminCookie } from "./admin-web.js";
 const LUNA = "gpt-6-luna";
 const SOL = "gpt-6.1-sol";
 const DEEPSEEK = MODEL;
-const GPT_LIMIT_MESSAGE = "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash still has free usage this week: switch with /model, or get dl Pro.";
+const GPT_LIMIT_MESSAGE = "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash 1214 still has free usage this week: switch with /model, or get dl Pro.";
 const RESETS = "2026-11-09T00:00:00.000Z";
 
 /** The defaults' shape: GPT-6 $2, DeepSeek $8. */
@@ -227,7 +227,7 @@ describe("two weekly budgets: Pro, personal caps and creation batches", () => {
     await service.request("POST", "/admin/people/100/grant", { headers: { cookie: await adminCookie(service) }, body: { spentUsdThisWeek: 6 } });
     const error = await errorOf(await chat(service, token, LUNA));
     assert.equal(error.code, "gpt_limit");
-    assert.equal(error.message, "You've used this week's Pro GPT-6 allowance. DeepSeek V4.1 Flash still has usage this week: switch with /model.");
+    assert.equal(error.message, "You've used this week's Pro GPT-6 allowance. DeepSeek V4.1 Flash 1214 still has usage this week: switch with /model.");
     assert.equal((await chat(service, token, DEEPSEEK)).status, 200);
   });
 

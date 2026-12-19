@@ -968,7 +968,7 @@ export function tryKeyReport(sql: TryKeySql, input: { settings: TryKeySettingsCo
 
 /** `try_model_limited`: any model but DeepSeek V4.1 Flash on a try key. */
 export function tryModelLimitedMessage(modelName: string): string {
-  return `Try dl works with DeepSeek V4.1 Flash only. Run \`dl login\` to use ${modelName} and keep going.`;
+  return `Try dl works with DeepSeek V4.1 Flash 1214 only. Run \`dl login\` to use ${modelName} and keep going.`;
 }
 
 export type TryLimitReason = "try_spent" | "try_expired" | "try_daily_cap";

@@ -37,7 +37,7 @@ export const TRUST_CACHE_MS = 60 * 60_000;
 export const TRUST_SESSION_KEEP_MS = 90 * DAY_MS;
 
 /** The gpt_limit refusal's message and `reason` for someone not (yet) trusted. */
-export const UNTRUSTED_GPT6_MESSAGE = "GPT-6 on the free tier is for established accounts for now. DeepSeek V4.1 Flash still works: switch with /model.";
+export const UNTRUSTED_GPT6_MESSAGE = "GPT-6 on the free tier is for established accounts for now. DeepSeek V4.1 Flash 1214 still works: switch with /model.";
 export const TRUST_REASON = "trust";
 
 /**

@@ -136,7 +136,7 @@ describe("dl opencode", () => {
     const mintBody = { id: "abcdefabcdef", key: KEY, harness: "opencode", expiresAt: "x", ttlSeconds: 900, otherHarnessShare: 0.5 };
     const shown = capture();
     assert.equal(await opencodeCommand([], shown.io, deps({ fetch: fakeService({ mintBody }).fetch, spawn: fakeSpawn().spawn, terminal: true })), 0);
-    assert.equal(shown.err(), "  \x1b[2mModel on your plan: dl / DeepSeek V4.1 Flash (Free)\x1b[22m\n  \x1b[2mFree tokens: this agent gets 50% of your weekly free allowance.\x1b[22m\n");
+    assert.equal(shown.err(), "  \x1b[2mModel on your plan: dl / DeepSeek V4.1 Flash 1214 (Free)\x1b[22m\n  \x1b[2mFree tokens: this agent gets 50% of your weekly free allowance.\x1b[22m\n");
     const piped = capture();
     assert.equal(await opencodeCommand([], piped.io, deps({ fetch: fakeService({ mintBody }).fetch, spawn: fakeSpawn().spawn })), 0);
     assert.equal(piped.err(), "");
@@ -177,7 +177,7 @@ describe("dl opencode", () => {
     const { io, err } = capture();
     await opencodeCommand([], io, deps({ env: parent, fetch: fakeService().fetch, spawn: child.spawn }));
     const env = child.started[0]!.options.env as Record<string, string>;
-    assert.equal(configOf(child.started[0]!.options).model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(configOf(child.started[0]!.options).model, "dl/deepseek/deepseek-v4.1-flash-1214");
     assert.equal(env.OPENCODE_CONFIG, "/home/alice/oc.json", "their config file still loads, below dl's");
     assert.equal(parent.OPENCODE_CONFIG_CONTENT, '{"model":"anthropic/x"}', "dl's own environment is unchanged");
     assert.equal(err(), "  dl opencode: not passing OPENCODE_CONFIG_CONTENT to OpenCode for this session (it runs on dl's free tier).\n");
@@ -200,7 +200,7 @@ describe("dl opencode", () => {
     }));
     const config = configOf(child.started[0]!.options);
     assert.equal(config.provider.dl.name, " dl (Plus)", "the provider heading follows the plan too");
-    assert.equal(config.provider.dl.models[FREE_TIER_MODELS[0]!.id].name, "dl / DeepSeek V4.1 Flash (Plus)");
+    assert.equal(config.provider.dl.models[FREE_TIER_MODELS[0]!.id].name, "dl / DeepSeek V4.1 Flash 1214 (Plus)");
     assert.equal(config.provider.dl.models[KIMI_MODEL].name, "dl / Kimi K3.1 (Plus)");
     assert.equal(config.model, `dl/${FREE_TIER_MODELS[0]!.id}`);
   });
@@ -208,7 +208,7 @@ describe("dl opencode", () => {
   it("a try key gets DeepSeek only, even when /v1/models lists every plan model", async () => {
     const child = fakeSpawn();
     const all = [
-      { id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: KIMI_MODEL, name: "Kimi K3.1 Pro", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
       { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
@@ -227,10 +227,10 @@ describe("dl opencode", () => {
     }));
     assert.equal(code, 0);
     const config = configOf(child.started[0]!.options);
-    assert.deepEqual(Object.keys(config.provider.dl.models), ["deepseek/deepseek-v4.1-flash-1017"]);
-    assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    assert.deepEqual(Object.keys(config.provider.dl.models), ["deepseek/deepseek-v4.1-flash-1214"]);
+    assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1214");
     assert.equal(config.provider.dl.name, " dl", "a try key reads Free-like");
-    assert.equal(config.provider.dl.models["deepseek/deepseek-v4.1-flash-1017"].name, "dl / DeepSeek V4.1 Flash (Free)");
+    assert.equal(config.provider.dl.models["deepseek/deepseek-v4.1-flash-1214"].name, "dl / DeepSeek V4.1 Flash 1214 (Free)");
     const text = JSON.stringify(config);
     for (const id of [KIMI_MODEL, HY4_MODEL, GLM_MODEL]) assert.ok(!text.includes(id), id);
     assert.ok(!text.includes("(Try)"), "no paid-plan copy on a try key");
@@ -303,15 +303,15 @@ describe("dl opencode", () => {
 const LUNA = { id: "gpt-6-luna", name: "GPT-6 Luna", contextWindow: 1_050_000, maxOutputTokens: 128_000, vision: true };
 
 describe("OpenCode's config for a run", () => {
-  it("adds an OpenAI-compatible provider \"dl\" at the service's /v1 with the models the service lists, DeepSeek V4.1 Flash by default", () => {
+  it("adds an OpenAI-compatible provider \"dl\" at the service's /v1 with the models the service lists, DeepSeek V4.1 Flash 1214 by default", () => {
     const config = opencodeConfig({ origin: ORIGIN, models: [LUNA, ...FREE_TIER_MODELS] });
     assert.equal(config.$schema, "https://opencode.ai/config.json");
-    assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1017");
-    assert.equal(config.small_model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1214");
+    assert.equal(config.small_model, "dl/deepseek/deepseek-v4.1-flash-1214");
     assert.deepEqual(config.agent, {
-      title: { model: "dl/deepseek/deepseek-v4.1-flash-1017" },
-      summary: { model: "dl/deepseek/deepseek-v4.1-flash-1017" },
-      compaction: { model: "dl/deepseek/deepseek-v4.1-flash-1017" },
+      title: { model: "dl/deepseek/deepseek-v4.1-flash-1214" },
+      summary: { model: "dl/deepseek/deepseek-v4.1-flash-1214" },
+      compaction: { model: "dl/deepseek/deepseek-v4.1-flash-1214" },
     });
     const provider = (config.provider as Record<string, any>).dl;
     assert.equal(provider.name, PROVIDER_NAME);
@@ -320,8 +320,8 @@ describe("OpenCode's config for a run", () => {
     assert.equal(provider.npm, "@ai-sdk/openai-compatible");
     assert.deepEqual(provider.options, { baseURL: `${ORIGIN}/v1`, apiKey: `{env:${KEY_ENV}}`, includeUsage: true });
     assert.deepEqual(provider.models["gpt-6-luna"], { name: "dl / GPT-6 Luna (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: OPENCODE_CONTEXT_LIMIT, output: 128_000 } });
-    assert.deepEqual(provider.models["deepseek/deepseek-v4.1-flash-1017"], { name: "dl / DeepSeek V4.1 Flash (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: OPENCODE_CONTEXT_LIMIT, output: 65_536 } });
-    assert.deepEqual(Object.keys(provider.models), ["gpt-6-luna", "deepseek/deepseek-v4.1-flash-1017"]);
+    assert.deepEqual(provider.models["deepseek/deepseek-v4.1-flash-1214"], { name: "dl / DeepSeek V4.1 Flash 1214 (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: OPENCODE_CONTEXT_LIMIT, output: 65_536 } });
+    assert.deepEqual(Object.keys(provider.models), ["gpt-6-luna", "deepseek/deepseek-v4.1-flash-1214"]);
   });
 
   it("passes plugins through when given, and omits the key when not", () => {
@@ -346,7 +346,7 @@ describe("OpenCode's config for a run", () => {
     assert.equal(provider.name, " dl (Plus)", "the provider heading follows the plan");
     assert.equal(provider.name.trim(), "dl (Plus)");
     assert.ok(provider.name < "A", "the leading space still sorts dl first on a paid plan");
-    assert.equal(provider.models[FREE_TIER_MODELS[0]!.id].name, "dl / DeepSeek V4.1 Flash (Plus)");
+    assert.equal(provider.models[FREE_TIER_MODELS[0]!.id].name, "dl / DeepSeek V4.1 Flash 1214 (Plus)");
     assert.equal(provider.models["gpt-6-luna"].name, "dl / GPT-6 Luna (Plus)");
     // Only dl's provider and top-level default/small model are set; no enabled/disabled lists.
     assert.deepEqual(Object.keys(config), ["$schema", "model", "small_model", "agent", "provider"]);
@@ -371,11 +371,11 @@ describe("OpenCode's config for a run", () => {
     // would make OpenCode run titles, summaries and compaction on Kimi (ENG-504).
     const KIMI = { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1", contextWindow: 262_144, maxOutputTokens: 32_768, vision: false };
     const config = opencodeConfig({ origin: ORIGIN, models: [KIMI, ...FREE_TIER_MODELS], plan: "plus" });
-    assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1017");
-    assert.equal(config.small_model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(config.model, "dl/deepseek/deepseek-v4.1-flash-1214");
+    assert.equal(config.small_model, "dl/deepseek/deepseek-v4.1-flash-1214");
     const agent = config.agent as Record<string, { model: string }>;
     assert.deepEqual(Object.keys(agent).sort(), ["compaction", "summary", "title"]);
-    for (const entry of Object.values(agent)) assert.equal(entry.model, "dl/deepseek/deepseek-v4.1-flash-1017");
+    for (const entry of Object.values(agent)) assert.equal(entry.model, "dl/deepseek/deepseek-v4.1-flash-1214");
     assert.doesNotMatch(JSON.stringify({ small_model: config.small_model, agent }), /kimi|moonshot|glm/i);
   });
 

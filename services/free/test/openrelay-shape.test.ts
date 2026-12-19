@@ -411,7 +411,7 @@ describe("Open Relay: prompt cache key", () => {
     assert.equal(kimi.upstreamModel, "openrelay/kimi-k3.1-pro");
     // Every real model id in the catalog: DeepSeek alone takes the key (GLM and Hy4 stay keyless).
     const keyed = FREE_MODELS.filter((model) => takesPromptCacheKey(onUpstream(model, "openrelay"))).map((model) => model.id);
-    assert.deepEqual(keyed, ["deepseek/deepseek-v4.1-flash-1017"]);
+    assert.deepEqual(keyed, ["deepseek/deepseek-v4.1-flash-1214"]);
   });
 
   it("keys on the model's line, so a DeepSeek model whose id loses the deepseek/ prefix still takes a key", () => {

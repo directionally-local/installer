@@ -30,9 +30,9 @@ export const PLUGIN_FILE = "dl-limit-switch.ts";
 export const MARKER = "// Written by dl (dl opencode hook install). Remove with: dl opencode hook remove";
 /** The provider id the plugin registers: models are `dl/<id>`. */
 export const PROVIDER_ID = "dl";
-/** The model the conversation continues on: DeepSeek V4.1 Flash (opencode.ts DEFAULT_MODEL). */
-export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017";
-export const MODEL_NAME = "DeepSeek V4.1 Flash";
+/** The model the conversation continues on: DeepSeek V4.1 Flash 1214 (opencode.ts DEFAULT_MODEL). */
+export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214";
+export const MODEL_NAME = "DeepSeek V4.1 Flash 1214";
 /** The context limit dl gives OpenCode (opencode.ts OPENCODE_CONTEXT_LIMIT). */
 export const CONTEXT_LIMIT = 262_144;
 /**
@@ -47,7 +47,7 @@ export const LIMIT_ERROR_TYPES = [
   "provider.go-limit",
 ] as const;
 /** What the person is told install does; OpenCode itself shows its retry line when it switches. */
-export const LIMIT_LINE = "OpenCode hit the provider's limit and continued on dl (DeepSeek V4.1 Flash).";
+export const LIMIT_LINE = "OpenCode hit the provider's limit and continued on dl (DeepSeek V4.1 Flash 1214).";
 
 type Env = Record<string, string | undefined>;
 

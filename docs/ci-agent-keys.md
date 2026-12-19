@@ -12,8 +12,8 @@ interactive setup and no provider config beyond the base URL and the key.
 | OpenCode (`opencode run`, OpenAI-compatible) | `https://api.dl.new/v1` | `Authorization: Bearer <key>` | 200, answered |
 
 - Any Claude model name the client asks for is served by DeepSeek (`x-dl-served-model:
-  deepseek/deepseek-v4.1-flash-1017`), so a workflow needs no model configuration. Asking for
-  `deepseek/deepseek-v4.1-flash-1017` by name works too (the CLI prints a harmless
+  deepseek/deepseek-v4.1-flash-1214`), so a workflow needs no model configuration. Asking for
+  `deepseek/deepseek-v4.1-flash-1214` by name works too (the CLI prints a harmless
   `unrecognized_model` warning on stderr).
 - `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` both authenticate: the service reads `x-api-key`
   and `Authorization: Bearer`.
@@ -67,8 +67,8 @@ same provider block `dl opencode` writes; the key comes from an env var, never t
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "dl/deepseek/deepseek-v4.1-flash-1017",
-  "small_model": "dl/deepseek/deepseek-v4.1-flash-1017",
+  "model": "dl/deepseek/deepseek-v4.1-flash-1214",
+  "small_model": "dl/deepseek/deepseek-v4.1-flash-1214",
   "provider": {
     "dl": {
       "name": "dl",
@@ -79,8 +79,8 @@ same provider block `dl opencode` writes; the key comes from an env var, never t
         "includeUsage": true
       },
       "models": {
-        "deepseek/deepseek-v4.1-flash-1017": {
-          "name": "DeepSeek V4.1 Flash",
+        "deepseek/deepseek-v4.1-flash-1214": {
+          "name": "DeepSeek V4.1 Flash 1214",
           "tool_call": true,
           "limit": { "context": 262144, "output": 32000 }
         }
@@ -93,7 +93,7 @@ same provider block `dl opencode` writes; the key comes from an env var, never t
 ```yaml
       - uses: anomalyco/opencode/github@latest
         with:
-          model: dl/deepseek/deepseek-v4.1-flash-1017
+          model: dl/deepseek/deepseek-v4.1-flash-1214
           use_github_token: true
         env:
           DL_KEY: ${{ secrets.DL_KEY }}

@@ -162,15 +162,15 @@ export const BONUS_NAME = "GPT-6 launch bonus";
 export function bonusRefusalMessage(block: BonusBlock | "used_up" | "not_granted", resetsIn: string, delayHours = 0): string {
   switch (block) {
     case "used_up":
-      return `This week's GPT-6 launch bonus ($2/week of GPT-6.1 Sol usage in dl) is used up, resumes Mon 00:00 UTC (in ${resetsIn}). DeepSeek V4.1 Flash is in your plan.`;
+      return `This week's GPT-6 launch bonus ($2/week of GPT-6.1 Sol usage in dl) is used up, resumes Mon 00:00 UTC (in ${resetsIn}). DeepSeek V4.1 Flash 1214 is in your plan.`;
     case "not_granted":
-      return "The GPT-6 launch bonus is fully claimed. DeepSeek V4.1 Flash is in your plan.";
+      return "The GPT-6 launch bonus is fully claimed. DeepSeek V4.1 Flash 1214 is in your plan.";
     case "waiting":
-      return `The GPT-6 launch bonus starts ${delayHours} hours after your first payment. DeepSeek V4.1 Flash is in your plan.`;
+      return `The GPT-6 launch bonus starts ${delayHours} hours after your first payment. DeepSeek V4.1 Flash 1214 is in your plan.`;
     case "client":
-      return "The GPT-6 launch bonus works in dl (Autopilot) only. DeepSeek V4.1 Flash is in your plan.";
+      return "The GPT-6 launch bonus works in dl (Autopilot) only. DeepSeek V4.1 Flash 1214 is in your plan.";
     default:
-      return "GPT-6 isn't in dl.new plans. DeepSeek V4.1 Flash is in your plan.";
+      return "GPT-6 isn't in dl.new plans. DeepSeek V4.1 Flash 1214 is in your plan.";
   }
 }
 

@@ -147,7 +147,7 @@ export function piLaunch(deps: PiDeps = {}): HarnessLaunch {
       // A try key serves DeepSeek alone (402 try_model_limited for any other model).
       const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
       const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
-      // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash (Free)"): no paid-plan copy.
+      // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash 1214 (Free)"): no paid-plan copy.
       const effectivePlan = tryKey ? null : plan;
       const dir = await mkdtemp(join(deps.tmp ?? tmpdir(), "dl-pi-"));
       const file = join(dir, EXTENSION_FILE);

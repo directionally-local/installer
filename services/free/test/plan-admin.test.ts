@@ -42,7 +42,7 @@ describe("admin: an account's plan, as the next request sees it", () => {
     assert.equal(body.budget.countedLimit, 64_100_000);
     assert.equal(body.budget.countedUsed, 0);
     assert.equal(body.budget.rates.deepseek, 1);
-    const deepseek = body.models.find((row: any) => row.model === "deepseek/deepseek-v4.1-flash-1017");
+    const deepseek = body.models.find((row: any) => row.model === "deepseek/deepseek-v4.1-flash-1214");
     assert.equal(deepseek.countedUsed, 0);
     assert.equal(deepseek.countedLimit, 64_100_000);
     assert.equal(body.grants.length, 1);
@@ -115,7 +115,7 @@ describe("admin: an account's full grant history (ENG-726)", () => {
       assert.ok(row, `missing history row ${id}`);
       assert.equal(row.status, status);
       assert.equal(row.tokens, 64100);
-      assert.equal(row.model, "deepseek/deepseek-v4.1-flash-1017");
+      assert.equal(row.model, "deepseek/deepseek-v4.1-flash-1214");
       assert.equal(row.createdAt, new Date(row.createdAt).toISOString());
       assert.equal(row.expiresAt, new Date(row.expiresAt).toISOString());
     }
@@ -130,7 +130,7 @@ describe("admin: an account's plan, the page's own reading", () => {
     await paidPerson(service, adminToken, 100, "max");
     const response = await service.request("GET", `/admin/people/100/plan`, { headers: { cookie: adminToken } });
     const body = (await response.json()) as Record<string, any>;
-    const deepseek = body.models.find((row: any) => row.model === "deepseek/deepseek-v4.1-flash-1017");
+    const deepseek = body.models.find((row: any) => row.model === "deepseek/deepseek-v4.1-flash-1214");
     // Nothing drawn: the page's bar is 0 of its 1B, and the model reads "ok".
     assert.equal(deepseek.page.usedAtPlanMix, 0);
     assert.equal(deepseek.page.state, "ok");

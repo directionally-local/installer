@@ -155,12 +155,12 @@ export function noCardUsedUpMessage(realTokens: number): string {
 
 /** A card trial's model the plan includes, asked for during the trial: "Kimi K3.1 starts when your plan starts. Now using DeepSeek V4.1 Flash." */
 export function startsWithPlanNotice(name: string): string {
-  return `${name} starts when your plan starts. Now using DeepSeek V4.1 Flash.`;
+  return `${name} starts when your plan starts. Now using DeepSeek V4.1 Flash 1214.`;
 }
 
 /** Any other model during a trial: "GLM 5.3 Flash isn't in the free trial. Now using DeepSeek V4.1 Flash." */
 export function notInTrialNotice(name: string): string {
-  return `${name} isn't in the free trial. Now using DeepSeek V4.1 Flash.`;
+  return `${name} isn't in the free trial. Now using DeepSeek V4.1 Flash 1214.`;
 }
 
 /**

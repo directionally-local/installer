@@ -7,7 +7,7 @@ import { autopilotConfigFile, FREE_TIER_PROVIDER, serviceOrigin } from "./free-t
  * The free tier's providers and their models, with the speeds the service measures every
  * 10 minutes (GET /v1/providers, public, no sign-in). `dl models` prints them as a table and
  * `dl status` shows the chosen free model with its provider and speed. Until the endpoint is
- * live (or when it's slow or down) a built-in list stands in: DeepSeek V4.1 Flash on Luminal,
+ * live (or when it's slow or down) a built-in list stands in: DeepSeek V4.1 Flash 1214 on Luminal,
  * with no speeds.
  */
 
@@ -43,14 +43,14 @@ export interface FreeProviders {
 }
 
 /** The model the free tier starts people on. */
-export const FREE_DEFAULT_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017";
+export const FREE_DEFAULT_MODEL_ID = "deepseek/deepseek-v4.1-flash-1214";
 
 /** What's shown until /v1/providers answers: the default model on Luminal, no measurements. */
 export const BUILT_IN_PROVIDERS: readonly FreeProvider[] = [
   {
     id: "luminal",
     name: "Luminal",
-    models: [{ id: FREE_DEFAULT_MODEL_ID, name: "DeepSeek V4.1 Flash", family: "deepseek", contextWindow: 1_048_576, access: "free", status: "on", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null }],
+    models: [{ id: FREE_DEFAULT_MODEL_ID, name: "DeepSeek V4.1 Flash 1214", family: "deepseek", contextWindow: 1_048_576, access: "free", status: "on", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null }],
   },
 ];
 
@@ -182,7 +182,7 @@ const ACCESS_TEXT: Record<ModelAccess, string> = { free: "free", trusted: "trust
 export const PRO_UPGRADE_URL = "https://dl.new/upgrade";
 
 /**
- * `dl status`'s free model line: "DeepSeek V4.1 Flash · Luminal · ~85 tok/s" (the speed left
+ * `dl status`'s free model line: "DeepSeek V4.1 Flash 1214 · Luminal · ~85 tok/s" (the speed left
  * out when unmeasured), or the bare id when the list doesn't have it.
  */
 export function freeModelLine(id: string | undefined, list: FreeProviders): string {

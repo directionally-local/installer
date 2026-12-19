@@ -8,7 +8,7 @@ import { contextTooLong, firstChoiceUpstreams, isRegistryModelList, providerSett
 import { adminCookie } from "./admin-web.js";
 
 /**
- * Open Relay as the first-choice upstream of DeepSeek V4.1 Flash and the own upstream of Kimi
+ * Open Relay as the first-choice upstream of DeepSeek V4.1 Flash 1214 and the own upstream of Kimi
  * K3.1 Pro and backup of GLM 5.3 Flash (models.ts): off until `providerModels.openrelay` lists
  * them and Open Relay is on; then it serves first for DeepSeek (Luminal serves on a failure
  * before anything reaches the client: 429, 5xx, a timeout, a prompt longer than Open Relay takes)
@@ -66,7 +66,7 @@ describe("Open Relay first: settings", () => {
   it("is tried before DeepSeek's own upstream, and serves Kimi and GLM 5.3 Flash, at its own prices", () => {
     const deepseek = modelById(MODEL)!;
     const kimi = modelById(KIMI)!;
-    assert.deepEqual(upstreamsOf(deepseek).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["fireworks", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"], ["openrelay", "openrelay/deepseek-v4.1-flash"], ["deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1214"], ["autoloops", "deepseek-v4.1-flash"], ["luminal", "deepseek-ai/DeepSeek-V4.1-Flash-1214"]]);
+    assert.deepEqual(upstreamsOf(deepseek).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["fireworks", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"], ["openrelay", "openrelay/deepseek-v4.1-flash"], ["deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1214"], ["luminal", "deepseek-ai/DeepSeek-V4.1-Flash-1214"]]);
     assert.deepEqual(upstreamsOf(kimi).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["openrelay", "openrelay/kimi-k3.1-pro"], ["deepinfra", "moonshotai/Kimi-K3.1-Pro"]]);
     assert.deepEqual(creditPrices(onUpstream(deepseek, "openrelay")), { input: 0.18, cached: 0.004, output: 0.80 });
     assert.deepEqual(creditPrices(onUpstream(kimi, "openrelay")), { input: 0.24, cached: 0.2, output: 7 });
@@ -90,7 +90,7 @@ describe("Open Relay first: settings", () => {
 
   it("leaves Open Relay out once its credit, its week or a model's share of it is used", () => {
     const config = readFreeConfig({ ...BASE_ENV, ...FIRST, OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH: "3" });
-    assert.equal(config["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017"], 3);
+    assert.equal(config["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214"], 3);
     const deepseek = modelById(MODEL)!;
     assert.deepEqual(firstChoiceUpstreams(config, deepseek, { usedUsd: { openrelay: 200 }, weekUsd: {} }), []);
     assert.deepEqual(firstChoiceUpstreams(config, deepseek, { usedUsd: {}, weekUsd: { openrelay: 25 } }), []);
@@ -113,7 +113,7 @@ describe("Open Relay first: settings", () => {
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.openrelay.length, 0);
     // ENG-385: 100% is above the canary cap, so it needs the explicit force (it has not served yet).
-    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.openrelay": "on", "providerModels.openrelay": [MODEL, KIMI], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100, force: true } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.openrelay": "on", "providerModels.openrelay": [MODEL, KIMI], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214": 100, force: true } });
     assert.equal(set.status, 200, await set.clone().text());
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.openrelay.length, 1);

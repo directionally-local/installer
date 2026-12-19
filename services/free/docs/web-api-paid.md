@@ -38,7 +38,7 @@ No auth. What the plan cards show.
       "id": "starter", "name": "dl.new Starter", "priceUsd": 7, "interval": "month",
       "description": "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied). Weekly budget resets Mon 00:00 UTC.",
       "models": [
-        {"id": "deepseek/deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash",
+        {"id": "deepseek/deepseek-v4.1-flash-1214", "name": "DeepSeek V4.1 Flash 1214",
          "tokensPerWeek": 62000000, "approx": "~62M", "countedTokensPerWeek": 3974200,
          "text": "DeepSeek V4.1 Flash: up to 62M a week from the shared budget (95.5% caching applied)"}
       ]
@@ -307,7 +307,7 @@ Ends this web session at once (the token stops working).
   },
   "legacy": null,
   "settings": {"fallback": true},
-  "limits": [{"model": "deepseek/deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash",
+  "limits": [{"model": "deepseek/deepseek-v4.1-flash-1214", "name": "DeepSeek V4.1 Flash 1214",
               "tokensPerWeek": 62000000, "countedTokensPerWeek": 3974200, "countedUsed": 1254000,
               "realUsed": 19600000, "usedAtPlanMix": 19564000, "cachingShare": 0.957, "percent": 31,
               "resetsAt": "2026-12-07T00:00:00.000Z", "state": "ok"}],
@@ -452,7 +452,7 @@ Device-code style; the CLI never sees a password or pastes a key.
              "cachedInput": 18700000, "cachedCountedAs": 374000,
              "freshInput": 760000, "output": 140000, "cachingShare": 0.957,
              "realToCounted": 0.064, "failovers": 3},
-  "models": [{"model": "deepseek/deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash",
+  "models": [{"model": "deepseek/deepseek-v4.1-flash-1214", "name": "DeepSeek V4.1 Flash 1214",
               "requests": 400, "cachedInput": 0, "freshInput": 0, "output": 0,
               "realTokens": 0, "countedTokens": 0, "cachingShare": 0.957,
               "limit": null}],
@@ -489,7 +489,7 @@ Polling, every 2 seconds (no SSE: one cheap Directory read; works through every 
 
 ```json
 {"connected": true, "firstRequestAt": "2026-12-01T10:02:11.000Z", "cursor": 1842,
- "requests": [{"id": 1842, "at": "...", "model": "deepseek/deepseek-v4.1-flash-1017",
+ "requests": [{"id": 1842, "at": "...", "model": "deepseek/deepseek-v4.1-flash-1214",
                "tool": "claude-code", "cachedInput": 18204, "freshInput": 312, "output": 96,
                "countedTokens": 772, "latencyMs": 1830, "status": "ok", "fallback": null}],
  "line": "The 2nd request reused cached context, so 18,204 tokens counted as 364."}

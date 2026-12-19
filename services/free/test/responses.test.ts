@@ -24,7 +24,7 @@ import {
  * chat answers translated back into what Codex's Responses client parses.
  */
 
-const MODEL = "deepseek/deepseek-v4.1-flash-1017";
+const MODEL = "deepseek/deepseek-v4.1-flash-1214";
 const OPTIONS = { vision: false };
 const fixture = (name: string) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8")) as { headers: Record<string, string>; body: Record<string, any> };
 const FIRST = fixture("codex-0.172.0-first-request.json");

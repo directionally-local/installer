@@ -7,7 +7,7 @@ const BODY = {
   providers: [
     {
       id: "luminal", name: "Luminal", website: "https://luminal.example", url: "https://luminal.example/?utm_source=dl.new&utm_medium=referral&utm_campaign=providers", logo: "/logos/luminal.svg",
-      models: [{ id: FREE_DEFAULT_MODEL_ID, name: "DeepSeek V4.1 Flash", family: "deepseek", contextWindow: 1_048_576, access: "free", status: "on", tokensPerSecond: 84.6, ttftMs: 620, successRate24h: 0.998, measuredAt: "2026-11-23T08:55:00.000Z" }],
+      models: [{ id: FREE_DEFAULT_MODEL_ID, name: "DeepSeek V4.1 Flash 1214", family: "deepseek", contextWindow: 1_048_576, access: "free", status: "on", tokensPerSecond: 84.6, ttftMs: 620, successRate24h: 0.998, measuredAt: "2026-11-23T08:55:00.000Z" }],
     },
     {
       id: "openai", name: "OpenAI", website: "https://openai.example", url: "https://openai.example/?utm_source=dl.new", logo: "/logos/openai.svg",
@@ -40,7 +40,7 @@ describe("free providers", () => {
     assert.equal(list.providers[0]!.models[0]!.tokensPerSecond, 84.6);
   });
 
-  it("falls back to DeepSeek V4.1 Flash on Luminal, no speeds, while the endpoint 404s or is down", async () => {
+  it("falls back to DeepSeek V4.1 Flash 1214 on Luminal, no speeds, while the endpoint 404s or is down", async () => {
     for (const respond of [() => new Response("not found", { status: 404 }), () => Promise.reject(new Error("timeout")), () => Response.json({ nope: 1 })]) {
       const list = await freeProviders(options(respond));
       assert.equal(list.live, false);
@@ -83,7 +83,7 @@ describe("free providers", () => {
 describe("dl status's free model line", () => {
   it("names the model, its provider and its measured speed", async () => {
     const line = await freeModelStatus(options(() => Response.json(BODY), { providers: { "directionally-local": { model: FREE_DEFAULT_MODEL_ID } } }));
-    assert.equal(line, "DeepSeek V4.1 Flash · Luminal · ~85 tok/s");
+    assert.equal(line, "DeepSeek V4.1 Flash 1214 · Luminal · ~85 tok/s");
   });
 
   it("leaves the speed out when unmeasured, and says when a model is paused", () => {
@@ -94,7 +94,7 @@ describe("dl status's free model line", () => {
 
   it("shows the default on the built-in list when nothing is chosen and the endpoint isn't live", async () => {
     const line = await freeModelStatus(options(() => new Response("", { status: 404 })));
-    assert.equal(line, "DeepSeek V4.1 Flash (default) · Luminal");
+    assert.equal(line, "DeepSeek V4.1 Flash 1214 (default) · Luminal");
   });
 });
 
@@ -102,7 +102,7 @@ describe("dl models", () => {
   it("prints a table of providers and models with speed and first token time", () => {
     const table = formatProvidersTable(parseProviders(BODY)!, { chosen: FREE_DEFAULT_MODEL_ID });
     assert.match(table, /Provider\s+Model\s+Context\s+Access\s+Status\s+Speed\s+First token/);
-    assert.match(table, /✓\s+Luminal\s+DeepSeek V4\.1 Flash\s+1M\s+free\s+on\s+~85 tok\/s\s+~0\.6 s/);
+    assert.match(table, /✓\s+Luminal\s+DeepSeek V4\.1 Flash 1214\s+1M\s+free\s+on\s+~85 tok\/s\s+~0\.6 s/);
     assert.match(table, /OpenAI\s+GPT-6 Luna\s+1\.1M\s+trusted\s+paused\n/);
     assert.match(table, /measured every 10 minutes/);
     assert.match(table, /utm_source=dl\.new/);
@@ -123,7 +123,7 @@ describe("dl models", () => {
     let out = "";
     assert.equal(await modelsCommand({ out: (t) => (out += t) }, options(() => new Response("", { status: 404 }))), 0);
     assert.match(out, /built-in list/);
-    assert.match(out, /Luminal\s+DeepSeek V4\.1 Flash/);
+    assert.match(out, /Luminal\s+DeepSeek V4\.1 Flash 1214/);
   });
 
   it("prints JSON with --json", async () => {

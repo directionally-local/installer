@@ -163,17 +163,17 @@ describe("dl claude", () => {
         ANTHROPIC_MODEL: CLAUDE_MODEL,
         ANTHROPIC_DEFAULT_MODEL: CLAUDE_MODEL,
         ANTHROPIC_DEFAULT_OPUS_MODEL: CLAUDE_MODEL,
-        ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: "dl / DeepSeek V4.1 Flash (Free)",
-        ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION: "On your dl plan · Opus: DeepSeek V4.1 Flash, the only model on Free",
+        ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: "dl / DeepSeek V4.1 Flash 1214 (Free)",
+        ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION: "On your dl plan · Opus: DeepSeek V4.1 Flash 1214, the only model on Free",
         ANTHROPIC_DEFAULT_SONNET_MODEL: CLAUDE_MODEL,
-        ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: "Same as Opus: dl / DeepSeek V4.1 Flash (Free)",
-        ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION: "Same as Opus: DeepSeek V4.1 Flash",
+        ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: "Same as Opus: dl / DeepSeek V4.1 Flash 1214 (Free)",
+        ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION: "Same as Opus: DeepSeek V4.1 Flash 1214",
         ANTHROPIC_DEFAULT_HAIKU_MODEL: CLAUDE_MODEL,
-        ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME: "Same as Opus: dl / DeepSeek V4.1 Flash (Free)",
-        ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION: "Same as Opus: DeepSeek V4.1 Flash",
+        ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME: "Same as Opus: dl / DeepSeek V4.1 Flash 1214 (Free)",
+        ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION: "Same as Opus: DeepSeek V4.1 Flash 1214",
         ANTHROPIC_DEFAULT_FABLE_MODEL: CLAUDE_MODEL,
-        ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: "Same as Opus: dl / DeepSeek V4.1 Flash (Free)",
-        ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION: "Same as Opus: DeepSeek V4.1 Flash",
+        ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: "Same as Opus: dl / DeepSeek V4.1 Flash 1214 (Free)",
+        ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION: "Same as Opus: DeepSeek V4.1 Flash 1214",
         ANTHROPIC_SMALL_FAST_MODEL: CLAUDE_MODEL,
         CLAUDE_CODE_SUBAGENT_MODEL: CLAUDE_MODEL,
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1048576",
@@ -222,13 +222,13 @@ describe("dl claude", () => {
       return child.spawn(command, args, options);
     };
     assert.equal(await claudeCommand([], io, deps({ fetch: fakeService(201, mint).fetch, spawn, terminal: true })), 0);
-    assert.equal(errAtSpawn, "  \x1b[2mModel on your plan: dl / DeepSeek V4.1 Flash (Free)\x1b[22m\n  \x1b[2mFree tokens: this agent gets 50% of your weekly free allowance.\x1b[22m\n");
+    assert.equal(errAtSpawn, "  \x1b[2mModel on your plan: dl / DeepSeek V4.1 Flash 1214 (Free)\x1b[22m\n  \x1b[2mFree tokens: this agent gets 50% of your weekly free allowance.\x1b[22m\n");
     assert.equal(err(), errAtSpawn, "the plan's model and the share, before Claude Code starts");
 
     // NO_COLOR: the same line, plain.
     const plain = capture();
     await claudeCommand([], plain.io, deps({ env: { PATH: "/usr/bin", NO_COLOR: "1" }, fetch: fakeService(201, mint).fetch, spawn: fakeSpawn().spawn, terminal: true }));
-    assert.equal(plain.err(), "  Model on your plan: dl / DeepSeek V4.1 Flash (Free)\n  Free tokens: this agent gets 50% of your weekly free allowance.\n");
+    assert.equal(plain.err(), "  Model on your plan: dl / DeepSeek V4.1 Flash 1214 (Free)\n  Free tokens: this agent gets 50% of your weekly free allowance.\n");
   });
 
   it("states another share plainly, and leaves the line out at the whole allowance or when the service sends none", async () => {
@@ -238,7 +238,7 @@ describe("dl claude", () => {
       await claudeCommand([], io, deps({ env: { PATH: "/usr/bin", NO_COLOR: "1" }, fetch: fakeService(201, mint).fetch, spawn: fakeSpawn().spawn, terminal: true }));
       return err();
     };
-    const model = "  Model on your plan: dl / DeepSeek V4.1 Flash (Free)\n";
+    const model = "  Model on your plan: dl / DeepSeek V4.1 Flash 1214 (Free)\n";
     assert.equal(await run({ otherHarnessShare: 0.25 }), `${model}  Free tokens: this agent gets 25% of your weekly free allowance.\n`);
     assert.equal(await run({}), model);
     assert.equal(await run({ otherHarnessShare: 1 }), model);
@@ -437,14 +437,14 @@ describe("claudeEnv", () => {
       model: CLAUDE_MODEL,
       default: CLAUDE_MODEL,
       opus: [CLAUDE_OPUS_KIMI, "dl / Kimi K3.1 (Plus)"],
-      sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Plus)"],
-      haiku: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Plus)"],
-      fable: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Plus)"],
+      sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Plus)"],
+      haiku: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Plus)"],
+      fable: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Plus)"],
       small: CLAUDE_MODEL,
       subagents: CLAUDE_MODEL,
     });
     assert.match(env.ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION!, /own weekly allowance/);
-    assert.equal(claudeModelsLine([...FREE_TIER_MODELS, KIMI], "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash (Plus) as Sonnet, dl / Kimi K3.1 (Plus) as Opus — switch with /model");
+    assert.equal(claudeModelsLine([...FREE_TIER_MODELS, KIMI], "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash 1214 (Plus) as Sonnet, dl / Kimi K3.1 (Plus) as Opus — switch with /model");
   });
 
   it("on Plus with all four models: Opus Kimi, Haiku Hy4, Fable GLM, Sonnet and the Default row DeepSeek", () => {
@@ -454,7 +454,7 @@ describe("claudeEnv", () => {
       model: CLAUDE_MODEL,
       default: CLAUDE_MODEL,
       opus: [CLAUDE_OPUS_KIMI, "dl / Kimi K3.1 (Plus)"],
-      sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Plus)"],
+      sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Plus)"],
       haiku: [HY4_MODEL, "dl / Hy4 Flash (Plus)"],
       fable: [GLM_MODEL, "dl / GLM 5.3 Flash (Plus)"],
       small: CLAUDE_MODEL,
@@ -463,8 +463,8 @@ describe("claudeEnv", () => {
     assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION, "On your dl plan · Opus: Kimi K3.1, its own weekly allowance");
     assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION, "On your dl plan · Haiku: Hy4 Flash, from your weekly budget");
     assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION, "On your dl plan · Fable: GLM 5.3 Flash, from your weekly budget");
-    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION, "On your dl plan · Sonnet: DeepSeek V4.1 Flash, the default, from your weekly budget");
-    assert.equal(claudeModelsLine(models, "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash (Plus) as Sonnet, dl / Kimi K3.1 (Plus) as Opus, dl / Hy4 Flash (Plus) as Haiku, dl / GLM 5.3 Flash (Plus) as Fable — switch with /model");
+    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION, "On your dl plan · Sonnet: DeepSeek V4.1 Flash 1214, the default, from your weekly budget");
+    assert.equal(claudeModelsLine(models, "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash 1214 (Plus) as Sonnet, dl / Kimi K3.1 (Plus) as Opus, dl / Hy4 Flash (Plus) as Haiku, dl / GLM 5.3 Flash (Plus) as Fable — switch with /model");
   });
 
   it("on Starter with Hy4 and GLM but no Kimi: Opus and Sonnet DeepSeek, Haiku Hy4, Fable GLM, no Free wording", () => {
@@ -473,15 +473,15 @@ describe("claudeEnv", () => {
     assert.deepEqual(role(env), {
       model: CLAUDE_MODEL,
       default: CLAUDE_MODEL,
-      opus: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Starter)"],
-      sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Starter)"],
+      opus: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Starter)"],
+      sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Starter)"],
       haiku: [HY4_MODEL, "dl / Hy4 Flash (Starter)"],
       fable: [GLM_MODEL, "dl / GLM 5.3 Flash (Starter)"],
       small: CLAUDE_MODEL,
       subagents: CLAUDE_MODEL,
     });
-    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION, "On your dl plan · Opus: DeepSeek V4.1 Flash, from your weekly budget");
-    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION, "On your dl plan · Sonnet: DeepSeek V4.1 Flash, the default, from your weekly budget");
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION, "On your dl plan · Opus: DeepSeek V4.1 Flash 1214, from your weekly budget");
+    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION, "On your dl plan · Sonnet: DeepSeek V4.1 Flash 1214, the default, from your weekly budget");
     assert.doesNotMatch(JSON.stringify(env), /Free|Same as Opus/);
   });
 
@@ -489,17 +489,17 @@ describe("claudeEnv", () => {
     const { env } = claudeEnv({}, { origin: ORIGIN, key: KEY, models: [...FREE_TIER_MODELS, KIMI], plan: "plus" });
     assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, CLAUDE_MODEL);
     assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL, CLAUDE_MODEL);
-    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Plus)");
-    assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Plus)");
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "dl / DeepSeek V4.1 Flash 1214 (Plus)");
+    assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME, "dl / DeepSeek V4.1 Flash 1214 (Plus)");
   });
 
   it("on Free ignores a four-model list: every row is DeepSeek", () => {
     const models = [...FREE_TIER_MODELS, KIMI, HY4, GLM];
     const { env } = claudeEnv({}, { origin: ORIGIN, key: KEY, models });
     assert.deepEqual(new Set([env.ANTHROPIC_DEFAULT_OPUS_MODEL, env.ANTHROPIC_DEFAULT_SONNET_MODEL, env.ANTHROPIC_DEFAULT_HAIKU_MODEL, env.ANTHROPIC_DEFAULT_FABLE_MODEL]), new Set([CLAUDE_MODEL]));
-    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Free)");
-    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "Same as Opus: dl / DeepSeek V4.1 Flash (Free)");
-    assert.equal(claudeModelsLine(models), "Model on your plan: dl / DeepSeek V4.1 Flash (Free)");
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash 1214 (Free)");
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "Same as Opus: dl / DeepSeek V4.1 Flash 1214 (Free)");
+    assert.equal(claudeModelsLine(models), "Model on your plan: dl / DeepSeek V4.1 Flash 1214 (Free)");
   });
 
   it("on Free: one named DeepSeek row and three marked as the same model, since Claude Code always shows four", () => {
@@ -508,23 +508,23 @@ describe("claudeEnv", () => {
       assert.deepEqual(role(env), {
         model: CLAUDE_MODEL,
         default: CLAUDE_MODEL,
-        opus: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Free)"],
-        sonnet: [CLAUDE_MODEL, "Same as Opus: dl / DeepSeek V4.1 Flash (Free)"],
-        haiku: [CLAUDE_MODEL, "Same as Opus: dl / DeepSeek V4.1 Flash (Free)"],
-        fable: [CLAUDE_MODEL, "Same as Opus: dl / DeepSeek V4.1 Flash (Free)"],
+        opus: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Free)"],
+        sonnet: [CLAUDE_MODEL, "Same as Opus: dl / DeepSeek V4.1 Flash 1214 (Free)"],
+        haiku: [CLAUDE_MODEL, "Same as Opus: dl / DeepSeek V4.1 Flash 1214 (Free)"],
+        fable: [CLAUDE_MODEL, "Same as Opus: dl / DeepSeek V4.1 Flash 1214 (Free)"],
         small: CLAUDE_MODEL,
         subagents: CLAUDE_MODEL,
       });
-      assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION, "On your dl plan · Opus: DeepSeek V4.1 Flash, the only model on Free");
-      assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION, "Same as Opus: DeepSeek V4.1 Flash", "no long note repeated on every row");
+      assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION, "On your dl plan · Opus: DeepSeek V4.1 Flash 1214, the only model on Free");
+      assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION, "Same as Opus: DeepSeek V4.1 Flash 1214", "no long note repeated on every row");
     }
-    assert.equal(claudeModelsLine(FREE_TIER_MODELS), "Model on your plan: dl / DeepSeek V4.1 Flash (Free)");
+    assert.equal(claudeModelsLine(FREE_TIER_MODELS), "Model on your plan: dl / DeepSeek V4.1 Flash 1214 (Free)");
     // Claude Code keeps all four family rows (its duplicate check uses the role alias, not the
     // model id), so exactly one row is named and the other three say they are the same model.
     const { env } = claudeEnv({}, { origin: ORIGIN, key: KEY });
     const names = [env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME];
-    assert.equal(names.filter((name) => name === "dl / DeepSeek V4.1 Flash (Free)").length, 1);
-    assert.deepEqual(names.slice(1), Array(3).fill("Same as Opus: dl / DeepSeek V4.1 Flash (Free)"));
+    assert.equal(names.filter((name) => name === "dl / DeepSeek V4.1 Flash 1214 (Free)").length, 1);
+    assert.deepEqual(names.slice(1), Array(3).fill("Same as Opus: dl / DeepSeek V4.1 Flash 1214 (Free)"));
     assert.deepEqual(new Set([env.ANTHROPIC_DEFAULT_OPUS_MODEL, env.ANTHROPIC_DEFAULT_SONNET_MODEL, env.ANTHROPIC_DEFAULT_HAIKU_MODEL, env.ANTHROPIC_DEFAULT_FABLE_MODEL]), new Set([CLAUDE_MODEL]), "every row is the same DeepSeek model");
   });
 
@@ -533,10 +533,10 @@ describe("claudeEnv", () => {
     assert.deepEqual(role(env), {
       model: CLAUDE_MODEL,
       default: CLAUDE_MODEL,
-      opus: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Starter)"],
-      sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Starter)"],
-      haiku: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Starter)"],
-      fable: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash (Starter)"],
+      opus: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Starter)"],
+      sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Starter)"],
+      haiku: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Starter)"],
+      fable: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Starter)"],
       small: CLAUDE_MODEL,
       subagents: CLAUDE_MODEL,
     });
@@ -559,7 +559,7 @@ describe("claudeEnv", () => {
       return { env: child.started[0]!.options.env as Record<string, string>, err: out.err() };
     };
     const plus = await run(models({ data: [
-      { id: CLAUDE_MODEL, name: "DeepSeek V4.1 Flash 1017", context_window: 1_048_576, max_output_tokens: 65_536 },
+      { id: CLAUDE_MODEL, name: "DeepSeek V4.1 Flash 1214", context_window: 1_048_576, max_output_tokens: 65_536 },
       { id: CLAUDE_OPUS_KIMI, name: "Kimi K3.1 Pro", context_window: 1_048_576, max_output_tokens: 131_072, vision: true },
     ] }));
     assert.equal(plus.env.ANTHROPIC_DEFAULT_MODEL, CLAUDE_MODEL, "the Default row is DeepSeek, not the Opus (Kimi) model");
@@ -567,11 +567,11 @@ describe("claudeEnv", () => {
     assert.equal(plus.env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / Kimi K3.1 (Plus)");
     assert.equal(plus.env.ANTHROPIC_DEFAULT_SONNET_MODEL, CLAUDE_MODEL);
     assert.equal(plus.env.ANTHROPIC_DEFAULT_FABLE_MODEL, CLAUDE_MODEL);
-    assert.equal(plus.err, "  Models on your plan: dl / DeepSeek V4.1 Flash (Plus) as Sonnet, dl / Kimi K3.1 (Plus) as Opus — switch with /model\n");
-    const starter = await run(models({ data: [{ id: CLAUDE_MODEL, name: "DeepSeek V4.1 Flash 1017", context_window: 1_048_576, max_output_tokens: 65_536 }] }), "starter");
+    assert.equal(plus.err, "  Models on your plan: dl / DeepSeek V4.1 Flash 1214 (Plus) as Sonnet, dl / Kimi K3.1 (Plus) as Opus — switch with /model\n");
+    const starter = await run(models({ data: [{ id: CLAUDE_MODEL, name: "DeepSeek V4.1 Flash 1214", context_window: 1_048_576, max_output_tokens: 65_536 }] }), "starter");
     assert.equal(starter.env.ANTHROPIC_DEFAULT_OPUS_MODEL, CLAUDE_MODEL);
-    assert.equal(starter.env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Starter)");
-    assert.equal(starter.err, "  Model on your plan: dl / DeepSeek V4.1 Flash (Starter)\n");
+    assert.equal(starter.env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash 1214 (Starter)");
+    assert.equal(starter.err, "  Model on your plan: dl / DeepSeek V4.1 Flash 1214 (Starter)\n");
     const down = await run(models({ error: "nope" }, 503));
     assert.equal(down.env.ANTHROPIC_DEFAULT_OPUS_MODEL, CLAUDE_MODEL);
   });
@@ -583,7 +583,7 @@ describe("claudeEnv", () => {
         ? Response.json({ plan: "plus" })
         : url.endsWith("/v1/models")
           ? Response.json({ data: [
-              { id: CLAUDE_MODEL, name: "DeepSeek V4.1 Flash 1017", context_window: 1_048_576, max_output_tokens: 65_536 },
+              { id: CLAUDE_MODEL, name: "DeepSeek V4.1 Flash 1214", context_window: 1_048_576, max_output_tokens: 65_536 },
               { id: CLAUDE_OPUS_KIMI, name: "Kimi K3.1 Pro", context_window: 1_048_576, max_output_tokens: 131_072, vision: true },
               { id: HY4_MODEL, name: "Hy4 Flash", context_window: 1_048_576, max_output_tokens: 65_536 },
               { id: GLM_MODEL, name: "GLM 5.3 Flash", context_window: 1_048_576, max_output_tokens: 65_536 },
@@ -602,7 +602,7 @@ describe("claudeEnv", () => {
     assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, CLAUDE_MODEL);
     assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, CLAUDE_MODEL);
     assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL, CLAUDE_MODEL);
-    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Free)");
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash 1214 (Free)");
     const all = JSON.stringify(env);
     for (const id of [CLAUDE_OPUS_KIMI, HY4_MODEL, GLM_MODEL]) assert.ok(!all.includes(id), id);
   });
@@ -613,7 +613,7 @@ describe("claudeEnv", () => {
       url.endsWith("/v1/me")
         ? Response.json({ plan: "plus" })
         : url.endsWith("/v1/models")
-          ? Response.json({ data: [{ id: CLAUDE_MODEL, name: "DeepSeek V4.1 Flash 1017", context_window: 1_048_576, max_output_tokens: 65_536 }, { id: CLAUDE_OPUS_KIMI, name: "Kimi K3.1 Pro", context_window: 1_048_576, max_output_tokens: 131_072 }] })
+          ? Response.json({ data: [{ id: CLAUDE_MODEL, name: "DeepSeek V4.1 Flash 1214", context_window: 1_048_576, max_output_tokens: 65_536 }, { id: CLAUDE_OPUS_KIMI, name: "Kimi K3.1 Pro", context_window: 1_048_576, max_output_tokens: 131_072 }] })
           : Response.json({ ok: true });
     await claudeCommand([], capture().io, deps({
       env: { PATH: "/usr/bin", NO_COLOR: "1" },
@@ -624,7 +624,7 @@ describe("claudeEnv", () => {
     }));
     const env = child.started[0]!.options.env as Record<string, string>;
     assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / Kimi K3.1 (Plus)", "upgraded to Plus since sign-in");
-    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Plus)");
+    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, "dl / DeepSeek V4.1 Flash 1214 (Plus)");
   });
 
   it("lists only variables that were set", () => {

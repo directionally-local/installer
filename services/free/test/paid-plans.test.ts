@@ -116,12 +116,12 @@ describe("paid plans: the numbers", () => {
     assert.equal(approxTokens(62_000_000), "~62M");
     assert.equal(approxTokens(1_500_000), "~1.5M");
     assert.equal(approxTokens(450_000_000), "~450M");
-    assert.equal(fallbackNotice("Kimi K3.1", "DeepSeek V4.1 Flash"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(fallbackNotice("Kimi K3.1", "DeepSeek V4.1 Flash 1214"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     // NOW is a Wednesday at 12:00 UTC: Monday 00:00 is 4 days and 12 hours away.
     assert.equal(timeLeft(NOW, Date.UTC(2026, 10, 9)), "4d 12h");
     assert.equal(
-      limitMessage("DeepSeek V4.1 Flash", NOW, { plan: "plus", realTokens: 300_000_000 }),
-      "DeepSeek V4.1 Flash weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for ~300M/week: dl.new/upgrade",
+      limitMessage("DeepSeek V4.1 Flash 1214", NOW, { plan: "plus", realTokens: 300_000_000 }),
+      "DeepSeek V4.1 Flash 1214 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). Upgrade to Plus for ~300M/week: dl.new/upgrade",
     );
     // On a standard plan's one budget a model cap is a safety net, not a weekly limit of its own.
     assert.equal(
@@ -130,8 +130,8 @@ describe("paid plans: the numbers", () => {
     );
     // The way back in, as a refusal writes it (ENG-369).
     assert.equal(switchHint(KIMI), "switch your model to moonshotai/kimi-k3.1-pro");
-    const warning = warningFor({ model: MODEL, name: "DeepSeek V4.1 Flash", counted: 3_200_000, limit: 3_974_200, realLimit: 62_000_000 });
-    assert.equal(warning, "DeepSeek V4.1 Flash: 80% used (~49.9M of ~62M at 95.5% caching). ~12.1M left until Mon 00:00 UTC.");
+    const warning = warningFor({ model: MODEL, name: "DeepSeek V4.1 Flash 1214", counted: 3_200_000, limit: 3_974_200, realLimit: 62_000_000 });
+    assert.equal(warning, "DeepSeek V4.1 Flash 1214: 80% used (~49.9M of ~62M at 95.5% caching). ~12.1M left until Mon 00:00 UTC.");
     assert.equal(warningFor({ model: MODEL, name: "x", counted: 3_000_000, limit: 3_974_200, realLimit: 62_000_000 }), undefined);
   });
 
@@ -141,13 +141,13 @@ describe("paid plans: the numbers", () => {
     assert.equal(decide({ ...base, requested: KIMI, counted: {} }).kind, "serve");
     // Kimi at its own weekly allowance (1.5M real, 96,150 counted on Plus) falls back to DeepSeek.
     const fell = decide({ ...base, requested: KIMI, counted: { [KIMI]: 96_150 } });
-    assert.deepEqual(fell.kind === "serve" && [fell.model, fell.fellBack, fell.fallbackNotice], [MODEL, true, "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash."]);
+    assert.deepEqual(fell.kind === "serve" && [fell.model, fell.fellBack, fell.fallbackNotice], [MODEL, true, "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214."]);
     // Kimi's allowance is its own (ENG-310): a weekly limit, not a safety cap inside the budget.
     // The refusal also says what is still served and how to use it (ENG-369).
     const off = decide({ ...base, fallback: false, requested: KIMI, counted: { [KIMI]: 96_150 } });
     assert.equal(
       off.kind === "refuse" && off.message,
-      "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). DeepSeek V4.1 Flash still has ~300M left: switch your model to deepseek/deepseek-v4.1-flash-1017. Upgrade to Max for ~4M/week: dl.new/upgrade",
+      "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). DeepSeek V4.1 Flash 1214 still has ~300M left: switch your model to deepseek/deepseek-v4.1-flash-1214. Upgrade to Max for ~4M/week: dl.new/upgrade",
     );
     // One budget: DeepSeek at its whole allowance is over the week for the budget models (ENG-281).
     const both = decide({ ...base, requested: HY4, counted: { [MODEL]: 19_230_000 } });
@@ -164,13 +164,13 @@ describe("paid plans: the numbers", () => {
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
       starter.kind === "refuse" && starter.message,
-      "Kimi K3.1 isn't in your Starter plan, which includes DeepSeek V4.1 Flash and Hy4 Flash and GLM 5.3 Flash. Upgrade to Plus to use it: dl.new/upgrade",
+      "Kimi K3.1 isn't in your Starter plan, which includes DeepSeek V4.1 Flash 1214 and Hy4 Flash and GLM 5.3 Flash. Upgrade to Plus to use it: dl.new/upgrade",
     );
     // A launch model at its cap falls back to DeepSeek with the notice; with fallback off, it refuses.
     // At the cap the budget is exactly spent (ENG-334), so this is the per-model path with the budget off.
     const noBudget = { ...base, config: { ...cfg, planBudgetOn: false } };
     const hy4 = decide({ ...noBudget, requested: HY4, counted: { [HY4]: 28_845_000 } });
-    assert.deepEqual(hy4.kind === "serve" && [hy4.model, hy4.fellBack, hy4.fallbackNotice], [MODEL, true, "Hy4 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash."]);
+    assert.deepEqual(hy4.kind === "serve" && [hy4.model, hy4.fellBack, hy4.fallbackNotice], [MODEL, true, "Hy4 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214."]);
     const hy4Off = decide({ ...noBudget, fallback: false, requested: HY4, counted: { [HY4]: 28_845_000 } });
     assert.equal(hy4Off.kind === "refuse" && hy4Off.code, "plan_limit");
   });
@@ -255,7 +255,7 @@ describe("paid plans: the numbers", () => {
     const kimi = decide({ ...max, requested: KIMI, counted: { [KIMI]: 256_400 } });
     assert.equal(kimi.kind, "refuse");
     assert.match(kimi.kind === "refuse" ? kimi.message : "", /^Kimi K3\.1 weekly limit reached/);
-    assert.match(kimi.kind === "refuse" ? kimi.message : "", /DeepSeek V4\.1 Flash still has ~1B left: switch your model to deepseek\/deepseek-v4\.1-flash-1017/);
+    assert.match(kimi.kind === "refuse" ? kimi.message : "", /DeepSeek V4\.1 Flash 1214 still has ~1B left: switch your model to deepseek\/deepseek-v4\.1-flash-1214/);
     // The shared budget has the final say (review): GLM has spent 90% of Max's budget and Kimi is at
     // its cap, so DeepSeek has only what the budget leaves at its rate (~100M), not its whole cap.
     const budget = planBudget("max", cfg);
@@ -263,7 +263,7 @@ describe("paid plans: the numbers", () => {
     assert.equal(planBudgetUsed("max", { [GLM]: glmSpent }, cfg), Math.round(budget.countedUnits * 0.9));
     const tight = decide({ ...max, requested: KIMI, counted: { [KIMI]: 256_400, [GLM]: glmSpent } });
     assert.equal(tight.kind, "refuse");
-    assert.match(tight.kind === "refuse" ? tight.message : "", /DeepSeek V4\.1 Flash still has ~100M left: switch your model to deepseek\/deepseek-v4\.1-flash-1017/);
+    assert.match(tight.kind === "refuse" ? tight.message : "", /DeepSeek V4\.1 Flash 1214 still has ~100M left: switch your model to deepseek\/deepseek-v4\.1-flash-1214/);
     assert.doesNotMatch(tight.kind === "refuse" ? tight.message : "", /~1B/);
     // Both at their limit: nothing is claimed to be left.
     const both = decide({ ...max, requested: KIMI, counted: { [MODEL]: 64_100_000, [KIMI]: 256_400 } });
@@ -388,9 +388,9 @@ describe("paid plans: through the API", () => {
     assert.equal(second.status, 200);
     assert.equal(service.calls.openrelay.length, 1, "DeepSeek served");
     assert.equal(service.calls.luminal.length, 1);
-    assert.equal(second.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(second.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     assert.equal(second.headers.get("x-dl-fallback"), MODEL, "the model that answered, not the Kimi asked for");
-    assert.equal(await contentOf(second), "[dl.new] Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.\n\nhi");
+    assert.equal(await contentOf(second), "[dl.new] Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.\n\nhi");
     const view = await usageOf(service, token);
     assert.equal(view.models.find((model: Record<string, unknown>) => model.model === MODEL).failovers, 1);
     assert.equal(view.totals.failovers, 1);
@@ -410,7 +410,7 @@ describe("paid plans: through the API", () => {
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
-    assert.equal(error.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). DeepSeek V4.1 Flash still has ~300M left: switch your model to deepseek/deepseek-v4.1-flash-1017. Upgrade to Max for ~4M/week: dl.new/upgrade");
+    assert.equal(error.message, "Kimi K3.1 weekly limit reached, resumes Mon 00:00 UTC (in 4d 12h). DeepSeek V4.1 Flash 1214 still has ~300M left: switch your model to deepseek/deepseek-v4.1-flash-1214. Upgrade to Max for ~4M/week: dl.new/upgrade");
     assert.equal(error.fallback, false);
     assert.equal(service.calls.luminal.length, 0);
   });
@@ -425,7 +425,7 @@ describe("paid plans: through the API", () => {
     assert.equal(response.status, 200);
     const text = await response.text();
     const first = JSON.parse(text.split("\n\n")[0]!.slice("data: ".length));
-    assert.equal(first.choices[0].delta.content, "[dl.new] Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.\n\n");
+    assert.equal(first.choices[0].delta.content, "[dl.new] Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.\n\n");
     assert.match(text, /"content":"ok"/);
     // The same stream through the Anthropic translation: a text block that starts with the notice.
     const translated = await new Response(toAnthropicStream(new Response(text).body!, { model: "claude-sonnet-4", thinking: false, stopSequences: [] })).text();
@@ -553,12 +553,12 @@ describe("paid plans: through the API", () => {
       [
         [
           "lite",
-          ["DeepSeek V4.1 Flash ~25M/week (95.5% caching applied)"],
+          ["DeepSeek V4.1 Flash 1214 ~25M/week (95.5% caching applied)"],
         ],
         [
           "starter",
           [
-            "DeepSeek V4.1 Flash: up to 62M a week from the shared budget (95.5% caching applied)",
+            "DeepSeek V4.1 Flash 1214: up to 62M a week from the shared budget (95.5% caching applied)",
             "Hy4 Flash: up to 100M a week from the shared budget (95.5% caching applied)",
             "GLM 5.3 Flash: up to 20M a week from the shared budget (95.5% caching applied)",
           ],
@@ -566,7 +566,7 @@ describe("paid plans: through the API", () => {
         [
           "plus",
           [
-            "DeepSeek V4.1 Flash: up to 300M a week from the shared budget (95.5% caching applied)",
+            "DeepSeek V4.1 Flash 1214: up to 300M a week from the shared budget (95.5% caching applied)",
             "Kimi K3.1: 1.5M a week on top (95.5% caching applied)",
             "Hy4 Flash: up to 450M a week from the shared budget (95.5% caching applied)",
             "GLM 5.3 Flash: up to 90M a week from the shared budget (95.5% caching applied)",
@@ -575,7 +575,7 @@ describe("paid plans: through the API", () => {
         [
           "max",
           [
-            "DeepSeek V4.1 Flash: up to 1B a week from the shared budget (95.5% caching applied)",
+            "DeepSeek V4.1 Flash 1214: up to 1B a week from the shared budget (95.5% caching applied)",
             "Kimi K3.1: 4M a week on top (95.5% caching applied)",
             "Hy4 Flash: up to 1.5B a week from the shared budget (95.5% caching applied)",
             "GLM 5.3 Flash: up to 300M a week from the shared budget (95.5% caching applied)",
@@ -803,7 +803,7 @@ describe("the GPT-6 launch bonus: through the API", () => {
     assert.equal((await usageOf(service, token)).bonus.leftUsd, 0);
     const fell = await chat(service, token, SOL);
     assert.equal(fell.status, 200);
-    assert.equal(fell.headers.get("x-dl-notice"), "GPT-6 launch bonus used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(fell.headers.get("x-dl-notice"), "GPT-6 launch bonus used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     assert.equal(service.calls.luminal.length, 1);
   });
 
@@ -820,7 +820,7 @@ describe("the GPT-6 launch bonus: through the API", () => {
     assert.equal(refused.status, 402, JSON.stringify(error));
     assert.equal(error.code, "plan_limit");
     assert.equal(error.model, MODEL);
-    assert.match(error.message, /^DeepSeek V4\.1 Flash safety cap reached/);
+    assert.match(error.message, /^DeepSeek V4\.1 Flash 1214 safety cap reached/);
   });
 
   it("refuses Sol to tool keys and to non-paying accounts, and Astra to everyone", async () => {
@@ -875,7 +875,7 @@ describe("the dashboard's plan data (CONTRACT.md part B)", () => {
       { ...bar, cachingShare: bar!.cachingShare },
       {
         model: MODEL,
-        name: "DeepSeek V4.1 Flash",
+        name: "DeepSeek V4.1 Flash 1214",
         tokensPerWeek: 62_000_000,
         countedTokensPerWeek: 3_974_200,
         countedUsed: 3_200_000,
@@ -924,7 +924,7 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
         if (fell.kind !== "serve") continue;
         assert.equal(fell.model, MODEL);
         assert.equal(fell.fellBack, true);
-        assert.equal(fell.fallbackNotice, `${limit.name} used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.`);
+        assert.equal(fell.fallbackNotice, `${limit.name} used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.`);
         for (const other of limits) {
           if (other.model === limit.model || other.model === MODEL) continue;
           assert.ok(!fell.fallbackNotice!.includes(other.name), `${plan} ${limit.model}: the notice names ${other.name}: ${fell.fallbackNotice}`);
@@ -953,9 +953,9 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     spendMeter(service, GLM, countedLimit(100_000, 0.02));
     const response = await chat(service, token, GLM);
     assert.equal(response.status, 200, await response.clone().text());
-    assert.equal(response.headers.get("x-dl-notice"), "GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(response.headers.get("x-dl-notice"), "GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     assert.equal(response.headers.get("x-dl-fallback"), MODEL, "DeepSeek answered, so it is named as the one that serves");
-    assert.equal(await contentOf(response), "[dl.new] GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.\n\nhi");
+    assert.equal(await contentOf(response), "[dl.new] GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.\n\nhi");
   });
 
   it("one model's shown notice does not silence another's: Kimi then GLM in one session", async () => {
@@ -966,10 +966,10 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     spendMeter(service, KIMI, countedLimit(100_000, 0.02));
     spendMeter(service, GLM, countedLimit(100_000, 0.02));
     const headers = { "x-session-id": "mixed" };
-    assert.equal((await chat(service, token, KIMI, {}, headers)).headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal((await chat(service, token, KIMI, {}, headers)).headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     const glm = await chat(service, token, GLM, {}, headers);
     assert.equal(glm.status, 200, await glm.clone().text());
-    assert.equal(glm.headers.get("x-dl-notice"), "GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(glm.headers.get("x-dl-notice"), "GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     // And each is still shown only once.
     assert.equal((await chat(service, token, KIMI, {}, headers)).headers.get("x-dl-notice"), null);
     assert.equal((await chat(service, token, GLM, {}, headers)).headers.get("x-dl-notice"), null);
@@ -981,7 +981,7 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     spendMeter(service, KIMI, countedLimit(100_000, 0.02));
     const first = await chat(service, token, KIMI, {}, { "x-session-id": "session-1" });
     assert.equal(first.status, 200, await first.clone().text());
-    assert.equal(first.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(first.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     assert.equal(first.headers.get("x-dl-fallback"), MODEL);
     // The next tool call in the same session: the model is still DeepSeek, but the line is not repeated.
     const second = await chat(service, token, KIMI, {}, { "x-session-id": "session-1" });
@@ -990,7 +990,7 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     assert.equal(second.headers.get("x-dl-fallback"), MODEL, "the client still learns which model answered");
     // A new session says it again.
     const fresh = await chat(service, token, KIMI, {}, { "x-session-id": "session-2" });
-    assert.equal(fresh.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(fresh.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
   });
 
   it("without a session id, shows it once a day per model", async () => {
@@ -998,13 +998,13 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     await subscribe(service, "plus");
     spendMeter(service, KIMI, countedLimit(100_000, 0.02));
     const first = await chat(service, token, KIMI);
-    assert.equal(first.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(first.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     const second = await chat(service, token, KIMI);
     assert.equal(second.headers.get("x-dl-notice"), null);
     // Tomorrow it is said again (a new run, the fact still true).
     service.clock.now += DAY;
     const next = (await service.signIn({ id: 100, login: "alice" })).access_token;
-    assert.equal((await chat(service, next, KIMI)).headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal((await chat(service, next, KIMI)).headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
   });
 
   it("says it again once the week rolls over (the claim is week-scoped)", async () => {
@@ -1012,7 +1012,7 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     await subscribe(service, "plus");
     spendMeter(service, KIMI, countedLimit(100_000, 0.02));
     const first = await chat(service, token, KIMI, {}, { "x-session-id": "long-run" });
-    assert.equal(first.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(first.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     assert.equal((await chat(service, token, KIMI, {}, { "x-session-id": "long-run" })).headers.get("x-dl-notice"), null);
     // Monday 00:00 UTC: a new plan week, a new meter and a new claim, even for the same session.
     const nextWeek = weekEnd(NOW);
@@ -1021,6 +1021,6 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     const next = (await service.signIn({ id: 100, login: "alice" })).access_token;
     const again = await chat(service, next, KIMI, {}, { "x-session-id": "long-run" });
     assert.equal(again.status, 200, await again.clone().text());
-    assert.equal(again.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(again.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
   });
 });

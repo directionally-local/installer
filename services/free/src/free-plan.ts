@@ -496,9 +496,9 @@ export function freeCapacityFullMessage(config: Pick<PlanSettingsConfig, "planTo
   return `Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $${PLANS.starter.priceUsd}/mo: ${upgradeLine(config)}`;
 }
 
-/** Any other model on Free: "Kimi K3.1 isn't on the Free plan. Now using DeepSeek V4.1 Flash." */
+/** Any other model on Free: "Kimi K3.1 isn't on the Free plan. Now using DeepSeek V4.1 Flash 1214." */
 export function notOnFreeNotice(name: string): string {
-  return `${name} isn't on the Free plan. Now using DeepSeek V4.1 Flash.`;
+  return `${name} isn't on the Free plan. Now using DeepSeek V4.1 Flash 1214.`;
 }
 
 export const FREE_PLAN_NOT_ELIGIBLE_MESSAGE = "Free needs a GitHub account older than 90 days. Pick a plan at dl.new to start.";
@@ -522,7 +522,7 @@ export function freePlanOffer(config: FreePlanSettingsConfig & PlanSettingsConfi
     capacityFull,
     tokensPerWeek: config.freePlanWeeklyRealTokens,
     countedTokensPerWeek: freePlanCountedLimit(config),
-    model: "DeepSeek V4.1 Flash",
+    model: "DeepSeek V4.1 Flash 1214",
     line: freePlanLine(config),
     label: CACHING,
     signIn: "github",
@@ -570,7 +570,7 @@ export function freePlanView(input: {
   return {
     plan: "free",
     name: "Free",
-    model: "DeepSeek V4.1 Flash",
+    model: "DeepSeek V4.1 Flash 1214",
     state,
     tokensPerWeek: realLimit,
     /** The counted cap minting shows beside the week's own line. */

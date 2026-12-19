@@ -130,6 +130,6 @@ describe("Pi's share and refusals", () => {
 
   it("words the dl-only refusal for dl pi", () => {
     assert.equal(requestClient("pi", "dl_only"), "pi");
-    assert.equal(forHarness(gptLimitMessage("free"), "pi"), "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash still has free usage this week: pick it in /model, or get dl Pro: run dl and type /upgrade.");
+    assert.equal(forHarness(gptLimitMessage("free"), "pi"), "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash 1214 still has free usage this week: pick it in /model, or get dl Pro: run dl and type /upgrade.");
   });
 });

@@ -13,9 +13,9 @@ const ALL = [GLM, HY4, KIMI, ...FREE_TIER_MODELS];
 
 describe("the plan's models in each agent", () => {
   it("names them as dl.new does, DeepSeek first", () => {
-    assert.deepEqual(planOrder(PLUS).map(planModelName), ["DeepSeek V4.1 Flash", "Kimi K3.1"]);
+    assert.deepEqual(planOrder(PLUS).map(planModelName), ["DeepSeek V4.1 Flash 1214", "Kimi K3.1"]);
     assert.equal(planModelName({ id: "x/other", name: "Other" }), "Other");
-    assert.equal(planModelLabel({ id: DEEPSEEK_MODEL }, null), "dl / DeepSeek V4.1 Flash (Free)");
+    assert.equal(planModelLabel({ id: DEEPSEEK_MODEL }, null), "dl / DeepSeek V4.1 Flash 1214 (Free)");
     assert.equal(planModelLabel({ id: KIMI_MODEL }, "plus"), "dl / Kimi K3.1 (Plus)");
     assert.equal(planModelLabel({ id: "x/other", name: "Other" }, "max"), "dl / Other (Max)");
     assert.equal(planProviderName(null), "dl");
@@ -30,20 +30,20 @@ describe("the plan's models in each agent", () => {
     assert.equal(planProviderName("max"), "dl (Max)");
     assert.ok(hasKimi(PLUS));
     assert.ok(!hasKimi(FREE_TIER_MODELS));
-    assert.equal(planModelsLine(["DeepSeek V4.1 Flash"], "switch with /model"), "Model on your plan: DeepSeek V4.1 Flash", "nothing to switch to");
-    assert.equal(planModelsLine([]), "Model on your plan: DeepSeek V4.1 Flash");
+    assert.equal(planModelsLine(["DeepSeek V4.1 Flash 1214"], "switch with /model"), "Model on your plan: DeepSeek V4.1 Flash 1214", "nothing to switch to");
+    assert.equal(planModelsLine([]), "Model on your plan: DeepSeek V4.1 Flash 1214");
   });
 
   it("names the try plan \"Try\" when a plan is passed through", () => {
     assert.equal(planName("try"), "Try");
-    assert.equal(planModelLabel({ id: DEEPSEEK_MODEL }, "try"), "dl / DeepSeek V4.1 Flash (Try)");
+    assert.equal(planModelLabel({ id: DEEPSEEK_MODEL }, "try"), "dl / DeepSeek V4.1 Flash 1214 (Try)");
     assert.equal(planProviderName("try"), "dl (Try)");
   });
 
   it("names Hy4 and GLM, orders all four, and maps Claude's rows by role", () => {
     assert.equal(planModelName({ id: HY4_MODEL }), "Hy4 Flash");
     assert.equal(planModelName({ id: GLM_MODEL }), "GLM 5.3 Flash");
-    assert.deepEqual(planOrder(ALL).map(planModelName), ["DeepSeek V4.1 Flash", "Kimi K3.1", "Hy4 Flash", "GLM 5.3 Flash"]);
+    assert.deepEqual(planOrder(ALL).map(planModelName), ["DeepSeek V4.1 Flash 1214", "Kimi K3.1", "Hy4 Flash", "GLM 5.3 Flash"]);
     assert.ok(hasModel(ALL, HY4_MODEL));
     assert.ok(hasHy4(ALL));
     assert.ok(hasGlm(ALL));
@@ -55,11 +55,11 @@ describe("the plan's models in each agent", () => {
   });
 
   it("OpenCode and Pi list both under the dl provider on Plus and Max, with each agent's own switch", () => {
-    assert.equal(opencodeModelsLine(PLUS, "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash (Plus), dl / Kimi K3.1 (Plus) — switch with /models (under dl)");
-    assert.equal(opencodeModelsLine(FREE_TIER_MODELS), "Model on your plan: dl / DeepSeek V4.1 Flash (Free)");
+    assert.equal(opencodeModelsLine(PLUS, "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash 1214 (Plus), dl / Kimi K3.1 (Plus) — switch with /models (under dl)");
+    assert.equal(opencodeModelsLine(FREE_TIER_MODELS), "Model on your plan: dl / DeepSeek V4.1 Flash 1214 (Free)");
     assert.deepEqual(Object.keys((opencodeConfig({ origin: "https://x", models: PLUS, plan: "plus" }).provider as any).dl.models), [KIMI_MODEL, DEEPSEEK_MODEL]);
     assert.equal((opencodeConfig({ origin: "https://x", models: PLUS, plan: "plus" }) as any).model, `dl/${DEEPSEEK_MODEL}`, "DeepSeek stays the default");
-    assert.equal(piModelsLine(PLUS, "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash (Plus), dl / Kimi K3.1 (Plus) — switch with /model");
+    assert.equal(piModelsLine(PLUS, "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash 1214 (Plus), dl / Kimi K3.1 (Plus) — switch with /model");
     assert.deepEqual((piProvider({ origin: "https://x", models: PLUS, plan: "plus" }).models as Array<{ id: string }>).map((model) => model.id), [KIMI_MODEL, DEEPSEEK_MODEL]);
   });
 });

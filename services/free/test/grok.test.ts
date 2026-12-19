@@ -113,7 +113,7 @@ describe("Grok Build's share and refusals", () => {
     assert.equal(requestClient("grok", "dl_only"), "grok");
     assert.equal(harnessKeyExpiredMessage("grok"), "This dl grok session's key has expired. Quit Grok Build and run dl grok again.");
     assert.equal(harnessNotAllowedMessage("grok"), "Free tokens in Grok Build are switched off for now. Free tokens still work in dl (Autopilot), and Grok Build works with your own xAI account.");
-    assert.equal(forHarness(gptLimitMessage("free"), "grok"), "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash still has free usage this week: pick it in /model, or get dl Pro: run dl and type /upgrade.");
+    assert.equal(forHarness(gptLimitMessage("free"), "grok"), "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash 1214 still has free usage this week: pick it in /model, or get dl Pro: run dl and type /upgrade.");
   });
 
   it("names Grok Build's requests by dl's x-dl-harness header, and by its User-Agent without one", () => {

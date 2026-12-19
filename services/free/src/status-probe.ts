@@ -91,7 +91,7 @@ export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_S
   };
   const deepseek = modelById(DEEPSEEK_MODEL);
   if (deepseek) {
-    add("deepseek", "DeepSeek V4.1 Flash", deepseek, false);
+    add("deepseek", "DeepSeek V4.1 Flash 1214", deepseek, false);
     // ENG-751/ENG-766: Ultra Fast is its own model id on the gated Fireworks ultra-fast route;
     // servingProviders checks the live way (its key, status, credit and budget).
     add("fast-deepseek", "Ultra Fast", modelById(ULTRAFAST_MODEL), true);

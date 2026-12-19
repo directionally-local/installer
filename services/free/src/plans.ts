@@ -765,9 +765,9 @@ export function plansAfter(plan: Plan): readonly Plan[] {
   return upgradesAfter(plan);
 }
 
-/** The name users see: "Kimi K3.1" and "DeepSeek V4.1 Flash", without the catalogue's suffixes. */
+/** The name users see: "Kimi K3.1" and "DeepSeek V4.1 Flash 1214", without the catalogue's suffixes. */
 export function displayName(model: Pick<FreeModel, "id" | "name">): string {
-  if (model.id === DEEPSEEK_MODEL) return "DeepSeek V4.1 Flash";
+  if (model.id === DEEPSEEK_MODEL) return "DeepSeek V4.1 Flash 1214";
   if (model.id === ULTRAFAST_MODEL) return "DeepSeek V4.1 Flash Ultra Fast";
   if (model.id === PLAN_MODEL_KEYS.kimi) return "Kimi K3.1";
   return model.name;

@@ -35,7 +35,7 @@ const freeMe = {
   week: { tokensPerWeek: 10_000_000, usedAtMix: 3_200_000, leftAtMix: 6_800_000, resetsAt: RESET },
 };
 /** /v1/usage for a Free plan: no plan bars (its rows carry no limit and no used figure). */
-const freeUsage = { plan: "none", models: [{ model: "deepseek/deepseek-v4.1-flash-1017", name: "deepseek/deepseek-v4.1-flash-1017", realLimit: null, usedAtPlanMix: null }], resetsAt: RESET };
+const freeUsage = { plan: "none", models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "deepseek/deepseek-v4.1-flash-1214", realLimit: null, usedAtPlanMix: null }], resetsAt: RESET };
 
 describe("dl usage", () => {
   it("shows a Free account's week from /v1/me, used, limit and left as the service states them", async () => {
@@ -307,7 +307,7 @@ describe("dl usage", () => {
       ...freeMe,
       topupTokensLeft: 64_100_000,
       topupUsdLeft: 3.5,
-      bonuses: [{ kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000_000, expiresAt: "2027-03-14T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1017" }],
+      bonuses: [{ kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000_000, expiresAt: "2027-03-14T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1214" }],
     };
     const fake = fakeFetch({ "GET /v1/me": { status: 200, body: me }, "GET /v1/usage": { status: 200, body: freeUsage } });
     const result = await run([], { fetch: fake.fetch });
@@ -323,8 +323,8 @@ describe("dl usage", () => {
     const me = {
       ...freeMe,
       bonuses: [
-        { kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000_000, expiresAt: "2027-03-14T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1017" },
-        { kind: "pack", label: "Top-up pack", realTokensLeft: 1_500_000_000, expiresAt: "2027-04-02T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1017" },
+        { kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000_000, expiresAt: "2027-03-14T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1214" },
+        { kind: "pack", label: "Top-up pack", realTokensLeft: 1_500_000_000, expiresAt: "2027-04-02T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1214" },
         { kind: "bonus", label: "Bonus from dl.new", realTokensLeft: 500_000_000, expiresAt: "2027-05-01T00:00:00.000Z", model: null },
       ],
     };
@@ -351,7 +351,7 @@ describe("dl usage", () => {
 
   it("includes bonuses in --json and drops invalid rows", async () => {
     const bonuses = [
-      { kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000_000, expiresAt: "2027-03-14T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1017" },
+      { kind: "grant", label: "Grant from dl.new", realTokensLeft: 1_000_000_000, expiresAt: "2027-03-14T00:00:00.000Z", model: "deepseek/deepseek-v4.1-flash-1214" },
       { kind: "grant", label: "", realTokensLeft: 1, expiresAt: "2027-03-14T00:00:00.000Z" },
       { kind: "grant", label: "Bad", realTokensLeft: -1, expiresAt: "2027-03-14T00:00:00.000Z" },
       { kind: "grant", label: "Bad date", realTokensLeft: 1, expiresAt: "not-a-date" },

@@ -148,7 +148,7 @@ describe("ENG-454 slice 2: the Lite top-up pack", () => {
     assert.deepEqual(packs.map((pack: { id: string; tokens: number; expiresAt: number }) => [pack.id, pack.tokens, pack.expiresAt]), [["pack:cs_lite_grant", COUNTED, service.clock.now + 90 * DAY]]);
     // Scoped to DeepSeek: a pack never pays for Kimi, Hy4 or GLM.
     const grant = (await service.account(100).tokenGrants(service.clock.now)).find((row: { id: string; model: string | null }) => row.id === "pack:cs_lite_grant");
-    assert.equal(grant?.model, "deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(grant?.model, "deepseek/deepseek-v4.1-flash-1214");
     // A replay grants nothing more.
     await signed(service, session("cs_lite_grant", LITE), "evt_lite_grant_replay");
     assert.equal((await service.account(100).packsActive(service.clock.now)).length, 1);
@@ -161,10 +161,10 @@ describe("ENG-454 slice 2: the pack on the cap-hit line", () => {
     const service = await world({ PLAN_TOKENS_LITE_DEEPSEEK: "1000" });
     await subscribe(service, "lite");
     const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
-    const first = await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model: "deepseek/deepseek-v4.1-flash-1017", messages: [{ role: "user", content: "hello" }] } });
+    const first = await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model: "deepseek/deepseek-v4.1-flash-1214", messages: [{ role: "user", content: "hello" }] } });
     assert.equal(first.status, 200, await first.clone().text());
     await service.settle();
-    const refused = await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model: "deepseek/deepseek-v4.1-flash-1017", messages: [{ role: "user", content: "hello" }] } });
+    const refused = await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model: "deepseek/deepseek-v4.1-flash-1214", messages: [{ role: "user", content: "hello" }] } });
     const body = (await refused.json()) as Record<string, any>;
     assert.equal(refused.status, 402, JSON.stringify(body));
     // The offer names the Lite pack and its price; the site links straight to it.
@@ -178,7 +178,7 @@ describe("ENG-454 slice 2: the pack on the cap-hit line", () => {
     assert.equal(made.status, 200, await made.clone().text());
     const granted = await signed(service, session("cs_lite_caphit", LITE), "evt_lite_caphit");
     assert.equal(((await granted.json()) as { outcome: string }).outcome, "topup_pack_granted");
-    const served = await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model: "deepseek/deepseek-v4.1-flash-1017", messages: [{ role: "user", content: "hello" }] } });
+    const served = await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model: "deepseek/deepseek-v4.1-flash-1214", messages: [{ role: "user", content: "hello" }] } });
     assert.equal(served.status, 200, await served.clone().text());
     await service.settle();
     const drawn = await service.account(100).packsActive(service.clock.now);

@@ -202,20 +202,20 @@ export type RegistrySettingsConfig = {
   "providerPlans.openrelay": ProviderPlans;
   "providerModels.openrelay": readonly string[];
   /** The most of Open Relay's weekly budget one model may use (everyone but admins), USD; undefined: no share of its own. */
-  "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": number | undefined;
+  "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214": number | undefined;
   "modelWeeklyCredit.openrelay.kimi-k3.1-pro": number | undefined;
   /**
    * The share of people, 0 to 100, served DeepSeek by Open Relay first (firstChoiceFor); the rest
    * get Luminal first. Only while `providerModels.openrelay` lists DeepSeek and Open Relay can serve.
    */
-  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": number;
+  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214": number;
   /**
    * ENG-709: the share of people, 0 to 100, whose DeepSeek requests with an estimated real
    * prompt under `LUMINAL_SHORT_PROMPT_TOKENS` are served by Luminal first (sticky split on
    * `splitBucket(personId, "luminal", model.id)`). 0 (the default): nobody. Long prompts keep
    * the normal routing (Open Relay first when its share is set).
    */
-  "luminalShortPromptPercent.deepseek-v4.1-flash-1017": number;
+  "luminalShortPromptPercent.deepseek-v4.1-flash-1214": number;
   "providerStatus.deepinfra": ProviderStatus;
   "providerCredit.deepinfra": number;
   "providerWeeklyCredit.deepinfra": number | undefined;
@@ -224,10 +224,10 @@ export type RegistrySettingsConfig = {
   "providerPlans.deepinfra": ProviderPlans;
   "providerModels.deepinfra": readonly string[];
   /** The most of DeepInfra's weekly budget one model may use (everyone but admins), USD; undefined: no share of its own. */
-  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": number | undefined;
+  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1214": number | undefined;
   "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": number | undefined;
   /** The share of people, 0 to 100, served each model by DeepInfra before its own provider (after Open Relay). */
-  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": number;
+  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214": number;
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": number;
   "providerStatus.fireworks": ProviderStatus;
   "providerCredit.fireworks": number;
@@ -255,9 +255,13 @@ export type RegistrySettingsConfig = {
   "providerOptIn.autoloops": boolean;
   "providerPlans.autoloops": ProviderPlans;
   "providerModels.autoloops": readonly string[];
-  /** The most of Autoloops' weekly budget one model may use (everyone but admins), USD; undefined: no share of its own. */
+  /**
+   * ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating.
+   * The most of Autoloops' weekly budget one model may use (everyone but admins), USD; undefined: no share of its own.
+   */
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": number | undefined;
   /**
+   * ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating.
    * The share of people, 0 to 100, served DeepSeek by Autoloops first (after Fireworks, Open
    * Relay and DeepInfra, before Luminal). Sticky like the others. 0 (the default): nobody goes to
    * Autoloops first.
@@ -268,9 +272,10 @@ export type RegistrySettingsConfig = {
    * `firstChoicePercent` above FIRST_CHOICE_CANARY_PERCENT route as written; null (the default)
    * keeps the cap until the upstream has served a real request successfully in the last 24h.
    */
-  "percent.force.openrelay.deepseek-v4.1-flash-1017": boolean | null;
-  "percent.force.deepinfra.deepseek-v4.1-flash-1017": boolean | null;
+  "percent.force.openrelay.deepseek-v4.1-flash-1214": boolean | null;
+  "percent.force.deepinfra.deepseek-v4.1-flash-1214": boolean | null;
   "percent.force.deepinfra.kimi-k3.1-pro": boolean | null;
+  /** ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating. */
   "percent.force.autoloops.deepseek-v4.1-flash-1017": boolean | null;
 };
 
@@ -301,11 +306,11 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerModels.openrelay": providerModels("openrelay")
     .filter((model) => model.enabledByDefault !== false && !isFirstChoice(model, "openrelay"))
     .map((model) => model.id),
-  "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": undefined,
+  "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214": undefined,
   "modelWeeklyCredit.openrelay.kimi-k3.1-pro": undefined,
   // Nobody is sent to Open Relay first until a share is set.
-  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 0,
-  "luminalShortPromptPercent.deepseek-v4.1-flash-1017": 0,
+  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214": 0,
+  "luminalShortPromptPercent.deepseek-v4.1-flash-1214": 0,
   "providerStatus.deepinfra": "paused",
   "providerCredit.deepinfra": 1000,
   "providerWeeklyCredit.deepinfra": 25,
@@ -316,10 +321,10 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerModels.deepinfra": providerModels("deepinfra")
     .filter((model) => model.enabledByDefault !== false)
     .map((model) => model.id),
-  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": undefined,
+  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1214": undefined,
   "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": undefined,
   // Nobody is sent to DeepInfra first until a share is set.
-  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 0,
+  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214": 0,
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": 0,
   // Fireworks Ultra-fast (ENG-266): a per-person pilot. On by default, but an empty allowlist
   // serves nobody, so a deploy changes nothing until the owner names the people. No weekly budget
@@ -345,12 +350,13 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerModels.autoloops": providerModels("autoloops")
     .filter((model) => model.enabledByDefault !== false && !isFirstChoice(model, "autoloops"))
     .map((model) => model.id),
+  // ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating.
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": undefined,
   // Nobody is sent to Autoloops first until a share is set.
   "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": 0,
   // ENG-385: no first-choice share above the canary cap is forced until the owner says so.
-  "percent.force.openrelay.deepseek-v4.1-flash-1017": null,
-  "percent.force.deepinfra.deepseek-v4.1-flash-1017": null,
+  "percent.force.openrelay.deepseek-v4.1-flash-1214": null,
+  "percent.force.deepinfra.deepseek-v4.1-flash-1214": null,
   "percent.force.deepinfra.kimi-k3.1-pro": null,
   "percent.force.autoloops.deepseek-v4.1-flash-1017": null,
 };
@@ -952,7 +958,7 @@ export function cacheKeyOf(body: Record<string, unknown>, sessionKey?: string | 
  * Whether WE add a `prompt_cache_key` for a model served by Open Relay: only DeepSeek. This says
  * nothing about a client's own field: `prompt_cache_key` is not in OPENRELAY_FIELDS, so one the
  * client sends is dropped downstream, and Kimi, GLM and Hy4 are sent none. Keyed on the model's
- * `line`, never on a string id: the client-facing id (`deepseek/deepseek-v4.1-flash-1017`) and the
+ * `line`, never on a string id: the client-facing id (`deepseek/deepseek-v4.1-flash-1214`) and the
  * Open Relay wire id (`openrelay/deepseek-v4.1-flash`) differ, so an id-prefix test silently stops
  * matching if an id is ever renamed.
  */

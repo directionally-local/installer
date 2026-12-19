@@ -78,7 +78,7 @@ asks for, the free tier answers with DeepSeek V4.1 Flash.
 
 - **Other apps:** Zed, Cline in VS Code and other OpenAI-compatible apps on this computer use base
   URL `http://127.0.0.1:4789/v1`, the local token as API key, and model
-  `deepseek/deepseek-v4.1-flash-1017`. Anthropic-format apps use `http://127.0.0.1:4789`.
+  `deepseek/deepseek-v4.1-flash-1214`. Anthropic-format apps use `http://127.0.0.1:4789`.
   **Cursor doesn't work through the proxy:** it sends requests for a custom OpenAI base URL from
   its own servers, which can't reach your computer. Use [`dl api-key`](#use-dls-free-tokens-in-other-tools-dl-api-key)
   for Cursor (or any app): an API key that needs nothing running on your computer.
@@ -115,14 +115,14 @@ dl api-key cursor   # makes an API key named "cursor" and prints it once, with t
 
 | your tool speaks | base URL | API key | model |
 |---|---|---|---|
-| OpenAI's API | `https://api.dl.new/v1` | the `dlk_…` key | `deepseek/deepseek-v4.1-flash-1017` |
+| OpenAI's API | `https://api.dl.new/v1` | the `dlk_…` key | `deepseek/deepseek-v4.1-flash-1214` |
 | Anthropic's API | `https://api.dl.new/anthropic` | the `dlk_…` key | any: DeepSeek answers |
 
 Try it in one line:
 
 ```sh
 curl https://api.dl.new/v1/chat/completions -H "Authorization: Bearer $DL_API_KEY" \
-  -H "content-type: application/json" -d '{"model":"deepseek/deepseek-v4.1-flash-1017","messages":[{"role":"user","content":"hi"}]}'
+  -H "content-type: application/json" -d '{"model":"deepseek/deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}]}'
 ```
 
 - **Models:** DeepSeek V4.1 Flash, and the free tier's other models except GPT-6
@@ -161,7 +161,7 @@ Every argument after `opencode` goes to it unchanged (`dl opencode run "fix the 
   free allowance (see `dl claude` above).
 - **Your settings stay yours:** no OpenCode file is read or changed. For this run only, OpenCode
   gets `OPENCODE_CONFIG_CONTENT` (inline config that adds the "dl" provider and makes
-  `dl/deepseek/deepseek-v4.1-flash-1017` the model, merged above your global and project config) and the key in
+  `dl/deepseek/deepseek-v4.1-flash-1214` the model, merged above your global and project config) and the key in
   `DL_FREE_TIER_KEY`, which that config reads; a `OPENCODE_CONFIG_CONTENT` of your own is left out
   for that run, and dl says so.
 - **Limit switch (OpenCode 2):** for this run only, dl passes OpenCode 2 a small plugin from a
@@ -217,7 +217,7 @@ plan. Every argument after `codex` goes to it unchanged (`dl codex exec "fix the
   `DL_API_KEY`:
 
   ```toml
-  model = "deepseek/deepseek-v4.1-flash-1017"
+  model = "deepseek/deepseek-v4.1-flash-1214"
   model_provider = "dl"
   web_search = "disabled"
 
@@ -254,7 +254,7 @@ unchanged (`dl grok -p "fix the test"`), and its exit code is dl's.
 
   ```toml
   [model.dl-deepseek]
-  model = "deepseek/deepseek-v4.1-flash-1017"
+  model = "deepseek/deepseek-v4.1-flash-1214"
   base_url = "https://api.dl.new/v1"
   name = "dl / DeepSeek V4.1 Flash"
   env_key = "DL_GROK_API_KEY"

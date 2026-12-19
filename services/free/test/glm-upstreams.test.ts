@@ -230,7 +230,7 @@ describe("GLM 5.3 Flash upstreams: caps", () => {
       { code: error.code, reason: error.reason, provider: error.provider, alternative: error.alternative, resetsAt: error.resetsAt },
       { code: "provider_limit", reason: "person_cap", provider: "deepinfra", alternative: MODEL, resetsAt: "2026-11-09T00:00:00.000Z" },
     );
-    assert.match(error.message, /^You've used this week's free GLM 5\.3 Flash \(about [\d.]+K? tokens a week\)\. It resets on Monday 9 Nov, 00:00 UTC\. Use deepseek\/deepseek-v4\.1-flash-1017 instead: \/model\.$/);
+    assert.match(error.message, /^You've used this week's free GLM 5\.3 Flash \(about [\d.]+K? tokens a week\)\. It resets on Monday 9 Nov, 00:00 UTC\. Use deepseek\/deepseek-v4\.1-flash-1214 instead: \/model\.$/);
     assert.ok(!(await (await service.request("GET", "/v1/models", { token, ip: ip() })).json() as { data: Array<{ id: string }> }).data.some((model) => model.id === GLM_FLASH));
   });
 
@@ -241,7 +241,7 @@ describe("GLM 5.3 Flash upstreams: caps", () => {
     const served = await chat(service, key, GLM_FLASH);
     assert.equal(served.status, 200);
     assert.equal(served.headers.get("x-dl-fallback"), MODEL);
-    assert.match(served.headers.get("x-dl-notice") ?? "", /^You've used this week's free GLM 5\.3 Flash \(about .+ tokens a week\); DeepSeek V4\.1 Flash serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
+    assert.match(served.headers.get("x-dl-notice") ?? "", /^You've used this week's free GLM 5\.3 Flash \(about .+ tokens a week\); DeepSeek V4\.1 Flash 1214 serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
     const attempts = rows(service);
     assert.deepEqual(attempts.map((row) => [row.model, row.upstream]), [[GLM_FLASH, "deepinfra"], [MODEL, "luminal"]]);
   });

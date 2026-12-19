@@ -20,7 +20,7 @@ describe("ENG-751: Ultra Fast entry names and order", () => {
   it("names the entry as dl.new does and orders it right after DeepSeek", () => {
     assert.equal(planModelName({ id: ULTRAFAST_MODEL }), "DeepSeek V4.1 Flash Ultra Fast");
     assert.equal(planModelLabel({ id: ULTRAFAST_MODEL }, "fast60"), "dl / DeepSeek V4.1 Flash Ultra Fast (Fast $60)");
-    assert.deepEqual(planOrder([...FREE_TIER_MODELS, ULTRA, KIMI]).map(planModelName), ["DeepSeek V4.1 Flash", "DeepSeek V4.1 Flash Ultra Fast", "Kimi K3.1"]);
+    assert.deepEqual(planOrder([...FREE_TIER_MODELS, ULTRA, KIMI]).map(planModelName), ["DeepSeek V4.1 Flash 1214", "DeepSeek V4.1 Flash Ultra Fast", "Kimi K3.1"]);
   });
 
   it("claudePlanRoles: Fast-only maps every row to Ultra Fast; a mixed account keeps the standard rows", () => {
@@ -59,7 +59,7 @@ describe("ENG-751: dl claude", () => {
     assert.equal(env.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME, "dl / DeepSeek V4.1 Flash Ultra Fast (Plus)");
     assert.match(env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION!, /Ultra Fast: DeepSeek V4\.1 Flash on the ultra-fast route, from your Fast weekly allowance/);
     const line = claudeModelsLine(models, "plus");
-    assert.match(line, /DeepSeek V4\.1 Flash \(Plus\) as Sonnet/);
+    assert.match(line, /DeepSeek V4\.1 Flash 1214 \(Plus\) as Sonnet/);
     assert.match(line, /Kimi K3\.1 \(Plus\) as Opus/);
     assert.match(line, /DeepSeek V4\.1 Flash Ultra Fast \(Plus\) as its own \/model row/);
   });
@@ -89,6 +89,6 @@ describe("ENG-751: dl opencode", () => {
     const provider = (mixed.provider as Record<string, any>).dl;
     assert.deepEqual(Object.keys(provider.models), [DEEPSEEK_MODEL, ULTRAFAST_MODEL]);
     const line = opencodeModelsLine([ULTRA, ...FREE_TIER_MODELS], "plus");
-    assert.match(line, /DeepSeek V4\.1 Flash \(Plus\), dl \/ DeepSeek V4\.1 Flash Ultra Fast \(Plus\)/);
+    assert.match(line, /DeepSeek V4\.1 Flash 1214 \(Plus\), dl \/ DeepSeek V4\.1 Flash Ultra Fast \(Plus\)/);
   });
 });

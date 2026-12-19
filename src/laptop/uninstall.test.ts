@@ -317,7 +317,7 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
-      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
       pidAlive: () => false,
@@ -327,7 +327,7 @@ describe("dl uninstall on a laptop", () => {
     }), 0);
 
     // dl grok: a run that left dl's tables behind (no cleanup).
-    const grok = await setGrokModels(grokPath, { origin: "https://free.test", models: [{ id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash", contextWindow: 1000, maxOutputTokens: 100, vision: false }] }, { runId: "42" });
+    const grok = await setGrokModels(grokPath, { origin: "https://free.test", models: [{ id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextWindow: 1000, maxOutputTokens: 100, vision: false }] }, { runId: "42" });
     assert.ok(!("error" in grok));
 
     // The Claude Code hook.
@@ -402,7 +402,7 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
-      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
       pidAlive: () => false,
@@ -456,7 +456,7 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env: { ...env, T3CODE_HOME: base },
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
-      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
       pidAlive: () => false,
@@ -501,7 +501,7 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
-      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
       pidAlive: () => false,
@@ -562,7 +562,7 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
-      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
       pidAlive: () => false,
@@ -612,7 +612,7 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
-      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1017" }],
+      models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
       pidAlive: () => false,
@@ -763,7 +763,7 @@ describe("dl uninstall on a laptop", () => {
     const grokPath = join(home, ".grok", "config.toml");
     const person = `[models]\ndefault = "grok-4.5"\n\n[model.grok-4.5]\nmodel = "grok-4.5"\n`;
     write(grokPath, person);
-    const run = await setGrokModels(grokPath, { origin: "https://free.test", models: [{ id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash", contextWindow: 1000, maxOutputTokens: 100, vision: false }] }, { runId: "42" });
+    const run = await setGrokModels(grokPath, { origin: "https://free.test", models: [{ id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextWindow: 1000, maxOutputTokens: 100, vision: false }] }, { runId: "42" });
     assert.ok(!("error" in run));
     // The config vanished, leaving dl's backup of the person's original.
     rmSync(grokPath, { force: true });

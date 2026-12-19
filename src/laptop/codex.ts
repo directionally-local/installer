@@ -16,7 +16,7 @@ import { deepseekOnly } from "./try-key.js";
  *
  * Codex speaks only the OpenAI Responses API (`wire_api = "responses"`), which the service serves
  * at /v1/responses (services/free/src/responses.ts), translated onto the same chat completions
- * path every agent uses: the plan's models (DeepSeek V4.1 Flash by default, the others in /model),
+ * path every agent uses: the plan's models (DeepSeek V4.1 Flash 1214 by default, the others in /model),
  * on the same allowance.
  *
  * How it's configured, for this run only, without touching ~/.codex/config.toml: `-c` overrides
@@ -95,7 +95,7 @@ export function choices(args: readonly string[]): { provider: boolean; model: bo
   return { provider, model };
 }
 
-/** The default model: DeepSeek V4.1 Flash when the plan has it, else the plan's first. */
+/** The default model: DeepSeek V4.1 Flash 1214 when the plan has it, else the plan's first. */
 function mainModel(models: readonly FreeTierModel[]): FreeTierModel {
   return models.find((model) => model.id === DEFAULT_MODEL) ?? models[0]!;
 }
@@ -280,7 +280,7 @@ export function codexLaunch(deps: CodexDeps = {}): HarnessLaunch {
       // A try key serves DeepSeek alone (402 try_model_limited for any other model).
       const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
       const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
-      // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash (Free)"): no paid-plan copy.
+      // A try key reads Free-like ("dl", "dl / DeepSeek V4.1 Flash 1214 (Free)"): no paid-plan copy.
       const effectivePlan = tryKey ? null : plan;
       const picked = choices(args);
       let catalog: { path: string; cleanup: () => Promise<void> } | undefined;

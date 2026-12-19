@@ -51,7 +51,7 @@ function meNow(over: { deepseekTokens?: number | null; deepseekRemaining?: numbe
     },
     pools: {
       luna: { tokensPerWeek: 50_000_000, usedThisWeek: 0, remaining: 0, family: "gpt6", resetsAt: RESETS, models: ["gpt-6-luna"] },
-      deepseek: { tokensPerWeek: deepseekTokens, usedThisWeek: 1_200_000, remaining: deepseekTokens === null ? null : (over.deepseekRemaining ?? deepseekTokens - 1_200_000), family: "deepseek", resetsAt: RESETS, models: ["deepseek/deepseek-v4.1-flash-1017"] },
+      deepseek: { tokensPerWeek: deepseekTokens, usedThisWeek: 1_200_000, remaining: deepseekTokens === null ? null : (over.deepseekRemaining ?? deepseekTokens - 1_200_000), family: "deepseek", resetsAt: RESETS, models: ["deepseek/deepseek-v4.1-flash-1214"] },
     },
     queue: over.queue ?? null,
   });

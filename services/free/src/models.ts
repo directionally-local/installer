@@ -140,7 +140,7 @@ export const FREE_MODELS: readonly FreeModel[] = [
     maxOutputTokens: 128_000,
     vision: true,
     reasoning: true,
-    fallback: "deepseek/deepseek-v4.1-flash-1017",
+    fallback: "deepseek/deepseek-v4.1-flash-1214",
     line: "gpt6",
   },
   {
@@ -155,7 +155,7 @@ export const FREE_MODELS: readonly FreeModel[] = [
     maxOutputTokens: 128_000,
     vision: true,
     reasoning: true,
-    fallback: "deepseek/deepseek-v4.1-flash-1017",
+    fallback: "deepseek/deepseek-v4.1-flash-1214",
     line: "gpt6",
   },
   {
@@ -170,12 +170,12 @@ export const FREE_MODELS: readonly FreeModel[] = [
     maxOutputTokens: 128_000,
     vision: true,
     reasoning: true,
-    fallback: "deepseek/deepseek-v4.1-flash-1017",
+    fallback: "deepseek/deepseek-v4.1-flash-1214",
     line: "gpt6",
   },
   {
-    id: "deepseek/deepseek-v4.1-flash-1017",
-    name: "DeepSeek V4.1 Flash",
+    id: "deepseek/deepseek-v4.1-flash-1214",
+    name: "DeepSeek V4.1 Flash 1214",
     provider: "luminal",
     upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     pool: "deepseek",
@@ -202,20 +202,18 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // / $4.80 per Mtok), the same as 1017 Ultra-fast, not models.dev's 0.375 / 0.0075 / 1.50.
       { provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 1.2, cached: 0.024, output: 4.8 } },
       // Open Relay, before Luminal while `providerModels.openrelay` lists it, for the people in
-      // `firstChoicePercent.openrelay.deepseek-v4.1-flash-1017` (providers.ts firstChoiceFor). Its prices
+      // `firstChoicePercent.openrelay.deepseek-v4.1-flash-1214` (providers.ts firstChoiceFor). Its prices
       // re-checked 2026-12-18 against https://openrelay.inc/models/deepseek-v4.1-flash (Sync tier) and
       // matched against `cost_nano_usd` on live requests ($0.18 / $0.004 / $0.80 per 1M; the 26 Nov
       // values 0.035 / 0.01 / 0.33 were stale); it reports its cost, these count only when it doesn't.
-      // Its context is 384K: a longer prompt goes on to Luminal (a 400 context_length_exceeded).
-      // ENG-686: stays on 1017 until Open Relay serves 1214.
+      // ENG-785: Open Relay now serves 1214. Its context is 384K: a longer prompt still fails over
+      // to the next upstream (a 400 context_length_exceeded).
       { provider: "openrelay", upstreamModel: "openrelay/deepseek-v4.1-flash", creditPrices: { input: 0.18, cached: 0.004, output: 0.80 } },
       // DeepInfra, second (after Open Relay, before Luminal). OpenAI-compatible; ids from
       // https://api.deepinfra.com/v1/openai/models on 2026-12-16 (ENG-686, 1214). Its list prices,
       // USD per million tokens: a 51% promo may apply, but the list price is the safe upper bound.
       { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.2, cached: 0.006, output: 0.6 } },
-      // Last in firstChoice, and its firstChoicePercent stays 0, so it is never picked as the
-      // primary — it becomes a fallback after the usual provider (Luminal).
-      { provider: "autoloops", upstreamModel: "deepseek-v4.1-flash", creditPrices: { input: 0.141, cached: 0.00282, output: 0.564 } },
+      // ENG-785: Autoloops no longer serves DeepSeek (its firstChoice entry was removed).
     ],
   },
   // ENG-751: the Ultra Fast entry, the second DeepSeek model id. DeepSeek V4.1 Flash on the gated
@@ -294,7 +292,7 @@ export const FREE_MODELS: readonly FreeModel[] = [
     vision: false,
     // Reasons before it answers; billed as output.
     reasoning: true,
-    fallback: "deepseek/deepseek-v4.1-flash-1017",
+    fallback: "deepseek/deepseek-v4.1-flash-1214",
     line: "glm",
     backups: [
       // Open Relay: its list price is its credit price; it reports its cost (`openrelay.cost_nano_usd`).
@@ -324,7 +322,7 @@ export const FREE_MODELS: readonly FreeModel[] = [
     // DeepInfra lists image input; not tried with an image yet.
     vision: false,
     reasoning: true,
-    fallback: "deepseek/deepseek-v4.1-flash-1017",
+    fallback: "deepseek/deepseek-v4.1-flash-1214",
     line: "hy4",
     backups: [
       // ENG-604: Fireworks, second, while `providerModels.fireworks` lists this model. Its list
@@ -374,7 +372,15 @@ export function servedBy(model: FreeModel, provider: string): boolean {
 export const DEFAULT_MODEL = "gpt-6-luna";
 
 /** The DeepSeek model: every GPT-6 model's fallback. */
-export const DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+export const DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash-1214";
+
+/** ENG-785: the old Standard DeepSeek id, kept as a hidden accepted alias of DEEPSEEK_MODEL. */
+export const DEEPSEEK_ALIAS_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+
+/** The canonical model id: the old 1017 alias resolves to the 1214 model, every other id is itself. */
+export function canonicalModelId(id: string): string {
+  return id === DEEPSEEK_ALIAS_MODEL ? DEEPSEEK_MODEL : id;
+}
 
 /** ENG-751: the Ultra Fast DeepSeek entry (Fireworks ultra-fast route, a Fast plan's weekly allowance). */
 export const ULTRAFAST_MODEL = "deepseek/deepseek-v4.1-flash-ultrafast";
@@ -382,7 +388,8 @@ export const ULTRAFAST_MODEL = "deepseek/deepseek-v4.1-flash-ultrafast";
 export const ALLOWED_MODELS: readonly string[] = FREE_MODELS.map((model) => model.id);
 
 export function modelById(id: unknown): FreeModel | undefined {
-  return typeof id === "string" ? FREE_MODELS.find((model) => model.id === id) : undefined;
+  const canonical = typeof id === "string" ? canonicalModelId(id) : id;
+  return typeof canonical === "string" ? FREE_MODELS.find((model) => model.id === canonical) : undefined;
 }
 
 export function isFreeModelId(id: unknown): id is string {

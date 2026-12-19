@@ -179,10 +179,10 @@ describe("what a Starter account gets", () => {
     const { service } = await open({ LUMINAL_API_KEY: "sk-luminal-test", STARTER_WEEKLY_TOKENS: "1000" });
     const { access_token: token } = await service.signIn({ id: 100, login: "starter", createdAt: NEW, publicRepos: 0, contributions: 0 });
     service.setLuminal(() => completion(luminalUsage(2000, 10)));
-    const first = await chat(service, token, "deepseek/deepseek-v4.1-flash-1017");
+    const first = await chat(service, token, "deepseek/deepseek-v4.1-flash-1214");
     assert.equal(first.status, 200);
     service.clock.now += 1000;
-    const second = await chat(service, token, "deepseek/deepseek-v4.1-flash-1017");
+    const second = await chat(service, token, "deepseek/deepseek-v4.1-flash-1214");
     assert.notEqual(second.status, 200, "the week's Starter tokens are used up");
   });
 
