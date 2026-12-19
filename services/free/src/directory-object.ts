@@ -3,6 +3,7 @@ import { buildExportChunk, exportTablePage, isRawTelemetryTable, tableNames, typ
 import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
 import { r1Arm } from "./experiments.js";
+import { customerSupplierCost as readCustomerSupplierCost } from "./customer-supplier-cost.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, dlVersionWeek, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport, type DlVersionShare } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
 import { SLACK_FEEDBACK_SCHEMA, takeSlackPost as takeSlackPostRow } from "./slack-feedback.js";
@@ -5383,6 +5384,11 @@ export class DirectoryObject extends DurableObject {
     attempts.sort((a, b) => a.day.localeCompare(b.day) || a.githubId - b.githubId || a.upstream.localeCompare(b.upstream));
 
     return { rows, totals, attempts };
+  }
+
+  async customerSupplierCost(input: { since: number; until: number; adminIds: number[]; rawLogKeepDays: number }) {
+    const report = readCustomerSupplierCost(this.ctx.storage.sql, input);
+    return { ...report, coverage: { ...report.coverage, rawLogKeepDays: this.#keepDays(input.rawLogKeepDays), pruned: this.#pruned() } };
   }
 
   async personProviderWeek(githubId: number, now: number): Promise<Partial<Record<string, number>>> {
