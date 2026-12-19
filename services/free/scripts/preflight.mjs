@@ -22,6 +22,9 @@ import { existsSync } from "node:fs";
 /** Secrets/vars the CI deploy workflow reads from the GitHub environment (staging or production). */
 export const REQUIRED_CI_VARS = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_STATUS_READ_KEY", "PRODUCT_ENG_WEBHOOK_URL"];
 
+/** CI vars that are optional on prod (--allow-no-admin): no prod Fast test grant (ENG-802). */
+export const PROD_OPTIONAL_CI_VARS = ["SMOKE_FAST_API_KEY"];
+
 /** One-of groups: the smoke suite accepts either an admin bearer or an admin refresh token. */
 export const REQUIRED_CI_ONE_OF = [["SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_ADMIN_TOKEN"]];
 
@@ -39,6 +42,7 @@ function present(value) {
 export function ciPreflightErrors(env = {}, { allowNoAdmin = false } = {}) {
   const missing = [];
   for (const name of REQUIRED_CI_VARS) {
+    if (allowNoAdmin && PROD_OPTIONAL_CI_VARS.includes(name)) continue;
     if (!present(env[name])) missing.push(name);
   }
   if (!allowNoAdmin) {
@@ -47,6 +51,12 @@ export function ciPreflightErrors(env = {}, { allowNoAdmin = false } = {}) {
     }
   }
   return missing;
+}
+
+/** Names of optional CI vars missing on prod (only when allowNoAdmin is true). */
+export function ciPreflightWarnings(env = {}, { allowNoAdmin = false } = {}) {
+  if (!allowNoAdmin) return [];
+  return PROD_OPTIONAL_CI_VARS.filter((name) => !present(env[name]));
 }
 
 /** Names of required Worker secrets missing from a `wrangler secret list --format json` answer. */
@@ -107,7 +117,11 @@ function main() {
         "Set them on the GitHub environment (staging or production) or as repo secrets; this preflight prints names only.",
       ]);
     }
-    console.log(`preflight ok: ${REQUIRED_CI_VARS.length} CI vars present${args.allowNoAdmin ? " (admin credential not required)" : ", admin credential present"}.`);
+    for (const name of ciPreflightWarnings(process.env, { allowNoAdmin: args.allowNoAdmin })) {
+      console.log(`preflight warning: ${name} is not set; the Ultra Fast check is skipped on prod (ENG-802)`);
+    }
+    const requiredVars = args.allowNoAdmin ? REQUIRED_CI_VARS.filter((name) => !PROD_OPTIONAL_CI_VARS.includes(name)) : REQUIRED_CI_VARS;
+    console.log(`preflight ok: ${requiredVars.length} CI vars present${args.allowNoAdmin ? " (admin credential not required)" : ", admin credential present"}.`);
     return;
   }
 

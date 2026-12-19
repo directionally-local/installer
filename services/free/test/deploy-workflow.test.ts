@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { REQUIRED_CI_VARS, REQUIRED_WORKER_SECRETS, ciPreflightErrors, parseArgs as parsePreflightArgs, workerSecretErrors } from "../scripts/preflight.mjs";
+import { PROD_OPTIONAL_CI_VARS, REQUIRED_CI_VARS, REQUIRED_WORKER_SECRETS, ciPreflightErrors, ciPreflightWarnings, parseArgs as parsePreflightArgs, workerSecretErrors } from "../scripts/preflight.mjs";
 import { STAGING_NAME, STAGING_ROUTES, STAGING_SITE_URL, STAGING_STATUS_PROBE_ORIGIN, parseArgs as parseStagingArgs, stagingConfig, stagingConfigErrors } from "../scripts/staging-config.mjs";
 
 /**
@@ -63,6 +63,20 @@ describe("preflight --ci", () => {
     assert.deepEqual(ciPreflightErrors(noAdmin), ["SMOKE_ADMIN_REFRESH_TOKEN or SMOKE_ADMIN_TOKEN"]);
     assert.deepEqual(ciPreflightErrors(noAdmin, { allowNoAdmin: true }), []);
     assert.deepEqual(ciPreflightErrors({ ...noAdmin, SMOKE_API_KEY: "" }, { allowNoAdmin: true }), ["SMOKE_API_KEY"]);
+  });
+
+  it("makes SMOKE_FAST_API_KEY optional on prod (--allow-no-admin) and warns when it is missing (ENG-802)", () => {
+    assert.deepEqual(PROD_OPTIONAL_CI_VARS, ["SMOKE_FAST_API_KEY"]);
+    const prodNoFast = { ...FULL_CI_ENV, SMOKE_FAST_API_KEY: "" };
+    assert.deepEqual(ciPreflightErrors(prodNoFast, { allowNoAdmin: true }), []);
+    assert.deepEqual(ciPreflightWarnings(prodNoFast, { allowNoAdmin: true }), ["SMOKE_FAST_API_KEY"]);
+    assert.deepEqual(ciPreflightWarnings(FULL_CI_ENV, { allowNoAdmin: true }), []);
+  });
+
+  it("still requires SMOKE_FAST_API_KEY on staging (plain --ci, allowNoAdmin false)", () => {
+    const stagingNoFast = { ...FULL_CI_ENV, SMOKE_FAST_API_KEY: "" };
+    assert.deepEqual(ciPreflightErrors(stagingNoFast), ["SMOKE_FAST_API_KEY"]);
+    assert.deepEqual(ciPreflightWarnings(stagingNoFast), []);
   });
 });
 
@@ -184,21 +198,34 @@ describe("deploy-free workflow", () => {
     assert.match(workflow, /needs: \[changes, staging\]/);
   });
 
-  it("gates prod on the production environment (one-click approval) and rolls back when prod smoke fails", () => {
+  it("gates prod on the production environment (no required reviewers) and deploys through the canary", () => {
     const prodJob = workflow.slice(prodAt);
     assert.match(prodJob, /environment: production/);
-    assert.ok(prodJob.indexOf("deploy -c \"$PROD_CONFIG\"") < prodJob.indexOf("smoke.mjs"), "prod smoke runs after the prod deploy");
-    assert.match(prodJob, /if: failure\(\) && steps\.deploy\.outcome == 'success'/);
-    assert.match(prodJob, /rollback -c "\$PROD_CONFIG" --yes/);
-    assert.ok(prodJob.indexOf("smoke.mjs") < prodJob.indexOf("rollback -c"), "rollback step comes after the prod smoke");
+    assert.match(prodJob, /canary\.mjs --config="\$PROD_CONFIG"/);
+    assert.match(prodJob, /PRODUCT_ENG_WEBHOOK_URL: \$\{\{ secrets\.PRODUCT_ENG_WEBHOOK_URL \}\}/);
+    assert.match(prodJob, /needs\.changes\.outputs\.migrations == 'true' && '--migrations-changed' \|\| ''/);
+    assert.equal(prodJob.includes('deploy -c "$PROD_CONFIG"'), false, "no plain wrangler deploy to prod");
+    assert.match(prodJob, /inputs\.staging_only != true/);
+  });
+
+  it("computes whether migrations changed and runs the canary on staging behind staging_canary", () => {
+    assert.match(workflow, /migrations: \$\{\{ steps\.diff\.outputs\.migrations \}\}/);
+    assert.match(workflow, /migrations=\$migrations/);
+    assert.match(workflow, /staging_only:/);
+    assert.match(workflow, /staging_canary:/);
+    const stagingJob = workflow.slice(stagingAt, prodAt);
+    assert.match(stagingJob, /if: inputs\.staging_canary != true/);
+    assert.match(stagingJob, /if: inputs\.staging_canary == true/);
+    assert.match(stagingJob, /canary\.mjs --config="\$STAGING_CONFIG" --skip-smoke/);
   });
 
   it("can be proven green by a manual dispatch before FREE_CI_DEPLOY is set, without touching prod (ENG-802)", () => {
     // The changes job allows a manual dispatch even while the rollout switch is off.
     assert.match(workflow, /\(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name == 'workflow_dispatch'\)/);
     // While the switch is off, a manual dispatch skips the prod job; workflow_run only runs with the switch on.
+    // staging_only skips prod too (ENG-803), so the two conditions both sit on the prod `if:`.
     const prodJob = workflow.slice(prodAt);
-    assert.match(prodJob, /if: needs\.changes\.outputs\.run == 'true' && \(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name != 'workflow_dispatch'\)/);
+    assert.match(prodJob, /if: needs\.changes\.outputs\.run == 'true' && inputs\.staging_only != true && \(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name != 'workflow_dispatch'\)/);
   });
 
   it("mints a staging admin token from the staging key, checks the dl-test seed freshness, then smokes staging (ENG-802)", () => {
@@ -235,5 +262,17 @@ describe("deploy-free workflow", () => {
     // The staging job still mints from the staging signing key only.
     assert.match(stagingJob, /mint-admin-token\.mjs --key-env=ADMIN_SIGNING_KEY --id-env=ADMIN_GITHUB_ID --login-env=ADMIN_LOGIN --out=SMOKE_ADMIN_TOKEN/);
     assert.equal(stagingJob.includes("PROD_ADMIN"), false);
+  });
+
+  it("has the full-deploy escape hatch (dispatch input and Deploy: full commit trailer) and the cleanup step", () => {
+    assert.match(workflow, /full_deploy:/);
+    assert.match(workflow, /inputs\.full_deploy/);
+    assert.match(workflow, /grep -qiE '\^Deploy:\[\[:space:\]\]\*full/);
+    assert.match(workflow, /--state-file="\$RUNNER_TEMP\/canary-state\.json"/);
+    assert.match(workflow, /if: cancelled\(\) \|\| failure\(\)/);
+    assert.equal(workflow.split("--cleanup --state-file").length - 1, 2, "one cleanup step in staging and one in prod");
+    const prodJob = workflow.slice(prodAt);
+    assert.match(prodJob, /canary\.mjs --config="\$PROD_CONFIG" --cleanup --state-file="\$RUNNER_TEMP\/canary-state\.json"/);
+    assert.match(prodJob, /PRODUCT_ENG_WEBHOOK_URL: \$\{\{ secrets\.PRODUCT_ENG_WEBHOOK_URL \}\}/);
   });
 });
