@@ -339,6 +339,10 @@ describe("parsing helpers", () => {
     assert.equal(config.trafficIntervalSeconds, 120);
     assert.equal(config.minRequests, 200);
     assert.equal(config.migrationsChanged, false);
+    assert.equal(config.bootstrap, false);
+    assert.equal(parseArgs(["--bootstrap"]).bootstrap, true);
+    assert.equal(readConfig(BASE_ENV, parseArgs(["--bootstrap"])).bootstrap, true);
+    assert.equal(readConfig({ ...BASE_ENV, CANARY_BOOTSTRAP: "true" }, parseArgs([])).bootstrap, true);
     assert.equal(config.claudeKey, BASE_ENV.SMOKE_API_KEY, "the Anthropic probe defaults to SMOKE_API_KEY");
 
     const flagged = parseArgs(["--config=a.json", "--migrations-changed=true", "--gate-seconds=5", "--no-slack", "--skip-smoke"]);
@@ -872,8 +876,8 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     assert.equal(calls.some((args) => args.includes("versions") && args.includes("list") && args.includes("--json")), true);
   });
 
-  it("a Worker with no current deployment takes the full-deploy path", async () => {
-    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--full-gate-seconds=1", "--probe-interval-seconds=1"]));
+  it("a Worker with no current deployment takes the full-deploy path only with the explicit --bootstrap flag", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--full-gate-seconds=1", "--probe-interval-seconds=1", "--bootstrap"]));
     const noDeploy = async (args: string[]) => {
       if (args.includes("deployments") && args.includes("status")) return { code: 1, stdout: "", stderr: "no deployments" };
       if (args.includes("versions") && args.includes("upload")) return { code: 0, stdout: `Worker Version ID: ${NEW}`, stderr: "" };
@@ -897,6 +901,107 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
     assert.equal(deploys.length, 1);
     assert.ok(deploys[0]!.includes(`${NEW}@100%`));
+  });
+
+  it("deployments status exit non-zero (403) aborts before upload or any traffic move", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const calls: string[][] = [];
+    const exec = async (args: string[]) => {
+      calls.push(args);
+      if (args.includes("deployments") && args.includes("status")) {
+        return { code: 1, stdout: "", stderr: "A request to the Cloudflare API failed: Authentication error (403)" };
+      }
+      throw new Error(`unexpected wrangler call after an unreadable status: ${args.join(" ")}`);
+    };
+    const slack: string[] = [];
+    const clock = makeClock();
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run when the status is unreadable"); },
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "status");
+    assert.match(result.error ?? "", /exited 1.*403/);
+    assert.equal(calls.length, 1, "only the status read ran");
+    assert.equal(calls.some((args) => args.includes("upload") || args.includes("deploy")), false, "no upload and no deploy");
+    assert.equal(slack.length, 0);
+  });
+
+  it("deployments status output that is not JSON aborts before upload or any traffic move", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const calls: string[][] = [];
+    const exec = async (args: string[]) => {
+      calls.push(args);
+      if (args.includes("deployments") && args.includes("status")) return { code: 0, stdout: "✘ [ERROR] something went wrong\n", stderr: "" };
+      throw new Error(`unexpected wrangler call after a non-JSON status: ${args.join(" ")}`);
+    };
+    const clock = makeClock();
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a non-JSON status"); },
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "status");
+    assert.match(result.error ?? "", /not JSON/);
+    assert.equal(calls.length, 1);
+    assert.equal(calls.some((args) => args.includes("upload") || args.includes("deploy")), false);
+  });
+
+  it("deployments status read that throws aborts before upload or any traffic move", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const calls: string[][] = [];
+    const exec = async (args: string[]) => {
+      calls.push(args);
+      if (args.includes("deployments") && args.includes("status")) throw new Error("spawnSync npx ENOENT");
+      throw new Error(`unexpected wrangler call after a thrown status read: ${args.join(" ")}`);
+    };
+    const clock = makeClock();
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a thrown status read"); },
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "status");
+    assert.match(result.error ?? "", /threw.*ENOENT/);
+    assert.equal(calls.length, 1);
+    assert.equal(calls.some((args) => args.includes("upload") || args.includes("deploy")), false);
+  });
+
+  it("no current deployment without --bootstrap aborts instead of deploying with no rollback target", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    assert.equal(config.bootstrap, false);
+    const calls: string[][] = [];
+    const exec = async (args: string[]) => {
+      calls.push(args);
+      if (args.includes("deployments") && args.includes("status")) return { code: 0, stdout: JSON.stringify({}), stderr: "" };
+      throw new Error(`unexpected wrangler call without --bootstrap: ${args.join(" ")}`);
+    };
+    const clock = makeClock();
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run without --bootstrap"); },
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "status");
+    assert.match(result.error ?? "", /no current deployment.*--bootstrap/);
+    assert.equal(calls.length, 1);
+    assert.equal(calls.some((args) => args.includes("upload") || args.includes("deploy")), false);
   });
 
   it("every GraphQL poll 403 (token cannot read analytics): gate fails closed and rolls back", async () => {
@@ -1077,6 +1182,109 @@ describe("runCleanup (workflow step if: cancelled() || failure())", () => {
       log: () => {},
     });
     assert.equal(result.ok, false);
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false);
+  });
+
+  it("interrupted full deploy: the new version alone at 100% while phase is deployed restores the previous version", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = writeState(dir, { currentVersionId: OLD, newVersionId: NEW, phase: "deployed" });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: NEW, percentage: 100 }] } });
+    const slack: string[] = [];
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.ok, true, "the cleanup restored the previous version");
+    assert.equal(result.rolledBack, true);
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.equal(deploys.length, 1);
+    assert.ok(deploys[0]!.includes(`${OLD}@100%`), "puts the previous version back at 100%");
+    assert.equal(slack.length, 1);
+    assert.ok(slack[0]!.includes(ASH_MENTION));
+    assert.match(slack[0]!, /ROLLED BACK \(prod\)/);
+    assert.match(slack[0]!, /cleanup/);
+  });
+
+  it("interrupted promoted run: the new version alone at 100% while phase is promoted restores the previous version", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = writeState(dir, { currentVersionId: OLD, newVersionId: NEW, phase: "promoted" });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: NEW, percentage: 100 }] } });
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.rolledBack, true);
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.equal(deploys.length, 1);
+    assert.ok(deploys[0]!.includes(`${OLD}@100%`));
+  });
+
+  it("unreadable deployment status (403) fails ok:false and does not deploy", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = writeState(dir, { currentVersionId: OLD, newVersionId: NEW, phase: "deployed" });
+    const calls: string[][] = [];
+    const exec = async (args: string[]) => {
+      calls.push(args);
+      if (args.includes("deployments") && args.includes("status")) return { code: 1, stdout: "", stderr: "Authentication error (403)" };
+      throw new Error("cleanup must not deploy when the status cannot be read");
+    };
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.ok, false, "unreadable status fails the cleanup step");
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.length, 1, "only the status read ran");
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false);
+  });
+
+  it("non-JSON deployment status fails ok:false and does not deploy", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = writeState(dir, { currentVersionId: OLD, newVersionId: NEW, phase: "deployed" });
+    const calls: string[][] = [];
+    const exec = async (args: string[]) => {
+      calls.push(args);
+      if (args.includes("deployments") && args.includes("status")) return { code: 0, stdout: "not json", stderr: "" };
+      throw new Error("cleanup must not deploy on a non-JSON status");
+    };
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.length, 1);
+  });
+
+  it("job failed before the canary started (no state file): nothing to do", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = join(dir, "canary-state.json");
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: OLD, percentage: 100 }] } });
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false);
+  });
+
+  it("phase current-read with the old version still the only one live: nothing to do", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = writeState(dir, { currentVersionId: OLD, newVersionId: null, phase: "current-read" });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: OLD, percentage: 100 }] } });
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.ok, true);
     assert.equal(result.rolledBack, false);
     assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false);
   });

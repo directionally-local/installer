@@ -17,6 +17,7 @@ export function parseArgs(argv: string[]): {
   skipSmoke: boolean;
   noSlack: boolean;
   cleanup: boolean;
+  bootstrap: boolean;
   stateFile?: string;
   help: boolean;
 };
@@ -42,6 +43,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   skipSmoke: boolean;
   noSlack: boolean;
   cleanup: boolean;
+  bootstrap: boolean;
   stateFile: string;
   accountId: string;
   apiToken: string;

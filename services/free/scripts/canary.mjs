@@ -3,13 +3,16 @@
 //
 //   node services/free/scripts/canary.mjs --config=services/free/wrangler.cloudflare.jsonc [--api-base=https://api.dl.new]
 //        [--health-base=https://free.directionallylocal.com] [--migrations-changed[=true|false]]
-//        [--site-url=URL] [--state-file=PATH] [--skip-smoke] [--no-slack]
+//        [--site-url=URL] [--state-file=PATH] [--skip-smoke] [--no-slack] [--bootstrap]
 //   node services/free/scripts/canary.mjs --config=... --cleanup --state-file=PATH
 //
 // What it does:
 //   1. Reads the current deployment's version id (`wrangler deployments status --json`), then
 //      `wrangler versions upload` for the new one. Prints the old version id and the rollback
-//      command at the top of the log.
+//      command at the top of the log. If the status cannot be read (non-zero exit such as 403,
+//      a thrown exec or non-JSON output) the run aborts before uploading or moving traffic: an
+//      unknown current state has no rollback target. A first-ever deploy with no current version
+//      must pass `--bootstrap` explicitly (otherwise it aborts too).
 //   2. Split deploy (default): `wrangler versions deploy <new>@5% <current>@95% -y`.
 //   3. Gate for 10 min (CANARY_GATE_SECONDS, 600):
 //      - every 30s (CANARY_PROBE_INTERVAL_SECONDS), forced probes on the new version with
@@ -37,11 +40,13 @@
 //      `Deploy: full` trailer, or the dispatch input `full_deploy` is set (--migrations-changed)
 //      a split cannot be used (Durable Objects code can't run two versions safely across a
 //      migration or a new DO method): full deploy `<new>@100%`, forced probes for 5 min
-//      (CANARY_FULL_GATE_SECONDS, 300), same rollback. A Worker with no current deployment also
-//      takes this path.
+//      (CANARY_FULL_GATE_SECONDS, 300), same rollback. A `--bootstrap` first deploy with no
+//      current deployment also takes this path.
 //   7. A cancelled or timed-out job (SIGTERM/SIGINT) rolls back to `<current>@100%` and posts.
 //      `--cleanup` is the workflow's last-resort step: it reads the live deployment status and,
-//      if more than one version is live, puts the old id from `--state-file` back at 100%.
+//      for any state phase short of `done` where the live version is not the old id recorded in
+//      `--state-file` (including a split, or the new version alone at 100% after an interrupted
+//      full or promoted run), puts the old id back at 100%. An unreadable status fails (exit 1).
 //
 // Credentials (never printed):
 //   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID   wrangler + Workers analytics (GraphQL)
@@ -132,6 +137,7 @@ export function parseArgs(argv) {
     skipSmoke: false,
     noSlack: false,
     cleanup: false,
+    bootstrap: false,
     stateFile: undefined,
     help: false,
   };
@@ -141,6 +147,8 @@ export function parseArgs(argv) {
     else if (arg.startsWith("--migrations-changed=")) args.migrationsChanged = boolOption(arg.slice("--migrations-changed=".length));
     else if (arg === "--skip-smoke") args.skipSmoke = true;
     else if (arg === "--no-slack") args.noSlack = true;
+    else if (arg === "--bootstrap") args.bootstrap = true;
+    else if (arg.startsWith("--bootstrap=")) args.bootstrap = boolOption(arg.slice("--bootstrap=".length));
     else if (arg === "--cleanup") args.cleanup = true;
     else if (arg.startsWith("--state-file=")) args.stateFile = arg.slice("--state-file=".length);
     else if (arg.startsWith("--config=")) args.config = arg.slice("--config=".length);
@@ -232,6 +240,7 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     skipSmoke: args.skipSmoke || boolOption(env.CANARY_SKIP_SMOKE),
     noSlack: args.noSlack || boolOption(env.CANARY_NO_SLACK),
     cleanup: Boolean(args.cleanup),
+    bootstrap: Boolean(args.bootstrap) || boolOption(env.CANARY_BOOTSTRAP),
     stateFile: args.stateFile || String(env.CANARY_STATE_FILE ?? "").trim(),
     accountId: String(env.CLOUDFLARE_ACCOUNT_ID ?? "").trim(),
     apiToken: String(env.CLOUDFLARE_API_TOKEN ?? "").trim(),
@@ -705,27 +714,57 @@ async function runWrangler(config, rest, deps, label) {
   return result;
 }
 
-async function readCurrentVersion(config, deps, log) {
+/**
+ * `wrangler deployments status --json`, fail closed: an exec that throws, a non-zero exit (for
+ * example a 403 token) or output that is not JSON is an UNREADABLE state, never "no deployment".
+ * Returns { ok: true, raw } or { ok: false, error }.
+ */
+async function readDeploymentStatus(config, deps) {
   let result;
   try {
     result = await deps.exec(wranglerArgs(config, ["deployments", "status", "--json"]));
   } catch (error) {
-    log(`canary: could not read the current deployment: ${error?.message || String(error)}`);
-    return null;
+    return { ok: false, error: `wrangler deployments status threw: ${error?.message || String(error)}` };
   }
-  if (result.code !== 0) {
-    const output = firstLine(`${result.stderr || ""} ${result.stdout || ""}`, 200);
-    log(`canary: no current deployment (wrangler deployments status exit ${result.code}${output ? `: ${output}` : ""})`);
-    return null;
+  if (!result || result.code !== 0) {
+    const code = result?.code ?? 1;
+    const output = firstLine(`${result?.stderr || ""} ${result?.stdout || ""}`, 200);
+    return { ok: false, error: `wrangler deployments status exited ${code}${output ? `: ${output}` : ""}` };
   }
-  let parsed;
   try {
-    parsed = JSON.parse(result.stdout);
+    return { ok: true, raw: JSON.parse(result.stdout) };
   } catch {
-    log("canary: deployments status answer is not JSON; treating as no current deployment");
-    return null;
+    return { ok: false, error: `wrangler deployments status answer is not JSON: ${firstLine(result.stdout, 120) || "(empty output)"}` };
   }
-  return parseDeploymentStatus(parsed);
+}
+
+/**
+ * Reads the current version id. Unknown or unreadable state ABORTS (ok: false): the run would
+ * otherwise move traffic with no rollback target. The only way past it is the explicit
+ * `--bootstrap` flag (CANARY_BOOTSTRAP), for a first-ever deploy that has no current version.
+ * Returns { ok: true, versionId: string | null } or { ok: false, error }.
+ */
+async function readCurrentVersion(config, deps, log) {
+  const status = await readDeploymentStatus(config, deps);
+  if (!status.ok) {
+    if (config.bootstrap) {
+      log(`canary: BOOTSTRAP: could not read the current deployment (${status.error}); continuing with no rollback target because --bootstrap is set`);
+      return { ok: true, versionId: null };
+    }
+    log(`canary: could not read the current deployment: ${status.error}`);
+    return { ok: false, error: status.error };
+  }
+  const parsed = parseDeploymentStatus(status.raw);
+  if (!parsed || !present(parsed.versionId)) {
+    if (config.bootstrap) {
+      log("canary: BOOTSTRAP: deployments status shows no current deployment; continuing with no rollback target because --bootstrap is set");
+      return { ok: true, versionId: null };
+    }
+    const error = "wrangler deployments status shows no current deployment (pass --bootstrap for a first deploy)";
+    log(`canary: ${error}`);
+    return { ok: false, error };
+  }
+  return { ok: true, versionId: parsed.versionId };
 }
 
 async function uploadVersion(config, currentVersionId, deps, log) {
@@ -948,27 +987,6 @@ export function readStateFile(stateFile) {
   }
 }
 
-async function readDeployment(config, deps, log) {
-  let result;
-  try {
-    result = await deps.exec(wranglerArgs(config, ["deployments", "status", "--json"]));
-  } catch (error) {
-    log(`canary: could not read the current deployment: ${error?.message || String(error)}`);
-    return null;
-  }
-  if (result.code !== 0) {
-    const output = firstLine(`${result.stderr || ""} ${result.stdout || ""}`, 200);
-    log(`canary: no current deployment (wrangler deployments status exit ${result.code}${output ? `: ${output}` : ""})`);
-    return null;
-  }
-  try {
-    return JSON.parse(result.stdout);
-  } catch {
-    log("canary: deployments status answer is not JSON");
-    return null;
-  }
-}
-
 /**
  * Run the whole canary: read current -> upload -> split/full -> gate -> promote + smoke or
  * rollback + Slack post. `deps` is injectable for tests (exec, fetchImpl, sleep, now, runSmoke,
@@ -994,7 +1012,11 @@ export async function runCanary(config, deps = {}) {
   };
 
   const current = await readCurrentVersion(config, d, log);
-  const currentVersionId = current?.versionId ?? null;
+  if (!current.ok) {
+    log(`canary: ABORTING before uploading a version: the current deployment could not be read (${current.error})`);
+    return { ok: false, stage: "status", error: current.error, currentVersionId: null, newVersionId: null };
+  }
+  const currentVersionId = current.versionId;
   saveState({ currentVersionId, phase: "current-read" });
   log(`canary: worker ${config.scriptName} (${config.environment}), config ${config.config}, api ${config.apiBase}`);
   log(`canary: old version id: ${currentVersionId ?? "(none)"}`);
@@ -1085,7 +1107,7 @@ export async function runCanary(config, deps = {}) {
       await runWrangler(config, ["versions", "deploy", `${newVersionId}@5%`, `${currentVersionId}@95%`, "-y", "--message", "canary 5% split"], d, "wrangler versions deploy (split)");
       log(`canary: split live; rollback command if needed: ${rollbackCommand(config, currentVersionId)}`);
     } else {
-      const why = config.migrationsChanged ? "full deploy override (migrations changed / Deploy: full / full_deploy)" : "no current deployment";
+      const why = config.migrationsChanged ? "full deploy override (migrations changed / Deploy: full / full_deploy)" : "bootstrap (no current deployment)";
       log(`canary: full deploy ${newVersionId}@100% (${why}; no split), forced-probe gate ${config.fullGateSeconds}s`);
       await runWrangler(config, ["versions", "deploy", `${newVersionId}@100%`, "-y", "--message", `canary full deploy (${why})`], d, "wrangler versions deploy (full)");
     }
@@ -1161,9 +1183,11 @@ export async function runCanary(config, deps = {}) {
 
 /**
  * Last-resort cleanup (the workflow step `if: cancelled() || failure()`): reads the live
- * deployment and, if more than one version is live (a split was left behind), puts the previous
- * version from the state file back at 100%. Posts to #product-eng when it had to roll back and
- * the canary had not already done so.
+ * deployment and, for any canary state phase short of `done` where the live version is not the
+ * previous version recorded in the state file (a split left behind, or the new version alone at
+ * 100% after an interrupted full or promoted run), puts the previous version back at 100%.
+ * An unreadable status fails (ok: false) instead of reporting nothing to do. Posts to
+ * #product-eng when it had to roll back and the canary had not already done so.
  */
 export async function runCleanup(config, deps = {}) {
   const log = deps.log ?? ((line) => console.log(line));
@@ -1171,25 +1195,39 @@ export async function runCleanup(config, deps = {}) {
   const d = { exec: deps.exec ?? defaultExec, fetchImpl, log };
   const runUrl = runUrlFromEnv();
   const state = readStateFile(config.stateFile);
-  const raw = await readDeployment(config, d, log);
-  if (!raw) {
-    log("canary cleanup: could not read the deployment status; nothing to do");
-    return { ok: true, rolledBack: false };
-  }
-  const live = parseDeploymentVersions(raw).filter((v) => v.percentage > 0);
-  const unique = [...new Map(live.map((v) => [v.versionId, v])).values()];
-  if (unique.length <= 1) {
-    log(`canary cleanup: one version live (${unique[0] ? `${unique[0].versionId}@${unique[0].percentage}%` : "none"}); nothing to do`);
-    return { ok: true, rolledBack: false };
-  }
-  log(`canary cleanup: ${unique.length} versions live (${unique.map((v) => `${v.versionId}@${v.percentage}%`).join(", ")})`);
-  const target = state.currentVersionId;
-  if (!present(target)) {
-    log("canary cleanup: more than one version is live but the state file has no previous version id; roll back by hand");
+  const status = await readDeploymentStatus(config, d);
+  if (!status.ok) {
+    log(`canary cleanup: FAILED to read the deployment status (${status.error}); cannot tell which version is live, check the Worker by hand`);
     return { ok: false, rolledBack: false };
   }
+  const live = parseDeploymentVersions(status.raw).filter((v) => v.percentage > 0);
+  const unique = [...new Map(live.map((v) => [v.versionId, v])).values()];
+  const liveSummary = unique.length > 0 ? unique.map((v) => `${v.versionId}@${v.percentage}%`).join(", ") : "none";
+  if (state.phase === "done") {
+    log(`canary cleanup: the canary finished (phase done; live ${liveSummary}); nothing to do`);
+    return { ok: true, rolledBack: false };
+  }
+  const canaryStarted = present(state.currentVersionId) || present(state.newVersionId) || present(state.phase);
+  if (!canaryStarted) {
+    log(`canary cleanup: no canary state file (the job failed before the canary started; live ${liveSummary}); nothing to do`);
+    return { ok: true, rolledBack: false };
+  }
+  if (unique.length === 0) {
+    log("canary cleanup: the deployment status names no live version; cannot tell which version is live, check the Worker by hand");
+    return { ok: false, rolledBack: false };
+  }
+  const target = state.currentVersionId;
+  if (present(target) && unique.length === 1 && unique[0].versionId === target && unique[0].percentage >= 100) {
+    log(`canary cleanup: the previous version is the only one live (${liveSummary}); nothing to do`);
+    return { ok: true, rolledBack: false };
+  }
+  if (!present(target)) {
+    log(`canary cleanup: live ${liveSummary} is not the previous version, but the state file has no previous version id; roll back by hand`);
+    return { ok: false, rolledBack: false };
+  }
+  log(`canary cleanup: live ${liveSummary} (phase ${state.phase ?? "unknown"}) is not the previous version ${target}; putting ${target}@100% back`);
   const command = rollbackCommand(config, target);
-  log(`canary cleanup: putting ${target}@100% back: ${command}`);
+  log(`canary cleanup: command: ${command}`);
   let rolledBack = false;
   try {
     const result = await d.exec(wranglerArgs(config, ["versions", "deploy", `${target}@100%`, "-y", "--message", "canary cleanup rollback"]));
@@ -1204,7 +1242,7 @@ export async function runCleanup(config, deps = {}) {
     log(`canary cleanup: ROLLBACK COMMAND FAILED: ${error?.message || String(error)}`);
     log(`canary cleanup: run it by hand: ${command}`);
   }
-  if (rolledBack && !config.noSlack && state.phase !== "rolled_back" && state.phase !== "done") {
+  if (rolledBack && !config.noSlack && state.phase !== "rolled_back") {
     const text = buildSlackText({
       outcome: "rolled_back",
       environment: config.environment,
@@ -1212,7 +1250,7 @@ export async function runCleanup(config, deps = {}) {
       gateSeconds: config.gateSeconds,
       currentVersionId: target,
       newVersionId: state.newVersionId ?? null,
-      failures: [{ check: "cleanup", detail: "the job ended (cancelled, timed out or failed) while the split was live" }],
+      failures: [{ check: "cleanup", detail: "the job ended (cancelled, timed out or failed) before the canary finished while another version was live" }],
       summary: "The canary job did not finish; the cleanup step put the previous version back at 100%.",
       rollback: command,
       runUrl,
@@ -1233,7 +1271,7 @@ async function main() {
     process.exit(2);
   }
   if (args.help) {
-    console.log("Usage: node services/free/scripts/canary.mjs --config=PATH [--api-base=URL] [--health-base=URL] [--migrations-changed] [--site-url=URL] [--state-file=PATH] [--skip-smoke] [--no-slack]");
+    console.log("Usage: node services/free/scripts/canary.mjs --config=PATH [--api-base=URL] [--health-base=URL] [--migrations-changed] [--site-url=URL] [--state-file=PATH] [--skip-smoke] [--no-slack] [--bootstrap]");
     console.log("       node services/free/scripts/canary.mjs --config=PATH --cleanup --state-file=PATH");
     console.log("See the header of services/free/scripts/canary.mjs for the steps, the gate and the env vars.");
     return;
