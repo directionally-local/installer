@@ -18,7 +18,7 @@
  * GPT-6 is in no plan. Paying accounts may get GPT-6.1 Sol as a launch bonus (gpt6-bonus.ts).
  */
 
-import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, creditPrices, modelById, upstreamsOf, type FreeModel, type Provider } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, canonicalModelId, creditPrices, modelById, upstreamsOf, type FreeModel, type Provider } from "./models.js";
 import type { CostGuardMode, Prices } from "./config.js";
 import { timeLeft, weekEnd } from "./week.js";
 import { TEAM_TIERS, TEAM_TIER_DEFAULTS, isTeamTier, teamTierName, type TeamTier, type TeamTiersConfig } from "./team-plans.js";
@@ -665,6 +665,7 @@ export function isBudgetModel(modelId: string): boolean {
  * keyed by; undefined for Kimi and anything else (ENG-310).
  */
 export function budgetRate(modelId: string | undefined): { model: string; rate: number } | undefined {
+  if (modelId !== undefined) modelId = canonicalModelId(modelId);
   const key = BUDGET_MODELS.find((candidate) => PLAN_MODEL_KEYS[candidate] === modelId);
   return key === undefined ? undefined : { model: PLAN_MODEL_KEYS[key], rate: PLAN_MODEL_RATES[key] };
 }

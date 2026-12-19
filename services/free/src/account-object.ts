@@ -29,7 +29,7 @@ import {
 import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
-import { MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
+import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
 import { InternalAccountError } from "./internal-accounts.js";
 import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
@@ -756,8 +756,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
    */
   #migrateModelId(): void {
     const sql = this.ctx.storage.sql;
-    if (readMeta(sql, MODEL_ID_1214_V2) === "1") return;
     try {
+      // Rollback/deploy skew can write legacy rows after a previous successful merge.
+      if (readMeta(sql, MODEL_ID_1214_V2) === "1" && !hasStoredModelId(sql, ACCOUNT_MODEL_COLUMNS, DEEPSEEK_ALIAS_MODEL)) return;
       this.ctx.storage.transactionSync(() => {
         migrateAccountModelId(sql, DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL);
         writeMeta(sql, MODEL_ID_1214_V2, "1");
@@ -1567,6 +1568,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       costUsd = estimate.usage ? costAtPricesOrFallback(estimate.usage, prices) : 0;
       rawTokens = estimate.usage ? estimate.usage.promptTokens + estimate.usage.completionTokens : 0;
     }
+    const budgetModel = input.budgetModel !== undefined ? canonicalModelId(input.budgetModel) : undefined;
     const finalCharged = charged;
     const finalCost = costUsd ?? 0;
     const finalRaw = rawTokens ?? finalCharged;
@@ -1598,7 +1600,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
           failover: input.meter.failover,
           bonus: input.meter.bonus,
           ...(input.meter.trial ? { trial: true } : {}),
-          budget: budgetRate(input.budgetModel),
+          budget: budgetRate(budgetModel),
           now: input.now,
         });
       }
@@ -1611,12 +1613,12 @@ export class AccountObject extends DurableObject<AccountEnv> {
           tool: input.meter.tool,
           failover: input.meter.failover,
           bonus: input.meter.bonus,
-          budget: budgetRate(input.budgetModel),
+          budget: budgetRate(budgetModel),
           now: input.now,
         });
       }
       if (reservation.uncapped === 1 && reservation.model === DEEPSEEK_MODEL) {
-        const rate = input.budgetModel !== undefined ? (budgetRate(input.budgetModel)?.rate ?? 1) : 1;
+        const rate = budgetModel !== undefined ? (budgetRate(budgetModel)?.rate ?? 1) : 1;
         addDeepseekTestUsage(this.ctx.storage.sql, input.now, finalCharged, finalCharged * rate * BUDGET_UNITS);
         addDeepseekTestSpend(this.ctx.storage.sql, input.now, providerUsd);
         // Latch as soon as the week's provider spend reaches the guard the reservation carried.

@@ -9,12 +9,43 @@
  * row, state tables keep whichever row has the newer timestamp, and the 1017 rows are dropped.
  * Tables keyed by an id alone are a plain rename. Every step is idempotent, so a run that fails
  * partway (or an account that already committed the v1 marker before the rollback) can be retried
- * safely under the new `model_id_1214_v2` marker.
+ * safely. The v2 marker records completion, but legacy rows written during rollback trigger
+ * another merge on construction.
  */
 import type { MeterSql } from "./plan-meter.js";
 
-/** ENG-807: set once the merge has completed. Replaces the v1 `model_id_1214` marker, which ~670 accounts set before the rollback. */
+/** Records completion; never exempts residual legacy rows from a later merge. */
 export const MODEL_ID_1214_V2 = "model_id_1214_v2";
+
+/** All stored model columns touched by the Account migration, including grants and reservations. */
+export const ACCOUNT_MODEL_COLUMNS = [
+  ["model_usage", "model"], ["model_usage_daily", "model"],
+  ["topup_usage", "model"], ["topup_usage_daily", "model"],
+  ["budget_usage", "model"], ["reservations", "model"], ["topups", "model"],
+] as const;
+
+/** Includes plain-id logs and asked_model: any old-code write must trigger reconciliation. */
+export const DIRECTORY_MODEL_COLUMNS = [
+  ["requests", "model"], ["requests", "asked_model"], ["provider_probes", "model"],
+  ["use_descriptions", "model"], ["moderation_decisions", "model"], ["provider_attempts", "model"],
+  ["upstream_model_daily", "model"], ["burn_daily", "model"], ["provider_refusals_daily", "model"],
+  ["upstream_failure_minutes", "model"], ["user_error_minutes", "model"],
+  ["upstream_last_ok", "model"], ["auto_pause", "model"], ["auto_pause_lift", "model"],
+  ["performance_routing", "model"], ["poor_model_alert", "model"], ["user_error_notices", "model"],
+] as const;
+
+/** Identifiers come only from the static schema lists above; absent older columns are skipped. */
+export function hasStoredModelId(sql: MeterSql, columns: readonly (readonly [string, string])[], oldId: string): boolean {
+  return columns.some(([table, column]) => columnsOf(sql, table).includes(column)
+    && sql.exec(`SELECT 1 FROM ${table} WHERE ${column} = ? LIMIT 1`, oldId).toArray().length > 0);
+}
+
+/** Non-model-column keys migrated by DirectoryObject must also invalidate the completion marker. */
+export function hasLegacyDirectoryKeys(sql: MeterSql, oldId: string, overrideKeys: readonly string[]): boolean {
+  if (sql.exec("SELECT 1 FROM share_weeks WHERE share LIKE ? LIMIT 1", `%:${oldId}`).toArray().length > 0) return true;
+  if (sql.exec("SELECT 1 FROM settings WHERE key LIKE ? LIMIT 1", `cooldown:%:${oldId}`).toArray().length > 0) return true;
+  return overrideKeys.some((key) => sql.exec("SELECT 1 FROM settings WHERE key = ? LIMIT 1", `override:${key}`).toArray().length > 0);
+}
 
 function columnsOf(sql: MeterSql, table: string): string[] {
   return sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map((column) => column.name);

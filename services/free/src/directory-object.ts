@@ -25,7 +25,7 @@ import { healthData, type HealthData, type HealthWindow } from "./health-data.js
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
-import { MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
+import { DIRECTORY_MODEL_COLUMNS, hasLegacyDirectoryKeys, hasStoredModelId, MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
 import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
 import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
@@ -1842,10 +1842,14 @@ export class DirectoryObject extends DurableObject {
    */
   #migrateModelId(): void {
     const sql = this.ctx.storage.sql;
-    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", MODEL_ID_1214_V2).toArray().length > 0) return;
     const oldId = DEEPSEEK_ALIAS_MODEL;
     const newId = DEEPSEEK_MODEL;
     try {
+      // A completed migration can acquire legacy rows again during rollback/deploy skew.
+      const legacyOverrides = Object.keys(ALIASES).filter((alias) => alias.includes("deepseek-v4.1-flash-1017"));
+      if (sql.exec("SELECT 1 FROM settings WHERE key = ?", MODEL_ID_1214_V2).toArray().length > 0
+        && !hasStoredModelId(sql, DIRECTORY_MODEL_COLUMNS, oldId)
+        && !hasLegacyDirectoryKeys(sql, oldId, legacyOverrides)) return;
       this.ctx.storage.transactionSync(() => {
         // Tables keyed by an id alone: a plain rename.
         renameModelRows(sql, "requests", "model", oldId, newId);
