@@ -42,6 +42,15 @@ function readProdConfig() {
 
 async function main() {
   const prodConfig = readProdConfig();
+  if (process.argv.includes("--dry-run")) {
+    // Read-only: read prod and report what would be copied, without touching staging or minting.
+    const { seedPlan, staleOverrideKeys } = await import("../services/free/scripts/seed-staging-config.mjs");
+    const { kept, stripped } = seedPlan(prodConfig.overrides);
+    console.log(
+      `staging-seed (dry run): prod overrides ${Object.keys(prodConfig.overrides ?? {}).length}, would copy ${Object.keys(kept).length}, would strip ${stripped.length} (0 secrets): ${stripped.map((s) => `${s.key} [${s.reason}]`).join(", ")}`,
+    );
+    return;
+  }
   const signingKey = readFileSync(SIGNING_KEY_FILE, "utf8").trim();
   const token = signAdminToken({ signingKey, githubId: STAGING_ADMIN_ID, login: STAGING_ADMIN_LOGIN });
   const summary = await seedStaging({ prodUrl: PROD_URL, stagingUrl: STAGING_URL, prod: {}, staging: { token }, prodConfig, stamp: true });
