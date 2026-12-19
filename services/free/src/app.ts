@@ -7442,17 +7442,42 @@ async function recordKeywordMatch(c: Ctx, gate: Runtime, input: { githubId: numb
 }
 
 /**
+ * ENG-806: the providers an internal DeepSeek call (use description, moderation review) may use,
+ * in the model's own upstream order (firstChoice, then its own provider), skipping any that is
+ * paused, has no key, is out of credit, or is a gated pilot (providerAllows with no caller).
+ * OpenRouter is the last resort when none is ready. Before this, the reviewer was pinned to
+ * Luminal and failed every review with http_503 while Luminal was down.
+ */
+function internalDeepseekProviders(model: FreeModel, config: FreeConfig, gate: ProviderGate): Upstream[] {
+  const spend = gate.providerSpend ?? { usedUsd: {}, weekUsd: {} };
+  const providers: Upstream[] = [];
+  for (const upstream of upstreamsOf(model)) {
+    const provider = upstream.provider;
+    if (provider === "luminal") {
+      if (providerReady("luminal", config, gate)) providers.push("luminal");
+    } else if (isRegistryProvider(provider) && INTERNAL_REGISTRY_URLS[provider] !== undefined) {
+      if (providerAllows(config, provider, undefined) && upstreamBlock(config, model, provider, spend) === undefined) providers.push(provider);
+    }
+  }
+  if (providers.length === 0 && config.openRouterApiKey) providers.push("openrouter");
+  return providers;
+}
+
+/** The registry providers an internal DeepSeek call can reach directly, and their chat completions URL. */
+const INTERNAL_REGISTRY_URLS: Partial<Record<RegistryProviderId, string>> = { openrelay: OPENRELAY_URL, deepinfra: DEEPINFRA_URL, autoloops: AUTOLOOPS_URL };
+
+/**
  * Describes the session this request belongs to, when it is due (see use-description.ts and the
- * Directory's claimUseDescription): one DeepSeek V4.1 Flash call on the company key (Luminal,
- * or OpenRouter where Luminal has no key or credit), then the label and its cost recorded, and
+ * Directory's claimUseDescription): one DeepSeek V4.1 Flash call on the company key (the model's
+ * ready providers in order, ENG-806), then the label and its cost recorded, and
  * for a "high" risk a moderation review (or, with moderation off, the owner's alert). Never throws and is never awaited by the request: any
  * failure just means no description.
  */
 async function describeUse(c: Ctx, gate: Runtime, input: { githubId: number; sessionId: string | null; client: UseClient; input: UseInput | undefined; user: string }): Promise<void> {
   try {
     const { config } = gate;
-    const provider: Upstream | undefined = providerReady("luminal", config, gate) ? "luminal" : config.openRouterApiKey ? "openrouter" : undefined;
-    if (!provider) return;
+    const providers = internalDeepseekProviders(modelById(DEEPSEEK_MODEL)!, config, gate);
+    if (providers.length === 0) return;
     const claim = await directory(c).claimUseDescription({
       githubId: input.githubId,
       sessionId: input.sessionId,
@@ -7463,9 +7488,18 @@ async function describeUse(c: Ctx, gate: Runtime, input: { githubId: number; ses
     });
     if (!claim || !input.input) return;
     const messages = useMessages(input.input, config.detection);
-    const result = await internalDeepseek(c, config, provider, { messages, maxTokens: USE_MAX_TOKENS, reasoningRoom: USE_REASONING_ROOM, timeoutSeconds: USE_TIMEOUT_SECONDS, user: input.user });
-    if ("failure" in result) {
-      console.error(`use description call failed: ${result.failure}`);
+    let result: Awaited<ReturnType<typeof internalDeepseek>> | undefined;
+    for (const provider of providers) {
+      try {
+        result = await internalDeepseek(c, config, provider, { messages, maxTokens: USE_MAX_TOKENS, reasoningRoom: USE_REASONING_ROOM, timeoutSeconds: USE_TIMEOUT_SECONDS, user: input.user });
+      } catch (error) {
+        console.error("use description call failed", error instanceof Error ? error.name : "error");
+        continue;
+      }
+      if (!("failure" in result) || !providerFailure(result.failure)) break;
+    }
+    if (!result || "failure" in result) {
+      console.error(`use description call failed: ${result && "failure" in result ? result.failure : "no_provider"}`);
       return;
     }
     const label = parseUseLabel(result.text, input.input);
@@ -7497,10 +7531,10 @@ function labellerText(input: UseInput): string {
 
 /**
  * One internal, non-streamed DeepSeek V4.1 Flash call on the company key (use descriptions and
- * moderation reviews): Luminal asked to reason little, with room for it, or OpenRouter asked not
- * to reason. Its cost is for the internal spend bucket, never a person's allowance. A timeout or
- * an error status is a `failure` code ("timeout", "http_<status>"); a thrown fetch is the caller's
- * to catch.
+ * moderation reviews) to `provider`: the model's wire id on that provider (models.ts onUpstream),
+ * reasoning asked low with room for it (ENG-806). Its cost is for the internal spend bucket,
+ * never a person's allowance. A timeout or an error status is a `failure` code ("timeout",
+ * "http_<status>"); a thrown fetch is the caller's to catch.
  */
 async function internalDeepseek(
   c: Ctx,
@@ -7509,23 +7543,33 @@ async function internalDeepseek(
   input: { messages: Array<{ role: string; content: string }>; maxTokens: number; reasoningRoom: number; timeoutSeconds: number; user: string },
 ): Promise<{ text: string | undefined; cost: { upstream: Upstream; tokens: number; cashUsd: number; creditUsd: number } } | { failure: ModerationFailure }> {
   const model = modelById(DEEPSEEK_MODEL)!;
-  const payload: Record<string, unknown> =
-    provider === "luminal"
-      ? { model: model.upstreamModel, messages: input.messages, max_completion_tokens: input.maxTokens + input.reasoningRoom, temperature: 0, stream: false, reasoning_effort: "low", user: input.user }
-      : { model: model.id, messages: input.messages, max_tokens: input.maxTokens, temperature: 0, stream: false, reasoning: { enabled: false }, usage: { include: true }, provider: { ...providerPreferences(config), data_collection: "deny" }, user: input.user };
-  const response = await fetchWithTimeout(
-    c.fetch,
-    provider === "luminal" ? LUMINAL_URL : OPENROUTER_URL,
-    {
-      method: "POST",
-      headers:
-        provider === "luminal"
-          ? { authorization: `Bearer ${c.config.luminalApiKey}`, "content-type": "application/json" }
-          : { authorization: `Bearer ${c.config.openRouterApiKey}`, "content-type": "application/json", "http-referer": "https://directionallylocal.com", "x-title": "Directionally Local" },
-      body: JSON.stringify(payload),
-    },
-    input.timeoutSeconds * 1000,
-  );
+  const served = onUpstream(model, provider);
+  let url: string;
+  let headers: Record<string, string>;
+  let payload: Record<string, unknown>;
+  if (provider === "openrouter") {
+    url = OPENROUTER_URL;
+    headers = { authorization: `Bearer ${config.openRouterApiKey}`, "content-type": "application/json", "http-referer": "https://directionallylocal.com", "x-title": "Directionally Local" };
+    payload = { model: model.id, messages: input.messages, max_tokens: input.maxTokens, temperature: 0, stream: false, reasoning: { enabled: false }, usage: { include: true }, provider: { ...providerPreferences(config), data_collection: "deny" }, user: input.user };
+  } else if (provider === "luminal") {
+    url = LUMINAL_URL;
+    headers = { authorization: `Bearer ${config.luminalApiKey}`, "content-type": "application/json" };
+    payload = { model: served.upstreamModel, messages: input.messages, max_completion_tokens: input.maxTokens + input.reasoningRoom, temperature: 0, stream: false, reasoning_effort: "low", user: input.user };
+  } else {
+    // A registry provider (Open Relay, DeepInfra, Autoloops): OpenAI-compatible chat completions.
+    url = INTERNAL_REGISTRY_URLS[provider as RegistryProviderId] ?? OPENROUTER_URL;
+    headers = { authorization: `Bearer ${providerKey(config, provider)}`, "content-type": "application/json" };
+    payload = {
+      model: served.upstreamModel,
+      messages: input.messages,
+      max_tokens: input.maxTokens + input.reasoningRoom,
+      temperature: 0,
+      stream: false,
+      ...(provider === "openrelay" ? { reasoning_effort: "low" } : {}),
+      user: input.user,
+    };
+  }
+  const response = await fetchWithTimeout(c.fetch, url, { method: "POST", headers, body: JSON.stringify(payload) }, input.timeoutSeconds * 1000);
   if (response === "timeout") return { failure: "timeout" };
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
@@ -7539,7 +7583,7 @@ async function internalDeepseek(
       upstream: provider,
       tokens: usage ? usage.promptTokens + usage.completionTokens : 0,
       cashUsd: provider === "openrouter" && usage ? costOf(usage, 0) : 0,
-      creditUsd: provider === "luminal" && usage ? costAtPrices(usage, creditPrices(model)) : 0,
+      creditUsd: provider !== "openrouter" && usage ? costAtPrices(usage, creditPrices(served)) : 0,
     },
   };
 }
@@ -7566,15 +7610,17 @@ async function moderate(c: Ctx, gate: Runtime, input: { githubId: number; decisi
     // Why the review failed, when it did: stored on the decision and logged (a code, never content).
     let failure: ModerationFailure | null = "no_provider";
     let cost: { upstream: Upstream; tokens: number; cashUsd: number; creditUsd: number } = { upstream: "luminal", tokens: 0, cashUsd: 0, creditUsd: 0 };
-    const provider: Upstream | undefined = providerReady("luminal", config, gate) ? "luminal" : config.openRouterApiKey ? "openrouter" : undefined;
-    const runReview = async (): Promise<{ answer: ModerationAnswer; failure: ModerationFailure | null }> => {
+    // ENG-806: the model's ready providers in order, not Luminal pinned first while it 503s.
+    const providers = internalDeepseekProviders(modelById(DEEPSEEK_MODEL)!, config, gate);
+    let provider: Upstream | undefined = providers[0];
+    const runReview = async (attemptProvider: Upstream | undefined): Promise<{ answer: ModerationAnswer; failure: ModerationFailure | null }> => {
       let answer = REVIEW_FAILED;
       let failure: ModerationFailure | null = "no_provider";
-      if (provider) {
+      if (attemptProvider) {
         try {
           // An empty answer usually means the reasoning used up the output tokens: one retry with more room.
           for (const reasoningRoom of [MODERATION_REASONING_ROOM, MODERATION_RETRY_ROOM]) {
-            const result = await internalDeepseek(c, config, provider, {
+            const result = await internalDeepseek(c, config, attemptProvider, {
               messages: moderationMessages(input.text, facts, config.detection),
               maxTokens: MODERATION_MAX_TOKENS,
               reasoningRoom,
@@ -7597,12 +7643,19 @@ async function moderate(c: Ctx, gate: Runtime, input: { githubId: number; decisi
       }
       return { answer, failure };
     };
-    let outcome = await runReview();
-    // A provider error (a 503, a timeout, a dropped connection) is often momentary: one more try before the 0.00 watch.
-    if (providerFailure(outcome.failure)) outcome = await runReview();
+    let outcome = await runReview(provider);
+    // A provider error (a 503, a timeout, a dropped connection) is often momentary: one more try
+    // before the 0.00 watch, on the next ready provider when there is one (ENG-806).
+    if (providerFailure(outcome.failure)) {
+      provider = providers[1] ?? providers[0];
+      outcome = await runReview(provider);
+    }
     answer = outcome.answer;
     failure = outcome.failure;
     if (failure) console.error(`moderation review failed: ${failure} (${provider ?? "no provider"})`);
+    // ENG-806: a review that still failed leaves a flagged account on "watch" unreviewed: a
+    // distinct alert to #product-eng, not just the per-person watch email.
+    if (failure) await reviewerDownAlert(c, failure, providers);
     let action: ModerationAction = moderationAction({
       answer,
       mode: config.moderation,
@@ -7634,6 +7687,28 @@ async function moderate(c: Ctx, gate: Runtime, input: { githubId: number; decisi
     console.log(`moderation review: ${answer.verdict} ${answer.confidence} ${action}${failure ? ` (failed: ${failure})` : ""}`);
   } catch (error) {
     console.error("moderation review failed", error instanceof Error ? error.name : "error");
+  }
+}
+
+/** How often a failed moderation reviewer posts its own alert to #product-eng while it stays down. */
+export const REVIEWER_DOWN_ALERT_WINDOW_MS = 60 * 60_000;
+
+/**
+ * ENG-806: the moderation reviewer still failed after its retry. A failed review is taken as
+ * "watch" and never blocks, so flagged accounts go unreviewed: email the owner and post a
+ * distinct "reviewer down" line to #product-eng (at most once an hour), besides the per-person
+ * watch email. Never throws.
+ */
+async function reviewerDownAlert(c: Ctx, failure: ModerationFailure, providers: readonly Upstream[]): Promise<void> {
+  try {
+    if (!(await directory(c).claimGuardAlert("moderation-reviewer-down", c.now(), REVIEWER_DOWN_ALERT_WINDOW_MS))) return;
+    const text = `dl free tier: moderation reviewer down (${failure}) — flagged accounts get "watch" and are not blocked until it works. Providers tried: ${providers.length > 0 ? providers.join(", ") : "none ready"}. Check provider status and GET /v1/admin/moderation?days=1.`;
+    const down: Alert = { subject: `dl free tier: moderation reviewer down (${failure})`, text };
+    await alert(c, [down]);
+    const slack = c.env.PRODUCT_ENG_WEBHOOK_URL ?? c.env.SLACK_ALERT_WEBHOOK_URL;
+    if (slack) await postSlackText(slack, `${PRODUCT_ENG_OWNER_MENTION} ${text}`, c.fetch, 5000, "reviewer down");
+  } catch (error) {
+    console.error("reviewer down alert failed", error instanceof Error ? error.name : "error");
   }
 }
 
