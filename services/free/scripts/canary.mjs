@@ -3,7 +3,8 @@
 //
 //   node services/free/scripts/canary.mjs --config=services/free/wrangler.cloudflare.jsonc [--api-base=https://api.dl.new]
 //        [--health-base=https://free.directionallylocal.com] [--migrations-changed[=true|false]]
-//        [--site-url=URL] [--skip-smoke] [--no-slack]
+//        [--site-url=URL] [--state-file=PATH] [--skip-smoke] [--no-slack]
+//   node services/free/scripts/canary.mjs --config=... --cleanup --state-file=PATH
 //
 // What it does:
 //   1. Reads the current deployment's version id (`wrangler deployments status --json`), then
@@ -23,15 +24,24 @@
 //   4. Fail if any forced probe fails twice in a row; or the new version has any exception while
 //      the current has 0; or (once both versions have >= 200 requests in the window,
 //      CANARY_MIN_REQUESTS) its exception rate or 5xx rate is higher than the current version's.
-//      The request counts are logged either way.
+//      The request counts are logged either way. The traffic check fails closed: a split gate
+//      fails when no GraphQL poll succeeded in the window, or when 2 polls in a row failed (a
+//      token that cannot read analytics never promotes). Forced probes are tagged
+//      `user-agent: dl-canary-probe`; the healthy probe requests sent to the new version are
+//      subtracted from its request count before rates are compared.
 //   5. Fail -> `wrangler versions deploy <current>@100% -y`, post to #product-eng (the Slack
 //      webhook secret, mentioning Ash) with the version ids, the check that failed and the
 //      numbers, and exit 1. Pass -> `<new>@100%`, run the existing smoke suite (smoke.mjs); a
-//      smoke failure rolls back the same way.
-//   6. If the diff touches `migrations` in the wrangler config (--migrations-changed) a split
-//      cannot be used (Durable Objects code can't run two versions safely across a migration):
-//      full deploy `<new>@100%`, forced probes for 5 min (CANARY_FULL_GATE_SECONDS, 300), same
-//      rollback. A Worker with no current deployment also takes this path.
+//      smoke failure rolls back the same way. A failed upload also posts (nothing moved).
+//   6. If the diff touches `migrations` in the wrangler config, or the commit carries a
+//      `Deploy: full` trailer, or the dispatch input `full_deploy` is set (--migrations-changed)
+//      a split cannot be used (Durable Objects code can't run two versions safely across a
+//      migration or a new DO method): full deploy `<new>@100%`, forced probes for 5 min
+//      (CANARY_FULL_GATE_SECONDS, 300), same rollback. A Worker with no current deployment also
+//      takes this path.
+//   7. A cancelled or timed-out job (SIGTERM/SIGINT) rolls back to `<current>@100%` and posts.
+//      `--cleanup` is the workflow's last-resort step: it reads the live deployment status and,
+//      if more than one version is live, puts the old id from `--state-file` back at 100%.
 //
 // Credentials (never printed):
 //   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID   wrangler + Workers analytics (GraphQL)
@@ -42,12 +52,15 @@
 //   plus the SMOKE_* credentials smoke.mjs needs (passed through to it)
 
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Ash's Slack id in #product-eng. */
 export const ASH_MENTION = "<@U0CM8BFKG85>";
+
+/** User-Agent on every forced probe, so probe traffic is identifiable in Cloudflare analytics. */
+export const PROBE_USER_AGENT = "dl-canary-probe";
 
 /** Both versions must have at least this many requests in the window before rates are compared. */
 export const DEFAULT_MIN_REQUESTS = 200;
@@ -118,6 +131,8 @@ export function parseArgs(argv) {
     minRequests: undefined,
     skipSmoke: false,
     noSlack: false,
+    cleanup: false,
+    stateFile: undefined,
     help: false,
   };
   for (const arg of argv) {
@@ -126,6 +141,8 @@ export function parseArgs(argv) {
     else if (arg.startsWith("--migrations-changed=")) args.migrationsChanged = boolOption(arg.slice("--migrations-changed=".length));
     else if (arg === "--skip-smoke") args.skipSmoke = true;
     else if (arg === "--no-slack") args.noSlack = true;
+    else if (arg === "--cleanup") args.cleanup = true;
+    else if (arg.startsWith("--state-file=")) args.stateFile = arg.slice("--state-file=".length);
     else if (arg.startsWith("--config=")) args.config = arg.slice("--config=".length);
     else if (arg.startsWith("--api-base=")) args.apiBase = arg.slice("--api-base=".length);
     else if (arg.startsWith("--health-base=")) args.healthBase = arg.slice("--health-base=".length);
@@ -214,6 +231,8 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     probeTimeoutMs: numberOption(env.CANARY_PROBE_TIMEOUT_MS, 30_000),
     skipSmoke: args.skipSmoke || boolOption(env.CANARY_SKIP_SMOKE),
     noSlack: args.noSlack || boolOption(env.CANARY_NO_SLACK),
+    cleanup: Boolean(args.cleanup),
+    stateFile: args.stateFile || String(env.CANARY_STATE_FILE ?? "").trim(),
     accountId: String(env.CLOUDFLARE_ACCOUNT_ID ?? "").trim(),
     apiToken: String(env.CLOUDFLARE_API_TOKEN ?? "").trim(),
     apiKey,
@@ -252,9 +271,9 @@ export function modelProbesFromPlans(body) {
   return probes;
 }
 
-/** The current version id from `wrangler deployments status --json` (null when there is none). */
-export function parseDeploymentStatus(json) {
-  const candidates = [];
+/** Every version in a `wrangler deployments status --json` answer: [{ versionId, percentage }]. */
+export function parseDeploymentVersions(json) {
+  const out = [];
   const visit = (node, depth) => {
     if (!node || typeof node !== "object" || depth > 5) return;
     if (Array.isArray(node)) {
@@ -264,12 +283,18 @@ export function parseDeploymentStatus(json) {
     if (Array.isArray(node.versions)) {
       for (const v of node.versions) {
         const id = v?.version_id ?? v?.versionId ?? v?.id;
-        if (typeof id === "string" && id) candidates.push({ versionId: id, percentage: Number.isFinite(Number(v?.percentage)) ? Number(v.percentage) : 0 });
+        if (typeof id === "string" && id) out.push({ versionId: id, percentage: Number.isFinite(Number(v?.percentage)) ? Number(v.percentage) : 0 });
       }
     }
     for (const key of ["deployments", "deployment", "result"]) visit(node[key], depth + 1);
   };
   visit(json, 0);
+  return out;
+}
+
+/** The current version id from `wrangler deployments status --json` (null when there is none). */
+export function parseDeploymentStatus(json) {
+  const candidates = parseDeploymentVersions(json);
   if (candidates.length === 0) {
     const single = json?.version_id ?? json?.versionId ?? json?.id;
     if (typeof single === "string" && single) return { versionId: single, percentage: 100 };
@@ -369,6 +394,12 @@ function trafficLine(newTraffic, currentTraffic) {
   return `traffic: new ${n.requests} req, ${n.exceptions} exceptions, ${n.serverErrors} 5xx; current ${c.requests} req, ${c.exceptions} exceptions, ${c.serverErrors} 5xx`;
 }
 
+function countsLine(info) {
+  const base = trafficLine(info.newTraffic, info.currentTraffic);
+  const probeOk = Math.max(0, Number(info.probeRequestsOk) || 0);
+  return probeOk > 0 ? `${base} (new includes ${probeOk} healthy canary probe requests, excluded from the rate comparison)` : base;
+}
+
 /**
  * The canary decision function.
  *
@@ -377,20 +408,37 @@ function trafficLine(newTraffic, currentTraffic) {
  *   newTraffic / currentTraffic: { requests, exceptions, serverErrors }   in the gate window
  *   minRequests: both versions need at least this many requests before rates are compared
  *   compareTraffic: false for a full deploy (no split, nothing to compare against)
+ *   trafficChecks: { polls, failures, consecutiveFailures, lastError? }   GraphQL poll outcomes
+ *   probeRequestsOk: healthy forced-probe requests sent to the new version (excluded from its
+ *                    request count before rates are compared; failures stay in the numerator)
+ *   final: true at the end of the gate window (enables the "no poll succeeded" rule)
  * Output: { ok, failures: [{ check, detail }], notes: [string] }
  *
  * Rules:
  *   - any forced probe failing twice in a row -> fail
+ *   - split gate, traffic check fails closed: 2 GraphQL polls in a row failed -> fail; at the end
+ *     of the window, no poll ran or no poll succeeded -> fail
  *   - new version has any exception while current has 0 -> fail (any sample size)
- *   - once both versions have >= minRequests requests: new exception rate > current -> fail;
- *     new 5xx rate > current -> fail
+ *   - once both versions have >= minRequests requests (new version's healthy probes excluded):
+ *     new exception rate > current -> fail; new 5xx rate > current -> fail
  *   - the counts are always reported in notes, even when the rate comparison is skipped
  */
-export function evaluateGate({ probes = [], newTraffic, currentTraffic, minRequests = DEFAULT_MIN_REQUESTS, compareTraffic = true } = {}) {
+export function evaluateGate({
+  probes = [],
+  newTraffic,
+  currentTraffic,
+  minRequests = DEFAULT_MIN_REQUESTS,
+  compareTraffic = true,
+  trafficChecks,
+  probeRequestsOk = 0,
+  final = true,
+} = {}) {
   const failures = [];
   const notes = [];
-  const n = normalizeTraffic(newTraffic);
+  const rawNew = normalizeTraffic(newTraffic);
   const c = normalizeTraffic(currentTraffic);
+  const probeOk = Math.max(0, Number(probeRequestsOk) || 0);
+  const n = { ...rawNew, requests: Math.max(0, rawNew.requests - probeOk) };
 
   for (const probe of Array.isArray(probes) ? probes : []) {
     const consecutive = Number(probe?.consecutiveFailures ?? 0);
@@ -400,11 +448,24 @@ export function evaluateGate({ probes = [], newTraffic, currentTraffic, minReque
     }
   }
 
-  notes.push(trafficLine(n, c));
+  notes.push(`${trafficLine(n, c)}${probeOk > 0 ? ` (new raw ${rawNew.requests} req incl. ${probeOk} healthy canary probe requests excluded)` : ""}`);
 
   if (!compareTraffic) {
     notes.push("traffic comparison skipped (no split: full deploy)");
     return { ok: failures.length === 0, failures, notes };
+  }
+
+  const checks = trafficChecks && typeof trafficChecks === "object" ? trafficChecks : null;
+  const polls = Math.max(0, Number(checks?.polls ?? 0));
+  const pollFailures = Math.max(0, Number(checks?.failures ?? 0));
+  const consecutivePollFailures = Math.max(0, Number(checks?.consecutiveFailures ?? 0));
+  const lastError = checks?.lastError ? ` (last: ${checks.lastError})` : "";
+  if (consecutivePollFailures >= 2) {
+    failures.push({ check: "traffic-check", detail: `${consecutivePollFailures} traffic checks in a row failed${lastError}` });
+  } else if (final && polls === 0) {
+    failures.push({ check: "traffic-check", detail: `no traffic check ran in the gate window${lastError}` });
+  } else if (final && pollFailures >= polls) {
+    failures.push({ check: "traffic-check", detail: `no traffic check succeeded (${pollFailures}/${polls} polls failed)${lastError}` });
   }
 
   if (n.exceptions > 0 && c.exceptions === 0) {
@@ -435,15 +496,31 @@ export function evaluateGate({ probes = [], newTraffic, currentTraffic, minReque
   return { ok: failures.length === 0, failures, notes };
 }
 
-/** The #product-eng Slack message for a canary outcome (promoted or rolled back). */
+/** The #product-eng Slack message for a canary outcome (promoted, rolled back, cancelled or upload failed). */
 export function buildSlackText(info) {
   const envLabel = info.environment ?? "prod";
   const newId = info.newVersionId ?? "unknown";
   const currentId = info.currentVersionId ?? "none";
-  const counts = trafficLine(info.newTraffic, info.currentTraffic);
+  const counts = countsLine(info);
   if (info.outcome === "promoted") {
     const gate = info.mode === "split" ? `after a clean ${Math.round(info.gateSeconds / 60)}-minute 5% gate` : `after a clean ${Math.round(info.gateSeconds / 60)}-minute forced-probe gate (full deploy)`;
     return `services/free canary promoted (${envLabel}): \`${newId}\` is at 100% ${gate}. Previous version \`${currentId}\`. ${counts}.${info.runUrl ? ` Run: ${info.runUrl}` : ""}`;
+  }
+  if (info.outcome === "upload_failed") {
+    const lines = [`${ASH_MENTION} services/free canary FAILED TO UPLOAD (${envLabel}): no traffic moved; the Worker stays on \`${currentId}\`@100%.`];
+    if (info.summary) lines.push(info.summary);
+    for (const failure of info.failures ?? []) lines.push(`- ${failure.check}: ${failure.detail}`);
+    if (info.runUrl) lines.push(`Run: ${info.runUrl}`);
+    return lines.join("\n");
+  }
+  if (info.outcome === "cancelled") {
+    const lines = [`${ASH_MENTION} services/free canary CANCELLED (${envLabel}): the job was stopped mid-canary; traffic is back on \`${currentId}\`@100%.`];
+    if (info.newVersionId) lines.push(`New version \`${newId}\` was not promoted.`);
+    if (info.summary) lines.push(info.summary);
+    for (const failure of info.failures ?? []) lines.push(`- ${failure.check}: ${failure.detail}`);
+    if (info.rollback) lines.push(`Rollback: \`${info.rollback}\``);
+    if (info.runUrl) lines.push(`Run: ${info.runUrl}`);
+    return lines.join("\n");
   }
   const lines = [`${ASH_MENTION} services/free canary ROLLED BACK (${envLabel}): \`${newId}\` failed and traffic is back on \`${currentId}\`@100%.`];
   if (info.summary) lines.push(info.summary);
@@ -532,8 +609,8 @@ export async function runProbeRound({ config, versionId, modelList = [], fetchIm
   const record = (name, ok, detail) => results.push({ name, ok, detail });
 
   const [health, plans] = await Promise.all([
-    fetchJson(fetchImpl, `${healthBase}/health`, { headers: { ...override, "cache-control": "no-cache" } }, timeoutMs),
-    fetchJson(fetchImpl, `${base}/v1/plans`, { headers: { ...override, "cache-control": "no-cache" } }, timeoutMs),
+    fetchJson(fetchImpl, `${healthBase}/health`, { headers: { ...override, "cache-control": "no-cache", "user-agent": PROBE_USER_AGENT } }, timeoutMs),
+    fetchJson(fetchImpl, `${base}/v1/plans`, { headers: { ...override, "cache-control": "no-cache", "user-agent": PROBE_USER_AGENT } }, timeoutMs),
   ]);
 
   if (health.status === 200 && health.body && health.body.ok === true) record("health", true, `GET /health 200 (${healthBase})`);
@@ -555,7 +632,7 @@ export async function runProbeRound({ config, versionId, modelList = [], fetchIm
       `${base}/v1/chat/completions`,
       {
         method: "POST",
-        headers: { ...override, authorization: `Bearer ${key}`, "content-type": "application/json" },
+        headers: { ...override, authorization: `Bearer ${key}`, "content-type": "application/json", "user-agent": PROBE_USER_AGENT },
         body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
       },
       timeoutMs,
@@ -579,7 +656,7 @@ export async function runProbeRound({ config, versionId, modelList = [], fetchIm
         `${base}/anthropic/v1/messages`,
         {
           method: "POST",
-          headers: { ...override, "x-api-key": config.claudeKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+          headers: { ...override, "x-api-key": config.claudeKey, "anthropic-version": "2023-06-01", "content-type": "application/json", "user-agent": PROBE_USER_AGENT },
           body: JSON.stringify({ model: "claude-sonnet-4-5", max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
         },
         timeoutMs,
@@ -693,7 +770,12 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
   let currentTraffic = { requests: 0, exceptions: 0, serverErrors: 0 };
   let nextTrafficAt = trafficMs;
   let trafficPolls = 0;
+  let trafficPollFailures = 0;
+  let trafficConsecutiveFailures = 0;
+  let lastTrafficError = "";
   let probeRounds = 0;
+  let probeOkRequests = 0;
+  let probeRequestsSent = 0;
 
   const record = (name, ok, detail) => {
     const prev = probeState.get(name) ?? { name, consecutiveFailures: 0, lastDetail: "" };
@@ -706,6 +788,8 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
     }
     probeState.set(name, prev);
   };
+
+  const trafficChecks = () => ({ polls: trafficPolls, failures: trafficPollFailures, consecutiveFailures: trafficConsecutiveFailures, lastError: lastTrafficError });
 
   const refreshTraffic = async (elapsed) => {
     if (mode !== "split") return;
@@ -722,20 +806,51 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
       const summary = summarizeTraffic(rows, [newVersionId, currentVersionId]);
       newTraffic = summary[newVersionId] ?? { requests: 0, exceptions: 0, serverErrors: 0 };
       currentTraffic = summary[currentVersionId] ?? { requests: 0, exceptions: 0, serverErrors: 0 };
+      trafficConsecutiveFailures = 0;
+      lastTrafficError = "";
       log(`[traffic t=${Math.round(elapsed / 1000)}s] ${trafficLine(newTraffic, currentTraffic)}`);
     } catch (error) {
-      log(`[traffic t=${Math.round(elapsed / 1000)}s] GraphQL check failed: ${firstLine(error?.message || String(error))} (retrying next cycle)`);
+      trafficPollFailures += 1;
+      trafficConsecutiveFailures += 1;
+      lastTrafficError = firstLine(error?.message || String(error));
+      log(`[traffic t=${Math.round(elapsed / 1000)}s] GraphQL check failed (${trafficConsecutiveFailures} in a row): ${lastTrafficError}`);
     }
   };
 
-  const finish = async (elapsed) => {
-    const decision = evaluateGate({
+  const decide = (final) =>
+    evaluateGate({
       probes: [...probeState.values()],
       newTraffic,
       currentTraffic,
       minRequests: config.minRequests,
       compareTraffic: mode === "split",
+      trafficChecks: trafficChecks(),
+      probeRequestsOk: probeOkRequests,
+      final,
     });
+
+  const isCancelled = () => typeof deps.isCancelled === "function" && deps.isCancelled();
+
+  const cancelledResult = (elapsed) => {
+    const signal = typeof deps.cancelSignal === "function" ? deps.cancelSignal() : "";
+    return {
+      ok: false,
+      cancelled: true,
+      failures: [{ check: "cancelled", detail: `received ${signal || "a cancel signal"}` }],
+      notes: [],
+      probes: [...probeState.values()],
+      newTraffic,
+      currentTraffic,
+      probeRounds,
+      trafficPolls,
+      trafficPollFailures,
+      probeOkRequests,
+      probeRequestsSent,
+      elapsedMs: elapsed,
+    };
+  };
+
+  const resultFor = (decision, elapsed) => {
     for (const note of decision.notes) log(`[gate t=${Math.round(elapsed / 1000)}s] ${note}`);
     return {
       ok: decision.ok,
@@ -746,21 +861,29 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
       currentTraffic,
       probeRounds,
       trafficPolls,
+      trafficPollFailures,
+      probeOkRequests,
+      probeRequestsSent,
       elapsedMs: elapsed,
     };
   };
 
   let round = 0;
   for (;;) {
+    if (isCancelled()) return cancelledResult(now() - startedAt);
     const target = startedAt + round * probeMs;
     if (target - startedAt >= gateMs) break;
     const wait = target - now();
     if (wait > 0) await deps.sleep(wait);
+    if (isCancelled()) return cancelledResult(now() - startedAt);
 
     const { results, modelList: nextModels } = await runProbeRound({ config, versionId: newVersionId, modelList, fetchImpl: deps.fetchImpl });
     modelList = nextModels;
     for (const result of results) record(result.name, result.ok, result.detail);
     probeRounds += 1;
+    probeRequestsSent += results.length;
+    probeOkRequests += results.filter((result) => result.ok).length;
+    if (isCancelled()) return cancelledResult(now() - startedAt);
     const elapsed = now() - startedAt;
     const failedNow = results.filter((result) => !result.ok);
     log(`[probe t=${Math.round(elapsed / 1000)}s] ${results.length - failedNow.length}/${results.length} ok${failedNow.length ? `; failed: ${failedNow.map((r) => `${r.name} (${r.detail})`).join("; ")}` : ""}`);
@@ -768,30 +891,75 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
     if (mode === "split" && elapsed >= nextTrafficAt) {
       await refreshTraffic(elapsed);
       nextTrafficAt += trafficMs;
+      if (isCancelled()) return cancelledResult(now() - startedAt);
     }
 
-    const decision = evaluateGate({
-      probes: [...probeState.values()],
-      newTraffic,
-      currentTraffic,
-      minRequests: config.minRequests,
-      compareTraffic: mode === "split",
-    });
-    if (!decision.ok) return finish(now() - startedAt);
+    const decision = decide(false);
+    if (!decision.ok) return resultFor(decision, now() - startedAt);
     round += 1;
   }
 
   const remaining = startedAt + gateMs - now();
   if (remaining > 0) await deps.sleep(remaining);
+  if (isCancelled()) return cancelledResult(now() - startedAt);
   const elapsed = now() - startedAt;
   if (mode === "split") await refreshTraffic(elapsed);
-  return finish(elapsed);
+  if (isCancelled()) return cancelledResult(now() - startedAt);
+  return resultFor(decide(true), elapsed);
+}
+
+function runUrlFromEnv() {
+  return process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+    ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+    : undefined;
+}
+
+/** Write the canary state file (best effort) so `--cleanup` knows the previous version id. */
+function writeStateFile(config, state, log) {
+  if (!present(config.stateFile)) return;
+  try {
+    writeFileSync(config.stateFile, JSON.stringify(state, null, 2));
+  } catch (error) {
+    log(`canary: could not write state file ${config.stateFile}: ${firstLine(error?.message || String(error))}`);
+  }
+}
+
+/** Read the canary state file ({} when missing or unreadable). */
+export function readStateFile(stateFile) {
+  if (!present(stateFile)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(stateFile, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function readDeployment(config, deps, log) {
+  let result;
+  try {
+    result = await deps.exec(wranglerArgs(config, ["deployments", "status", "--json"]));
+  } catch (error) {
+    log(`canary: could not read the current deployment: ${error?.message || String(error)}`);
+    return null;
+  }
+  if (result.code !== 0) {
+    const output = firstLine(`${result.stderr || ""} ${result.stdout || ""}`, 200);
+    log(`canary: no current deployment (wrangler deployments status exit ${result.code}${output ? `: ${output}` : ""})`);
+    return null;
+  }
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    log("canary: deployments status answer is not JSON");
+    return null;
+  }
 }
 
 /**
  * Run the whole canary: read current -> upload -> split/full -> gate -> promote + smoke or
  * rollback + Slack post. `deps` is injectable for tests (exec, fetchImpl, sleep, now, runSmoke,
- * log, sha).
+ * log, sha, onCancelReady).
  */
 export async function runCanary(config, deps = {}) {
   const log = deps.log ?? ((line) => console.log(line));
@@ -805,13 +973,16 @@ export async function runCanary(config, deps = {}) {
     runSmoke: deps.runSmoke,
     sha: deps.sha,
   };
-  const runUrl =
-    process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
-      ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
-      : undefined;
+  const runUrl = runUrlFromEnv();
+  const state = { currentVersionId: null, newVersionId: null, phase: "starting", updatedAt: new Date(now()).toISOString() };
+  const saveState = (patch) => {
+    Object.assign(state, patch, { updatedAt: new Date(now()).toISOString() });
+    writeStateFile(config, state, log);
+  };
 
   const current = await readCurrentVersion(config, d, log);
   const currentVersionId = current?.versionId ?? null;
+  saveState({ currentVersionId, phase: "current-read" });
   log(`canary: worker ${config.scriptName} (${config.environment}), config ${config.config}, api ${config.apiBase}`);
   log(`canary: old version id: ${currentVersionId ?? "(none)"}`);
   if (currentVersionId) log(`canary: rollback command: ${rollbackCommand(config, currentVersionId)}`);
@@ -820,13 +991,14 @@ export async function runCanary(config, deps = {}) {
   let mode = config.migrationsChanged || !currentVersionId ? "full" : "split";
   let gateSeconds = mode === "split" ? config.gateSeconds : config.fullGateSeconds;
 
-  const notifyRollback = async ({ summary, failures = [], newTraffic, currentTraffic, rollback }) => {
+  const notifySlack = async (outcome, { summary, failures = [], newTraffic, currentTraffic, rollback, probeRequestsOk } = {}) => {
     if (config.noSlack) return;
-    const text = buildSlackText({ outcome: "rolled_back", environment: config.environment, mode, gateSeconds, currentVersionId, newVersionId, failures, summary, newTraffic, currentTraffic, rollback, runUrl });
+    const text = buildSlackText({ outcome, environment: config.environment, mode, gateSeconds, currentVersionId, newVersionId, failures, summary, newTraffic, currentTraffic, rollback, runUrl, probeRequestsOk });
     const posted = await postSlack(config.slackWebhook, text, fetchImpl);
     if (!posted.posted) log(`canary: Slack post failed: ${posted.error}`);
-    else log("canary: Slack rollback post sent to #product-eng");
+    else log(`canary: Slack ${outcome} post sent to #product-eng`);
   };
+  const notifyRollback = (info = {}) => notifySlack("rolled_back", info);
 
   const doRollback = async (reason) => {
     if (!currentVersionId) {
@@ -834,28 +1006,64 @@ export async function runCanary(config, deps = {}) {
       return null;
     }
     const command = rollbackCommand(config, currentVersionId);
+    saveState({ phase: "rolling_back" });
     log(`canary: rolling back to ${currentVersionId}@100%: ${command}`);
     try {
       const result = await d.exec(wranglerArgs(config, ["versions", "deploy", `${currentVersionId}@100%`, "-y", "--message", `canary rollback: ${reason}`.slice(0, 120)]));
       if (result.code !== 0) {
+        saveState({ phase: "rollback_failed" });
         log(`canary: ROLLBACK COMMAND FAILED (exit ${result.code}): ${firstLine(`${result.stderr || ""} ${result.stdout || ""}`, 300)}`);
         log(`canary: run it by hand: ${command}`);
         return command;
       }
       log(`canary: rolled back to ${currentVersionId}@100%`);
+      saveState({ phase: "rolled_back" });
     } catch (error) {
+      saveState({ phase: "rollback_failed" });
       log(`canary: ROLLBACK COMMAND FAILED: ${error?.message || String(error)}`);
       log(`canary: run it by hand: ${command}`);
     }
     return command;
   };
 
+  // ENG-803 review: a cancelled or timed-out job (SIGTERM/SIGINT) must not leave the split live.
+  const cancel = { requested: false, signal: "", promise: null };
+  const cancelRun = (signalName) => {
+    if (cancel.promise) return cancel.promise;
+    cancel.requested = true;
+    cancel.signal = String(signalName || "signal");
+    cancel.promise = (async () => {
+      log(`canary: received ${cancel.signal}; rolling back to ${currentVersionId ?? "(none)"}@100%`);
+      let rollback = null;
+      if (currentVersionId) rollback = await doRollback(`cancelled (${cancel.signal})`);
+      await notifySlack("cancelled", {
+        summary: `The job was cancelled (${cancel.signal}) during the canary; the previous version was put back.`,
+        failures: [{ check: "cancelled", detail: `received ${cancel.signal}` }],
+        rollback,
+      });
+    })();
+    return cancel.promise;
+  };
+  if (typeof deps.onCancelReady === "function") deps.onCancelReady(cancelRun);
+  d.isCancelled = () => cancel.requested;
+  d.cancelSignal = () => cancel.signal;
+
   try {
     newVersionId = await uploadVersion(config, currentVersionId, d, log);
     log(`canary: uploaded new version id: ${newVersionId}`);
+    saveState({ newVersionId, phase: "uploaded" });
   } catch (error) {
-    log(`canary: upload failed: ${error?.message || String(error)}`);
-    return { ok: false, stage: "upload", error: error?.message || String(error), currentVersionId, newVersionId: null };
+    const message = error?.message || String(error);
+    log(`canary: upload failed: ${message}`);
+    await notifySlack("upload_failed", {
+      summary: "`wrangler versions upload` failed before any traffic moved (for example a Durable Object migration Cloudflare refuses to upload).",
+      failures: [{ check: "upload", detail: firstLine(message, 300) }],
+    });
+    return { ok: false, stage: "upload", error: message, currentVersionId, newVersionId: null };
+  }
+  if (cancel.requested) {
+    await cancelRun(cancel.signal);
+    return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
   }
 
   try {
@@ -864,59 +1072,143 @@ export async function runCanary(config, deps = {}) {
       await runWrangler(config, ["versions", "deploy", `${newVersionId}@5%`, `${currentVersionId}@95%`, "-y", "--message", "canary 5% split"], d, "wrangler versions deploy (split)");
       log(`canary: split live; rollback command if needed: ${rollbackCommand(config, currentVersionId)}`);
     } else {
-      const why = config.migrationsChanged ? "migrations changed" : "no current deployment";
+      const why = config.migrationsChanged ? "full deploy override (migrations changed / Deploy: full / full_deploy)" : "no current deployment";
       log(`canary: full deploy ${newVersionId}@100% (${why}; no split), forced-probe gate ${config.fullGateSeconds}s`);
       await runWrangler(config, ["versions", "deploy", `${newVersionId}@100%`, "-y", "--message", `canary full deploy (${why})`], d, "wrangler versions deploy (full)");
     }
+    saveState({ phase: "deployed" });
   } catch (error) {
     log(`canary: deploy failed: ${error?.message || String(error)}`);
     const rollback = await doRollback("deploy command failed");
     await notifyRollback({ summary: `The ${mode === "split" ? "split" : "full"} deploy command failed before the gate started.`, failures: [{ check: "deploy", detail: firstLine(error?.message || String(error), 300) }], rollback });
     return { ok: false, stage: "deploy", currentVersionId, newVersionId };
   }
+  if (cancel.requested) {
+    await cancelRun(cancel.signal);
+    return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
+  }
 
   const gate = await runGate({ config, mode, currentVersionId, newVersionId, deps: d, log });
+  if (gate.cancelled) {
+    await cancelRun(cancel.signal || "signal");
+    return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
+  }
   if (!gate.ok) {
     log(`canary: GATE FAILED after ${Math.round(gate.elapsedMs / 1000)}s: ${gate.failures.map((f) => `${f.check}: ${f.detail}`).join("; ")}`);
     const rollback = await doRollback("canary gate failed");
-    await notifyRollback({ summary: `The ${mode === "split" ? `${Math.round(config.gateSeconds / 60)}-minute 5% gate` : `${Math.round(config.fullGateSeconds / 60)}-minute forced-probe gate (full deploy)`} failed; the deploy was rolled back automatically.`, failures: gate.failures, newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback });
+    await notifyRollback({ summary: `The ${mode === "split" ? `${Math.round(config.gateSeconds / 60)}-minute 5% gate` : `${Math.round(config.fullGateSeconds / 60)}-minute forced-probe gate (full deploy)`} failed; the deploy was rolled back automatically.`, failures: gate.failures, newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback, probeRequestsOk: gate.probeOkRequests });
     return { ok: false, stage: "gate", failures: gate.failures, currentVersionId, newVersionId, gate };
   }
-  log(`canary: gate passed after ${Math.round(gate.elapsedMs / 1000)}s (${gate.probeRounds} probe rounds, ${gate.trafficPolls} traffic checks)`);
+  log(`canary: gate passed after ${Math.round(gate.elapsedMs / 1000)}s (${gate.probeRounds} probe rounds, ${gate.trafficPolls} traffic checks, ${gate.probeOkRequests} healthy probe requests excluded from the new version's count)`);
 
+  if (cancel.requested) {
+    await cancelRun(cancel.signal);
+    return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
+  }
   if (mode === "split") {
     log(`canary: promoting ${newVersionId}@100%`);
     try {
       await runWrangler(config, ["versions", "deploy", `${newVersionId}@100%`, "-y", "--message", "canary promote 100%"], d, "wrangler versions deploy (promote)");
+      saveState({ phase: "promoted" });
     } catch (error) {
       log(`canary: promote failed: ${error?.message || String(error)}`);
       const rollback = await doRollback("promote failed");
-      await notifyRollback({ summary: "The gate passed but the promote to 100% failed.", failures: [{ check: "promote", detail: firstLine(error?.message || String(error), 300) }], newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback });
+      await notifyRollback({ summary: "The gate passed but the promote to 100% failed.", failures: [{ check: "promote", detail: firstLine(error?.message || String(error), 300) }], newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback, probeRequestsOk: gate.probeOkRequests });
       return { ok: false, stage: "promote", currentVersionId, newVersionId, gate };
     }
+  } else {
+    saveState({ phase: "promoted" });
+  }
+  if (cancel.requested) {
+    await cancelRun(cancel.signal);
+    return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
   }
 
   if (!config.skipSmoke) {
     log("canary: running the post-deploy smoke suite");
     const smoke = runSmokeStep(config, d, log);
+    if (cancel.requested) {
+      await cancelRun(cancel.signal);
+      return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
+    }
     if (!smoke.ok) {
       log(`canary: SMOKE FAILED: ${smoke.detail}`);
       const rollback = await doRollback("smoke failed after promotion");
-      await notifyRollback({ summary: `The canary passed and \`${newVersionId}\` was promoted to 100%, then the post-deploy smoke suite failed (${smoke.detail}); the deploy was rolled back automatically.`, failures: [{ check: "smoke", detail: smoke.detail }], newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback });
+      await notifyRollback({ summary: `The canary passed and \`${newVersionId}\` was promoted to 100%, then the post-deploy smoke suite failed (${smoke.detail}); the deploy was rolled back automatically.`, failures: [{ check: "smoke", detail: smoke.detail }], newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback, probeRequestsOk: gate.probeOkRequests });
       return { ok: false, stage: "smoke", currentVersionId, newVersionId, gate };
     }
     log("canary: smoke passed");
   }
 
-  if (!config.noSlack) {
-    const text = buildSlackText({ outcome: "promoted", environment: config.environment, mode, gateSeconds, currentVersionId, newVersionId, newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, runUrl });
-    const posted = await postSlack(config.slackWebhook, text, fetchImpl);
-    if (!posted.posted) log(`canary: Slack post failed: ${posted.error}`);
-    else log("canary: Slack promote post sent to #product-eng");
-  }
-
+  await notifySlack("promoted", { newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, probeRequestsOk: gate.probeOkRequests });
+  saveState({ phase: "done" });
   log(`canary: DONE ${newVersionId} at 100% (previous ${currentVersionId ?? "none"})`);
   return { ok: true, stage: "done", mode, currentVersionId, newVersionId, gate };
+}
+
+/**
+ * Last-resort cleanup (the workflow step `if: cancelled() || failure()`): reads the live
+ * deployment and, if more than one version is live (a split was left behind), puts the previous
+ * version from the state file back at 100%. Posts to #product-eng when it had to roll back and
+ * the canary had not already done so.
+ */
+export async function runCleanup(config, deps = {}) {
+  const log = deps.log ?? ((line) => console.log(line));
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const d = { exec: deps.exec ?? defaultExec, fetchImpl, log };
+  const runUrl = runUrlFromEnv();
+  const state = readStateFile(config.stateFile);
+  const raw = await readDeployment(config, d, log);
+  if (!raw) {
+    log("canary cleanup: could not read the deployment status; nothing to do");
+    return { ok: true, rolledBack: false };
+  }
+  const live = parseDeploymentVersions(raw).filter((v) => v.percentage > 0);
+  const unique = [...new Map(live.map((v) => [v.versionId, v])).values()];
+  if (unique.length <= 1) {
+    log(`canary cleanup: one version live (${unique[0] ? `${unique[0].versionId}@${unique[0].percentage}%` : "none"}); nothing to do`);
+    return { ok: true, rolledBack: false };
+  }
+  log(`canary cleanup: ${unique.length} versions live (${unique.map((v) => `${v.versionId}@${v.percentage}%`).join(", ")})`);
+  const target = state.currentVersionId;
+  if (!present(target)) {
+    log("canary cleanup: more than one version is live but the state file has no previous version id; roll back by hand");
+    return { ok: false, rolledBack: false };
+  }
+  const command = rollbackCommand(config, target);
+  log(`canary cleanup: putting ${target}@100% back: ${command}`);
+  let rolledBack = false;
+  try {
+    const result = await d.exec(wranglerArgs(config, ["versions", "deploy", `${target}@100%`, "-y", "--message", "canary cleanup rollback"]));
+    if (result.code === 0) {
+      rolledBack = true;
+      log(`canary cleanup: rolled back to ${target}@100%`);
+    } else {
+      log(`canary cleanup: ROLLBACK COMMAND FAILED (exit ${result.code}): ${firstLine(`${result.stderr || ""} ${result.stdout || ""}`, 300)}`);
+      log(`canary cleanup: run it by hand: ${command}`);
+    }
+  } catch (error) {
+    log(`canary cleanup: ROLLBACK COMMAND FAILED: ${error?.message || String(error)}`);
+    log(`canary cleanup: run it by hand: ${command}`);
+  }
+  if (rolledBack && !config.noSlack && state.phase !== "rolled_back" && state.phase !== "done") {
+    const text = buildSlackText({
+      outcome: "rolled_back",
+      environment: config.environment,
+      mode: "split",
+      gateSeconds: config.gateSeconds,
+      currentVersionId: target,
+      newVersionId: state.newVersionId ?? null,
+      failures: [{ check: "cleanup", detail: "the job ended (cancelled, timed out or failed) while the split was live" }],
+      summary: "The canary job did not finish; the cleanup step put the previous version back at 100%.",
+      rollback: command,
+      runUrl,
+    });
+    const posted = await postSlack(config.slackWebhook, text, fetchImpl);
+    if (!posted.posted) log(`canary cleanup: Slack post failed: ${posted.error}`);
+    else log("canary cleanup: Slack rollback post sent to #product-eng");
+  }
+  return { ok: rolledBack, rolledBack };
 }
 
 async function main() {
@@ -928,7 +1220,8 @@ async function main() {
     process.exit(2);
   }
   if (args.help) {
-    console.log("Usage: node services/free/scripts/canary.mjs --config=PATH [--api-base=URL] [--health-base=URL] [--migrations-changed] [--site-url=URL] [--skip-smoke] [--no-slack]");
+    console.log("Usage: node services/free/scripts/canary.mjs --config=PATH [--api-base=URL] [--health-base=URL] [--migrations-changed] [--site-url=URL] [--state-file=PATH] [--skip-smoke] [--no-slack]");
+    console.log("       node services/free/scripts/canary.mjs --config=PATH --cleanup --state-file=PATH");
     console.log("See the header of services/free/scripts/canary.mjs for the steps, the gate and the env vars.");
     return;
   }
@@ -939,7 +1232,23 @@ async function main() {
     console.error(`canary: ${error.message}`);
     process.exit(2);
   }
-  const result = await runCanary(config);
+  if (args.cleanup) {
+    const result = await runCleanup(config);
+    if (!result.ok) process.exit(1);
+    return;
+  }
+  let cancelRun = null;
+  let stopping = false;
+  const onSignal = (signal) => {
+    if (stopping) return;
+    stopping = true;
+    console.log(`canary: received ${signal}; rolling back and exiting`);
+    const done = typeof cancelRun === "function" ? Promise.resolve(cancelRun(signal)).catch((error) => console.error(`canary: cancel handler failed: ${error?.message || String(error)}`)) : Promise.resolve();
+    done.finally(() => process.exit(1));
+  };
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  const result = await runCanary(config, { onCancelReady: (fn) => { cancelRun = fn; } });
   if (!result.ok) process.exit(1);
 }
 

@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ASH_MENTION,
+  PROBE_USER_AGENT,
   buildSlackText,
   deriveApiBase,
   deriveHealthBase,
@@ -14,12 +15,15 @@ import {
   modelProbesFromPlans,
   parseArgs,
   parseDeploymentStatus,
+  parseDeploymentVersions,
   parseUploadedVersionId,
   parseVersionList,
   pickNewVersionId,
   readConfig,
+  readStateFile,
   rollbackCommand,
   runCanary,
+  runCleanup,
   runProbeRound,
   summarizeTraffic,
   versionOverrideHeader,
@@ -48,16 +52,24 @@ const BASE_ENV: Record<string, string> = {
 
 const zero = { requests: 0, exceptions: 0, serverErrors: 0 };
 
+/** A healthy split gate's GraphQL poll history (1 poll, no failures). */
+const OK_TRAFFIC = { polls: 1, failures: 0, consecutiveFailures: 0 };
+
+/** evaluateGate with a healthy traffic-check history unless the test overrides it. */
+function decide(input: Parameters<typeof evaluateGate>[0] = {}) {
+  return evaluateGate({ trafficChecks: OK_TRAFFIC, ...input });
+}
+
 describe("evaluateGate: pass/fail table", () => {
   it("passes a clean window with no probes failing and no traffic", () => {
-    const decision = evaluateGate({ probes: [], newTraffic: zero, currentTraffic: zero });
+    const decision = decide({ probes: [], newTraffic: zero, currentTraffic: zero });
     assert.equal(decision.ok, true);
     assert.deepEqual(decision.failures, []);
     assert.match(decision.notes.join(" "), /traffic: new 0 req/);
   });
 
   it("passes when both versions have adequate traffic and the new version is clean", () => {
-    const decision = evaluateGate({
+    const decision = decide({
       probes: [{ name: "health", consecutiveFailures: 0 }, { name: "plans", consecutiveFailures: 0 }],
       newTraffic: { requests: 300, exceptions: 0, serverErrors: 0 },
       currentTraffic: { requests: 400, exceptions: 2, serverErrors: 3 },
@@ -67,12 +79,12 @@ describe("evaluateGate: pass/fail table", () => {
   });
 
   it("passes when the new version's exception and 5xx rates are lower or equal", () => {
-    const lower = evaluateGate({
+    const lower = decide({
       newTraffic: { requests: 300, exceptions: 1, serverErrors: 0 },
       currentTraffic: { requests: 400, exceptions: 5, serverErrors: 2 },
     });
     assert.equal(lower.ok, true, lower.failures.map((f) => f.detail).join("; "));
-    const equal5xx = evaluateGate({
+    const equal5xx = decide({
       newTraffic: { requests: 300, exceptions: 0, serverErrors: 5 },
       currentTraffic: { requests: 600, exceptions: 0, serverErrors: 10 },
     });
@@ -80,12 +92,12 @@ describe("evaluateGate: pass/fail table", () => {
   });
 
   it("passes when a probe failed once (only two in a row fail)", () => {
-    const decision = evaluateGate({ probes: [{ name: "plans", consecutiveFailures: 1, lastDetail: "GET /v1/plans 500" }], newTraffic: zero, currentTraffic: zero });
+    const decision = decide({ probes: [{ name: "plans", consecutiveFailures: 1, lastDetail: "GET /v1/plans 500" }], newTraffic: zero, currentTraffic: zero });
     assert.equal(decision.ok, true);
   });
 
   it("fails when any forced probe failed twice in a row", () => {
-    const decision = evaluateGate({
+    const decision = decide({
       probes: [
         { name: "health", consecutiveFailures: 0 },
         { name: "model:deepseek/deepseek-v4.1-flash-1214", consecutiveFailures: 2, lastDetail: "deepseek: 502" },
@@ -101,7 +113,7 @@ describe("evaluateGate: pass/fail table", () => {
   });
 
   it("fails on any exception on the new version while the current version has 0 (even with low samples)", () => {
-    const lowSample = evaluateGate({
+    const lowSample = decide({
       newTraffic: { requests: 40, exceptions: 1, serverErrors: 0 },
       currentTraffic: { requests: 50, exceptions: 0, serverErrors: 0 },
     });
@@ -109,7 +121,7 @@ describe("evaluateGate: pass/fail table", () => {
     assert.equal(lowSample.failures.some((f) => f.check === "exceptions"), true);
     assert.match(lowSample.notes.join(" "), /rate comparison skipped until both versions have >= 200 requests/);
 
-    const adequate = evaluateGate({
+    const adequate = decide({
       newTraffic: { requests: 300, exceptions: 1, serverErrors: 0 },
       currentTraffic: { requests: 400, exceptions: 0, serverErrors: 0 },
     });
@@ -118,7 +130,7 @@ describe("evaluateGate: pass/fail table", () => {
   });
 
   it("fails on a higher exception rate once both versions have >= 200 requests", () => {
-    const decision = evaluateGate({
+    const decision = decide({
       newTraffic: { requests: 300, exceptions: 5, serverErrors: 0 },
       currentTraffic: { requests: 400, exceptions: 5, serverErrors: 0 },
     });
@@ -128,7 +140,7 @@ describe("evaluateGate: pass/fail table", () => {
   });
 
   it("fails on a higher 5xx rate once both versions have >= 200 requests", () => {
-    const decision = evaluateGate({
+    const decision = decide({
       newTraffic: { requests: 300, exceptions: 0, serverErrors: 40 },
       currentTraffic: { requests: 400, exceptions: 0, serverErrors: 40 },
     });
@@ -141,7 +153,7 @@ describe("evaluateGate: pass/fail table", () => {
     // New version: 3 exceptions in 10 requests (30%) and 5 of 10 5xx; current: 1/50 exceptions,
     // 0/50 5xx. Current has exceptions, so the absolute rule does not fire, and both are under
     // 200 requests, so no rate comparison: pass, with the counts in the notes.
-    const decision = evaluateGate({
+    const decision = decide({
       newTraffic: { requests: 10, exceptions: 3, serverErrors: 5 },
       currentTraffic: { requests: 50, exceptions: 1, serverErrors: 0 },
     });
@@ -151,12 +163,12 @@ describe("evaluateGate: pass/fail table", () => {
   });
 
   it("compares rates at exactly 200 requests, not at 199", () => {
-    const at199 = evaluateGate({
+    const at199 = decide({
       newTraffic: { requests: 199, exceptions: 2, serverErrors: 0 },
       currentTraffic: { requests: 400, exceptions: 1, serverErrors: 0 },
     });
     assert.equal(at199.ok, true, "199 requests on the new version is still a low sample");
-    const at200 = evaluateGate({
+    const at200 = decide({
       newTraffic: { requests: 200, exceptions: 2, serverErrors: 0 },
       currentTraffic: { requests: 400, exceptions: 1, serverErrors: 0 },
     });
@@ -165,7 +177,7 @@ describe("evaluateGate: pass/fail table", () => {
   });
 
   it("skips the traffic comparison entirely for a full deploy (migrations changed)", () => {
-    const decision = evaluateGate({
+    const decision = decide({
       probes: [{ name: "plans", consecutiveFailures: 0 }],
       newTraffic: { requests: 300, exceptions: 10, serverErrors: 50 },
       currentTraffic: zero,
@@ -176,13 +188,67 @@ describe("evaluateGate: pass/fail table", () => {
   });
 
   it("reports several failures at once (probe + exception rule)", () => {
-    const decision = evaluateGate({
+    const decision = decide({
       probes: [{ name: "anthropic", consecutiveFailures: 2, lastDetail: "POST /anthropic/v1/messages 500" }],
       newTraffic: { requests: 250, exceptions: 2, serverErrors: 0 },
       currentTraffic: { requests: 300, exceptions: 0, serverErrors: 0 },
     });
     assert.equal(decision.ok, false);
     assert.deepEqual(decision.failures.map((f) => f.check).sort(), ["exception-rate", "exceptions", "probe:anthropic"]);
+  });
+
+  it("fails closed when the traffic check never succeeded (e.g. every GraphQL poll 403)", () => {
+    // No poll succeeded at all by the end of the window -> fail even with clean probes and traffic.
+    const allFailed = decide({ newTraffic: zero, currentTraffic: zero, trafficChecks: { polls: 3, failures: 3, consecutiveFailures: 2, lastError: "GraphQL answered 403" }, final: true });
+    assert.equal(allFailed.ok, false);
+    assert.equal(allFailed.failures.some((f) => f.check === "traffic-check"), true);
+    assert.match(allFailed.failures.find((f) => f.check === "traffic-check")!.detail, /2 traffic checks in a row failed.*403/);
+
+    // One poll only, and it failed: the final decision fails.
+    const singleFailed = decide({ newTraffic: zero, currentTraffic: zero, trafficChecks: { polls: 1, failures: 1, consecutiveFailures: 1, lastError: "GraphQL answered 403" }, final: true });
+    assert.equal(singleFailed.ok, false);
+    assert.match(singleFailed.failures.find((f) => f.check === "traffic-check")!.detail, /no traffic check succeeded \(1\/1 polls failed\)/);
+
+    // No traffic check at all in a split window: fail closed, even when trafficChecks is missing.
+    const missing = decide({ newTraffic: zero, currentTraffic: zero, trafficChecks: undefined });
+    assert.equal(missing.ok, false);
+    assert.match(missing.failures.find((f) => f.check === "traffic-check")!.detail, /no traffic check ran/);
+
+    // Mid-gate, a single failed poll is allowed to recover; zero polls so far is fine.
+    const firstFailedMidGate = decide({ newTraffic: zero, currentTraffic: zero, trafficChecks: { polls: 1, failures: 1, consecutiveFailures: 1 }, final: false });
+    assert.equal(firstFailedMidGate.ok, true);
+    const beforeFirstPoll = decide({ newTraffic: zero, currentTraffic: zero, trafficChecks: { polls: 0, failures: 0, consecutiveFailures: 0 }, final: false });
+    assert.equal(beforeFirstPoll.ok, true);
+
+    // A failure followed by a success (consecutive 0) passes.
+    const recovered = decide({ newTraffic: zero, currentTraffic: zero, trafficChecks: { polls: 2, failures: 1, consecutiveFailures: 0 }, final: true });
+    assert.equal(recovered.ok, true);
+
+    // A full deploy has no traffic check to fail closed on.
+    const full = decide({ newTraffic: zero, currentTraffic: zero, compareTraffic: false, trafficChecks: { polls: 0, failures: 0, consecutiveFailures: 0 }, final: true });
+    assert.equal(full.ok, true);
+  });
+
+  it("excludes healthy canary probe requests from the new version's count before rates", () => {
+    // 250 raw new requests, 100 of them healthy probes -> 150 real requests, under the 200 threshold.
+    const traffic = { requests: 250, exceptions: 2, serverErrors: 0 };
+    const current = { requests: 400, exceptions: 1, serverErrors: 0 };
+    const counted = decide({ newTraffic: traffic, currentTraffic: current, probeRequestsOk: 0 });
+    assert.equal(counted.ok, false, "without the exclusion 250/2 vs 400/1 compares and fails");
+    assert.equal(counted.failures.some((f) => f.check === "exception-rate"), true);
+    const excluded = decide({ newTraffic: traffic, currentTraffic: current, probeRequestsOk: 100 });
+    assert.equal(excluded.ok, true, "150 real requests is below the 200 threshold");
+    assert.match(excluded.notes.join(" "), /new 150 req, 2 exceptions, 0 5xx; current 400 req, 1 exceptions, 0 5xx/);
+    assert.match(excluded.notes.join(" "), /new raw 250 req incl\. 100 healthy canary probe requests excluded/);
+    assert.match(excluded.notes.join(" "), /rate comparison skipped until both versions have >= 200 requests \(new 150, current 400\)/);
+  });
+
+  it("a probe failure is not excluded from the new version's counts", () => {
+    // Only healthy probes are subtracted; a new-version exception with current 0 still fails at
+    // any sample size, and a failed probe (left in the numerator) cannot be diluted away.
+    const decision = decide({ newTraffic: { requests: 100, exceptions: 1, serverErrors: 0 }, currentTraffic: { requests: 100, exceptions: 0, serverErrors: 0 }, probeRequestsOk: 50 });
+    assert.equal(decision.ok, false);
+    assert.equal(decision.failures.some((f) => f.check === "exceptions"), true);
   });
 });
 
@@ -194,6 +260,11 @@ describe("parsing helpers", () => {
     assert.deepEqual(parseDeploymentStatus({ version_id: OLD }), { versionId: OLD, percentage: 100 });
     assert.equal(parseDeploymentStatus({}), null);
     assert.equal(parseDeploymentStatus(null), null);
+    assert.deepEqual(parseDeploymentVersions({ versions: [{ version_id: OLD, percentage: 95 }, { version_id: NEW, percentage: 5 }] }), [
+      { versionId: OLD, percentage: 95 },
+      { versionId: NEW, percentage: 5 },
+    ]);
+    assert.deepEqual(parseDeploymentVersions({}), []);
   });
 
   it("reads the new version id from wrangler versions upload output", () => {
@@ -278,6 +349,14 @@ describe("parsing helpers", () => {
     assert.equal(flagged.skipSmoke, true);
     assert.equal(parseArgs(["--migrations-changed"]).migrationsChanged, true);
     assert.throws(() => parseArgs(["--nope"]), /unknown argument/);
+
+    const cleanup = parseArgs([`--config=${PROD_CONFIG}`, "--cleanup", "--state-file=/tmp/canary-state.json"]);
+    assert.equal(cleanup.cleanup, true);
+    assert.equal(cleanup.stateFile, "/tmp/canary-state.json");
+    const cleanupConfig = readConfig(BASE_ENV, cleanup);
+    assert.equal(cleanupConfig.cleanup, true);
+    assert.equal(cleanupConfig.stateFile, "/tmp/canary-state.json");
+    assert.equal(readConfig({ ...BASE_ENV, CANARY_STATE_FILE: "/tmp/env-state.json" }, parseArgs([`--config=${PROD_CONFIG}`])).stateFile, "/tmp/env-state.json");
   });
 
   it("builds the version override header and the rollback command", () => {
@@ -365,6 +444,39 @@ describe("buildSlackText", () => {
     assert.ok(text.includes(NEW) && text.includes("100%"));
     assert.equal(text.includes(ASH_MENTION), false);
   });
+
+  it("upload failure text mentions Ash, the old version staying at 100% and the error", () => {
+    const text = buildSlackText({
+      outcome: "upload_failed",
+      environment: "prod",
+      currentVersionId: OLD,
+      newVersionId: null,
+      failures: [{ check: "upload", detail: "wrangler versions upload failed (exit 1): migration v4 missing" }],
+      summary: "`wrangler versions upload` failed before any traffic moved.",
+      runUrl: "https://github.com/directionally-local/installer/actions/runs/2",
+    });
+    assert.match(text, new RegExp(ASH_MENTION));
+    assert.match(text, /FAILED TO UPLOAD \(prod\)/);
+    assert.ok(text.includes(OLD) && text.includes("100%"));
+    assert.match(text, /upload: wrangler versions upload failed/);
+    assert.match(text, /actions\/runs\/2/);
+  });
+
+  it("cancelled text mentions Ash, the rollback to the old version and the signal", () => {
+    const text = buildSlackText({
+      outcome: "cancelled",
+      environment: "prod",
+      currentVersionId: OLD,
+      newVersionId: NEW,
+      failures: [{ check: "cancelled", detail: "received SIGTERM" }],
+      rollback: `npx --yes wrangler@4.156.2 versions deploy ${OLD}@100% -y -c cfg`,
+    });
+    assert.match(text, new RegExp(ASH_MENTION));
+    assert.match(text, /CANCELLED \(prod\)/);
+    assert.ok(text.includes(OLD) && text.includes(NEW));
+    assert.match(text, /received SIGTERM/);
+    assert.match(text, /Rollback:/);
+  });
 });
 
 function probeConfig(overrides: Record<string, string> = {}) {
@@ -411,6 +523,7 @@ describe("runProbeRound", () => {
     assert.match(results.find((r) => r.name === "health")!.detail, /^GET \/health 200/);
     for (const request of seen) {
       assert.equal(request.headers["Cloudflare-Workers-Version-Overrides"], `directionallylocal-free="${NEW}"`, `${request.url} carries the version override`);
+      assert.equal(request.headers["user-agent"], PROBE_USER_AGENT, `${request.url} is tagged as a canary probe`);
     }
     const chat = seen.filter((r) => r.url.endsWith("/v1/chat/completions"));
     assert.equal(chat.find((r) => r.body.model === "moonshotai/kimi-k3.1-pro")!.headers.authorization, `Bearer ${BASE_ENV.SMOKE_API_KEY}`);
@@ -483,61 +596,66 @@ describe("runProbeRound", () => {
   });
 });
 
+function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput?: unknown; deployFails?: boolean; uploadFails?: boolean } = {}) {
+  const calls: string[][] = [];
+  const status = options.status ?? { versions: [{ version_id: OLD, percentage: 100 }] };
+  const uploadOutput = options.uploadOutput ?? `Uploaded directionallylocal-free (1 sec)\nWorker Version ID: ${NEW}\n`;
+  const listOutput = options.listOutput ?? [{ id: NEW, metadata: { created_on: "2026-12-19T06:00:02Z" } }, { id: OLD, metadata: { created_on: "2026-12-18T10:00:00Z" } }];
+  const exec = async (args: string[]) => {
+    calls.push(args);
+    if (args.includes("deployments") && args.includes("status")) return { code: 0, stdout: JSON.stringify(status), stderr: "" };
+    if (args.includes("versions") && args.includes("upload")) {
+      if (options.uploadFails) return { code: 1, stdout: "", stderr: "migration v4 cannot be skipped" };
+      return { code: 0, stdout: uploadOutput, stderr: "" };
+    }
+    if (args.includes("versions") && args.includes("list")) return { code: 0, stdout: JSON.stringify(listOutput), stderr: "" };
+    if (args.includes("versions") && args.includes("deploy")) {
+      if (options.deployFails) return { code: 1, stdout: "", stderr: "deploy exploded" };
+      return { code: 0, stdout: "deployed", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  return { exec, calls };
+}
+
+function makeFetch(options: { plansStatus?: number; chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void } = {}) {
+  const trafficRows = options.trafficRows ?? [
+    { dimensions: { scriptVersion: NEW, status: "success", httpResponseStatus: 200 }, sum: { requests: 100, errors: 0 } },
+    { dimensions: { scriptVersion: OLD, status: "success", httpResponseStatus: 200 }, sum: { requests: 500, errors: 0 } },
+  ];
+  return async (url: string | URL, init: any = {}) => {
+    const href = String(url);
+    if (href.startsWith("https://hooks.slack.test/")) {
+      options.onSlack?.(JSON.parse(init.body).text);
+      return new Response("ok", { status: 200 });
+    }
+    if (href === "https://free.directionallylocal.com/health") return new Response(JSON.stringify({ ok: true, service: "free", version: "0.1.0" }), { status: 200 });
+    if (href === "https://api.dl.new/v1/plans") {
+      const status = options.plansStatus ?? 200;
+      return status === 200 ? new Response(JSON.stringify(plansBody()), { status }) : new Response("exploded", { status });
+    }
+    if (href === "https://api.dl.new/v1/chat/completions") {
+      const status = options.chatStatus ?? 200;
+      return status === 200 ? new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status }) : new Response("bad", { status });
+    }
+    if (href === "https://api.dl.new/anthropic/v1/messages") return new Response(JSON.stringify({ type: "message", content: [{ type: "text", text: "ok" }] }), { status: 200 });
+    if (href === "https://api.cloudflare.com/client/v4/graphql") {
+      options.onGraphql?.();
+      if (options.graphqlStatus && options.graphqlStatus !== 200) return new Response("forbidden", { status: options.graphqlStatus });
+      return new Response(JSON.stringify({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: trafficRows }] } }, errors: null }), { status: 200 });
+    }
+    throw new Error(`unexpected fetch ${href}`);
+  };
+}
+
+function makeClock() {
+  let t = 1_700_000_000_000;
+  return { now: () => t, sleep: async (ms: number) => { t += ms; } };
+}
+
+const fastArgs = [`--config=${PROD_CONFIG}`, "--gate-seconds=2", "--probe-interval-seconds=1", "--traffic-interval-seconds=1", "--min-requests=1"];
+
 describe("runCanary (fake wrangler, fetch and clock)", () => {
-  function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput?: unknown; deployFails?: boolean } = {}) {
-    const calls: string[][] = [];
-    const status = options.status ?? { versions: [{ version_id: OLD, percentage: 100 }] };
-    const uploadOutput = options.uploadOutput ?? `Uploaded directionallylocal-free (1 sec)\nWorker Version ID: ${NEW}\n`;
-    const listOutput = options.listOutput ?? [{ id: NEW, metadata: { created_on: "2026-12-19T06:00:02Z" } }, { id: OLD, metadata: { created_on: "2026-12-18T10:00:00Z" } }];
-    const exec = async (args: string[]) => {
-      calls.push(args);
-      if (args.includes("deployments") && args.includes("status")) return { code: 0, stdout: JSON.stringify(status), stderr: "" };
-      if (args.includes("versions") && args.includes("upload")) return { code: 0, stdout: uploadOutput, stderr: "" };
-      if (args.includes("versions") && args.includes("list")) return { code: 0, stdout: JSON.stringify(listOutput), stderr: "" };
-      if (args.includes("versions") && args.includes("deploy")) {
-        if (options.deployFails) return { code: 1, stdout: "", stderr: "deploy exploded" };
-        return { code: 0, stdout: "deployed", stderr: "" };
-      }
-      return { code: 0, stdout: "", stderr: "" };
-    };
-    return { exec, calls };
-  }
-
-  function makeFetch(options: { plansStatus?: number; chatStatus?: number; trafficRows?: unknown[]; onSlack?: (text: string) => void; onGraphql?: () => void } = {}) {
-    const trafficRows = options.trafficRows ?? [
-      { dimensions: { scriptVersion: NEW, status: "success", httpResponseStatus: 200 }, sum: { requests: 100, errors: 0 } },
-      { dimensions: { scriptVersion: OLD, status: "success", httpResponseStatus: 200 }, sum: { requests: 500, errors: 0 } },
-    ];
-    return async (url: string | URL, init: any = {}) => {
-      const href = String(url);
-      if (href.startsWith("https://hooks.slack.test/")) {
-        options.onSlack?.(JSON.parse(init.body).text);
-        return new Response("ok", { status: 200 });
-      }
-      if (href === "https://free.directionallylocal.com/health") return new Response(JSON.stringify({ ok: true, service: "free", version: "0.1.0" }), { status: 200 });
-      if (href === "https://api.dl.new/v1/plans") {
-        const status = options.plansStatus ?? 200;
-        return status === 200 ? new Response(JSON.stringify(plansBody()), { status }) : new Response("exploded", { status });
-      }
-      if (href === "https://api.dl.new/v1/chat/completions") {
-        const status = options.chatStatus ?? 200;
-        return status === 200 ? new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status }) : new Response("bad", { status });
-      }
-      if (href === "https://api.dl.new/anthropic/v1/messages") return new Response(JSON.stringify({ type: "message", content: [{ type: "text", text: "ok" }] }), { status: 200 });
-      if (href === "https://api.cloudflare.com/client/v4/graphql") {
-        options.onGraphql?.();
-        return new Response(JSON.stringify({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: trafficRows }] } }, errors: null }), { status: 200 });
-      }
-      throw new Error(`unexpected fetch ${href}`);
-    };
-  }
-
-  function makeClock() {
-    let t = 1_700_000_000_000;
-    return { now: () => t, sleep: async (ms: number) => { t += ms; } };
-  }
-
-  const fastArgs = [`--config=${PROD_CONFIG}`, "--gate-seconds=2", "--probe-interval-seconds=1", "--traffic-interval-seconds=1", "--min-requests=1"];
 
   it("good build: splits 5/95, gates, promotes to 100%, runs smoke and posts the promote", async () => {
     const config = readConfig(BASE_ENV, parseArgs(fastArgs));
@@ -719,5 +837,187 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
     assert.equal(deploys.length, 1);
     assert.ok(deploys[0]!.includes(`${NEW}@100%`));
+  });
+
+  it("every GraphQL poll 403 (token cannot read analytics): gate fails closed and rolls back", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ graphqlStatus: 403, onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a failed gate"); },
+      log: () => {},
+    });
+    assert.equal(result.ok, false, "probes alone must never promote when the traffic check cannot run");
+    assert.equal(result.stage, "gate");
+    assert.equal(result.failures!.some((f) => f.check === "traffic-check"), true);
+    assert.equal(result.gate!.trafficPolls, 2);
+    assert.equal(result.gate!.trafficPollFailures, 2);
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.ok(deploys.at(-1)!.includes(`${OLD}@100%`), "rolled back to the current version at 100%");
+    assert.equal(deploys.some((args) => args.includes(`${NEW}@100%`)), false, "never promoted");
+    assert.equal(slack.length, 1);
+    assert.ok(slack[0]!.includes(ASH_MENTION));
+    assert.match(slack[0]!, /ROLLED BACK \(prod\)/);
+    assert.match(slack[0]!, /traffic-check/);
+    assert.match(slack[0]!, /403/);
+  });
+
+  it("SIGTERM mid-gate: rolls back to current@100%, posts once and stops the gate", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const slack: string[] = [];
+    let cancelFn: ((signal: string) => Promise<void>) | null = null;
+    let triggered = false;
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: async (ms: number) => {
+        clock.sleep(ms);
+        if (!triggered && cancelFn) {
+          triggered = true;
+          await cancelFn("SIGTERM");
+        }
+      },
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a cancel"); },
+      log: () => {},
+      onCancelReady: (fn: (signal: string) => Promise<void>) => { cancelFn = fn; },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "cancelled");
+    assert.equal(triggered, true);
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.ok(deploys[0]!.includes(`${NEW}@5%`) && deploys[0]!.includes(`${OLD}@95%`));
+    assert.ok(deploys.at(-1)!.includes(`${OLD}@100%`), "the cancel handler puts the current version back at 100%");
+    assert.equal(slack.length, 1, "exactly one Slack post on cancel");
+    assert.ok(slack[0]!.includes(ASH_MENTION));
+    assert.match(slack[0]!, /CANCELLED \(prod\)/);
+    assert.match(slack[0]!, /received SIGTERM/);
+  });
+
+  it("upload failure posts to #product-eng and leaves traffic where it was", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec, calls } = makeExec({ uploadFails: true });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a failed upload"); },
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "upload");
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false, "no deploy command on upload failure");
+    assert.equal(slack.length, 1);
+    assert.ok(slack[0]!.includes(ASH_MENTION));
+    assert.match(slack[0]!, /FAILED TO UPLOAD \(prod\)/);
+    assert.ok(slack[0]!.includes(OLD) && slack[0]!.includes("100%"));
+    assert.match(slack[0]!, /migration v4 cannot be skipped/);
+  });
+
+  it("writes the state file (old id, new id, phase) for the cleanup step", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-state-"));
+    const statePath = join(dir, "canary-state.json");
+    const config = readConfig(BASE_ENV, parseArgs([...fastArgs, `--state-file=${statePath}`]));
+    const { exec } = makeExec();
+    const clock = makeClock();
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const state = readStateFile(statePath);
+    assert.equal(state.currentVersionId, OLD);
+    assert.equal(state.newVersionId, NEW);
+    assert.equal(state.phase, "done");
+  });
+});
+
+describe("runCleanup (workflow step if: cancelled() || failure())", () => {
+  function cleanupConfig(statePath: string) {
+    return readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, `--state-file=${statePath}`]));
+  }
+
+  function writeState(dir: string, state: Record<string, unknown>) {
+    const statePath = join(dir, "canary-state.json");
+    writeFileSync(statePath, JSON.stringify(state));
+    return statePath;
+  }
+
+  it("split left live: puts the previous version back at 100% and posts once", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = writeState(dir, { currentVersionId: OLD, newVersionId: NEW, phase: "deployed" });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: OLD, percentage: 95 }, { version_id: NEW, percentage: 5 }] } });
+    const slack: string[] = [];
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.rolledBack, true);
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.equal(deploys.length, 1);
+    assert.ok(deploys[0]!.includes(`${OLD}@100%`));
+    assert.equal(slack.length, 1);
+    assert.ok(slack[0]!.includes(ASH_MENTION));
+    assert.match(slack[0]!, /ROLLED BACK \(prod\)/);
+    assert.match(slack[0]!, /cleanup/);
+  });
+
+  it("one version live: nothing to do", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = writeState(dir, { currentVersionId: OLD, newVersionId: NEW, phase: "done" });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: OLD, percentage: 100 }] } });
+    const slack: string[] = [];
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false);
+    assert.equal(slack.length, 0);
+  });
+
+  it("does not post again when the signal handler already rolled back and posted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = writeState(dir, { currentVersionId: OLD, newVersionId: NEW, phase: "rolled_back" });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: OLD, percentage: 95 }, { version_id: NEW, percentage: 5 }] } });
+    const slack: string[] = [];
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.rolledBack, true, "still puts the old version back");
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy") && args.includes(`${OLD}@100%`)), true);
+    assert.equal(slack.length, 0, "no duplicate Slack post");
+  });
+
+  it("split live but no previous version id in the state file: fails loudly, no deploy", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = writeState(dir, { phase: "deployed" });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: OLD, percentage: 95 }, { version_id: NEW, percentage: 5 }] } });
+    const result = await runCleanup(cleanupConfig(statePath), {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false);
   });
 });
