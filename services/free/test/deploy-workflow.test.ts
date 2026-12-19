@@ -57,6 +57,13 @@ describe("preflight --ci", () => {
     assert.deepEqual(errors, ["SMOKE_API_KEY"]);
     for (const value of Object.values(FULL_CI_ENV)) assert.equal(errors.join(" ").includes(value), false);
   });
+
+  it("does not require an admin credential with --allow-no-admin (the prod smoke does no admin read)", () => {
+    const noAdmin = { ...FULL_CI_ENV, SMOKE_ADMIN_REFRESH_TOKEN: "", SMOKE_ADMIN_TOKEN: "" };
+    assert.deepEqual(ciPreflightErrors(noAdmin), ["SMOKE_ADMIN_REFRESH_TOKEN or SMOKE_ADMIN_TOKEN"]);
+    assert.deepEqual(ciPreflightErrors(noAdmin, { allowNoAdmin: true }), []);
+    assert.deepEqual(ciPreflightErrors({ ...noAdmin, SMOKE_API_KEY: "" }, { allowNoAdmin: true }), ["SMOKE_API_KEY"]);
+  });
 });
 
 describe("preflight --worker", () => {
@@ -74,12 +81,14 @@ describe("preflight --worker", () => {
   });
 
   it("parses CLI flags and requires exactly one mode", () => {
-    assert.deepEqual(parsePreflightArgs(["--ci"]), { ci: true, worker: false, config: "services/free/wrangler.cloudflare.jsonc", help: false });
+    assert.deepEqual(parsePreflightArgs(["--ci"]), { ci: true, worker: false, config: "services/free/wrangler.cloudflare.jsonc", help: false, allowNoAdmin: false });
+    assert.equal(parsePreflightArgs(["--ci", "--allow-no-admin"]).allowNoAdmin, true);
     assert.deepEqual(parsePreflightArgs(["--worker", "--config=services/free/.wrangler.staging.jsonc"]), {
       ci: false,
       worker: true,
       config: "services/free/.wrangler.staging.jsonc",
       help: false,
+      allowNoAdmin: false,
     });
     assert.deepEqual(parsePreflightArgs(["--help"]).help, true);
     assert.throws(() => parsePreflightArgs([]), /exactly one/);
@@ -184,25 +193,39 @@ describe("deploy-free workflow", () => {
     assert.match(prodJob, /if: needs\.changes\.outputs\.run == 'true' && \(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name != 'workflow_dispatch'\)/);
   });
 
-  it("mints admin tokens, then seeds staging's settings from prod before the staging smoke (ENG-802)", () => {
+  it("mints a staging admin token from the staging key, checks the dl-test seed freshness, then smokes staging (ENG-802)", () => {
     const stagingJob = workflow.slice(stagingAt, prodAt);
+    const prodJob = workflow.slice(prodAt);
     const mintAt = stagingJob.indexOf("mint-admin-token.mjs");
     const preflightAt = stagingJob.indexOf("preflight.mjs --ci");
     const deployAt = stagingJob.indexOf("deploy -c \"$STAGING_CONFIG\"");
     const workerPreflightAt = stagingJob.indexOf("preflight.mjs --worker");
-    const seedAt = stagingJob.indexOf("seed-staging-config.mjs");
+    const seedCheckAt = stagingJob.indexOf("seed-staging-config.mjs --check");
     const smokeAt = stagingJob.indexOf("smoke.mjs --staging");
     assert.ok(mintAt > 0 && mintAt < preflightAt, "the staging admin token is minted before the CI preflight checks it");
-    assert.ok(seedAt > workerPreflightAt && seedAt < smokeAt, "the seed runs after the Worker preflight and before the staging smoke");
-    assert.ok(deployAt < seedAt);
-    assert.match(stagingJob, /seed-staging-config\.mjs --prod-url=https:\/\/free\.directionallylocal\.com --staging-url=https:\/\/api-staging\.dl\.new/);
-    assert.match(stagingJob, /secrets\.PROD_ADMIN_REFRESH_TOKEN/);
+    assert.ok(seedCheckAt > workerPreflightAt && seedCheckAt < smokeAt, "the seed freshness check runs after the Worker preflight and before the staging smoke");
+    assert.ok(deployAt < seedCheckAt);
+    assert.match(stagingJob, /seed-staging-config\.mjs --check --staging-url=https:\/\/api-staging\.dl\.new --max-age-seconds=900/);
     assert.match(stagingJob, /secrets\.STAGING_ADMIN_SIGNING_KEY/);
-    assert.match(stagingJob, /secrets\.PROD_ADMIN_SIGNING_KEY/);
     assert.match(stagingJob, /smoke\.mjs --staging --api-base=https:\/\/api-staging\.dl\.new --site-url=https:\/\/staging\.dl\.new --wait-probes=420/);
     // The minted SMOKE_ADMIN_TOKEN flows from $GITHUB_ENV; a step-level env: line would blank it.
     assert.equal(stagingJob.includes("SMOKE_ADMIN_TOKEN: ${{ secrets.SMOKE_ADMIN_TOKEN }}"), false);
-    // The prod job mints its admin token too (a no-op when the environment uses SMOKE_ADMIN_REFRESH_TOKEN).
-    assert.match(workflow.slice(prodAt), /mint-admin-token\.mjs --key-env=ADMIN_SIGNING_KEY --id-env=ADMIN_GITHUB_ID --login-env=ADMIN_LOGIN --out=SMOKE_ADMIN_TOKEN/);
+  });
+
+  it("never puts a prod signing key or prod admin credential in GitHub; the prod smoke reads no admin config (ENG-802)", () => {
+    const stagingJob = workflow.slice(stagingAt, prodAt);
+    const prodJob = workflow.slice(prodAt);
+    // No prod signing key / prod admin token anywhere.
+    for (const forbidden of [/PROD_ADMIN_SIGNING_KEY/, /PROD_ADMIN_GITHUB_ID/, /PROD_ADMIN_LOGIN/, /PROD_ADMIN_TOKEN/, /PROD_ADMIN_REFRESH_TOKEN/, /secrets\.ADMIN_SIGNING_KEY/, /secrets\.ADMIN_GITHUB_ID/, /secrets\.ADMIN_LOGIN/]) {
+      assert.equal(forbidden.test(workflow), false, String(forbidden));
+    }
+    // The prod job has no mint step, no SMOKE_ADMIN_* env and preflights with --allow-no-admin.
+    assert.equal(prodJob.includes("mint-admin-token.mjs"), false);
+    assert.equal(prodJob.includes("SMOKE_ADMIN_REFRESH_TOKEN"), false);
+    assert.equal(prodJob.includes("SMOKE_ADMIN_TOKEN"), false);
+    assert.match(prodJob, /preflight\.mjs --ci --allow-no-admin/);
+    // The staging job still mints from the staging signing key only.
+    assert.match(stagingJob, /mint-admin-token\.mjs --key-env=ADMIN_SIGNING_KEY --id-env=ADMIN_GITHUB_ID --login-env=ADMIN_LOGIN --out=SMOKE_ADMIN_TOKEN/);
+    assert.equal(stagingJob.includes("PROD_ADMIN"), false);
   });
 });

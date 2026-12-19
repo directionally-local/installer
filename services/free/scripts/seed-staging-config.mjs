@@ -16,6 +16,12 @@
 //
 //   node services/free/scripts/seed-staging-config.mjs [--prod-url=URL] [--staging-url=URL]
 //                                                       [--dry-run] [--json]
+//   node services/free/scripts/seed-staging-config.mjs --check [--staging-url=URL] [--max-age-seconds=900]
+//
+// The copy runs on dl-test from a timer every 5 minutes (tools/staging-seed.mjs), so no prod admin
+// credential ever enters CI. After copying, the timer stamps staging's `stagingSeededAt` override;
+// CI runs `--check`, which fails when that marker is missing or older than 15 minutes, so a stale
+// staging Worker is never smoked as if it mirrored prod.
 //
 // Credentials (never printed; a *_FILE path is read instead of the env value):
 //   PROD_ADMIN_TOKEN | PROD_ADMIN_REFRESH_TOKEN                prod admin bearer, or a refresh token
@@ -31,6 +37,9 @@ import { isProdHost } from "./smoke.mjs";
 
 export const DEFAULT_PROD_URL = "https://free.directionallylocal.com";
 export const DEFAULT_STAGING_URL = "https://api-staging.dl.new";
+/** The staging-only marker override the timer stamps and the CI freshness check reads. */
+export const STAGING_SEEDED_KEY = "stagingSeededAt";
+export const DEFAULT_MAX_AGE_SECONDS = 900;
 
 /**
  * Settings dropped by name, with why. All of these carry per-user data (account ids, GitHub
@@ -55,6 +64,8 @@ export const STRIP_KEYS = {
   tryKeyInternalDevices: "device labels",
   // live-mode Stripe coupon (staging has its own test-mode Stripe)
   promoCouponId: "live Stripe object id",
+  // the staging-only freshness marker: never copied from prod (only the timer stamps it)
+  stagingSeededAt: "staging marker",
 };
 
 /** Prefix rules for settings keyed per user/provider (e.g. providerAllowlist.fireworks). */
@@ -139,6 +150,8 @@ export function staleOverrideKeys(stagingOverrides, keptKeys) {
   const stale = [];
   const entries = stagingOverrides && typeof stagingOverrides === "object" && !Array.isArray(stagingOverrides) ? Object.keys(stagingOverrides) : [];
   for (const key of entries) {
+    // The freshness marker is staging-only: the timer stamps it, never the copy, never cleared.
+    if (key === STAGING_SEEDED_KEY) continue;
     if (!keep.has(canonicalKey(key))) stale.push(key);
   }
   return stale;
@@ -157,14 +170,19 @@ function credential(env, name) {
 }
 
 export function parseArgs(argv) {
-  const args = { prodUrl: DEFAULT_PROD_URL, stagingUrl: DEFAULT_STAGING_URL, dryRun: false, json: false, help: false };
+  const args = { prodUrl: DEFAULT_PROD_URL, stagingUrl: DEFAULT_STAGING_URL, dryRun: false, json: false, help: false, check: false, maxAgeSeconds: DEFAULT_MAX_AGE_SECONDS };
   for (const arg of argv) {
     if (arg === "--dry-run") args.dryRun = true;
     else if (arg === "--json") args.json = true;
+    else if (arg === "--check") args.check = true;
     else if (arg === "--help" || arg === "-h") args.help = true;
     else if (arg.startsWith("--prod-url=")) args.prodUrl = arg.slice("--prod-url=".length);
     else if (arg.startsWith("--staging-url=")) args.stagingUrl = arg.slice("--staging-url=".length);
-    else throw new Error(`unknown argument: ${arg}`);
+    else if (arg.startsWith("--max-age-seconds=")) {
+      const seconds = Number(arg.slice("--max-age-seconds=".length));
+      if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("--max-age-seconds must be a positive number");
+      args.maxAgeSeconds = seconds;
+    } else throw new Error(`unknown argument: ${arg}`);
   }
   return args;
 }
@@ -233,17 +251,24 @@ export function namedSetting(errorText) {
 
 /**
  * Copy prod's overrides to staging. Returns a summary:
- * { prodOverrides, copied, copiedKeys, stripped: [{key, reason}], skipped: [{key, error}], cleared, clearedKeys }
+ * { prodOverrides, copied, copiedKeys, stripped: [{key, reason}], skipped: [{key, error}], cleared, clearedKeys, stampedAt }
+ *
+ * `prodConfig` lets the dl-test timer pass the prod /admin/config answer it read with the existing
+ * admin session, so no prod admin credential is needed here. `stamp` (default true) posts the
+ * stagingSeededAt marker the CI freshness check reads.
  */
-export async function seedStaging({ prodUrl, stagingUrl, prod, staging, fetchImpl = fetch, dryRun = false }) {
+export async function seedStaging({ prodUrl, stagingUrl, prod, staging, prodConfig: givenProdConfig, fetchImpl = fetch, dryRun = false, stamp = true, now = Date.now() }) {
   const guard = guardErrors({ prodUrl, stagingUrl });
   if (guard.length > 0) throw new Error(guard.join("; "));
-  const prodBearer = await adminBearer(fetchImpl, prodUrl, prod);
-  if (!prodBearer) throw new Error("no prod admin credential (PROD_ADMIN_TOKEN or PROD_ADMIN_REFRESH_TOKEN)");
   const stagingBearer = await adminBearer(fetchImpl, stagingUrl, staging);
   if (!stagingBearer) throw new Error("no staging admin credential (STAGING_ADMIN_TOKEN, SMOKE_ADMIN_TOKEN or STAGING_ADMIN_REFRESH_TOKEN)");
 
-  const prodConfig = await getConfig(fetchImpl, prodUrl, prodBearer);
+  let prodConfig = givenProdConfig;
+  if (!prodConfig) {
+    const prodBearer = await adminBearer(fetchImpl, prodUrl, prod);
+    if (!prodBearer) throw new Error("no prod admin credential (PROD_ADMIN_TOKEN or PROD_ADMIN_REFRESH_TOKEN)");
+    prodConfig = await getConfig(fetchImpl, prodUrl, prodBearer);
+  }
   const { kept, stripped } = seedPlan(prodConfig.overrides);
   let stagingConfig = { overrides: {} };
   try {
@@ -262,6 +287,7 @@ export async function seedStaging({ prodUrl, stagingUrl, prod, staging, fetchImp
     skipped: [],
     cleared: stale.length,
     clearedKeys: stale,
+    stampedAt: null,
     dryRun,
   };
   if (dryRun) return summary;
@@ -292,15 +318,53 @@ export async function seedStaging({ prodUrl, stagingUrl, prod, staging, fetchImp
       throw new Error(`POST ${stagingUrl}/admin/config (clear ${stillStale.length}) ${response.status}: ${body?.error?.message ?? text.slice(0, 160)}`);
     }
   }
+
+  if (stamp) {
+    const at = new Date(now).toISOString();
+    const { response, body, text } = await postConfig(fetchImpl, stagingUrl, stagingBearer, { [STAGING_SEEDED_KEY]: at });
+    if (response.status !== 200) {
+      throw new Error(`POST ${stagingUrl}/admin/config (stamp ${STAGING_SEEDED_KEY}) ${response.status}: ${body?.error?.message ?? text.slice(0, 160)}`);
+    }
+    summary.stampedAt = at;
+  }
   return summary;
+}
+
+/**
+ * The CI freshness check: GET staging /admin/config and require its stagingSeededAt override to be
+ * present and at most `maxAgeSeconds` old. Returns { ok, problems, seededAt, ageSeconds, maxAgeSeconds }.
+ */
+export async function checkStagingSeed({ stagingUrl, staging, fetchImpl = fetch, now = Date.now(), maxAgeSeconds = DEFAULT_MAX_AGE_SECONDS }) {
+  const problems = [];
+  const stagingBearer = await adminBearer(fetchImpl, stagingUrl, staging);
+  if (!stagingBearer) throw new Error("no staging admin credential (STAGING_ADMIN_TOKEN, SMOKE_ADMIN_TOKEN or STAGING_ADMIN_REFRESH_TOKEN)");
+  const config = await getConfig(fetchImpl, stagingUrl, stagingBearer);
+  const raw = config.overrides?.[STAGING_SEEDED_KEY];
+  let seededAt;
+  if (typeof raw === "number" && Number.isFinite(raw)) seededAt = raw;
+  else if (typeof raw === "string" && Number.isFinite(Date.parse(raw))) seededAt = Date.parse(raw);
+  if (seededAt === undefined) {
+    problems.push(`staging has no ${STAGING_SEEDED_KEY} marker; the dl-test seed timer (tools/staging-seed.mjs) has not seeded it`);
+    return { ok: false, problems, seededAt: null, ageSeconds: null, maxAgeSeconds };
+  }
+  const ageMs = now - seededAt;
+  const ageSeconds = Math.round(ageMs / 1000);
+  if (ageMs < -60_000) problems.push(`${STAGING_SEEDED_KEY} is in the future (${new Date(seededAt).toISOString()})`);
+  else if (ageMs > maxAgeSeconds * 1000) problems.push(`${STAGING_SEEDED_KEY} is ${ageSeconds}s old, more than ${maxAgeSeconds}s: staging's settings may not match prod`);
+  return { ok: problems.length === 0, problems, seededAt: new Date(seededAt).toISOString(), ageSeconds, maxAgeSeconds };
 }
 
 function printHuman(summary) {
   console.log(
-    `seed: prod has ${summary.prodOverrides} override(s); copied ${summary.copied} setting(s), stripped ${summary.stripped.length} (0 secrets), skipped ${summary.skipped.length}, cleared ${summary.cleared} stale staging override(s)${summary.dryRun ? " [dry run]" : ""}`,
+    `seed: prod has ${summary.prodOverrides} override(s); copied ${summary.copied} setting(s), stripped ${summary.stripped.length} (0 secrets), skipped ${summary.skipped.length}, cleared ${summary.cleared} stale staging override(s)${summary.stampedAt ? `, stamped ${STAGING_SEEDED_KEY}=${summary.stampedAt}` : ""}${summary.dryRun ? " [dry run]" : ""}`,
   );
   if (summary.stripped.length > 0) console.log(`seed: stripped (never copied): ${summary.stripped.map((s) => `${s.key} [${s.reason}]`).join(", ")}`);
   if (summary.skipped.length > 0) console.log(`seed: skipped (refused by staging): ${summary.skipped.map((s) => `${s.key} [${s.error}]`).join(", ")}`);
+}
+
+function printCheck(result) {
+  if (result.ok) console.log(`seed check: ${STAGING_SEEDED_KEY} ${result.seededAt} (${result.ageSeconds}s old, max ${result.maxAgeSeconds}s): ok`);
+  else console.log(`seed check FAILED: ${result.problems.join("; ")}`);
 }
 
 async function main() {
@@ -313,6 +377,7 @@ async function main() {
   }
   if (args.help) {
     console.log("Usage: node services/free/scripts/seed-staging-config.mjs [--prod-url=URL] [--staging-url=URL] [--dry-run] [--json]");
+    console.log("       node services/free/scripts/seed-staging-config.mjs --check [--staging-url=URL] [--max-age-seconds=900]");
     console.log("See the header of services/free/scripts/seed-staging-config.mjs for the env vars.");
     return;
   }
@@ -326,6 +391,13 @@ async function main() {
     refreshToken: credential(env, "STAGING_ADMIN_REFRESH_TOKEN"),
   };
   try {
+    if (args.check) {
+      const result = await checkStagingSeed({ stagingUrl: args.stagingUrl, staging, maxAgeSeconds: args.maxAgeSeconds });
+      if (args.json) console.log(JSON.stringify(result, null, 2));
+      else printCheck(result);
+      if (!result.ok) process.exit(1);
+      return;
+    }
     const summary = await seedStaging({ prodUrl: args.prodUrl, stagingUrl: args.stagingUrl, prod, staging, dryRun: args.dryRun });
     if (args.json) console.log(JSON.stringify(summary, null, 2));
     else printHuman(summary);

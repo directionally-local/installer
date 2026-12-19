@@ -9,13 +9,15 @@
 # the pipeline can be proven green before the switch is turned on; while the switch is off a
 # manual dispatch skips the prod job.
 # The staging and production environments each carry their own SMOKE_* values (staging test keys
-# vs prod read-only keys); the same secret names are used in both jobs. Admin tokens are minted
-# for one job run from the environment's signing key (mint-admin-token.mjs), or come from a
-# SMOKE_ADMIN_REFRESH_TOKEN secret instead.
+# vs prod read-only keys); the same secret names are used in both jobs. Staging's admin token is
+# minted for one job run from the staging Worker's own signing key (STAGING_ADMIN_SIGNING_KEY,
+# never prod's; mint-admin-token.mjs). The prod job needs no admin credential: the prod smoke does
+# no admin read for now (ENG-802).
 #
 # Staging job: derive the staging wrangler config from prod's → deploy → preflight the Worker's
-# secrets → seed staging's runtime overrides from prod's /admin/config (seed-staging-config.mjs:
-# no secrets, no per-user keys) → smoke (every model id /v1/plans lists gets a 1-token request).
+# secrets → check the dl-test seed timer is fresh (stagingSeededAt under 15 min old; the timer
+# pushes prod's /admin/config overrides to staging every 5 minutes, no secrets or per-user keys)
+# → smoke (every model id /v1/plans lists gets a 1-token request).
 #
 # Rollback: if the prod deploy succeeded and the post-deploy smoke or secret preflight fails, the
 # previous prod version is restored with `wrangler rollback`.
@@ -87,19 +89,15 @@ jobs:
           check-latest: true
           cache: npm
       - run: npm ci
-      - name: Mint admin tokens for the seed and smoke (staging, and prod read-only for the seed)
+      - name: Mint admin tokens for the staging seed check and smoke (from the staging signing key)
         env:
           ADMIN_SIGNING_KEY: ${{ secrets.STAGING_ADMIN_SIGNING_KEY }}
           ADMIN_GITHUB_ID: ${{ secrets.STAGING_ADMIN_GITHUB_ID }}
           ADMIN_LOGIN: ${{ secrets.STAGING_ADMIN_LOGIN }}
-          PROD_ADMIN_SIGNING_KEY: ${{ secrets.PROD_ADMIN_SIGNING_KEY }}
-          PROD_ADMIN_GITHUB_ID: ${{ secrets.PROD_ADMIN_GITHUB_ID }}
-          PROD_ADMIN_LOGIN: ${{ secrets.PROD_ADMIN_LOGIN }}
         run: |
           {
             node services/free/scripts/mint-admin-token.mjs --key-env=ADMIN_SIGNING_KEY --id-env=ADMIN_GITHUB_ID --login-env=ADMIN_LOGIN --out=SMOKE_ADMIN_TOKEN
             node services/free/scripts/mint-admin-token.mjs --key-env=ADMIN_SIGNING_KEY --id-env=ADMIN_GITHUB_ID --login-env=ADMIN_LOGIN --out=STAGING_ADMIN_TOKEN
-            node services/free/scripts/mint-admin-token.mjs --key-env=PROD_ADMIN_SIGNING_KEY --id-env=PROD_ADMIN_GITHUB_ID --login-env=PROD_ADMIN_LOGIN --out=PROD_ADMIN_TOKEN
           } >> "$GITHUB_ENV"
       - name: Preflight — CI secrets/vars present (staging)
         env:
@@ -123,11 +121,10 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: node services/free/scripts/preflight.mjs --worker --config="$STAGING_CONFIG"
-      - name: Seed staging runtime config from prod (overrides only, no secrets or per-user keys)
+      - name: Check the dl-test seed timer is fresh (stagingSeededAt under 15 min old)
         env:
-          PROD_ADMIN_REFRESH_TOKEN: ${{ secrets.PROD_ADMIN_REFRESH_TOKEN }}
           STAGING_ADMIN_REFRESH_TOKEN: ${{ secrets.STAGING_ADMIN_REFRESH_TOKEN }}
-        run: node services/free/scripts/seed-staging-config.mjs --prod-url=https://free.directionallylocal.com --staging-url=https://api-staging.dl.new
+        run: node services/free/scripts/seed-staging-config.mjs --check --staging-url=https://api-staging.dl.new --max-age-seconds=900
       - name: Smoke staging (test-mode Checkout only; refuses prod hosts)
         env:
           SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
@@ -152,22 +149,15 @@ jobs:
           check-latest: true
           cache: npm
       - run: npm ci
-      - name: Mint the admin token for the smoke (from the environment's signing key, if set)
-        env:
-          ADMIN_SIGNING_KEY: ${{ secrets.ADMIN_SIGNING_KEY }}
-          ADMIN_GITHUB_ID: ${{ secrets.ADMIN_GITHUB_ID }}
-          ADMIN_LOGIN: ${{ secrets.ADMIN_LOGIN }}
-        run: node services/free/scripts/mint-admin-token.mjs --key-env=ADMIN_SIGNING_KEY --id-env=ADMIN_GITHUB_ID --login-env=ADMIN_LOGIN --out=SMOKE_ADMIN_TOKEN >> "$GITHUB_ENV"
-      - name: Preflight — CI secrets/vars present (production)
+      - name: Preflight — CI secrets/vars present (production, no admin credential, no prod admin read)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
-          SMOKE_ADMIN_REFRESH_TOKEN: ${{ secrets.SMOKE_ADMIN_REFRESH_TOKEN }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
-        run: node services/free/scripts/preflight.mjs --ci
+        run: node services/free/scripts/preflight.mjs --ci --allow-no-admin
       - name: Deploy to prod
         id: deploy
         env:
@@ -184,7 +174,6 @@ jobs:
         env:
           SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
-          SMOKE_ADMIN_REFRESH_TOKEN: ${{ secrets.SMOKE_ADMIN_REFRESH_TOKEN }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
         run: |
           sleep 10

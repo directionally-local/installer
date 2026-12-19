@@ -477,3 +477,58 @@ describe("waitForFreshProbes: wait for a fresh staging Worker's first status pro
     assert.equal(calls, 0);
   });
 });
+
+describe("runSmoke: staging-only admin read and prod Fast skip (ENG-802)", () => {
+  it("skips the admin-config check on prod when no admin credential is set (no prod admin read)", async () => {
+    const { calls, fetchImpl, cfg } = fakeSite();
+    const prodCfg = { ...cfg, adminToken: "", adminRefreshToken: "" };
+    const result = await runSmoke(prodCfg, { fetchImpl, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    assert.equal(calls.some((c) => c.url === "/v1/admin/config" || c.url === "/admin/session"), false, "no admin request on prod");
+    assert.equal(result.checks.some((c) => c.name === "admin-config"), false);
+    assert.equal(result.skipped.find((s) => s.name === "admin-config")?.detail.includes("staging only"), true);
+
+    // With a credential set, prod still checks it (so a future prod admin credential is used).
+    const withAdmin = await runSmoke(cfg, { fetchImpl, now: NOW });
+    assert.equal(withAdmin.checks.some((c) => c.name === "admin-config" && c.ok), true);
+  });
+
+  it("still requires the admin-config check on staging", async () => {
+    const { fetchImpl, cfg } = fakeSite();
+    const stagingCfg = { ...cfg, staging: true, adminToken: "", adminRefreshToken: "" };
+    const result = await runSmoke(stagingCfg, { fetchImpl, now: NOW });
+    assert.equal(result.ok, false);
+    assert.match(result.checks.find((c) => c.name === "admin-config")!.detail, /missing SMOKE_ADMIN_TOKEN or SMOKE_ADMIN_REFRESH_TOKEN/);
+  });
+
+  it("skips the Fast checks on prod with a loud warning while SMOKE_FAST_API_KEY is absent", async () => {
+    const { calls, fetchImpl, cfg } = fakeSite();
+    const prodCfg = { ...cfg, fastApiKey: "" };
+    const result = await runSmoke(prodCfg, { fetchImpl, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    assert.equal(result.checks.some((c) => c.name === "models:fast"), false);
+    assert.equal(result.checks.some((c) => c.name === `models:plan:${ULTRAFAST}`), false);
+    const warnings = result.skipped.filter((s) => s.detail.startsWith("WARNING"));
+    assert.deepEqual(warnings.map((s) => s.name).sort(), [`models:plan:${ULTRAFAST}`, "models:fast"].sort());
+    assert.equal(warnings.every((s) => /SMOKE_FAST_API_KEY is not set/.test(s.detail)), true);
+    assert.equal(calls.some((c) => c.url === "/v1/me"), false, "no Fast key to check /v1/me with");
+    assert.equal(calls.some((c) => c.url === "/v1/chat/completions" && c.body?.model === ULTRAFAST), false);
+    // The other plan-model ids are still probed.
+    assert.equal(result.checks.some((c) => c.name === `models:plan:${DEEPSEEK}` && c.ok), true);
+
+    // Once the secret exists the Fast checks run again and fail loudly when something is wrong.
+    const notFast = fakeSite({ fastPlan: "plus" });
+    const wrongPlan = await runSmoke(notFast.cfg, { fetchImpl: notFast.fetchImpl, now: NOW });
+    assert.equal(wrongPlan.ok, false);
+    assert.match(wrongPlan.checks.find((c) => c.name === "models:fast")!.detail, /expected a Fast plan/);
+  });
+
+  it("still requires SMOKE_FAST_API_KEY on staging", async () => {
+    const { fetchImpl, cfg } = fakeSite({ fastPlan: "plus" });
+    const stagingCfg = { ...cfg, staging: true, fastApiKey: "" };
+    const result = await runSmoke(stagingCfg, { fetchImpl, now: NOW });
+    assert.equal(result.ok, false);
+    assert.match(result.checks.find((c) => c.name === "models:fast")!.detail, /missing SMOKE_FAST_API_KEY/);
+    assert.match(result.checks.find((c) => c.name === `models:plan:${ULTRAFAST}`)!.detail, /missing SMOKE_FAST_API_KEY/);
+  });
+});

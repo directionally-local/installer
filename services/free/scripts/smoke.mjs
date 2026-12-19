@@ -22,7 +22,12 @@
 //   - --wait-probes=SECONDS waits before the checks until the status probes are fresh (a fresh
 //     staging Worker gets its first probes from the 5-minute cron trigger).
 //   - admin config reads: GET /v1/admin/config with an admin bearer (SMOKE_ADMIN_TOKEN) or a
-//     refresh token exchanged at POST /admin/session (SMOKE_ADMIN_REFRESH_TOKEN).
+//     refresh token exchanged at POST /admin/session (SMOKE_ADMIN_REFRESH_TOKEN). Required on
+//     staging; on prod (read-only, no prod admin credential in CI) the check is skipped when no
+//     admin credential is set.
+//   - Fast-plan checks (models:fast and the 1-token probe of a Fast-plan model id) need
+//     SMOKE_FAST_API_KEY. Staging requires it; on prod it is skipped with a WARNING while the
+//     secret is absent (the capped Fast test account is pending), and runs as soon as it is set.
 //   - --staging only: POST /web/checkout/plan creates a Stripe TEST-mode Checkout Session
 //     (cs_test_...). Staging mode refuses to run when the API or site host is a prod host
 //     (api.dl.new, dl.new, ...), so it can never write to prod; prod is read-only in this script.
@@ -441,15 +446,22 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       return chat(config.apiKey, model);
     });
   }
-  await guard("models:fast", async () => {
-    if (!config.fastApiKey) return { ok: false, detail: "missing SMOKE_FAST_API_KEY (or SMOKE_FAST_API_KEY_FILE)" };
-    const me = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/me"), { headers: { authorization: `Bearer ${config.fastApiKey}` } }, config.timeoutMs);
-    if (me.response.status !== 200) return { ok: false, detail: `GET /v1/me ${statusLine(me.response.status)} ${firstLine(me.text, 100)}` };
-    const plan = String(me.body?.plan ?? "");
-    if (!plan.startsWith("fast")) return { ok: false, detail: `SMOKE_FAST_API_KEY is on plan ${JSON.stringify(plan)}, expected a Fast plan` };
-    const answer = await chat(config.fastApiKey, ULTRAFAST);
-    return answer.ok ? { ok: true, detail: `ultra fast (${plan}) ${ULTRAFAST}: 200` } : answer;
-  });
+  // ENG-802: on prod the capped Fast test account is pending, so a missing SMOKE_FAST_API_KEY
+  // skips the Fast checks with a loud warning instead of failing; once the secret is set they run.
+  const skipFastOnProd = !config.staging && !config.fastApiKey;
+  if (skipFastOnProd) {
+    skipped.push({ name: "models:fast", detail: "WARNING: SMOKE_FAST_API_KEY is not set; the Ultra Fast check is skipped on prod until the capped Fast test account exists (ENG-802)" });
+  } else {
+    await guard("models:fast", async () => {
+      if (!config.fastApiKey) return { ok: false, detail: "missing SMOKE_FAST_API_KEY (or SMOKE_FAST_API_KEY_FILE)" };
+      const me = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/me"), { headers: { authorization: `Bearer ${config.fastApiKey}` } }, config.timeoutMs);
+      if (me.response.status !== 200) return { ok: false, detail: `GET /v1/me ${statusLine(me.response.status)} ${firstLine(me.text, 100)}` };
+      const plan = String(me.body?.plan ?? "");
+      if (!plan.startsWith("fast")) return { ok: false, detail: `SMOKE_FAST_API_KEY is on plan ${JSON.stringify(plan)}, expected a Fast plan` };
+      const answer = await chat(config.fastApiKey, ULTRAFAST);
+      return answer.ok ? { ok: true, detail: `ultra fast (${plan}) ${ULTRAFAST}: 200` } : answer;
+    });
+  }
   // Keep DeepSeek-standalone check ordering clear: the Fast check is its own check above.
 
   // 5b. Every model id /v1/plans lists answers a 1-token request: a renamed or dead id fails here.
@@ -458,6 +470,10 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     await guard("models:plan-ids", async () => ({ ok: false, detail: "no model ids in /v1/plans (the plans check above failed)" }));
   } else {
     for (const { model, fast } of planModels) {
+      if (fast && skipFastOnProd) {
+        skipped.push({ name: `models:plan:${model}`, detail: `WARNING: SMOKE_FAST_API_KEY is not set; the Fast model id ${model} is not probed on prod (ENG-802)` });
+        continue;
+      }
       await guard(`models:plan:${model}`, async () => {
         const key = fast ? config.fastApiKey : config.apiKey;
         if (!key) return { ok: false, detail: `missing ${fast ? "SMOKE_FAST_API_KEY" : "SMOKE_API_KEY"}` };
@@ -480,8 +496,11 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     }
   }
 
-  // 6. Admin config reads.
-  await guard("admin-config", async () => {
+  // 6. Admin config reads. Staging requires it; on prod (no prod admin credential in CI) it is
+  // skipped when no admin credential is set.
+  if (!config.staging && !config.adminToken && !config.adminRefreshToken) {
+    skipped.push({ name: "admin-config", detail: "prod read-only smoke: no admin credential set; admin config is checked on staging only" });
+  } else await guard("admin-config", async () => {
     let token = config.adminToken;
     if (!token && config.adminRefreshToken) {
       const session = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/admin/session"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ refresh_token: config.adminRefreshToken }) }, config.timeoutMs);
@@ -525,7 +544,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
 function printHuman(config, result) {
   console.log(`smoke: api ${config.apiBase}, site ${config.siteUrl}${config.staging ? " (staging)" : " (read-only prod)"}`);
   for (const check of result.checks) console.log(`${check.ok ? "PASS" : "FAIL"} ${check.name}: ${check.detail}`);
-  for (const skip of result.skipped) console.log(`SKIP ${skip.name}: ${skip.detail}`);
+  for (const skip of result.skipped) console.log(`${String(skip.detail).startsWith("WARNING") ? "WARN" : "SKIP"} ${skip.name}: ${skip.detail}`);
   const passed = result.checks.filter((c) => c.ok).length;
   const failed = result.checks.length - passed;
   console.log(`smoke: ${passed} passed, ${failed} failed`);

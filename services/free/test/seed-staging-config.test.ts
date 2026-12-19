@@ -2,10 +2,13 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   ALIASES,
+  DEFAULT_MAX_AGE_SECONDS,
   DEFAULT_PROD_URL,
   DEFAULT_STAGING_URL,
+  STAGING_SEEDED_KEY,
   STRIP_KEYS,
   canonicalKey,
+  checkStagingSeed,
   guardErrors,
   namedSetting,
   parseArgs,
@@ -221,7 +224,7 @@ describe("seedStaging: end to end against fake prod and staging", () => {
     assert.deepEqual(summary.clearedKeys.sort(), ["blockedEmails", "providerStatus.deepinfra"]);
 
     const posts = calls.filter((c) => c.url === "https://staging.test/admin/config" && c.method === "POST");
-    assert.equal(posts.length, 2, "one POST for the kept settings, one to clear the stale overrides");
+    assert.equal(posts.length, 3, "one POST for the kept settings, one to clear the stale overrides, one to stamp stagingSeededAt");
     const copied = posts[0]!.body;
     for (const key of ["blockedEmails", "moderationAllowlist", "freePlanAllowlist", "freeForever", "providerAllowlist.fireworks", "planStackedUntil", "tryKeyBlockedIps", "tryKeyInternalDevices", "pilotEmails", "e2eAllowlist", "promoCouponId"]) {
       assert.equal(key in copied, false, `${key} must never be POSTed to staging`);
@@ -229,6 +232,9 @@ describe("seedStaging: end to end against fake prod and staging", () => {
     assert.equal(copied["providerPersonWeeklyUsd.autoloops"], "none");
     assert.equal(copied["providerModels.deepinfra"][0], "deepseek/deepseek-v4.1-flash-1017");
     assert.deepEqual(posts[1]!.body, { blockedEmails: null, "providerStatus.deepinfra": null });
+    assert.deepEqual(Object.keys(posts[2]!.body), [STAGING_SEEDED_KEY]);
+    assert.equal(summary.stampedAt, posts[2]!.body[STAGING_SEEDED_KEY]);
+    assert.equal(Number.isFinite(Date.parse(summary.stampedAt ?? "")), true, "stamps an ISO timestamp");
     assert.equal("old@example.com" in staging.overrides, false);
     // The tokens are never part of the summary.
     assert.equal(JSON.stringify(summary).includes("prod-token"), false);
@@ -236,6 +242,7 @@ describe("seedStaging: end to end against fake prod and staging", () => {
     // Staging ends up with exactly the kept settings (plus the alias-keyed one).
     assert.equal(staging.overrides.weeklyTokens, 50_000_000);
     assert.equal(staging.overrides["providerPersonWeeklyUsd.autoloops"], "none");
+    assert.equal(staging.overrides[STAGING_SEEDED_KEY], summary.stampedAt);
   });
 
   it("exchanges refresh tokens at /admin/session when no bearer token is given", async () => {
@@ -270,7 +277,7 @@ describe("seedStaging: end to end against fake prod and staging", () => {
     assert.match(summary.skipped[0]!.error, /isn't a runtime setting/);
     assert.equal(staging.overrides.weeklyTokens, 50_000_000);
     assert.equal("someOldSetting" in staging.overrides, false);
-    assert.equal(calls.filter((c) => c.method === "POST").length, 2, "the failed batch, the retry, then no clear needed");
+    assert.equal(calls.filter((c) => c.method === "POST").length, 3, "the failed batch, the retry, then the stamp (no clear needed)");
   });
 
   it("fails loudly when the prod or staging credential is missing or refused", async () => {
@@ -317,9 +324,69 @@ describe("seedStaging: end to end against fake prod and staging", () => {
       dryRun: true,
       json: true,
       help: false,
+      check: false,
+      maxAgeSeconds: DEFAULT_MAX_AGE_SECONDS,
     });
     assert.equal(parseArgs([]).prodUrl, DEFAULT_PROD_URL);
     assert.equal(parseArgs([]).stagingUrl, DEFAULT_STAGING_URL);
+    const checkArgs = parseArgs(["--check", "--staging-url=https://s.test", "--max-age-seconds=900"]);
+    assert.equal(checkArgs.check, true);
+    assert.equal(checkArgs.maxAgeSeconds, 900);
+    assert.throws(() => parseArgs(["--max-age-seconds=0"]), /--max-age-seconds/);
     assert.throws(() => parseArgs(["--nope"]), /unknown argument/);
+  });
+});
+
+describe("stagingSeededAt: the freshness marker (ENG-802)", () => {
+  it("is never copied from prod and never cleared as stale", () => {
+    const { kept, stripped } = seedPlan({ weeklyTokens: 1, [STAGING_SEEDED_KEY]: "2026-12-19T07:00:00Z" });
+    assert.equal(STAGING_SEEDED_KEY in kept, false, "a prod stagingSeededAt must not make staging look freshly seeded");
+    assert.equal(stripped.some((s) => s.key === STAGING_SEEDED_KEY), true);
+    assert.deepEqual(staleOverrideKeys({ weeklyTokens: 1, [STAGING_SEEDED_KEY]: 1797660000000 }, ["weeklyTokens"]), []);
+  });
+
+  it("accepts the prod config read by the dl-test timer (no prod admin credential here)", async () => {
+    const staging: AdminConfig = { overrides: { "providerStatus.deepinfra": "on" } };
+    const { calls, fetchImpl } = fakeAdmin({ overrides: {} }, staging);
+    const summary = await seedStaging({
+      prodUrl: "https://prod.test",
+      stagingUrl: "https://staging.test",
+      prod: {},
+      staging: { token: "staging-token" },
+      prodConfig: { overrides: prodOverrides() },
+      fetchImpl,
+      now: Date.UTC(2026, 11, 19, 8, 0, 0),
+    });
+    assert.equal(calls.some((c) => c.url.startsWith("https://prod.test")), false, "no prod request when prodConfig is given");
+    assert.equal(summary.copied, 8);
+    assert.deepEqual(summary.clearedKeys, ["providerStatus.deepinfra"]);
+    assert.equal(summary.stampedAt, "2026-12-19T08:00:00.000Z");
+  });
+
+  it("checkStagingSeed passes a fresh marker and fails a stale, missing or future one", async () => {
+    const NOW = Date.UTC(2026, 11, 19, 8, 0, 0);
+    const check = async (overrides: Record<string, unknown>) => {
+      const { fetchImpl } = fakeAdmin({ overrides: {} }, { overrides });
+      return checkStagingSeed({ stagingUrl: "https://staging.test", staging: { token: "staging-token" }, fetchImpl, now: NOW });
+    };
+    const fresh = await check({ weeklyTokens: 1, [STAGING_SEEDED_KEY]: NOW - 60_000 });
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.ageSeconds, 60);
+    assert.equal(fresh.maxAgeSeconds, 900);
+
+    const iso = await check({ [STAGING_SEEDED_KEY]: new Date(NOW - 300_000).toISOString() });
+    assert.equal(iso.ok, true, "an ISO timestamp is accepted too");
+
+    const stale = await check({ [STAGING_SEEDED_KEY]: NOW - 16 * 60_000 });
+    assert.equal(stale.ok, false);
+    assert.match(stale.problems.join("; "), /more than 900s/);
+
+    const missing = await check({ weeklyTokens: 1 });
+    assert.equal(missing.ok, false);
+    assert.match(missing.problems.join("; "), /no stagingSeededAt marker/);
+
+    const future = await check({ [STAGING_SEEDED_KEY]: NOW + 10 * 60_000 });
+    assert.equal(future.ok, false);
+    assert.match(future.problems.join("; "), /in the future/);
   });
 });
