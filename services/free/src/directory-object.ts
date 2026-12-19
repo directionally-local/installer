@@ -25,6 +25,7 @@ import { healthData, type HealthData, type HealthWindow } from "./health-data.js
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, luminalRecoveredAlert, luminalSlow, luminalSlowAlert, queueStartedAlert, SLOW_MIN_REQUESTS, SLOW_QUIET_MS, SLOW_RECOVERED_SHARE, SLOW_REPEAT_MS, SLOW_WINDOW_MS, totalSpendAlert, weeklySpendAlert, failuresOf, type Alert, type DigestUsage, type LuminalWindow, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
+import { MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
 import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
 import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
@@ -1642,8 +1643,6 @@ const RAW_ROLLUPS_READY = "rollup:raw_log";
 const BURN_DAILY_READY = "burn_daily:backfilled";
 /** Set in `settings` once stored moderation evidence bullets are emptied and quotes cut from stored reasons. */
 const MODERATION_NO_QUOTES = "privacy:moderation_no_quotes";
-/** ENG-785: set in `settings` once stored model ids have moved from the 1017 alias to 1214. */
-const MODEL_ID_1214 = "model_id_1214";
 /** Rows of each raw table one `pruneRawLogs` call deletes at most: a short write, so requests queue behind it briefly. */
 export const PRUNE_BATCH_ROWS = 2000;
 
@@ -1835,61 +1834,86 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * ENG-785: one-time move of the Standard DeepSeek model id from 1017 to 1214 in every stored
-   * row that names a model (requests, probes, rollups, routing state, shares, cooldowns), so no
-   * measure, cap or stat resets.
+   * ENG-785/ENG-807: one-time move of the Standard DeepSeek model id from 1017 to 1214 in every
+   * stored row that names a model (requests, probes, rollups, routing state, shares, cooldowns),
+   * so no measure, cap or stat resets. It MERGES instead of renaming (model-id-migration.ts):
+   * counters are summed, state keeps the newer timestamp, and the 1017 rows are dropped. A
+   * failure is logged and retried on the next call, never thrown from blockConcurrencyWhile.
    */
   #migrateModelId(): void {
     const sql = this.ctx.storage.sql;
-    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", MODEL_ID_1214).toArray().length > 0) return;
+    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", MODEL_ID_1214_V2).toArray().length > 0) return;
     const oldId = DEEPSEEK_ALIAS_MODEL;
     const newId = DEEPSEEK_MODEL;
-    this.ctx.storage.transactionSync(() => {
-      const hasColumn = (table: string, column: string): boolean =>
-        sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().some((row) => row.name === column);
-      const update = (table: string, column: string): void => {
-        if (!hasColumn(table, column)) return;
-        sql.exec(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`, newId, oldId);
-      };
-      update("requests", "model");
-      update("requests", "asked_model");
-      update("provider_probes", "model");
-      update("upstream_model_daily", "model");
-      update("burn_daily", "model");
-      update("provider_refusals_daily", "model");
-      update("upstream_last_ok", "model");
-      update("performance_routing", "model");
-      update("upstream_failure_minutes", "model");
-      update("auto_pause", "model");
-      update("auto_pause_lift", "model");
-      update("poor_model_alert", "model");
-      update("user_error_minutes", "model");
-      update("user_error_notices", "model");
-      update("use_descriptions", "model");
-      update("moderation_decisions", "model");
-      update("provider_attempts", "model");
-      // share_weeks.share is "<provider>:<model id>".
-      const suffix = `:${oldId}`;
-      for (const row of sql.exec<{ week_start: number; share: string }>("SELECT week_start, share FROM share_weeks WHERE share LIKE ?", `%${suffix}`).toArray()) {
-        if (!row.share.endsWith(suffix)) continue;
-        sql.exec("UPDATE share_weeks SET share = ? WHERE week_start = ? AND share = ?", row.share.slice(0, -suffix.length) + `:${newId}`, row.week_start, row.share);
-      }
-      // Cooldown keys in settings: "cooldown:<provider>:<model id>".
-      for (const row of sql.exec<{ key: string }>("SELECT key FROM settings WHERE key LIKE ?", `cooldown:%:${oldId}`).toArray()) {
-        if (!row.key.endsWith(`:${oldId}`)) continue;
-        sql.exec("UPDATE settings SET key = ? WHERE key = ?", row.key.slice(0, -oldId.length) + newId, row.key);
-      }
-      // Stored overrides under the old 1017 setting names move to the 1214 names.
-      for (const [alias, canonical] of Object.entries(ALIASES)) {
-        if (!alias.includes("deepseek-v4.1-flash-1017")) continue;
-        const oldKey = `override:${alias}`;
-        const newKey = `override:${canonical}`;
-        if (sql.exec("SELECT 1 FROM settings WHERE key = ?", oldKey).toArray().length === 0) continue;
-        if (sql.exec("SELECT 1 FROM settings WHERE key = ?", newKey).toArray().length > 0) sql.exec("DELETE FROM settings WHERE key = ?", oldKey);
-        else sql.exec("UPDATE settings SET key = ? WHERE key = ?", newKey, oldKey);
-      }
-      sql.exec("INSERT INTO settings (key, value) VALUES (?, '1')", MODEL_ID_1214);
-    });
+    try {
+      this.ctx.storage.transactionSync(() => {
+        // Tables keyed by an id alone: a plain rename.
+        renameModelRows(sql, "requests", "model", oldId, newId);
+        renameModelRows(sql, "requests", "asked_model", oldId, newId);
+        renameModelRows(sql, "provider_probes", "model", oldId, newId);
+        renameModelRows(sql, "use_descriptions", "model", oldId, newId);
+        renameModelRows(sql, "moderation_decisions", "model", oldId, newId);
+        renameModelRows(sql, "provider_attempts", "model", oldId, newId);
+        // Counters keyed with the model: summed onto the 1214 row.
+        mergeModelRows(sql, "upstream_model_daily", ["day", "upstream"], ["requests", "errors", "prompt_tokens", "cached_tokens", "completion_tokens", "credit_usd"], oldId, newId);
+        mergeModelRows(sql, "burn_daily", ["day", "github_id", "provider"], ["requests", "prompt_tokens", "cached_tokens", "completion_tokens", "cost_usd"], oldId, newId, ["is_admin"]);
+        mergeModelRows(sql, "provider_refusals_daily", ["day", "upstream", "status", "reason", "github_id"], ["n"], oldId, newId);
+        mergeModelRows(sql, "upstream_failure_minutes", ["minute", "upstream"], ["requests", "failures"], oldId, newId);
+        mergeModelRows(sql, "user_error_minutes", ["minute"], ["requests", "failures"], oldId, newId);
+        // State keyed with the model: the newer timestamp stays.
+        mergeNewerAt(sql, "upstream_last_ok", ["upstream"], "at", [], oldId, newId);
+        mergeNewerAt(sql, "auto_pause", ["upstream"], "at", ["queue_id"], oldId, newId);
+        mergeNewerAt(sql, "auto_pause_lift", ["upstream"], "lifted_at", [], oldId, newId);
+        mergeNewerAt(sql, "performance_routing", [], "evaluated_at", ["active", "pending", "streak"], oldId, newId);
+        mergeNewerAt(sql, "poor_model_alert", [], "at", [], oldId, newId);
+        keepNewerAtRows(sql, "user_error_notices", "at", oldId, newId);
+        // share_weeks.share is "<provider>:<model id>": merge the week's totals onto the 1214 share.
+        const suffix = `:${oldId}`;
+        for (const row of sql.exec<{ week_start: number; share: string; credit_usd: number; user_usd: number }>("SELECT week_start, share, credit_usd, user_usd FROM share_weeks WHERE share LIKE ?", `%${suffix}`).toArray()) {
+          if (!row.share.endsWith(suffix)) continue;
+          const newShare = row.share.slice(0, -suffix.length) + `:${newId}`;
+          const exists = sql.exec("SELECT 1 FROM share_weeks WHERE week_start = ? AND share = ?", row.week_start, newShare).toArray().length > 0;
+          if (exists) sql.exec("UPDATE share_weeks SET credit_usd = credit_usd + ?, user_usd = user_usd + ? WHERE week_start = ? AND share = ?", row.credit_usd, row.user_usd, row.week_start, newShare);
+          else sql.exec("INSERT INTO share_weeks (week_start, share, credit_usd, user_usd) VALUES (?, ?, ?, ?)", row.week_start, newShare, row.credit_usd, row.user_usd);
+          sql.exec("DELETE FROM share_weeks WHERE week_start = ? AND share = ?", row.week_start, row.share);
+        }
+        // Cooldown keys in settings: "cooldown:<provider>:<model id>"; keep the later time when both exist.
+        for (const row of sql.exec<{ key: string; value: string }>("SELECT key, value FROM settings WHERE key LIKE ?", `cooldown:%${suffix}`).toArray()) {
+          if (!row.key.endsWith(suffix)) continue;
+          const newKey = row.key.slice(0, -oldId.length) + newId;
+          const existing = sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", newKey).toArray()[0];
+          if (existing) {
+            sql.exec("UPDATE settings SET value = ? WHERE key = ?", String(Math.max(Number(existing.value) || 0, Number(row.value) || 0)), newKey);
+            sql.exec("DELETE FROM settings WHERE key = ?", row.key);
+          } else {
+            sql.exec("UPDATE settings SET key = ? WHERE key = ?", newKey, row.key);
+          }
+        }
+        // Stored overrides under the old 1017 setting names move to the 1214 names.
+        for (const [alias, canonical] of Object.entries(ALIASES)) {
+          if (!alias.includes("deepseek-v4.1-flash-1017")) continue;
+          const oldKey = `override:${alias}`;
+          const newKey = `override:${canonical}`;
+          if (sql.exec("SELECT 1 FROM settings WHERE key = ?", oldKey).toArray().length === 0) continue;
+          if (sql.exec("SELECT 1 FROM settings WHERE key = ?", newKey).toArray().length > 0) sql.exec("DELETE FROM settings WHERE key = ?", oldKey);
+          else sql.exec("UPDATE settings SET key = ? WHERE key = ?", newKey, oldKey);
+        }
+        sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", MODEL_ID_1214_V2);
+      });
+    } catch (error) {
+      this.#modelIdMigrationDue = true;
+      console.error("model id migration failed", error instanceof Error ? `${error.name}: ${error.message}` : "error");
+    }
+  }
+
+  /** ENG-807: whether a failed 1017 → 1214 merge still has to be retried on this call. */
+  #modelIdMigrationDue = false;
+
+  /** Retries the merge after a constructor failure, once per call (never throws). */
+  #retryModelIdMigration(): void {
+    if (!this.#modelIdMigrationDue) return;
+    this.#modelIdMigrationDue = false;
+    this.#migrateModelId();
   }
 
   /**
@@ -4475,6 +4499,7 @@ export class DirectoryObject extends DurableObject {
   }
 
   async gate(now: number, envPolicy?: Policy, githubId?: number): Promise<Gate> {
+    this.#retryModelIdMigration();
     const overrides = this.#overrides();
     const policy = envPolicy ? applyOverrides(envPolicy, overrides) : undefined;
     if (policy) this.#runWeeklyQueue(now, policy);

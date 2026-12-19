@@ -282,6 +282,46 @@ describe("DeepSeek alias: runtime config compatibility", () => {
     assert.equal(config["firstChoicePercent.openrelay.deepseek-v4.1-flash-1214"], 25);
   });
 
+  it("loads the prod-shaped 1017 override set (all 1017 key names) and applies it to the 1214 route", () => {
+    // The live /admin/config overrides as stored on 19 Dec, under the old 1017 names.
+    const stored: Record<string, unknown> = {
+      "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100,
+      "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 100,
+      "percent.force.openrelay.deepseek-v4.1-flash-1017": true,
+      "percent.force.deepinfra.deepseek-v4.1-flash-1017": true,
+      "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": 600,
+      "luminalShortPromptPercent.deepseek-v4.1-flash-1017": 0,
+      "providerModels.openrelay": [KIMI, ALIAS],
+      "providerModels.deepinfra": [ALIAS, KIMI, "tencent/hy4-flash", "z-ai/glm-5.3-flash"],
+      "providerModels.fireworks": [ALIAS, "deepseek/deepseek-v4.1-flash-ultrafast", "tencent/hy4-flash"],
+      "providerModels.autoloops": [ALIAS],
+      "providerStatus.deepinfra": "on",
+      "providerStatus.openrelay": "paused",
+      performanceRouting: false,
+      moderation: "enforce",
+    };
+    const overrides = readOverrides(Object.entries(stored).map(([key, value]) => ({ key: `override:${key}`, value: JSON.stringify(value) })));
+    assert.equal(overrides["firstChoicePercent.openrelay.deepseek-v4.1-flash-1214"], 100);
+    assert.equal(overrides["firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214"], 100);
+    assert.equal(overrides["percent.force.openrelay.deepseek-v4.1-flash-1214"], true);
+    assert.equal(overrides["percent.force.deepinfra.deepseek-v4.1-flash-1214"], true);
+    assert.equal(overrides["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214"], 600);
+    assert.equal(overrides["luminalShortPromptPercent.deepseek-v4.1-flash-1214"], 0);
+    assert.deepEqual(overrides["providerModels.openrelay"], [KIMI, DEEPSEEK_MODEL]);
+    assert.deepEqual(overrides["providerModels.deepinfra"], [DEEPSEEK_MODEL, KIMI, "tencent/hy4-flash", "z-ai/glm-5.3-flash"]);
+    assert.deepEqual(overrides["providerModels.fireworks"], [DEEPSEEK_MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", "tencent/hy4-flash"]);
+    assert.deepEqual(overrides["providerModels.autoloops"], [DEEPSEEK_MODEL]);
+    assert.equal(overrides["providerStatus.deepinfra"], "on");
+    assert.equal(overrides["providerStatus.openrelay"], "paused");
+    assert.equal(overrides.moderation, "enforce");
+    assert.ok(!Object.keys(overrides).some((key) => key.includes("1017")), "no old 1017 key survives an alias mapping");
+    const config = applyOverrides(readFreeConfig({ ...BASE_ENV, DEEPINFRA_API_KEY: "di", OPENRELAY_API_KEY: "or" }), overrides);
+    assert.deepEqual(providerSettings(config, "deepinfra").models, [DEEPSEEK_MODEL, KIMI, "tencent/hy4-flash", "z-ai/glm-5.3-flash"]);
+    assert.equal(config["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214"], 600);
+    const served = routeServing(modelById(DEEPSEEK_MODEL)!, { creditUsedUsd: 0, openaiCreditUsedUsd: 0, providerSpend: { usedUsd: {}, weekUsd: {} } }, config, 100, false);
+    assert.equal(served?.provider, "deepinfra");
+  });
+
   it("normalizes model lists in validateValue, parseSettingsUpdate and env config", () => {
     assert.deepEqual(validateValue({ kind: "models" }, [ALIAS, KIMI]), [DEEPSEEK_MODEL, KIMI]);
     assert.deepEqual(parseSettingsUpdate({ "providerModels.deepinfra": [ALIAS] }), { changes: [{ key: "providerModels.deepinfra", value: [DEEPSEEK_MODEL] }] });
@@ -300,7 +340,18 @@ describe("DeepSeek alias: runtime config compatibility", () => {
   });
 });
 
-describe("DeepSeek alias: one-time stored-data migration", () => {
+describe("DeepSeek alias: one-time stored-data migration (ENG-785/ENG-807)", () => {
+  const V2 = "model_id_1214_v2";
+  const accountState = (service: Service, account = 100) => (service.namespaces.ACCOUNT!.instances.get(accountObjectName(account)) as { state: unknown }).state;
+  const directoryState = (service: Service) => (service.namespaces.DIRECTORY!.instances.get("directory") as { state: unknown }).state;
+  const markV1Only = (db: DatabaseSync, table: string) => {
+    db.prepare(`INSERT OR REPLACE INTO ${table} (key, value) VALUES ('model_id_1214', '1')`).run();
+    db.prepare(`DELETE FROM ${table} WHERE key = ?`).run(V2);
+  };
+  const markV2 = (db: DatabaseSync) => {
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')").run(V2);
+  };
+
   it("moves Account meter, reservation and top-up rows from 1017 to 1214 once", async () => {
     const { service } = await world();
     const db = accountDb(service, 100);
@@ -313,20 +364,64 @@ describe("DeepSeek alias: one-time stored-data migration", () => {
     db.prepare("INSERT INTO budget_usage (week_start, model, units) VALUES (?, ?, 123)").run(week, ALIAS);
     db.prepare("INSERT INTO reservations (id, amount, created_at, expires_at, model) VALUES ('r-old', 10, ?, ?, ?)").run(service.clock.now, service.clock.now + 1_000, ALIAS);
     db.prepare("INSERT INTO topups (id, tokens, used, created_at, expires_at, model) VALUES ('t-old', 100, 0, ?, ?, ?)").run(service.clock.now, service.clock.now + 1_000, ALIAS);
-    db.prepare("DELETE FROM meta WHERE key = 'model_id_1214'").run();
+    markV1Only(db, "meta");
 
-    const state = (service.namespaces.ACCOUNT!.instances.get("gh:100") as { state: unknown }).state;
+    const state = accountState(service);
     new AccountObject(state as never, service.env as never);
     const models = (table: string) => (db.prepare(`SELECT model FROM ${table}`).all() as Array<{ model: string }>).map((row) => row.model);
     for (const table of ["model_usage", "model_usage_daily", "topup_usage", "topup_usage_daily", "budget_usage", "reservations", "topups"]) {
       assert.deepEqual(models(table), [DEEPSEEK_MODEL], table);
     }
-    assert.equal((db.prepare("SELECT value FROM meta WHERE key = 'model_id_1214'").get() as { value: string }).value, "1");
+    assert.equal((db.prepare("SELECT value FROM meta WHERE key = ?").get(V2) as { value: string }).value, "1");
 
     // One-time: a row written with the old id after the marker stays as written.
     db.prepare("INSERT INTO model_usage (week_start, model, counted) VALUES (?, ?, 1)").run(week + 7 * DAY, ALIAS);
     new AccountObject(state as never, service.env as never);
     assert.equal((db.prepare("SELECT model FROM model_usage WHERE week_start = ?").get(week + 7 * DAY) as { model: string }).model, ALIAS);
+  });
+
+  it("merges prod-shaped Account rows under both ids: summed counters, v1-marker accounts included", async () => {
+    const { service } = await world();
+    const db = accountDb(service, 100);
+    const week = weekStart(service.clock.now);
+    const day = Math.floor(service.clock.now / DAY);
+    // Prod shape: 1214 rows from the partial v1 migration beside 1017 rows written by the rolled-back code.
+    db.prepare("INSERT INTO model_usage (week_start, model, counted, prompt, cached, output, requests, failovers, cost_usd, trial_counted) VALUES (?, ?, 100, 10, 5, 1, 4, 1, 0.4, 2)").run(week, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO model_usage (week_start, model, counted, prompt, cached, output, requests, failovers, cost_usd, trial_counted) VALUES (?, ?, 11, 22, 33, 44, 5, 1, 0.5, 3)").run(week, ALIAS);
+    db.prepare("INSERT INTO model_usage_daily (day, model, counted, prompt, cached, output) VALUES (?, ?, 100, 1, 2, 3)").run(day, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO model_usage_daily (day, model, counted, prompt, cached, output) VALUES (?, ?, 11, 22, 33, 44)").run(day, ALIAS);
+    db.prepare("INSERT INTO topup_usage (week_start, model, counted, prompt, cached, output, requests, failovers) VALUES (?, ?, 100, 1, 2, 3, 4, 0)").run(week, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO topup_usage (week_start, model, counted, prompt, cached, output, requests, failovers) VALUES (?, ?, 11, 22, 33, 44, 5, 1)").run(week, ALIAS);
+    db.prepare("INSERT INTO topup_usage_daily (day, model, counted, prompt, cached, output) VALUES (?, ?, 100, 1, 2, 3)").run(day, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO topup_usage_daily (day, model, counted, prompt, cached, output) VALUES (?, ?, 11, 22, 33, 44)").run(day, ALIAS);
+    db.prepare("INSERT INTO budget_usage (week_start, model, units) VALUES (?, ?, 7)").run(week, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO budget_usage (week_start, model, units) VALUES (?, ?, 123)").run(week, ALIAS);
+    db.prepare("INSERT INTO reservations (id, amount, created_at, expires_at, model) VALUES ('r-new', 5, ?, ?, ?)").run(service.clock.now, service.clock.now + 1_000, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO reservations (id, amount, created_at, expires_at, model) VALUES ('r-old', 10, ?, ?, ?)").run(service.clock.now, service.clock.now + 1_000, ALIAS);
+    db.prepare("INSERT INTO topups (id, tokens, used, created_at, expires_at, model) VALUES ('t-new', 50, 0, ?, ?, ?)").run(service.clock.now, service.clock.now + 1_000, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO topups (id, tokens, used, created_at, expires_at, model) VALUES ('t-old', 100, 0, ?, ?, ?)").run(service.clock.now, service.clock.now + 1_000, ALIAS);
+    markV1Only(db, "meta");
+
+    assert.doesNotThrow(() => new AccountObject(accountState(service) as never, service.env as never));
+    const one = <T>(sql: string) => db.prepare(sql).get() as T;
+    const usage = one<{ model: string; counted: number; prompt: number; cached: number; output: number; requests: number; failovers: number; cost_usd: number; trial_counted: number }>("SELECT * FROM model_usage");
+    assert.deepEqual(
+      { model: usage.model, counted: usage.counted, prompt: usage.prompt, cached: usage.cached, output: usage.output, requests: usage.requests, failovers: usage.failovers, cost_usd: usage.cost_usd, trial_counted: usage.trial_counted },
+      { model: DEEPSEEK_MODEL, counted: 111, prompt: 32, cached: 38, output: 45, requests: 9, failovers: 2, cost_usd: 0.9, trial_counted: 5 },
+    );
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM model_usage").get() as { n: number }).n, 1, "one merged 1214 row");
+    const daily = one<{ model: string; counted: number; prompt: number; cached: number; output: number }>("SELECT * FROM model_usage_daily");
+    assert.deepEqual({ model: daily.model, counted: daily.counted, prompt: daily.prompt, cached: daily.cached, output: daily.output }, { model: DEEPSEEK_MODEL, counted: 111, prompt: 23, cached: 35, output: 47 });
+    const topup = one<{ counted: number; requests: number; failovers: number }>("SELECT counted, requests, failovers FROM topup_usage");
+    assert.deepEqual({ ...topup }, { counted: 111, requests: 9, failovers: 1 });
+    assert.equal((db.prepare("SELECT counted FROM topup_usage_daily").get() as { counted: number }).counted, 111);
+    assert.equal((db.prepare("SELECT units FROM budget_usage").get() as { units: number }).units, 130);
+    assert.deepEqual((db.prepare("SELECT id, model FROM reservations ORDER BY id").all() as Array<{ id: string; model: string }>).map((r) => `${r.id}:${r.model}`), [`r-new:${DEEPSEEK_MODEL}`, `r-old:${DEEPSEEK_MODEL}`]);
+    assert.deepEqual((db.prepare("SELECT id, model FROM topups ORDER BY id").all() as Array<{ id: string; model: string }>).map((r) => `${r.id}:${r.model}`), [`t-new:${DEEPSEEK_MODEL}`, `t-old:${DEEPSEEK_MODEL}`]);
+    assert.equal((db.prepare("SELECT value FROM meta WHERE key = ?").get(V2) as { value: string }).value, "1");
+    // Idempotent: a second construction changes nothing.
+    new AccountObject(accountState(service) as never, service.env as never);
+    assert.equal((db.prepare("SELECT counted FROM model_usage").get() as { counted: number }).counted, 111);
   });
 
   it("moves Directory request, probe, rollup, routing, share, cooldown and override rows from 1017 to 1214 once", async () => {
@@ -367,9 +462,9 @@ describe("DeepSeek alias: one-time stored-data migration", () => {
     for (const [oldKey, value] of oldOverrides) db.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run(`override:${oldKey}`, value);
     // A canonical override already present wins; the old key is dropped.
     db.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("override:modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214", "9");
-    db.prepare("DELETE FROM settings WHERE key = 'model_id_1214'").run();
+    markV1Only(db, "settings");
 
-    const state = (service.namespaces.DIRECTORY!.instances.get("directory") as { state: unknown }).state;
+    const state = directoryState(service);
     new DirectoryObject(state as never, service.env as never);
     const models = (table: string) => (db.prepare(`SELECT model FROM ${table}`).all() as Array<{ model: string }>).map((row) => row.model);
     for (const table of ["requests", "provider_probes", "upstream_model_daily", "burn_daily", "provider_refusals_daily", "upstream_last_ok", "performance_routing", "upstream_failure_minutes", "auto_pause", "auto_pause_lift", "poor_model_alert", "user_error_minutes", "user_error_notices", "use_descriptions", "moderation_decisions", "provider_attempts"]) {
@@ -384,11 +479,157 @@ describe("DeepSeek alias: one-time stored-data migration", () => {
       const expected = oldKey === "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017" ? "9" : value;
       assert.equal((db.prepare("SELECT value FROM settings WHERE key = ?").get(`override:${newKey}`) as { value: string }).value, expected, newKey);
     }
-    assert.equal((db.prepare("SELECT value FROM settings WHERE key = 'model_id_1214'").get() as { value: string }).value, "1");
+    assert.equal((db.prepare("SELECT value FROM settings WHERE key = ?").get(V2) as { value: string }).value, "1");
 
     // One-time: a row written with the old id after the marker stays as written.
     db.prepare("INSERT INTO requests (github_id, is_admin, at, model, asked_model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status) VALUES (100, 0, ?, ?, ?, 1, 1, 0, 2, 0.001, 'ok')").run(now + 1, ALIAS, ALIAS);
     new DirectoryObject(state as never, service.env as never);
     assert.equal((db.prepare("SELECT model FROM requests WHERE at = ?").get(now + 1) as { model: string }).model, ALIAS);
+  });
+
+  it("merges prod-shaped Directory rows under both ids: counters summed, state keeps the newer at, v1-marker accounts still run", async () => {
+    const { service } = await world();
+    const db = directoryDb(service);
+    const now = service.clock.now;
+    const day = Math.floor(now / DAY);
+    const minute = Math.floor(now / 60_000);
+    const week = weekStart(now);
+    const probe = (model: string, at: number) => db.prepare("INSERT INTO provider_probes (at, provider, model, ok) VALUES (?, 'openrelay', ?, 1)").run(at, model);
+    probe(ALIAS, now);
+    probe(DEEPSEEK_MODEL, now + 1);
+    db.prepare("INSERT INTO requests (github_id, is_admin, at, model, asked_model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status) VALUES (100, 0, ?, ?, ?, 10, 5, 0, 15, 0.001, 'ok')").run(now, DEEPSEEK_MODEL, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO requests (github_id, is_admin, at, model, asked_model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status) VALUES (100, 0, ?, ?, ?, 10, 5, 0, 15, 0.001, 'ok')").run(now + 1, ALIAS, ALIAS);
+    db.prepare("INSERT INTO use_descriptions (github_id, session_id, day, use, risk, category, model, created_at) VALUES (100, 's', ?, 'coding', 'low', 'dev', ?, ?)").run(day, ALIAS, now);
+    db.prepare("INSERT INTO use_descriptions (github_id, session_id, day, use, risk, category, model, created_at) VALUES (100, 's', ?, 'coding', 'low', 'dev', ?, ?)").run(day, DEEPSEEK_MODEL, now + 1);
+    db.prepare("INSERT INTO moderation_decisions (github_id, label_id, session_id, category, verdict, confidence, reason, signals, action, model, created_at) VALUES (100, NULL, 's', 'dev', 'allow', 0.9, 'ok', '[]', 'allow', ?, ?)").run(ALIAS, now);
+    db.prepare("INSERT INTO moderation_decisions (github_id, label_id, session_id, category, verdict, confidence, reason, signals, action, model, created_at) VALUES (100, NULL, 's', 'dev', 'allow', 0.9, 'ok', '[]', 'allow', ?, ?)").run(DEEPSEEK_MODEL, now + 1);
+    const attempt = (model: string, at: number) => db.prepare("INSERT INTO provider_attempts (at, github_id, is_admin, plan, model, provider, prompt_tokens, cached_tokens, completion_tokens, rate_version, actual_usd, reported_usd, shadow_usd, incremental_usd, status, estimated, uncapped, internal, week_start) VALUES (?, 100, 0, 'plus', ?, 'openrelay', 10, 0, 5, 'v', 0.001, NULL, 0.001, 0, 'ok', 0, 0, 0, ?)").run(at, model, week);
+    attempt(ALIAS, now);
+    attempt(DEEPSEEK_MODEL, now + 1);
+    db.prepare("INSERT INTO upstream_model_daily (day, upstream, model, requests, errors, prompt_tokens, cached_tokens, completion_tokens, credit_usd) VALUES (?, 'openrelay', ?, 1, 0, 10, 5, 2, 0.1)").run(day, ALIAS);
+    db.prepare("INSERT INTO upstream_model_daily (day, upstream, model, requests, errors, prompt_tokens, cached_tokens, completion_tokens, credit_usd) VALUES (?, 'openrelay', ?, 2, 1, 20, 10, 4, 0.2)").run(day, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO burn_daily (day, github_id, is_admin, model, provider, requests, prompt_tokens, cached_tokens, completion_tokens, cost_usd) VALUES (?, 100, 0, ?, 'openrelay', 1, 10, 5, 2, 0.1)").run(day, ALIAS);
+    db.prepare("INSERT INTO burn_daily (day, github_id, is_admin, model, provider, requests, prompt_tokens, cached_tokens, completion_tokens, cost_usd) VALUES (?, 100, 0, ?, 'openrelay', 2, 20, 10, 4, 0.2)").run(day, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO provider_refusals_daily (day, upstream, model, status, reason, github_id, n) VALUES (?, 'openrelay', ?, 400, 'bad', 100, 2)").run(day, ALIAS);
+    db.prepare("INSERT INTO provider_refusals_daily (day, upstream, model, status, reason, github_id, n) VALUES (?, 'openrelay', ?, 400, 'bad', 100, 3)").run(day, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO upstream_failure_minutes (minute, upstream, model, requests, failures) VALUES (?, 'openrelay', ?, 1, 0)").run(minute, ALIAS);
+    db.prepare("INSERT INTO upstream_failure_minutes (minute, upstream, model, requests, failures) VALUES (?, 'openrelay', ?, 2, 1)").run(minute, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO user_error_minutes (minute, model, requests, failures) VALUES (?, ?, 1, 0)").run(minute, ALIAS);
+    db.prepare("INSERT INTO user_error_minutes (minute, model, requests, failures) VALUES (?, ?, 2, 1)").run(minute, DEEPSEEK_MODEL);
+    db.prepare("INSERT INTO upstream_last_ok (upstream, model, at) VALUES ('openrelay', ?, ?)").run(ALIAS, now + 5_000);
+    db.prepare("INSERT INTO upstream_last_ok (upstream, model, at) VALUES ('openrelay', ?, ?)").run(DEEPSEEK_MODEL, now + 1_000);
+    db.prepare("INSERT INTO auto_pause (upstream, model, at, queue_id) VALUES ('openrelay', ?, ?, 7)").run(ALIAS, now + 5_000);
+    db.prepare("INSERT INTO auto_pause (upstream, model, at, queue_id) VALUES ('openrelay', ?, ?, 3)").run(DEEPSEEK_MODEL, now + 1_000);
+    db.prepare("INSERT INTO auto_pause_lift (upstream, model, lifted_at) VALUES ('openrelay', ?, ?)").run(ALIAS, now + 1_000);
+    db.prepare("INSERT INTO auto_pause_lift (upstream, model, lifted_at) VALUES ('openrelay', ?, ?)").run(DEEPSEEK_MODEL, now + 5_000);
+    db.prepare("INSERT INTO performance_routing (model, active, pending, streak, evaluated_at) VALUES (?, 'deepinfra', NULL, 4, ?)").run(ALIAS, now + 5_000);
+    db.prepare("INSERT INTO performance_routing (model, active, pending, streak, evaluated_at) VALUES (?, 'openrelay', NULL, 1, ?)").run(DEEPSEEK_MODEL, now + 1_000);
+    db.prepare("INSERT INTO poor_model_alert (model, at) VALUES (?, ?)").run(ALIAS, now + 1_000);
+    db.prepare("INSERT INTO poor_model_alert (model, at) VALUES (?, ?)").run(DEEPSEEK_MODEL, now + 5_000);
+    db.prepare("INSERT INTO user_error_notices (model, at, requests, failures, rate) VALUES (?, ?, 1, 0, 0.1)").run(ALIAS, now + 5_000);
+    db.prepare("INSERT INTO user_error_notices (model, at, requests, failures, rate) VALUES (?, ?, 2, 1, 0.2)").run(DEEPSEEK_MODEL, now + 1_000);
+    db.prepare("INSERT INTO share_weeks (week_start, share, credit_usd, user_usd) VALUES (?, ?, 0.1, 0.2)").run(week, `openrelay:${ALIAS}`);
+    db.prepare("INSERT INTO share_weeks (week_start, share, credit_usd, user_usd) VALUES (?, ?, 0.3, 0.4)").run(week, `openrelay:${DEEPSEEK_MODEL}`);
+    db.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run(`cooldown:openrelay:${ALIAS}`, String(now + 1_000));
+    db.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run(`cooldown:openrelay:${DEEPSEEK_MODEL}`, String(now + 5_000));
+    markV1Only(db, "settings");
+
+    const state = directoryState(service);
+    assert.doesNotThrow(() => new DirectoryObject(state as never, service.env as never));
+    const one = <T>(sql: string) => db.prepare(sql).get() as T;
+    const models = (table: string) => (db.prepare(`SELECT model FROM ${table}`).all() as Array<{ model: string }>).map((row) => row.model);
+    for (const table of ["requests", "provider_probes", "use_descriptions", "moderation_decisions", "provider_attempts"]) {
+      assert.deepEqual(models(table), [DEEPSEEK_MODEL, DEEPSEEK_MODEL], table);
+    }
+    const round = (value: number) => Math.round(value * 1e6) / 1e6;
+    const up = one<{ requests: number; errors: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number; credit_usd: number }>("SELECT requests, errors, prompt_tokens, cached_tokens, completion_tokens, credit_usd FROM upstream_model_daily");
+    assert.deepEqual({ ...up, credit_usd: round(up.credit_usd) }, { requests: 3, errors: 1, prompt_tokens: 30, cached_tokens: 15, completion_tokens: 6, credit_usd: 0.3 });
+    const burn = one<{ requests: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number; cost_usd: number }>("SELECT requests, prompt_tokens, cached_tokens, completion_tokens, cost_usd FROM burn_daily");
+    assert.deepEqual({ ...burn, cost_usd: round(burn.cost_usd) }, { requests: 3, prompt_tokens: 30, cached_tokens: 15, completion_tokens: 6, cost_usd: 0.3 });
+    assert.equal(one<{ n: number }>("SELECT n FROM provider_refusals_daily").n, 5);
+    const failMin = one<{ requests: number; failures: number }>("SELECT requests, failures FROM upstream_failure_minutes");
+    assert.deepEqual({ ...failMin }, { requests: 3, failures: 1 });
+    const errMin = one<{ requests: number; failures: number }>("SELECT requests, failures FROM user_error_minutes");
+    assert.deepEqual({ ...errMin }, { requests: 3, failures: 1 });
+    // State: the newer at wins, and one row remains.
+    assert.equal(one<{ at: number }>("SELECT at FROM upstream_last_ok").at, now + 5_000);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM upstream_last_ok").get() as { n: number }).n, 1);
+    const paused = one<{ at: number; queue_id: number }>("SELECT at, queue_id FROM auto_pause");
+    assert.deepEqual({ ...paused }, { at: now + 5_000, queue_id: 7 });
+    assert.equal(one<{ lifted_at: number }>("SELECT lifted_at FROM auto_pause_lift").lifted_at, now + 5_000);
+    const routing = one<{ active: string; streak: number; evaluated_at: number }>("SELECT active, streak, evaluated_at FROM performance_routing");
+    assert.deepEqual({ ...routing }, { active: "deepinfra", streak: 4, evaluated_at: now + 5_000 });
+    assert.equal(one<{ at: number }>("SELECT at FROM poor_model_alert").at, now + 5_000);
+    const notice = one<{ at: number; rate: number }>("SELECT at, rate FROM user_error_notices");
+    assert.deepEqual({ ...notice }, { at: now + 5_000, rate: 0.1 });
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM user_error_notices").get() as { n: number }).n, 1);
+    const share = one<{ share: string; credit_usd: number; user_usd: number }>("SELECT share, credit_usd, user_usd FROM share_weeks");
+    assert.deepEqual({ share: share.share, credit_usd: round(share.credit_usd), user_usd: round(share.user_usd) }, { share: `openrelay:${DEEPSEEK_MODEL}`, credit_usd: 0.4, user_usd: 0.6 });
+    assert.deepEqual((db.prepare("SELECT key, value FROM settings WHERE key LIKE 'cooldown:%'").all() as Array<{ key: string; value: string }>).map((row) => ({ ...row })), [{ key: `cooldown:openrelay:${DEEPSEEK_MODEL}`, value: String(now + 5_000) }]);
+    assert.equal((db.prepare("SELECT value FROM settings WHERE key = ?").get(V2) as { value: string }).value, "1");
+    // Idempotent: a second construction changes nothing.
+    new DirectoryObject(state as never, service.env as never);
+    assert.equal(one<{ requests: number }>("SELECT requests FROM upstream_model_daily").requests, 3);
+  });
+
+  it("a failed merge never throws from the constructor, serves, and is retried on the next call", async () => {
+    const { service } = await world();
+    const now = service.clock.now;
+    const week = weekStart(now);
+    const day = Math.floor(now / DAY);
+
+    // Account: a trigger makes the merge fail (as a real key conflict did).
+    const adb = accountDb(service, 100);
+    adb.prepare("INSERT INTO model_usage (week_start, model, counted) VALUES (?, ?, 5)").run(week, DEEPSEEK_MODEL);
+    adb.prepare("INSERT INTO model_usage (week_start, model, counted) VALUES (?, ?, 7)").run(week, ALIAS);
+    adb.prepare("DELETE FROM meta WHERE key = ?").run(V2);
+    adb.exec(`CREATE TRIGGER boom BEFORE INSERT ON model_usage WHEN NEW.model = '${DEEPSEEK_MODEL}' BEGIN SELECT RAISE(ABORT, 'boom'); END`);
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args.map(String).join(" "));
+    };
+    let account: InstanceType<typeof AccountObject>;
+    try {
+      assert.doesNotThrow(() => {
+        account = new AccountObject(accountState(service) as never, service.env as never);
+      });
+    } finally {
+      console.error = originalError;
+    }
+    assert.ok(errors.some((line) => line.startsWith("model id migration failed")), errors.join(" | "));
+    assert.equal((adb.prepare("SELECT COUNT(*) AS n FROM meta WHERE key = ?").get(V2) as { n: number }).n, 0, "marker stays unset after a failure");
+    assert.equal((adb.prepare("SELECT COUNT(*) AS n FROM model_usage").get() as { n: number }).n, 2, "rows untouched after a rolled-back merge");
+    // Retry later on the same object: the call that runs the merge succeeds once the trigger is gone.
+    adb.exec("DROP TRIGGER boom");
+    await account!.meters(now);
+    assert.equal((adb.prepare("SELECT counted FROM model_usage").get() as { counted: number }).counted, 12);
+    assert.equal((adb.prepare("SELECT value FROM meta WHERE key = ?").get(V2) as { value: string }).value, "1");
+
+    // Directory: same, on burn_daily.
+    const ddb = directoryDb(service);
+    ddb.prepare("INSERT INTO burn_daily (day, github_id, is_admin, model, provider, requests) VALUES (?, 100, 0, ?, 'openrelay', 1)").run(day, DEEPSEEK_MODEL);
+    ddb.prepare("INSERT INTO burn_daily (day, github_id, is_admin, model, provider, requests) VALUES (?, 100, 0, ?, 'openrelay', 2)").run(day, ALIAS);
+    ddb.prepare("DELETE FROM settings WHERE key = ?").run(V2);
+    ddb.exec(`CREATE TRIGGER boom BEFORE INSERT ON burn_daily WHEN NEW.model = '${DEEPSEEK_MODEL}' BEGIN SELECT RAISE(ABORT, 'boom'); END`);
+    const dirErrors: string[] = [];
+    console.error = (...args: unknown[]) => {
+      dirErrors.push(args.map(String).join(" "));
+    };
+    let directory: InstanceType<typeof DirectoryObject>;
+    try {
+      assert.doesNotThrow(() => {
+        directory = new DirectoryObject(directoryState(service) as never, service.env as never);
+      });
+    } finally {
+      console.error = originalError;
+    }
+    assert.ok(dirErrors.some((line) => line.startsWith("model id migration failed")), dirErrors.join(" | "));
+    assert.equal((ddb.prepare("SELECT COUNT(*) AS n FROM settings WHERE key = ?").get(V2) as { n: number }).n, 0, "marker stays unset after a failure");
+    assert.equal((ddb.prepare("SELECT COUNT(*) AS n FROM burn_daily").get() as { n: number }).n, 2, "rows untouched after a rolled-back merge");
+    ddb.exec("DROP TRIGGER boom");
+    await directory!.gate(now);
+    assert.equal((ddb.prepare("SELECT requests FROM burn_daily").get() as { requests: number }).requests, 3);
+    assert.equal((ddb.prepare("SELECT value FROM settings WHERE key = ?").get(V2) as { value: string }).value, "1");
   });
 });

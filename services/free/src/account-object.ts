@@ -29,6 +29,7 @@ import {
 import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
+import { MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
 import { InternalAccountError } from "./internal-accounts.js";
 import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
@@ -737,30 +738,44 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // dl.new's API keys (dl_sk_) live with the others; every key before them was a dlk_ key.
       if (!keyColumns.includes("format")) this.ctx.storage.sql.exec("ALTER TABLE server_keys ADD COLUMN format TEXT NOT NULL DEFAULT 'dlk'");
       if (!keyColumns.includes("hint")) this.ctx.storage.sql.exec("ALTER TABLE server_keys ADD COLUMN hint TEXT");
-      // ENG-785: one-time move of the Standard DeepSeek model id from 1017 to 1214 in every
-      // stored meter, reservation and top-up, so no week's usage or budget resets.
-      if (readMeta(this.ctx.storage.sql, "model_id_1214") !== "1") {
-        this.ctx.storage.transactionSync(() => {
-          const sql = this.ctx.storage.sql;
-          const oldId = DEEPSEEK_ALIAS_MODEL;
-          const newId = DEEPSEEK_MODEL;
-          for (const [table, column] of [
-            ["model_usage", "model"],
-            ["model_usage_daily", "model"],
-            ["topup_usage", "model"],
-            ["topup_usage_daily", "model"],
-            ["budget_usage", "model"],
-            ["reservations", "model"],
-            ["topups", "model"],
-          ] as const) {
-            const columns = sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray();
-            if (!columns.some((existing) => existing.name === column)) continue;
-            sql.exec(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`, newId, oldId);
-          }
-          writeMeta(sql, "model_id_1214", "1");
-        });
-      }
+      // ENG-785/ENG-807: one-time move of the Standard DeepSeek model id from 1017 to 1214 in
+      // every stored meter, reservation and top-up, so no week's usage or budget resets. It
+      // merges rather than renames (both ids can hold rows for one key, see
+      // model-id-migration.ts), and a failure never takes the object down: it is logged and
+      // retried on the next call.
+      this.#migrateModelId();
     });
+  }
+
+  /**
+   * ENG-807: the account half of the 1017 → 1214 merge (model-id-migration.ts). On the first
+   * constructor before this shipped, rows may sit under both ids for one (week_start, model) or
+   * (day, model) key, and a plain rename collided on the primary key and threw from
+   * blockConcurrencyWhile. A failure here is logged and retried later (`#modelIdMigrationDue`),
+   * never thrown: one bad row must not take every request down.
+   */
+  #migrateModelId(): void {
+    const sql = this.ctx.storage.sql;
+    if (readMeta(sql, MODEL_ID_1214_V2) === "1") return;
+    try {
+      this.ctx.storage.transactionSync(() => {
+        migrateAccountModelId(sql, DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL);
+        writeMeta(sql, MODEL_ID_1214_V2, "1");
+      });
+    } catch (error) {
+      this.#modelIdMigrationDue = true;
+      console.error("model id migration failed", error instanceof Error ? `${error.name}: ${error.message}` : "error");
+    }
+  }
+
+  /** ENG-807: whether a failed 1017 → 1214 merge still has to be retried on this call. */
+  #modelIdMigrationDue = false;
+
+  /** Retries the merge after a constructor failure, once per call (never throws). */
+  #retryModelIdMigration(): void {
+    if (!this.#modelIdMigrationDue) return;
+    this.#modelIdMigrationDue = false;
+    this.#migrateModelId();
   }
 
   /** Creates the account on admission, or refreshes the login. A suspension stays. */
@@ -837,6 +852,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     /** ENG-514 slice 2: the plan's normal DeepSeek counted-token cap, for the incremental split. */
     shadowCapCounted?: number;
   }): Promise<ReserveResult> {
+    // ENG-807: a 1017 → 1214 merge that failed at construction is retried here, never thrown.
+    this.#retryModelIdMigration();
     // ENG-785: the old Standard DeepSeek id is a hidden alias of the 1214 model.
     const normalized = input.model !== undefined ? { ...input, model: canonicalModelId(input.model) } : input;
     const result = await this.#reserve(normalized);
@@ -1438,6 +1455,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
    * a time in an earlier week (kept: this week and the four before it) for that week's instead.
    */
   async meters(now: number, at = now): Promise<MeterSnapshot> {
+    this.#retryModelIdMigration();
     pruneMeters(this.ctx.storage.sql, now);
     return meterSnapshot(this.ctx.storage.sql, Math.min(at, now));
   }
