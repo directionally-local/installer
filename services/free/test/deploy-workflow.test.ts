@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { REQUIRED_CI_VARS, REQUIRED_WORKER_SECRETS, ciPreflightErrors, parseArgs as parsePreflightArgs, workerSecretErrors } from "../scripts/preflight.mjs";
-import { STAGING_NAME, STAGING_ROUTES, STAGING_SITE_URL, parseArgs as parseStagingArgs, stagingConfig, stagingConfigErrors } from "../scripts/staging-config.mjs";
+import { STAGING_NAME, STAGING_ROUTES, STAGING_SITE_URL, STAGING_STATUS_PROBE_ORIGIN, parseArgs as parseStagingArgs, stagingConfig, stagingConfigErrors } from "../scripts/staging-config.mjs";
 
 /**
  * ENG-405 step 2: the deploy preflight (CI secrets + Worker secrets), the staging config derived
@@ -24,6 +24,7 @@ const FULL_CI_ENV: Record<string, string> = {
   SMOKE_FAST_API_KEY: "smoke-fast-key-value",
   SMOKE_ADMIN_REFRESH_TOKEN: "admin-refresh-value",
   SMOKE_STATUS_READ_KEY: "status-read-value",
+  PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.example/product-eng",
 };
 
 describe("preflight --ci", () => {
@@ -31,6 +32,12 @@ describe("preflight --ci", () => {
     assert.deepEqual(ciPreflightErrors(FULL_CI_ENV), []);
     assert.equal(REQUIRED_CI_VARS.includes("CLOUDFLARE_API_TOKEN"), true);
     assert.equal(REQUIRED_CI_VARS.includes("SMOKE_STATUS_READ_KEY"), true);
+    assert.equal(REQUIRED_CI_VARS.includes("PRODUCT_ENG_WEBHOOK_URL"), true);
+  });
+
+  it("reports a missing PRODUCT_ENG_WEBHOOK_URL (the canary rollback post needs it)", () => {
+    assert.deepEqual(ciPreflightErrors({ ...FULL_CI_ENV, PRODUCT_ENG_WEBHOOK_URL: "" }), ["PRODUCT_ENG_WEBHOOK_URL"]);
+    assert.deepEqual(ciPreflightErrors({ ...FULL_CI_ENV, PRODUCT_ENG_WEBHOOK_URL: undefined }), ["PRODUCT_ENG_WEBHOOK_URL"]);
   });
 
   it("names every missing secret and treats empty/whitespace as missing", () => {
@@ -50,6 +57,13 @@ describe("preflight --ci", () => {
     assert.deepEqual(errors, ["SMOKE_API_KEY"]);
     for (const value of Object.values(FULL_CI_ENV)) assert.equal(errors.join(" ").includes(value), false);
   });
+
+  it("does not require an admin credential with --allow-no-admin (the prod smoke does no admin read)", () => {
+    const noAdmin = { ...FULL_CI_ENV, SMOKE_ADMIN_REFRESH_TOKEN: "", SMOKE_ADMIN_TOKEN: "" };
+    assert.deepEqual(ciPreflightErrors(noAdmin), ["SMOKE_ADMIN_REFRESH_TOKEN or SMOKE_ADMIN_TOKEN"]);
+    assert.deepEqual(ciPreflightErrors(noAdmin, { allowNoAdmin: true }), []);
+    assert.deepEqual(ciPreflightErrors({ ...noAdmin, SMOKE_API_KEY: "" }, { allowNoAdmin: true }), ["SMOKE_API_KEY"]);
+  });
 });
 
 describe("preflight --worker", () => {
@@ -67,12 +81,14 @@ describe("preflight --worker", () => {
   });
 
   it("parses CLI flags and requires exactly one mode", () => {
-    assert.deepEqual(parsePreflightArgs(["--ci"]), { ci: true, worker: false, config: "services/free/wrangler.cloudflare.jsonc", help: false });
+    assert.deepEqual(parsePreflightArgs(["--ci"]), { ci: true, worker: false, config: "services/free/wrangler.cloudflare.jsonc", help: false, allowNoAdmin: false });
+    assert.equal(parsePreflightArgs(["--ci", "--allow-no-admin"]).allowNoAdmin, true);
     assert.deepEqual(parsePreflightArgs(["--worker", "--config=services/free/.wrangler.staging.jsonc"]), {
       ci: false,
       worker: true,
       config: "services/free/.wrangler.staging.jsonc",
       help: false,
+      allowNoAdmin: false,
     });
     assert.deepEqual(parsePreflightArgs(["--help"]).help, true);
     assert.throws(() => parsePreflightArgs([]), /exactly one/);
@@ -84,7 +100,7 @@ describe("preflight --worker", () => {
 describe("staging config derived from prod", () => {
   const prod = JSON.parse(readFileSync(PROD_CONFIG_PATH, "utf8"));
 
-  it("differs from prod only in name, routes and SITE_BASE_URL", () => {
+  it("differs from prod only in name, routes, SITE_BASE_URL and STATUS_PROBE_ORIGIN", () => {
     const before = JSON.stringify(prod);
     const staging = stagingConfig(prod);
     assert.equal(JSON.stringify(prod), before, "stagingConfig must not mutate the prod config");
@@ -92,11 +108,13 @@ describe("staging config derived from prod", () => {
     assert.equal(staging.name, "directionallylocal-free-staging");
     assert.deepEqual(staging.routes, STAGING_ROUTES);
     assert.equal(staging.vars.SITE_BASE_URL, STAGING_SITE_URL);
+    assert.equal(staging.vars.STATUS_PROBE_ORIGIN, STAGING_STATUS_PROBE_ORIGIN);
+    assert.equal(staging.vars.STATUS_PROBE_ORIGIN, "https://api-staging.dl.new", "staging status probes must not call the prod API");
     assert.equal(staging.workers_dev, false);
     for (const key of ["main", "compatibility_date", "send_email", "triggers", "durable_objects", "migrations", "observability"]) {
       assert.deepEqual(staging[key], prod[key], key);
     }
-    const prodVars = { ...prod.vars, SITE_BASE_URL: STAGING_SITE_URL };
+    const prodVars = { ...prod.vars, SITE_BASE_URL: STAGING_SITE_URL, STATUS_PROBE_ORIGIN: STAGING_STATUS_PROBE_ORIGIN };
     assert.deepEqual(staging.vars, prodVars);
   });
 
@@ -108,6 +126,7 @@ describe("staging config derived from prod", () => {
       assert.equal(String(route.pattern).includes("directionallylocal.com"), false);
     }
     assert.match(staging.routes[0].pattern, /^api-staging\.dl\.new\//);
+    assert.equal(staging.routes.some((route: { pattern: string; zone_name?: string }) => route.pattern === "api-staging.dl.new/health" && route.zone_name === "dl.new"), true, "staging routes /health for the canary probe");
     assert.deepEqual(stagingConfigErrors(staging), []);
   });
 
@@ -117,6 +136,7 @@ describe("staging config derived from prod", () => {
     assert.match(stagingConfigErrors({ ...good, routes: [{ pattern: "api-staging.dl.new/v1/*", zone_name: "dl.new" }, { pattern: "admin.directionallylocal.com", custom_domain: true }] }).join("; "), /prod custom domains/);
     assert.match(stagingConfigErrors({ ...good, name: "directionallylocal-free" }).join("; "), /name is/);
     assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, SITE_BASE_URL: "https://dl.new" } }).join("; "), /SITE_BASE_URL/);
+    assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, STATUS_PROBE_ORIGIN: "https://api.dl.new" } }).join("; "), /STATUS_PROBE_ORIGIN/);
     assert.match(stagingConfigErrors({ ...good, workers_dev: true }).join("; "), /workers_dev/);
   });
 
@@ -142,7 +162,7 @@ describe("deploy-free workflow", () => {
   it("preflights CI secrets and Worker secrets in both jobs", () => {
     assert.equal(workflow.split("preflight.mjs --ci").length - 1, 2, "one --ci preflight in staging and one in prod");
     assert.equal(workflow.split("preflight.mjs --worker").length - 1, 2, "one --worker preflight in staging and one in prod");
-    for (const name of ["SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_STATUS_READ_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]) {
+    for (const name of ["SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_STATUS_READ_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "PRODUCT_ENG_WEBHOOK_URL"]) {
       assert.match(workflow, new RegExp(`secrets\\.${name}`), name);
     }
   });
@@ -163,5 +183,49 @@ describe("deploy-free workflow", () => {
     assert.match(prodJob, /if: failure\(\) && steps\.deploy\.outcome == 'success'/);
     assert.match(prodJob, /rollback -c "\$PROD_CONFIG" --yes/);
     assert.ok(prodJob.indexOf("smoke.mjs") < prodJob.indexOf("rollback -c"), "rollback step comes after the prod smoke");
+  });
+
+  it("can be proven green by a manual dispatch before FREE_CI_DEPLOY is set, without touching prod (ENG-802)", () => {
+    // The changes job allows a manual dispatch even while the rollout switch is off.
+    assert.match(workflow, /\(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name == 'workflow_dispatch'\)/);
+    // While the switch is off, a manual dispatch skips the prod job; workflow_run only runs with the switch on.
+    const prodJob = workflow.slice(prodAt);
+    assert.match(prodJob, /if: needs\.changes\.outputs\.run == 'true' && \(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name != 'workflow_dispatch'\)/);
+  });
+
+  it("mints a staging admin token from the staging key, checks the dl-test seed freshness, then smokes staging (ENG-802)", () => {
+    const stagingJob = workflow.slice(stagingAt, prodAt);
+    const prodJob = workflow.slice(prodAt);
+    const mintAt = stagingJob.indexOf("mint-admin-token.mjs");
+    const preflightAt = stagingJob.indexOf("preflight.mjs --ci");
+    const deployAt = stagingJob.indexOf("deploy -c \"$STAGING_CONFIG\"");
+    const workerPreflightAt = stagingJob.indexOf("preflight.mjs --worker");
+    const seedCheckAt = stagingJob.indexOf("seed-staging-config.mjs --check");
+    const smokeAt = stagingJob.indexOf("smoke.mjs --staging");
+    assert.ok(mintAt > 0 && mintAt < preflightAt, "the staging admin token is minted before the CI preflight checks it");
+    assert.ok(seedCheckAt > workerPreflightAt && seedCheckAt < smokeAt, "the seed freshness check runs after the Worker preflight and before the staging smoke");
+    assert.ok(deployAt < seedCheckAt);
+    assert.match(stagingJob, /seed-staging-config\.mjs --check --staging-url=https:\/\/api-staging\.dl\.new --max-age-seconds=900/);
+    assert.match(stagingJob, /secrets\.STAGING_ADMIN_SIGNING_KEY/);
+    assert.match(stagingJob, /smoke\.mjs --staging --api-base=https:\/\/api-staging\.dl\.new --site-url=https:\/\/staging\.dl\.new --wait-probes=420/);
+    // The minted SMOKE_ADMIN_TOKEN flows from $GITHUB_ENV; a step-level env: line would blank it.
+    assert.equal(stagingJob.includes("SMOKE_ADMIN_TOKEN: ${{ secrets.SMOKE_ADMIN_TOKEN }}"), false);
+  });
+
+  it("never puts a prod signing key or prod admin credential in GitHub; the prod smoke reads no admin config (ENG-802)", () => {
+    const stagingJob = workflow.slice(stagingAt, prodAt);
+    const prodJob = workflow.slice(prodAt);
+    // No prod signing key / prod admin token anywhere.
+    for (const forbidden of [/PROD_ADMIN_SIGNING_KEY/, /PROD_ADMIN_GITHUB_ID/, /PROD_ADMIN_LOGIN/, /PROD_ADMIN_TOKEN/, /PROD_ADMIN_REFRESH_TOKEN/, /secrets\.ADMIN_SIGNING_KEY/, /secrets\.ADMIN_GITHUB_ID/, /secrets\.ADMIN_LOGIN/]) {
+      assert.equal(forbidden.test(workflow), false, String(forbidden));
+    }
+    // The prod job has no mint step, no SMOKE_ADMIN_* env and preflights with --allow-no-admin.
+    assert.equal(prodJob.includes("mint-admin-token.mjs"), false);
+    assert.equal(prodJob.includes("SMOKE_ADMIN_REFRESH_TOKEN"), false);
+    assert.equal(prodJob.includes("SMOKE_ADMIN_TOKEN"), false);
+    assert.match(prodJob, /preflight\.mjs --ci --allow-no-admin/);
+    // The staging job still mints from the staging signing key only.
+    assert.match(stagingJob, /mint-admin-token\.mjs --key-env=ADMIN_SIGNING_KEY --id-env=ADMIN_GITHUB_ID --login-env=ADMIN_LOGIN --out=SMOKE_ADMIN_TOKEN/);
+    assert.equal(stagingJob.includes("PROD_ADMIN"), false);
   });
 });

@@ -3,8 +3,12 @@
 // One source of truth: services/free/wrangler.cloudflare.jsonc. The staging copy differs only in
 // what must differ:
 //   - name: directionallylocal-free-staging (its own Worker, Durable Objects and data)
-//   - routes: only api-staging.dl.new (no prod custom domains: admin/free.directionallylocal.com)
+//   - routes: only api-staging.dl.new (no prod custom domains: admin/free.directionallylocal.com);
+//     /health is its own route because the canary's forced /health probe needs it on the API host
+//     (api.dl.new/health is a 301 to dl.new; prod's /health lives on free.directionallylocal.com)
 //   - SITE_BASE_URL: https://staging.dl.new
+//   - STATUS_PROBE_ORIGIN: https://api-staging.dl.new (the status probes call the service's own
+//     public API; without this staging's probes would call api.dl.new, the production API)
 // Everything else (main, compatibility_date, vars, migrations, crons, bindings) stays identical.
 //
 //   node services/free/scripts/staging-config.mjs [--prod=PATH] [--out=PATH]
@@ -18,9 +22,11 @@ import { fileURLToPath } from "node:url";
 
 export const STAGING_NAME = "directionallylocal-free-staging";
 export const STAGING_SITE_URL = "https://staging.dl.new";
+export const STAGING_STATUS_PROBE_ORIGIN = "https://api-staging.dl.new";
 export const STAGING_ROUTES = [
   { pattern: "api-staging.dl.new/v1/*", zone_name: "dl.new" },
   { pattern: "api-staging.dl.new/anthropic/*", zone_name: "dl.new" },
+  { pattern: "api-staging.dl.new/health", zone_name: "dl.new" },
 ];
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -35,7 +41,7 @@ export function stagingConfig(prod) {
   const out = structuredClone(prod);
   out.name = STAGING_NAME;
   out.routes = STAGING_ROUTES.map((route) => ({ ...route }));
-  out.vars = { ...out.vars, SITE_BASE_URL: STAGING_SITE_URL };
+  out.vars = { ...out.vars, SITE_BASE_URL: STAGING_SITE_URL, STATUS_PROBE_ORIGIN: STAGING_STATUS_PROBE_ORIGIN };
   out.workers_dev = false;
   return out;
 }
@@ -46,6 +52,7 @@ export function stagingConfigErrors(config) {
   if (!config || typeof config !== "object") return ["staging config is not an object"];
   if (config.name !== STAGING_NAME) errors.push(`name is ${JSON.stringify(config.name)}, expected ${JSON.stringify(STAGING_NAME)}`);
   if (config.vars?.SITE_BASE_URL !== STAGING_SITE_URL) errors.push(`vars.SITE_BASE_URL is ${JSON.stringify(config.vars?.SITE_BASE_URL)}, expected ${JSON.stringify(STAGING_SITE_URL)}`);
+  if (config.vars?.STATUS_PROBE_ORIGIN !== STAGING_STATUS_PROBE_ORIGIN) errors.push(`vars.STATUS_PROBE_ORIGIN is ${JSON.stringify(config.vars?.STATUS_PROBE_ORIGIN)}, expected ${JSON.stringify(STAGING_STATUS_PROBE_ORIGIN)}`);
   const routes = Array.isArray(config.routes) ? config.routes : [];
   if (JSON.stringify(routes) !== JSON.stringify(STAGING_ROUTES)) errors.push(`routes are ${JSON.stringify(routes)}, expected only ${JSON.stringify(STAGING_ROUTES)}`);
   const custom = routes.filter((route) => route && route.custom_domain);

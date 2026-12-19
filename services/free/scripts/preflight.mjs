@@ -2,12 +2,15 @@
 // ENG-405: deploy preflight for services/free. Fails loudly, before any deploy, when something
 // the deploy or the smoke suite needs is missing. Prints names only, never values.
 //
-//   node services/free/scripts/preflight.mjs --ci
+//   node services/free/scripts/preflight.mjs --ci [--allow-no-admin]
 //   node services/free/scripts/preflight.mjs --worker [--config services/free/wrangler.cloudflare.jsonc]
 //
 // --ci      checks the GitHub Actions secrets/vars the deploy-free workflow passes to the deploy
 //           and smoke steps (each GitHub environment, staging and production, carries its own
-//           values): Cloudflare credentials + the SMOKE_* credentials.
+//           values): Cloudflare credentials, the SMOKE_* credentials and the #product-eng Slack
+//           webhook (PRODUCT_ENG_WEBHOOK_URL: the canary's rollback post). One admin credential
+//           (SMOKE_ADMIN_TOKEN or SMOKE_ADMIN_REFRESH_TOKEN) is required unless --allow-no-admin
+//           (the prod job: the prod smoke does no admin read for now, ENG-802).
 // --worker  checks the deployed Worker has its required secrets (wrangler secret list): a missing
 //           secret on a fresh Worker or after an explicit delete fails here, not hours later
 //           (STATUS_PROBE_KEY and STATUS_READ_KEY were both missing silently once; ALERT_EMAIL_TO
@@ -17,7 +20,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 
 /** Secrets/vars the CI deploy workflow reads from the GitHub environment (staging or production). */
-export const REQUIRED_CI_VARS = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_STATUS_READ_KEY"];
+export const REQUIRED_CI_VARS = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_STATUS_READ_KEY", "PRODUCT_ENG_WEBHOOK_URL"];
 
 /** One-of groups: the smoke suite accepts either an admin bearer or an admin refresh token. */
 export const REQUIRED_CI_ONE_OF = [["SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_ADMIN_TOKEN"]];
@@ -33,13 +36,15 @@ function present(value) {
 }
 
 /** Names of CI secrets/vars that are missing from `env` (empty or whitespace counts as missing). */
-export function ciPreflightErrors(env = {}) {
+export function ciPreflightErrors(env = {}, { allowNoAdmin = false } = {}) {
   const missing = [];
   for (const name of REQUIRED_CI_VARS) {
     if (!present(env[name])) missing.push(name);
   }
-  for (const group of REQUIRED_CI_ONE_OF) {
-    if (!group.some((name) => present(env[name]))) missing.push(group.join(" or "));
+  if (!allowNoAdmin) {
+    for (const group of REQUIRED_CI_ONE_OF) {
+      if (!group.some((name) => present(env[name]))) missing.push(group.join(" or "));
+    }
   }
   return missing;
 }
@@ -55,11 +60,12 @@ export function workerSecretErrors(secrets, required = REQUIRED_WORKER_SECRETS) 
 }
 
 export function parseArgs(argv) {
-  const args = { ci: false, worker: false, config: DEFAULT_CONFIG, help: false };
+  const args = { ci: false, worker: false, config: DEFAULT_CONFIG, help: false, allowNoAdmin: false };
   for (const arg of argv) {
     if (arg === "--ci") args.ci = true;
     else if (arg === "--worker") args.worker = true;
     else if (arg === "--help" || arg === "-h") args.help = true;
+    else if (arg === "--allow-no-admin") args.allowNoAdmin = true;
     else if (arg.startsWith("--config=")) args.config = arg.slice("--config=".length);
     else if (arg === "--config") throw new Error("pass --config=PATH");
     else throw new Error(`unknown argument: ${arg}`);
@@ -89,19 +95,19 @@ function main() {
     process.exit(2);
   }
   if (args.help) {
-    console.log("Usage: node services/free/scripts/preflight.mjs --ci | --worker [--config=PATH]");
+    console.log("Usage: node services/free/scripts/preflight.mjs --ci [--allow-no-admin] | --worker [--config=PATH]");
     return;
   }
 
   if (args.ci) {
-    const missing = ciPreflightErrors(process.env);
+    const missing = ciPreflightErrors(process.env, { allowNoAdmin: args.allowNoAdmin });
     if (missing.length > 0) {
       fail("missing CI secrets/vars in this GitHub environment", [
         ...missing.map((name) => `missing: ${name}`),
         "Set them on the GitHub environment (staging or production) or as repo secrets; this preflight prints names only.",
       ]);
     }
-    console.log(`preflight ok: ${REQUIRED_CI_VARS.length} CI vars present, admin credential present.`);
+    console.log(`preflight ok: ${REQUIRED_CI_VARS.length} CI vars present${args.allowNoAdmin ? " (admin credential not required)" : ", admin credential present"}.`);
     return;
   }
 

@@ -520,6 +520,12 @@ export const RUNTIME_SETTINGS = {
   allocatorTimeoutMs: { kind: "count", env: "ALLOCATOR_TIMEOUT_MS" },
   /** The one-time weekly grace, as a share of the allowance, when the allocator is down or failed. */
   allocatorGraceShare: { kind: "weight", env: "ALLOCATOR_GRACE_SHARE" },
+  /**
+   * ENG-802: when the dl-test timer last pushed prod's settings to the staging Worker (Unix ms;
+   * staging only). The CI staging job refuses to smoke a Worker whose marker is older than 15
+   * minutes. Never copied from prod.
+   */
+  stagingSeededAt: { kind: "instant" },
 } as const;
 
 export type RuntimeKey = keyof typeof RUNTIME_SETTINGS;

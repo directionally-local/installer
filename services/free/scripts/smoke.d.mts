@@ -20,7 +20,12 @@ export function stagingGuardErrors(config: { staging: boolean; apiBase: string; 
 
 export function planCatalogErrors(body: unknown): string[];
 export function probeFreshnessErrors(body: unknown, now: number, maxAgeHours?: number): string[];
-export function parseArgs(argv: string[]): { staging: boolean; json: boolean; help: boolean; apiBase?: string; siteUrl?: string };
+export function planModelIds(catalog: unknown): Array<{ model: string; fast: boolean }>;
+export function waitForFreshProbes(
+  config: ReturnType<typeof readConfig>,
+  options?: { fetchImpl?: typeof fetch; clock?: () => number; sleep?: (ms: number) => Promise<void>; maxMs?: number },
+): Promise<boolean>;
+export function parseArgs(argv: string[]): { staging: boolean; json: boolean; help: boolean; apiBase?: string; siteUrl?: string; waitProbes: number };
 export function readConfig(env?: Record<string, string | undefined>, args?: ReturnType<typeof parseArgs>): {
   apiBase: string;
   siteUrl: string;
@@ -28,6 +33,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   expectBuild: string;
   probeMaxAgeHours: number;
   timeoutMs: number;
+  waitProbesSeconds: number;
   apiKey: string;
   fastApiKey: string;
   adminToken: string;
@@ -36,5 +42,5 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
 };
 export function runSmoke(
   config: ReturnType<typeof readConfig>,
-  options?: { fetchImpl?: typeof fetch; now?: number },
+  options?: { fetchImpl?: typeof fetch; now?: number; clock?: () => number; sleep?: (ms: number) => Promise<void> },
 ): Promise<{ ok: boolean; checks: Array<{ name: string; ok: boolean; detail: string }>; skipped: Array<{ name: string; detail: string }> }>;

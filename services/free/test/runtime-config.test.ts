@@ -272,6 +272,7 @@ describe("runtime settings (units)", () => {
       allocatorTriggerShare: 0.8,
       allocatorTimeoutMs: 5000,
       allocatorGraceShare: 0.2,
+      stagingSeededAt: null,
       // Aliases: OpenAI's and Luminal's credit settings under the generic provider names.
       "providerCredit.openai": 5000,
       "providerWeeklyCredit.openai": 2000,
