@@ -32,12 +32,16 @@
 //     (cs_test_...). Staging mode refuses to run when the API or site host is a prod host
 //     (api.dl.new, dl.new, ...), so it can never write to prod; prod is read-only in this script.
 //     While the staging Worker has no test-mode Stripe secrets (billing_unavailable), the check
-//     is skipped with a WARNING instead of failing (ENG-802).
+//     is skipped with a WARNING instead of failing (ENG-802) — but only while
+//     SMOKE_STRIPE_TEST_KEY is unset. Once that staging secret is set, billing_unavailable and
+//     every other failure fail the check hard, the same rule as SMOKE_FAST_API_KEY.
 //
 // Credentials (never printed; a *_FILE path is read instead of the env value; secrets stay on
 // dl-test):
 //   SMOKE_API_KEY | SMOKE_API_KEY_FILE                standard plan/account key (DeepSeek, Kimi, Hy4, GLM)
 //   SMOKE_FAST_API_KEY | SMOKE_FAST_API_KEY_FILE      key on a Fast plan (Ultra Fast DeepSeek)
+//   SMOKE_STRIPE_TEST_KEY | ..._FILE                  staging only: set once staging's Stripe test
+//                                                     secrets exist; then checkout must pass hard
 //   SMOKE_ADMIN_TOKEN | SMOKE_ADMIN_TOKEN_FILE        admin bearer JWT (typ admin)
 //   SMOKE_ADMIN_REFRESH_TOKEN | ..._FILE              admin CLI refresh token for POST /admin/session
 //   SMOKE_STATUS_READ_KEY | ..._FILE                  STATUS_READ_KEY bearer for /v1/health/uptime
@@ -318,6 +322,7 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     adminToken: credential(env, "SMOKE_ADMIN_TOKEN"),
     adminRefreshToken: credential(env, "SMOKE_ADMIN_REFRESH_TOKEN"),
     statusReadKey: credential(env, "SMOKE_STATUS_READ_KEY"),
+    stripeTestKey: credential(env, "SMOKE_STRIPE_TEST_KEY"),
   };
 }
 
@@ -523,8 +528,9 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
   // 7. Staging only: a Stripe test-mode Checkout Session is created (never against prod).
   // ENG-802: while the staging Worker has no test-mode Stripe secrets (STRIPE_SECRET_KEY / the
   // test prices not set yet), /web/checkout/plan answers 503 billing_unavailable: skip the check
-  // with a loud WARNING instead of failing the smoke, the same way the prod Fast check skips
-  // while SMOKE_FAST_API_KEY is absent. Any other refusal still fails.
+  // with a loud WARNING instead of failing the smoke — but only while SMOKE_STRIPE_TEST_KEY is
+  // unset. Once that staging secret is set, staging Stripe is on and every failure (including
+  // billing_unavailable) fails the check hard, the same rule as SMOKE_FAST_API_KEY.
   if (config.staging) {
     let stripeMissing = false;
     await guard("checkout-test-mode", async () => {
@@ -534,7 +540,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
         { method: "POST", headers: { origin: config.siteUrl, "content-type": "application/json" }, body: JSON.stringify({ plan: "lite" }) },
         config.timeoutMs,
       );
-      if (response.status === 503 && body?.error?.code === "billing_unavailable") {
+      if (response.status === 503 && body?.error?.code === "billing_unavailable" && config.stripeTestKey === "") {
         stripeMissing = true;
         return { ok: true, detail: "billing_unavailable" };
       }

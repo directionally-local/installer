@@ -39,6 +39,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   adminToken: string;
   adminRefreshToken: string;
   statusReadKey: string;
+  stripeTestKey: string;
 };
 export function runSmoke(
   config: ReturnType<typeof readConfig>,

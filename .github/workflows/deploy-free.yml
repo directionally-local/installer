@@ -131,6 +131,7 @@ jobs:
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
           SMOKE_ADMIN_REFRESH_TOKEN: ${{ secrets.SMOKE_ADMIN_REFRESH_TOKEN }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
+          SMOKE_STRIPE_TEST_KEY: ${{ secrets.SMOKE_STRIPE_TEST_KEY }}
         run: node services/free/scripts/smoke.mjs --staging --api-base=https://api-staging.dl.new --site-url=https://staging.dl.new --wait-probes=420
 
   prod:

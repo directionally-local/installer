@@ -395,6 +395,14 @@ describe("runSmoke: staging-only Checkout Session check", () => {
     const skip = result.skipped.find((s) => s.name === "checkout-test-mode")!;
     assert.match(skip.detail, /^WARNING: .*no test-mode Stripe secrets \(billing_unavailable\)/);
 
+    // Once the staging Stripe secret is set (SMOKE_STRIPE_TEST_KEY present), billing_unavailable
+    // is a real failure, not a skip (same rule as SMOKE_FAST_API_KEY).
+    const stripeOn = { ...fakeSite().cfg, staging: true, stripeTestKey: "sk_test_present" };
+    const hard = await runSmoke(stripeOn, { fetchImpl: noStripeFetch, now: NOW });
+    assert.equal(hard.ok, false);
+    assert.match(hard.checks.find((c) => c.name === "checkout-test-mode")!.detail, /503 billing_unavailable|503 Paying isn't open yet/);
+    assert.equal(hard.skipped.some((s) => s.name === "checkout-test-mode"), false);
+
     // Any other refusal (not the missing-secrets code) still fails the check.
     const otherError = async (input: any, init: any = {}) => {
       const url = new URL(String(input));
