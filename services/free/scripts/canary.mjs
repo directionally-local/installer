@@ -598,7 +598,7 @@ function firstLine(value, max = 140) {
 /**
  * One forced-probe round on the new version: /health, /v1/plans, a 1-token chat request on every
  * model id /v1/plans lists, and one /anthropic/v1/messages 1-token request.
- * Returns { results: [{ name, ok, detail }], modelList }.
+ * Returns { results: [{ name, ok, detail }], modelList, notes }.
  */
 export async function runProbeRound({ config, versionId, modelList = [], fetchImpl = fetch }) {
   const override = versionOverrideHeader(config.scriptName, versionId);
@@ -606,6 +606,7 @@ export async function runProbeRound({ config, versionId, modelList = [], fetchIm
   const healthBase = String(config.healthBase || config.apiBase).replace(/\/+$/, "");
   const timeoutMs = config.probeTimeoutMs;
   const results = [];
+  const notes = [];
   const record = (name, ok, detail) => results.push({ name, ok, detail });
 
   const [health, plans] = await Promise.all([
@@ -625,6 +626,12 @@ export async function runProbeRound({ config, versionId, modelList = [], fetchIm
 
   const tasks = models.map(async ({ model, keyKind }) => {
     const name = `model:${model}`;
+    // ENG-802: on prod the capped Fast test account is pending, so a missing SMOKE_FAST_API_KEY
+    // skips the Fast model probes with a warning instead of failing; staging still requires it.
+    if (keyKind === "fast" && !config.staging && !present(config.fastApiKey)) {
+      notes.push(`WARNING: SMOKE_FAST_API_KEY is not set; the Fast model id ${model} is not probed on prod (ENG-802)`);
+      return null;
+    }
     const key = keyKind === "fast" ? config.fastApiKey : config.apiKey;
     if (!present(key)) return { name, ok: false, detail: `missing ${keyKind === "fast" ? "SMOKE_FAST_API_KEY" : "SMOKE_API_KEY"}` };
     const { status, headers, body, text, error } = await fetchJson(
@@ -670,8 +677,8 @@ export async function runProbeRound({ config, versionId, modelList = [], fetchIm
     })(),
   );
 
-  results.push(...(await Promise.all(tasks)));
-  return { results, modelList: models };
+  results.push(...(await Promise.all(tasks)).filter(Boolean));
+  return { results, modelList: models, notes };
 }
 
 function defaultSleep(ms) {
@@ -776,6 +783,7 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
   let probeRounds = 0;
   let probeOkRequests = 0;
   let probeRequestsSent = 0;
+  const loggedProbeNotes = new Set();
 
   const record = (name, ok, detail) => {
     const prev = probeState.get(name) ?? { name, consecutiveFailures: 0, lastDetail: "" };
@@ -877,7 +885,7 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
     if (wait > 0) await deps.sleep(wait);
     if (isCancelled()) return cancelledResult(now() - startedAt);
 
-    const { results, modelList: nextModels } = await runProbeRound({ config, versionId: newVersionId, modelList, fetchImpl: deps.fetchImpl });
+    const { results, modelList: nextModels, notes: probeNotes = [] } = await runProbeRound({ config, versionId: newVersionId, modelList, fetchImpl: deps.fetchImpl });
     modelList = nextModels;
     for (const result of results) record(result.name, result.ok, result.detail);
     probeRounds += 1;
@@ -885,6 +893,11 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
     probeOkRequests += results.filter((result) => result.ok).length;
     if (isCancelled()) return cancelledResult(now() - startedAt);
     const elapsed = now() - startedAt;
+    for (const note of probeNotes) {
+      if (loggedProbeNotes.has(note)) continue;
+      loggedProbeNotes.add(note);
+      log(`[probe t=${Math.round(elapsed / 1000)}s] ${note}`);
+    }
     const failedNow = results.filter((result) => !result.ok);
     log(`[probe t=${Math.round(elapsed / 1000)}s] ${results.length - failedNow.length}/${results.length} ok${failedNow.length ? `; failed: ${failedNow.map((r) => `${r.name} (${r.detail})`).join("; ")}` : ""}`);
 

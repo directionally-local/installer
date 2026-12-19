@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { REQUIRED_CI_VARS, REQUIRED_WORKER_SECRETS, ciPreflightErrors, parseArgs as parsePreflightArgs, workerSecretErrors } from "../scripts/preflight.mjs";
+import { PROD_OPTIONAL_CI_VARS, REQUIRED_CI_VARS, REQUIRED_WORKER_SECRETS, ciPreflightErrors, ciPreflightWarnings, parseArgs as parsePreflightArgs, workerSecretErrors } from "../scripts/preflight.mjs";
 import { STAGING_NAME, STAGING_ROUTES, STAGING_SITE_URL, STAGING_STATUS_PROBE_ORIGIN, parseArgs as parseStagingArgs, stagingConfig, stagingConfigErrors } from "../scripts/staging-config.mjs";
 
 /**
@@ -63,6 +63,20 @@ describe("preflight --ci", () => {
     assert.deepEqual(ciPreflightErrors(noAdmin), ["SMOKE_ADMIN_REFRESH_TOKEN or SMOKE_ADMIN_TOKEN"]);
     assert.deepEqual(ciPreflightErrors(noAdmin, { allowNoAdmin: true }), []);
     assert.deepEqual(ciPreflightErrors({ ...noAdmin, SMOKE_API_KEY: "" }, { allowNoAdmin: true }), ["SMOKE_API_KEY"]);
+  });
+
+  it("makes SMOKE_FAST_API_KEY optional on prod (--allow-no-admin) and warns when it is missing (ENG-802)", () => {
+    assert.deepEqual(PROD_OPTIONAL_CI_VARS, ["SMOKE_FAST_API_KEY"]);
+    const prodNoFast = { ...FULL_CI_ENV, SMOKE_FAST_API_KEY: "" };
+    assert.deepEqual(ciPreflightErrors(prodNoFast, { allowNoAdmin: true }), []);
+    assert.deepEqual(ciPreflightWarnings(prodNoFast, { allowNoAdmin: true }), ["SMOKE_FAST_API_KEY"]);
+    assert.deepEqual(ciPreflightWarnings(FULL_CI_ENV, { allowNoAdmin: true }), []);
+  });
+
+  it("still requires SMOKE_FAST_API_KEY on staging (plain --ci, allowNoAdmin false)", () => {
+    const stagingNoFast = { ...FULL_CI_ENV, SMOKE_FAST_API_KEY: "" };
+    assert.deepEqual(ciPreflightErrors(stagingNoFast), ["SMOKE_FAST_API_KEY"]);
+    assert.deepEqual(ciPreflightWarnings(stagingNoFast), []);
   });
 });
 

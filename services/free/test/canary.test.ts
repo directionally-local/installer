@@ -483,6 +483,14 @@ function probeConfig(overrides: Record<string, string> = {}) {
   return readConfig({ ...BASE_ENV, ...overrides }, parseArgs([`--config=${PROD_CONFIG}`]));
 }
 
+function stagingProbeConfig(overrides: Record<string, string> = {}) {
+  const prod = JSON.parse(readFileSync(PROD_CONFIG, "utf8"));
+  const dir = mkdtempSync(join(tmpdir(), "canary-test-"));
+  const stagingPath = join(dir, "wrangler.staging.jsonc");
+  writeFileSync(stagingPath, JSON.stringify(stagingConfig(prod)));
+  return readConfig({ ...BASE_ENV, ...overrides }, parseArgs([`--config=${stagingPath}`]));
+}
+
 function plansBody() {
   return {
     plans: [
@@ -576,6 +584,58 @@ describe("runProbeRound", () => {
     const health = results.find((r) => r.name === "health")!;
     assert.equal(health.ok, false);
     assert.match(health.detail, /body ok is not true/);
+  });
+
+  it("skips the fast model probe with a warning note on prod when SMOKE_FAST_API_KEY is unset (ENG-802)", async () => {
+    const seen: string[] = [];
+    const fetchImpl = async (url: string | URL, init: any = {}) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(plansBody()), { status: 200 });
+      if (href.endsWith("/v1/chat/completions")) {
+        const model = JSON.parse(init.body).model;
+        if (model.includes("ultrafast")) throw new Error("fast model must not be probed on prod without SMOKE_FAST_API_KEY");
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      }
+      if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+      throw new Error(`unexpected url ${href}`);
+    };
+    const config = probeConfig({ SMOKE_FAST_API_KEY: "" });
+    assert.equal(config.staging, false);
+    const { results, notes } = await runProbeRound({ config, versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    assert.equal(results.every((r) => r.ok), true, JSON.stringify(results));
+    assert.deepEqual(results.map((r) => r.name), [
+      "health",
+      "plans",
+      "model:deepseek/deepseek-v4.1-flash-1214",
+      "model:moonshotai/kimi-k3.1-pro",
+      "anthropic",
+    ]);
+    assert.equal(results.some((r) => r.name === "model:deepseek/deepseek-v4.1-flash-ultrafast"), false);
+    assert.equal(seen.some((href) => href.endsWith("/v1/chat/completions")), true);
+    assert.equal(notes.length, 1);
+    assert.match(notes[0]!, /SMOKE_FAST_API_KEY is not set/);
+    assert.match(notes[0]!, /deepseek\/deepseek-v4\.1-flash-ultrafast/);
+  });
+
+  it("still fails the fast model probe on staging when SMOKE_FAST_API_KEY is unset", async () => {
+    const fetchImpl = async (url: string | URL) => {
+      const href = String(url);
+      if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(plansBody()), { status: 200 });
+      if (href.endsWith("/v1/chat/completions")) return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+      throw new Error(`unexpected url ${href}`);
+    };
+    const config = stagingProbeConfig({ SMOKE_FAST_API_KEY: "" });
+    assert.equal(config.staging, true);
+    const { results, notes } = await runProbeRound({ config, versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const fast = results.find((r) => r.name === "model:deepseek/deepseek-v4.1-flash-ultrafast");
+    assert.ok(fast, "staging still probes the fast model");
+    assert.equal(fast.ok, false);
+    assert.equal(fast.detail, "missing SMOKE_FAST_API_KEY");
+    assert.deepEqual(notes, []);
   });
 
   it("keeps probing the previous model list when /v1/plans fails", async () => {

@@ -87,7 +87,7 @@ export function runProbeRound(options: {
   versionId: string;
   modelList?: Array<{ model: string; keyKind: "standard" | "fast" }>;
   fetchImpl?: typeof fetch;
-}): Promise<{ results: Array<{ name: string; ok: boolean; detail: string }>; modelList: Array<{ model: string; keyKind: "standard" | "fast" }> }>;
+}): Promise<{ results: Array<{ name: string; ok: boolean; detail: string }>; modelList: Array<{ model: string; keyKind: "standard" | "fast" }>; notes: string[] }>;
 export function runGate(options: {
   config: ReturnType<typeof readConfig>;
   mode: "split" | "full";
