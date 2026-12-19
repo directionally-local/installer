@@ -75,7 +75,7 @@ describe("ENG-668: upstream request id per request", () => {
       DEEPINFRA_STATUS: "on",
       DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100",
     });
-    const set = await service.request("POST", "/admin/config", { headers: { cookie: admin }, body: { "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": 100, force: true } });
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: admin }, body: { "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214": 100, force: true } });
     assert.equal(set.status, 200, await set.clone().text());
     service.setDeepInfra(() => completion(luminalUsage(100, 10), { "x-request-id": "di-req-1" }));
     const response = await chat(service, token, MODEL);

@@ -584,7 +584,7 @@ function seedRetention(db: DatabaseSync): void {
 function seedBurn(db: DatabaseSync): void {
   const dayOf = (ms: number) => Math.floor(ms / DAY);
   const at = (month: number, day: number) => Date.UTC(2026, month - 1, day);
-  const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+  const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
   const KIMI = "moonshotai/kimi-k3.1-pro";
   const burn = (
     dayMs: number,
@@ -1037,11 +1037,11 @@ describe("live dashboard: Token burn and Cache tabs through the Worker", () => {
     assert.match(body, /<tr><td class="l">2026-12-10<\/td><td>1,000<\/td><td>500<\/td><td>150<\/td><td>1,650<\/td><td>3<\/td><\/tr>/);
     assert.match(body, /<tr><td class="l">2026-12-16<\/td><td>550<\/td><td>1,550<\/td><td>210<\/td><td>2,310<\/td><td>4<\/td><\/tr>/);
 
-    // By model: DeepSeek V4.1 Flash 3,630 (84.6%), Kimi K3.1 Pro 660 (15.4%); excluded admin model absent.
+    // By model: DeepSeek V4.1 Flash 1214 3,630 (84.6%), Kimi K3.1 Pro 660 (15.4%); excluded admin model absent.
     assert.match(body, /By model/);
-    assert.match(body, /DeepSeek V4\.1 Flash/);
+    assert.match(body, /DeepSeek V4\.1 Flash 1214/);
     assert.match(body, /Kimi K3\.1 Pro/);
-    assert.match(body, /<tr><td class="l">DeepSeek V4\.1 Flash<\/td><td>6<\/td><td>3,630<\/td><td>1,400<\/td><td>1,900<\/td><td>330<\/td><td>84\.6%<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">DeepSeek V4\.1 Flash 1214<\/td><td>6<\/td><td>3,630<\/td><td>1,400<\/td><td>1,900<\/td><td>330<\/td><td>84\.6%<\/td><\/tr>/);
     assert.match(body, /<tr><td class="l">Kimi K3\.1 Pro<\/td><td>2<\/td><td>660<\/td><td>450<\/td><td>150<\/td><td>60<\/td><td>15\.4%<\/td><\/tr>/);
     assert.doesNotMatch(body, /GPT-6 Astra/);
     assert.doesNotMatch(body, /OpenAI/);
@@ -1112,7 +1112,7 @@ describe("live dashboard: Token burn and Cache tabs through the Worker", () => {
     assert.match(body, /<th class="l">UTC day<\/th><th>Cached input<\/th><th>Fresh input<\/th><th>Prompt tokens<\/th>/);
 
     // By model and provider tables with share cells and exclusions.
-    assert.match(body, /<tr><td class="l">DeepSeek V4\.1 Flash<\/td><td class="share lv3">57\.6%<\/td><td>3,300<\/td><td>1,900<\/td><td>1,400<\/td><td>330<\/td><\/tr>/);
+    assert.match(body, /<tr><td class="l">DeepSeek V4\.1 Flash 1214<\/td><td class="share lv3">57\.6%<\/td><td>3,300<\/td><td>1,900<\/td><td>1,400<\/td><td>330<\/td><\/tr>/);
     assert.match(body, /<tr><td class="l">Kimi K3\.1 Pro<\/td><td class="share lv1">25\.0%<\/td><td>600<\/td><td>150<\/td><td>450<\/td><td>60<\/td><\/tr>/);
     assert.match(body, /<tr><td class="l">Open Relay<\/td><td class="share lv3">57\.6%<\/td><td>3,300<\/td><td>1,900<\/td><td>1,400<\/td><td>330<\/td><\/tr>/);
     assert.match(body, /<tr><td class="l">DeepInfra<\/td><td class="share lv1">25\.0%<\/td><td>600<\/td><td>150<\/td><td>450<\/td><td>60<\/td><\/tr>/);
@@ -1197,7 +1197,7 @@ describe("live dashboard: display labels", () => {
     assert.equal(providerLabel("openrelay"), "Open Relay");
     assert.equal(providerLabel("deepinfra"), "DeepInfra");
     assert.equal(providerLabel("unknown-provider"), "unknown-provider");
-    assert.equal(modelLabel("deepseek/deepseek-v4.1-flash-1017"), "DeepSeek V4.1 Flash");
+    assert.equal(modelLabel("deepseek/deepseek-v4.1-flash-1214"), "DeepSeek V4.1 Flash 1214");
     assert.equal(modelLabel("moonshotai/kimi-k3.1-pro"), "Kimi K3.1 Pro");
     assert.equal(modelLabel("unknown/model"), "unknown/model");
   });

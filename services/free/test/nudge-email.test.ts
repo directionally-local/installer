@@ -152,7 +152,7 @@ describe("nudge_30: who gets it and when", () => {
   it("never nudges an account that already made a first request", async () => {
     const s = await world();
     const account = await accountWithVariant(s, "treatment", 1200, NOW);
-    await s.directory().recordRequest({ githubId: account, isAdmin: false, at: NOW + 5 * MIN, model: "deepseek/deepseek-v4.1-flash-1017", promptTokens: 100, completionTokens: 10, cachedTokens: 0, chargedTokens: 110, costUsd: 0.001, status: "ok", latencyMs: 10 });
+    await s.directory().recordRequest({ githubId: account, isAdmin: false, at: NOW + 5 * MIN, model: "deepseek/deepseek-v4.1-flash-1214", promptTokens: 100, completionTokens: 10, cachedTokens: 0, chargedTokens: 110, costUsd: 0.001, status: "ok", latencyMs: 10 });
 
     await tick(s, NOW + 30 * MIN);
     assert.equal(nudgeSent(s).length, 0);

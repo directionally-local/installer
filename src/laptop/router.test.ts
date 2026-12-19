@@ -145,23 +145,23 @@ describe("bare dl: the router", () => {
 
   it("by hand on Plus or Max: both models in the steps and the key card, and which to switch to", async () => {
     const w = await world([CURSOR], { [FIRST_QUESTION]: "Cursor" });
-    w.deps.models = async () => ["moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4.1-flash-1017"];
+    w.deps.models = async () => ["moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4.1-flash-1214"];
     await routerHome(w.deps);
     const text = w.text();
-    assert.match(text, /Add custom models named deepseek\/deepseek-v4\.1-flash-1017 and moonshotai\/kimi-k3\.1-pro and pick one in the chat/);
-    assert.match(text, /Models {11}deepseek\/deepseek-v4\.1-flash-1017 {3}\(DeepSeek V4\.1 Flash, the default\)\n {21}moonshotai\/kimi-k3\.1-pro {12}\(Kimi K3\.1\)\n/);
-    assert.match(text, /\n {2}Models on your plan: DeepSeek V4\.1 Flash, Kimi K3\.1 — switch in Cursor's model picker\n/);
+    assert.match(text, /Add custom models named deepseek\/deepseek-v4\.1-flash-1214 and moonshotai\/kimi-k3\.1-pro and pick one in the chat/);
+    assert.match(text, /Models {11}deepseek\/deepseek-v4\.1-flash-1214 {3}\(DeepSeek V4\.1 Flash 1214, the default\)\n {21}moonshotai\/kimi-k3\.1-pro {12}\(Kimi K3\.1\)\n/);
+    assert.match(text, /\n {2}Models on your plan: DeepSeek V4\.1 Flash 1214, Kimi K3\.1 — switch in Cursor's model picker\n/);
 
     const free = await world([CURSOR], { [FIRST_QUESTION]: "Cursor" });
     free.deps.models = async () => { throw new Error("offline"); };
     await routerHome(free.deps);
-    assert.match(free.text(), /Add a custom model named deepseek\/deepseek-v4\.1-flash-1017 and pick it in the chat/);
-    assert.match(free.text(), /\n {2}Model on your plan: DeepSeek V4\.1 Flash\n/);
+    assert.match(free.text(), /Add a custom model named deepseek\/deepseek-v4\.1-flash-1214 and pick it in the chat/);
+    assert.match(free.text(), /\n {2}Model on your plan: DeepSeek V4\.1 Flash 1214\n/);
     assert.doesNotMatch(free.text(), /kimi/);
   });
 
   it("every by-hand agent's steps name Kimi K3.1's id when the plan has it, or point at the key card's", () => {
-    const both = ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro"];
+    const both = ["deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro"];
     for (const spec of AGENT_CATALOG) {
       if (spec.noCustomModels || spec.id === "autopilot" || spec.id === "opencode" || spec.id === "pi" || spec.id === "t3") continue;
       const steps = setupSteps(spec, KEY, both).join("\n");
@@ -381,7 +381,7 @@ describe("agent history and Autopilot's key", () => {
     // Codex CLI speaks only the Responses API: dl codex, or a provider with wire_api = "responses".
     assert.match(steps("codex"), /run dl codex/);
     assert.match(steps("codex"), /\[model_providers\.dl\]\n {2}name = "dl \(Starter\)"\n {2}base_url = "https:\/\/api\.dl\.new\/v1"\n {2}env_key = "DL_API_KEY"\n {2}wire_api = "responses"/);
-    assert.match(steps("codex"), /^ {2}model = "deepseek\/deepseek-v4\.1-flash-1017"\n {2}model_provider = "dl"/m);
+    assert.match(steps("codex"), /^ {2}model = "deepseek\/deepseek-v4\.1-flash-1214"\n {2}model_provider = "dl"/m);
     assert.doesNotMatch(steps("codex"), /wire_api = "chat"/);
     // Crush's config is crushrc now, with the completions provider type.
     assert.match(steps("crush"), /provider add dl --type completions --base-url https:\/\/api\.dl\.new\/v1/);

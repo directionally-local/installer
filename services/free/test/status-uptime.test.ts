@@ -44,7 +44,7 @@ function fakeFetch(response: () => Response | Promise<Response>): (url: string, 
   return async () => response();
 }
 
-const target: StatusTarget = { id: "deepseek", name: "DeepSeek V4.1 Flash", modelId: "deepseek/deepseek-v4.1-flash-1017", fast: false, providers: ["luminal"] };
+const target: StatusTarget = { id: "deepseek", name: "DeepSeek V4.1 Flash 1214", modelId: "deepseek/deepseek-v4.1-flash-1214", fast: false, providers: ["luminal"] };
 
 function config(vars: Record<string, string> = {}) {
   return readFreeConfig({ TOKEN_SIGNING_KEY: "test-signing-key-test-signing-key-0123456789", GITHUB_CLIENT_ID: "gh-client", GITHUB_CLIENT_SECRET: "gh-secret", STATUS_PROBE_KEY: "dlp_test", ...vars });
@@ -133,8 +133,8 @@ describe("status targets", () => {
   });
 
   it("counts an upstream as recently ok only for the model it served (ENG-385)", () => {
-    const cfg = config({ LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "or-test", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: "deepseek/deepseek-v4.1-flash-1017", OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" });
-    const deepseek = modelById("deepseek/deepseek-v4.1-flash-1017")!;
+    const cfg = config({ LUMINAL_API_KEY: "lum-test", OPENRELAY_API_KEY: "or-test", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: "deepseek/deepseek-v4.1-flash-1214", OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" });
+    const deepseek = modelById("deepseek/deepseek-v4.1-flash-1214")!;
     const spend = { usedUsd: {}, weekUsd: {} };
     // A success on Kimi doesn't prove DeepSeek: its 100% share still routes as a 10% canary, so
     // Luminal remains the first route.
@@ -215,7 +215,7 @@ describe("status cron", () => {
     const targets = statusTargets(readFreeConfig(service.env));
     assert.deepEqual(targets.map((entry) => [entry.id, entry.providers.join("+")]), [["deepseek", "luminal"]]);
     assert.equal(service.calls.statusProbes.length, targets.length);
-    assert.equal(service.calls.statusProbes[0]!.body.model, "deepseek/deepseek-v4.1-flash-1017", "the wire id on OpenRouter, its model id unchanged");
+    assert.equal(service.calls.statusProbes[0]!.body.model, "deepseek/deepseek-v4.1-flash-1214", "the wire id on OpenRouter, its model id unchanged");
     assert.equal(service.calls.statusProbes[0]!.body.max_tokens, STATUS_PROBE_MAX_TOKENS);
     assert.equal(STATUS_PROBE_MAX_TOKENS, 256);
     assert.equal(service.calls.statusProbes[0]!.headers.authorization, "Bearer dlp_test");
@@ -345,7 +345,7 @@ describe("GET /admin/status/uptime", () => {
     assert.deepEqual(day.hours.deepseek!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
     assert.deepEqual(day.hours.kimi!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
     assert.deepEqual(day.hours.glm!.find((entry) => entry.hour === hourOf(NOW)), { hour: hourOf(NOW), probes: 2, ok: 1 });
-    assert.deepEqual(body.targets.find((entry) => entry.id === "deepseek"), { id: "deepseek", name: "DeepSeek V4.1 Flash", probes: 2, ok: 1, fast: false, modelId: "deepseek/deepseek-v4.1-flash-1017", provider: "luminal", lastError: "luminal:http_500" });
+    assert.deepEqual(body.targets.find((entry) => entry.id === "deepseek"), { id: "deepseek", name: "DeepSeek V4.1 Flash 1214", probes: 2, ok: 1, fast: false, modelId: "deepseek/deepseek-v4.1-flash-1214", provider: "luminal", lastError: "luminal:http_500" });
   });
 
   it("lists Ultra Fast when a Fast plan provider is configured", async () => {
@@ -537,7 +537,7 @@ describe("POST /admin/status/void", () => {
 describe("uptimeJson", () => {
   it("lists a configured target with no probes yet, and a report target the config dropped", () => {
     const view = uptimeJson({ now: NOW, fromDay: dayOf(NOW) - 89, toDay: dayOf(NOW), days: [], targets: [{ id: "gone", probes: 3, ok: 2 }] }, config({ LUMINAL_API_KEY: "lum-test" }));
-    assert.deepEqual(view.targets[0], { id: "deepseek", name: "DeepSeek V4.1 Flash", probes: 0, ok: 0, fast: false, modelId: "deepseek/deepseek-v4.1-flash-1017", provider: "luminal" });
+    assert.deepEqual(view.targets[0], { id: "deepseek", name: "DeepSeek V4.1 Flash 1214", probes: 0, ok: 0, fast: false, modelId: "deepseek/deepseek-v4.1-flash-1214", provider: "luminal" });
     assert.deepEqual(view.targets[1], { id: "gone", name: "gone", probes: 3, ok: 2, fast: false, modelId: "", provider: "" });
     assert.equal(DAY, 86_400_000);
   });
@@ -593,7 +593,7 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     const set = await service.request("POST", "/admin/config", {
       headers: { cookie: await adminCookie(service) },
       // ENG-385: 100% is above the canary cap, so it needs the explicit force.
-      body: { "providerStatus.openrelay": "on", "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 100, force: true },
+      body: { "providerStatus.openrelay": "on", "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214": 100, force: true },
     });
     assert.equal(set.status, 200, await set.clone().text());
     const deepseek = (await liveTargets(service)).find((entry) => entry.id === "deepseek")!;
@@ -624,7 +624,7 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     // Open Relay on, but its list offers DeepSeek only: Kimi is not a route Open Relay gets.
     const set = await service.request("POST", "/admin/config", {
       headers: { cookie: await adminCookie(service) },
-      body: { "providerStatus.openrelay": "on", "providerModels.openrelay": ["deepseek/deepseek-v4.1-flash-1017"] },
+      body: { "providerStatus.openrelay": "on", "providerModels.openrelay": ["deepseek/deepseek-v4.1-flash-1214"] },
     });
     assert.equal(set.status, 200, await set.clone().text());
     const kimiOnly = Object.fromEntries((await liveTargets(service)).map((entry) => [entry.id, entry.providers.join("+")]));

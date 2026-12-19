@@ -17,10 +17,14 @@ and sign in to GitHub there. The terminal polls every 5 seconds.
 | `gpt-6-luna` (default) | OpenAI | `gpt-6-luna` | GPT-6 | `luna`, 50M |
 | `gpt-6.1-sol` | OpenAI | `gpt-6.1-sol` | GPT-6 | `sol`, 10M |
 | `gpt-6-astra` | OpenAI | `gpt-6-astra` | GPT-6 | `astra`, 3M |
-| `deepseek/deepseek-v4.1-flash-1017` | Luminal | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | DeepSeek | `deepseek`, no token cap |
+| `deepseek/deepseek-v4.1-flash-1214` | Luminal | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | DeepSeek | `deepseek`, no token cap |
 | `moonshotai/kimi-k3.1-pro` (Pro perk) | Open Relay | `openrelay/kimi-k3.1-pro` | DeepSeek (open models) | `deepseek`, no token cap |
 | `z-ai/glm-5.3-flash` | DeepInfra | `zai-org/GLM-5.3-Flash` | DeepSeek (open models) | `deepseek`, no token cap |
 | `tencent/hy4-flash` | DeepInfra | `tencent/Hy4-flash` | DeepSeek (open models) | `deepseek`, no token cap |
+
+The old Standard DeepSeek id `deepseek/deepseek-v4.1-flash-1017` is a hidden alias: requests that
+name it are served and metered as `deepseek/deepseek-v4.1-flash-1214`, and it is not listed in
+`/v1/models` or `/v1/providers`.
 
 - **Two weekly dollar budgets.** Every person has a GPT-6 budget (all GPT-6 models together) and a
   DeepSeek budget. DeepSeek is much cheaper per token for us and fast, so we give far more of it:
@@ -35,7 +39,7 @@ and sign in to GitHub there. The terminal polls every 5 seconds.
 - **Fallback.** Every OpenAI model is served by OpenAI first. On a 429, a 5xx, a network error,
   no response before `OPENAI_FIRST_BYTE_TIMEOUT_SECONDS`, or OpenAI’s credit running out, the same
   request is retried once on DeepSeek/Luminal, and the response carries
-  `x-dl-fallback: deepseek/deepseek-v4.1-flash-1017`. The requested model’s pool and budget pay
+  `x-dl-fallback: deepseek/deepseek-v4.1-flash-1214`. The requested model’s pool and budget pay
   for it (at DeepSeek’s prices), so someone who asks for Sol spends Sol’s allowance, not Luna’s. DeepSeek picked by hand goes
   straight to Luminal.
 - **Separate credit pools.** OpenAI’s `OPENAI_CREDIT_USD` ($5,000) and Luminal’s
@@ -81,7 +85,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   | `providerOptIn.<id>` | `false` | `false` | served only to people who pick its models, never a default or fallback |
   | `providerPersonWeeklyUsd.<id>` | 0.5 | 0.5 | one person's weekly spend on its models at most (their specs have `capsEveryone`). Not GLM 5.3 Flash or Kimi K3.1 Pro: their caps are their own (below) |
   | `providerPlans.<id>` | `"all"` | `"all"` | `"pro"`: dl Pro subscribers (and admins, for testing) only; `"all"`: every plan |
-  | `providerModels.<id>` | `["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]` | `["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "tencent/hy4-flash"]` | the models that are on there (for GLM 5.3 Flash, each upstream separately) |
+  | `providerModels.<id>` | `["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]` | `["deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "tencent/hy4-flash"]` | the models that are on there (for GLM 5.3 Flash, each upstream separately) |
 
   Each also reads from env (`OPENRELAY_*` for Open Relay; `DEEPINFRA_STATUS`,
   `DEEPINFRA_CREDIT_USD`, `DEEPINFRA_WEEKLY_CREDIT_USD`, `DEEPINFRA_OPT_IN`,
@@ -95,11 +99,12 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   default, so turning `providerStatus.deepinfra` on is enough. Its credit is charged at its list
   prices (0.20 / 0.006 / 0.60 per Mtok on DeepSeek, a promo may make the real bill lower).
 - **Autoloops** is registered but paused by default, so it receives zero traffic. It is
-  OpenAI-compatible (`https://api.autoloops.ai/v1`), and its DeepSeek entry
-  (`deepseek-v4.1-flash`) is the last `firstChoice` upstream of DeepSeek V4.1 Flash. The secret
-  is `AUTOLOOPS_API_KEY`; the env names are `AUTOLOOPS_STATUS`, `AUTOLOOPS_CREDIT_USD`,
-  `AUTOLOOPS_WEEKLY_CREDIT_USD`, `AUTOLOOPS_PERSON_WEEKLY_USD`, `AUTOLOOPS_OPT_IN`,
-  `AUTOLOOPS_PLANS`, `AUTOLOOPS_MODELS`, `AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH`,
+  OpenAI-compatible (`https://api.autoloops.ai/v1`), but it no longer serves DeepSeek: its
+  DeepSeek upstream was dropped from DeepSeek routing (ENG-785), and its settings are kept only so
+  saved config keeps validating. The secret is `AUTOLOOPS_API_KEY`; the env names are
+  `AUTOLOOPS_STATUS`, `AUTOLOOPS_CREDIT_USD`, `AUTOLOOPS_WEEKLY_CREDIT_USD`,
+  `AUTOLOOPS_PERSON_WEEKLY_USD`, `AUTOLOOPS_OPT_IN`, `AUTOLOOPS_PLANS`, `AUTOLOOPS_MODELS`,
+  `AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH`,
   `AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH` and
   `AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is set in live config.
 - **Fireworks** is a per-person pilot (ENG-266), not a public route: DeepSeek V4.1 Flash on its
@@ -147,7 +152,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
 - **When it can't serve** (paused, out of credit, its weekly budget used, or the person's opt-in
   cap reached) its models leave `/v1/models` and a request for one gets the `gpt_limit` shape
   with its own code: HTTP 402
-  `{"error": {"code": "provider_limit", "reason": "paused"|"out_of_credit"|"weekly_budget"|"pro_only"|"person_cap", "provider": "openrelay", "family": "deepseek", "resetsAt": <ISO or null>, "alternative": "deepseek/deepseek-v4.1-flash-1017"}}`.
+  `{"error": {"code": "provider_limit", "reason": "paused"|"out_of_credit"|"weekly_budget"|"pro_only"|"person_cap", "provider": "openrelay", "family": "deepseek", "resetsAt": <ISO or null>, "alternative": "deepseek/deepseek-v4.1-flash-1214"}}`.
   Without its key, or with a model off, the model is unknown (`model_not_allowed`), as if it
   weren't defined. `/v1/models` carries each model's `access`: `free`, `trusted` or `opt-in`.
   With plans `"all"`, the `person_cap` and `weekly_budget` messages say when it resets. For a
@@ -231,7 +236,7 @@ of DeepSeek V4.1 Flash (`openrelay/deepseek-v4.1-flash`, 384K context) in models
 Flash are in it. `providerStatus.openrelay` `"on"` turns it on:
 
 ```
-POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay": ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]}
+POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay": ["deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]}
 ```
 
 Then Open Relay serves Kimi and DeepSeek first for the people in its split (below); the model's
@@ -239,7 +244,7 @@ usual upstream (DeepSeek: Luminal, or OpenRouter when that is the primary; Kimi:
 serves on a failure before anything reaches the client (429, 5xx, a timeout, a 401, 402 or 403,
 or a 400 `context_length_exceeded` for a prompt longer than Open Relay takes), and whenever Open
 Relay is past its credit, `providerWeeklyCredit.openrelay` or the model's own share of that week
-(`modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017`, `modelWeeklyCredit.openrelay.kimi-k3.1-pro`;
+(`modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214`, `modelWeeklyCredit.openrelay.kimi-k3.1-pro`;
 none by default). Access, per-person caps and the person's allowance stay the model's own (Kimi
 stays a dl Pro perk), and the public `/v1/providers` keeps listing each under its own provider.
 Open Relay's credit is charged its reported cost, else the usage at the prices above (cached
@@ -252,7 +257,7 @@ fresh, cached and output dollars at that upstream's prices, and `cacheSavedUsd`)
 `openrelay` and `luminal` rows of DeepSeek, or `openrelay` and `deepinfra` of Kimi.
 
 DeepSeek is split by person: once it is listed and Open Relay is on, Open Relay serves it first
-only for the share of people in `firstChoicePercent.openrelay.deepseek-v4.1-flash-1017` (a whole
+only for the share of people in `firstChoicePercent.openrelay.deepseek-v4.1-flash-1214` (a whole
 percent, 0 to 100; env `OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH`; default 0). Everyone
 else gets Luminal first, with Open Relay as the backup on a failure before anything reaches the
 client. A person's place in the split is a hash of their GitHub id, so they always land on the
@@ -260,7 +265,7 @@ same upstream (and keep its prompt cache), and raising the percent only adds peo
 Relay's credit, its week or DeepSeek's share of it, everyone gets Luminal. Kimi isn't split. For 10%:
 
 ```
-POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay": [..., "deepseek/deepseek-v4.1-flash-1017"], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": 10}
+POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay": [..., "deepseek/deepseek-v4.1-flash-1214"], "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214": 10}
 ```
 
 `/v1/admin/providers` shows it as `firstChoicePercent` on DeepSeek under Open Relay.
@@ -477,7 +482,7 @@ Autopilot and dl.new build against these shapes. Fields may be added; none are r
     "sol":   { "tokensPerWeek": 10000000, "usedThisWeek": 0, "remaining": 10000000, "resetsAt": "…", "family": "gpt6", "models": ["gpt-6.1-sol"] },
     "astra": { "tokensPerWeek": 3000000,  "usedThisWeek": 0, "remaining": 3000000,  "resetsAt": "…", "family": "gpt6", "models": ["gpt-6-astra"] },
     "deepseek": { "tokensPerWeek": null, "usedThisWeek": 0, "remaining": null, "resetsAt": "…", "family": "deepseek",
-                  "models": ["deepseek/deepseek-v4.1-flash-1017"] }
+                  "models": ["deepseek/deepseek-v4.1-flash-1214"] }
     // Every pool also has realTokensPerWeek and realUsedThisWeek: its counted tokens as real
     // tokens at the plan mix (`mix`), the numbers to show a person (null realTokensPerWeek: no cap).
     // A smaller level's DeepSeek pool has a token cap besides its dollar budget, and it usually binds first.
@@ -485,7 +490,7 @@ Autopilot and dl.new build against these shapes. Fields may be added; none are r
   // How counted tokens become real ones: counted = cached x cachedTokenWeight + fresh + output.
   "mix": { "cached": 0.955, "fresh": 0.038, "output": 0.007, "label": "95.5% caching applied",
            "cachedTokenWeight": 0.02, "countedFactor": 0.0641 },
-  "models": ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "deepseek/deepseek-v4.1-flash-1017"],
+  "models": ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "deepseek/deepseek-v4.1-flash-1214"],
   "otherHarnessShare": 1,               // dl claude / dl opencode's part of the allowance (1: all of it, as Autopilot)
   "plan": "free",                       // "free" | "pro"
   "topupTokensLeft": 0,                 // unexpired tokens from old token top-ups not yet used
@@ -568,7 +573,7 @@ GPT-6's week used up while DeepSeek's isn't (free or Pro; Pro's message leaves t
 { "error": { "code": "gpt_limit",
              "message": "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash still has free usage this week: switch with /model, or get dl Pro.",
              "family": "gpt6", "reason": "spend", "resetsAt": "2026-11-09T00:00:00.000Z",
-             "alternative": "deepseek/deepseek-v4.1-flash-1017",
+             "alternative": "deepseek/deepseek-v4.1-flash-1214",
              "offers": { "...": "as above" } } }
 ```
 
@@ -1771,7 +1776,7 @@ GPT-6 (`gpt-6-luna`, `gpt-6.1-sol`, `gpt-6-astra`) is served only inside Autopil
   gets every model as before.
 - **Other agents** are what dl launches with a harness key: `dl opencode`, `dl pi`, `dl claude`,
   `dl codex`, `dl grok`, `dl t3`, and `dl proxy` for Conductor and other desktop apps. Their GPT-6 request gets HTTP 402
-  `{"error": {"code": "provider_limit", "reason": "autopilot_only", "family": "gpt6", "provider": "openai", "resetsAt": null, "alternative": "deepseek/deepseek-v4.1-flash-1017", "clients": ["autopilot"], "message": "GPT-6.1 Sol is available in Autopilot for now; other agents use DeepSeek V4.1 Flash."}}` (the message names the model asked for)
+  `{"error": {"code": "provider_limit", "reason": "autopilot_only", "family": "gpt6", "provider": "openai", "resetsAt": null, "alternative": "deepseek/deepseek-v4.1-flash-1214", "clients": ["autopilot"], "message": "GPT-6.1 Sol is available in Autopilot for now; other agents use DeepSeek V4.1 Flash."}}` (the message names the model asked for)
   before anything is reserved or sent, counted as `provider_limit:autopilot_only` under the
   agent. Their `/v1/models` and the unknown-model refusal's `allowed` leave GPT-6 out. Claude Code
   through dl is DeepSeek only either way.
@@ -1893,7 +1898,7 @@ answered (a plan's fallback included).
 **The Anthropic Messages endpoint** (`src/anthropic.ts`). dl sets
 `ANTHROPIC_BASE_URL=<service>/anthropic`, so Claude Code posts to `/anthropic/v1/messages?beta=true`
 with the key as `Authorization: Bearer` (`x-api-key` works too). The request is translated into
-a chat completions body for `deepseek/deepseek-v4.1-flash-1017` (whatever model it names: GPT-6
+a chat completions body for `deepseek/deepseek-v4.1-flash-1214` (whatever model it names: GPT-6
 is never served to Claude Code) and goes through `chat` like any other request: the same
 reservation and settlement, dollar budgets, trial, Pro and top-ups, queue, global caps, dl-only
 check and refusals. The answer comes back as an Anthropic `message`, or streamed as
@@ -1902,7 +1907,7 @@ check and refusals. The answer comes back as an Anthropic `message`, or streamed
 usage, cache reads as `cache_read_input_tokens`) and `message_stop`. Stop reasons: `end_turn`,
 `tool_use`, `max_tokens`, `stop_sequence` (when the upstream says which stop string matched),
 `refusal`. The answer's `model` (the message's, and `message_start`'s when streamed) is the model
-that answered (`deepseek/deepseek-v4.1-flash-1017`), not the `claude-*` name the request asked
+that answered (`deepseek/deepseek-v4.1-flash-1214`), not the `claude-*` name the request asked
 for, and the response carries it in `x-dl-served-model` too, so logs, evals and cost
 attribution downstream name the model that produced the output.
 
@@ -2075,7 +2080,7 @@ charged = uncached prompt tokens + completion tokens + ceil(cached prompt tokens
 ```
 
 The default weight of 0.02 is OpenRouter's cache-read price divided by its input price for
-`deepseek/deepseek-v4.1-flash-1017`, as listed on 2026-11-03.
+`deepseek/deepseek-v4.1-flash-1214`, as listed on 2026-11-03.
 `COUNT_CACHED_TOKENS=false` still works and means a weight of 0, unless `CACHED_TOKEN_WEIGHT`
 is set. The global USD caps count free spend on every provider (see [what the caps count](#upstreams-luminal-and-openrouter)). The per-person
 dollar allowance counts every request: OpenRouter's reported cost, or a Luminal request's tokens
@@ -2237,7 +2242,7 @@ on among the hosts that pass:
               "quantizations": ["fp8", "mxfp8", "fp16", "bf16", "fp32"], "data_collection": "deny" }
 ```
 
-- **Full precision.** DeepSeek V4.1 Flash 1017 ships FP8 weights, so FP8 and anything wider
+- **Full precision.** DeepSeek V4.1 Flash 1214 ships FP8 weights, so FP8 and anything wider
   is allowed. FP6, FP4, integer quantizations and hosts that don't state a precision
   (`unknown`) are excluded.
 - **No prompt collection.** `data_collection: "deny"` keeps only hosts OpenRouter lists as
@@ -2411,7 +2416,7 @@ token) and pastes it into the tool:
 
 | tool speaks | base URL | API key | model |
 |---|---|---|---|
-| OpenAI's API | `https://free.directionallylocal.com/v1` | the `dlk_…` key | `deepseek/deepseek-v4.1-flash-1017` (`GET /v1/models` lists the others) |
+| OpenAI's API | `https://free.directionallylocal.com/v1` | the `dlk_…` key | `deepseek/deepseek-v4.1-flash-1214` (`GET /v1/models` lists the others) |
 | Anthropic's API | `https://free.directionallylocal.com/anthropic` | the key, as `x-api-key` or Bearer | any: DeepSeek answers |
 
 - **The key:** a `dlk_` key like a server key, stored the same way (only the secret's SHA-256),

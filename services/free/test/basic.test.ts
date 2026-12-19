@@ -238,13 +238,13 @@ describe("the Starter allowance", () => {
     const small = await open({ STARTER_WEEKLY_TOKENS: "100", BASIC_WEEKLY_TOKENS: "0" });
     const { access_token: other } = await small.service.signIn(belowBar(101, YOUNG));
     await small.service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(small.service) }, body: { proOffered: false } });
-    const refused = await chat(small.service, other, "deepseek/deepseek-v4.1-flash-1017");
+    const refused = await chat(small.service, other, "deepseek/deepseek-v4.1-flash-1214");
     assert.equal(refused.status, 402);
     const error = ((await refused.json()) as { error: Record<string, any> }).error;
     assert.equal(error.code, "starter_limit");
     assert.equal(error.reason, "tokens");
     assert.equal(error.family, "deepseek");
-    assert.match(error.message, /^You've hit this week's free token limit on DeepSeek V4\.1 Flash \(~1\.6K tokens, 95\.5% caching applied\)\. It resets on Monday\./);
+    assert.match(error.message, /^You've hit this week's free token limit on DeepSeek V4\.1 Flash 1214 \(~1\.6K tokens, 95\.5% caching applied\)\. It resets on Monday\./);
   });
 
   it("stops at the Starter dollar cap", async () => {

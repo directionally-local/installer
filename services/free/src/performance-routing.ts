@@ -24,7 +24,7 @@
 
 import type { FreeModel } from "./models.js";
 import { TRAFFIC_MIN_REQUESTS, measureKey, type ModelMeasure } from "./provider-store.js";
-import { isRegistryProvider, modelSpendKey, modelWeeklyCap, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend, type RegistryProviderId } from "./providers.js";
+import { isProviderId, isRegistryProvider, modelSpendKey, modelWeeklyCap, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
 
 /** Minimum probe samples for a probe measure to rank an upstream. */
 export const PERFORMANCE_MIN_PROBES = 3;
@@ -96,7 +96,7 @@ export function performanceMeasure(measures: Readonly<Record<string, ModelMeasur
 }
 
 /** Whether one upstream of a model can serve now on its own limits (no key check: the Directory object has no secrets). */
-export function performanceUsable(config: ProviderConfig, model: FreeModel, provider: RegistryProviderId, spend: ProviderSpend): boolean {
+export function performanceUsable(config: ProviderConfig, model: FreeModel, provider: ProviderId, spend: ProviderSpend): boolean {
   const settings = providerSettings(config, provider);
   if (settings.status !== "on" || !settings.models.includes(model.id)) return false;
   if ((spend.usedUsd[provider] ?? 0) >= settings.creditUsd) return false;
@@ -110,10 +110,11 @@ export function performanceUsable(config: ProviderConfig, model: FreeModel, prov
 export function performanceCandidates(
   model: FreeModel,
   measures: Readonly<Record<string, ModelMeasure>> | ReadonlyMap<string, ModelMeasure>,
-  usable: (provider: RegistryProviderId) => boolean,
+  usable: (provider: ProviderId) => boolean,
 ): PerformanceCandidate[] {
   const out: PerformanceCandidate[] = [];
-  (model.firstChoice ?? []).forEach((upstream, order) => {
+  const firstChoice = model.firstChoice ?? [];
+  firstChoice.forEach((upstream, order) => {
     const provider = upstream.provider;
     if (!isRegistryProvider(provider) || providerSpec(provider).allowlistedOnly === true) return;
     if (!usable(provider)) return;
@@ -121,6 +122,12 @@ export function performanceCandidates(
     if (!performanceEligible(measure)) return;
     out.push({ provider, measure, order });
   });
+  // ENG-785: the model's own provider (Luminal for Standard DeepSeek) is a 1214 provider too,
+  // ranked after the first-choice entries when it isn't a registry provider and isn't gated.
+  if (!isRegistryProvider(model.provider) && isProviderId(model.provider) && providerSpec(model.provider).allowlistedOnly !== true && usable(model.provider)) {
+    const measure = performanceMeasure(measures, measureKey(model.id, model.provider, model.provider));
+    if (performanceEligible(measure)) out.push({ provider: model.provider, measure, order: firstChoice.length });
+  }
   return out.sort(comparePerformance);
 }
 

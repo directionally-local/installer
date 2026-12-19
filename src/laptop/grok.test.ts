@@ -31,7 +31,7 @@ import {
 const ORIGIN = "https://free.test";
 const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
 const DL_KEY = `dl_sk_${"k".repeat(40)}`;
-const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
 const KIMI: FreeTierModel = { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1 Pro", contextWindow: 262_144, maxOutputTokens: 32_768, vision: false };
 
 function capture() {
@@ -146,7 +146,7 @@ describe("dl grok", () => {
     assert.equal(text.match(/^\[model\./gm)?.length, 2);
     assert.match(text, /^\[model\.dl-deepseek\]$/m);
     assert.match(text, /^\[model\.dl-kimi\]$/m);
-    assert.ok(text.includes('name = "dl / DeepSeek V4.1 Flash (Plus)"'));
+    assert.ok(text.includes('name = "dl / DeepSeek V4.1 Flash 1214 (Plus)"'));
     assert.ok(text.includes('name = "dl / Kimi K3.1 (Plus)"'));
     assert.deepEqual(spawned.started[0]!.args, ["-m", "dl-deepseek"]);
   });
@@ -182,7 +182,7 @@ describe("dl grok", () => {
     const free = mergeGrokConfig(person, { origin: ORIGIN, models: FREE_TIER_MODELS, plan: null });
     assert.equal(withoutDlModels(free).text, person, "the person's bytes come back when dl's pieces are stripped");
     assert.equal(free.match(/^\[model\.dl-/gm)?.length, 1);
-    assert.ok(free.includes('name = "dl / DeepSeek V4.1 Flash (Free)"'));
+    assert.ok(free.includes('name = "dl / DeepSeek V4.1 Flash 1214 (Free)"'));
     assert.ok(free.includes(`\n\n${DL_TABLE_MARKER}\n[model.dl-deepseek]`), "one blank line before dl's tables");
 
     const plus = mergeGrokConfig(free, { origin: ORIGIN, models: [FREE_TIER_MODELS[0]!, KIMI], plan: "plus" });

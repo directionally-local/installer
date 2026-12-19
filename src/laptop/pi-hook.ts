@@ -5,7 +5,7 @@
  * Pi loads every extension in `$PI_CODING_AGENT_DIR/extensions` (`~/.pi/agent/extensions`)
  * on each run. The extension registers dl's provider itself (reading the saved dl key at Pi
  * start) and, when a provider other than dl answers HTTP 402 or 429, switches the session to
- * DeepSeek V4.1 Flash on dl and retries the same turn. Install writes one file there after
+ * DeepSeek V4.1 Flash 1214 on dl and retries the same turn. Install writes one file there after
  * asking; remove deletes it. No key is written into the file.
  */
 import { readFileSync } from "node:fs";
@@ -22,16 +22,16 @@ export const EXTENSION_FILE = "dl-limit-switch.ts";
 export const MARKER = "// Written by dl (dl pi hook install). Remove with: dl pi hook remove";
 /** The provider id the extension registers: models are `dl/<id>`. */
 export const PROVIDER_ID = "dl";
-/** The model the session continues on: DeepSeek V4.1 Flash (opencode.ts DEFAULT_MODEL). */
-export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017";
-export const MODEL_NAME = "DeepSeek V4.1 Flash";
+/** The model the session continues on: DeepSeek V4.1 Flash 1214 (opencode.ts DEFAULT_MODEL). */
+export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214";
+export const MODEL_NAME = "DeepSeek V4.1 Flash 1214";
 /** The context window the extension gives the dl model: 256K, so Pi compacts around 200K (like OpenCode, ENG-155). */
 export const CONTEXT_LIMIT = 262_144;
 export const MAX_TOKENS = 65_536;
 /** HTTP statuses that mean the user's own provider hit a usage or rate limit. */
 export const LIMIT_STATUSES = [402, 429] as const;
 /** What the person is told install does; Pi shows its own line when it switches. */
-export const LIMIT_LINE = "Pi hit the provider's limit and continued on dl (DeepSeek V4.1 Flash).";
+export const LIMIT_LINE = "Pi hit the provider's limit and continued on dl (DeepSeek V4.1 Flash 1214).";
 
 type Env = Record<string, string | undefined>;
 

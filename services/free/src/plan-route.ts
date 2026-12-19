@@ -98,10 +98,10 @@ export async function planRoute(input: {
       message,
       details: { family: "gpt6", reason, plan, alternative: DEEPSEEK_MODEL, resetsAt: reason === "bonus_used_up" ? resetsAt : null },
     });
-    if (requested.id !== BONUS_MODEL) return gptRefusal("not_in_plan", `${displayName(requested)} isn't in dl.new plans. DeepSeek V4.1 Flash is in your plan.`);
+    if (requested.id !== BONUS_MODEL) return gptRefusal("not_in_plan", `${displayName(requested)} isn't in dl.new plans. DeepSeek V4.1 Flash 1214 is in your plan.`);
     // Lite is DeepSeek only (ENG-454): the GPT-6 launch bonus is a paid-plan perk on the other
     // plans, and at ~$8.67/mo of OpenAI spend it never fits a $3 plan.
-    if (isLitePlan(plan)) return gptRefusal("not_in_plan", "The GPT-6 launch bonus isn't included in Lite. DeepSeek V4.1 Flash is in your plan.");
+    if (isLitePlan(plan)) return gptRefusal("not_in_plan", "The GPT-6 launch bonus isn't included in Lite. DeepSeek V4.1 Flash 1214 is in your plan.");
     const projection = bonusProjection(config, input.gate, now);
     const block = bonusBlock({ config, paying: true, paidSince: state.paidSince, agent: input.agent, remainingCreditUsd: projection.remainingCreditUsd, now });
     if (block) return gptRefusal(`bonus_${block}`, bonusRefusalMessage(block, timeLeft(now, weekEnd(now)), config.gpt6BonusDelayHours));

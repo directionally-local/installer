@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { modelNotAllowedMessage } from "../src/messages.js";
 
-const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
 const WAY_OUT = "Your client is pointed at dl: start it without dl, or pick a model dl serves.";
 
 describe("modelNotAllowedMessage", () => {

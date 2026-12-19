@@ -80,7 +80,7 @@ describe("the cap-hit pack line: a paid plan's 402", () => {
     assert.equal(emails.length, 1, "one plan_cap email");
     const text = String(emails[0]!.text);
     assert.match(text, /https:\/\/dl\.new\/usage\?buy=ds-1b/);
-    assert.match(text, /you've used all ~\S+ DeepSeek V4\.1 Flash tokens on your Plus plan \(95\.5% caching applied\)\./);
+    assert.match(text, /you've used all ~\S+ DeepSeek V4\.1 Flash 1214 tokens on your Plus plan \(95\.5% caching applied\)\./);
     assert.match(text, /1\. add 1B DeepSeek tokens for \$20: https:\/\/dl\.new\/usage\?buy=ds-1b/);
   });
 
@@ -197,13 +197,13 @@ describe("the cap-hit pack line: the plan_cap email copy", () => {
       resets: "monday 9 nov",
       unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
       planCap: {
-        used: "you've used all ~300M DeepSeek V4.1 Flash tokens on your Plus plan",
+        used: "you've used all ~300M DeepSeek V4.1 Flash 1214 tokens on your Plus plan",
         pack: "1B DeepSeek tokens for $20",
         checkoutUrl: "https://dl.new/usage?buy=ds-1b",
         upgrade: "\n2. or move up a plan: https://dl.new/billing",
       },
     });
-    assert.match(rendered.body, /you've used all ~300M DeepSeek V4\.1 Flash tokens on your Plus plan \(95\.5% caching applied\)\./);
+    assert.match(rendered.body, /you've used all ~300M DeepSeek V4\.1 Flash 1214 tokens on your Plus plan \(95\.5% caching applied\)\./);
     assert.match(rendered.body, /they come back monday 9 nov 00:00 utc\./);
     assert.match(rendered.body, /1\. add 1B DeepSeek tokens for \$20: https:\/\/dl\.new\/usage\?buy=ds-1b\n2\. or move up a plan: https:\/\/dl\.new\/billing/);
     assert.doesNotMatch(rendered.body, /\{\w+\}/);

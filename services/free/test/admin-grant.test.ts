@@ -259,7 +259,7 @@ describe("an admin's one-time token grant: never Kimi", () => {
     assert.equal(answer.status, 200, await answer.clone().text());
     assert.equal(service.calls.openrelay.length, 1, "Kimi not served again: its own meter is used up");
     assert.equal(answer.headers.get("x-dl-fallback"), MODEL, "DeepSeek answered, not the Kimi asked for");
-    assert.equal(answer.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash.");
+    assert.equal(answer.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     await service.settle();
     const after = (await (await service.request("GET", "/v1/usage", { token })).json()) as any;
     assert.equal(after.models.find((model: Record<string, unknown>) => model.model === KIMI).countedUsed, kimiBefore, "Kimi's meter untouched");

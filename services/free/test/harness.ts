@@ -129,7 +129,7 @@ export class FakeNamespace<T> {
 
 export const SIGNING_KEY = "test-signing-key-test-signing-key-0123456789";
 export const NOW = Date.parse("2026-11-04T12:00:00.000Z"); // a Wednesday
-export const MODEL = "deepseek/deepseek-v4.1-flash-1017";
+export const MODEL = "deepseek/deepseek-v4.1-flash-1214";
 export const ADMIN_ID = 1;
 
 export interface GitHubUserFixture {

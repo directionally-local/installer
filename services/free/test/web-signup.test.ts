@@ -206,7 +206,7 @@ describe("the web session", () => {
     const service = await createService(OPEN);
     const token = await webToken(service, { id: 511, login: "scoped" });
     assert.equal((await service.request("GET", "/v1/me", { token })).status, 401);
-    assert.equal((await service.request("POST", "/v1/chat/completions", { token, body: { model: "deepseek/deepseek-v4.1-flash-1017", messages: [] } })).status, 401);
+    assert.equal((await service.request("POST", "/v1/chat/completions", { token, body: { model: "deepseek/deepseek-v4.1-flash-1214", messages: [] } })).status, 401);
     const access = await service.signIn({ id: 512, login: "cli" });
     assert.equal((await service.request("GET", "/web/me", { token: access.access_token, headers: fromPage() })).status, 401);
   });

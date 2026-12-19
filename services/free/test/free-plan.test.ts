@@ -11,7 +11,7 @@ import { renderUserEmail } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
- * dl.new's Free plan (free-plan.ts): no card, GitHub only, DeepSeek V4.1 Flash only, a weekly cap
+ * dl.new's Free plan (free-plan.ts): no card, GitHub only, DeepSeek V4.1 Flash 1214 only, a weekly cap
  * in real tokens (95.5% caching applied) enforced as counted, upgrade prompts at 80% and 100%, a
  * global weekly dollar cap, and one switch (`freePlan`, default "off") that leaves everything as
  * it was while off.
@@ -425,11 +425,11 @@ describe("the Free plan: switched on", () => {
 
     const kimi = await chat(service, key, KIMI);
     assert.equal(kimi.status, 200, await kimi.clone().text());
-    assert.match(kimi.headers.get("x-dl-notice") ?? "", /Kimi K3\.1 isn't on the Free plan\. Now using DeepSeek V4\.1 Flash\./);
+    assert.match(kimi.headers.get("x-dl-notice") ?? "", /Kimi K3\.1 isn't on the Free plan\. Now using DeepSeek V4\.1 Flash 1214\./);
     // No GPT-6 on Free: never served (a tool key gets GPT-6's Autopilot-only refusal pointing at DeepSeek).
     const gpt = await chat(service, key, "gpt-6-luna");
     assert.equal(gpt.status, 402, await gpt.clone().text());
-    assert.equal(((await gpt.json()) as any).error.alternative, "deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(((await gpt.json()) as any).error.alternative, "deepseek/deepseek-v4.1-flash-1214");
     await service.settle();
     const usage = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(usage.freePlan.countedUsed, 286);
@@ -441,7 +441,7 @@ describe("the Free plan: switched on", () => {
     // Below the mix the offer is the plans page, with no token figure on it (ENG-490, Sina 15 Dec).
     assert.deepEqual(usage.freePlan.upgrade, { url: "https://dl.new/pricing", line: "See the plans: https://dl.new/pricing" });
     // Only DeepSeek served: Kimi's and GPT-6's meters stay at 0.
-    assert.deepEqual(usage.models.map((m: any) => m.model), ["deepseek/deepseek-v4.1-flash-1017"]);
+    assert.deepEqual(usage.models.map((m: any) => m.model), ["deepseek/deepseek-v4.1-flash-1214"]);
   });
 
   it("lists DeepSeek only on /v1/models while Free serves DeepSeek only (ENG-287)", async () => {
@@ -955,7 +955,7 @@ describe("the Free plan: the old free tier's accounts at freeEndsAt", () => {
 
     const kimi = await chat(service, full, KIMI);
     assert.equal(kimi.status, 200, await kimi.clone().text());
-    assert.match(kimi.headers.get("x-dl-notice") ?? "", /isn't on the Free plan\. Now using DeepSeek V4\.1 Flash\./);
+    assert.match(kimi.headers.get("x-dl-notice") ?? "", /isn't on the Free plan\. Now using DeepSeek V4\.1 Flash 1214\./);
     assert.match(await content(kimi), /Free plan: \d+% of this week used \(.* real tokens, 95% cached\), ~[\d.]+(K|M|B)? left until Mon 00:00 UTC\./);
     const second = await chat(service, full);
     assert.equal(second.status, 200);

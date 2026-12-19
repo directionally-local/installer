@@ -222,7 +222,7 @@ describe("POST /v1/responses", () => {
     const other = await mint(service, token);
     const unknown = await events(await responses(service, other.key, { model: "gpt-5.5", input: "x", stream: true }));
     assert.equal(unknown[1]!.response.error.dl_code, "model_not_allowed");
-    assert.match(unknown[1]!.response.error.message, /deepseek\/deepseek-v4\.1-flash-1017/);
+    assert.match(unknown[1]!.response.error.message, /deepseek\/deepseek-v4\.1-flash-1214/);
     assert.equal((await service.request("DELETE", `/v1/harness-keys/${id}`, { token: key })).status, 200);
     const expired = await responses(service, key, { model: MODEL, input: "x", stream: true });
     assert.equal(expired.status, 401);

@@ -45,7 +45,7 @@ import { readDlKey } from "./dl-key.js";
 export const PROXY_PORT = 4789;
 export const PROXY_HOST = "127.0.0.1";
 /** The model OpenAI-format apps name; Anthropic-format requests are served by it whatever they name. */
-export const PROXY_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+export const PROXY_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 /** A key unused this long is revoked (the next request mints another). */
 export const IDLE_MS = 20 * 60_000;
 /** A key closer than this to expiring is refreshed before it's used (after a sleep, say). */
@@ -977,7 +977,7 @@ export function conductorText(input: { url: string; token: string; share?: numbe
   const nudge = allowanceNote(input.share);
   return `
   ${color.bold("Conductor on dl's free tier")}
-  Claude Code in Conductor, answered by DeepSeek V4.1 Flash through dl proxy at ${url}.
+  Claude Code in Conductor, answered by DeepSeek V4.1 Flash 1214 through dl proxy at ${url}.
 
   In Conductor: Settings → Environment (env vars every workspace gets), add:
 

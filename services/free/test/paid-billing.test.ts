@@ -463,7 +463,7 @@ describe("billing", () => {
     const request = (await (await service.request("POST", "/web/billing/refund-request", { token, body: { reason: "used it all" } })).json()) as any;
     assert.equal(request.eligible, false);
     assert.equal(request.notEligible, "refund_not_eligible: weekly limit reached");
-    assert.deepEqual(request.limitsReached, ["DeepSeek V4.1 Flash"]);
+    assert.deepEqual(request.limitsReached, ["DeepSeek V4.1 Flash 1214"]);
     const admin = await adminToken(service);
     const listed = (await (await service.request("GET", "/admin/paid/refund-requests", { headers: { cookie: await adminCookie(service) } })).json()) as any;
     assert.equal(listed.requests[0].eligible, false);

@@ -51,7 +51,7 @@ export interface DlKey {
 /** The public API address the keys work against. */
 export const DL_API_URL = "https://api.dl.new";
 /** The model dl's plans default to (any OpenAI-style tool can pick another from GET /v1/models). */
-export const DL_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+export const DL_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const REPORT_TIMEOUT_MS = 4_000;

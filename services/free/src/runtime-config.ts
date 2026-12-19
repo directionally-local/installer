@@ -9,6 +9,7 @@ import { isProviderSlugList, isQuantizationList } from "./routing.js";
 import { isTopupPack } from "./topup-pack.js";
 import { STANDARD_PLANS, type StandardPlan } from "./plans.js";
 import { isInternalDeviceEntry, isIpRule } from "./try-key.js";
+import { canonicalModelId } from "./models.js";
 
 /**
  * Settings the owner can change while the service runs, without a release. Each one starts
@@ -179,30 +180,30 @@ export const RUNTIME_SETTINGS = {
   /**
    * The Open Relay models that are on, by id; [] for none. Kimi K3.1 Pro (moonshotai/kimi-k3.1-pro)
    * listed here is served by Open Relay, with DeepInfra as its backup; DeepSeek
-   * (deepseek/deepseek-v4.1-flash-1017) by Open Relay first only for the people in its
+   * (deepseek/deepseek-v4.1-flash-1214) by Open Relay first only for the people in its
    * `firstChoicePercent` split, and by it as Luminal's backup for everyone else.
    */
   "providerModels.openrelay": { kind: "models", env: "OPENRELAY_MODELS" },
-  /** The most of Open Relay's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves DeepSeek. "none": no share of its own. */
-  "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": { kind: "usd", env: "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-785: 1214. The most of Open Relay's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves DeepSeek. "none": no share of its own. */
+  "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214": { kind: "usd", env: "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
   /** The most of Open Relay's weekly budget Kimi K3.1 Pro may use (everyone but admins), USD; past it DeepInfra serves Kimi. "none": no share of its own. */
   "modelWeeklyCredit.openrelay.kimi-k3.1-pro": { kind: "usd", env: "OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO" },
   /**
-   * The share of people, a whole percent 0 to 100, served DeepSeek by Open Relay first; everyone
+   * ENG-785: 1214. The share of people, a whole percent 0 to 100, served DeepSeek by Open Relay first; everyone
    * else gets Luminal first, and each is the other's backup. Sticky: a person's place in the split
    * is a hash of their id, so they stay on one upstream. Needs DeepSeek in `providerModels.openrelay`
    * and Open Relay on; past Open Relay's credit, its week or DeepSeek's share of it, Luminal serves
    * everyone. 0 (the default): nobody goes to Open Relay first. Kimi's routing doesn't read it.
    */
-  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214": { kind: "firstChoicePercent", env: "OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
   /**
-   * ENG-709: the share of people, a whole percent 0 to 100, served DeepSeek by Luminal first when
+   * ENG-709/ENG-785: 1214. The share of people, a whole percent 0 to 100, served DeepSeek by Luminal first when
    * the estimated real prompt is under 50k tokens; long prompts keep the normal routing. Sticky
    * like the other splits. 0 (the default): nobody goes to Luminal first by this rule.
    */
-  "luminalShortPromptPercent.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "LUMINAL_SHORT_PROMPT_PERCENT_DEEPSEEK_V4_1_FLASH" },
-  /** ENG-385: force Open Relay's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
-  "percent.force.openrelay.deepseek-v4.1-flash-1017": { kind: "percentForce" },
+  "luminalShortPromptPercent.deepseek-v4.1-flash-1214": { kind: "firstChoicePercent", env: "LUMINAL_SHORT_PROMPT_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-385/ENG-785: 1214. Force Open Relay's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.openrelay.deepseek-v4.1-flash-1214": { kind: "percentForce" },
   /**
    * ENG-781: performance-based routing for Standard DeepSeek (default false). On: the best
    * measured ready first-choice upstream (reliability then speed, with hysteresis) is first for
@@ -223,18 +224,18 @@ export const RUNTIME_SETTINGS = {
   "providerPlans.deepinfra": { kind: "providerPlans", env: "DEEPINFRA_PLANS" },
   /** The DeepInfra models that are on, by id; [] for none. Both are on by default (DeepSeek and Kimi as their second upstream, after Open Relay). */
   "providerModels.deepinfra": { kind: "models", env: "DEEPINFRA_MODELS" },
-  /** The most of DeepInfra's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
-  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": { kind: "usd", env: "DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-785: 1214. The most of DeepInfra's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
+  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1214": { kind: "usd", env: "DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
   /** The most of DeepInfra's weekly budget Kimi K3.1 Pro may use (everyone but admins), USD; past it Kimi's own limits apply. "none": no share of its own. */
   "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": { kind: "usd", env: "DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO" },
   /**
-   * The share of people, a whole percent 0 to 100, served DeepSeek by DeepInfra first (after Open
+   * ENG-785: 1214. The share of people, a whole percent 0 to 100, served DeepSeek by DeepInfra first (after Open
    * Relay, before Luminal). Sticky like Open Relay's split. 0 (the default): nobody goes to
    * DeepInfra first.
    */
-  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
-  /** ENG-385: force DeepInfra's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
-  "percent.force.deepinfra.deepseek-v4.1-flash-1017": { kind: "percentForce" },
+  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-385/ENG-785: 1214. Force DeepInfra's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.deepinfra.deepseek-v4.1-flash-1214": { kind: "percentForce" },
   /** Unused for Kimi K3.1 Pro now that DeepInfra is its backup upstream, not a first choice; kept so existing config keeps validating. 0 (the default): nobody. */
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO" },
   /** ENG-385: force DeepInfra's Kimi share above the 10% canary cap (true), or clear the force (null). */
@@ -271,15 +272,16 @@ export const RUNTIME_SETTINGS = {
   "providerPlans.autoloops": { kind: "providerPlans", env: "AUTOLOOPS_PLANS" },
   /** The Autoloops models that are on, by id; [] (the default) for none. */
   "providerModels.autoloops": { kind: "models", env: "AUTOLOOPS_MODELS" },
-  /** The most of Autoloops' weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
+  /** ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating. The most of Autoloops' weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": { kind: "usd", env: "AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
   /**
+   * ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating.
    * The share of people, a whole percent 0 to 100, served DeepSeek by Autoloops first (after
    * Fireworks, Open Relay and DeepInfra, before Luminal). Sticky like the others. 0 (the default):
    * nobody goes to Autoloops first.
    */
   "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
-  /** ENG-385: force Autoloops' DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  /** ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating. ENG-385: force Autoloops' DeepSeek share above the 10% canary cap (true), or clear the force (null). */
   "percent.force.autoloops.deepseek-v4.1-flash-1017": { kind: "percentForce" },
   /** The speed probes (probes.ts): one tiny request per model every 10 minutes; false stops them. */
   speedProbes: { kind: "flag", env: "SPEED_PROBES" },
@@ -536,6 +538,15 @@ export const ALIASES: Readonly<Record<string, RuntimeKey>> = {
   "providerWeeklyCredit.openai": "openaiWeeklyCreditUsd",
   "providerCredit.luminal": "luminalCreditUsd",
   "providerWeeklyCredit.luminal": "luminalWeeklyCreditUsd",
+  // ENG-785: the old 1017-named DeepSeek settings, kept so admin updates and stored overrides
+  // under the old names still apply to the 1214 settings.
+  "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214",
+  "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214",
+  "percent.force.openrelay.deepseek-v4.1-flash-1017": "percent.force.openrelay.deepseek-v4.1-flash-1214",
+  "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1214",
+  "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214",
+  "percent.force.deepinfra.deepseek-v4.1-flash-1017": "percent.force.deepinfra.deepseek-v4.1-flash-1214",
+  "luminalShortPromptPercent.deepseek-v4.1-flash-1017": "luminalShortPromptPercent.deepseek-v4.1-flash-1214",
 };
 export type Overrides = Partial<Record<RuntimeKey, OverrideValue>>;
 
@@ -629,8 +640,12 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       return typeof value === "string" && (PROVIDER_STATUSES as readonly string[]).includes(value) ? value : "invalid";
     case "providerPlans":
       return typeof value === "string" && (PROVIDER_PLANS as readonly string[]).includes(value) ? value : "invalid";
-    case "models":
-      return Array.isArray(value) && isRegistryModelList(value) ? [...value] : "invalid";
+    case "models": {
+      if (!Array.isArray(value)) return "invalid";
+      // ENG-785: the old Standard DeepSeek id is a hidden alias of the 1214 model.
+      const normalized = value.map((entry) => (typeof entry === "string" ? canonicalModelId(entry) : entry));
+      return isRegistryModelList(normalized) ? normalized : "invalid";
+    }
     case "githubIds": {
       if (!Array.isArray(value) || value.length > 500) return "invalid";
       const ids = value.map((v) => (typeof v === "string" && /^\d{1,16}$/.test(v.trim()) ? Number(v.trim()) : v));
@@ -742,7 +757,9 @@ export function readOverrides(stored: Array<{ key: string; value: string }>): Ov
   const out: Overrides = {};
   for (const row of stored) {
     if (!row.key.startsWith("override:")) continue;
-    const key = row.key.slice("override:".length);
+    const storedKey = row.key.slice("override:".length);
+    // ENG-785: a stored override under an old alias applies to its canonical setting.
+    const key = ALIASES[storedKey] ?? storedKey;
     if (!isRuntimeKey(key)) continue;
     let parsed: unknown;
     try {

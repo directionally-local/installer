@@ -14,7 +14,7 @@ import { snapshotTree } from "../test-support/config-snapshot.js";
 
 const ORIGIN = "https://free.test";
 const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
-const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
 
 function capture() {
   let out = "";
@@ -115,7 +115,7 @@ describe("dl pi", () => {
   it("a try key gets DeepSeek only, even when /v1/models lists every plan model", async () => {
     const spawned = fakeSpawn();
     const all = [
-      { id: DEEPSEEK, name: "DeepSeek V4.1 Flash 1017", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: DEEPSEEK, name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: KIMI_MODEL, name: "Kimi K3.1 Pro", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
       { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
@@ -137,7 +137,7 @@ describe("dl pi", () => {
     const run = spawned.started[0]!;
     assert.deepEqual(run.args.slice(2, 6), ["--provider", "dl", "--model", `dl/${DEEPSEEK}`]);
     const text = await run.extension;
-    assert.match(text, /"id": "deepseek\/deepseek-v4\.1-flash-1017"/);
+    assert.match(text, /"id": "deepseek\/deepseek-v4\.1-flash-1214"/);
     for (const id of [KIMI_MODEL, HY4_MODEL, GLM_MODEL]) assert.ok(!text.includes(id), id);
     await rm(d.tmp!, { recursive: true, force: true });
   });
@@ -251,7 +251,7 @@ describe("Pi's provider for a run", () => {
     assert.deepEqual(provider.headers, { "x-dl-harness": "pi" });
     assert.equal(provider.compat, undefined, "Pi reads compat per model only");
     const deepseek = provider.models.find((model: any) => model.id === DEEPSEEK);
-    assert.deepEqual(deepseek, { type: "chat", id: DEEPSEEK, name: "dl / DeepSeek V4.1 Flash (Free)", reasoning: true, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_048_576, maxTokens: 65_536, compat: PI_COMPAT });
+    assert.deepEqual(deepseek, { type: "chat", id: DEEPSEEK, name: "dl / DeepSeek V4.1 Flash 1214 (Free)", reasoning: true, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_048_576, maxTokens: 65_536, compat: PI_COMPAT });
     assert.equal(PI_COMPAT.sendSessionAffinityHeaders, true);
     assert.equal(PI_COMPAT.sessionAffinityFormat, "openrouter");
     assert.deepEqual(provider.models.find((model: any) => model.id === "gpt-6-luna").input, ["text", "image"]);

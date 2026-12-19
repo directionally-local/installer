@@ -8,6 +8,7 @@ import { ALLOCATOR_MODES, type AllocatorMode } from "./allocator.js";
 import { detectionRulesFrom, type DetectionRules, type DetectionRulesStatus, type ThresholdKey } from "./detection-rules.js";
 import { DEFAULT_WEB_API_URL, DEFAULT_WEB_SIGNUP_URL } from "./web-signup.js";
 import { isFirstChoicePercent, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
+import { canonicalModelId } from "./models.js";
 import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type DataCollection, type Quantization } from "./routing.js";
 
 import { PLAN_COST_DEFAULTS, PLAN_COST_ENV, PLAN_DEFAULTS, PLAN_SETTING_ENV, type PlanCostKey, type PlanSettingsConfig, type StandardPlan } from "./plans.js";
@@ -1049,8 +1050,10 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     const raw = text(env[name]);
     if (raw === undefined) return fallback;
     const parts = raw.toLowerCase() === "none" ? [] : raw.split(",").map((part) => part.trim()).filter(Boolean);
-    if (!valid(parts)) throw new ConfigError(`${name} must be ${rule} (got "${raw}").`);
-    return parts;
+    // ENG-785: the old Standard DeepSeek id is a hidden alias of the 1214 model.
+    const normalized = parts.map((part) => canonicalModelId(part));
+    if (!valid(normalized)) throw new ConfigError(`${name} must be ${rule} (got "${raw}").`);
+    return normalized;
   };
   const status = (name: string, fallback: ProviderStatus): ProviderStatus => {
     const raw = text(env[name])?.toLowerCase();
@@ -1090,12 +1093,12 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerOptIn.openrelay": flag(env.OPENRELAY_OPT_IN, d["providerOptIn.openrelay"], "OPENRELAY_OPT_IN"),
     "providerPlans.openrelay": plans("OPENRELAY_PLANS", d["providerPlans.openrelay"]),
     "providerModels.openrelay": list("OPENRELAY_MODELS", d["providerModels.openrelay"], isRegistryModelList, "a comma-separated list of Open Relay model ids"),
-    "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": usd(env.OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017"]!, "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
+    "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214": usd(env.OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214"]!, "OPENRELAY_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
     "modelWeeklyCredit.openrelay.kimi-k3.1-pro": usd(env.OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.openrelay.kimi-k3.1-pro"]!, "OPENRELAY_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
-    "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017": share("OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.openrelay.deepseek-v4.1-flash-1017"]),
-    "luminalShortPromptPercent.deepseek-v4.1-flash-1017": share("LUMINAL_SHORT_PROMPT_PERCENT_DEEPSEEK_V4_1_FLASH", d["luminalShortPromptPercent.deepseek-v4.1-flash-1017"]),
+    "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214": share("OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.openrelay.deepseek-v4.1-flash-1214"]),
+    "luminalShortPromptPercent.deepseek-v4.1-flash-1214": share("LUMINAL_SHORT_PROMPT_PERCENT_DEEPSEEK_V4_1_FLASH", d["luminalShortPromptPercent.deepseek-v4.1-flash-1214"]),
     // ENG-385: the canary cap's force is a runtime setting only (no env name).
-    "percent.force.openrelay.deepseek-v4.1-flash-1017": d["percent.force.openrelay.deepseek-v4.1-flash-1017"],
+    "percent.force.openrelay.deepseek-v4.1-flash-1214": d["percent.force.openrelay.deepseek-v4.1-flash-1214"],
     "providerStatus.deepinfra": status("DEEPINFRA_STATUS", d["providerStatus.deepinfra"]),
     "providerCredit.deepinfra": amount(env.DEEPINFRA_CREDIT_USD, d["providerCredit.deepinfra"], "DEEPINFRA_CREDIT_USD"),
     "providerWeeklyCredit.deepinfra": usd(env.DEEPINFRA_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.deepinfra"]!, "DEEPINFRA_WEEKLY_CREDIT_USD"),
@@ -1103,10 +1106,10 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerOptIn.deepinfra": flag(env.DEEPINFRA_OPT_IN, d["providerOptIn.deepinfra"], "DEEPINFRA_OPT_IN"),
     "providerPlans.deepinfra": plans("DEEPINFRA_PLANS", d["providerPlans.deepinfra"]),
     "providerModels.deepinfra": list("DEEPINFRA_MODELS", d["providerModels.deepinfra"], isRegistryModelList, "a comma-separated list of DeepInfra model ids"),
-    "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017": usd(env.DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1017"]!, "DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
+    "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1214": usd(env.DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1214"]!, "DEEPINFRA_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
     "modelWeeklyCredit.deepinfra.kimi-k3.1-pro": usd(env.DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO, d["modelWeeklyCredit.deepinfra.kimi-k3.1-pro"]!, "DEEPINFRA_WEEKLY_CREDIT_KIMI_K3_1_PRO"),
-    "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017": share("DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.deepinfra.deepseek-v4.1-flash-1017"]),
-    "percent.force.deepinfra.deepseek-v4.1-flash-1017": d["percent.force.deepinfra.deepseek-v4.1-flash-1017"],
+    "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214": share("DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214"]),
+    "percent.force.deepinfra.deepseek-v4.1-flash-1214": d["percent.force.deepinfra.deepseek-v4.1-flash-1214"],
     "firstChoicePercent.deepinfra.kimi-k3.1-pro": share("DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO", d["firstChoicePercent.deepinfra.kimi-k3.1-pro"]),
     "percent.force.deepinfra.kimi-k3.1-pro": d["percent.force.deepinfra.kimi-k3.1-pro"],
     "providerStatus.fireworks": status("FIREWORKS_STATUS", d["providerStatus.fireworks"]),

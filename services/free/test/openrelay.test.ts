@@ -204,7 +204,7 @@ describe("Open Relay: what the endpoints say", () => {
     assert.equal(body.cappedModels.length, 1);
     const capped = body.cappedModels[0];
     assert.deepEqual({ id: capped.id, provider: capped.provider, access: capped.access, usd: capped.usdPerWeek, fallback: capped.fallback }, { id: GLM_FLASH, provider: "openrelay", access: "free", usd: 0.5, fallback: MODEL });
-    assert.match(capped.text, /^GLM 5\.3 Flash: about 4\.7M of 4\.7M free tokens left this week \(resets Monday \d+ \w+, 00:00 UTC\), then DeepSeek V4\.1 Flash\.$/);
+    assert.match(capped.text, /^GLM 5\.3 Flash: about 4\.7M of 4\.7M free tokens left this week \(resets Monday \d+ \w+, 00:00 UTC\), then DeepSeek V4\.1 Flash 1214\.$/);
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
     const openrelay = pub.providers.find((provider) => provider.id === "openrelay")!;
     assert.deepEqual(
@@ -241,11 +241,11 @@ describe("Open Relay: past a limit, DeepSeek", () => {
       { code: error.code, reason: error.reason, provider: error.provider, alternative: error.alternative, resetsAt: error.resetsAt },
       { code: "provider_limit", reason: "person_cap", provider: "openrelay", alternative: MODEL, resetsAt: "2026-11-09T00:00:00.000Z" },
     );
-    assert.match(error.message, /^You've used this week's free GLM 5\.3 Flash \(about [\d.]+K? tokens a week\)\. It resets on Monday 9 Nov, 00:00 UTC\. Use deepseek\/deepseek-v4\.1-flash-1017 instead: \/model\.$/);
+    assert.match(error.message, /^You've used this week's free GLM 5\.3 Flash \(about [\d.]+K? tokens a week\)\. It resets on Monday 9 Nov, 00:00 UTC\. Use deepseek\/deepseek-v4\.1-flash-1214 instead: \/model\.$/);
     assert.ok(!(await models(service, token)).some((model) => model.id === GLM_FLASH));
     const view = (await me(service, token)).cappedModels[0];
     assert.equal(view.ration.remainingUsd, 0);
-    assert.match(view.text, /this week's free tokens are used up; DeepSeek V4\.1 Flash serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
+    assert.match(view.text, /this week's free tokens are used up; DeepSeek V4\.1 Flash 1214 serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
     // DeepSeek keeps working, and alice's cap doesn't hold anyone else.
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal((await chat(service, admin, GLM_FLASH)).status, 200);
@@ -261,7 +261,7 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     const served = await chat(service, key, GLM_FLASH);
     assert.equal(served.status, 200);
     assert.equal(served.headers.get("x-dl-fallback"), MODEL);
-    assert.match(served.headers.get("x-dl-notice") ?? "", /^You've used this week's free GLM 5\.3 Flash \(about .+ tokens a week\); DeepSeek V4\.1 Flash serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
+    assert.match(served.headers.get("x-dl-notice") ?? "", /^You've used this week's free GLM 5\.3 Flash \(about .+ tokens a week\); DeepSeek V4\.1 Flash 1214 serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
     assert.equal(service.calls.openrelay.length, 1);
     assert.equal(service.calls.luminal.length, 1);
     const rows = db(service).prepare("SELECT model, upstream, harness FROM requests ORDER BY id").all() as Array<Record<string, any>>;
@@ -280,7 +280,7 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     const served = await chat(service, key, GLM_FLASH);
     assert.equal(served.status, 200);
     assert.equal(served.headers.get("x-dl-fallback"), MODEL);
-    assert.match(served.headers.get("x-dl-notice") ?? "", /^GLM 5\.3 Flash on Open Relay has used its free budget for this week; DeepSeek V4\.1 Flash serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
+    assert.match(served.headers.get("x-dl-notice") ?? "", /^GLM 5\.3 Flash on Open Relay has used its free budget for this week; DeepSeek V4\.1 Flash 1214 serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
     assert.equal(pub.providers.find((provider) => provider.id === "openrelay")!.models[0].status, "paused");
   });
@@ -290,13 +290,13 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     const texts = service.calls.webhooks.map((hook) => String(hook.body.text));
-    assert.ok(texts.some((text) => text.includes("Open Relay credit used") && text.includes("At 100%: Kimi K3.1 Pro moves to DeepInfra; GLM 5.3 Flash moves to DeepInfra, then DeepSeek V4.1 Flash.") && text.includes("providerCredit.openrelay")), texts.join("\n"));
+    assert.ok(texts.some((text) => text.includes("Open Relay credit used") && text.includes("At 100%: Kimi K3.1 Pro moves to DeepInfra; GLM 5.3 Flash moves to DeepInfra, then DeepSeek V4.1 Flash 1214.") && text.includes("providerCredit.openrelay")), texts.join("\n"));
     const refused = await errorOf(await chat(service, token, GLM_FLASH));
     assert.deepEqual({ reason: refused.reason, resetsAt: refused.resetsAt, alternative: refused.alternative }, { reason: "out_of_credit", resetsAt: null, alternative: MODEL });
     const key = await opencodeKey(service, token);
     const served = await chat(service, key, GLM_FLASH);
     assert.equal(served.status, 200);
-    assert.equal(served.headers.get("x-dl-notice"), "GLM 5.3 Flash on Open Relay is out of free credit; DeepSeek V4.1 Flash serves for now.");
+    assert.equal(served.headers.get("x-dl-notice"), "GLM 5.3 Flash on Open Relay is out of free credit; DeepSeek V4.1 Flash 1214 serves for now.");
   });
 
   it("a pause is not a fallback: another agent gets the 402 too", async () => {

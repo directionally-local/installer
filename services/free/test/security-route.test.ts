@@ -331,7 +331,7 @@ describe("security work kept off GPT-6", () => {
     const error = await errorOf(refused);
     assert.equal(error.code, "gpt_limit");
     assert.equal(error.alternative, MODEL);
-    assert.equal(error.message, "GPT-6 isn't available for security work on the free tier. DeepSeek V4.1 Flash still works: pick it in /models.");
+    assert.equal(error.message, "GPT-6 isn't available for security work on the free tier. DeepSeek V4.1 Flash 1214 still works: pick it in /models.");
   });
 
   it("counts refusals per day, shown on the admin home and in /admin/metrics", async () => {

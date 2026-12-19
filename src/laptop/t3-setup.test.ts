@@ -25,7 +25,7 @@ import { main } from "../cli.js";
 
 const KEY = `dl_sk_${"k".repeat(40)}`;
 const KEY2 = `dl_sk_${"q".repeat(40)}`;
-const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const HY4 = "tencent/hy4-flash";
 const GLM = "z-ai/glm-5.3-flash";
@@ -45,7 +45,7 @@ function expectedInstance(key: string, kimi: boolean, plan: string | null = kimi
     enabled: true,
     config: {
       customModels: [
-        { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash", capabilities: {} },
+        { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash 1214", capabilities: {} },
         ...(kimi ? [{ slug: KIMI, name: "Kimi K3.1", capabilities: {} }] : []),
       ],
     },
@@ -136,7 +136,7 @@ describe("dl t3 setup", () => {
       backupCreated: false,
     });
     assert.ok(out().trimEnd().endsWith(DONE_LINE));
-    assert.equal(DONE_LINE, "Done. Open T3 Code: new threads start on dl claude · DeepSeek V4.1 Flash.");
+    assert.equal(DONE_LINE, "Done. Open T3 Code: new threads start on dl claude · DeepSeek V4.1 Flash 1214.");
     assert.equal(err(), "");
     assert.doesNotMatch(out() + err(), new RegExp(KEY));
     assert.deepEqual(await readdir(join(h.home, ".t3", "userdata")), ["settings.json"], "nothing to back up");
@@ -158,7 +158,7 @@ describe("dl t3 setup", () => {
     assert.equal(await t3SetupCommand([], capture().io, h.deps()), 0);
     const saved = await json(h.path);
     assert.deepEqual(saved.providerInstances["dl-claude"].config.customModels, [
-      { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash", capabilities: {} },
+      { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash 1214", capabilities: {} },
       { slug: KIMI, name: "Kimi K3.1", capabilities: {} },
       { slug: HY4, name: "Hy4 Flash", capabilities: {} },
       { slug: GLM, name: "GLM 5.3 Flash", capabilities: {} },
@@ -170,7 +170,7 @@ describe("dl t3 setup", () => {
     assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL, GLM);
     // The names T3 Code's picker shows, as `dl claude` names its rows.
     assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / Kimi K3.1 (Plus)");
-    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Plus)");
+    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, "dl / DeepSeek V4.1 Flash 1214 (Plus)");
     assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "dl / Hy4 Flash (Plus)");
     assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME, "dl / GLM 5.3 Flash (Plus)");
     assert.deepEqual(saved.providerModelPreferences["dl-claude"].modelOrder, [DEEPSEEK, KIMI, HY4, GLM]);
@@ -183,14 +183,14 @@ describe("dl t3 setup", () => {
     assert.equal(await t3SetupCommand([], capture().io, h.deps({ readDlKey: async () => tryKey })), 0);
     const saved = await json(h.path);
     assert.deepEqual(saved.providerInstances["dl-claude"].config.customModels, [
-      { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash", capabilities: {} },
+      { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash 1214", capabilities: {} },
     ]);
     const env = Object.fromEntries(saved.providerInstances["dl-claude"].environment.map((entry: { name: string; value: string }) => [entry.name, entry.value]));
     assert.equal(env.ANTHROPIC_MODEL, DEEPSEEK);
     assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, DEEPSEEK);
     assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, DEEPSEEK);
     assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL, DEEPSEEK);
-    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash (Free)");
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / DeepSeek V4.1 Flash 1214 (Free)");
     assert.deepEqual(saved.providerModelPreferences["dl-claude"].modelOrder, [DEEPSEEK]);
     const text = JSON.stringify(saved);
     for (const id of [KIMI, HY4, GLM]) assert.ok(!text.includes(id), id);

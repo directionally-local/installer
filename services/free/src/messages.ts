@@ -163,10 +163,10 @@ export function trialEndedMessage(tokens: number, proPrice: string | null = "$3.
  * offered (`proOffered` off).
  */
 export function gptLimitMessage(plan: "free" | "pro" = "free", proOffered = true): string {
-  if (plan === "pro") return "You've used this week's Pro GPT-6 allowance. DeepSeek V4.1 Flash still has usage this week: switch with /model.";
+  if (plan === "pro") return "You've used this week's Pro GPT-6 allowance. DeepSeek V4.1 Flash 1214 still has usage this week: switch with /model.";
   return proOffered
-    ? "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash still has free usage this week: switch with /model, or get dl Pro."
-    : "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash still has free usage this week: switch with /model.";
+    ? "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash 1214 still has free usage this week: switch with /model, or get dl Pro."
+    : "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash 1214 still has free usage this week: switch with /model.";
 }
 
 export const QUEUED_SIGNED_IN =

@@ -15,7 +15,7 @@ import { deepseekOnly } from "./try-key.js";
  * Grok Build reads `~/.grok/config.toml`, one `[model.<id>]` table per model, and picks the
  * default from `[models] default`. dl writes its tables there for this run only:
  *  - Each table names the service's model id, `base_url` the service's /v1, the display name
- *    ("dl / DeepSeek V4.1 Flash (Free)"), `env_key = "DL_GROK_API_KEY"`, the chat completions
+ *    ("dl / DeepSeek V4.1 Flash 1214 (Free)"), `env_key = "DL_GROK_API_KEY"`, the chat completions
  *    backend and the model's context window from /v1/models.
  *  - The key is never in the file: Grok Build reads it from DL_GROK_API_KEY, which dl puts in the
  *    child's environment. Grok Build's lookup order is the table's `api_key`, then `env_key`, then
@@ -429,7 +429,7 @@ export function grokLaunch(deps: GrokDeps = {}): HarnessLaunch {
       // A try key serves DeepSeek alone (402 try_model_limited for any other model).
       const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
       const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
-      // A try key reads Free-like ("dl / DeepSeek V4.1 Flash (Free)"): no paid-plan copy.
+      // A try key reads Free-like ("dl / DeepSeek V4.1 Flash 1214 (Free)"): no paid-plan copy.
       const effectivePlan = tryKey ? null : plan;
       const path = deps.grokConfig ?? grokConfigPath(env);
       const written = await setGrokModels(path, { origin, models, plan: effectivePlan });

@@ -29,7 +29,7 @@ import { DEFAULT_DETECTION_RULES, type DetectionRules } from "./detection-rules.
 import type { UseLabel } from "./use-description.js";
 
 /** The refusal's message (code gpt_limit). */
-export const SECURITY_GPT6_MESSAGE = "GPT-6 isn't available for security work on the free tier. DeepSeek V4.1 Flash still works: switch with /model.";
+export const SECURITY_GPT6_MESSAGE = "GPT-6 isn't available for security work on the free tier. DeepSeek V4.1 Flash 1214 still works: switch with /model.";
 
 /** The gpt_limit refusal's `reason` for security work (the weekly limit's are "tokens" / "usd"). */
 export const SECURITY_REASON = "security";

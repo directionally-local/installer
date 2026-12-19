@@ -49,7 +49,7 @@ describe("Lite plan: the numbers (ENG-454)", () => {
 
   it("writes its allowance as one figure, not a shared budget", () => {
     assert.equal(planAllowanceText("lite", config), "25M DeepSeek a week");
-    assert.equal(planDescription(planLimits("lite", config)), "DeepSeek V4.1 Flash ~25M/week (95.5% caching applied). Weekly limit resets Mon 00:00 UTC.");
+    assert.equal(planDescription(planLimits("lite", config)), "DeepSeek V4.1 Flash 1214 ~25M/week (95.5% caching applied). Weekly limit resets Mon 00:00 UTC.");
     const entry = planCatalog(config, { fullyClaimed: false }, NOW).plans.find((plan) => plan.id === "lite");
     assert.ok(entry);
     assert.deepEqual(entry!.models.map((model) => model.model), [MODEL]);
@@ -136,7 +136,7 @@ describe("Lite plan: buying it end to end (ENG-454)", () => {
     await service.settle();
     // The paid account is on Lite, with one DeepSeek bar at 25M.
     const me = (await (await service.request("GET", "/web/account", { token: signedIn.token, headers: DL })).json()) as any;
-    assert.match(me.plan.description, /^DeepSeek V4\.1 Flash ~25M\/week \(95\.5% caching applied\)/);
+    assert.match(me.plan.description, /^DeepSeek V4\.1 Flash 1214 ~25M\/week \(95\.5% caching applied\)/);
     assert.deepEqual(me.limits.map((bar: any) => [bar.model, bar.tokensPerWeek]), [[MODEL, 25_000_000]]);
     // The welcome copy names Lite and 25M, and offers no launch bonus.
     const welcome = welcomeValues("lite", config, false);

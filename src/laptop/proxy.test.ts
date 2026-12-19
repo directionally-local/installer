@@ -47,7 +47,7 @@ async function fakeService() {
       }
       if (path === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
-        return res.end(JSON.stringify({ object: "list", data: [{ id: "deepseek/deepseek-v4.1-flash-1017" }] }));
+        return res.end(JSON.stringify({ object: "list", data: [{ id: "deepseek/deepseek-v4.1-flash-1214" }] }));
       }
       if (path.startsWith("/anthropic/v1/messages") || path === "/v1/chat/completions") {
         res.writeHead(200, { "content-type": "text/event-stream", "x-dl-tokens-left": "123" });
@@ -201,8 +201,8 @@ describe("dl proxy server", () => {
   it("forwards OpenAI-format requests as OpenCode (chat completions streaming, and models)", async () => {
     const models = await call(port, "/v1/models", { method: "GET", headers: auth });
     assert.equal(models.status, 200);
-    assert.equal(JSON.parse(models.body).data[0].id, "deepseek/deepseek-v4.1-flash-1017");
-    const chat = await call(port, "/v1/chat/completions", { headers: auth, body: JSON.stringify({ model: "deepseek/deepseek-v4.1-flash-1017", stream: true, messages: [] }) });
+    assert.equal(JSON.parse(models.body).data[0].id, "deepseek/deepseek-v4.1-flash-1214");
+    const chat = await call(port, "/v1/chat/completions", { headers: auth, body: JSON.stringify({ model: "deepseek/deepseek-v4.1-flash-1214", stream: true, messages: [] }) });
     assert.equal(chat.status, 200);
     assert.equal(chat.body, "data: first\n\ndata: second\n\n");
     const mint = service.seen.find((s) => s.path === "/v1/harness-keys")!;

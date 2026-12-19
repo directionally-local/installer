@@ -114,8 +114,8 @@ describe("free users' words with proOffered", () => {
     }
     assert.equal(trialEndedMessage(10_000_000, null), "Your 10M free trial tokens are used up. Keep going with a top-up: /upgrade");
     assert.equal(forHarness(trialEndedMessage(10_000_000, null)), "Your 10M free trial tokens are used up. Keep going with a top-up: run dl and type /upgrade");
-    assert.equal(gptLimitMessage("free", false), "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash still has free usage this week: switch with /model.");
-    assert.equal(forHarness(gptLimitMessage("free", false), "opencode"), "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash still has free usage this week: pick it in /models.");
+    assert.equal(gptLimitMessage("free", false), "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash 1214 still has free usage this week: switch with /model.");
+    assert.equal(forHarness(gptLimitMessage("free", false), "opencode"), "You've used this week's GPT-6 allowance. DeepSeek V4.1 Flash 1214 still has free usage this week: pick it in /models.");
     assert.equal(
       harnessLimitMessage(0.5, "2026-11-09T00:00:00.000Z", "free", "claude-code", false),
       "Claude Code through dl gets half of your free allowance, and that part is used up. It resets at 2026-11-09T00:00:00.000Z.",

@@ -18,7 +18,7 @@ describe("a reservation the request never settled", () => {
     service.setLuminal(() => new Promise<Response>(() => {})); // never answers: the caller hung up
     void service.request("POST", "/v1/chat/completions", {
       token: person.access_token,
-      body: { model: "deepseek/deepseek-v4.1-flash-1017", stream: true, messages: [{ role: "user", content: "hello there" }] },
+      body: { model: "deepseek/deepseek-v4.1-flash-1214", stream: true, messages: [{ role: "user", content: "hello there" }] },
     });
     await new Promise((resolve) => setTimeout(resolve, 50));
 

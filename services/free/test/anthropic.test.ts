@@ -19,7 +19,7 @@ import { createService, openRelayCompletion, openRelayUsage, servedRecently } fr
  * Claude Code sends, translated for DeepSeek, and DeepSeek's answers translated back.
  */
 
-const MODEL = "deepseek/deepseek-v4.1-flash-1017";
+const MODEL = "deepseek/deepseek-v4.1-flash-1214";
 const OPTIONS = { model: MODEL, vision: false };
 
 function translate(body: Record<string, unknown>) {
@@ -371,7 +371,7 @@ describe("system messages inside messages", () => {
   it("keeps a system-role message (as Claude Code sends) as a system message instead of refusing", () => {
     const out = toChatRequest(
       { messages: [{ role: "system", content: [{ type: "text", text: "be brief" }] }, { role: "user", content: "hi" }], max_tokens: 10 },
-      { model: "deepseek/deepseek-v4.1-flash-1017", vision: false },
+      { model: "deepseek/deepseek-v4.1-flash-1214", vision: false },
     );
     assert.equal(out.ok, true);
     if (!out.ok) return;

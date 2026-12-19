@@ -21,8 +21,8 @@ import { autoPauseDecisions, upstreamFailureCounts, userErrorDecisions, userErro
 // After the harness, which stubs the cloudflare: modules app.ts imports.
 const { routeServing, runUpstreamSafety } = await import("../src/app.js");
 
-const PERCENT_KEY = "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017";
-const FORCE_KEY = "percent.force.openrelay.deepseek-v4.1-flash-1017";
+const PERCENT_KEY = "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214";
+const FORCE_KEY = "percent.force.openrelay.deepseek-v4.1-flash-1214";
 const deepseek = modelById(MODEL)!;
 const NO_SPEND = { usedUsd: {}, weekUsd: {} };
 const BASE_ENV = {
@@ -62,7 +62,9 @@ async function relayFirst(vars: Record<string, string> = {}): Promise<{ service:
   // A fresh config sets at most 50: Open Relay first for its half of people, Luminal for the rest.
   const set = await service.request("POST", "/admin/config", { headers: { cookie: owner }, body: { [PERCENT_KEY]: 50, force: true } });
   assert.equal(set.status, 200, await set.clone().text());
-  const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+  // A person whose place in Open Relay's 50% split is inside it (the bucket depends on the model id).
+  const person = Array.from({ length: 1_000 }, (_, i) => i + 1).find((id) => splitBucket(id, "openrelay", MODEL) < 50)!;
+  const token = (await service.signIn({ id: person, login: "alice" })).access_token;
   return { service, token, owner };
 }
 
@@ -266,9 +268,9 @@ describe("ENG-571 user-visible errors, not upstream failures", () => {
     assert.equal(
       userErrorRollup([
         { model: "GLM 5.3 Flash", notices: 1, worstRate: 0.225 },
-        { model: "DeepSeek V4.1 Flash", notices: 1, worstRate: 0.181 },
+        { model: "DeepSeek V4.1 Flash 1214", notices: 1, worstRate: 0.181 },
       ]),
-      "dl free tier: 2 user-error notices in the last 24h — GLM 5.3 Flash 1 (worst 22.5%), DeepSeek V4.1 Flash 1 (worst 18.1%)",
+      "dl free tier: 2 user-error notices in the last 24h — GLM 5.3 Flash 1 (worst 22.5%), DeepSeek V4.1 Flash 1214 1 (worst 18.1%)",
     );
   });
 

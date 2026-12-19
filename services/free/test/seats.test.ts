@@ -57,7 +57,7 @@ function limitOf(account: Record<string, any>, model: string): Record<string, an
   return account.limits.find((entry: Record<string, any>) => entry.model === model);
 }
 
-const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 
 describe("seats: plan math", () => {

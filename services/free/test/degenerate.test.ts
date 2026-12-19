@@ -7,7 +7,7 @@ import { chargedTokens, costAtPrices } from "../src/quota.js";
 import { modelById } from "../src/models.js";
 
 /**
- * Degenerate upstream output (degenerate.ts): Open Relay's DeepSeek V4.1 Flash streamed
+ * Degenerate upstream output (degenerate.ts): Open Relay's DeepSeek V4.1 Flash 1214 streamed
  * `<|place_holder_mm_span_0442|>` over and over, with no tool call, on 27 Nov 2026. Junk from the
  * start is dropped before the client sees a byte and the turn goes to the next upstream, not
  * charged; junk later cuts the stream with an error, and what reached the client is billed.

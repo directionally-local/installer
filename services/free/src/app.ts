@@ -82,7 +82,7 @@ import {
 } from "./messages.js";
 import { codeAge, confirmPage, consentPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
 import { chargedTokens, costAtPrices, costOf, DEEPSEEK_MAX_OUTPUT_TOKENS, estimateCostUsd, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, realisticPromptTokens, streamedOutputTokens, type Usage } from "./quota.js";
-import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, ULTRAFAST_MODEL, attemptListPrices, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
+import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, ULTRAFAST_MODEL, attemptListPrices, canonicalModelId, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { EMAIL_CODE_TTL_MS } from "./paid-auth.js";
 import { normalizeEventCode, parseEventCodeInput, type EventCodeRow } from "./event-codes.js";
@@ -121,7 +121,7 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { sendDueClaimEmails } from "./claim-backfill.js";
@@ -1645,12 +1645,16 @@ export function routeServing(
     const performanceOn = config.performanceRouting === true && !fast && !ready.some((provider) => providerSpec(provider).allowlistedOnly === true);
     if (performanceOn) {
       const view = gate.performance;
-      const { eligible, unmeasured } = rankPerformance(ready, view?.measures ?? {}, requested);
       const same = usual && !usual.fallback ? usual : undefined;
+      // ENG-785: the model's own provider (Luminal for Standard DeepSeek) is a 1214 provider too,
+      // ranked alongside the ready first-choice upstreams when it can serve the same model.
+      const own = same !== undefined && same.provider === requested.provider && isProviderId(requested.provider) ? requested.provider : undefined;
+      const candidates: ProviderId[] = [...ready, ...(own !== undefined && !(ready as readonly string[]).includes(own) ? [own] : [])];
+      const { eligible, unmeasured } = rankPerformance(candidates, view?.measures ?? {}, requested);
       if (eligible.length > 0) {
         const held = view?.active?.[requested.id];
         const first = held !== undefined && (eligible as readonly string[]).includes(held) ? (held as ProviderId) : eligible[0]!;
-        const backups: Upstream[] = [...eligible.filter((provider) => provider !== first), ...unmeasured, ...(same ? [same.provider] : [])];
+        const backups: Upstream[] = [...eligible.filter((provider) => provider !== first), ...unmeasured.filter((provider) => provider !== first)];
         return { model: onUpstream(requested, first), provider: first, fallback: false, backups };
       }
       if (same) return ready.length > 0 ? { ...same, backups: [...(same.backups ?? []), ...ready] } : same;
@@ -5427,7 +5431,7 @@ async function responses(c: Ctx, path: string, method: string): Promise<Response
   // Codex's conversation id: its session-id header, else the prompt cache key it sets to the same id.
   const hint = c.request.headers.get("session-id") ?? c.request.headers.get("session_id") ?? translated.sessionHint;
   const answer = await countedChat(c, identity, await chat(c, { identity, body: translated.body, bodyBytes, ...(hint ? { sessionHint: hint } : {}) }));
-  const asked = typeof request.model === "string" ? request.model : "";
+  const asked = typeof request.model === "string" ? canonicalModelId(request.model) : "";
   const served = answer.headers.get("x-dl-fallback") ?? asked;
   const options = { model: served, tools: translated.tools, echo: translated.echo, createdAt, id: responseId() };
   const headers = { ...passHeaders(answer), "x-dl-served-model": served };
@@ -5928,7 +5932,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
   if (body.stream !== undefined && typeof body.stream !== "boolean") return apiError(400, "invalid_request", "`stream` must be true or false.", {}, quota());
   // The key's model scope: DeepSeek V4.1 Flash and nothing else (the frozen contract).
   const askedId = typeof body.model === "string" ? body.model : undefined;
-  if (askedId !== DEEPSEEK_MODEL) {
+  if (askedId === undefined || canonicalModelId(askedId) !== DEEPSEEK_MODEL) {
     const askedModel = askedId !== undefined ? modelById(askedId) : undefined;
     return apiError(402, "try_model_limited", tryModelLimitedMessage(askedModel?.name ?? askedId ?? "That model"), { signIn: true, model: askedId ?? null }, quota());
   }
@@ -6250,7 +6254,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // A registry provider's model before it has a key or while it's off is as unknown as any other.
   // The Ultra Fast entry (ENG-751) isn't in the plan-agnostic offered list; the plan route
   // refuses it with 402 not_in_plan for an account without Fast capacity.
-  if (!isAllowedModel(body.model) || (!offeredModels(gate.config).some((model) => model.id === body.model) && modelById(body.model)?.ultraFastOnly !== true)) {
+  const askedModelId = typeof body.model === "string" ? canonicalModelId(body.model) : body.model;
+  if (!isAllowedModel(body.model) || (!offeredModels(gate.config).some((model) => model.id === askedModelId) && modelById(body.model)?.ultraFastOnly !== true)) {
     // Only the models this person can use here: DeepSeek, GPT-6 too with a GPT-6 budget and trust.
     const families = harness ? HARNESS_FAMILIES[harness] : FAMILIES;
     const allowed = (await modelsFor(c, gate.config, identity.githubId, gate.person))
@@ -9241,7 +9246,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       const body = (await readJson(c)) ?? {};
       const countedTokens = body.countedTokens;
       const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 300) : "";
-      const modelId = body.model === undefined ? DEEPSEEK_MODEL : body.model;
+      const modelId = body.model === undefined ? DEEPSEEK_MODEL : typeof body.model === "string" ? canonicalModelId(body.model) : body.model;
       if (typeof countedTokens !== "number" || !Number.isSafeInteger(countedTokens) || countedTokens <= 0 || countedTokens > 1_000_000_000 || reason === "" || typeof modelId !== "string" || !modelById(modelId)) {
         return apiError(400, "invalid_request", "Send {countedTokens: a whole number above 0, reason: \"why\"} and optionally {model} (default DeepSeek).");
       }

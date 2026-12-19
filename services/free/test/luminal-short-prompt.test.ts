@@ -10,16 +10,16 @@ import { adminCookie } from "./admin-web.js";
 
 /**
  * ENG-709: the sticky share of short-prompt DeepSeek requests served by Luminal first
- * (`luminalShortPromptPercent.deepseek-v4.1-flash-1017`), while long prompts keep the normal
+ * (`luminalShortPromptPercent.deepseek-v4.1-flash-1214`), while long prompts keep the normal
  * first-choice routing (Open Relay first when its share is set).
  */
 
 // After the harness, which stubs the cloudflare: modules app.ts imports.
 const { routeServing } = await import("../src/app.js");
 
-const KEY_NAME = "luminalShortPromptPercent.deepseek-v4.1-flash-1017";
-const OPENRELAY_KEY = "firstChoicePercent.openrelay.deepseek-v4.1-flash-1017";
-const FORCE_NAME = "percent.force.openrelay.deepseek-v4.1-flash-1017";
+const KEY_NAME = "luminalShortPromptPercent.deepseek-v4.1-flash-1214";
+const OPENRELAY_KEY = "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214";
+const FORCE_NAME = "percent.force.openrelay.deepseek-v4.1-flash-1214";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const BASE_ENV = { OPENROUTER_API_KEY: "sk_test_dummy", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32), LUMINAL_API_KEY: "sk_test_dummy" };
 /** Open Relay on and DeepSeek listed on it: the split decides who gets it first. */
@@ -83,10 +83,10 @@ describe("Luminal short-prompt share: settings", () => {
     assert.deepEqual(parseSettingsUpdate({ [KEY_NAME]: null }), { changes: [{ key: KEY_NAME, value: undefined }] });
     for (const value of [-1, 101, 10.5, "10", true, { luminal: 10 }, [10]]) assert.ok("error" in parseSettingsUpdate({ [KEY_NAME]: value }), JSON.stringify(value));
     for (const name of [
-      "luminalShortPromptPercent.openrelay.deepseek-v4.1-flash-1017",
-      "luminalShortPromptPercent.deepseek-v4.1-flash-1017.extra",
+      "luminalShortPromptPercent.openrelay.deepseek-v4.1-flash-1214",
+      "luminalShortPromptPercent.deepseek-v4.1-flash-1214.extra",
       "luminalShortPromptPercent",
-      "luminalShortPromptPercent.luminal.deepseek-v4.1-flash-1017",
+      "luminalShortPromptPercent.luminal.deepseek-v4.1-flash-1214",
     ]) {
       assert.ok("error" in parseSettingsUpdate({ [name]: 10 }), name);
     }

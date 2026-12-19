@@ -15,7 +15,7 @@ import { snapshotTree } from "../test-support/config-snapshot.js";
 const ORIGIN = "https://free.test";
 const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
 const DL_KEY = `dl_sk_${"k".repeat(40)}`;
-const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
 const KIMI = { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1 Pro", contextWindow: 262_144, maxOutputTokens: 32_768, vision: false };
 const BUNDLED = '{"models":[{"slug":"gpt-6-sol","base_instructions":"You are Codex.","model_messages":{"instructions_template":"You are Codex, a coding agent."}}]}';
 
@@ -143,7 +143,7 @@ describe("dl codex", () => {
     const spawned = fakeSpawn();
     const written: string[] = [];
     const all = [
-      { id: DEEPSEEK, name: "DeepSeek V4.1 Flash 1017", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: DEEPSEEK, name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       KIMI,
       { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
@@ -303,7 +303,7 @@ describe("dl codex", () => {
     assert.equal(written[0], codexCatalog([...FREE_TIER_MODELS, KIMI], "You are Codex, a coding agent."));
     const catalog = JSON.parse(written[0]!);
     assert.deepEqual(catalog.models.map((model: any) => model.slug), [DEEPSEEK, KIMI.id]);
-    assert.deepEqual(catalog.models.map((model: any) => model.display_name), ["DeepSeek V4.1 Flash", "Kimi K3.1"]);
+    assert.deepEqual(catalog.models.map((model: any) => model.display_name), ["DeepSeek V4.1 Flash 1214", "Kimi K3.1"]);
     assert.equal(catalog.models[1].context_window, KIMI.contextWindow);
     assert.deepEqual(catalog.models[1].input_modalities, ["text"]);
     assert.equal(catalog.models[1].visibility, "list");
@@ -393,7 +393,7 @@ describe("dl codex", () => {
   it("names the plan's models and how to switch, at a terminal", async () => {
     const out = capture();
     assert.equal(await codexCommand([], out.io, deps({ fetch: fakeService().fetch, spawn: fakeSpawn().spawn, terminal: true, env: { PATH: "/usr/bin", NO_COLOR: "1" } })), 0);
-    assert.match(out.err(), /DeepSeek V4\.1 Flash.*Kimi K3\.1.*switch with \/model/);
+    assert.match(out.err(), /DeepSeek V4\.1 Flash 1214.*Kimi K3\.1.*switch with \/model/);
   });
 
   it("is reached from main with every argument after `codex`, flags included", async () => {

@@ -274,7 +274,7 @@ describe("GPT-6 through OpenAI's Responses API", () => {
     service.setLuminal(() => completion(luminalUsage(100, 10)));
     const response = await chat(service, token, { tools, reasoning_effort: "high" });
     assert.equal(response.status, 200);
-    assert.equal(response.headers.get("x-dl-fallback"), "deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(response.headers.get("x-dl-fallback"), "deepseek/deepseek-v4.1-flash-1214");
     // DeepSeek still gets Chat Completions, untouched by the Responses translation.
     const sent = service.calls.luminal[0]!.body;
     assert.deepEqual(sent.messages, [{ role: "user", content: "hello" }]);
@@ -288,7 +288,7 @@ describe("GPT-6 through OpenAI's Responses API", () => {
     service.setOpenAI((_body, init) => new Promise<Response>((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted")))));
     const response = await chat(service, token, { tools, stream: true });
     assert.equal(response.status, 200);
-    assert.equal(response.headers.get("x-dl-fallback"), "deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(response.headers.get("x-dl-fallback"), "deepseek/deepseek-v4.1-flash-1214");
     assert.equal(service.calls.luminal.length, 1);
   });
 

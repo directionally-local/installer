@@ -155,7 +155,7 @@ describe("planCatalogErrors: /v1/plans against the decisions log", () => {
     standardOnFast.fastPlans[0]!.models = [{ model: DEEPSEEK, realTokensPerWeek: 120_000_000 }];
     const standardOnFastErrors = planCatalogErrors(standardOnFast).join("\n");
     assert.match(standardOnFastErrors, /fast plan fast60: missing model deepseek\/deepseek-v4\.1-flash-ultrafast/);
-    assert.match(standardOnFastErrors, /fast plan fast60: unexpected model deepseek\/deepseek-v4\.1-flash-1017/);
+    assert.match(standardOnFastErrors, /fast plan fast60: unexpected model deepseek\/deepseek-v4\.1-flash-1214/);
 
     const oldLabel = validCatalog();
     oldLabel.mix.label = "(95.5% caching applied)";

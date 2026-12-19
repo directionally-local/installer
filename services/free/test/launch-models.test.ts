@@ -53,7 +53,7 @@ describe("ENG-287: the catalogue entries", () => {
     const withoutKey = offeredModels(readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" })).map((model) => model.id);
     assert.ok(!withoutKey.includes(HY4) && !withoutKey.includes(GLM));
     // `providerModels.deepinfra` gates them too (the owner can take a model off that provider).
-    const unlisted = offeredModels(config({ DEEPINFRA_MODELS: "deepseek/deepseek-v4.1-flash-1017" })).map((model) => model.id);
+    const unlisted = offeredModels(config({ DEEPINFRA_MODELS: "deepseek/deepseek-v4.1-flash-1214" })).map((model) => model.id);
     assert.ok(!unlisted.includes(HY4) && !unlisted.includes(GLM));
     assert.ok(withoutKey.includes(MODEL), "DeepSeek stays");
   });
@@ -177,7 +177,7 @@ describe("ENG-287: a spent cap falls back to DeepSeek, never overage", () => {
       assert.equal(fell.kind, "serve");
       assert.equal(fell.kind === "serve" && fell.model, MODEL);
       assert.equal(fell.kind === "serve" && fell.fellBack, true);
-      assert.ok(fell.kind === "serve" && fell.fallbackNotice?.includes("now using DeepSeek V4.1 Flash"));
+      assert.ok(fell.kind === "serve" && fell.fallbackNotice?.includes("now using DeepSeek V4.1 Flash 1214"));
       const off = decide({ ...base, fallback: false });
       assert.equal(off.kind === "refuse" && off.status, 402);
       assert.equal(off.kind === "refuse" && off.code, "plan_limit");

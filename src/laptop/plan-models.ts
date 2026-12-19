@@ -2,7 +2,7 @@ import { DL_DEFAULT_MODEL, planName } from "./dl-key.js";
 
 /**
  * The models on the person's dl plan, as each agent dl sets up shows them. Every plan has
- * DeepSeek V4.1 Flash; paid plans may add Kimi K3.1, Hy4 Flash and GLM 5.3 Flash
+ * DeepSeek V4.1 Flash 1214; paid plans may add Kimi K3.1, Hy4 Flash and GLM 5.3 Flash
  * (services/free/src/plans.ts). What a key may use is what the service's GET /v1/models lists
  * for it (opencode.ts freeTierModels reads it): each is offered in an agent only when it's
  * listed there.
@@ -18,9 +18,9 @@ export const DEEPSEEK_MODEL = DL_DEFAULT_MODEL;
 /** ENG-751: the Ultra Fast entry's id (Fireworks ultra-fast route, a Fast plan's weekly allowance). */
 export const ULTRAFAST_MODEL = "deepseek/deepseek-v4.1-flash-ultrafast";
 
-/** The names users see, as on dl.new: "DeepSeek V4.1 Flash", "Kimi K3.1", "Hy4 Flash", "GLM 5.3 Flash"; else the service's name. */
+/** The names users see, as on dl.new: "DeepSeek V4.1 Flash 1214", "Kimi K3.1", "Hy4 Flash", "GLM 5.3 Flash"; else the service's name. */
 export function planModelName(model: { id: string; name?: string }): string {
-  if (model.id === DEEPSEEK_MODEL) return "DeepSeek V4.1 Flash";
+  if (model.id === DEEPSEEK_MODEL) return "DeepSeek V4.1 Flash 1214";
   if (model.id === ULTRAFAST_MODEL) return "DeepSeek V4.1 Flash Ultra Fast";
   if (model.id === KIMI_MODEL) return "Kimi K3.1";
   if (model.id === HY4_MODEL) return "Hy4 Flash";
@@ -54,7 +54,7 @@ export function hasGlm(models: readonly { id: string }[]): boolean {
 }
 
 /**
- * A dl model's name wherever a picker shows it: "dl / DeepSeek V4.1 Flash (Free)",
+ * A dl model's name wherever a picker shows it: "dl / DeepSeek V4.1 Flash 1214 (Free)",
  * "dl / Kimi K3.1 (Plus)". The plan is the saved dl key's (`null` is Free); an older
  * Autopilot free tier sign-in is Free too.
  */
@@ -76,7 +76,7 @@ export function planProviderName(plan: string | null | undefined): string {
 }
 
 /**
- * The one line after an agent is set up: "Models on your plan: DeepSeek V4.1 Flash, Kimi K3.1 —
+ * The one line after an agent is set up: "Models on your plan: DeepSeek V4.1 Flash 1214, Kimi K3.1 —
  * switch with /model". `switchHow` is the agent's own way ("switch with /models"); left out with
  * one model, as there's nothing to switch to.
  */

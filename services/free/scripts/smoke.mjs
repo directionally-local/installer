@@ -34,7 +34,7 @@
 
 import { readFileSync } from "node:fs";
 
-export const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+export const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
 export const ULTRAFAST = "deepseek/deepseek-v4.1-flash-ultrafast";
 export const KIMI = "moonshotai/kimi-k3.1-pro";
 export const HY4 = "tencent/hy4-flash";
