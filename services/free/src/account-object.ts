@@ -1523,7 +1523,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
      * reported, a failed upstream, and the serving model's credit prices (provider-specific: the
      * model object served to the caller carries them, a lookup by id would not).
      */
-    credit?: { reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices };
+    credit?: { cash?: boolean; reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices };
   }): Promise<{ charged: number; costUsd: number; paid: boolean; allowance: Allowance; estimate?: NoUsageEstimate; trial?: TrialMeter | null; alerts?: Alert[] }> {
     const reservation = this.ctx.storage.sql
       .exec<{ amount: number; source: Source; paid: number; pool: Pool; model: string | null; prompt_estimate: number | null; uncapped: number | null; test_guard: number | null; shadow_cap_counted: number | null }>(
@@ -1631,7 +1631,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // A failed attempt that charged nothing still read the prompt: cost that prompt-only
       // estimate, never assume the attempt was free.
       const ledgerUsage = input.usage ?? estimate?.usage ?? estimate?.prompt ?? (reservation.prompt_estimate ? this.#estimate(row, reservation.prompt_estimate, 0).prompt : undefined);
-      const actualUsd = ledgerUsage ? costAtPrices(ledgerUsage, prices) : 0;
+      const actualUsd = input.credit.cash && input.credit.reportedUsd !== undefined
+        ? input.credit.reportedUsd
+        : ledgerUsage ? costAtPrices(ledgerUsage, prices) : 0;
       // ENG-514 slice 2 (Sina's B): incremental is the spend past the account's normal weekly
       // DeepSeek cap, split pro rata by counted tokens. Under the cap the attempt is shadow;
       // over it the whole attempt is incremental; a crossing attempt splits. Never negative.
@@ -1697,7 +1699,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * for the caller to deliver.
    */
   async #writeRecord(
-    input: { record?: SettleRecord; policy?: Policy; serving?: ServingContext; usage?: Usage; credit?: { reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices } },
+    input: { record?: SettleRecord; policy?: Policy; serving?: ServingContext; usage?: Usage; credit?: { cash?: boolean; reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices } },
     counted: Usage | undefined,
     chargedTokensNow: number,
     costUsdNow: number,
@@ -1709,7 +1711,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const creditUsd =
       input.credit === undefined
         ? 0
-        : input.credit.chargeNothing || upstream === "openrouter"
+        : input.credit.chargeNothing || (upstream === "openrouter" && !input.credit.cash)
           ? 0
           : input.credit.reportedUsd !== undefined
             ? input.credit.reportedUsd
