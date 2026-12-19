@@ -71,6 +71,14 @@ LEGS = [
         "note": "list price; 51% promo may apply",
     },
     {
+        "name": "relace-1214",
+        "base_url": "https://models.relace.ai/v1",
+        "key_spec": "file:/root/work/secrets/relace-key",
+        "wire_model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "price": (0.075, 0.0015, 0.30),
+        "note": "Relace list price; 1M context; verified 19 Dec",
+    },
+    {
         "name": "luminal-1214",
         "base_url": "https://flash.luminal.cloud/v1",
         "key_spec": "env:LUMINAL_API_KEY",

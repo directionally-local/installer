@@ -21,8 +21,8 @@
 
 import type { Prices } from "./config.js";
 
-/** Who serves a model (see providers.ts). OpenRouter stays for the old setting; the free tier doesn't use it. */
-export type Provider = "openai" | "luminal" | "openrelay" | "deepinfra" | "fireworks" | "openrouter" | "autoloops";
+/** Who serves a model (see providers.ts). */
+export type Provider = "openai" | "luminal" | "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "openrouter" | "autoloops";
 
 /**
  * A model's line, as /v1/providers shows it: what the model is, whoever serves it. Not a
@@ -213,8 +213,15 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // https://api.deepinfra.com/v1/openai/models on 2026-12-16 (ENG-686, 1214). Its list prices,
       // USD per million tokens: a 51% promo may apply, but the list price is the safe upper bound.
       { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.2, cached: 0.006, output: 0.6 } },
+      // ENG-819: Relace after Open Relay and DeepInfra, before Luminal; OpenAI-compatible; prices
+      // verified 19 Dec from provider /v1/models.
+      { provider: "relace", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.075, cached: 0.0015, output: 0.30 } },
+      // ENG-824: disabled backup after Relace; USD/M from https://inferact.ai/pricing.
+      { provider: "inferact", upstreamModel: "deepseek-v4.1-flash-1214", creditPrices: { input: 0.09, cached: 0.003, output: 0.36 } },
       // ENG-785: Autoloops no longer serves DeepSeek (its firstChoice entry was removed).
     ],
+    // ENG-816: cash-backed last resort, never a performance-ranked first choice.
+    backups: [{ provider: "openrouter", upstreamModel: "deepseek/deepseek-v4.1-flash-1214" }],
   },
   // ENG-751: the Ultra Fast entry, the second DeepSeek model id. DeepSeek V4.1 Flash on the gated
   // Fireworks ultra-fast route only (never the Standard upstreams), drawn from a Fast plan's

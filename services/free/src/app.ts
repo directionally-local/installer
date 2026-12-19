@@ -120,9 +120,10 @@ import { HOSTS_OBJECT, hostOf, isNoHostError, providerPreferences } from "./rout
 import { applyOverrides, parseSettingsUpdate, settingsView, type RuntimeKey } from "./runtime-config.js";
 import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClients, type ModelClient } from "./gpt6-clients.js";
 import { meterStream, outputChars, outputText } from "./sse.js";
+import { parseInferactUsage } from "./inferact-usage.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { sendDueClaimEmails } from "./claim-backfill.js";
@@ -254,6 +255,10 @@ export const LUMINAL_URL = "https://flash.luminal.cloud/v1/chat/completions";
 export const OPENRELAY_URL = `${providerSpec("openrelay").baseUrl}/chat/completions`;
 /** DeepInfra's chat completions (providers.ts): OpenAI-compatible, the body goes as it is. */
 export const DEEPINFRA_URL = `${providerSpec("deepinfra").baseUrl}/chat/completions`;
+/** Relace's chat completions (providers.ts, ENG-819): OpenAI-compatible, the body goes as it is. */
+export const RELACE_URL = `${providerSpec("relace").baseUrl}/chat/completions`;
+/** Inferact: hidden, disabled backup (ENG-824). */
+export const INFERACT_URL = `${providerSpec("inferact").baseUrl}/chat/completions`;
 /** Fireworks' chat completions (providers.ts): OpenAI-compatible (ENG-266 per-person pilot). */
 export const FIREWORKS_URL = `${providerSpec("fireworks").baseUrl}/chat/completions`;
 /** Autoloops' chat completions (providers.ts): OpenAI-compatible. */
@@ -1601,8 +1606,21 @@ export function isCooledDown(cooled: readonly string[], provider: string, modelI
   return cooled.includes(provider) || cooled.includes(`${provider}:${modelId}`);
 }
 
-/** servingModel before cooling-down upstreams are skipped. */
+/** Append the cash-backed registry route only for Standard, after all existing ready upstreams. */
 export function routeServing(
+  ...args: Parameters<typeof routeServingCore>
+): ReturnType<typeof routeServingCore> {
+  const [requested, gate, config, , fast = false] = args;
+  const serving = routeServingCore(...args);
+  if (requested.id !== DEEPSEEK_MODEL || fast || config.primaryUpstream === "openrouter" ||
+      upstreamBlock(config, requested, "openrouter", gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }) !== undefined) return serving;
+  if (serving?.provider === "openrouter") return serving;
+  if (!serving) return { model: onUpstream(requested, "openrouter"), provider: "openrouter", fallback: false };
+  return { ...serving, backups: [...(serving.backups ?? []).filter((provider) => provider !== "openrouter"), "openrouter"] };
+}
+
+/** servingModel before cooling-down upstreams are skipped or the last resort is appended. */
+function routeServingCore(
   requested: FreeModel,
   gate: ProviderGate,
   config: FreeConfig,
@@ -1713,7 +1731,7 @@ function usualServing(
   const backup = fallbackOf(requested.id);
   if (backup && providerReady(backup.provider, config, gate)) return { model: backup, provider: backup.provider, fallback: true };
   // DeepSeek can also be served by OpenRouter, the old upstream, when Luminal has no key at all.
-  if (requested.provider === "luminal" && !config.luminalApiKey && config.openRouterApiKey) return { model: requested, provider: "openrouter", fallback: false };
+  if (requested.provider === "luminal" && !config.luminalApiKey && config.openRouterApiKey && config["providerStatus.openrouter"] !== "on") return { model: requested, provider: "openrouter", fallback: false };
   return undefined;
 }
 
@@ -6085,9 +6103,14 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
       return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.openrelayFirstByteTimeoutSeconds, reservedAllowance, ...(cacheKey ? { cacheKey } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "deepinfra") return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "relace") return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.relaceFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "inferact") return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.inferactFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "autoloops") return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "fireworks") return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.fireworksFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "luminal") return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "openrouter" && registryOpenRouterModel(model, config)) {
+      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    }
     return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance, failingHosts });
   };
   const first = await reserveTry(serving.model, serving.provider);
@@ -7065,7 +7088,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       record,
       policy: policyOf(gate.config),
       serving: servingContext(c, gate.config, model, gate.providerSpend),
-      credit: { ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: attemptListPrices(model, provider) },
+      credit: { ...(provider === "openrouter" && registryOpenRouterModel(model, gate.config) ? { cash: true } : {}), ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: attemptListPrices(model, provider) },
     })) as Awaited<ReturnType<AccountObject["settle"]>> & { ledger?: { actualUsd: number; shadowUsd: number; incrementalUsd: number; estimated: number; uncapped: number } };
     if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
     // ENG-615: a provider's refusal, counted per day, upstream, model, status and account. The
@@ -7183,6 +7206,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (provider === "deepinfra") {
       return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
+    if (provider === "relace") {
+      return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.relaceFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+    }
+    if (provider === "inferact") {
+      return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.inferactFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+    }
     if (provider === "autoloops") {
       return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.autoloopsFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
@@ -7192,6 +7221,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (provider === "luminal") {
       // ENG-511: the last upstream takes the biggest prompts, so its wait grows with the prompt.
       return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(gate.config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+    }
+    if (provider === "openrouter" && registryOpenRouterModel(model, gate.config)) {
+      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance: res.allowance, failingHosts });
   };
@@ -7538,7 +7570,11 @@ function internalDeepseekProviders(model: FreeModel, config: FreeConfig, gate: P
   return providers;
 }
 
-/** The registry providers an internal DeepSeek call can reach directly, and their chat completions URL. */
+/**
+ * The registry providers an internal DeepSeek call can reach directly, and their chat completions URL.
+ * ENG-819/ENG-824: Relace and Inferact are left out on purpose: internal use-description/moderation traffic stays on
+ * providers already listed on /trust until trust/privacy copy adds them.
+ */
 const INTERNAL_REGISTRY_URLS: Partial<Record<RegistryProviderId, string>> = { openrelay: OPENRELAY_URL, deepinfra: DEEPINFRA_URL, autoloops: AUTOLOOPS_URL };
 
 /**
@@ -8014,6 +8050,55 @@ async function deepinfraChat(
 }
 
 /**
+ * One request to Relace (providers.ts, ENG-819): OpenAI-compatible, so the client's body goes as
+ * it is with the model's wire id and the reserved output cap, like DeepInfra's. Failures go back
+ * as Luminal's do (429, 502 and 503 are transient, with Retry-After), or with `retry` go to the
+ * next upstream; past a limit the fallback is decided before this (see chat). The credit is
+ * charged the usage at the upstream's `creditPrices`.
+ */
+async function relaceChat(
+  c: Ctx,
+  input: {
+    model: FreeModel;
+    body: Record<string, unknown>;
+    stream: boolean;
+    maxTokens: number;
+    user: string;
+    started: number;
+    settle: Settle;
+    timeoutSeconds: number;
+    reservedAllowance: Allowance;
+    retry?: () => Promise<Response>;
+  },
+): Promise<Response> {
+  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_completion_tokens: input.maxTokens, user: input.user };
+  return compatibleChat(c, { upstream: "relace", url: RELACE_URL, key: c.config.relaceApiKey, payload }, input);
+}
+
+/** Inferact uses max_tokens; shared metering handles cached usage and retry-before-bytes. */
+async function inferactChat(
+  c: Ctx,
+  input: {
+    model: FreeModel;
+    body: Record<string, unknown>;
+    stream: boolean;
+    maxTokens: number;
+    user: string;
+    started: number;
+    settle: Settle;
+    timeoutSeconds: number;
+    reservedAllowance: Allowance;
+    retry?: () => Promise<Response>;
+  },
+): Promise<Response> {
+  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user };
+  delete payload.max_completion_tokens;
+  if (input.stream) payload.stream_options = { include_usage: true };
+  else delete payload.stream_options;
+  return compatibleChat(c, { upstream: "inferact", url: INFERACT_URL, key: c.config.inferactApiKey, payload, usageParser: parseInferactUsage }, input);
+}
+
+/**
  * One request to Autoloops (providers.ts): OpenAI-compatible chat completions. The client's body
  * goes as it is with the model's wire id and the reserved output cap as `max_tokens` (the
  * spelling Autoloops takes; `max_completion_tokens` is dropped). Its hidden reasoning is turned
@@ -8081,26 +8166,38 @@ async function fireworksChat(
 
 /**
  * The upstream's own request id from its response headers (ENG-668): Luminal's
- * `x-luminal-request-id`, everyone else's `x-request-id`. NULL when absent; never a failure.
+ * `x-luminal-request-id`, Relace's `x-relace-request-id`, everyone else's `x-request-id`.
+ * NULL when absent; never a failure.
  */
 export function upstreamRequestId(upstream: string, response: Response): string | null {
   const raw = upstream === "luminal"
     ? (response.headers.get("x-luminal-request-id") ?? response.headers.get("x-request-id"))
-    : response.headers.get("x-request-id");
+    : upstream === "relace"
+      ? (response.headers.get("x-relace-request-id") ?? response.headers.get("x-request-id"))
+      : response.headers.get("x-request-id");
   const value = raw?.trim();
   return value ? value.slice(0, 200) : null;
 }
 
-/**
- * One chat completions request to Luminal, Open Relay, DeepInfra, Fireworks or Autoloops, already
- * in its shape. With
- * `retry`, a failure before anything reaches the client (429, 5xx, a timeout or network error,
- * or the provider refusing the service's key) is settled as nothing charged and handed to it
- * instead of going back.
- */
+/** A registry wire model is distinct from the explicit or implicit legacy OpenRouter route. */
+function registryOpenRouterModel(model: FreeModel, config: FreeConfig): boolean {
+  return config.primaryUpstream !== "openrouter" && config["providerStatus.openrouter"] === "on" &&
+    model.upstreamModel === "deepseek/deepseek-v4.1-flash-1214";
+}
+
+/** The registry route is pinned; never accept caller-supplied routing or privacy overrides. */
+async function registryOpenRouterChat(c: Ctx, input: { model: FreeModel; body: Record<string, unknown>; stream: boolean; maxTokens: number; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> }): Promise<Response> {
+  if (["provider", "route", "models", "transforms", "allow_fallbacks", "data_collection", "zdr"].some((key) => Object.hasOwn(input.body, key))) {
+    const allowance = await input.settle(undefined, "invalid_request", { chargeNothing: true });
+    return apiError(400, "invalid_request", "Client routing and privacy overrides are not supported on this route.", {}, quotaHeaders(allowance));
+  }
+  return compatibleChat(c, { upstream: "openrouter", url: OPENROUTER_URL, key: c.config.openRouterApiKey, payload: openRouterPayload(input.body, input) }, input);
+}
+
+/** A pre-shaped chat completion, retrying transient failures before any output reaches the client. */
 async function compatibleChat(
   c: Ctx,
-  target: { upstream: "luminal" | "openrelay" | "deepinfra" | "fireworks" | "autoloops"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
+  target: { upstream: "luminal" | "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "autoloops" | "openrouter"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string>; usageParser?: typeof parseUsage },
   input: { model: FreeModel; stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;
@@ -8259,6 +8356,7 @@ async function compatibleChat(
         });
       },
       c.now,
+      target.usageParser,
     );
     return new Response(metered, {
       status: 200,
@@ -8301,7 +8399,7 @@ async function compatibleChat(
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
     }
   }
-  const usage = parseUsage(parsed?.usage);
+  const usage = (target.usageParser ?? parseUsage)(parsed.usage);
   const charge = reportedCharge(parsed, response.headers.get("openrelay-cost-nano-usd"));
   const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}), ...(charge !== undefined ? { creditUsd: charge } : {}) });
   return new Response(text, {

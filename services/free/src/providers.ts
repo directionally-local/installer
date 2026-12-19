@@ -33,8 +33,8 @@ import type { FreeConfig, Prices } from "./config.js";
 import { DEEPSEEK_MODEL, FREE_MODELS, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
 export function mKEY(m: FreeModel): string { return m.id.slice(m.id.lastIndexOf("/") + 1); }
 
-export type ProviderId = "openai" | "luminal" | "openrelay" | "deepinfra" | "fireworks" | "autoloops";
-export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "openrelay", "deepinfra", "fireworks", "autoloops"];
+export type ProviderId = "openai" | "luminal" | "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "autoloops" | "openrouter";
+export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "openrelay", "deepinfra", "relace", "inferact", "fireworks", "autoloops", "openrouter"];
 
 /** How the service talks to it: OpenAI's Responses API, or chat completions. */
 export type ApiStyle = "openai-chat" | "openai-responses";
@@ -104,6 +104,29 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     capsEveryone: true,
   },
   {
+    id: "relace",
+    name: "Relace",
+    website: "https://relace.ai/",
+    // OpenAI-compatible chat completions (https://models.relace.ai/v1).
+    baseUrl: "https://models.relace.ai/v1",
+    apiStyle: "openai-chat",
+    keyEnv: "RELACE_API_KEY",
+    kind: "registry",
+    capsEveryone: true,
+  },
+  {
+    id: "inferact",
+    name: "Inferact",
+    website: "https://inferact.ai/",
+    // OpenAI-compatible chat completions (https://us.api.inferact.ai/v1).
+    baseUrl: "https://us.api.inferact.ai/v1",
+    apiStyle: "openai-chat",
+    keyEnv: "INFERACT_API_KEY",
+    kind: "registry",
+    capsEveryone: true,
+    hidden: true,
+  },
+  {
     id: "fireworks",
     name: "Fireworks",
     website: "https://fireworks.ai/",
@@ -130,10 +153,11 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     kind: "registry",
     capsEveryone: true,
   },
+  { id: "openrouter", name: "OpenRouter", website: "https://openrouter.ai/", baseUrl: "https://openrouter.ai/api/v1", apiStyle: "openai-chat", keyEnv: "OPENROUTER_API_KEY", kind: "registry" },
 ];
 
 /** The registry-style providers: the ones with `provider<Setting>.<id>` settings. */
-export type RegistryProviderId = "openrelay" | "deepinfra" | "fireworks" | "autoloops";
+export type RegistryProviderId = "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "autoloops" | "openrouter";
 
 export function providerSpec(id: ProviderId): ProviderSpec {
   return PROVIDERS.find((provider) => provider.id === id)!;
@@ -184,6 +208,13 @@ export interface ProviderSettings {
 
 /** The settings registry providers keep in the config, by their setting names. */
 export type RegistrySettingsConfig = {
+  "providerStatus.openrouter": ProviderStatus;
+  "providerCredit.openrouter": number;
+  "providerWeeklyCredit.openrouter": number | undefined;
+  "providerPersonWeeklyUsd.openrouter": number | undefined;
+  "providerOptIn.openrouter": boolean;
+  "providerPlans.openrouter": ProviderPlans;
+  "providerModels.openrouter": readonly string[];
   /**
    * ENG-781: when true, Standard DeepSeek's first choice is the best measured ready first-choice
    * upstream (reliability then speed, with hysteresis) for every caller, instead of the
@@ -229,6 +260,36 @@ export type RegistrySettingsConfig = {
   /** The share of people, 0 to 100, served each model by DeepInfra before its own provider (after Open Relay). */
   "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214": number;
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": number;
+  "providerStatus.relace": ProviderStatus;
+  "providerCredit.relace": number;
+  "providerWeeklyCredit.relace": number | undefined;
+  "providerPersonWeeklyUsd.relace": number | undefined;
+  "providerOptIn.relace": boolean;
+  "providerPlans.relace": ProviderPlans;
+  "providerModels.relace": readonly string[];
+  /** The most of Relace's weekly budget one model may use (everyone but admins), USD; undefined: no share of its own. */
+  "modelWeeklyCredit.relace.deepseek-v4.1-flash-1214": number | undefined;
+  /**
+   * The share of people, 0 to 100, served DeepSeek by Relace first (after Open Relay and DeepInfra,
+   * before Luminal). Relace is the third first-choice upstream of DeepSeek.
+   */
+  "firstChoicePercent.relace.deepseek-v4.1-flash-1214": number;
+  "percent.force.relace.deepseek-v4.1-flash-1214": boolean | null;
+  "providerStatus.inferact": ProviderStatus;
+  "providerCredit.inferact": number;
+  "providerWeeklyCredit.inferact": number | undefined;
+  "providerPersonWeeklyUsd.inferact": number | undefined;
+  "providerOptIn.inferact": boolean;
+  "providerPlans.inferact": ProviderPlans;
+  "providerModels.inferact": readonly string[];
+  /** The most of Inferact's weekly budget one model may use (everyone but admins), USD; undefined: no share of its own. */
+  "modelWeeklyCredit.inferact.deepseek-v4.1-flash-1214": number | undefined;
+  /**
+   * The share of people, 0 to 100, served DeepSeek by Inferact first (after Open Relay, DeepInfra and Relace,
+   * before Luminal). Inferact is the fourth first-choice upstream of DeepSeek.
+   */
+  "firstChoicePercent.inferact.deepseek-v4.1-flash-1214": number;
+  "percent.force.inferact.deepseek-v4.1-flash-1214": boolean | null;
   "providerStatus.fireworks": ProviderStatus;
   "providerCredit.fireworks": number;
   "providerWeeklyCredit.fireworks": number | undefined;
@@ -290,8 +351,19 @@ export type RegistrySettingsConfig = {
  * not opt-in, capped a person a week like Open Relay. The second first-choice upstream for
  * DeepSeek, after Open Relay; nobody is sent to it first until a share is set, and its models
  * are on by default (unlike Open Relay's, which are off until listed).
+ * Relace: paused until the owner turns it on, $0 of credit, $0 a week, every plan, not opt-in,
+ * capped a person a week like Open Relay. The third first-choice upstream for DeepSeek, after
+ * Open Relay and DeepInfra and before Luminal; nobody is sent to it first until a share is set,
+ * and its only model is a firstChoice upstream, so `providerModels.relace` is [] by default.
  */
 export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
+  "providerStatus.openrouter": "paused",
+  "providerCredit.openrouter": 0,
+  "providerWeeklyCredit.openrouter": 0,
+  "providerPersonWeeklyUsd.openrouter": undefined,
+  "providerOptIn.openrouter": false,
+  "providerPlans.openrouter": "all",
+  "providerModels.openrouter": [DEEPSEEK_MODEL],
   // ENG-781: performance routing off: today's firstChoicePercent routing applies.
   performanceRouting: false,
   "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
@@ -326,6 +398,38 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   // Nobody is sent to DeepInfra first until a share is set.
   "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214": 0,
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": 0,
+  // Relace: registered but off; enabling is a live-config decision. The third first-choice
+  // upstream of DeepSeek (after Open Relay and DeepInfra, before Luminal).
+  "providerStatus.relace": "paused",
+  "providerCredit.relace": 0,
+  "providerWeeklyCredit.relace": 0,
+  "providerPersonWeeklyUsd.relace": 0.5,
+  "providerOptIn.relace": false,
+  "providerPlans.relace": "all",
+  // Its only model is a firstChoice upstream of DeepSeek, so this is [] by default.
+  "providerModels.relace": providerModels("relace")
+    .filter((model) => model.enabledByDefault !== false && !isFirstChoice(model, "relace"))
+    .map((model) => model.id),
+  "modelWeeklyCredit.relace.deepseek-v4.1-flash-1214": undefined,
+  // Nobody is sent to Relace first until a share is set.
+  "firstChoicePercent.relace.deepseek-v4.1-flash-1214": 0,
+  "percent.force.relace.deepseek-v4.1-flash-1214": null,
+  // Inferact: registered but off; enabling is a live-config decision. The fourth first-choice
+  // upstream of DeepSeek (after Open Relay, DeepInfra and Relace, before Luminal).
+  "providerStatus.inferact": "paused",
+  "providerCredit.inferact": 0,
+  "providerWeeklyCredit.inferact": 0,
+  "providerPersonWeeklyUsd.inferact": 0.5,
+  "providerOptIn.inferact": false,
+  "providerPlans.inferact": "all",
+  // Its only model is a firstChoice upstream of DeepSeek, so this is [] by default.
+  "providerModels.inferact": providerModels("inferact")
+    .filter((model) => model.enabledByDefault !== false && !isFirstChoice(model, "inferact"))
+    .map((model) => model.id),
+  "modelWeeklyCredit.inferact.deepseek-v4.1-flash-1214": undefined,
+  // Nobody is sent to Inferact first until a share is set.
+  "firstChoicePercent.inferact.deepseek-v4.1-flash-1214": 0,
+  "percent.force.inferact.deepseek-v4.1-flash-1214": null,
   // Fireworks Ultra-fast (ENG-266): a per-person pilot. On by default, but an empty allowlist
   // serves nobody, so a deploy changes nothing until the owner names the people. No weekly budget
   // and no per-person cap: the provider credit is the only stop (billed monthly at cost).
@@ -390,15 +494,21 @@ export function providerKey(config: ProviderKeys, id: ProviderId): string | unde
       return config.openrelayApiKey;
     case "deepinfra":
       return config.deepinfraApiKey;
+    case "relace":
+      return config.relaceApiKey;
+    case "inferact":
+      return config.inferactApiKey;
     case "fireworks":
       return config.fireworksApiKey;
     case "autoloops":
       return config.autoloopsApiKey;
+    case "openrouter":
+      return config.openRouterApiKey;
   }
 }
 
 /** The config fields that hold the providers' keys. */
-export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "fireworksApiKey" | "autoloopsApiKey">;
+export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "relaceApiKey" | "inferactApiKey" | "fireworksApiKey" | "autoloopsApiKey" | "openRouterApiKey">;
 
 /** Credit numbers for every provider: used since the start (everyone, probes included), and this week by everyone but admins. */
 export interface ProviderSpend {
@@ -1007,7 +1117,22 @@ export function contextTooLong(text: string): boolean {
   }
 }
 
-/** What a provider reported it charged for a request: Open Relay's cost. */
+/** OpenRouter reports actual USD, including valid zero-cost requests. */
+export function openRouterCharge(parsed: unknown): number | undefined {
+  const cost = (parsed as { usage?: { cost?: unknown } } | null)?.usage?.cost;
+  return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+}
+
+/** Registry OpenRouter requests never permit another host or client routing/identity fields. */
+export function openRouterPayload(body: Record<string, unknown>, input: { model: FreeModel; maxTokens: number; stream: boolean }): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  for (const field of OPENRELAY_FIELDS) if (body[field] !== undefined) payload[field] = body[field];
+  return { ...payload, model: input.model.upstreamModel, max_tokens: input.maxTokens, stream: input.stream,
+    usage: { include: true }, ...(input.stream ? { stream_options: { include_usage: true } } : {}),
+    provider: { order: ["DeepInfra"], only: ["DeepInfra"], allow_fallbacks: false, data_collection: "deny", zdr: true } };
+}
+
+/** Actual provider cash cost, never the person's token-price allowance. */
 export function reportedCharge(parsed: unknown, header?: string | null): number | undefined {
-  return openRelayCharge(parsed, header);
+  return openRouterCharge(parsed) ?? openRelayCharge(parsed, header);
 }

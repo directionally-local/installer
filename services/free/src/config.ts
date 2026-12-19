@@ -316,6 +316,20 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   /** Seconds to wait for DeepInfra's response headers before a transient 503 (DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS). */
   deepinfraFirstByteTimeoutSeconds: number;
   /**
+   * Relace's API key (RELACE_API_KEY, a secret). Never logged. Its other settings are the
+   * registry ones (`providerCredit.relace` and the like, providers.ts).
+   */
+  relaceApiKey: string | undefined;
+  /** Seconds to wait for Relace's response headers before a transient 503 (RELACE_FIRST_BYTE_TIMEOUT_SECONDS). */
+  relaceFirstByteTimeoutSeconds: number;
+  /**
+   * Inferact's API key (INFERACT_API_KEY, a secret). Never logged. Its other settings are the
+   * registry ones (`providerCredit.inferact` and the like, providers.ts).
+   */
+  inferactApiKey: string | undefined;
+  /** Seconds to wait for Inferact response headers before trying the next upstream (INFERACT_FIRST_BYTE_TIMEOUT_SECONDS). */
+  inferactFirstByteTimeoutSeconds: number;
+  /**
    * Fireworks' API key (FIREWORKS_API_KEY, a secret), for the per-person Ultra-fast pilot (ENG-266).
    * Never logged. Its other settings are the registry ones (`providerAllowlist.fireworks` and the like).
    */
@@ -906,6 +920,10 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     openrelayFirstByteTimeoutSeconds: timeoutSeconds(env.OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS, 30, "OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS"),
     deepinfraApiKey: text(env.DEEPINFRA_API_KEY),
     deepinfraFirstByteTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS, 30, "DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS"),
+    relaceApiKey: text(env.RELACE_API_KEY),
+    relaceFirstByteTimeoutSeconds: timeoutSeconds(env.RELACE_FIRST_BYTE_TIMEOUT_SECONDS, 30, "RELACE_FIRST_BYTE_TIMEOUT_SECONDS"),
+    inferactApiKey: text(env.INFERACT_API_KEY),
+    inferactFirstByteTimeoutSeconds: timeoutSeconds(env.INFERACT_FIRST_BYTE_TIMEOUT_SECONDS, 30, "INFERACT_FIRST_BYTE_TIMEOUT_SECONDS"),
     fireworksApiKey: text(env.FIREWORKS_API_KEY),
     fireworksFirstByteTimeoutSeconds: timeoutSeconds(env.FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS"),
     autoloopsApiKey: text(env.AUTOLOOPS_API_KEY),
@@ -1083,6 +1101,13 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     return ids;
   };
   return {
+    "providerStatus.openrouter": status("OPENROUTER_STATUS", d["providerStatus.openrouter"]),
+    "providerCredit.openrouter": amount(env.OPENROUTER_CREDIT_USD, d["providerCredit.openrouter"], "OPENROUTER_CREDIT_USD"),
+    "providerWeeklyCredit.openrouter": usd(env.OPENROUTER_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.openrouter"]!, "OPENROUTER_WEEKLY_CREDIT_USD"),
+    "providerPersonWeeklyUsd.openrouter": usd(env.OPENROUTER_PERSON_WEEKLY_USD, d["providerPersonWeeklyUsd.openrouter"]!, "OPENROUTER_PERSON_WEEKLY_USD"),
+    "providerOptIn.openrouter": flag(env.OPENROUTER_OPT_IN, d["providerOptIn.openrouter"], "OPENROUTER_OPT_IN"),
+    "providerPlans.openrouter": plans("OPENROUTER_PLANS", d["providerPlans.openrouter"]),
+    "providerModels.openrouter": list("OPENROUTER_MODELS", d["providerModels.openrouter"], isRegistryModelList, "a comma-separated list of OpenRouter model ids"),
     performanceRouting: flag(env.PERFORMANCE_ROUTING, d.performanceRouting, "PERFORMANCE_ROUTING"),
     "modelPersonWeeklyUsd.glm-5.3-flash": usd(env.GLM_5_3_FLASH_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.glm-5.3-flash"]!, "GLM_5_3_FLASH_PERSON_WEEKLY_USD"),
     "modelPersonWeeklyUsd.kimi-k3.1-pro": usd(env.KIMI_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.kimi-k3.1-pro"]!, "KIMI_PERSON_WEEKLY_USD"),
@@ -1112,6 +1137,26 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "percent.force.deepinfra.deepseek-v4.1-flash-1214": d["percent.force.deepinfra.deepseek-v4.1-flash-1214"],
     "firstChoicePercent.deepinfra.kimi-k3.1-pro": share("DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO", d["firstChoicePercent.deepinfra.kimi-k3.1-pro"]),
     "percent.force.deepinfra.kimi-k3.1-pro": d["percent.force.deepinfra.kimi-k3.1-pro"],
+    "providerStatus.relace": status("RELACE_STATUS", d["providerStatus.relace"]),
+    "providerCredit.relace": amount(env.RELACE_CREDIT_USD, d["providerCredit.relace"], "RELACE_CREDIT_USD"),
+    "providerWeeklyCredit.relace": usd(env.RELACE_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.relace"]!, "RELACE_WEEKLY_CREDIT_USD"),
+    "providerPersonWeeklyUsd.relace": usd(env.RELACE_PERSON_WEEKLY_USD, d["providerPersonWeeklyUsd.relace"]!, "RELACE_PERSON_WEEKLY_USD"),
+    "providerOptIn.relace": flag(env.RELACE_OPT_IN, d["providerOptIn.relace"], "RELACE_OPT_IN"),
+    "providerPlans.relace": plans("RELACE_PLANS", d["providerPlans.relace"]),
+    "providerModels.relace": list("RELACE_MODELS", d["providerModels.relace"], isRegistryModelList, "a comma-separated list of Relace model ids"),
+    "modelWeeklyCredit.relace.deepseek-v4.1-flash-1214": usd(env.RELACE_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.relace.deepseek-v4.1-flash-1214"]!, "RELACE_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
+    "firstChoicePercent.relace.deepseek-v4.1-flash-1214": share("RELACE_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.relace.deepseek-v4.1-flash-1214"]),
+    "percent.force.relace.deepseek-v4.1-flash-1214": d["percent.force.relace.deepseek-v4.1-flash-1214"],
+    "providerStatus.inferact": status("INFERACT_STATUS", d["providerStatus.inferact"]),
+    "providerCredit.inferact": amount(env.INFERACT_CREDIT_USD, d["providerCredit.inferact"], "INFERACT_CREDIT_USD"),
+    "providerWeeklyCredit.inferact": usd(env.INFERACT_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.inferact"]!, "INFERACT_WEEKLY_CREDIT_USD"),
+    "providerPersonWeeklyUsd.inferact": usd(env.INFERACT_PERSON_WEEKLY_USD, d["providerPersonWeeklyUsd.inferact"]!, "INFERACT_PERSON_WEEKLY_USD"),
+    "providerOptIn.inferact": flag(env.INFERACT_OPT_IN, d["providerOptIn.inferact"], "INFERACT_OPT_IN"),
+    "providerPlans.inferact": plans("INFERACT_PLANS", d["providerPlans.inferact"]),
+    "providerModels.inferact": list("INFERACT_MODELS", d["providerModels.inferact"], isRegistryModelList, "a comma-separated list of Inferact model ids"),
+    "modelWeeklyCredit.inferact.deepseek-v4.1-flash-1214": usd(env.INFERACT_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.inferact.deepseek-v4.1-flash-1214"]!, "INFERACT_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
+    "firstChoicePercent.inferact.deepseek-v4.1-flash-1214": share("INFERACT_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.inferact.deepseek-v4.1-flash-1214"]),
+    "percent.force.inferact.deepseek-v4.1-flash-1214": d["percent.force.inferact.deepseek-v4.1-flash-1214"],
     "providerStatus.fireworks": status("FIREWORKS_STATUS", d["providerStatus.fireworks"]),
     "providerCredit.fireworks": amount(env.FIREWORKS_CREDIT_USD, d["providerCredit.fireworks"], "FIREWORKS_CREDIT_USD"),
     "providerWeeklyCredit.fireworks": usd(env.FIREWORKS_WEEKLY_CREDIT_USD, d["providerWeeklyCredit.fireworks"]!, "FIREWORKS_WEEKLY_CREDIT_USD"),

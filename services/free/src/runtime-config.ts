@@ -240,6 +240,54 @@ export const RUNTIME_SETTINGS = {
   "firstChoicePercent.deepinfra.kimi-k3.1-pro": { kind: "firstChoicePercent", env: "DEEPINFRA_FIRST_CHOICE_PERCENT_KIMI_K3_1_PRO" },
   /** ENG-385: force DeepInfra's Kimi share above the 10% canary cap (true), or clear the force (null). */
   "percent.force.deepinfra.kimi-k3.1-pro": { kind: "percentForce" },
+  /** Relace "on" or "paused" (the default: registered but off, so it receives no traffic). */
+  "providerStatus.relace": { kind: "providerStatus", env: "RELACE_STATUS" },
+  /** Prepaid Relace credit, USD (set in live config). At 80% one alert; at 100% the model's next upstream serves. */
+  "providerCredit.relace": { kind: "amount", env: "RELACE_CREDIT_USD" },
+  /** The most Relace credit everyone but admins may use a week, USD; past it the next upstream serves until Monday. "none" for no weekly budget. */
+  "providerWeeklyCredit.relace": { kind: "usd", env: "RELACE_WEEKLY_CREDIT_USD" },
+  /** One person's weekly Relace spend at most, USD, on every plan. "none" for no cap. */
+  "providerPersonWeeklyUsd.relace": { kind: "usd", env: "RELACE_PERSON_WEEKLY_USD" },
+  /** Relace opt-in (default false: it is a first-choice upstream, not a pick of its own). */
+  "providerOptIn.relace": { kind: "flag", env: "RELACE_OPT_IN" },
+  /** Who gets Relace: "all" (the default) or "pro". */
+  "providerPlans.relace": { kind: "providerPlans", env: "RELACE_PLANS" },
+  /** The Relace models that are on, by id; [] (the default) for none. Its only model is a first-choice upstream of DeepSeek. */
+  "providerModels.relace": { kind: "models", env: "RELACE_MODELS" },
+  /** ENG-819: 1214. The most of Relace's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
+  "modelWeeklyCredit.relace.deepseek-v4.1-flash-1214": { kind: "usd", env: "RELACE_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
+  /**
+   * ENG-819: 1214. The share of people, a whole percent 0 to 100, served DeepSeek by Relace first (after Open
+   * Relay and DeepInfra, before Luminal). Sticky like the others. 0 (the default): nobody goes to
+   * Relace first.
+   */
+  "firstChoicePercent.relace.deepseek-v4.1-flash-1214": { kind: "firstChoicePercent", env: "RELACE_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-819: 1214. Force Relace's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.relace.deepseek-v4.1-flash-1214": { kind: "percentForce" },
+  /** Inferact "on" or "paused" (the default: registered but off, so it receives no traffic). */
+  "providerStatus.inferact": { kind: "providerStatus", env: "INFERACT_STATUS" },
+  /** Prepaid Inferact credit, USD (set in live config). At 80% one alert; at 100% the model's next upstream serves. */
+  "providerCredit.inferact": { kind: "amount", env: "INFERACT_CREDIT_USD" },
+  /** The most Inferact credit everyone but admins may use a week, USD; past it the next upstream serves until Monday. "none" for no weekly budget. */
+  "providerWeeklyCredit.inferact": { kind: "usd", env: "INFERACT_WEEKLY_CREDIT_USD" },
+  /** One person's weekly Inferact spend at most, USD, on every plan. "none" for no cap. */
+  "providerPersonWeeklyUsd.inferact": { kind: "usd", env: "INFERACT_PERSON_WEEKLY_USD" },
+  /** Inferact opt-in (default false: it is a first-choice upstream, not a pick of its own). */
+  "providerOptIn.inferact": { kind: "flag", env: "INFERACT_OPT_IN" },
+  /** Who gets Inferact: "all" (the default) or "pro". */
+  "providerPlans.inferact": { kind: "providerPlans", env: "INFERACT_PLANS" },
+  /** The Inferact models that are on, by id; [] (the default) for none. Its only model is a first-choice upstream of DeepSeek. */
+  "providerModels.inferact": { kind: "models", env: "INFERACT_MODELS" },
+  /** ENG-824: 1214. The most of Inferact's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
+  "modelWeeklyCredit.inferact.deepseek-v4.1-flash-1214": { kind: "usd", env: "INFERACT_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
+  /**
+   * ENG-824: 1214. The share of people, a whole percent 0 to 100, served DeepSeek by Inferact first (after Open
+   * Relay, DeepInfra and Relace, before Luminal). Sticky like the others. 0 (the default): nobody goes to
+   * Inferact first.
+   */
+  "firstChoicePercent.inferact.deepseek-v4.1-flash-1214": { kind: "firstChoicePercent", env: "INFERACT_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-824: 1214. Force Inferact's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.inferact.deepseek-v4.1-flash-1214": { kind: "percentForce" },
   /** Fireworks "on" or "paused" (ENG-266): a per-person Ultra-fast pilot. On, but it serves only `providerAllowlist.fireworks`. */
   "providerStatus.fireworks": { kind: "providerStatus", env: "FIREWORKS_STATUS" },
   /** Prepaid Fireworks credit, USD (default $100,000: the pilot is billed monthly at cost, so the credit is only a stop). */
@@ -258,6 +306,14 @@ export const RUNTIME_SETTINGS = {
   "providerLowBalance.fireworks": { kind: "amount", env: "FIREWORKS_LOW_BALANCE_USD" },
   /** The account numbers (personId) the Fireworks Ultra-fast pilot serves, and only they; [] (the default) serves nobody. */
   "providerAllowlist.fireworks": { kind: "githubIds", env: "FIREWORKS_ALLOWLIST" },
+  /** OpenRouter registry "on" or "paused" (the default); independent of the explicit legacy route. */
+  "providerStatus.openrouter": { kind: "providerStatus", env: "OPENROUTER_STATUS" },
+  "providerCredit.openrouter": { kind: "amount", env: "OPENROUTER_CREDIT_USD" },
+  "providerWeeklyCredit.openrouter": { kind: "usd", env: "OPENROUTER_WEEKLY_CREDIT_USD" },
+  "providerPersonWeeklyUsd.openrouter": { kind: "usd", env: "OPENROUTER_PERSON_WEEKLY_USD" },
+  "providerOptIn.openrouter": { kind: "flag", env: "OPENROUTER_OPT_IN" },
+  "providerPlans.openrouter": { kind: "providerPlans", env: "OPENROUTER_PLANS" },
+  "providerModels.openrouter": { kind: "models", env: "OPENROUTER_MODELS" },
   /** Autoloops "on" or "paused" (the default: registered but off, so it receives no traffic). */
   "providerStatus.autoloops": { kind: "providerStatus", env: "AUTOLOOPS_STATUS" },
   /** Prepaid Autoloops credit, USD (set in live config). At 80% one alert; at 100% the model's next upstream serves. */

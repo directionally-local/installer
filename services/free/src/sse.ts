@@ -31,7 +31,7 @@ export interface StreamOutcome {
    * for its output. 0 when no content passed.
    */
   outputTokens: number;
-  /** What the provider reported it charged: Open Relay's `openrelay.cost_nano_usd` (providers.ts reportedCharge); undefined elsewhere. */
+  /** Actual cash charge: Open Relay's `openrelay.cost_nano_usd` or OpenRouter's `usage.cost`; undefined when absent. */
   chargeUsd?: number;
   /** When the stream ended, by `now`. */
   endedAt?: number;
@@ -98,7 +98,7 @@ export function outputText(parsed: unknown): string {
 
 const MAX_LINE_BUFFER = 4 * 1024 * 1024;
 
-export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: StreamOutcome) => Promise<void>, now: () => number = () => Date.now()): ReadableStream<Uint8Array> {
+export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: StreamOutcome) => Promise<void>, now: () => number = () => Date.now(), usageParser: typeof parseUsage = parseUsage): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -125,7 +125,7 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
       if (!data || data === "[DONE]") continue;
       try {
         const parsed = JSON.parse(data) as { usage?: unknown; error?: unknown };
-        const found = parseUsage(parsed.usage);
+        const found = usageParser(parsed.usage);
         if (found) usage = found;
         host ??= hostOf(parsed);
         chargeUsd = reportedCharge(parsed) ?? chargeUsd;

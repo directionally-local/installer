@@ -78,10 +78,10 @@ describe("Autoloops: settings", () => {
     assert.deepEqual(providerModels("autoloops"), []);
   });
 
-  it("is not an upstream of DeepSeek: fireworks, openrelay, deepinfra, luminal", () => {
+  it("is not an upstream of DeepSeek: fireworks, openrelay, deepinfra, relace, inferact, luminal, openrouter", () => {
     assert.deepEqual(
       upstreamsOf(modelById(MODEL)!).map((upstream) => upstream.provider),
-      ["fireworks", "openrelay", "deepinfra", "luminal"],
+      ["fireworks", "openrelay", "deepinfra", "relace", "inferact", "luminal", "openrouter"],
     );
   });
 });

@@ -23,6 +23,18 @@ describe("spend milestone emails", () => {
     assert.ok(milestone.text.includes("This week: $45."));
     assert.ok(milestone.text.includes("Top this week: 7 $40"));
   });
+  it("counts OpenRouter registry cash once in all-time and weekly reporting", async () => {
+    const service = await createService();
+    const dir = service.directory();
+    await dir.recordRequest({ ...record(7, "openrouter", 20), model: MODEL });
+    const alerts = await dir.recordRequest({ ...record(7, "openrelay", 35), model: MODEL });
+    const milestone = alerts.find((a: { subject: string }) => a.subject.includes("spent so far"));
+    assert.ok(milestone);
+    assert.ok(milestone.text.includes("$55 spent in total (Open Relay $35, OpenRouter cash $20)"));
+    assert.ok(milestone.text.includes("This week: $55."));
+    assert.ok(milestone.text.includes("Top this week: 7 $55"));
+  });
+
   it("picks the highest new milestone and marks every one passed", () => {
     assert.equal(milestoneCrossed(49.99, new Set()), undefined);
     assert.deepEqual(milestoneCrossed(120, new Set()), { milestone: 100, mark: [50, 100] });
