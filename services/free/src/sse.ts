@@ -98,7 +98,7 @@ export function outputText(parsed: unknown): string {
 
 const MAX_LINE_BUFFER = 4 * 1024 * 1024;
 
-export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: StreamOutcome) => Promise<void>, now: () => number = () => Date.now()): ReadableStream<Uint8Array> {
+export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: StreamOutcome) => Promise<void>, now: () => number = () => Date.now(), usageParser: typeof parseUsage = parseUsage): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -125,7 +125,7 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
       if (!data || data === "[DONE]") continue;
       try {
         const parsed = JSON.parse(data) as { usage?: unknown; error?: unknown };
-        const found = parseUsage(parsed.usage);
+        const found = usageParser(parsed.usage);
         if (found) usage = found;
         host ??= hostOf(parsed);
         chargeUsd = reportedCharge(parsed) ?? chargeUsd;

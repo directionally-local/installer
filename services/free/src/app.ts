@@ -119,6 +119,7 @@ import { HOSTS_OBJECT, hostOf, isNoHostError, providerPreferences } from "./rout
 import { applyOverrides, parseSettingsUpdate, settingsView, type RuntimeKey } from "./runtime-config.js";
 import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClients, type ModelClient } from "./gpt6-clients.js";
 import { meterStream, outputChars, outputText } from "./sse.js";
+import { parseInferactUsage } from "./inferact-usage.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
 import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
@@ -255,6 +256,8 @@ export const OPENRELAY_URL = `${providerSpec("openrelay").baseUrl}/chat/completi
 export const DEEPINFRA_URL = `${providerSpec("deepinfra").baseUrl}/chat/completions`;
 /** Relace's chat completions (providers.ts, ENG-819): OpenAI-compatible, the body goes as it is. */
 export const RELACE_URL = `${providerSpec("relace").baseUrl}/chat/completions`;
+/** Inferact: hidden, disabled backup (ENG-824). */
+export const INFERACT_URL = `${providerSpec("inferact").baseUrl}/chat/completions`;
 /** Fireworks' chat completions (providers.ts): OpenAI-compatible (ENG-266 per-person pilot). */
 export const FIREWORKS_URL = `${providerSpec("fireworks").baseUrl}/chat/completions`;
 /** Autoloops' chat completions (providers.ts): OpenAI-compatible. */
@@ -6026,6 +6029,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
     }
     if (provider === "deepinfra") return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "relace") return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.relaceFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "inferact") return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.inferactFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "autoloops") return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "fireworks") return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.fireworksFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "luminal") return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
@@ -7130,6 +7134,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (provider === "relace") {
       return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.relaceFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
+    if (provider === "inferact") {
+      return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.inferactFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+    }
     if (provider === "autoloops") {
       return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.autoloopsFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
@@ -7490,8 +7497,8 @@ function internalDeepseekProviders(model: FreeModel, config: FreeConfig, gate: P
 
 /**
  * The registry providers an internal DeepSeek call can reach directly, and their chat completions URL.
- * ENG-819: Relace is left out on purpose: internal use-description/moderation traffic stays on
- * providers already listed on /trust until trust/privacy copy adds Relace.
+ * ENG-819/ENG-824: Relace and Inferact are left out on purpose: internal use-description/moderation traffic stays on
+ * providers already listed on /trust until trust/privacy copy adds them.
  */
 const INTERNAL_REGISTRY_URLS: Partial<Record<RegistryProviderId, string>> = { openrelay: OPENRELAY_URL, deepinfra: DEEPINFRA_URL, autoloops: AUTOLOOPS_URL };
 
@@ -7993,6 +8000,29 @@ async function relaceChat(
   return compatibleChat(c, { upstream: "relace", url: RELACE_URL, key: c.config.relaceApiKey, payload }, input);
 }
 
+/** Inferact uses max_tokens; shared metering handles cached usage and retry-before-bytes. */
+async function inferactChat(
+  c: Ctx,
+  input: {
+    model: FreeModel;
+    body: Record<string, unknown>;
+    stream: boolean;
+    maxTokens: number;
+    user: string;
+    started: number;
+    settle: Settle;
+    timeoutSeconds: number;
+    reservedAllowance: Allowance;
+    retry?: () => Promise<Response>;
+  },
+): Promise<Response> {
+  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user };
+  delete payload.max_completion_tokens;
+  if (input.stream) payload.stream_options = { include_usage: true };
+  else delete payload.stream_options;
+  return compatibleChat(c, { upstream: "inferact", url: INFERACT_URL, key: c.config.inferactApiKey, payload, usageParser: parseInferactUsage }, input);
+}
+
 /**
  * One request to Autoloops (providers.ts): OpenAI-compatible chat completions. The client's body
  * goes as it is with the model's wire id and the reserved output cap as `max_tokens` (the
@@ -8092,7 +8122,7 @@ async function registryOpenRouterChat(c: Ctx, input: { model: FreeModel; body: R
 /** A pre-shaped chat completion, retrying transient failures before any output reaches the client. */
 async function compatibleChat(
   c: Ctx,
-  target: { upstream: "luminal" | "openrelay" | "deepinfra" | "relace" | "fireworks" | "autoloops" | "openrouter"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string> },
+  target: { upstream: "luminal" | "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "autoloops" | "openrouter"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string>; usageParser?: typeof parseUsage },
   input: { model: FreeModel; stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;
@@ -8251,6 +8281,7 @@ async function compatibleChat(
         });
       },
       c.now,
+      target.usageParser,
     );
     return new Response(metered, {
       status: 200,
@@ -8293,7 +8324,7 @@ async function compatibleChat(
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
     }
   }
-  const usage = parseUsage(parsed?.usage);
+  const usage = (target.usageParser ?? parseUsage)(parsed.usage);
   const charge = reportedCharge(parsed, response.headers.get("openrelay-cost-nano-usd"));
   const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}), ...(charge !== undefined ? { creditUsd: charge } : {}) });
   return new Response(text, {

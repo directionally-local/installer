@@ -461,7 +461,7 @@ describe("Performance routing: Directory evaluation (integration)", () => {
     const model = view.routing.models.find((entry) => entry.id === MODEL)!;
     assert.equal(model.active, "deepinfra");
     // Score order first (Open Relay 90.91, DeepInfra 83.33), then unmeasured upstreams in configured order.
-    assert.deepEqual(model.order, ["openrelay", "deepinfra", "fireworks", "relace", "luminal"]);
+    assert.deepEqual(model.order, ["openrelay", "deepinfra", "fireworks", "relace", "inferact", "luminal"]);
     const deepinfra = model.upstreams.find((upstream) => upstream.provider === "deepinfra")!;
     assert.deepEqual(
       { tokensPerSecond: deepinfra.tokensPerSecond, ttftMs: deepinfra.ttftMs, successRate24h: deepinfra.successRate24h, sampleCount: deepinfra.sampleCount, source: deepinfra.source, speedScore: deepinfra.speedScore, eligible: deepinfra.eligible, usable: deepinfra.usable },

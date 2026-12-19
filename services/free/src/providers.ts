@@ -33,8 +33,8 @@ import type { FreeConfig, Prices } from "./config.js";
 import { DEEPSEEK_MODEL, FREE_MODELS, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
 export function mKEY(m: FreeModel): string { return m.id.slice(m.id.lastIndexOf("/") + 1); }
 
-export type ProviderId = "openai" | "luminal" | "openrelay" | "deepinfra" | "relace" | "fireworks" | "autoloops" | "openrouter";
-export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "openrelay", "deepinfra", "relace", "fireworks", "autoloops", "openrouter"];
+export type ProviderId = "openai" | "luminal" | "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "autoloops" | "openrouter";
+export const PROVIDER_IDS: readonly ProviderId[] = ["openai", "luminal", "openrelay", "deepinfra", "relace", "inferact", "fireworks", "autoloops", "openrouter"];
 
 /** How the service talks to it: OpenAI's Responses API, or chat completions. */
 export type ApiStyle = "openai-chat" | "openai-responses";
@@ -115,6 +115,18 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     capsEveryone: true,
   },
   {
+    id: "inferact",
+    name: "Inferact",
+    website: "https://inferact.ai/",
+    // OpenAI-compatible chat completions (https://us.api.inferact.ai/v1).
+    baseUrl: "https://us.api.inferact.ai/v1",
+    apiStyle: "openai-chat",
+    keyEnv: "INFERACT_API_KEY",
+    kind: "registry",
+    capsEveryone: true,
+    hidden: true,
+  },
+  {
     id: "fireworks",
     name: "Fireworks",
     website: "https://fireworks.ai/",
@@ -145,7 +157,7 @@ export const PROVIDERS: readonly ProviderSpec[] = [
 ];
 
 /** The registry-style providers: the ones with `provider<Setting>.<id>` settings. */
-export type RegistryProviderId = "openrelay" | "deepinfra" | "relace" | "fireworks" | "autoloops" | "openrouter";
+export type RegistryProviderId = "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "autoloops" | "openrouter";
 
 export function providerSpec(id: ProviderId): ProviderSpec {
   return PROVIDERS.find((provider) => provider.id === id)!;
@@ -263,6 +275,21 @@ export type RegistrySettingsConfig = {
    */
   "firstChoicePercent.relace.deepseek-v4.1-flash-1214": number;
   "percent.force.relace.deepseek-v4.1-flash-1214": boolean | null;
+  "providerStatus.inferact": ProviderStatus;
+  "providerCredit.inferact": number;
+  "providerWeeklyCredit.inferact": number | undefined;
+  "providerPersonWeeklyUsd.inferact": number | undefined;
+  "providerOptIn.inferact": boolean;
+  "providerPlans.inferact": ProviderPlans;
+  "providerModels.inferact": readonly string[];
+  /** The most of Inferact's weekly budget one model may use (everyone but admins), USD; undefined: no share of its own. */
+  "modelWeeklyCredit.inferact.deepseek-v4.1-flash-1214": number | undefined;
+  /**
+   * The share of people, 0 to 100, served DeepSeek by Inferact first (after Open Relay, DeepInfra and Relace,
+   * before Luminal). Inferact is the fourth first-choice upstream of DeepSeek.
+   */
+  "firstChoicePercent.inferact.deepseek-v4.1-flash-1214": number;
+  "percent.force.inferact.deepseek-v4.1-flash-1214": boolean | null;
   "providerStatus.fireworks": ProviderStatus;
   "providerCredit.fireworks": number;
   "providerWeeklyCredit.fireworks": number | undefined;
@@ -387,6 +414,22 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   // Nobody is sent to Relace first until a share is set.
   "firstChoicePercent.relace.deepseek-v4.1-flash-1214": 0,
   "percent.force.relace.deepseek-v4.1-flash-1214": null,
+  // Inferact: registered but off; enabling is a live-config decision. The fourth first-choice
+  // upstream of DeepSeek (after Open Relay, DeepInfra and Relace, before Luminal).
+  "providerStatus.inferact": "paused",
+  "providerCredit.inferact": 0,
+  "providerWeeklyCredit.inferact": 0,
+  "providerPersonWeeklyUsd.inferact": 0.5,
+  "providerOptIn.inferact": false,
+  "providerPlans.inferact": "all",
+  // Its only model is a firstChoice upstream of DeepSeek, so this is [] by default.
+  "providerModels.inferact": providerModels("inferact")
+    .filter((model) => model.enabledByDefault !== false && !isFirstChoice(model, "inferact"))
+    .map((model) => model.id),
+  "modelWeeklyCredit.inferact.deepseek-v4.1-flash-1214": undefined,
+  // Nobody is sent to Inferact first until a share is set.
+  "firstChoicePercent.inferact.deepseek-v4.1-flash-1214": 0,
+  "percent.force.inferact.deepseek-v4.1-flash-1214": null,
   // Fireworks Ultra-fast (ENG-266): a per-person pilot. On by default, but an empty allowlist
   // serves nobody, so a deploy changes nothing until the owner names the people. No weekly budget
   // and no per-person cap: the provider credit is the only stop (billed monthly at cost).
@@ -453,6 +496,8 @@ export function providerKey(config: ProviderKeys, id: ProviderId): string | unde
       return config.deepinfraApiKey;
     case "relace":
       return config.relaceApiKey;
+    case "inferact":
+      return config.inferactApiKey;
     case "fireworks":
       return config.fireworksApiKey;
     case "autoloops":
@@ -463,7 +508,7 @@ export function providerKey(config: ProviderKeys, id: ProviderId): string | unde
 }
 
 /** The config fields that hold the providers' keys. */
-export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "relaceApiKey" | "fireworksApiKey" | "autoloopsApiKey" | "openRouterApiKey">;
+export type ProviderKeys = Pick<FreeConfig, "openaiApiKey" | "luminalApiKey" | "openrelayApiKey" | "deepinfraApiKey" | "relaceApiKey" | "inferactApiKey" | "fireworksApiKey" | "autoloopsApiKey" | "openRouterApiKey">;
 
 /** Credit numbers for every provider: used since the start (everyone, probes included), and this week by everyone but admins. */
 export interface ProviderSpend {
