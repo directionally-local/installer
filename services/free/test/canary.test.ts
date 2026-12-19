@@ -302,7 +302,7 @@ describe("parsing helpers", () => {
     assert.equal(staging.staging, true);
     assert.equal(staging.apiBase, "https://api-staging.dl.new");
     assert.equal(staging.siteUrl, "https://staging.dl.new");
-    assert.equal(staging.healthBase, "https://api-staging.dl.new", "no /health route yet: falls back to the API base");
+    assert.equal(staging.healthBase, "https://api-staging.dl.new", "the staging config routes /health on the API host (ENG-802)");
   });
 
   it("derives the /health base from the routes: the custom domain on prod, a /health route on staging", () => {
