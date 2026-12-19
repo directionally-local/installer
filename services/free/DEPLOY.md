@@ -79,6 +79,17 @@ migration, prove the old code can still read/write migrated data, or have an
 explicitly reviewed recovery plan. Compare meter/grant totals without exposing
 account data in run logs. Never delete or rename a DO class without approval.
 
+**ENG-807: fix-forward only for meter/grant correctness.** The isolated
+upgrade/downgrade proof against the previous production source (`56fc2650`
+plus its deployed timeout settings) shows that old code hides 1214 usage and
+cannot spend 1214-scoped grants; the rows remain physically intact. A rollback
+is reserved for a hard outage (1101s/5xx), not routine recovery from a smaller
+regression. Before re-promoting, verify that the candidate also merges any
+1017 rows written during rollback, even when the v2 marker already exists,
+and that totals and grant spendability recover. Re-run this proof on the
+exact candidate head. This is isolated SQLite evidence, not a completed
+Cloudflare staging downgrade check; that deployed check remains a release gate.
+
 ## Evidence required to close ENG-801 / ENG-827
 
 Link (1) the real deployment run with SHA, selected split/full path, version ids
