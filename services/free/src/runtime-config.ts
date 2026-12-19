@@ -264,6 +264,30 @@ export const RUNTIME_SETTINGS = {
   "firstChoicePercent.relace.deepseek-v4.1-flash-1214": { kind: "firstChoicePercent", env: "RELACE_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
   /** ENG-819: 1214. Force Relace's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
   "percent.force.relace.deepseek-v4.1-flash-1214": { kind: "percentForce" },
+  /** Inferact "on" or "paused" (the default: registered but off, so it receives no traffic). */
+  "providerStatus.inferact": { kind: "providerStatus", env: "INFERACT_STATUS" },
+  /** Prepaid Inferact credit, USD (set in live config). At 80% one alert; at 100% the model's next upstream serves. */
+  "providerCredit.inferact": { kind: "amount", env: "INFERACT_CREDIT_USD" },
+  /** The most Inferact credit everyone but admins may use a week, USD; past it the next upstream serves until Monday. "none" for no weekly budget. */
+  "providerWeeklyCredit.inferact": { kind: "usd", env: "INFERACT_WEEKLY_CREDIT_USD" },
+  /** One person's weekly Inferact spend at most, USD, on every plan. "none" for no cap. */
+  "providerPersonWeeklyUsd.inferact": { kind: "usd", env: "INFERACT_PERSON_WEEKLY_USD" },
+  /** Inferact opt-in (default false: it is a first-choice upstream, not a pick of its own). */
+  "providerOptIn.inferact": { kind: "flag", env: "INFERACT_OPT_IN" },
+  /** Who gets Inferact: "all" (the default) or "pro". */
+  "providerPlans.inferact": { kind: "providerPlans", env: "INFERACT_PLANS" },
+  /** The Inferact models that are on, by id; [] (the default) for none. Its only model is a first-choice upstream of DeepSeek. */
+  "providerModels.inferact": { kind: "models", env: "INFERACT_MODELS" },
+  /** ENG-824: 1214. The most of Inferact's weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
+  "modelWeeklyCredit.inferact.deepseek-v4.1-flash-1214": { kind: "usd", env: "INFERACT_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
+  /**
+   * ENG-824: 1214. The share of people, a whole percent 0 to 100, served DeepSeek by Inferact first (after Open
+   * Relay, DeepInfra and Relace, before Luminal). Sticky like the others. 0 (the default): nobody goes to
+   * Inferact first.
+   */
+  "firstChoicePercent.inferact.deepseek-v4.1-flash-1214": { kind: "firstChoicePercent", env: "INFERACT_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
+  /** ENG-824: 1214. Force Inferact's DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.inferact.deepseek-v4.1-flash-1214": { kind: "percentForce" },
   /** Fireworks "on" or "paused" (ENG-266): a per-person Ultra-fast pilot. On, but it serves only `providerAllowlist.fireworks`. */
   "providerStatus.fireworks": { kind: "providerStatus", env: "FIREWORKS_STATUS" },
   /** Prepaid Fireworks credit, USD (default $100,000: the pilot is billed monthly at cost, so the credit is only a stop). */

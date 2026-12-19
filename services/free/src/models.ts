@@ -22,7 +22,7 @@
 import type { Prices } from "./config.js";
 
 /** Who serves a model (see providers.ts). */
-export type Provider = "openai" | "luminal" | "openrelay" | "deepinfra" | "relace" | "fireworks" | "openrouter" | "autoloops";
+export type Provider = "openai" | "luminal" | "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "openrouter" | "autoloops";
 
 /**
  * A model's line, as /v1/providers shows it: what the model is, whoever serves it. Not a
@@ -216,6 +216,8 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // ENG-819: Relace after Open Relay and DeepInfra, before Luminal; OpenAI-compatible; prices
       // verified 19 Dec from provider /v1/models.
       { provider: "relace", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.075, cached: 0.0015, output: 0.30 } },
+      // ENG-824: disabled backup after Relace; USD/M from https://inferact.ai/pricing.
+      { provider: "inferact", upstreamModel: "deepseek-v4.1-flash-1214", creditPrices: { input: 0.09, cached: 0.003, output: 0.36 } },
       // ENG-785: Autoloops no longer serves DeepSeek (its firstChoice entry was removed).
     ],
     // ENG-816: cash-backed last resort, never a performance-ranked first choice.

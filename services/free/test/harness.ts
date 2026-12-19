@@ -182,6 +182,8 @@ export interface Service {
     deepinfra: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
     /** Calls to Relace's chat completions (a fake: nothing leaves the process). */
     relace: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
+    /** Calls to Inferact's chat completions (a fake: nothing leaves the process). */
+    inferact: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
     /** Calls to Fireworks' chat completions (a fake: nothing leaves the process). */
     fireworks: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
     /** Calls to Autoloops' chat completions (a fake: nothing leaves the process). */
@@ -227,6 +229,8 @@ export interface Service {
   setDeepInfra(handler: OpenRouterHandler): void;
   /** Answers calls to Relace (default: a completion with Luminal-shaped usage, no cost). */
   setRelace(handler: OpenRouterHandler): void;
+  /** Answers calls to Inferact (default: a completion with Luminal-shaped usage, no cost). */
+  setInferact(handler: OpenRouterHandler): void;
   /** Answers calls to Fireworks (default: a completion with Luminal-shaped usage, no cost). */
   setFireworks(handler: OpenRouterHandler): void;
   /** Answers calls to Autoloops (default: a completion with Luminal-shaped usage, no cost). */
@@ -435,7 +439,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     ...namespaces,
   };
   const clock = { now: NOW };
-  const calls: Service["calls"] = { openRouter: [], luminal: [], openrelay: [], deepinfra: [], relace: [], fireworks: [], autoloops: [], openai: [], moderations: [], githubTokens: [], githubGraphql: [], githubProfiles: [], webhooks: [], emails: [], stripe: [], resend: [], userEmail: [], statusProbes: [] };
+  const calls: Service["calls"] = { openRouter: [], luminal: [], openrelay: [], deepinfra: [], relace: [], inferact: [], fireworks: [], autoloops: [], openai: [], moderations: [], githubTokens: [], githubGraphql: [], githubProfiles: [], webhooks: [], emails: [], stripe: [], resend: [], userEmail: [], statusProbes: [] };
   let resend = (_body: Record<string, unknown>): Response | Promise<Response> => Response.json({ id: `email-${calls.resend.length}` });
   let stripe = (path: string, _form?: URLSearchParams, _method?: string, _rawBody?: string): Response | Promise<Response> =>
     path === "/v1/checkout/sessions"
@@ -466,6 +470,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
   let openrelay: OpenRouterHandler = (body) => (body.stream ? openRelayStream(openRelayUsage(100, 10)) : openRelayCompletion(openRelayUsage(100, 10)));
   let deepinfra: OpenRouterHandler = () => completion(luminalUsage(100, 10));
   let relace: OpenRouterHandler = () => completion(luminalUsage(100, 10));
+  let inferact: OpenRouterHandler = () => completion(luminalUsage(100, 10));
   let fireworks: OpenRouterHandler = () => completion(luminalUsage(100, 10));
   let autoloops: OpenRouterHandler = () => completion(luminalUsage(100, 10));
   let moderations: OpenRouterHandler = () => Response.json({ id: "modr-1", model: "omni-moderation-latest", results: [{ flagged: false, categories: {}, category_scores: {} }] });
@@ -565,6 +570,11 @@ export async function createService(vars: Record<string, string> = {}, options: 
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       calls.relace.push({ body, headers: Object.fromEntries(new Headers(init.headers).entries()) });
       return relace(body, init);
+    }
+    if (url === "https://us.api.inferact.ai/v1/chat/completions") {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      calls.inferact.push({ body, headers: Object.fromEntries(new Headers(init.headers).entries()) });
+      return inferact(body, init);
     }
     if (url === "https://api.fireworks.ai/inference/v1/chat/completions") {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
@@ -676,6 +686,9 @@ export async function createService(vars: Record<string, string> = {}, options: 
     },
     setRelace: (next) => {
       relace = next;
+    },
+    setInferact: (next) => {
+      inferact = next;
     },
     setFireworks: (next) => {
       fireworks = next;

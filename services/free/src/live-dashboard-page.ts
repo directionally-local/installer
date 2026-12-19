@@ -46,6 +46,7 @@ const PROVIDER_LABELS: Readonly<Record<string, string>> = {
   openrelay: "Open Relay",
   deepinfra: "DeepInfra",
   relace: "Relace",
+  inferact: "Inferact",
   luminal: "Luminal",
   fireworks: "Fireworks",
   openrouter: "OpenRouter",
