@@ -3149,6 +3149,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       githubId: identity.githubId,
       login: identity.login,
       email,
+      referralCode: target.referralCode ?? undefined,
       check: {
         trial: true,
         level: level.level,
