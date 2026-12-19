@@ -132,7 +132,7 @@ describe("dl's own sign-in", () => {
   it("with no dl key, takes one made from an older Autopilot free tier sign-in before any browser sign-in", async () => {
     const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
     const migrated: DlKey = { ...KEY };
-    const got = await dlKeyOrSignIn(capture(), { env: {}, path: join(dir, "none.json"), migrate: async () => migrated, fetch: async () => { throw new Error("no browser sign-in"); } });
+    const got = await dlKeyOrSignIn(capture(), { env: {}, terminal: true, path: join(dir, "none.json"), migrate: async () => migrated, fetch: async () => { throw new Error("no browser sign-in"); } });
     assert.equal(got?.key, KEY.key);
     // A saved key comes first: nothing is made.
     const path = join(dir, "dl-key.json");
@@ -231,7 +231,7 @@ describe("try keys and claiming", () => {
     const path = join(dir, "dl-key.json");
     const io = capture();
     const key = await dlKeyOrSignIn(io, {
-      env: {}, path, now: NOW,
+      env: {}, path, terminal: true, now: NOW,
       requestTryKey: async () => TRY,
       fetch: async () => { throw new Error("no browser sign-in on a try key"); },
     });
@@ -251,7 +251,7 @@ describe("try keys and claiming", () => {
     const answers = [start(), approved()];
     const io = capture();
     const key = await dlKeyOrSignIn(io, {
-      env: {}, path, deviceName: "mac", headless: false, image: null, now: () => 0,
+      env: {}, path, terminal: true, deviceName: "mac", headless: false, image: null, now: () => 0,
       requestTryKey: async () => undefined,
       fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
       open: () => false,
@@ -296,7 +296,7 @@ describe("try keys and claiming", () => {
     await saveDlKey(TRY, {}, path);
     const calls: Array<{ url: string; body: any }> = [];
     const key = await dlKeyOrSignIn(capture(), {
-      env: {}, path, deviceName: "mac", headless: false, image: null, now: NOW,
+      env: {}, path, terminal: true, deviceName: "mac", headless: false, image: null, now: NOW,
       requestTryKey: async () => assert.fail("asked for a new try key"),
       fetch: async (url, init) => {
         if (url.endsWith("/v1/me")) return json(200, { plan: "try", try: { state: "spent", expiresAt: TRY.expiresAt, realTokens: 1000000, usedRealTokens: 1000000 } });
@@ -323,7 +323,7 @@ describe("try keys and claiming", () => {
     const calls: Array<{ url: string; body: any }> = [];
     const answers = [start(), approved()];
     const key = await dlKeyOrSignIn(capture(), {
-      env: {}, path, deviceName: "mac", headless: false, image: null, now: NOW,
+      env: {}, path, terminal: true, deviceName: "mac", headless: false, image: null, now: NOW,
       requestTryKey: async () => assert.fail("asked for a new try key"),
       fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
       open: () => false,
@@ -344,7 +344,7 @@ describe("try keys and claiming", () => {
     const calls: Array<{ url: string; body: any }> = [];
     const answers = [start(), approved()];
     const key = await browserSignIn(capture(), {
-      env: {}, path, deviceName: "mac", headless: false, image: null, now: NOW,
+      env: {}, path, terminal: true, deviceName: "mac", headless: false, image: null, now: NOW,
       fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
       open: () => false,
       sleep: async () => {},
@@ -380,7 +380,7 @@ describe("try keys and claiming", () => {
     const calls: Array<{ url: string; body: any }> = [];
     const answers = [start(), approved()];
     await browserSignIn(capture(), {
-      env: {}, path, deviceName: "mac", headless: false, image: null, now: NOW,
+      env: {}, path, terminal: true, deviceName: "mac", headless: false, image: null, now: NOW,
       fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
       open: () => false,
       sleep: async () => {},

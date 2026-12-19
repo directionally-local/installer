@@ -98,6 +98,7 @@ async function fakeHome(settings?: unknown, options: { kimi?: boolean; key?: str
     calls,
     deps: (overrides = {}) => ({
       env: { HOME: home },
+      fetch: async () => new Response(null, { status: 200 }),
       readDlKey: async () => ({ key: options.key ?? KEY, plan: options.plan !== undefined ? options.plan : options.kimi ? "plus" : null, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
       models: async () => options.models ?? (options.kimi ? [{ id: DEEPSEEK }, { id: KIMI }] : [{ id: DEEPSEEK }]),
       terminal: false,
@@ -423,7 +424,7 @@ describe("dl t3 setup", () => {
     const none = await fakeHome();
     const c = capture();
     assert.equal(await t3SetupCommand([], c.io, none.deps({ readDlKey: async () => undefined })), 1);
-    assert.match(c.err(), /Run dl once to sign in/);
+    assert.match(c.err(), /Run dl login in a terminal/);
     await assert.rejects(readFile(none.path), { code: "ENOENT" });
   });
 

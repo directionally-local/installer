@@ -33,6 +33,7 @@ describe("dl's own Autopilot launch on the saved dl key", () => {
     let started = false;
     const code = await autopilotOnKey({ cwd: "/tmp", autopilot: NO_AUTOPILOT }, io, {
       withKey: PASS_THROUGH,
+      fetch: async () => new Response(null, { status: 200 }),
       readKey: async () => old,
       provider: async () => undefined,
       start: async () => ((started = true), 0),
@@ -46,6 +47,7 @@ describe("dl's own Autopilot launch on the saved dl key", () => {
   it("keeps Autopilot's own provider when it has one", async () => {
     await autopilotOnKey({ cwd: "/tmp", autopilot: NO_AUTOPILOT }, io, {
       withKey: PASS_THROUGH,
+      fetch: async () => new Response(null, { status: 200 }),
       readKey: async () => KEY,
       provider: async () => "openrouter",
       start: async () => 0,
@@ -54,11 +56,12 @@ describe("dl's own Autopilot launch on the saved dl key", () => {
     assert.equal(process.env.AUTOPILOT_PROVIDER, undefined);
   });
 
-  it("leaves Autopilot alone when there's no dl key", async () => {
+  it("leaves Autopilot on its saved local provider when there's no dl key", async () => {
     await autopilotOnKey({ cwd: "/tmp", autopilot: NO_AUTOPILOT }, io, {
       withKey: PASS_THROUGH,
+      fetch: async () => new Response(null, { status: 200 }),
       readKey: async () => undefined,
-      provider: async () => assert.fail("no provider question without a key"),
+      provider: async () => "ollama",
       start: async () => 0,
     });
     assert.equal(process.env.AUTOPILOT_DL_FREE_TOKEN, undefined);
@@ -74,6 +77,7 @@ describe("experiment R1's line before Autopilot (ENG-478)", () => {
     let atStart = "";
     const code = await autopilotOnKey({ cwd: "/tmp", autopilot: NO_AUTOPILOT }, { out: () => undefined, err: (text) => { err += text; } }, {
       withKey: PASS_THROUGH,
+      fetch: async () => new Response(null, { status: 200 }),
       readKey: async () => KEY,
       provider: async () => undefined,
       start: async () => ((atStart = err), 0),
@@ -87,6 +91,7 @@ describe("experiment R1's line before Autopilot (ENG-478)", () => {
     let err = "";
     const code = await autopilotOnKey({ cwd: "/tmp", autopilot: NO_AUTOPILOT }, { out: () => undefined, err: (text) => { err += text; } }, {
       withKey: PASS_THROUGH,
+      fetch: async () => new Response(null, { status: 200 }),
       readKey: async () => KEY,
       provider: async () => undefined,
       start: async () => 0,
@@ -100,6 +105,7 @@ describe("experiment R1's line before Autopilot (ENG-478)", () => {
     let started = false;
     const code = await autopilotOnKey({ cwd: "/tmp", autopilot: NO_AUTOPILOT }, { out: () => undefined, err: () => undefined }, {
       withKey: PASS_THROUGH,
+      fetch: async () => new Response(null, { status: 200 }),
       readKey: async () => KEY,
       provider: async () => undefined,
       start: async () => ((started = true), 7),

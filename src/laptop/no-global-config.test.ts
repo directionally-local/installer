@@ -93,6 +93,10 @@ function t3Deps(home: string, scratch: string): T3SetupDeps {
     statePath: join(scratch, "t3-setup.json"),
     platform: "darwin",
     readDlKey: async () => key,
+    fetch: async (url) => {
+      assert.equal(url, ORIGIN + "/v1/me");
+      return new Response(null, { status: 200 });
+    },
     models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
     // "open -Ra" finds the app and "open -a" opens it; nothing else is running.
     run: async (command) => ({ code: command === "open" ? 0 : 1, stdout: "" }),

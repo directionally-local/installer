@@ -317,6 +317,10 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      fetch: async (url) => {
+        assert.equal(url, "https://api.dl.new/v1/me");
+        return new Response(null, { status: 200 });
+      },
       models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
@@ -402,6 +406,10 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      fetch: async (url) => {
+        assert.equal(url, "https://api.dl.new/v1/me");
+        return new Response(null, { status: 200 });
+      },
       models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
@@ -456,6 +464,10 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env: { ...env, T3CODE_HOME: base },
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      fetch: async (url) => {
+        assert.equal(url, "https://api.dl.new/v1/me");
+        return new Response(null, { status: 200 });
+      },
       models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
@@ -501,6 +513,10 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      fetch: async (url) => {
+        assert.equal(url, "https://api.dl.new/v1/me");
+        return new Response(null, { status: 200 });
+      },
       models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
@@ -562,6 +578,10 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      fetch: async (url) => {
+        assert.equal(url, "https://api.dl.new/v1/me");
+        return new Response(null, { status: 200 });
+      },
       models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",
@@ -612,6 +632,10 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(await t3SetupCommand([], capture().io, {
       env,
       readDlKey: async () => ({ key: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      fetch: async (url) => {
+        assert.equal(url, "https://api.dl.new/v1/me");
+        return new Response(null, { status: 200 });
+      },
       models: async () => [{ id: "deepseek/deepseek-v4.1-flash-1214" }],
       terminal: false,
       platform: "linux",

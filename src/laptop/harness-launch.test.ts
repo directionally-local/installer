@@ -39,6 +39,7 @@ async function run(weekStatus: ((key: typeof DL_KEY) => Promise<string | undefin
     platform: "linux",
     find: async () => "/bin/stub",
     dlKey: async () => DL_KEY,
+    fetch: async () => new Response(null, { status: 200 }),
     spawn: () => fakeChild(0),
     onSignal: () => () => {},
     setInterval: () => ({ unref: () => {} }),
@@ -94,6 +95,7 @@ describe("launchHarness: experiment R1's line (ENG-478)", () => {
       platform: "linux",
       find: async () => "/bin/stub",
       dlKey: async () => DL_KEY,
+    fetch: async () => new Response(null, { status: 200 }),
       weekStatus: async () => {
         await new Promise((resolve) => setImmediate(resolve));
         seen.push("week");
@@ -139,8 +141,9 @@ describe("launchHarness: unclaimed try keys", () => {
       onSignal: () => () => {},
       setInterval: () => ({ unref: () => {} }),
       clearInterval: () => {},
-      terminal: false,
+      terminal: true,
       stdoutIsTerminal: false,
+      fetch: async () => new Response(null, { status: 200 }),
       ...overrides,
     };
   }
@@ -211,6 +214,7 @@ describe("launchHarness: unclaimed try keys", () => {
     let out = "";
     const deps = await baseDeps({
       dlKey: async () => current,
+      token: async () => assert.fail("the replacement dl key must be used, not a legacy token"),
       tryKeyOver: async () => true,
       signIn: async () => { signedIn++; current = ACCOUNT; return true; },
     });
@@ -282,6 +286,7 @@ describe("launchHarness on win32", () => {
       platform: "win32",
       find: async () => "C:\\tools\\stub.cmd",
       dlKey: async () => DL_KEY,
+    fetch: async () => new Response(null, { status: 200 }),
       spawn: (command, args, options) => {
         calls.push({ command, args, options });
         return fakeChild();

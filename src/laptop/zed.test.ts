@@ -21,8 +21,11 @@ describe("dl acp", () => {
     const code = await acpCommand(["--login"], t.io, {
       autopilot: async () => autopilot,
       supportsAcp: async () => true,
+      readKey: async () => undefined,
+      provider: async () => "ollama",
       run: async (command, args, env) => (calls.push({ command, args, env }), 3),
       env: { PATH: "/usr/bin", HOME: "/nonexistent-home" },
+      fetch: async () => new Response(null, { status: 200 }),
     });
     assert.equal(code, 3);
     assert.deepEqual(calls[0]!.args, [...autopilot.args, "acp", "--login"]);
@@ -74,6 +77,7 @@ describe("dl acp", () => {
       withKey: async (key, version, env, run) => (keys.push({ key: key.key, version }), await run()),
       run: async (_command, _args, env) => (calls.push({ env }), 0),
       env: { PATH: "/usr/bin", HOME: "/nonexistent-home" },
+      fetch: async () => new Response(null, { status: 200 }),
     });
     assert.equal(code, 0);
     assert.deepEqual(keys, [{ key: "dl_sk_saved", version: "3.37.4" }]);
@@ -84,7 +88,7 @@ describe("dl acp", () => {
 
   it("keeps Autopilot's own provider when it has one, and leaves Autopilot alone with no dl key", async () => {
     const calls: Array<{ env: Record<string, string | undefined> }> = [];
-    const base = { autopilot: async () => autopilot, supportsAcp: async () => true, env: { PATH: "/usr/bin", HOME: "/nonexistent-home" } };
+    const base = { fetch: async () => new Response(null, { status: 200 }), autopilot: async () => autopilot, supportsAcp: async () => true, env: { PATH: "/usr/bin", HOME: "/nonexistent-home" } };
     await acpCommand([], io().io, {
       ...base,
       readKey: async () => ({ key: "dl_sk_saved", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
@@ -102,6 +106,7 @@ describe("dl acp", () => {
       await acpCommand([], t.io, {
         ...base,
         readKey: async () => undefined,
+        provider: async () => "ollama",
         withKey: async (_key, _version, _env, run) => {
           withKeyCalled = true;
           return await run();
