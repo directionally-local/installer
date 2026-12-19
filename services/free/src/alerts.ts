@@ -8,9 +8,8 @@ import type { AutoPauseDecision, UserErrorDecision } from "./routing-safety.js";
  * per threshold per week) and of the all-time cap (once per threshold, ever), the kill switch,
  * the queue starting, an OpenRouter host failing more than 20% of its requests over the
  * last hour, credit used crossing 50%, 70%, 80% and 100% of each provider credit pool (Luminal,
- * OpenAI and every registry provider; once each per balance, so a raised balance re-arms them), Luminal-served usage pausing because the credit ran out, Luminal slowing people
- * down (10% or more of at least 10 requests rate limited or failed over the last 10 minutes,
- * or 3 people hit by it; at most every 30 minutes, then once when it's back to normal), and
+ * OpenAI and every registry provider; once each per balance, so a raised balance re-arms them),
+ * global model eligibility and provider/model weekly budgets (internal-alerts.ts), and
  * the sign-up GitHub activity check letting people through because GitHub didn't answer (5
  * times in a UTC day, once a day).
  * Also two notes that aren't warnings: the first person admitted who isn't an admin (once,
@@ -131,14 +130,16 @@ export function spendMilestoneAlert(input: {
   openaiUsd: number;
   luminalUsd: number;
   cashUsd: number;
+  providers?: Array<{ name: string; usd: number }>;
   weekUsd: number;
   top: Array<{ login: string; usd: number }>;
 }): Alert {
   const top = input.top.length ? ` Top this week: ${input.top.map((t) => `${t.login} ${dollars(t.usd)}`).join(", ")}.` : "";
-  const cash = input.cashUsd > 0 ? `, OpenRouter cash ${dollars(input.cashUsd)}` : "";
+  const breakdown = input.providers ? input.providers.filter((p) => p.usd > 0).map((p) => `${p.name} ${dollars(p.usd)}`).join(", ") : `OpenAI ${dollars(input.openaiUsd)}, Luminal ${dollars(input.luminalUsd)}`;
+  const cash = input.cashUsd > 0 ? `${breakdown ? ", " : ""}OpenRouter cash ${dollars(input.cashUsd)}` : "";
   return {
     subject: `dl free tier: ${dollars(input.milestone)} spent so far`,
-    text: `dl free tier: ${dollars(input.totalUsd)} spent in total (OpenAI ${dollars(input.openaiUsd)}, Luminal ${dollars(input.luminalUsd)}${cash}). This week: ${dollars(input.weekUsd)}.${top}`,
+    text: `dl free tier: ${dollars(input.totalUsd)} spent in total (${breakdown}${cash}). This week: ${dollars(input.weekUsd)}.${top}`,
   };
 }
 
@@ -304,8 +305,8 @@ export function pauseAlert(paused: boolean, login: string): Alert {
     : { subject: "dl free tier: free tokens resumed (kill switch off)", text: `dl free tier: free tokens resumed by ${login} (kill switch off).` };
 }
 
-export function queueStartedAlert(weekUsd: number, capUsd: number | undefined, budget: "cash" | "credit" = "cash"): Alert {
-  const what = budget === "credit" ? "weekly Luminal credit budget" : "weekly cap";
+export function queueStartedAlert(weekUsd: number, capUsd: number | undefined, budget: "cash" | "credit" = "cash", provider = "Luminal"): Alert {
+  const what = budget === "credit" ? `weekly ${provider} credit budget` : "weekly cap";
   const spend = capUsd === undefined ? "" : ` (${dollars(weekUsd)} of the ${dollars(capUsd)} ${what} used)`;
   return {
     subject: "dl free tier: the queue started",
@@ -379,6 +380,7 @@ export function githubCheckErrorAlert(errors: number): Alert {
   };
 }
 
+// Legacy formatters only: slowdown/recovery emissions retired in ENG-821.
 // ─── Luminal slowing people down ─────────────────────────────────────────────
 
 /**
@@ -627,9 +629,10 @@ export interface DigestUsage {
   tokensOut: number;
   /** Luminal credit used by free usage (not paid, not admins). */
   freeCreditUsd: number;
+  /** Free usage by actual upstream; additive to the legacy Luminal-only field. */
+  providerCreditUsd?: Array<{ name: string; usd: number }>;
   /**
-   * OpenRouter (cash) spend by everyone, admins and paid usage included. The free tier runs on
-   * Luminal credit alone, so this should be 0; the digest warns when it isn't.
+   * OpenRouter cash spend by everyone, admins and paid usage included; separate from credit.
    */
   openRouterUsd: number;
 }
@@ -651,8 +654,10 @@ function usageLines(usage: DigestUsage, indent: string, credit: string): string[
   return [
     `${indent}Requests: ${count(usage.requests)}`,
     `${indent}Tokens: ${count(usage.tokensIn)} in (${count(usage.tokensCached)} cached), ${count(usage.tokensOut)} out`,
+    `${indent}Free credit spent (all providers): ${dollars(usage.providerCreditUsd?.reduce((sum, p) => sum + p.usd, 0) ?? usage.freeCreditUsd)}`,
     `${indent}${credit}`,
-    ...(usage.openRouterUsd > 0 ? [`${indent}OpenRouter spend: ${dollars(usage.openRouterUsd)} (should be $0)`] : []),
+    ...(usage.providerCreditUsd ?? []).filter((p) => p.name !== "Luminal" && p.usd > 0).map((p) => `${indent}${p.name} free credit spent: ${dollars(p.usd)}`),
+    ...(usage.openRouterUsd > 0 ? [`${indent}OpenRouter cash spend (all traffic): ${dollars(usage.openRouterUsd)}`] : []),
   ];
 }
 
@@ -667,7 +672,7 @@ export function dailyDigestAlert(digest: DailyDigest): Alert {
     lines.push(`  ${signups.people.map((person) => `@${person.login} (${signupHowText(person.how)})`).join(", ")}`);
     if (signups.count > signups.people.length) lines.push(`  and ${count(signups.count - signups.people.length)} more`);
   }
-  lines.push(`Active people: ${count(digest.active)}`, ...usageLines(digest.usage, "", `Free credit spent: ${dollars(digest.usage.freeCreditUsd)} (Luminal credit)`));
+  lines.push(`Active people: ${count(digest.active)}`, ...usageLines(digest.usage, "", `Luminal free credit spent: ${dollars(digest.usage.freeCreditUsd)}`));
   lines.push(`Luminal credit left: ${dollars(digest.credit.leftUsd)} of ${dollars(digest.credit.balanceUsd)}`);
   for (const provider of digest.providers ?? []) {
     const week = provider.weeklyUsd === undefined ? `${dollars(provider.weekUsd)} this week` : `${dollars(provider.weekUsd)} of ${dollars(provider.weeklyUsd)} this week`;
@@ -684,10 +689,10 @@ export function dailyDigestAlert(digest: DailyDigest): Alert {
   }
   lines.push("", `This week so far (Mon ${week.start} to ${digest.date}):`);
   const budget =
-    week.creditBudgetUsd === undefined || week.creditBudgetUsd <= 0
+    week.creditBudgetUsd === undefined
       ? " (no weekly credit budget)"
-      : ` of the ${dollars(week.creditBudgetUsd)} weekly credit budget (${Math.round((week.usage.freeCreditUsd / week.creditBudgetUsd) * 100)}%)`;
-  lines.push(`  Sign-ups: ${count(week.signups)}`, `  Active people: ${count(week.active)}`, ...usageLines(week.usage, "  ", `Free credit spent: ${dollars(week.usage.freeCreditUsd)}${budget}`));
+      : ` of the ${dollars(week.creditBudgetUsd)} weekly Luminal credit budget (${week.creditBudgetUsd === 0 ? "exhausted" : Math.round((week.usage.freeCreditUsd / week.creditBudgetUsd) * 100) + "%"})`;
+  lines.push(`  Sign-ups: ${count(week.signups)}`, `  Active people: ${count(week.active)}`, ...usageLines(week.usage, "  ", `Luminal free credit spent: ${dollars(week.usage.freeCreditUsd)}${budget}`));
   lines.push(`  Paid: ${payments(week.payments)}`);
   lines.push("", `Queue: ${count(digest.queueWaiting)} waiting`, `Free tokens: ${digest.paused ? "PAUSED (kill switch)" : "on"}`);
   const asks = digest.accessRequests;

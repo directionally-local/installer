@@ -213,7 +213,8 @@ describe("daily digest", () => {
         "Active people: 2",
         "Requests: 3",
         "Tokens: 3,300 in (1,400 cached), 330 out",
-        "Free credit spent: $0.75 (Luminal credit)",
+        "Free credit spent (all providers): $0.75",
+        "Luminal free credit spent: $0.75",
         "Luminal credit left: $1,980.25 of $2,000",
         "Paid: $3 from 1 payment",
         "dl Pro: 0 saw the prompt, 0 clicked Upgrade, 0 paid, 0 cancelled (total active Pro: 0)",
@@ -227,7 +228,8 @@ describe("daily digest", () => {
         "  Active people: 3",
         "  Requests: 4",
         "  Tokens: 3,800 in (1,400 cached), 380 out",
-        "  Free credit spent: $1.75 of the $250 weekly credit budget (1%)",
+        "  Free credit spent (all providers): $1.75",
+        "  Luminal free credit spent: $1.75 of the $250 weekly Luminal credit budget (1%)",
         "  Paid: $13 from 2 payments",
         "",
         "Queue: 0 waiting",
@@ -265,15 +267,15 @@ describe("daily digest", () => {
     assert.match(text, /\nQueue: 0 waiting\nFree tokens: on$/);
   });
 
-  it("warns when OpenRouter cost anything, which it never should", async () => {
+  it("labels OpenRouter cash separately from provider credit", async () => {
     const service = await createService({ ALERT_WEBHOOK_URL: "https://alerts.test/hook" });
     await request(service, 20, TUESDAY + HOUR, { prompt: 10, cached: 0, out: 1, costUsd: 0.4 });
     await request(service, ADMIN_ID, TUESDAY + 2 * HOUR, { prompt: 10, cached: 0, out: 1, costUsd: 0.1, isAdmin: true });
     service.calls.webhooks.length = 0;
     await scheduled(service, DIGEST_AT);
     const text = texts(service)[0]!;
-    assert.match(text, /\nFree credit spent: \$0 \(Luminal credit\)\nOpenRouter spend: \$0\.50 \(should be \$0\)\n/);
-    assert.match(text, /\n {2}Free credit spent: \$0 of the \$250 weekly credit budget \(0%\)\n {2}OpenRouter spend: \$0\.50 \(should be \$0\)\n/);
+    assert.match(text, /\nLuminal free credit spent: \$0\nOpenRouter cash spend \(all traffic\): \$0\.50\n/);
+    assert.match(text, /\n {2}Luminal free credit spent: \$0 of the \$250 weekly Luminal credit budget \(0%\)\n {2}OpenRouter cash spend \(all traffic\): \$0\.50\n/);
   });
 
   it("has no OpenRouter line when OpenRouter cost nothing", async () => {
