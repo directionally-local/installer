@@ -6982,6 +6982,8 @@ export class DirectoryObject extends DurableObject {
   }
 
   async creditPausedAlert(balance: number, now: number, provider: "luminal" | "openai" = "luminal"): Promise<Alert | undefined> {
+    // ENG-834: a credit set to 0 (or negative) means the provider is switched off on purpose, not used up.
+    if (balance <= 0) return undefined;
     if (!this.#markAlert(`credit-paused:${provider}:${balance}`, now)) return undefined;
     const spend = this.#spendSync(now);
     return creditPausedAlert(provider === "openai" ? spend.openaiCreditUsedUsd : spend.creditUsedUsd, balance, provider === "openai" ? "OpenAI" : "Luminal");

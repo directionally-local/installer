@@ -323,6 +323,18 @@ describe("Luminal credit", () => {
     assert.equal(service.calls.openRouter.length, 1);
   });
 
+  it("sends no credit-exhausted alert when the credit is set to 0 (switched off)", async () => {
+    const { service, token } = await member({ LUMINAL_CREDIT_USD: "0" });
+    const refused = await chat(service, token);
+    assert.equal(refused.status, 503);
+    const texts = alertTexts(service);
+    assert.equal(
+      texts.filter((text) => text.includes("Luminal credit used up") || text.includes("upstream_credit_exhausted") || text.includes("Luminal credit used (")).length,
+      0,
+      "no credit-exhausted alert when the credit is switched off",
+    );
+  });
+
   it("alerts at 50%, 70%, 80% and 100% of the credit, once each", async () => {
     const { service, token } = await member({ LUMINAL_CREDIT_USD: "1.2" });
     service.setLuminal(() => completion(luminalUsage(BIG.prompt, BIG.completion, BIG.cached)));
