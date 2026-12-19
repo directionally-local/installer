@@ -31,6 +31,8 @@
 //   - --staging only: POST /web/checkout/plan creates a Stripe TEST-mode Checkout Session
 //     (cs_test_...). Staging mode refuses to run when the API or site host is a prod host
 //     (api.dl.new, dl.new, ...), so it can never write to prod; prod is read-only in this script.
+//     While the staging Worker has no test-mode Stripe secrets (billing_unavailable), the check
+//     is skipped with a WARNING instead of failing (ENG-802).
 //
 // Credentials (never printed; a *_FILE path is read instead of the env value; secrets stay on
 // dl-test):
@@ -519,7 +521,12 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
   });
 
   // 7. Staging only: a Stripe test-mode Checkout Session is created (never against prod).
+  // ENG-802: while the staging Worker has no test-mode Stripe secrets (STRIPE_SECRET_KEY / the
+  // test prices not set yet), /web/checkout/plan answers 503 billing_unavailable: skip the check
+  // with a loud WARNING instead of failing the smoke, the same way the prod Fast check skips
+  // while SMOKE_FAST_API_KEY is absent. Any other refusal still fails.
   if (config.staging) {
+    let stripeMissing = false;
     await guard("checkout-test-mode", async () => {
       const { response, body, text } = await fetchJson(
         fetchImpl,
@@ -527,6 +534,10 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
         { method: "POST", headers: { origin: config.siteUrl, "content-type": "application/json" }, body: JSON.stringify({ plan: "lite" }) },
         config.timeoutMs,
       );
+      if (response.status === 503 && body?.error?.code === "billing_unavailable") {
+        stripeMissing = true;
+        return { ok: true, detail: "billing_unavailable" };
+      }
       if (response.status !== 200) return { ok: false, detail: `POST /web/checkout/plan ${statusLine(response.status)} ${firstLine(body?.error?.message || text, 100)}` };
       const sessionId = String(body?.sessionId ?? "");
       const url = String(body?.url ?? "");
@@ -534,6 +545,15 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       if (!/^https:\/\/checkout\.stripe\.com\//.test(url)) return { ok: false, detail: `checkout url is not Stripe Checkout (${firstLine(url, 80)})` };
       return { ok: true, detail: `test-mode Checkout Session ${sessionId.slice(0, 16)}…` };
     });
+    if (stripeMissing) {
+      // The guard recorded a placeholder PASS; replace it with a loud WARNING skip.
+      const placeholder = checks.pop();
+      if (placeholder?.name !== "checkout-test-mode") throw new Error("checkout-test-mode placeholder missing");
+      skipped.push({
+        name: "checkout-test-mode",
+        detail: "WARNING: the staging Worker has no test-mode Stripe secrets (billing_unavailable); the Checkout Session check is skipped until STRIPE_SECRET_KEY and the test-mode prices are set (ENG-802)",
+      });
+    }
   } else {
     skipped.push({ name: "checkout-test-mode", detail: "read-only prod mode; pass --staging to create a test-mode Checkout Session" });
   }
