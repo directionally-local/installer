@@ -380,6 +380,33 @@ describe("runSmoke: staging-only Checkout Session check", () => {
     assert.equal(result.ok, false);
     assert.match(result.checks.find((c) => c.name === "checkout-test-mode")!.detail, /not test mode/);
   });
+
+  it("skips the checkout check with a loud WARNING while the staging Worker has no Stripe secrets (ENG-802)", async () => {
+    const noStripeFetch = async (input: any, init: any = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/web/checkout/plan") {
+        return new Response(JSON.stringify({ error: { code: "billing_unavailable", message: "Paying isn't open yet. Try again soon." } }), { status: 503, headers: { "content-type": "application/json" } });
+      }
+      return fakeSite().fetchImpl(input, init);
+    };
+    const result = await runSmoke({ ...fakeSite().cfg, staging: true }, { fetchImpl: noStripeFetch, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    assert.equal(result.checks.some((c) => c.name === "checkout-test-mode"), false, "no placeholder PASS left in checks");
+    const skip = result.skipped.find((s) => s.name === "checkout-test-mode")!;
+    assert.match(skip.detail, /^WARNING: .*no test-mode Stripe secrets \(billing_unavailable\)/);
+
+    // Any other refusal (not the missing-secrets code) still fails the check.
+    const otherError = async (input: any, init: any = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/web/checkout/plan") {
+        return new Response(JSON.stringify({ error: { code: "upstream_unavailable", message: "Stripe down" } }), { status: 503, headers: { "content-type": "application/json" } });
+      }
+      return fakeSite().fetchImpl(input, init);
+    };
+    const failed = await runSmoke({ ...fakeSite().cfg, staging: true }, { fetchImpl: otherError, now: NOW });
+    assert.equal(failed.ok, false);
+    assert.match(failed.checks.find((c) => c.name === "checkout-test-mode")!.detail, /503 Stripe down/);
+  });
 });
 
 describe("readConfig and CLI args", () => {
