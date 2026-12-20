@@ -23,6 +23,8 @@ export interface StreamOutcome {
   host: string | undefined;
   /** When the first chunk with content (text, reasoning or a tool call) passed, by `now`; undefined if none did. */
   firstContentAt: number | undefined;
+  /** When the last chunk with content passed, by `now`; undefined if none did. */
+  lastContentAt: number | undefined;
   /** Whether any content reached the client. */
   contentSent: boolean;
   /**
@@ -108,6 +110,7 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
   let done = false;
   let host: string | undefined;
   let firstContentAt: number | undefined;
+  let lastContentAt: number | undefined;
   let chars = 0;
   let chunks = 0;
   let chargeUsd: number | undefined;
@@ -130,7 +133,9 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
         host ??= hostOf(parsed);
         chargeUsd = reportedCharge(parsed) ?? chargeUsd;
         if (hasContent(parsed)) {
-          firstContentAt ??= now();
+          const t = now();
+          firstContentAt ??= t;
+          lastContentAt = t;
           chunks += 1;
           chars += outputChars(parsed);
         }
@@ -147,7 +152,7 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
   const finish = async () => {
     if (ended) return;
     ended = true;
-    await onEnd({ usage, errored, upstreamFailed, host, firstContentAt, contentSent: firstContentAt !== undefined, outputTokens: firstContentAt === undefined ? 0 : streamedOutputTokens(chars, chunks), ...(chargeUsd !== undefined ? { chargeUsd } : {}), endedAt: now() });
+    await onEnd({ usage, errored, upstreamFailed, host, firstContentAt, lastContentAt, contentSent: firstContentAt !== undefined, outputTokens: firstContentAt === undefined ? 0 : streamedOutputTokens(chars, chunks), ...(chargeUsd !== undefined ? { chargeUsd } : {}), endedAt: now() });
   };
 
   return new ReadableStream<Uint8Array>({

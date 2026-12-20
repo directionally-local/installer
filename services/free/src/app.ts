@@ -540,6 +540,8 @@ export interface Ctx {
   /** The signed-in caller, set before `runtime` so it also reads their queue place and bonus. */
   callerId?: number;
   now: () => number;
+  /** When the Worker received the request (epoch ms), before auth/quota/DO work. */
+  receivedAt?: number;
   fetch: Fetch;
   ip: string;
   /** What per-IP limits key on: the IPv4 address, or the IPv6 /64 (see network.ts). */
@@ -720,6 +722,7 @@ export function createHandler(options: HandlerOptions = {}): {
       }
     },
     async fetch(request: Request, env: Env, execution?: BackgroundContext): Promise<Response> {
+      const receivedAt = now();
       let config: FreeConfig;
       try {
         config = readFreeConfig(env as unknown as Record<string, unknown>);
@@ -733,7 +736,7 @@ export function createHandler(options: HandlerOptions = {}): {
       // api.dl.new serves only the API (Cloudflare routes its /v1/* and /anthropic/* here; its
       // other paths are dl.new's key page), so links made from a request there use the service's own address.
       const base = config.publicUrl ?? (url.origin === new URL(config.webApiUrl).origin ? DEFAULT_PUBLIC_URL : url.origin);
-      const ctx: Ctx = { request, url, env, config, now, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(background ? { background } : {}) };
+      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(background ? { background } : {}) };
       return route(ctx);
     },
   };
@@ -6122,27 +6125,29 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
   };
   const cooldownMs = config.openRouterHostCooldownMinutes * 60_000;
   const failingHosts = await (async () => (cooldownMs > 0 && serving.provider === "openrouter" ? hosts(c).failingHosts(now - cooldownMs) : []))();
+  let attemptCount = 0;
   const attempt = (model: FreeModel, provider: Upstream, res: { reservationId: string; maxTokens: number; remainingCounted: number; expiresAt: number }, then: readonly Step[] = []): Promise<Response> => {
+    const timing: AttemptTiming = { index: ++attemptCount };
     const settleFor = settleForAttempt(model, provider, res.reservationId);
     const retryNext = retryOn(then);
     const reservedAllowance = tryAllowance(res.remainingCounted, res.expiresAt);
     if (provider === "openai") {
-      return openaiChat(c, { model, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, timeoutSeconds: config.openaiFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+      return openaiChat(c, { model, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, timeoutSeconds: config.openaiFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "openrelay") {
       const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey ?? `day:${dayStart(c.now())}`) : undefined;
-      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.openrelayFirstByteTimeoutSeconds, reservedAllowance, ...(cacheKey ? { cacheKey } : {}), ...(retryNext ? { retry: retryNext } : {}) });
+      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.openrelayFirstByteTimeoutSeconds, reservedAllowance, ...(cacheKey ? { cacheKey } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
-    if (provider === "deepinfra") return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
-    if (provider === "relace") return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.relaceFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
-    if (provider === "inferact") return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.inferactFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
-    if (provider === "autoloops") return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
-    if (provider === "fireworks") return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: config.fireworksFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
-    if (provider === "luminal") return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "deepinfra") return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "relace") return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.relaceFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "inferact") return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.inferactFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "autoloops") return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "fireworks") return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.fireworksFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "luminal") return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "openrouter" && registryOpenRouterModel(model, config)) {
-      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     }
-    return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance, failingHosts });
+    return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance, failingHosts });
   };
   const first = await reserveTry(serving.model, serving.provider);
   if (first instanceof Response) return first;
@@ -7059,7 +7064,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     reservationId: string,
     usage: Usage | undefined,
     status: string,
-    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null } = {},
+    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null; attempt?: AttemptTiming; streamEndAtMs?: number | null } = {},
     stopLoss?: { id: string },
   ) => {
     const { chargeNothing = false, host, failure } = options;
@@ -7076,6 +7081,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // The request row. The settle writes it from inside the Account DO (ENG-142): the charge and
     // its record are then one call, so a client that hangs up (or any other way the request ends
     // after the charge) can't leave the person counted for a request the usage stats never see.
+    const settledAt = c.now();
+    const attempt = options.attempt;
+    if (attempt) attempt.endMs ??= settledAt;
     const record: SettleRecord = {
       githubId: identity.githubId,
       // An internal service account's requests are admin spend: never the free tier's caps.
@@ -7084,7 +7092,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       model: model.id,
       askedModel: asked.id,
       status,
-      latencyMs: c.now() - started,
+      latencyMs: settledAt - started,
+      receivedAtMs: c.receivedAt ?? null,
+      settleAtMs: settledAt,
+      streamEndAtMs: options.streamEndAtMs ?? null,
+      attemptIndex: attempt?.index ?? null,
+      attemptStartMs: attempt?.startMs ?? null,
+      headersMs: attempt?.headersMs ?? null,
+      firstContentMs: attempt?.firstContentMs ?? null,
+      lastContentMs: attempt?.lastContentMs ?? null,
+      attemptEndMs: attempt?.endMs ?? null,
       ...(host ? { host } : {}),
       ...(host && failure ? { hostFailure: failure } : {}),
       upstream: provider,
@@ -7199,6 +7216,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     return steps;
   };
 
+  let attemptCount = 0;
   /** A retry on the first of `steps`, with a fresh reservation, and the rest after it; undefined with none. */
   const retryOn = (steps: readonly Step[]): (() => Promise<Response>) | undefined => {
     const [next, ...rest] = steps;
@@ -7223,10 +7241,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
 
   /** One attempt on `model`, with a fresh reservation; on a failure before any bytes, `then` in order (nextSteps). */
   const attempt = (model: FreeModel, provider: Upstream, res: Extract<typeof reservation, { ok: true }>, then: readonly Step[] = []): Promise<Response> => {
-    const settleFor: Settle = (usage, status, options) => settle(model, provider, res.reservationId, usage, status, options, res.stopLoss);
+    const timing: AttemptTiming = { index: ++attemptCount };
+    const settleFor: Settle = (usage, status, options) => settle(model, provider, res.reservationId, usage, status, { ...options, attempt: timing }, res.stopLoss);
     const retry = retryOn(then);
     if (provider === "openai") {
-      return openaiChat(c, { model, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, timeoutSeconds: gate.config.openaiFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      return openaiChat(c, { model, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.openaiFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "openrelay") {
       // On Open Relay, DeepSeek takes a prompt cache key — the client's own if it sent one, else this
@@ -7235,31 +7254,31 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // With no session id, a key must still be prune-safe: the same per-week day bucket the plan
       // notices use, never an invented constant and never a raw Date (plan_meters keeps one week).
       const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey ?? `day:${dayStart(c.now())}`) : undefined;
-      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.openrelayFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(cacheKey ? { cacheKey } : {}), ...(retry ? { retry } : {}) });
+      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.openrelayFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(cacheKey ? { cacheKey } : {}), ...(retry ? { retry } : {}) });
     }
     if (provider === "deepinfra") {
-      return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "relace") {
-      return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.relaceFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.relaceFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "inferact") {
-      return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.inferactFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.inferactFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "autoloops") {
-      return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.autoloopsFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.autoloopsFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "fireworks") {
-      return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: gate.config.fireworksFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.fireworksFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "luminal") {
       // ENG-511: the last upstream takes the biggest prompts, so its wait grows with the prompt.
-      return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, timeoutSeconds: luminalFirstByteTimeoutForPrompt(gate.config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: luminalFirstByteTimeoutForPrompt(gate.config.luminalFirstByteTimeoutSeconds, promptEstimate), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "openrouter" && registryOpenRouterModel(model, gate.config)) {
-      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
-    return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, reservedAllowance: res.allowance, failingHosts });
+    return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance: res.allowance, failingHosts });
   };
 
   // What this session is about, beside the request and never awaited by it (use-description.ts).
@@ -7876,6 +7895,7 @@ async function openRouterChat(
     settle: Settle;
     reservedAllowance: Allowance;
     failingHosts: readonly string[];
+    attempt?: AttemptTiming;
   },
 ): Promise<Response> {
   const { body, stream, started, settle, model } = input;
@@ -7905,6 +7925,7 @@ async function openRouterChat(
 
   let response: Response;
   let errorText: string | undefined;
+  if (input.attempt) input.attempt.startMs = c.now();
   try {
     response = await send(payload);
     if (!response.ok) {
@@ -7919,7 +7940,9 @@ async function openRouterChat(
     const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, upstreamError: true, visibleError: true });
     return apiError(502, "upstream_error", "The model provider couldn't be reached. Try again.", {}, quotaHeaders(allowance));
   }
-  const ttfbMs = c.now() - started;
+  const headersAt = c.now();
+  const ttfbMs = headersAt - started;
+  if (input.attempt) input.attempt.headersMs = headersAt;
   const upstreamId = upstreamRequestId("openrouter", response);
   const httpStatus = response.status;
 
@@ -7947,12 +7970,18 @@ async function openRouterChat(
   if (stream && response.body && contentType.includes("text/event-stream")) {
     const metered = meterStream(
       response.body,
-      async ({ usage, errored, upstreamFailed, host, firstContentAt, outputTokens }) => {
+      async ({ usage, errored, upstreamFailed, host, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
+        if (input.attempt) {
+          input.attempt.firstContentMs = firstContentAt;
+          input.attempt.lastContentMs = lastContentAt;
+          input.attempt.endMs = endedAt ?? c.now();
+        }
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
           upstreamStatus: httpStatus,
           outputTokens,
+          streamEndAtMs: endedAt ?? null,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
           ...(errored ? { visibleError: true } : {}),
@@ -7969,6 +7998,7 @@ async function openRouterChat(
   }
 
   const text = await response.text();
+  if (input.attempt) input.attempt.endMs = c.now();
   const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
   const usage = parseUsage(parsed?.usage);
   const host = hostOf(parsed);
@@ -7989,10 +8019,26 @@ async function openRouterChat(
   });
 }
 
+/** Per-attempt timing (ENG-862): one mutable object per upstream HTTP attempt. */
+export interface AttemptTiming {
+  /** 1-based ordinal of this attempt within the client request. */
+  index: number;
+  /** Just before the upstream HTTP request is sent. */
+  startMs?: number;
+  /** When the upstream response headers arrived. */
+  headersMs?: number;
+  /** When the first content chunk passed (SSE only). */
+  firstContentMs?: number;
+  /** When the last content chunk passed (SSE only). */
+  lastContentMs?: number;
+  /** When the attempt ended: stream end, body read, or settle time. */
+  endMs?: number;
+}
+
 type Settle = (
   usage: Usage | undefined,
   status: string,
-  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null },
+  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null; attempt?: AttemptTiming; streamEndAtMs?: number | null },
 ) => Promise<Allowance>;
 
 /** One more place to send a request that failed before any bytes: the model as `provider` serves it, and whether it is another model (the fallback). */
@@ -8016,6 +8062,7 @@ async function luminalChat(
     settle: Settle;
     timeoutSeconds: number;
     reservedAllowance: Allowance;
+    attempt?: AttemptTiming;
     retry?: () => Promise<Response>;
   },
 ): Promise<Response> {
@@ -8050,6 +8097,7 @@ async function openRelayChat(
     timeoutSeconds: number;
     reservedAllowance: Allowance;
     cacheKey?: string;
+    attempt?: AttemptTiming;
     retry?: () => Promise<Response>;
   },
 ): Promise<Response> {
@@ -8076,6 +8124,7 @@ async function deepinfraChat(
     settle: Settle;
     timeoutSeconds: number;
     reservedAllowance: Allowance;
+    attempt?: AttemptTiming;
     retry?: () => Promise<Response>;
   },
 ): Promise<Response> {
@@ -8102,6 +8151,7 @@ async function relaceChat(
     settle: Settle;
     timeoutSeconds: number;
     reservedAllowance: Allowance;
+    attempt?: AttemptTiming;
     retry?: () => Promise<Response>;
   },
 ): Promise<Response> {
@@ -8122,6 +8172,7 @@ async function inferactChat(
     settle: Settle;
     timeoutSeconds: number;
     reservedAllowance: Allowance;
+    attempt?: AttemptTiming;
     retry?: () => Promise<Response>;
   },
 ): Promise<Response> {
@@ -8152,6 +8203,7 @@ async function autoloopsChat(
     settle: Settle;
     timeoutSeconds: number;
     reservedAllowance: Allowance;
+    attempt?: AttemptTiming;
     retry?: () => Promise<Response>;
   },
 ): Promise<Response> {
@@ -8187,6 +8239,7 @@ async function fireworksChat(
     settle: Settle;
     timeoutSeconds: number;
     reservedAllowance: Allowance;
+    attempt?: AttemptTiming;
     retry?: () => Promise<Response>;
   },
 ): Promise<Response> {
@@ -8209,7 +8262,7 @@ export function upstreamRequestId(upstream: string, response: Response): string 
     : upstream === "relace"
       ? (response.headers.get("x-relace-request-id") ?? response.headers.get("x-request-id"))
       : response.headers.get("x-request-id");
-  const value = raw?.trim();
+  const value = raw?.replace(/[^\x20-\x7e]/g, "").trim();
   return value ? value.slice(0, 200) : null;
 }
 
@@ -8220,7 +8273,7 @@ function registryOpenRouterModel(model: FreeModel, config: FreeConfig): boolean 
 }
 
 /** The registry route is pinned; never accept caller-supplied routing or privacy overrides. */
-async function registryOpenRouterChat(c: Ctx, input: { model: FreeModel; body: Record<string, unknown>; stream: boolean; maxTokens: number; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> }): Promise<Response> {
+async function registryOpenRouterChat(c: Ctx, input: { model: FreeModel; body: Record<string, unknown>; stream: boolean; maxTokens: number; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; attempt?: AttemptTiming; retry?: () => Promise<Response> }): Promise<Response> {
   if (["provider", "route", "models", "transforms", "allow_fallbacks", "data_collection", "zdr"].some((key) => Object.hasOwn(input.body, key))) {
     const allowance = await input.settle(undefined, "invalid_request", { chargeNothing: true });
     return apiError(400, "invalid_request", "Client routing and privacy overrides are not supported on this route.", {}, quotaHeaders(allowance));
@@ -8232,7 +8285,7 @@ async function registryOpenRouterChat(c: Ctx, input: { model: FreeModel; body: R
 async function compatibleChat(
   c: Ctx,
   target: { upstream: "luminal" | "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "autoloops" | "openrouter"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string>; usageParser?: typeof parseUsage },
-  input: { model: FreeModel; stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; retry?: () => Promise<Response> },
+  input: { model: FreeModel; stream: boolean; started: number; settle: Settle; timeoutSeconds: number; reservedAllowance: Allowance; attempt?: AttemptTiming; retry?: () => Promise<Response> },
 ): Promise<Response> {
   const { stream, started, settle } = input;
   const { payload } = target;
@@ -8246,6 +8299,7 @@ async function compatibleChat(
   };
 
   let response: Response | "timeout";
+  if (input.attempt) input.attempt.startMs = c.now();
   try {
     response = await fetchWithTimeout(
       c.fetch,
@@ -8267,7 +8321,9 @@ async function compatibleChat(
     await coolDownUpstream(c, target.upstream, input.model.id, TIMEOUT_UPSTREAM_COOLDOWN_S);
     return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
   }
-  const ttfbMs = c.now() - started;
+  const headersAt = c.now();
+  const ttfbMs = headersAt - started;
+  if (input.attempt) input.attempt.headersMs = headersAt;
   const httpStatus = response.status;
   const upstreamId = upstreamRequestId(target.upstream, response);
 
@@ -8362,7 +8418,12 @@ async function compatibleChat(
     const head = guarded.stream;
     const metered = meterStream(
       target.toolNames ? restoreToolNamesInStream(head, target.toolNames) : head,
-      async ({ usage, errored, upstreamFailed, firstContentAt, chargeUsd, outputTokens }) => {
+      async ({ usage, errored, upstreamFailed, firstContentAt, lastContentAt, endedAt, chargeUsd, outputTokens }) => {
+        if (input.attempt) {
+          input.attempt.firstContentMs = firstContentAt;
+          input.attempt.lastContentMs = lastContentAt;
+          input.attempt.endMs = endedAt ?? c.now();
+        }
         if (cut) {
           // A cut stream still bills what was sent and received: the usage it reported, or the
           // no-usage estimate (the prompt plus the output that reached the client).
@@ -8371,6 +8432,7 @@ async function compatibleChat(
             upstreamId,
             upstreamStatus: httpStatus,
             outputTokens,
+            streamEndAtMs: endedAt ?? null,
             upstreamError: true,
             outcome: "error",
             ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
@@ -8383,6 +8445,7 @@ async function compatibleChat(
           upstreamId,
           upstreamStatus: httpStatus,
           outputTokens,
+          streamEndAtMs: endedAt ?? null,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
           ...(errored ? { visibleError: true } : {}),
@@ -8399,6 +8462,7 @@ async function compatibleChat(
   }
 
   const received = await response.text();
+  if (input.attempt) input.attempt.endMs = c.now();
   const text = target.toolNames ? restoreToolNamesInCompletion(received, target.toolNames) : received;
   const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -8464,6 +8528,7 @@ async function openaiChat(
     reservedAllowance: Allowance;
     /** Retries on the model's fallback; undefined when it has none. */
     retry?: () => Promise<Response>;
+    attempt?: AttemptTiming;
   },
 ): Promise<Response> {
   const { body, stream, started, settle } = input;
@@ -8478,6 +8543,7 @@ async function openaiChat(
   };
 
   let response: Response | "timeout";
+  if (input.attempt) input.attempt.startMs = c.now();
   try {
     response = await fetchWithTimeout(
       c.fetch,
@@ -8493,7 +8559,9 @@ async function openaiChat(
     return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, null, { status: "upstream_unreachable", outcome: "error" });
   }
   if (response === "timeout") return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
-  const ttfbMs = c.now() - started;
+  const headersAt = c.now();
+  const ttfbMs = headersAt - started;
+  if (input.attempt) input.attempt.headersMs = headersAt;
   const upstreamId = upstreamRequestId("openai", response);
   const httpStatus = response.status;
 
@@ -8514,12 +8582,18 @@ async function openaiChat(
   if (stream && response.body && contentType.includes("text/event-stream")) {
     const metered = meterStream(
       toChatStream(response.body),
-      async ({ usage, errored, upstreamFailed, firstContentAt, outputTokens }) => {
+      async ({ usage, errored, upstreamFailed, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
+        if (input.attempt) {
+          input.attempt.firstContentMs = firstContentAt;
+          input.attempt.lastContentMs = lastContentAt;
+          input.attempt.endMs = endedAt ?? c.now();
+        }
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
           upstreamStatus: httpStatus,
           outputTokens,
+          streamEndAtMs: endedAt ?? null,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
           ...(errored ? { visibleError: true } : {}),
@@ -8534,6 +8608,7 @@ async function openaiChat(
   }
 
   const upstreamText = await response.text();
+  if (input.attempt) input.attempt.endMs = c.now();
   const upstream = parseJson(upstreamText) as { error?: unknown } | undefined;
   // A finished response becomes a chat completion; anything else (an error body) passes as it is.
   const translated = isResponse(upstream) && !upstream.error;
