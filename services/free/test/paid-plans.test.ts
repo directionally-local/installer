@@ -533,7 +533,7 @@ describe("paid plans: through the API", () => {
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_required");
-    assert.equal(error.message, "dl.new is paid now. Pick a plan at dl.new to keep going.");
+    assert.equal(error.message, "You don't have an active plan. Pick a plan at dl.new/pricing to keep going.");
     assert.equal((await chat(service, bob, MODEL)).status, 200, "paying");
     assert.equal((await chat(service, admin, MODEL)).status, 200, "admins");
     // A minute before, free tokens still work.
@@ -1022,5 +1022,36 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     const again = await chat(service, next, KIMI, {}, { "x-session-id": "long-run" });
     assert.equal(again.status, 200, await again.clone().text());
     assert.equal(again.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
+  });
+});
+
+describe("paid plans: /v1/me proModels (ENG-886)", () => {
+  const me = async (service: Service, token: string) => (await (await service.request("GET", "/v1/me", { token, ip: ip() })).json()) as Record<string, any>;
+
+  it("says Kimi is included on Plus and Max with the plan's allowance, and never calls it a dl Pro perk", async () => {
+    const { service, token } = await world();
+    // A free account with no plan: not included; pointed at the plans that carry Kimi.
+    const free = (await me(service, token)).proModels[0];
+    assert.deepEqual(
+      { id: free.id, available: free.available, usdPerWeek: free.usdPerWeek, approxTokensPerWeek: free.approxTokensPerWeek, ration: free.ration, text: free.text },
+      { id: KIMI, available: false, usdPerWeek: null, approxTokensPerWeek: null, ration: null, text: "Kimi K3.1 is on Plus (1.5M tokens a week) and Max (4M tokens a week). See the plans: https://dl.new/pricing" },
+    );
+    // Starter has no Kimi either.
+    await subscribe(service, "starter", 100);
+    assert.equal((await me(service, token)).proModels[0].available, false);
+    // Plus includes Kimi with its own 1.5M weekly allowance.
+    await subscribe(service, "plus", 100);
+    const plus = (await me(service, token)).proModels[0];
+    assert.deepEqual(
+      { id: plus.id, available: plus.available, usdPerWeek: plus.usdPerWeek, approxTokensPerWeek: plus.approxTokensPerWeek, ration: plus.ration, text: plus.text },
+      { id: KIMI, available: true, usdPerWeek: null, approxTokensPerWeek: 1_500_000, ration: null, text: "Kimi K3.1 is included with your plan: 1.5M tokens a week (resets Mon 00:00 UTC)." },
+    );
+    assert.doesNotMatch(JSON.stringify(await me(service, token)), /dl Pro/);
+    // Max: 4M a week.
+    await subscribe(service, "max", 100);
+    const max = (await me(service, token)).proModels[0];
+    assert.equal(max.available, true);
+    assert.equal(max.approxTokensPerWeek, 4_000_000);
+    assert.equal(max.text, "Kimi K3.1 is included with your plan: 4M tokens a week (resets Mon 00:00 UTC).");
   });
 });

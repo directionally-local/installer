@@ -17,10 +17,10 @@
  *   service_paused                the owner paused the free tier (reason "paused")
  *   global_weekly_budget_reached  this week's global USD cap is used up (resetsAt: when it resumes)
  *   global_total_budget_reached   the total USD cap is used up (resetsAt: null; resumes only if the owner raises it)
- *   upstream_credit_exhausted     the Luminal credit is used up (503; free and Pro usage pause until it is topped up)
- *   upstream_busy                 Luminal answered 429 (HTTP 429, Retry-After): transient, retry
- *   upstream_unavailable          Luminal answered 5xx or couldn't be reached (HTTP 503, Retry-After): transient, retry
- *   upstream_timeout              Luminal sent nothing before the first-byte timeout (HTTP 503, Retry-After): transient, retry
+ *   upstream_credit_exhausted     the model provider's prepaid credit is used up (503; free and Pro usage pause until it is topped up)
+ *   upstream_busy                 the model provider answered 429 (HTTP 429, Retry-After): transient; this wording is the final answer when no retry is left
+ *   upstream_unavailable          the model provider answered 5xx or couldn't be reached (HTTP 503, Retry-After): transient; the final answer when no retry is left
+ *   upstream_timeout              the model provider sent nothing before the first-byte timeout (HTTP 503, Retry-After): transient; the final answer when no retry is left
  *   trial_ended                   a new account (admitted at or after the trial cutoff) used its one-time trial
  *                                 (HTTP 402, with `trial` and `offers`): Pro or a top-up from here
  *
@@ -173,9 +173,9 @@ export const QUEUED_SIGNED_IN =
   "Free tokens are busy this week, so you're in line for them; your terminal shows your place. Your own key and paid plans work now.";
 
 export const CREDIT_EXHAUSTED_MESSAGE = "dl is paused while we top up. Your own key still works.";
-export const UPSTREAM_BUSY_MESSAGE = "Our model provider is busy right now; retrying…";
-export const UPSTREAM_UNAVAILABLE_MESSAGE = "Our model provider is having trouble right now; retrying…";
-export const UPSTREAM_TIMEOUT_MESSAGE = "Our model provider didn't answer in time; retrying…";
+export const UPSTREAM_BUSY_MESSAGE = "Our model provider is busy right now. Try again in a moment.";
+export const UPSTREAM_UNAVAILABLE_MESSAGE = "Our model provider is having trouble right now. Try again in a moment.";
+export const UPSTREAM_TIMEOUT_MESSAGE = "Our model provider didn't answer in time. Try again in a moment.";
 
 // ─── Other coding agents through dl (`dl claude`, `dl opencode`) ────────────
 

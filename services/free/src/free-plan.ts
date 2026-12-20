@@ -504,7 +504,8 @@ export function freePlanLimitMessage(input: {
 
 /** 402 free_capacity_full: the global weekly cap is reached. */
 export function freeCapacityFullMessage(config: Pick<PlanSettingsConfig, "planTokens.starter.deepseek">): string {
-  return `Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $${PLANS.starter.priceUsd}/mo: ${upgradeLine(config)}`;
+  const week = config["planTokens.starter.deepseek"];
+  return `Free capacity is full this week. It opens again Mon 00:00 UTC. Upgrade at ${FREE_PLAN_URL}: Starter $${PLANS.starter.priceUsd}/mo, ${approxTokens(week)} tokens/week ${CACHING}.`;
 }
 
 /** Any other model on Free: "Kimi K3.1 isn't on the Free plan. Now using DeepSeek V4.1 Flash 1214." */

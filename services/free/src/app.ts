@@ -1596,12 +1596,75 @@ function luminalReadyForTeam(config: FreeConfig, gate: ProviderGate): boolean {
   return weekly === undefined || (gate.providerSpend?.weekUsd.luminal ?? 0) < weekly;
 }
 
-/** Whether a provider is out of credit, as opposed to having no key at all. */
-function providerExhausted(provider: Upstream, config: FreeConfig, gate: ProviderGate): boolean {
-  if (provider === "openai") return config.openaiApiKey !== undefined && gate.openaiCreditUsedUsd >= config.openaiCreditUsd;
-  if (provider === "luminal") return config.luminalApiKey !== undefined && gate.creditUsedUsd >= config.luminalCreditUsd;
-  if (isRegistryProvider(provider)) return providerKey(config, provider) !== undefined && (gate.providerSpend?.usedUsd[provider] ?? 0) >= providerSettings(config, provider).creditUsd;
-  return false;
+/** ENG-898: one candidate upstream of a model with no route, and why it can't serve now. */
+interface NoRouteBlock {
+  provider: Upstream;
+  /** "first": a first-choice upstream (its caps and pauses are the main route's, not a backup's). */
+  role: "own" | "first" | "backup";
+  block: ProviderBlock | undefined;
+}
+
+/**
+ * ENG-898: every upstream that could serve `model` (and its fallback model's, when it has one),
+ * with why each can't serve now: providers.ts `upstreamBlock` for a registry upstream; for the
+ * model's own legacy provider (Luminal, OpenAI) its key, credit and weekly budget. A gated
+ * first-choice pilot (Fireworks' allowlist) counts only for a caller it allows. `undefined` as a
+ * block means that upstream has room.
+ */
+function noRouteBlocks(
+  model: FreeModel,
+  config: FreeConfig,
+  gate: ProviderGate,
+  caller: { personId?: number; fast: boolean },
+): NoRouteBlock[] {
+  const spend = gate.providerSpend ?? { usedUsd: {}, weekUsd: {} };
+  const blockOf = (provider: Upstream): ProviderBlock | undefined => {
+    if (provider === "openai") {
+      if (config.openaiApiKey === undefined) return "no_key";
+      if (gate.openaiCreditUsedUsd >= config.openaiCreditUsd) return "out_of_credit";
+      if (config.openaiWeeklyCreditUsd !== undefined && (spend.weekUsd.openai ?? 0) >= config.openaiWeeklyCreditUsd) return "weekly_budget";
+      return undefined;
+    }
+    if (provider === "luminal") {
+      if (config.luminalApiKey === undefined) return "no_key";
+      if (gate.creditUsedUsd >= config.luminalCreditUsd) return "out_of_credit";
+      if (config.luminalWeeklyCreditUsd !== undefined && (spend.weekUsd.luminal ?? 0) >= config.luminalWeeklyCreditUsd) return "weekly_budget";
+      return undefined;
+    }
+    return isProviderId(provider) ? upstreamBlock(config, model, provider, spend) : "no_key";
+  };
+  let own: NoRouteBlock[];
+  if (model.ultraFastOnly === true) {
+    own = [{ provider: "fireworks", role: "own", block: ultrafastBlock(config, model, spend) }];
+  } else if (isRegistryProvider(model.provider)) {
+    own = upstreamsOf(model)
+      .filter((upstream): upstream is typeof upstream & { provider: RegistryProviderId } => isRegistryProvider(upstream.provider))
+      .map((upstream) => ({ provider: upstream.provider, role: "own", block: upstreamBlock(config, model, upstream.provider, spend) }));
+  } else {
+    const firsts = (model.firstChoice ?? [])
+      .map((upstream) => upstream.provider)
+      .filter((provider): provider is ProviderId => isProviderId(provider) && providerAllows(config, provider, caller.personId, caller.fast));
+    own = [
+      { provider: model.provider, role: "own", block: blockOf(model.provider) },
+      ...firsts.map((provider) => ({ provider, role: "first" as const, block: blockOf(provider) })),
+      ...(model.backups ?? [])
+        .map((upstream) => upstream.provider)
+        .filter(isProviderId)
+        .map((provider) => ({ provider, role: "backup" as const, block: blockOf(provider) })),
+    ];
+  }
+  const fallback = model.fallback !== undefined ? modelById(model.fallback) : undefined;
+  return fallback !== undefined && fallback.id !== model.id ? [...own, ...noRouteBlocks(fallback, config, gate, caller)] : own;
+}
+
+/** ENG-898: the 503 message when no provider can serve `name`, naming the reasons it can't. */
+function noRouteMessage(name: string, reasons: ReadonlySet<ProviderBlock>): string {
+  const parts: string[] = [];
+  if (reasons.has("weekly_budget")) parts.push("at their weekly limit");
+  if (reasons.has("paused")) parts.push("paused");
+  if (reasons.has("out_of_credit")) parts.push("out of service");
+  const why = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} or ${parts.at(-1)}` : (parts[0] ?? "unavailable");
+  return `No provider can serve ${name} right now: the providers are ${why}. Try again later.`;
 }
 
 /**
@@ -4773,11 +4836,12 @@ async function me(c: Ctx): Promise<Response> {
     mix: mixView(config.cachedTokenWeight),
     models: capacityModels.map((model) => model.id),
     /**
-     * The models only dl Pro gets (providers.ts `plans` "pro"), stated upfront: for each, whether
-     * this account may use it, its weekly ration in dollars and about how many tokens, and for
-     * Pro what is left and when it resets. `text` is one line to show as it is.
+     * The models outside the free allowance (providers.ts `plans` "pro"; Kimi K3.1), stated
+     * upfront: with paid plans on, a model the account's plan includes (Kimi on Plus, Max and the
+     * team tiers) carries the plan's weekly allowance and one without it points at the plans that
+     * carry it; otherwise the legacy dl Pro ration. `text` is one line to show as it is.
      */
-    proModels: await proModelsView(c, config, identity.githubId, allowance.plan),
+    proModels: await proModelsView(c, config, identity.githubId, allowance.plan, planState),
     /**
      * The free models with a weekly cap a person on every plan (GLM 5.3 Flash on Open Relay):
      * the cap in dollars and about how many tokens, what is left and when it resets, the model that
@@ -4960,11 +5024,46 @@ async function r1View(c: Ctx, githubId: number, person: PersonState | undefined,
   return { arm };
 }
 
-/** /v1/me `proModels`: every offered Pro-only model, with this person's ration. */
-async function proModelsView(c: Ctx, config: FreeConfig, githubId: number, plan: Plan) {
+/** /v1/me `proModels`: every offered Pro-only model, with the plan's allowance or the Pro ration. */
+async function proModelsView(c: Ctx, config: FreeConfig, githubId: number, plan: Plan, planState?: PlanState) {
   const models = offeredModels(config).filter((model) => proOnly(config, model));
   if (models.length === 0) return [];
   const isAdmin = c.config.adminGithubIds.has(githubId);
+  // Paid plans (plans.ts): a model the account's plan includes (Kimi K3.1 on Plus, Max and the
+  // team tiers) is shown with that plan's weekly allowance; a plan without it points at the
+  // plans that carry it, never at the retired dl Pro (ENG-886). An old dl Pro subscriber (legacy
+  // `plan` "pro" with no paid-plan tier) keeps the legacy ration below.
+  const legacyPro = plan === "pro" && (planState === undefined || planState.tier === "none");
+  if (config.paidPlans && !isAdmin && !legacyPro) {
+    const limits = planState !== undefined ? capacityLimits(planState, config, planState.extra) : [];
+    return models.map((model) => {
+      const limit = limits.find((entry) => entry.model === model.id);
+      if (limit !== undefined && limit.realTokens > 0) {
+        return {
+          id: model.id,
+          name: model.name,
+          provider: model.provider,
+          access: "pro" as const,
+          available: true,
+          usdPerWeek: null,
+          approxTokensPerWeek: limit.realTokens,
+          ration: null,
+          text: `${planDisplayName(model)} is included with your plan: ${allowanceTokens(limit.realTokens)} tokens a week (resets Mon 00:00 UTC).`,
+        };
+      }
+      return {
+        id: model.id,
+        name: model.name,
+        provider: model.provider,
+        access: "pro" as const,
+        available: false,
+        usdPerWeek: null,
+        approxTokensPerWeek: null,
+        ration: null,
+        text: proModelPlansText(model, config),
+      };
+    });
+  }
   const available = plan === "pro" || isAdmin;
   const weekUsd = available && !isAdmin ? await directory(c).personProviderWeek(githubId, c.now()) : undefined;
   return models.map((model) => {
@@ -4984,6 +5083,18 @@ async function proModelsView(c: Ctx, config: FreeConfig, githubId: number, plan:
       text: proModelText(model, available, approxTokensPerWeek, ration),
     };
   });
+}
+
+/** The /v1/me line for a model the account's plan doesn't include: the plans that carry it and their weekly allowance. */
+function proModelPlansText(model: FreeModel, config: FreeConfig): string {
+  const offers = STANDARD_PLANS.flatMap((tier) => {
+    const limit = planLimitFor(tier, model.id, config);
+    return limit !== undefined && limit.realTokens > 0 ? [`${planTitle(tier)} (${allowanceTokens(limit.realTokens)} tokens a week)`] : [];
+  });
+  const name = planDisplayName(model);
+  if (offers.length === 0) return `${name} isn't included in a plan right now.`;
+  const plans = offers.length === 1 ? offers[0]! : `${offers.slice(0, -1).join(", ")} and ${offers.at(-1)!}`;
+  return `${name} is on ${plans}. See the plans: https://dl.new/pricing`;
 }
 
 /** /v1/me `cappedModels`: every offered model with a per-person weekly cap that isn't Pro-only. */
@@ -6482,7 +6593,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
     if (!next) return undefined;
     const retry = (async (allowed?: boolean, elapsedMs?: number): Promise<Response> => {
       if (allowed !== true && c.now() - started >= budgetMs) {
-        return apiError(503, "upstream_timeout", "The model provider took too long. Try again.", { retryable: true, reason: "failover_budget" }, quota());
+        return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "failover_budget" }, quota());
       }
       const again = await reserveTry(next.model, next.provider);
       if (again instanceof Response) return again;
@@ -6500,7 +6611,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
     const elapsedMs = allowed && elapsedAtDecisionMs !== undefined ? elapsedAtDecisionMs : c.now() - started;
     const remainingMs = budgetMs - elapsedMs;
     if (!allowed && remainingMs <= 0) {
-      return apiError(503, "upstream_timeout", "The model provider took too long. Try again.", { retryable: true, reason: "failover_budget" }, quota());
+      return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "failover_budget" }, quota());
     }
     const hopTimeoutMs = (configuredMs: number) => Math.max(0, Math.min(configuredMs, remainingMs));
     const timing: AttemptTiming = { index: ++attemptCount };
@@ -6792,9 +6903,15 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // ultra-fast from the Fast weekly allowance, as before the two entries existed. Once the
   // account has Standard capacity, the old id is the Standard entry.
   if (requested.id === DEEPSEEK_MODEL && fastTier !== undefined && standardTier === undefined) requested = modelById(ULTRAFAST_MODEL)!;
-  // Claude Code gets DeepSeek only; OpenCode, Pi and Codex, every model.
+  // Claude Code gets DeepSeek and Kimi (on the plans that include Kimi); OpenCode, Pi, Codex and Grok, every model.
   if (harness && !HARNESS_FAMILIES[harness].includes(requested.family)) {
-    return apiError(400, "model_not_allowed", `Claude Code through dl is served by ${DEEPSEEK_MODEL} only.`, { allowed: [DEEPSEEK_MODEL] }, await headers());
+    const families = HARNESS_FAMILIES[harness];
+    const allowed = (await modelsFor(c, gate.config, identity.githubId, gate.person))
+      .filter((model) => families.includes(model.family) && !heldFromClient(model, gate.config.gpt6Clients, agent, isAdmin))
+      .map((model) => model.id);
+    const { product } = HARNESS_WORDS[harness];
+    const serves = `${planDisplayName(modelById(DEEPSEEK_MODEL)!)} and ${planDisplayName(modelById(PLAN_MODEL_KEYS.kimi)!)} (on Plus and Max)`;
+    return apiError(400, "model_not_allowed", `${product} through dl serves ${serves}, not ${planDisplayName(requested)}. Switch models in ${product} with /model.`, { allowed }, await headers());
   }
   // GPT-6 in Autopilot only (gpt6Clients "autopilot", gpt6-clients.ts): another agent's harness
   // key gets the provider limit's shape pointing at DeepSeek. Admins pass, for testing.
@@ -7126,12 +7243,25 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
   let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier);
   if (!serving) {
-    if (providerExhausted(requested.provider, gate.config, gate)) {
+    // ENG-898: say why no provider can serve instead of blaming a top-up whenever the credit
+    // pool is at 0. The credit pause is only the answer when every configured provider is out of
+    // credit (or off) and the model's own credit pool is the one exhausted; weekly caps and
+    // paused first-choice providers get their own wording.
+    const fastRoute = effective.id === ULTRAFAST_MODEL && fastTier !== undefined;
+    const blocks = noRouteBlocks(effective, gate.config, gate, { personId: identity.githubId, fast: fastRoute });
+    const configured = blocks.filter((entry) => entry.block !== "no_key");
+    const trackedCredit = effective.ultraFastOnly !== true && (effective.provider === "luminal" || effective.provider === "openai");
+    const ownOutOfCredit = blocks.some((entry) => entry.provider === effective.provider && entry.block === "out_of_credit");
+    const firstHeldByOther = blocks.some((entry) => entry.role === "first" && entry.block !== undefined && entry.block !== "no_key" && entry.block !== "out_of_credit");
+    const creditPaused = trackedCredit && ownOutOfCredit && !firstHeldByOther && configured.length > 0 && configured.every((entry) => entry.block === "out_of_credit" || entry.block === "paused");
+    if (creditPaused) {
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
-      const paused = await directory(c).creditPausedAlert(providerCredit(requested.provider, gate.config), c.now(), requested.provider === "openai" ? "openai" : "luminal");
+      const paused = await directory(c).creditPausedAlert(providerCredit(effective.provider, gate.config), c.now(), effective.provider === "openai" ? "openai" : "luminal");
       if (paused) await alert(c, [paused]);
       return apiError(503, "upstream_credit_exhausted", CREDIT_EXHAUSTED_MESSAGE, { reason: "credit_exhausted", pausedForEveryone: true, resetsAt: null }, await headers());
     }
+    const reasons = new Set(configured.map((entry) => entry.block).filter((block): block is ProviderBlock => block !== undefined));
+    if (reasons.size > 0) return apiError(503, "upstream_unavailable", noRouteMessage(planDisplayName(effective), reasons), { reason: "no_upstream" }, await headers());
     return apiError(503, "upstream_unavailable", "Our model provider isn't available right now. Try again later, or use your own key: /provider.", { reason: "no_upstream" }, await headers());
   }
   // Why free tokens are unavailable to a free-plan person right now, if they are: queued, or a

@@ -136,7 +136,7 @@ describe("Luminal errors (no automatic fallback)", () => {
     const response = await chat(service, token);
     assert.equal(response.status, 429);
     assert.equal(response.headers.get("retry-after"), "7");
-    assert.deepEqual(await errorOf(response), { code: "upstream_busy", message: "Our model provider is busy right now; retrying…", retryAfter: 7, retryable: true, upstream: "luminal" });
+    assert.deepEqual(await errorOf(response), { code: "upstream_busy", message: "Our model provider is busy right now. Try again in a moment.", retryAfter: 7, retryable: true, upstream: "luminal" });
     assert.equal(service.calls.openRouter.length, 0, "no switch to OpenRouter");
     const row = rows(service).at(-1)!;
     assert.equal(rows(service).length, before + 1);
@@ -171,12 +171,12 @@ describe("Luminal errors (no automatic fallback)", () => {
 
     service.setLuminal(() => new Response(JSON.stringify({ error: { message: "rate limit" } }), { status: 429, headers: { "retry-after": "1" } }));
     const busy = await errorOf(await chat(service, token));
-    assert.equal(busy.message, "Our model provider is busy right now; retrying…");
+    assert.equal(busy.message, "Our model provider is busy right now. Try again in a moment.");
 
     service.setLuminal(() => new Response("bad gateway", { status: 502 }));
     const paid = await errorOf(await chat(service, token));
     const admin = await errorOf(await chat(service, adminToken));
-    assert.equal(paid.message, "Our model provider is having trouble right now; retrying…");
+    assert.equal(paid.message, "Our model provider is having trouble right now. Try again in a moment.");
     assert.equal(admin.message, paid.message);
 
     for (const message of [busy.message, paid.message, admin.message, harnessKeyExpiredMessage("claude-code")]) {

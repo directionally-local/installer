@@ -60,6 +60,7 @@ describe("ENG-518: the failover budget", () => {
     const body = (await response.json()) as any;
     assert.equal(body.error.code, "upstream_timeout");
     assert.equal(body.error.reason, "failover_budget");
+    assert.equal(body.error.message, "Our model provider didn't answer in time. Try again in a moment.");
     assert.equal(service.calls.luminal.length, 0, "the second hop is never started");
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"]]);
   });

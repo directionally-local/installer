@@ -30,7 +30,7 @@ export const RESET_LABEL = "Mon 00:00 UTC";
 
 /** Default `freeEndsAt`: Tue 8 Dec 2026 00:00 UTC. */
 export const FREE_ENDS_AT = Date.UTC(2026, 11, 8);
-export const FREE_ENDED_MESSAGE = "dl.new is paid now. Pick a plan at dl.new to keep going.";
+export const FREE_ENDED_MESSAGE = "You don't have an active plan. Pick a plan at dl.new/pricing to keep going.";
 /** The refusal's code (402). */
 export const FREE_ENDED_CODE = "plan_required";
 
