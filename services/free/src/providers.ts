@@ -673,6 +673,66 @@ export function providerAllows(config: Partial<RegistrySettingsConfig>, id: Prov
 }
 
 /**
+ * ENG-880: one caller class whose usable routes must not be lost to a pause. The last-upstream
+ * guard checks every class, so a provider only Fast plans or an allowlist can reach is never
+ * counted as a Standard caller's fallback.
+ */
+export interface RouteCaller {
+  /** A representative account id (only the allowlist checks read it): non-allowlisted for the standard classes. */
+  personId: number;
+  /** Fast plan capacity, the `fast` flag routeServing takes. */
+  fast: boolean;
+  /** "free" for a caller without a paid plan or dl Pro (a Pro-only model is refused); undefined for a paid/admin caller. */
+  plan?: "free";
+}
+
+/** The caller classes the last-upstream guard protects: Free, Standard paid and Fast (non-allowlisted), plus an allowlisted Standard caller when any allowlist is set. */
+export function routeCallers(config: Partial<RegistrySettingsConfig>): RouteCaller[] {
+  const allowlisted = PROVIDERS.flatMap((spec) => providerAllowlist(config, spec.id));
+  const allowlist = new Set(allowlisted);
+  let personId = 1;
+  while (allowlist.has(personId)) personId += 1;
+  const callers: RouteCaller[] = [
+    { personId, fast: false, plan: "free" },
+    { personId, fast: false },
+    { personId, fast: true },
+  ];
+  if (allowlisted.length > 0) callers.push({ personId: allowlisted[0]!, fast: false });
+  return callers;
+}
+
+/**
+ * ENG-880: whether `provider` is a usable upstream of `model` for a caller of this class right
+ * now, by the same rules the request path uses: `upstreamBlock` (key, pause, model listed, credit
+ * and weekly budgets), `providerAllows` for a first-choice pilot and the Ultra Fast entry,
+ * pro-only models for a free caller, and OpenRouter's Standard-only last resort. Person-level
+ * caps, cooldowns and measured routing order are not part of this check.
+ */
+export function routeUsable(config: ProviderConfig & ProviderKeys, model: FreeModel, provider: string, spend: ProviderSpend, caller: RouteCaller): boolean {
+  if (!upstreamsOf(model).some((entry) => entry.provider === provider)) return false;
+  if (model.ultraFastOnly === true) {
+    return provider === "fireworks" && providerAllows(config, provider, caller.personId, caller.fast) && ultrafastBlock(config, model, spend) === undefined;
+  }
+  if (isRegistryProvider(model.provider)) {
+    // registryRoute: own provider and backups through upstreamBlock; a pro-only model refuses a free caller.
+    if (caller.plan === "free" && modelPlans(config, model) === "pro") return false;
+    return isProviderId(provider) && upstreamBlock(config, model, provider, spend) === undefined;
+  }
+  if (provider === "openai") return config.openaiApiKey !== undefined && (spend.usedUsd.openai ?? 0) < config.openaiCreditUsd;
+  if (provider === "luminal") return config.luminalApiKey !== undefined && (spend.usedUsd.luminal ?? 0) < config.luminalCreditUsd;
+  if (!isProviderId(provider)) return false;
+  if (!isFirstChoice(model, provider) && provider === "openrouter") {
+    // routeServing appends the cash-backed OpenRouter backup for Standard DeepSeek only; a pinned
+    // primaryUpstream="openrouter" reaches it on the Fast route too.
+    const primary = (config as { primaryUpstream?: string }).primaryUpstream;
+    if (model.id !== DEEPSEEK_MODEL || (caller.fast && primary !== "openrouter")) return false;
+    return providerAllows(config, provider, caller.personId, caller.fast) && upstreamBlock(config, model, provider, spend) === undefined;
+  }
+  // A firstChoice upstream: a gated pilot serves only its allowlist or a Fast plan.
+  return providerAllows(config, provider, caller.personId, caller.fast) && upstreamBlock(config, model, provider, spend) === undefined;
+}
+
+/**
  * The `firstChoice` upstreams (models.ts) of a model whose own provider isn't a registry one
  * (DeepSeek on Luminal) that can serve this caller now, in order; [] when none can or it has
  * none. The gated pilot upstream (Fireworks) is left out for everyone who isn't allowlisted or

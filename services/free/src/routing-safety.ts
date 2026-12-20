@@ -10,6 +10,7 @@
  */
 
 import { FREE_MODELS, modelById, upstreamsOf } from "./models.js";
+import { routeCallers, routeUsable, type ProviderConfig, type ProviderKeys, type ProviderSpend } from "./providers.js";
 
 /** One upstream, one model: pause it when more than this share of its requests failed… */
 export const AUTO_PAUSE_FAILURE_RATE = 0.2;
@@ -158,19 +159,31 @@ export function userErrorRollup(rows: ReadonlyArray<{ model: string; notices: nu
 }
 
 /**
- * ENG-588: the models a pause of `upstream` would leave with no upstream that can serve them.
- * Only models the upstream can serve now count (a model it is already blocked on loses nothing by
- * the pause), and `blocked(modelId, provider)` says an upstream can't serve the model now, as
- * providers.ts upstreamBlock does. Empty means the pause takes no model's last upstream away.
+ * ENG-588 / ENG-880: the models a pause of `upstream` would leave with no usable upstream for at
+ * least one protected caller class that could use it before (Free, Standard paid, Fast, and an
+ * allowlisted caller when an allowlist is set). Route-aware: a provider only Fast plans or an
+ * allowlist can reach (Fireworks for Standard DeepSeek) is not a Standard fallback, while a
+ * genuinely ungated backup (Fireworks for Hy4 Flash) counts. `alsoPaused` holds other providers
+ * paused in the same request or run, treated as gone too. Empty means the pause takes no class's
+ * last route away (it does not promise the remaining routes are healthy).
  */
-export function modelsLeftDark(upstream: string, blocked: (modelId: string, provider: string) => boolean): Array<{ id: string; name: string }> {
+export function modelsLeftDarkByRoute(
+  config: ProviderConfig & ProviderKeys,
+  spend: ProviderSpend,
+  upstream: string,
+  alsoPaused: ReadonlySet<string> = new Set(),
+): Array<{ id: string; name: string }> {
+  const callers = routeCallers(config);
   const out: Array<{ id: string; name: string }> = [];
   for (const model of FREE_MODELS) {
-    const providers: string[] = upstreamsOf(model).map((entry) => entry.provider);
+    const providers = upstreamsOf(model).map((entry) => entry.provider as string);
     if (!providers.includes(upstream)) continue;
-    if (blocked(model.id, upstream)) continue;
-    if (providers.some((provider) => provider !== upstream && !blocked(model.id, provider))) continue;
-    out.push({ id: model.id, name: model.name });
+    const losesLast = callers.some(
+      (caller) =>
+        routeUsable(config, model, upstream, spend, caller) &&
+        !providers.some((provider) => provider !== upstream && !alsoPaused.has(provider) && routeUsable(config, model, provider, spend, caller)),
+    );
+    if (losesLast) out.push({ id: model.id, name: model.name });
   }
   return out;
 }

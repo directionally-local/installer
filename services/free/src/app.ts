@@ -31,7 +31,7 @@ import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
-import { modelsLeftDark, userErrorRollup } from "./routing-safety.js";
+import { modelsLeftDarkByRoute, userErrorRollup } from "./routing-safety.js";
 import { policyOf, waitText } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { networkOf, rateLimitNetwork } from "./network.js";
@@ -4099,13 +4099,8 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
     // while only one is failing now; without this set the second job would pause too and leave the
     // model dark. Every upstream whose pause this run applied counts as gone for the next job.
     const pausedThisRun = new Set<string>();
-    const blocked = (modelId: string, provider: string) => {
-      if (pausedThisRun.has(provider)) return true;
-      const model = modelById(modelId);
-      return !model || upstreamBlock(config, model, provider as ProviderId, spend) !== undefined;
-    };
     for (const job of queue) {
-      const dark = modelsLeftDark(job.upstream, blocked);
+      const dark = modelsLeftDarkByRoute(config, spend, job.upstream, pausedThisRun);
       if (dark.length > 0) {
         await directoryStub.dropAutoPause(job.upstream, job.model, job.queueId);
         if (await directoryStub.claimGuardAlert(`last-upstream:${job.upstream}`, at, GUARD_ALERT_WINDOW_MS)) {
@@ -4188,7 +4183,7 @@ export function modelAvailability(config: FreeConfig, gate: ProviderGate): Model
     }
     const detail = route
       ? "Usable route: " + route.provider + " / " + route.model.id + (route.model.id !== model.id ? " (fallback)." : ".")
-      : upstreamsOf(model).map(({ provider }) => provider + ": " + (isProviderId(provider) ? upstreamBlock(config, model, provider, spend) ?? "not eligible for this route" : "no usable route")).join("; ");
+      : upstreamsOf(model).map(({ provider }) => provider + ": " + (isProviderId(provider) ? upstreamBlock(config, model, provider, spend) ?? (providerSpec(provider).allowlistedOnly === true ? "allowlisted/Fast-only for this route" : "not eligible for this route") : "no usable route")).join("; ");
     return { model: model.id, name: model.name, usable: route !== undefined, detail };
   });
 }
@@ -9105,16 +9100,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       if (pausing.size > 0 && !forced) {
         const state = await runtime(c);
         const dark = [...pausing]
-          .map((upstream) => {
-            // Every other upstream paused in this same request counts as gone; the one under test
-            // is the pause being judged, so it is not "another" upstream.
-            const blocked = (modelId: string, provider: string) => {
-              if (provider !== upstream && pausing.has(provider)) return true;
-              const model = modelById(modelId);
-              return !model || upstreamBlock(state.config, model, provider as ProviderId, state.providerSpend) !== undefined;
-            };
-            return { upstream, models: modelsLeftDark(upstream, blocked).map((model) => model.name) };
-          })
+          .map((upstream) => ({ upstream, models: modelsLeftDarkByRoute(state.config, state.providerSpend, upstream, pausing).map((model) => model.name) }))
           .filter((entry) => entry.models.length > 0);
         if (dark.length > 0) {
           const list = dark.map((entry) => `${entry.upstream} is the last upstream for ${entry.models.join(", ")}`).join("; ");
