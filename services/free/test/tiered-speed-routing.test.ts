@@ -209,21 +209,32 @@ describe("Tiered speed routing: ordering", () => {
     assert.deepEqual(result.status, { relace: "emergency", inferact: "first", deepinfra: "emergency", openrelay: "emergency" });
   });
 
-  it("paid: prefers a provider at the 300 target before one in the 200-300 band, then ranked speed", () => {
-    // Unlisted providers: the target band beats the floor band even when the floor-band one is listed.
-    const custom = tieredSpeedRules(readFreeConfig({ ...BASE_ENV, TIER_PRIORITY_PAID: "deepinfra" }));
-    const result = tierOrder({
+  it("paid: band before priority — a provider at 300+ beats a preferred one in the 200-300 band; priority breaks ties inside a band", () => {
+    // Relace at 320 (target band) is first even though Inferact is the preferred priority and 250
+    // is in the 200-300 band; inside the floor band priority puts Inferact before unlisted DeepInfra.
+    const bandFirst = tierOrder({
       modelId: MODEL,
       ownProvider: "luminal",
       tier: "paid",
-      rules: custom,
-      ready: ["deepinfra", "inferact", "relace"],
-      measures: measuresOf({ deepinfra: 250, inferact: 320, relace: 280 }),
-      states: statesOf("paid", { deepinfra: { below: false }, inferact: { below: false }, relace: { below: false } }),
+      rules,
+      ready: ["inferact", "relace", "deepinfra"],
+      measures: measuresOf({ inferact: 250, relace: 320, deepinfra: 280 }),
+      states: statesOf("paid", { inferact: { below: false }, relace: { below: false }, deepinfra: { below: false } }),
     });
-    // DeepInfra is preferred (priority) but in the 200-300 band; Inferact is at the 300+ target.
-    assert.equal(result.first, "deepinfra", "the priority list is the tier's stated preference");
-    assert.deepEqual(result.backups, ["inferact", "relace"]);
+    assert.equal(bandFirst.first, "relace");
+    assert.deepEqual(bandFirst.qualifying, ["relace", "inferact", "deepinfra"]);
+    // Same target band: priority breaks the tie, so Inferact (priority 0) is ahead of faster Relace.
+    const sameBand = tierOrder({
+      modelId: MODEL,
+      ownProvider: "luminal",
+      tier: "paid",
+      rules,
+      ready: ["inferact", "relace"],
+      measures: measuresOf({ inferact: 320, relace: 350 }),
+      states: statesOf("paid", { inferact: { below: false }, relace: { below: false } }),
+    });
+    assert.equal(sameBand.first, "inferact");
+    assert.deepEqual(sameBand.qualifying, ["inferact", "relace"]);
     // Without a priority preference, target band before floor band, then speed.
     const plain = tierOrder({ modelId: MODEL, ownProvider: "luminal", tier: "paid", rules: { ...rules, priority: { ...rules.priority, paid: [] } }, ready: ["relace", "inferact", "deepinfra"], measures: measuresOf({ relace: 280, inferact: 320, deepinfra: 250 }), states: statesOf("paid", { relace: { below: false }, inferact: { below: false }, deepinfra: { below: false } }) });
     assert.equal(plain.first, "inferact");
@@ -312,8 +323,8 @@ describe("Tiered speed routing: routeServing", () => {
     assert.deepEqual(route(config, gate, "paid"), { provider: "inferact", backups: ["relace", "deepinfra", "openrelay", "luminal", "openrouter"] });
     // Free: Open Relay first, DeepInfra, then the cash providers as emergency backups only.
     assert.deepEqual(route(config, gate, "free"), { provider: "openrelay", backups: ["deepinfra", "inferact", "relace", "luminal", "openrouter"] });
-    // Unknown tier defaults to the standard paying order.
-    assert.deepEqual(route(config, gate), { provider: "inferact", backups: ["relace", "deepinfra", "openrelay", "luminal", "openrouter"] });
+    // Unknown tier defaults to free (no paid routing without a known paying caller).
+    assert.deepEqual(route(config, gate), { provider: "openrelay", backups: ["deepinfra", "inferact", "relace", "luminal", "openrouter"] });
   });
 
   it("paid picks Relace when Inferact is below its floor or unmeasured; free picks DeepInfra when Open Relay is paused", () => {

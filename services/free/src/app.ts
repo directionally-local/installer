@@ -1679,7 +1679,7 @@ function routeServingCore(
       const plan = tierOrder({
         modelId: requested.id,
         ownProvider: requested.provider,
-        tier: tier ?? "paid",
+        tier: tier ?? "free",
         rules: tieredSpeedRules(config),
         ready,
         measures: view?.measures ?? {},

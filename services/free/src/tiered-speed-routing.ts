@@ -13,9 +13,9 @@
  *
  * Order among ready first-choice upstreams:
  *   1. qualifying = a valid recent measure and not flagged below the tier floor;
- *   2. preferred providers first in the tier's `tierPriority` order, then the rest: providers at
- *      or above the tier target before the ones only at the floor, then faster measured speed,
- *      then configured order;
+ *   2. providers at or above the tier target (paid 300+) before the ones only at the floor
+ *      (paid 200-300), then the tier's `tierPriority` order inside the same band, then faster
+ *      measured speed, then configured order;
  *   3. for free, providers in `tierExcludeFromFirst.free` (cash providers) only qualify when no
  *      other provider qualifies;
  *   4. everything else ready is an emergency backup, never removed: below-floor or excluded
@@ -172,12 +172,17 @@ export interface TierOrder {
   status: Record<string, "first" | "backup" | "emergency" | "unmeasured">;
 }
 
-/** Compare two candidates inside the qualifying band: priority order, then target band, then speed, then configured order. */
+/**
+ * Compare two qualifying candidates: the target band (paid 300+) before the floor band (200-300)
+ * first, then the tier's priority order inside the same band, then measured speed, then
+ * configured order. Band before priority: a paid caller gets a provider at 300+ before any in
+ * the 200-300 band; priority only breaks ties inside one band.
+ */
 function compareQualifying(a: TierCandidate, b: TierCandidate): number {
+  if (a.band !== b.band) return a.band - b.band;
   const pa = a.priority ?? Number.POSITIVE_INFINITY;
   const pb = b.priority ?? Number.POSITIVE_INFINITY;
   if (pa !== pb) return pa - pb;
-  if (a.band !== b.band) return a.band - b.band;
   if ((b.tokensPerSecond ?? 0) !== (a.tokensPerSecond ?? 0)) return (b.tokensPerSecond ?? 0) - (a.tokensPerSecond ?? 0);
   return a.order - b.order;
 }
