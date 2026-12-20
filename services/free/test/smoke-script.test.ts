@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEEPSEEK,
+  HY4,
+  KIMI,
   ULTRAFAST,
   EXPECTED_FAST_PLANS,
   EXPECTED_PLANS,
@@ -84,6 +86,7 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
   const webSessionToken = "web-session-token-789";
   const isAdmin = (h: Record<string, string>) => h.authorization === "Bearer admin-jwt-123" || h.authorization === "Bearer direct-admin-456";
   let startedEmail = "";
+  let cfg: ReturnType<typeof readConfig>;
   const fetchImpl = async (input: any, init: any = {}) => {
     const url = new URL(String(input));
     const headers: Record<string, string> = {};
@@ -107,6 +110,25 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
       if (model === overrides.failPlanModel && body?.max_tokens === 1) return json({ error: { code: "upstream_unavailable", message: "model down" } }, 503);
       if (model === overrides.fallbackPlanModel && body?.max_tokens === 1) return json({ choices: [{ message: { content: "" } }] }, 200, { "x-dl-fallback": DEEPSEEK });
       return json({ choices: [{ message: { content: "ok" } }] }, 200, model === overrides.fallbackModel ? { "x-dl-fallback": DEEPSEEK } : {});
+    }
+    if (url.pathname === "/anthropic/v1/messages") {
+      if (headers["x-api-key"] !== cfg.apiKey && headers["x-api-key"] !== cfg.fastApiKey) {
+        return json({ type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } }, 401);
+      }
+      if (headers["anthropic-version"] !== "2023-06-01") {
+        return json({ type: "error", error: { type: "invalid_request_error", message: "anthropic-version required" } }, 400);
+      }
+      const model = body?.model;
+      if (model === overrides.failModel) return json({ type: "error", error: { type: "api_error", message: "model down" } }, 503);
+      if (model === overrides.failPlanModel && body?.max_tokens === 1) return json({ type: "error", error: { type: "api_error", message: "model down" } }, 503);
+      if (model === overrides.fallbackPlanModel && body?.max_tokens === 1) {
+        return json({ type: "message", role: "assistant", model: body.model, content: [{ type: "text", text: "" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }, 200, { "x-dl-fallback": DEEPSEEK });
+      }
+      return json(
+        { type: "message", role: "assistant", model: body.model, content: [{ type: "text", text: body.max_tokens > 1 ? "ok" : "" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } },
+        200,
+        model === overrides.fallbackModel ? { "x-dl-fallback": DEEPSEEK } : {},
+      );
     }
     if (url.pathname === "/admin/session") {
       if (body?.refresh_token !== "refresh-token-123") return json({ error: { code: "invalid_grant", message: "bad refresh" } }, 401);
@@ -166,7 +188,7 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
     }
     return json({ error: { code: "not_found", message: url.pathname } }, 404);
   };
-  const cfg = readConfig(
+  cfg = readConfig(
     {
       SMOKE_API_BASE: "https://api.smoke.test",
       SMOKE_SITE_URL: "https://smoke.test",
@@ -249,7 +271,7 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     const { calls, fetchImpl, cfg } = fakeSite();
     const result = await runSmoke(cfg, { fetchImpl, now: NOW });
     assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
-    assert.equal(result.checks.length, 15, "10 checks + one 1-token probe per model id in /v1/plans (5)");
+    assert.equal(result.checks.length, 21, "10 checks + 10 plan probes (5 ids x 2 routes) + models:anthropic:content");
     assert.deepEqual(result.skipped.map((s) => s.name), ["checkout-test-mode"]);
     assert.equal(calls.some((c) => c.url.startsWith("/web/checkout/plan")), false, "no Checkout Session on prod");
     for (const path of ["/web/auth/email/start", "/web/auth/email/verify", "/v1/admin/email-capture", "/admin/e2e/plan", "/v1/cli-login/start", "/v1/cli-login/poll"]) {
@@ -259,20 +281,52 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     const chatCalls = calls.filter((c) => c.url === "/v1/chat/completions");
     const fullCalls = chatCalls.filter((c) => c.body?.max_tokens === 256);
     const oneTokenCalls = chatCalls.filter((c) => c.body?.max_tokens === 1);
+    const anthropicCalls = calls.filter((c) => c.url === "/anthropic/v1/messages");
+    const anthropicOneTokenCalls = anthropicCalls.filter((c) => c.body?.max_tokens === 1);
+    const anthropicContentCalls = anthropicCalls.filter((c) => c.body?.max_tokens === 256);
     const fullModels = fullCalls.map((c) => c.body?.model);
     assert.equal(fullModels.filter((m) => m === ULTRAFAST).length, 1, "models:fast must call ULTRAFAST");
     assert.equal(fullModels.filter((m) => m === DEEPSEEK).length, 1, "models:deepseek must call DEEPSEEK");
     assert.equal(fullCalls.length, 5, "ENG-766: reasoning models need room before content");
-    // Every model id /v1/plans lists gets a 1-token request (ENG-802), Fast ids with the Fast key.
+    // Every model id /v1/plans lists gets a 1-token request on both routes (ENG-802/ENG-828), Fast ids with the Fast key.
     assert.deepEqual(oneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4-flash", "z-ai/glm-5.3-flash"].sort());
+    assert.deepEqual(anthropicOneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4-flash", "z-ai/glm-5.3-flash"].sort());
+    assert.equal(anthropicContentCalls.length, 1, "models:anthropic:content calls DEEPSEEK with 256 tokens");
+    assert.equal(anthropicContentCalls[0]!.body?.model, DEEPSEEK);
+    for (const call of anthropicCalls) {
+      assert.equal(call.headers["anthropic-version"], "2023-06-01");
+      assert.equal(call.headers["x-api-key"], call.body?.model === ULTRAFAST ? cfg.fastApiKey : cfg.apiKey, call.body?.model);
+    }
     for (const call of oneTokenCalls) {
       const expectedKey = call.body?.model === ULTRAFAST ? "Bearer sk_fast_secret_456" : "Bearer sk_secret_key_123";
       assert.equal(call.headers.authorization, expectedKey, call.body?.model);
     }
-    assert.equal(result.checks.find((c) => c.name === `models:plan:${DEEPSEEK}`)?.ok, true);
-    assert.equal(result.checks.find((c) => c.name === `models:plan:${ULTRAFAST}`)?.ok, true);
+    assert.equal(result.checks.find((c) => c.name === `models:plan:openai:${DEEPSEEK}`)?.ok, true);
+    assert.equal(result.checks.find((c) => c.name === `models:plan:anthropic:${DEEPSEEK}`)?.ok, true);
+    assert.equal(result.checks.find((c) => c.name === `models:plan:openai:${ULTRAFAST}`)?.ok, true);
+    assert.equal(result.checks.find((c) => c.name === `models:plan:anthropic:${ULTRAFAST}`)?.ok, true);
+    const planChecks = result.checks.filter((c) => c.name.startsWith("models:plan:"));
+    assert.equal(planChecks.length, 10, "5 plan model ids x 2 routes");
+    for (const check of planChecks) {
+      assert.equal(typeof check.model, "string");
+      assert.ok(check.route === "openai" || check.route === "anthropic");
+      assert.equal(check.status, 200);
+      assert.equal(typeof check.latency_ms === "number" && Number.isInteger(check.latency_ms) && check.latency_ms >= 0, true);
+      assert.match(check.detail, new RegExp(`route=${check.route} status=200 latency=${check.latency_ms}ms`));
+    }
+    const anthropicContent = result.checks.find((c) => c.name === "models:anthropic:content")!;
+    assert.equal(anthropicContent.ok, true);
+    assert.equal(anthropicContent.model, DEEPSEEK);
+    assert.equal(anthropicContent.route, "anthropic");
+    assert.equal(anthropicContent.status, 200);
+    assert.equal(typeof anthropicContent.latency_ms === "number" && Number.isInteger(anthropicContent.latency_ms) && anthropicContent.latency_ms >= 0, true);
+    assert.match(anthropicContent.detail, /route=anthropic status=200 latency=/);
+    assert.ok(anthropicContent.detail.includes(`${DEEPSEEK} route=anthropic status=200 latency=${anthropicContent.latency_ms}ms`));
     assert.equal(calls.some((c) => c.url === "/v1/admin/config" && c.headers.authorization === "Bearer admin-jwt-123"), true);
     for (const secret of ["sk_secret_key_123", "sk_fast_secret_456", "refresh-token-123", "status-key-123", "admin-jwt-123"]) {
+      assert.equal(JSON.stringify(result).includes(secret), false, secret);
+    }
+    for (const secret of [cfg.apiKey, cfg.fastApiKey]) {
       assert.equal(JSON.stringify(result).includes(secret), false, secret);
     }
   });
@@ -302,19 +356,30 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.match(wrongPlan.checks.find((c) => c.name === "models:fast")!.detail, /expected a Fast plan/);
   });
 
-  it("fails the 1-token probe of a plan model id that is dead or falls back (ENG-802)", async () => {
+  it("fails the 1-token probe of a plan model id that is dead or falls back on both routes (ENG-802/ENG-828)", async () => {
     const dead = fakeSite({ failPlanModel: DEEPSEEK });
     const deadResult = await runSmoke(dead.cfg, { fetchImpl: dead.fetchImpl, now: NOW });
     assert.equal(deadResult.ok, false);
-    const check = deadResult.checks.find((c) => c.name === `models:plan:${DEEPSEEK}`)!;
-    assert.equal(check.ok, false);
-    assert.match(check.detail, /503/);
+    for (const route of ["openai", "anthropic"]) {
+      const check = deadResult.checks.find((c) => c.name === `models:plan:${route}:${DEEPSEEK}`)!;
+      assert.equal(check.ok, false);
+      assert.equal(check.model, DEEPSEEK);
+      assert.equal(check.route, route);
+      assert.equal(check.status, 503);
+      assert.equal(typeof check.latency_ms === "number" && check.latency_ms >= 0, true);
+      assert.match(check.detail, /503/);
+      assert.match(check.detail, new RegExp(`route=${route} status=503 latency=`));
+    }
     assert.equal(deadResult.checks.find((c) => c.name === "models:deepseek")?.ok, true, "the 256-token check still passed; the 1-token probe caught it");
 
     const fellBack = fakeSite({ fallbackPlanModel: ULTRAFAST });
     const fallbackResult = await runSmoke(fellBack.cfg, { fetchImpl: fellBack.fetchImpl, now: NOW });
     assert.equal(fallbackResult.ok, false);
-    assert.match(fallbackResult.checks.find((c) => c.name === `models:plan:${ULTRAFAST}`)!.detail, /fell back to deepseek/);
+    for (const route of ["openai", "anthropic"]) {
+      const check = fallbackResult.checks.find((c) => c.name === `models:plan:${route}:${ULTRAFAST}`)!;
+      assert.equal(check.ok, false);
+      assert.match(check.detail, /fell back to deepseek/);
+    }
 
     // A renamed id listed in /v1/plans gets probed too, whatever it is.
     const renamed = fakeSite();
@@ -330,7 +395,87 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     };
     const renamedResult = await runSmoke(renamed.cfg, { fetchImpl: renamedFetch, now: NOW });
     assert.equal(renamedResult.ok, false, "a renamed id fails the plans check");
-    assert.equal(renamedResult.checks.some((c) => c.name === "models:plan:deepseek/deepseek-v4.1-flash-9999" && c.ok), true, "the renamed id is probed and answers in the fake");
+    for (const route of ["openai", "anthropic"]) {
+      assert.equal(renamedResult.checks.some((c) => c.name === `models:plan:${route}:deepseek/deepseek-v4.1-flash-9999` && c.ok), true, `the renamed id is probed on ${route} and answers in the fake`);
+    }
+  });
+
+  it("reports structured fields for models:anthropic:content failures (missing key, empty content, thrown request)", async () => {
+    const site = fakeSite();
+    const missing = await runSmoke({ ...site.cfg, apiKey: "" }, { fetchImpl: site.fetchImpl, now: NOW });
+    const missingCheck = missing.checks.find((c) => c.name === "models:anthropic:content")!;
+    assert.equal(missingCheck.ok, false);
+    assert.equal(missingCheck.model, DEEPSEEK);
+    assert.equal(missingCheck.route, "anthropic");
+    assert.equal(missingCheck.status, 0);
+    assert.equal(typeof missingCheck.latency_ms === "number" && missingCheck.latency_ms >= 0, true);
+    assert.match(missingCheck.detail, /route=anthropic status=0 latency=/);
+    assert.match(missingCheck.detail, /missing SMOKE_API_KEY/);
+
+    const emptyFetch = async (input: any, init: any = {}) => {
+      const url = new URL(String(input));
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.pathname === "/anthropic/v1/messages" && body?.max_tokens === 256) {
+        return new Response(JSON.stringify({ type: "message", role: "assistant", model: body.model, content: [{ type: "text", text: "" }] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return site.fetchImpl(input, init);
+    };
+    const empty = await runSmoke(site.cfg, { fetchImpl: emptyFetch, now: NOW });
+    const emptyCheck = empty.checks.find((c) => c.name === "models:anthropic:content")!;
+    assert.equal(emptyCheck.ok, false);
+    assert.equal(emptyCheck.model, DEEPSEEK);
+    assert.equal(emptyCheck.route, "anthropic");
+    assert.equal(emptyCheck.status, 200);
+    assert.equal(typeof emptyCheck.latency_ms === "number" && emptyCheck.latency_ms >= 0, true);
+    assert.match(emptyCheck.detail, /route=anthropic status=200 latency=/);
+    assert.match(emptyCheck.detail, /200 but empty content/);
+
+    const throwFetch = async (input: any, init: any = {}) => {
+      const url = new URL(String(input));
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.pathname === "/anthropic/v1/messages" && body?.max_tokens === 256) throw new Error("socket hang up");
+      return site.fetchImpl(input, init);
+    };
+    const thrown = await runSmoke(site.cfg, { fetchImpl: throwFetch, now: NOW });
+    const thrownCheck = thrown.checks.find((c) => c.name === "models:anthropic:content")!;
+    assert.equal(thrownCheck.ok, false);
+    assert.equal(thrownCheck.model, DEEPSEEK);
+    assert.equal(thrownCheck.route, "anthropic");
+    assert.equal(thrownCheck.status, 0);
+    assert.equal(typeof thrownCheck.latency_ms === "number" && thrownCheck.latency_ms >= 0, true);
+    assert.match(thrownCheck.detail, /route=anthropic status=0 latency=/);
+    assert.match(thrownCheck.detail, /socket hang up/);
+  });
+
+  it("fails a plan model id when the Anthropic route is down or falls back, or its provider is gone on both routes (ENG-828)", async () => {
+    const anthropicDown = fakeSite({ failModel: KIMI });
+    const downResult = await runSmoke(anthropicDown.cfg, { fetchImpl: anthropicDown.fetchImpl, now: NOW });
+    assert.equal(downResult.ok, false);
+    const downCheck = downResult.checks.find((c) => c.name === `models:plan:anthropic:${KIMI}`)!;
+    assert.equal(downCheck.ok, false);
+    assert.equal(downCheck.model, KIMI);
+    assert.equal(downCheck.route, "anthropic");
+    assert.equal(downCheck.status, 503);
+    assert.match(downCheck.detail, /503/);
+    assert.ok(downCheck.detail.includes(KIMI));
+
+    const anthropicFallback = fakeSite({ fallbackModel: HY4 });
+    const fallbackResult = await runSmoke(anthropicFallback.cfg, { fetchImpl: anthropicFallback.fetchImpl, now: NOW });
+    assert.equal(fallbackResult.ok, false);
+    const fallbackCheck = fallbackResult.checks.find((c) => c.name === `models:plan:anthropic:${HY4}`)!;
+    assert.equal(fallbackCheck.ok, false);
+    assert.match(fallbackCheck.detail, /fell back to deepseek/);
+
+    // Removing a model's provider fails both routes and names the model.
+    const providerGone = fakeSite({ failModel: "tencent/hy4-flash" });
+    const goneResult = await runSmoke(providerGone.cfg, { fetchImpl: providerGone.fetchImpl, now: NOW });
+    assert.equal(goneResult.ok, false);
+    for (const route of ["openai", "anthropic"]) {
+      const check = goneResult.checks.find((c) => c.name === `models:plan:${route}:tencent/hy4-flash`)!;
+      assert.equal(check.ok, false);
+      assert.equal(check.status, 503);
+      assert.ok(check.detail.includes("tencent/hy4-flash"));
+    }
   });
 
   it("fails admin config when the refresh token is rejected or the config does not read", async () => {
@@ -608,14 +753,17 @@ describe("runSmoke: staging-only admin read and prod Fast skip (ENG-802)", () =>
     const result = await runSmoke(prodCfg, { fetchImpl, now: NOW });
     assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
     assert.equal(result.checks.some((c) => c.name === "models:fast"), false);
-    assert.equal(result.checks.some((c) => c.name === `models:plan:${ULTRAFAST}`), false);
+    assert.equal(result.checks.some((c) => c.name === `models:plan:openai:${ULTRAFAST}`), false);
+    assert.equal(result.checks.some((c) => c.name === `models:plan:anthropic:${ULTRAFAST}`), false);
     const warnings = result.skipped.filter((s) => s.detail.startsWith("WARNING"));
-    assert.deepEqual(warnings.map((s) => s.name).sort(), [`models:plan:${ULTRAFAST}`, "models:fast"].sort());
+    assert.deepEqual(warnings.map((s) => s.name).sort(), [`models:plan:openai:${ULTRAFAST}`, `models:plan:anthropic:${ULTRAFAST}`, "models:fast"].sort());
     assert.equal(warnings.every((s) => /SMOKE_FAST_API_KEY is not set/.test(s.detail)), true);
     assert.equal(calls.some((c) => c.url === "/v1/me"), false, "no Fast key to check /v1/me with");
     assert.equal(calls.some((c) => c.url === "/v1/chat/completions" && c.body?.model === ULTRAFAST), false);
-    // The other plan-model ids are still probed.
-    assert.equal(result.checks.some((c) => c.name === `models:plan:${DEEPSEEK}` && c.ok), true);
+    assert.equal(calls.some((c) => c.url === "/anthropic/v1/messages" && c.body?.model === ULTRAFAST), false);
+    // The other plan-model ids are still probed on both routes.
+    assert.equal(result.checks.some((c) => c.name === `models:plan:openai:${DEEPSEEK}` && c.ok), true);
+    assert.equal(result.checks.some((c) => c.name === `models:plan:anthropic:${DEEPSEEK}` && c.ok), true);
 
     // Once the secret exists the Fast checks run again and fail loudly when something is wrong.
     const notFast = fakeSite({ fastPlan: "plus" });
@@ -630,7 +778,13 @@ describe("runSmoke: staging-only admin read and prod Fast skip (ENG-802)", () =>
     const result = await runSmoke(stagingCfg, { fetchImpl, now: NOW });
     assert.equal(result.ok, false);
     assert.match(result.checks.find((c) => c.name === "models:fast")!.detail, /missing SMOKE_FAST_API_KEY/);
-    assert.match(result.checks.find((c) => c.name === `models:plan:${ULTRAFAST}`)!.detail, /missing SMOKE_FAST_API_KEY/);
+    for (const route of ["openai", "anthropic"]) {
+      const check = result.checks.find((c) => c.name === `models:plan:${route}:${ULTRAFAST}`)!;
+      assert.equal(check.ok, false);
+      assert.equal(check.status, 0);
+      assert.equal(check.latency_ms, 0);
+      assert.match(check.detail, /missing SMOKE_FAST_API_KEY/);
+    }
   });
 });
 

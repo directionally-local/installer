@@ -44,4 +44,8 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
 export function runSmoke(
   config: ReturnType<typeof readConfig>,
   options?: { fetchImpl?: typeof fetch; now?: number; clock?: () => number; sleep?: (ms: number) => Promise<void> },
-): Promise<{ ok: boolean; checks: Array<{ name: string; ok: boolean; detail: string }>; skipped: Array<{ name: string; detail: string }> }>;
+): Promise<{
+  ok: boolean;
+  checks: Array<{ name: string; ok: boolean; detail: string; model?: string; route?: string; status?: number; latency_ms?: number }>;
+  skipped: Array<{ name: string; detail: string }>;
+}>;
