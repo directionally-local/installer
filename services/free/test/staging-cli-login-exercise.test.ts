@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  deriveEmail,
   extractEmailCode,
   maskKey,
   parseArgs,
@@ -281,7 +282,28 @@ describe("staging-cli-login-exercise config", () => {
     assert.deepEqual(config.cliCmd, ["dl"]);
     assert.equal(config.noCli, false);
     assert.equal(config.phase, "main");
-    assert.match(config.email, /^exercise\+[a-z0-9]+@staging\.dl\.new$/);
+    assert.match(config.email, /^exercise-[a-z0-9]+@staging\.dl\.new$/);
+    assert.ok(!config.email.includes("+"));
+  });
+
+  it("derives unique, plus-free disposable emails that normalize to distinct inboxes", () => {
+    const normalize = (email: string) => {
+      const [local = "", domain = ""] = email.toLowerCase().split("@");
+      return `${local.split("+")[0]}@${domain}`;
+    };
+    const config = readExerciseConfig({}, {});
+    const cap = deriveEmail(config.email, "cap");
+    const cli = deriveEmail(config.email, "cli");
+    for (const email of [config.email, cap, cli]) {
+      assert.ok(!email.includes("+"), `${email} must not contain +`);
+      assert.match(email, /^[a-z0-9-]+@staging\.dl\.new$/);
+    }
+    assert.match(cap, /^exercise-[a-z0-9]+-cap-[a-z0-9]+@staging\.dl\.new$/);
+    assert.match(cli, /^exercise-[a-z0-9]+-cli-[a-z0-9]+@staging\.dl\.new$/);
+    assert.equal(new Set([config.email, cap, cli].map(normalize)).size, 3);
+    const legacy = deriveEmail("exercise+legacy@staging.dl.new", "cap");
+    assert.ok(!legacy.includes("+"));
+    assert.match(legacy, /^exercise-cap-[a-z0-9]+@staging\.dl\.new$/);
   });
 
   it("refuses prod API and site hosts", () => {

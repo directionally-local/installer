@@ -66,6 +66,7 @@ export interface LoginUpgradingStub {
 
 export function maskKey(key: string): string;
 export function extractEmailCode(text: string): string | null;
+export function deriveEmail(email: string, tag: string): string;
 export function parseCliLoginCode(output: string): string | null;
 export function parseArgs(argv: string[]): ExerciseArgs;
 export function readExerciseConfig(env?: Record<string, string | undefined>, args?: ExerciseArgs | string[]): ExerciseConfig;

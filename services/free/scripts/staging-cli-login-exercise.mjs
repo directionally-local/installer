@@ -139,7 +139,7 @@ export function readExerciseConfig(env = process.env, args = {}) {
   if (phase === "poll-step-d" && expect !== "expired" && expect !== "key") throw new Error("--phase=poll-step-d needs --expect=expired or --expect=key");
   const stateFile = String(parsed.stateFile || env.EXERCISE_STATE_FILE || "").trim();
   if ((phase === "prepare-step-d" || phase === "poll-step-d") && !stateFile) throw new Error(`--phase=${phase} needs --state-file=PATH`);
-  const email = String(parsed.email || env.EXERCISE_EMAIL || `exercise+${uniqueId()}@staging.dl.new`).trim();
+  const email = String(parsed.email || env.EXERCISE_EMAIL || `exercise-${uniqueId()}@staging.dl.new`).trim();
   if (!/^[^\s@]+@[^\s@]+$/.test(email)) throw new Error("--email must be an email address");
   const deviceName = String(parsed.deviceName || env.EXERCISE_DEVICE_NAME || DEFAULT_DEVICE_NAME).trim();
   if (!deviceName) throw new Error("--device-name must not be empty");
@@ -223,10 +223,14 @@ function createRecorder(log) {
   return { results, skipped, secrets, addSecret, sanitize, record, skip, guard, finish };
 }
 
-function deriveEmail(email, tag) {
-  const at = String(email).lastIndexOf("@");
-  if (at <= 0) return `exercise+${tag}-${uniqueId()}@staging.dl.new`;
-  return `${email.slice(0, at)}-${tag}@${email.slice(at + 1)}`;
+export function deriveEmail(email, tag) {
+  const value = String(email);
+  const at = value.lastIndexOf("@");
+  if (at <= 0) return `exercise-${tag}-${uniqueId()}@staging.dl.new`;
+  const local = value.slice(0, at);
+  const plus = local.indexOf("+");
+  const base = plus >= 0 ? local.slice(0, plus) : local;
+  return `${base}-${tag}-${uniqueId()}@${value.slice(at + 1)}`;
 }
 
 async function resolveAdminToken(config, fetchImpl, rec) {
