@@ -387,12 +387,12 @@ function dbOf(service: Service): DatabaseSync {
   return (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
 }
 
-function insertRequest(db: DatabaseSync, rows: { at: number; provider: string; completion?: number; ttft?: number | null; latency?: number | null; error?: number; status?: string }[]): void {
+function insertRequest(db: DatabaseSync, rows: { at: number; provider: string; completion?: number; ttft?: number | null; latency?: number | null; error?: number; status?: string; model?: string }[]): void {
   const insert = db.prepare(
     `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, upstream, ttft_ms, upstream_error)
      VALUES (100, 0, ?, ?, 1000, ?, 0, ?, 0.001, ?, ?, ?, ?, ?)`,
   );
-  for (const row of rows) insert.run(row.at, MODEL, row.completion ?? 30, row.completion ?? 30, row.status ?? "ok", row.latency === undefined ? 1000 : row.latency, row.provider, row.ttft === undefined ? 200 : row.ttft, row.error ?? 0);
+  for (const row of rows) insert.run(row.at, row.model ?? MODEL, row.completion ?? 30, row.completion ?? 30, row.status ?? "ok", row.latency === undefined ? 1000 : row.latency, row.provider, row.ttft === undefined ? 200 : row.ttft, row.error ?? 0);
 }
 
 describe("Tiered speed routing: recent measures", () => {
@@ -630,6 +630,39 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
     assert.equal(row.source, "traffic");
     assert.equal(row.samples, 10);
     assert.equal(row.tokens_per_second, 320);
+  });
+
+  it("Ultra Fast monitoring: rolling median against the 800 floor with 2-evaluation hysteresis, so one slow evaluation does not flag it", async () => {
+    const { service, admin } = await tieredWorld();
+    const db = dbOf(service);
+    // 10 ultra-fast requests: 300 tokens in 500 ms = 600 tok/s (below the 800 floor).
+    const seedUltra = (completion: number, ttft = 100, latency = 600) => {
+      db.prepare("DELETE FROM requests WHERE model = ?").run(ULTRAFAST);
+      insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: service.clock.now - 60_000 + i * 1000, provider: "fireworks", model: ULTRAFAST, completion, ttft, latency })));
+    };
+    seedUltra(300);
+    // Evaluation 1 at 600 tok/s: below the floor, streak 1, not flagged yet.
+    assert.equal((await chat(service, 101, "bob")).status, 200);
+    let ultra = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: admin } })).json()) as { routing: { tiered: { ultraFast: Record<string, any> } } };
+    assert.equal(ultra.routing.tiered.ultraFast.tokensPerSecond, 600);
+    assert.equal(ultra.routing.tiered.ultraFast.belowTarget, true);
+    assert.equal(ultra.routing.tiered.ultraFast.belowFloor, false);
+    // Evaluation 2 at 600: flagged below the 800 floor (2 consecutive evaluations).
+    advance(service);
+    assert.equal((await chat(service, 101, "bob")).status, 200);
+    ultra = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: admin } })).json()) as { routing: { tiered: { ultraFast: Record<string, any> } } };
+    assert.equal(ultra.routing.tiered.ultraFast.belowFloor, true);
+    // Back above the floor (450 tokens in 500 ms = 900 tok/s): one evaluation does not clear the flag, the second does.
+    seedUltra(450);
+    advance(service);
+    assert.equal((await chat(service, 101, "bob")).status, 200);
+    ultra = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: admin } })).json()) as { routing: { tiered: { ultraFast: Record<string, any> } } };
+    assert.equal(ultra.routing.tiered.ultraFast.tokensPerSecond, 900);
+    assert.equal(ultra.routing.tiered.ultraFast.belowFloor, true);
+    advance(service);
+    assert.equal((await chat(service, 101, "bob")).status, 200);
+    ultra = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: admin } })).json()) as { routing: { tiered: { ultraFast: Record<string, any> } } };
+    assert.equal(ultra.routing.tiered.ultraFast.belowFloor, false);
   });
 
   it("fails over a too-long prompt from the tier's first choice to the next in its order", async () => {

@@ -4823,6 +4823,54 @@ export class DirectoryObject extends DurableObject {
         }
       }
     }
+    // Ultra Fast monitoring: the same 2-evaluation hysteresis on the rolling median against
+    // `ultraFloorTps`, stored under tier "ultra" (routing itself is unchanged in this slice).
+    const ultraModel = modelById(ULTRAFAST_MODEL);
+    if (ultraModel) {
+      const ultraKey = `${ULTRAFAST_MODEL}|ultra`;
+      const existingOrder = orderRows.get(ultraKey);
+      const due = !existingOrder || now - existingOrder.evaluated_at >= rules.evaluationIntervalMs || now < existingOrder.evaluated_at;
+      const stateKey = tierStateKey(ULTRAFAST_MODEL, "ultra", "fireworks");
+      if (due) {
+        const previousRow = stateRows.get(stateKey);
+        const previous = previousRow ? { below: previousRow.below === 1, streak: previousRow.streak } : undefined;
+        const measureKeyUltra = measureKey(ULTRAFAST_MODEL, "fireworks", ultraModel.provider);
+        const measure = measures.get(measureKeyUltra) ?? this.#performanceMeasures(now).get(measureKeyUltra);
+        const tps = measure ? measure.tokensPerSecond : null;
+        // No measure at all does not flag (the route is monitored only; probes do not cover it).
+        const above = tps === null ? true : tps >= rules.ultraFloorTps;
+        const next = nextTierProviderState(previous, above, rules.switchEvaluations);
+        this.ctx.storage.sql.exec(
+          `INSERT INTO tier_speed_routing (model, tier, provider, below, streak, tokens_per_second, source, samples, measured_at, evaluated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (model, tier, provider) DO UPDATE SET below = excluded.below, streak = excluded.streak,
+             tokens_per_second = excluded.tokens_per_second, source = excluded.source, samples = excluded.samples,
+             measured_at = excluded.measured_at, evaluated_at = excluded.evaluated_at`,
+          ULTRAFAST_MODEL,
+          "ultra",
+          "fireworks",
+          next.below ? 1 : 0,
+          next.streak,
+          tps,
+          measure?.source ?? null,
+          measure?.sampleCount ?? null,
+          measure?.measuredAt ?? null,
+          now,
+        );
+        this.ctx.storage.sql.exec(
+          `INSERT INTO tier_speed_order (model, tier, first_choice, backups, evaluated_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(model, tier) DO UPDATE SET first_choice = excluded.first_choice, backups = excluded.backups, evaluated_at = excluded.evaluated_at`,
+          ULTRAFAST_MODEL,
+          "ultra",
+          tps !== null ? "fireworks" : null,
+          "[]",
+          now,
+        );
+        stateRows.set(stateKey, { model: ULTRAFAST_MODEL, tier: "ultra", provider: "fireworks", below: next.below ? 1 : 0, streak: next.streak, tokens_per_second: tps, source: measure?.source ?? null, samples: measure?.sampleCount ?? null, measured_at: measure?.measuredAt ?? null, evaluated_at: now });
+      }
+      const row = stateRows.get(stateKey);
+      states[stateKey] = { below: row?.below === 1, streak: row?.streak ?? 0 };
+    }
     return { measures: measuresRecord, states };
   }
 
@@ -4907,6 +4955,7 @@ export class DirectoryObject extends DurableObject {
     const ultraDay = dayMeasures.get(ultraKey);
     const ultraTps = ultraRecent?.tokensPerSecond ?? ultraDay?.tokensPerSecond ?? null;
     const ultraState = ultraFastStatus(ultraTps, rules);
+    const ultraStateRow = stateRows.find((entry) => entry.model === ULTRAFAST_MODEL && entry.tier === "ultra" && entry.provider === "fireworks");
     return {
       enabled: policy.tieredSpeedRouting === true,
       rules: {
@@ -4932,7 +4981,8 @@ export class DirectoryObject extends DurableObject {
         measuredAt: iso(ultraRecent?.measuredAt ?? ultraDay?.measuredAt),
         targetTps: ultraState.targetTps,
         floorTps: ultraState.floorTps,
-        belowFloor: ultraState.belowFloor,
+        // Hysteresis-held below-floor flag (2 evaluations, as Standard); belowTarget is immediate.
+        belowFloor: ultraStateRow ? ultraStateRow.below === 1 : ultraState.belowFloor,
         belowTarget: ultraState.belowTarget,
       },
     };

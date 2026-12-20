@@ -109,8 +109,8 @@ export interface TieredProviderState {
   streak: number;
 }
 
-/** The key of one (model, tier, provider) state in `TieredRoutingView.states` and the Directory table. */
-export function tierStateKey(modelId: string, tier: SpeedTier, provider: string): string {
+/** The key of one (model, tier, provider) state in `TieredRoutingView.states` and the Directory table ("ultra" for the Ultra Fast monitoring flag). */
+export function tierStateKey(modelId: string, tier: SpeedTier | "ultra", provider: string): string {
   return `${modelId}|${tier}|${provider}`;
 }
 
