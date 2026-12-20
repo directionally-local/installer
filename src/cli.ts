@@ -47,7 +47,8 @@ import { AUTOPILOT_ID, detectAgents, type DetectedAgent } from "./laptop/agent-c
 import { ensureAutopilot } from "./laptop/autopilot-install.js";
 import { freeTierAccessToken } from "./laptop/free-tier-token.js";
 import { launchDlKey, type LaunchAuthDeps } from "./laptop/launch-auth.js";
-import { browserSignIn, dlKeyOrSignIn, forgetDlKey, maskKey, planName, readDlKey, reportAgentRequest, type AgentRequest, type DlKey } from "./laptop/dl-key.js";
+import { browserSignIn, dlKeyOrSignIn, maskKey, planName, readDlKey, reportAgentRequest, type AgentRequest, type DlKey } from "./laptop/dl-key.js";
+import { logoutCommand } from "./laptop/logout.js";
 import { tryKeyOver } from "./laptop/try-key.js";
 import { firstTokens } from "./laptop/onboarding.js";
 import { weekStatus } from "./laptop/week-status.js";
@@ -104,7 +105,7 @@ On your laptop:
   dl autopilot [ARGS]     Autopilot here, downloaded the first time (dl -- ARGS also passes ARGS
                           to it); on your plan unless you've given it a provider of your own
   dl agents               how to start each coding agent found here on dl: dl claude, dl codex…
-  dl login                sign in to dl.new again (dl logout forgets the key on this computer)
+  dl login                sign in to dl.new again (dl logout revokes the key on this computer)
   dl agent                the coding agent plain dl opens on a GPU box, on its own model, and a
                           menu to change it: Autopilot (default), Claude Code, OpenCode or Pi.
                           The others are your own CLIs (install them yourself), started for one
@@ -368,6 +369,8 @@ export interface MainOptions {
   recordAgentUse?: (id: string) => Promise<void>;
   /** `dl login`; the browser sign-in unless replaced. */
   signIn?: (io: { out: (text: string) => void; err: (text: string) => void; color?: boolean }) => Promise<DlKey | undefined>;
+  /** `dl logout`; forgets the key on this computer and revokes it unless replaced. */
+  logout?: (io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** The dl key (`dl status`); dl's config unless replaced. */
   dlKey?: () => Promise<DlKey | undefined>;
   /** The agents found here (`dl status`, the router); detected unless replaced. */
@@ -602,16 +605,12 @@ export async function main(
     }
     return 0;
   }
-  // `dl login`: sign in to dl.new again (another account, or a new key); `dl logout` forgets the key here.
+  // `dl login`: sign in to dl.new again (another account, or a new key); `dl logout` forgets the key here and revokes it.
   if (argv[0] === "login" && argv.length === 1) {
     const color = (options.terminal ?? process.stdout.isTTY === true) && !process.env.NO_COLOR && process.env.TERM !== "dumb";
     return (await (options.signIn ?? ((signInIO) => browserSignIn(signInIO, { intro: false })))({ out: io.out, err: io.err, color })) ? 0 : 1;
   }
-  if (argv[0] === "logout" && argv.length === 1) {
-    await forgetDlKey();
-    io.out("  Signed out on this computer: dl's key is gone from here. It still works where you've pasted it; revoke it at dl.new/keys.\n");
-    return 0;
-  }
+  if (argv[0] === "logout" && argv.length === 1) return await (options.logout ?? logoutCommand)(io);
   // `dl proxy start|stop|status|run|install|uninstall` and `dl conductor`: desktop apps on the free tier.
   if (argv[0] === "proxy") return await proxyCommand(argv.slice(1), io);
   if (argv[0] === "conductor") return await conductorCommand(argv.slice(1), io);

@@ -118,6 +118,33 @@ describe("dl api-key", () => {
     assert.equal(bad.code, 2);
   });
 
+  it("revokes every key with the sign-in's access token (dl api-key revoke-all)", async () => {
+    const fake = fakeFetch({ "DELETE /v1/keys": { status: 200, body: { revoked: 3 } } });
+    const result = await run(["revoke-all"], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0]!.method, "DELETE");
+    assert.equal(fake.calls[0]!.url, `${ORIGIN}/v1/keys`);
+    assert.equal(fake.calls[0]!.auth, "Bearer access-1");
+    assert.match(result.out, /Revoked 3 keys on this account\./);
+    assert.equal((await run(["revoke-all", "extra"], {})).code, 2, "no arguments after revoke-all");
+  });
+
+  it("revokes every key with the dl key and forgets it (dl login accounts)", async () => {
+    const fake = fakeFetch({ "DELETE /v1/keys": { status: 200, body: { revoked: 2 } } });
+    let forgot = false;
+    const dlKey = async () => ({ key: KEY, baseUrl: "https://api.dl.new/", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" });
+    const result = await run(["revoke-all"], { fetch: fake.fetch, dlKey, forgetKey: async () => { forgot = true; } });
+    assert.equal(result.code, 0, result.err);
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0]!.url, "https://api.dl.new/v1/keys");
+    assert.equal(fake.calls[0]!.method, "DELETE");
+    assert.equal(fake.calls[0]!.auth, `Bearer ${KEY}`);
+    assert.equal(forgot, true);
+    assert.match(result.out, /Revoked 2 keys on this account, including this computer's\. Run dl login to sign in again\./);
+    assert.doesNotMatch(result.out, new RegExp(KEY));
+  });
+
   it("asks to sign in first when there is no sign-in and no terminal", async () => {
     const fake = fakeFetch({});
     const result = await run(["cursor"], { fetch: fake.fetch, token: async () => ({ ok: false, reason: "signed_out" }) });
