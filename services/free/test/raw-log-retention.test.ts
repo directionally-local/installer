@@ -198,3 +198,199 @@ describe("raw log retention", () => {
     for (const bad of ["7", "30", "-1", "x"]) assert.throws(() => readFreeConfig({ ...env, RAW_LOG_KEEP_DAYS: bad }), /RAW_LOG_KEEP_DAYS/);
   });
 });
+
+describe("request_finance (ENG-902)", () => {
+  type FinanceRow = {
+    id: number;
+    at: number;
+    account_id: number;
+    is_admin: number;
+    model: string;
+    provider: string;
+    status: string;
+    upstream_outcome: string | null;
+    prompt_tokens: number;
+    cached_tokens: number;
+    completion_tokens: number;
+    charged_tokens: number;
+    charged_usd: number;
+    supplier_cash_usd: number | null;
+    supplier_credit_usd: number | null;
+    currency: string;
+    rate_provenance: string;
+    schema_version: number;
+  };
+  const financeRows = (service: Service): FinanceRow[] =>
+    db(service).prepare("SELECT * FROM request_finance ORDER BY id").all() as FinanceRow[];
+
+  async function fresh() {
+    const service = await createService({ SPEED_PROBES: "false" });
+    const directory = service.directory();
+    await directory.admit({ githubId: 10, login: "p10", isAdmin: false, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, maxActive: 50, now: OLD - DAY });
+    return { service, directory };
+  }
+
+  it("writes one content-free row per request with exact values and provenance", async () => {
+    const { service, directory } = await fresh();
+    const base = {
+      githubId: 10,
+      isAdmin: false,
+      at: OLD,
+      model: MODEL,
+      promptTokens: 1000,
+      completionTokens: 50,
+      cachedTokens: 200,
+      chargedTokens: 1050,
+      costUsd: 0.02,
+      status: "ok",
+      latencyMs: 100,
+    };
+    await directory.recordRequest(base);
+    await directory.recordRequest({ ...base, at: OLD + 1, upstream: "luminal", creditUsd: 0.03, costUsd: 0.05 });
+    await directory.recordRequest({ ...base, at: OLD + 2, upstream: "luminal", costUsd: 0.04 });
+    // cached_tokens is clamped to prompt_tokens.
+    await directory.recordRequest({ ...base, at: OLD + 3, promptTokens: 100, cachedTokens: 500, chargedTokens: 150 });
+
+    const rows = financeRows(service);
+    assert.equal(rows.length, 4);
+    assert.deepEqual(
+      { ...rows[0]!, id: undefined },
+      {
+        id: undefined,
+        at: OLD,
+        account_id: 10,
+        is_admin: 0,
+        model: MODEL,
+        provider: "openrouter",
+        status: "ok",
+        upstream_outcome: "ok",
+        prompt_tokens: 1000,
+        cached_tokens: 200,
+        completion_tokens: 50,
+        charged_tokens: 1050,
+        charged_usd: 0.02,
+        supplier_cash_usd: 0.02,
+        supplier_credit_usd: null,
+        currency: "USD",
+        rate_provenance: "openrouter_cash",
+        schema_version: 1,
+      },
+    );
+    assert.equal(rows[1]!.provider, "luminal");
+    assert.equal(rows[1]!.supplier_cash_usd, null);
+    assert.equal(rows[1]!.supplier_credit_usd, 0.03);
+    assert.equal(rows[1]!.rate_provenance, "recorded_credit");
+    assert.equal(rows[2]!.provider, "luminal");
+    assert.equal(rows[2]!.supplier_cash_usd, null);
+    assert.equal(rows[2]!.supplier_credit_usd, null);
+    assert.equal(rows[2]!.rate_provenance, "unrecorded");
+    assert.equal(rows[3]!.prompt_tokens, 100);
+    assert.equal(rows[3]!.cached_tokens, 100, "cached clamped to prompt");
+
+    // A repeated settlement (same identity, no charge) leaves the row count unchanged.
+    await directory.recordRequest({ ...base, chargedTokens: 0, costUsd: 0 });
+    assert.equal(financeRows(service).length, 4);
+  });
+
+  it("supports half-open UTC [start, end) slices", async () => {
+    const { service, directory } = await fresh();
+    const t1 = OLD;
+    const t2 = OLD + 1000;
+    const t3 = OLD + 2000;
+    for (const at of [t1, t2, t3]) {
+      await directory.recordRequest({
+        githubId: 10,
+        isAdmin: false,
+        at,
+        model: MODEL,
+        promptTokens: 10,
+        completionTokens: 1,
+        cachedTokens: 0,
+        chargedTokens: 11,
+        costUsd: 0.001,
+        status: "ok",
+        latencyMs: 10,
+      });
+    }
+    const slice = db(service).prepare("SELECT at FROM request_finance WHERE at >= ? AND at < ? ORDER BY at").all(t2, t3) as { at: number }[];
+    assert.deepEqual(slice.map((row) => row.at), [t2], "start inclusive, end exclusive");
+  });
+
+  it("backfills retained raw rows and preserves them through pruning", async () => {
+    const { service, directory } = await fresh();
+    const database = db(service);
+    const insert = database.prepare(
+      `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, upstream, credit_usd, upstream_outcome)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insert.run(10, 0, OLD, MODEL, 1000, 10, 100, 1010, 0.01, "ok", "openrouter", 0, "ok");
+    insert.run(10, 0, OLD + 1000, MODEL, 500, 5, 50, 505, 0.02, "ok", "luminal", 0.03, "ok");
+    insert.run(10, 0, TODAY - DAY, MODEL, 200, 2, 20, 202, 0.005, "ok", "openrouter", 0, "ok");
+    // As if request_finance had never been built: empty it and clear the flag, then restart the DO.
+    database.exec("DELETE FROM request_finance");
+    database.exec("DELETE FROM settings WHERE key = 'request_finance:backfilled'");
+    const state = entry(service).state;
+    const rebuilt = new DirectoryObject(state as never, service.env as never);
+    (service.namespaces.DIRECTORY!.instances.get("directory") as { object: unknown }).object = rebuilt;
+
+    const before = financeRows(service);
+    assert.equal(before.length, 3);
+    assert.deepEqual(before.map((row) => [row.at, row.provider, row.rate_provenance]), [
+      [OLD, "openrouter", "openrouter_cash"],
+      [OLD + 1000, "luminal", "recorded_credit"],
+      [TODAY - DAY, "openrouter", "openrouter_cash"],
+    ]);
+    assert.equal(before[1]!.supplier_cash_usd, null);
+    assert.equal(before[1]!.supplier_credit_usd, 0.03);
+
+    const pruned = await service.directory().pruneRawLogs(TODAY, 35);
+    assert.equal(pruned.requests, 2, "raw rows older than the cutoff are pruned");
+    assert.equal(count(service, "requests"), 1);
+    assert.deepEqual(financeRows(service), before, "request_finance keeps the pruned rows exactly");
+  });
+
+  it("preserves every pruned request id and rolls back if preservation fails", async () => {
+    const { service, directory } = await fresh();
+    for (let i = 0; i < 5; i++) {
+      await directory.recordRequest({
+        githubId: 10,
+        isAdmin: false,
+        at: OLD + i * 1000,
+        model: MODEL,
+        promptTokens: 100,
+        completionTokens: 10,
+        cachedTokens: 10,
+        chargedTokens: 110,
+        costUsd: 0.01,
+        status: "ok",
+        latencyMs: 10,
+      });
+    }
+    const ids = (db(service).prepare("SELECT id FROM requests ORDER BY id").all() as { id: number }[]).map((row) => row.id);
+    const pruned = await directory.pruneRawLogs(TODAY, 35);
+    assert.equal(pruned.requests, 5);
+    const preserved = (db(service).prepare("SELECT id FROM request_finance ORDER BY id").all() as { id: number }[]).map((row) => row.id);
+    for (const id of ids) assert.ok(preserved.includes(id), `request ${id} preserved`);
+
+    // A failing preservation insert rolls the whole prune transaction back: nothing is deleted.
+    const { service: broken, directory: brokenDirectory } = await fresh();
+    for (let i = 0; i < 3; i++) {
+      await brokenDirectory.recordRequest({
+        githubId: 10,
+        isAdmin: false,
+        at: OLD + i * 1000,
+        model: MODEL,
+        promptTokens: 100,
+        completionTokens: 10,
+        cachedTokens: 10,
+        chargedTokens: 110,
+        costUsd: 0.01,
+        status: "ok",
+        latencyMs: 10,
+      });
+    }
+    db(broken).exec("DROP TABLE request_finance");
+    await assert.rejects(() => brokenDirectory.pruneRawLogs(TODAY, 35));
+    assert.equal(count(broken, "requests"), 3, "no raw row deleted when preservation fails");
+  });
+});

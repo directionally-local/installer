@@ -1595,6 +1595,35 @@ const SCHEMA = [
      p50 INTEGER,
      p95 INTEGER
    )`,
+  // ENG-902: content-free per-request financial detail, kept beyond the raw log's 35-day pruning.
+  // Token cache semantics: cached_tokens is a SUBSET of prompt_tokens (fresh = prompt - cached),
+  // and cached_tokens is clamped to [0, prompt_tokens]. This table is content-free: no prompts,
+  // source, bodies, secrets, emails, names or logins. It is never pruned by pruneRawLogs (kept
+  // independently of rawLogKeepDays) and is included in the nightly non-raw backup export.
+  // supplier_credit_usd is the recorded requests.credit_usd value (provider-reported where the
+  // provider reports cost, otherwise the configured-rate estimate; NULL when not recorded).
+  // Per-request rate-source provenance beyond that marker is not recorded yet (next slice).
+  `CREATE TABLE IF NOT EXISTS request_finance (
+     id                  INTEGER PRIMARY KEY,
+     at                  INTEGER NOT NULL,
+     account_id          INTEGER NOT NULL,
+     is_admin            INTEGER NOT NULL,
+     model               TEXT NOT NULL,
+     provider            TEXT NOT NULL,
+     status              TEXT NOT NULL,
+     upstream_outcome    TEXT,
+     prompt_tokens       INTEGER NOT NULL,
+     cached_tokens       INTEGER NOT NULL,
+     completion_tokens   INTEGER NOT NULL,
+     charged_tokens      INTEGER NOT NULL,
+     charged_usd         REAL NOT NULL,
+     supplier_cash_usd   REAL,
+     supplier_credit_usd REAL,
+     currency            TEXT NOT NULL DEFAULT 'USD',
+     rate_provenance     TEXT NOT NULL,
+     schema_version      INTEGER NOT NULL DEFAULT 1
+   )`,
+  `CREATE INDEX IF NOT EXISTS request_finance_at ON request_finance (at)`,
 ];
 
 /** Columns added after their table first shipped: added in place on start. */
@@ -1753,6 +1782,8 @@ const GRANT_HISTORY_READY = "rollup:grant_history";
 const RAW_ROLLUPS_READY = "rollup:raw_log";
 /** Set in `settings` once `burn_daily` has been built from the existing request log. */
 const BURN_DAILY_READY = "burn_daily:backfilled";
+/** ENG-902: one-time copy of the retained raw request log into request_finance. */
+const REQUEST_FINANCE_READY = "request_finance:backfilled";
 /** Set in `settings` once stored moderation evidence bullets are emptied and quotes cut from stored reasons. */
 const MODERATION_NO_QUOTES = "privacy:moderation_no_quotes";
 /** Rows of each raw table one `pruneRawLogs` call deletes at most: a short write, so requests queue behind it briefly. */
@@ -1881,6 +1912,7 @@ export class DirectoryObject extends DurableObject {
       this.#seedGrantHistory();
       this.#backfillRawRollups();
       this.#backfillBurnDaily();
+      this.#backfillRequestFinance();
       this.#dropModerationQuotes();
     });
   }
@@ -2094,6 +2126,34 @@ export class DirectoryObject extends DurableObject {
       );
       sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", BURN_DAILY_READY);
     });
+  }
+
+  /**
+   * ENG-902: copies the retained raw request log into `request_finance` once, before any pruning.
+   * INSERT OR IGNORE on the request id makes it idempotent and safe to re-run.
+   */
+  #backfillRequestFinance(): void {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", REQUEST_FINANCE_READY).toArray().length > 0) return;
+    this.ctx.storage.transactionSync(() => {
+      this.#backfillRequestFinanceRows(sql);
+      sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", REQUEST_FINANCE_READY);
+    });
+  }
+
+  /** The backfill insert itself, run inside the caller's transaction. */
+  #backfillRequestFinanceRows(sql: Sql): void {
+    sql.exec(
+      `INSERT OR IGNORE INTO request_finance (id, at, account_id, is_admin, model, provider, status, upstream_outcome, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, charged_usd, supplier_cash_usd, supplier_credit_usd, currency, rate_provenance, schema_version)
+       SELECT r.id, r.at, r.github_id, r.is_admin, r.model, COALESCE(r.upstream, 'openrouter'), r.status, r.upstream_outcome,
+              MAX(0, r.prompt_tokens), MAX(0, MIN(r.cached_tokens, r.prompt_tokens)), MAX(0, r.completion_tokens), r.charged_tokens, r.cost_usd,
+              CASE WHEN COALESCE(r.upstream, 'openrouter') = 'openrouter' THEN r.cost_usd ELSE NULL END,
+              CASE WHEN r.credit_usd IS NULL THEN NULL ELSE r.credit_usd END,
+              'USD',
+              CASE WHEN COALESCE(r.upstream, 'openrouter') = 'openrouter' THEN 'openrouter_cash' WHEN r.credit_usd IS NOT NULL THEN 'recorded_credit' ELSE 'unrecorded' END,
+              1
+         FROM requests r`,
+    );
   }
 
   /**
@@ -6244,11 +6304,12 @@ export class DirectoryObject extends DurableObject {
         return;
       }
       if (record.trustSession && !record.isAdmin && record.status !== "upstream_error") noteTrustSession(this.ctx.storage.sql, record.githubId, record.trustSession, record.at);
-      this.ctx.storage.sql.exec(
+      const requestId = this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
                                upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model,
                                received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id`,
         record.githubId,
         record.isAdmin ? 1 : 0,
         record.at,
@@ -6284,6 +6345,33 @@ export class DirectoryObject extends DurableObject {
         record.lastContentMs ?? null,
         record.attemptEndMs ?? null,
         record.speedTier ?? null,
+      ).one().id;
+      // ENG-902: content-free financial detail, kept beyond the raw log's pruning. INSERT OR IGNORE
+      // on the request id makes a replayed insert safe (no double count).
+      const financeProvider = record.upstream ?? "openrouter";
+      const financeCredit = typeof record.creditUsd === "number" ? record.creditUsd : null;
+      const financeProvenance = financeProvider === "openrouter" ? "openrouter_cash" : financeCredit !== null ? "recorded_credit" : "unrecorded";
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO request_finance (id, at, account_id, is_admin, model, provider, status, upstream_outcome, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, charged_usd, supplier_cash_usd, supplier_credit_usd, currency, rate_provenance, schema_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        requestId,
+        record.at,
+        record.githubId,
+        record.isAdmin ? 1 : 0,
+        record.model,
+        financeProvider,
+        record.status,
+        outcome,
+        Math.max(0, record.promptTokens),
+        Math.max(0, Math.min(record.cachedTokens, record.promptTokens)),
+        Math.max(0, record.completionTokens),
+        record.chargedTokens,
+        record.costUsd,
+        financeProvider === "openrouter" ? record.costUsd : null,
+        financeCredit,
+        "USD",
+        financeProvenance,
+        1,
       );
       // ENG-514: one row per provider attempt, in the same transaction as its request record.
       if (record.providerAttempt) recordProviderAttempt(this.ctx.storage.sql, record.providerAttempt);
@@ -7578,6 +7666,12 @@ export class DirectoryObject extends DurableObject {
     const cutoff = (Math.floor(now / DAY_MS) - keepDays) * DAY_MS;
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
+      // ENG-902: make sure the retained raw log is preserved in request_finance before any pruning
+      // (cheap when its flag is set).
+      if (sql.exec("SELECT 1 FROM settings WHERE key = ?", REQUEST_FINANCE_READY).toArray().length === 0) {
+        this.#backfillRequestFinanceRows(sql);
+        sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", REQUEST_FINANCE_READY);
+      }
       const rows = sql
         .exec<{ id: number; github_id: number; at: number; is_admin: number; paid: number; via_key: number }>(
           "SELECT id, github_id, at, is_admin, paid, via_key FROM requests WHERE at < ? ORDER BY at LIMIT ?",
@@ -7615,7 +7709,32 @@ export class DirectoryObject extends DurableObject {
           DL_ONLY_MIN_REQUESTS,
         );
       }
-      if (rows.length > 0) sql.exec("DELETE FROM requests WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(rows.map((row) => row.id)));
+      if (rows.length > 0) {
+        // ENG-902: preserve the selected rows' financial detail before deleting them. The selected
+        // ids are copied and verified; if any row is not preserved, throw so the transaction rolls
+        // back and nothing is deleted (the alarm retries next tick).
+        const ids = JSON.stringify(rows.map((row) => row.id));
+        sql.exec(
+          `INSERT OR IGNORE INTO request_finance (id, at, account_id, is_admin, model, provider, status, upstream_outcome, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, charged_usd, supplier_cash_usd, supplier_credit_usd, currency, rate_provenance, schema_version)
+           SELECT r.id, r.at, r.github_id, r.is_admin, r.model, COALESCE(r.upstream, 'openrouter'), r.status, r.upstream_outcome,
+                  MAX(0, r.prompt_tokens), MAX(0, MIN(r.cached_tokens, r.prompt_tokens)), MAX(0, r.completion_tokens), r.charged_tokens, r.cost_usd,
+                  CASE WHEN COALESCE(r.upstream, 'openrouter') = 'openrouter' THEN r.cost_usd ELSE NULL END,
+                  CASE WHEN r.credit_usd IS NULL THEN NULL ELSE r.credit_usd END,
+                  'USD',
+                  CASE WHEN COALESCE(r.upstream, 'openrouter') = 'openrouter' THEN 'openrouter_cash' WHEN r.credit_usd IS NOT NULL THEN 'recorded_credit' ELSE 'unrecorded' END,
+                  1
+             FROM requests r WHERE r.id IN (SELECT value FROM json_each(?))`,
+          ids,
+        );
+        const missing = sql
+          .exec<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM requests WHERE id IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT id FROM request_finance)",
+            ids,
+          )
+          .toArray()[0]?.n ?? 0;
+        if (missing > 0) throw new Error("request_finance_preservation_failed");
+        sql.exec("DELETE FROM requests WHERE id IN (SELECT value FROM json_each(?))", ids);
+      }
       // ENG-514: the provider-attempt ledger is raw log too, with no rollup to fall back on.
       const attempts = sql.exec("DELETE FROM provider_attempts WHERE id IN (SELECT id FROM provider_attempts WHERE at < ? ORDER BY at LIMIT ?) RETURNING 1", cutoff, PRUNE_BATCH_ROWS).toArray().length;
       const events = sql.exec("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE at < ? ORDER BY at LIMIT ?) RETURNING 1", cutoff, PRUNE_BATCH_ROWS).toArray().length;
