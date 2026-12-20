@@ -1654,7 +1654,9 @@ function noRouteBlocks(
     ];
   }
   const fallback = model.fallback !== undefined ? modelById(model.fallback) : undefined;
-  return fallback !== undefined && fallback.id !== model.id ? [...own, ...noRouteBlocks(fallback, config, gate, caller)] : own;
+  // A legacy model's fallback (GPT-6 -> DeepSeek) is served by the fallback's own provider only
+  // (usualServing's providerReady), never by its first-choice upstreams.
+  return fallback !== undefined && fallback.id !== model.id ? [...own, { provider: fallback.provider, role: "own", block: blockOf(fallback.provider) }] : own;
 }
 
 /** ENG-898: the 503 message when no provider can serve `name`, naming the reasons it can't. */
@@ -5033,8 +5035,8 @@ async function proModelsView(c: Ctx, config: FreeConfig, githubId: number, plan:
   // team tiers) is shown with that plan's weekly allowance; a plan without it points at the
   // plans that carry it, never at the retired dl Pro (ENG-886). An old dl Pro subscriber (legacy
   // `plan` "pro" with no paid-plan tier) keeps the legacy ration below.
-  const legacyPro = plan === "pro" && (planState === undefined || planState.tier === "none");
-  if (config.paidPlans && !isAdmin && !legacyPro) {
+  const legacyPro = !isAdmin && plan === "pro" && (planState === undefined || planState.tier === "none");
+  if (config.paidPlans && !legacyPro) {
     const limits = planState !== undefined ? capacityLimits(planState, config, planState.extra) : [];
     return models.map((model) => {
       const limit = limits.find((entry) => entry.model === model.id);
@@ -5049,6 +5051,19 @@ async function proModelsView(c: Ctx, config: FreeConfig, githubId: number, plan:
           approxTokensPerWeek: limit.realTokens,
           ration: null,
           text: `${planDisplayName(model)} is included with your plan: ${allowanceTokens(limit.realTokens)} tokens a week (resets Mon 00:00 UTC).`,
+        };
+      }
+      if (isAdmin) {
+        return {
+          id: model.id,
+          name: model.name,
+          provider: model.provider,
+          access: "pro" as const,
+          available: true,
+          usdPerWeek: null,
+          approxTokensPerWeek: null,
+          ration: null,
+          text: `${planDisplayName(model)} is available to admins.`,
         };
       }
       return {
@@ -6906,7 +6921,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // Claude Code gets DeepSeek and Kimi (on the plans that include Kimi); OpenCode, Pi, Codex and Grok, every model.
   if (harness && !HARNESS_FAMILIES[harness].includes(requested.family)) {
     const families = HARNESS_FAMILIES[harness];
-    const allowed = (await modelsFor(c, gate.config, identity.githubId, gate.person))
+    const listed = await modelsFor(c, gate.config, identity.githubId, gate.person);
+    const allowed = (await planModels(c, gate.config, identity.githubId, isAdmin, listed))
       .filter((model) => families.includes(model.family) && !heldFromClient(model, gate.config.gpt6Clients, agent, isAdmin))
       .map((model) => model.id);
     const { product } = HARNESS_WORDS[harness];
