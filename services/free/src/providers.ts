@@ -221,6 +221,35 @@ export type RegistrySettingsConfig = {
    * `firstChoicePercent` splits. Off (the default): routing is unchanged.
    */
   performanceRouting: boolean;
+  /**
+   * ENG-904: tiered minimum-speed routing for Standard DeepSeek (default false). On: the first
+   * choice is picked per caller tier (internal, paid, free) from each upstream's recent measured
+   * speed against the tier's floor, with hysteresis; providers below the floor or unmeasured are
+   * emergency backups only. Off: routing is unchanged.
+   */
+  tieredSpeedRouting: boolean;
+  /** ENG-904: the minimum recent median tok/s a first-choice upstream needs for each caller tier. */
+  "tierMinTokensPerSecond.internal": number;
+  "tierMinTokensPerSecond.paid": number;
+  "tierMinTokensPerSecond.free": number;
+  /** ENG-904: the paid tier's target speed (tok/s): providers at or above it rank before the rest of the tier's qualifiers. */
+  "tierTargetTokensPerSecond.paid": number;
+  /** ENG-904: preferred first-choice providers per tier, in order (listed before unlisted, list order first). */
+  "tierPriority.internal": readonly string[];
+  "tierPriority.paid": readonly string[];
+  "tierPriority.free": readonly string[];
+  /** ENG-904: providers never used as a first choice for free callers while a non-excluded provider qualifies (cash providers). */
+  "tierExcludeFromFirst.free": readonly string[];
+  /** ENG-904: how often (ms) the per-tier speed state is evaluated and the ranked order recorded. */
+  tierEvaluationIntervalMs: number;
+  /** ENG-904: consecutive evaluations above/below the floor needed to recover or demote a provider. */
+  tierSwitchEvaluations: number;
+  /** ENG-904: the recent-traffic window (ms) for the tier speed measure (30 to 60 minutes; default 45). */
+  tierMeasureWindowMs: number;
+  /** ENG-904: Ultra Fast measured median target (tok/s); monitoring only in this slice. */
+  ultraTargetTps: number;
+  /** ENG-904: Ultra Fast measured median floor (tok/s); below it is flagged in admin, routing unchanged. */
+  ultraFloorTps: number;
   /** GLM 5.3 Flash's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
   "modelPersonWeeklyUsd.glm-5.3-flash": number | undefined;
   /** Kimi K3.1 Pro's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
@@ -366,6 +395,21 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerModels.openrouter": [DEEPSEEK_MODEL],
   // ENG-781: performance routing off: today's firstChoicePercent routing applies.
   performanceRouting: false,
+  // ENG-904: tiered minimum-speed routing off: today's routing applies byte for byte.
+  tieredSpeedRouting: false,
+  "tierMinTokensPerSecond.internal": 300,
+  "tierMinTokensPerSecond.paid": 200,
+  "tierMinTokensPerSecond.free": 60,
+  "tierTargetTokensPerSecond.paid": 300,
+  "tierPriority.internal": ["inferact", "relace"],
+  "tierPriority.paid": ["inferact", "relace"],
+  "tierPriority.free": ["openrelay", "deepinfra"],
+  "tierExcludeFromFirst.free": ["inferact", "relace", "fireworks"],
+  tierEvaluationIntervalMs: 5 * 60_000,
+  tierSwitchEvaluations: 2,
+  tierMeasureWindowMs: 45 * 60_000,
+  ultraTargetTps: 1200,
+  ultraFloorTps: 800,
   "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
   "modelPersonWeeklyUsd.kimi-k3.1-pro": 0.25,
   "providerStatus.openrelay": "paused",

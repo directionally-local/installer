@@ -4,7 +4,7 @@ import { isEmailBlocklistEntry } from "./email-guard.js";
 import { BROADCAST_EMAIL_PROVIDERS } from "./email-budget.js";
 import { MAX_TRIAL_DAYS } from "./trials.js";
 import { FREE_PLAN_MODES } from "./free-plan.js";
-import { isFirstChoicePercent, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES } from "./providers.js";
+import { isFirstChoicePercent, isProviderId, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES } from "./providers.js";
 import { isProviderSlugList, isQuantizationList } from "./routing.js";
 import { isTopupPack } from "./topup-pack.js";
 import { STANDARD_PLANS, type StandardPlan } from "./plans.js";
@@ -210,6 +210,39 @@ export const RUNTIME_SETTINGS = {
    * every caller instead of the `firstChoicePercent` splits; the rest are backups in score order.
    */
   performanceRouting: { kind: "flag", env: "PERFORMANCE_ROUTING" },
+  /**
+   * ENG-904: tiered minimum-speed routing for Standard DeepSeek (default false). On: the first
+   * choice is per caller tier (internal, paid, free) from each upstream's recent median speed
+   * against the tier's floor, with 2-evaluation hysteresis; below-floor or unmeasured providers
+   * are emergency backups. Off: today's routing applies byte for byte.
+   */
+  tieredSpeedRouting: { kind: "flag", env: "TIERED_SPEED_ROUTING" },
+  /** ENG-904: minimum recent median tok/s for internal callers (admins and internal service accounts). */
+  "tierMinTokensPerSecond.internal": { kind: "count", env: "TIER_MIN_TOKENS_PER_SECOND_INTERNAL" },
+  /** ENG-904: minimum recent median tok/s for paying callers on an active paid plan. */
+  "tierMinTokensPerSecond.paid": { kind: "count", env: "TIER_MIN_TOKENS_PER_SECOND_PAID" },
+  /** ENG-904: minimum recent median tok/s for free callers. */
+  "tierMinTokensPerSecond.free": { kind: "count", env: "TIER_MIN_TOKENS_PER_SECOND_FREE" },
+  /** ENG-904: the paid tier's target speed (tok/s): providers at or above it rank before the rest of the tier's qualifiers. */
+  "tierTargetTokensPerSecond.paid": { kind: "count", env: "TIER_TARGET_TOKENS_PER_SECOND_PAID" },
+  /** ENG-904: preferred first-choice providers for internal callers, in order. */
+  "tierPriority.internal": { kind: "providers", env: "TIER_PRIORITY_INTERNAL" },
+  /** ENG-904: preferred first-choice providers for paying callers, in order. */
+  "tierPriority.paid": { kind: "providers", env: "TIER_PRIORITY_PAID" },
+  /** ENG-904: preferred first-choice providers for free callers, in order. */
+  "tierPriority.free": { kind: "providers", env: "TIER_PRIORITY_FREE" },
+  /** ENG-904: providers never used as a first choice for free callers while a non-excluded provider qualifies (cash providers). */
+  "tierExcludeFromFirst.free": { kind: "providers", env: "TIER_EXCLUDE_FROM_FIRST_FREE" },
+  /** ENG-904: how often (ms) the tier speed state is evaluated and the ranked order recorded (default 300000). */
+  tierEvaluationIntervalMs: { kind: "count", env: "TIER_EVALUATION_INTERVAL_MS" },
+  /** ENG-904: consecutive evaluations above/below the floor needed to recover or demote a provider (default 2). */
+  tierSwitchEvaluations: { kind: "count", env: "TIER_SWITCH_EVALUATIONS" },
+  /** ENG-904: recent-traffic window (ms) for the tier speed measure, 30 to 60 minutes (default 2700000); clamped to that range. */
+  tierMeasureWindowMs: { kind: "count", env: "TIER_MEASURE_WINDOW_MS" },
+  /** ENG-904: Ultra Fast measured speed target (tok/s, default 1200); monitoring only in this slice. */
+  ultraTargetTps: { kind: "count", env: "ULTRA_TARGET_TPS" },
+  /** ENG-904: Ultra Fast measured speed floor (tok/s, default 800); below it is flagged in admin, routing unchanged. */
+  ultraFloorTps: { kind: "count", env: "ULTRA_FLOOR_TPS" },
   /** DeepInfra "on" or "paused" (the default: nobody is served by it until the owner turns it on). */
   "providerStatus.deepinfra": { kind: "providerStatus", env: "DEEPINFRA_STATUS" },
   /** Prepaid DeepInfra credit, USD ($1,000 of promo credit by default). At 80% one alert; at 100% the model's next upstream serves. */
@@ -709,6 +742,11 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       const normalized = value.map((entry) => (typeof entry === "string" ? canonicalModelId(entry) : entry));
       return isRegistryModelList(normalized) ? normalized : "invalid";
     }
+    case "providers": {
+      if (!Array.isArray(value) || value.length > 50) return "invalid";
+      const ids = value.map((entry) => (typeof entry === "string" ? entry.trim().toLowerCase() : entry));
+      return ids.every((entry) => typeof entry === "string" && isProviderId(entry)) ? [...new Set(ids as string[])] : "invalid";
+    }
     case "githubIds": {
       if (!Array.isArray(value) || value.length > 500) return "invalid";
       const ids = value.map((v) => (typeof v === "string" && /^\d{1,16}$/.test(v.trim()) ? Number(v.trim()) : v));
@@ -781,6 +819,7 @@ const RULES: Record<Kind, string> = {
   providerStatus: '"on" or "paused"',
   providerPlans: '"pro" (dl Pro and admins only) or "all"',
   models: 'a list of the provider\'s model ids, e.g. ["moonshotai/kimi-k3.1-pro"], or [] for none',
+  providers: 'a list of provider ids, e.g. ["inferact", "relace"], or [] for none',
   githubIds: 'a list of up to 500 numeric GitHub ids, e.g. [12345, 67890], or [] for none',
   couponId: 'a Stripe coupon id (letters, digits, - and _), or "none" to turn the offer off',
   percent: 'a whole percent, 1 to 100',

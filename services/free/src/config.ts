@@ -7,7 +7,7 @@
 import { ALLOCATOR_MODES, type AllocatorMode } from "./allocator.js";
 import { detectionRulesFrom, type DetectionRules, type DetectionRulesStatus, type ThresholdKey } from "./detection-rules.js";
 import { DEFAULT_WEB_API_URL, DEFAULT_WEB_SIGNUP_URL } from "./web-signup.js";
-import { isFirstChoicePercent, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
+import { isFirstChoicePercent, isProviderId, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
 import { canonicalModelId } from "./models.js";
 import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type DataCollection, type Quantization } from "./routing.js";
 
@@ -1100,6 +1100,13 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     if (!ids.every((id) => Number.isSafeInteger(id) && id > 0)) throw new ConfigError(`${name} must be numeric GitHub ids (got "${raw}").`);
     return ids;
   };
+  const providers = (name: string, fallback: readonly string[]): readonly string[] => {
+    const raw = text(env[name]);
+    if (raw === undefined) return fallback;
+    const parts = raw.toLowerCase() === "none" ? [] : raw.split(/[\s,]+/).map((part) => part.trim()).filter(Boolean);
+    if (!parts.every((part) => isProviderId(part))) throw new ConfigError(`${name} must be a comma-separated list of provider ids (got "${raw}").`);
+    return [...new Set(parts)];
+  };
   return {
     "providerStatus.openrouter": status("OPENROUTER_STATUS", d["providerStatus.openrouter"]),
     "providerCredit.openrouter": amount(env.OPENROUTER_CREDIT_USD, d["providerCredit.openrouter"], "OPENROUTER_CREDIT_USD"),
@@ -1109,6 +1116,20 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerPlans.openrouter": plans("OPENROUTER_PLANS", d["providerPlans.openrouter"]),
     "providerModels.openrouter": list("OPENROUTER_MODELS", d["providerModels.openrouter"], isRegistryModelList, "a comma-separated list of OpenRouter model ids"),
     performanceRouting: flag(env.PERFORMANCE_ROUTING, d.performanceRouting, "PERFORMANCE_ROUTING"),
+    tieredSpeedRouting: flag(env.TIERED_SPEED_ROUTING, d.tieredSpeedRouting, "TIERED_SPEED_ROUTING"),
+    "tierMinTokensPerSecond.internal": whole(env.TIER_MIN_TOKENS_PER_SECOND_INTERNAL, d["tierMinTokensPerSecond.internal"], "TIER_MIN_TOKENS_PER_SECOND_INTERNAL"),
+    "tierMinTokensPerSecond.paid": whole(env.TIER_MIN_TOKENS_PER_SECOND_PAID, d["tierMinTokensPerSecond.paid"], "TIER_MIN_TOKENS_PER_SECOND_PAID"),
+    "tierMinTokensPerSecond.free": whole(env.TIER_MIN_TOKENS_PER_SECOND_FREE, d["tierMinTokensPerSecond.free"], "TIER_MIN_TOKENS_PER_SECOND_FREE"),
+    "tierTargetTokensPerSecond.paid": whole(env.TIER_TARGET_TOKENS_PER_SECOND_PAID, d["tierTargetTokensPerSecond.paid"], "TIER_TARGET_TOKENS_PER_SECOND_PAID"),
+    "tierPriority.internal": providers("TIER_PRIORITY_INTERNAL", d["tierPriority.internal"]),
+    "tierPriority.paid": providers("TIER_PRIORITY_PAID", d["tierPriority.paid"]),
+    "tierPriority.free": providers("TIER_PRIORITY_FREE", d["tierPriority.free"]),
+    "tierExcludeFromFirst.free": providers("TIER_EXCLUDE_FROM_FIRST_FREE", d["tierExcludeFromFirst.free"]),
+    tierEvaluationIntervalMs: whole(env.TIER_EVALUATION_INTERVAL_MS, d.tierEvaluationIntervalMs, "TIER_EVALUATION_INTERVAL_MS"),
+    tierSwitchEvaluations: whole(env.TIER_SWITCH_EVALUATIONS, d.tierSwitchEvaluations, "TIER_SWITCH_EVALUATIONS"),
+    tierMeasureWindowMs: whole(env.TIER_MEASURE_WINDOW_MS, d.tierMeasureWindowMs, "TIER_MEASURE_WINDOW_MS"),
+    ultraTargetTps: whole(env.ULTRA_TARGET_TPS, d.ultraTargetTps, "ULTRA_TARGET_TPS"),
+    ultraFloorTps: whole(env.ULTRA_FLOOR_TPS, d.ultraFloorTps, "ULTRA_FLOOR_TPS"),
     "modelPersonWeeklyUsd.glm-5.3-flash": usd(env.GLM_5_3_FLASH_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.glm-5.3-flash"]!, "GLM_5_3_FLASH_PERSON_WEEKLY_USD"),
     "modelPersonWeeklyUsd.kimi-k3.1-pro": usd(env.KIMI_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.kimi-k3.1-pro"]!, "KIMI_PERSON_WEEKLY_USD"),
     "providerStatus.openrelay": status("OPENRELAY_STATUS", d["providerStatus.openrelay"]),

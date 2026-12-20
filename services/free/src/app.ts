@@ -125,6 +125,7 @@ import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream,
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
 import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
+import { speedTierFor, tieredSpeedRules, tierOrder, type SpeedTier, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { sendDueClaimEmails } from "./claim-backfill.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
@@ -1378,6 +1379,8 @@ export interface Runtime {
   recentlyOk?: ProvidersRecentlyOk;
   /** ENG-781: measures and active first choices when `performanceRouting` is on. */
   performance?: PerformanceRoutingView;
+  /** ENG-904: recent speed measures and per-tier states when `tieredSpeedRouting` is on. */
+  tiered?: TieredRoutingView;
 }
 
 /**
@@ -1411,6 +1414,7 @@ export function runtime(c: Ctx): Promise<Runtime> {
           ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
           ...(gate.recentlyOk ? { recentlyOk: gate.recentlyOk } : {}),
           ...(gate.performance ? { performance: gate.performance } : {}),
+          ...(gate.tiered ? { tiered: gate.tiered } : {}),
         };
       });
   }
@@ -1423,7 +1427,7 @@ export async function alert(c: Ctx, alerts: readonly Alert[]): Promise<void> {
 }
 
 /** What the provider checks read from the request's runtime view. */
-type ProviderGate = { creditUsedUsd: number; openaiCreditUsedUsd: number; providerSpend?: ProviderSpend; cooledDown?: readonly string[]; recentlyOk?: ProvidersRecentlyOk; performance?: PerformanceRoutingView };
+type ProviderGate = { creditUsedUsd: number; openaiCreditUsedUsd: number; providerSpend?: ProviderSpend; cooledDown?: readonly string[]; recentlyOk?: ProvidersRecentlyOk; performance?: PerformanceRoutingView; tiered?: TieredRoutingView };
 
 /**
  * Open Relay asked for a wait (a 429 "retry after Ns"): requests skip it for that long (at most
@@ -1581,10 +1585,11 @@ function servingModel(
   fast = false,
   team = false,
   promptTokens?: number,
+  tier?: SpeedTier,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
   const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens), gate.cooledDown ?? []);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier), gate.cooledDown ?? []);
 }
 
 /**
@@ -1629,6 +1634,7 @@ function routeServingCore(
   recentlyOk?: readonly ProviderId[],
   team = false,
   promptTokens?: number,
+  tier?: SpeedTier,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   // ENG-189: a team seat's DeepSeek is costed on Luminal and Autoloops, so its traffic must not
   // ride the global split (or the owner's `primaryUpstream` pin) to Open Relay or DeepInfra.
@@ -1661,6 +1667,35 @@ function routeServingCore(
     // (`fast`) reaches the gated Ultra-fast upstream; a standard plan never does.
     const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId, fast);
     const usual = usualServing(requested, gate, config);
+    // ENG-904: with `tieredSpeedRouting` on, Standard DeepSeek's first choice is picked per caller
+    // tier from each ready first-choice upstream's recent measured speed against the tier's floor,
+    // with hysteresis held by the Directory object. Below-floor or unmeasured upstreams stay as
+    // emergency backups; the model's own provider and OpenRouter remain the existing backups. A
+    // Fast plan or an allowlisted pilot (Fireworks) keeps today's gated routing.
+    const tieredOn = config.tieredSpeedRouting === true && !fast && !ready.some((provider) => providerSpec(provider).allowlistedOnly === true);
+    if (tieredOn) {
+      const view = gate.tiered;
+      const same = usual && !usual.fallback ? usual : undefined;
+      const plan = tierOrder({
+        modelId: requested.id,
+        ownProvider: requested.provider,
+        tier: tier ?? "paid",
+        rules: tieredSpeedRules(config),
+        ready,
+        measures: view?.measures ?? {},
+        states: view?.states ?? {},
+      });
+      if (plan.first !== undefined) {
+        const first = plan.first as ProviderId;
+        const backups: Upstream[] = plan.backups.filter((provider) => provider !== first);
+        if (same && same.provider !== first && !backups.includes(same.provider)) backups.push(same.provider);
+        return { model: onUpstream(requested, first), provider: first, fallback: false, backups };
+      }
+      if (same) return ready.length > 0 ? { ...same, backups: [...(same.backups ?? []), ...ready] } : same;
+      const [nextFirst, ...afterFirst] = ready;
+      if (nextFirst) return { model: onUpstream(requested, nextFirst), provider: nextFirst, fallback: false, backups: afterFirst };
+      return usual;
+    }
     // ENG-781: with `performanceRouting` on, the best measured ready first-choice upstream is
     // first for every eligible caller (reliability then speed; the active choice held with
     // hysteresis by the Directory object), replacing the firstChoicePercent splits and the ENG-709
@@ -6026,7 +6061,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
     return apiError(402, "try_model_limited", tryModelLimitedMessage(askedModel?.name ?? askedId ?? "That model"), { signIn: true, model: askedId ?? null }, quota());
   }
   const requested = modelById(DEEPSEEK_MODEL)!;
-  const serving = servingModel(requested, gate, config, undefined, false, false);
+  const serving = servingModel(requested, gate, config, undefined, false, false, undefined, "free");
   if (!serving) return apiError(503, "upstream_unavailable", "Our model provider isn't available right now. Try again later, or use your own key: /provider.", { reason: "no_upstream" }, quota());
   const stream = body.stream === true;
   body.stream = stream;
@@ -6692,9 +6727,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   if (gate.paused) return pausedError(await headers());
   const promptEstimate = estimatePromptTokens(bodyBytes);
   const promptTokens = realisticPromptTokens(promptEstimate);
+  // ENG-904: the caller's speed tier: internal (admin or internal service account), paid (an
+  // active paid plan; trials count as free), else free.
+  const speedTier: SpeedTier = speedTierFor({ unmetered, paidPlan: paidPlan !== undefined, trial: trialMeter !== undefined });
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier);
   if (!serving) {
     if (providerExhausted(requested.provider, gate.config, gate)) {
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
@@ -6881,7 +6919,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return planRefusalResponse(next, quotaHeaders(reservation.allowance));
     }
     const nextModel = modelById(next.model)!;
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier);
     if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     planServe = next;
     requested = nextModel;

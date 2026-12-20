@@ -89,6 +89,32 @@ export const PROVIDER_SCHEMA = [
      streak       INTEGER NOT NULL DEFAULT 0,
      evaluated_at INTEGER NOT NULL DEFAULT 0
    )`,
+  // ENG-904: tiered minimum-speed routing state, per model, caller tier and upstream: whether the
+  // upstream is currently flagged below its tier floor (or unmeasured), the consecutive evaluation
+  // streak toward flipping that flag, and the measure the last evaluation saw.
+  `CREATE TABLE IF NOT EXISTS tier_speed_routing (
+     model             TEXT NOT NULL,
+     tier              TEXT NOT NULL,
+     provider          TEXT NOT NULL,
+     below             INTEGER NOT NULL DEFAULT 0,
+     streak            INTEGER NOT NULL DEFAULT 0,
+     tokens_per_second REAL,
+     source            TEXT,
+     samples           INTEGER,
+     measured_at       INTEGER,
+     evaluated_at      INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (model, tier, provider)
+   ) WITHOUT ROWID`,
+  // ENG-904: the ranked order a tier evaluation came out with (the shadow log): chosen first
+  // choice, ordered backups (JSON array) and when it was evaluated, per model and tier.
+  `CREATE TABLE IF NOT EXISTS tier_speed_order (
+     model        TEXT NOT NULL,
+     tier         TEXT NOT NULL,
+     first_choice TEXT,
+     backups      TEXT NOT NULL DEFAULT '[]',
+     evaluated_at INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (model, tier)
+   ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS burn_daily (
      day          INTEGER NOT NULL,
      github_id    INTEGER NOT NULL,
@@ -485,6 +511,95 @@ export function median(values: readonly number[]): number | null {
   const sorted = [...values].sort((a, b) => a - b);
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
+}
+
+// ─── ENG-904: recent speed measures for tiered routing ───────────────────────
+
+/** ENG-904: an upstream's recent speed measure: median tok/s over a short recent window. */
+export interface SpeedMeasure {
+  tokensPerSecond: number;
+  ttftMs: number | null;
+  /** Completed speed samples the median came from. */
+  sampleCount: number;
+  source: "traffic" | "probes";
+  /** When the newest sample used was taken (Unix ms). */
+  measuredAt: number;
+  /** The window the measure looked at (ms). */
+  windowMs: number;
+}
+
+/** ENG-904: completed real-traffic requests (completion ≥ 20 tokens) needed in the recent window before traffic measures speed. */
+export const RECENT_TRAFFIC_MIN_REQUESTS = 10;
+/** ENG-904: ok probes needed in the window before probes measure speed. */
+export const RECENT_MIN_PROBES = 3;
+
+/** Recent measures of every model upstream (ENG-904): see recentUpstreamMeasure. */
+export function recentMeasures(sql: Sql, now: number, windowMs: number): Map<string, SpeedMeasure> {
+  const out = new Map<string, SpeedMeasure>();
+  for (const model of FREE_MODELS) {
+    for (const { provider } of upstreamsOf(model)) {
+      if (!(PROVIDER_IDS as readonly string[]).includes(provider)) continue;
+      const measure = recentUpstreamMeasure(sql, model.id, provider, now, windowMs);
+      if (measure) out.set(measureKey(model.id, provider, model.provider), measure);
+    }
+  }
+  return out;
+}
+
+/**
+ * ENG-904: one upstream's recent speed over the last `windowMs`. Real traffic when at least
+ * RECENT_TRAFFIC_MIN_REQUESTS completed requests (upstream ok, ttft and latency known, completion
+ * ≥ SPEED_MIN_TOKENS) fall in the window; else its probes when at least RECENT_MIN_PROBES ok
+ * probes fall in the window, or in the last 24 hours when the window has fewer (thin traffic).
+ * Undefined with neither: never first choice.
+ */
+function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now: number, windowMs: number): SpeedMeasure | undefined {
+  const since = now - windowMs;
+  const traffic = sql
+    .exec<{ at: number; ttft_ms: number | null; latency_ms: number | null; completion_tokens: number; upstream_error: number }>(
+      `SELECT at, ttft_ms, latency_ms, completion_tokens, upstream_error FROM requests
+       WHERE model = ? AND at >= ? AND upstream = ? AND status != 'abandoned' ORDER BY at DESC LIMIT ${TRAFFIC_SAMPLE}`,
+      modelId,
+      since,
+      provider,
+    )
+    .toArray();
+  const completed = traffic.filter((row) => row.upstream_error === 0 && row.ttft_ms !== null && row.latency_ms !== null && row.latency_ms > row.ttft_ms && row.completion_tokens >= SPEED_MIN_TOKENS);
+  if (completed.length >= RECENT_TRAFFIC_MIN_REQUESTS) {
+    const speeds = completed.map((row) => (row.completion_tokens * 1000) / (row.latency_ms! - row.ttft_ms!));
+    const ttfts = completed.map((row) => row.ttft_ms!);
+    return {
+      tokensPerSecond: roundTo(median(speeds), 1) ?? 0,
+      ttftMs: roundTo(median(ttfts), 0),
+      sampleCount: completed.length,
+      source: "traffic",
+      measuredAt: completed[0]!.at,
+      windowMs,
+    };
+  }
+  const probesFor = (sinceAt: number): SpeedMeasure | undefined => {
+    const probes = sql
+      .exec<{ at: number; ok: number; ttft_ms: number | null; tokens_per_second: number | null }>(
+        "SELECT at, ok, ttft_ms, tokens_per_second FROM provider_probes WHERE model = ? AND provider = ? AND at >= ? ORDER BY at DESC",
+        modelId,
+        provider,
+        sinceAt,
+      )
+      .toArray();
+    const good = probes.filter((row) => row.ok === 1 && row.tokens_per_second !== null && Number.isFinite(row.tokens_per_second) && row.tokens_per_second > 0);
+    if (good.length < RECENT_MIN_PROBES) return undefined;
+    const speeds = good.map((row) => row.tokens_per_second!);
+    const ttfts = good.map((row) => row.ttft_ms).filter((value): value is number => value !== null);
+    return {
+      tokensPerSecond: roundTo(median(speeds), 1) ?? 0,
+      ttftMs: roundTo(median(ttfts), 0),
+      sampleCount: good.length,
+      source: "probes",
+      measuredAt: good[0]!.at,
+      windowMs: now - sinceAt,
+    };
+  };
+  return probesFor(since) ?? probesFor(now - DAY_MS);
 }
 
 function roundTo(value: number | null, digits: number): number | null {
