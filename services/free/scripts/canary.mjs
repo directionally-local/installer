@@ -248,6 +248,9 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     fastApiKey: credential(env, "SMOKE_FAST_API_KEY"),
     claudeKey,
     slackWebhook: String(env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL ?? "").trim(),
+    githubToken: String(env.GITHUB_TOKEN ?? "").trim(),
+    githubRepository: String(env.GITHUB_REPOSITORY ?? "").trim(),
+    githubApiUrl: String(env.GITHUB_API_URL || "https://api.github.com").trim().replace(/\/+$/, ""),
   };
 }
 
@@ -332,9 +335,71 @@ export function parseVersionList(json) {
   for (const v of list) {
     const id = v?.id ?? v?.version_id ?? v?.versionId;
     if (typeof id !== "string" || !id) continue;
-    entries.push({ id, createdOn: String(v?.metadata?.created_on ?? v?.created_on ?? v?.createdOn ?? "") });
+    entries.push({
+      id,
+      createdOn: String(v?.metadata?.created_on ?? v?.created_on ?? v?.createdOn ?? ""),
+      message: String(v?.annotations?.["workers/message"] ?? ""),
+      triggeredBy: String(v?.annotations?.["workers/triggered_by"] ?? ""),
+    });
   }
   return entries;
+}
+
+/** Wrangler's source label for a deployment/version (getVersionSource/formatSource/formatTrigger). */
+export function deploymentSourceLabel(input) {
+  const node = input && typeof input === "object" ? input : {};
+  const annotations = node.annotations && typeof node.annotations === "object" ? node.annotations : {};
+  const triggeredBy = present(node.triggeredBy) ? node.triggeredBy : present(annotations["workers/triggered_by"]) ? annotations["workers/triggered_by"] : "";
+  if (present(triggeredBy)) {
+    if (triggeredBy === "upload") return "Upload";
+    if (triggeredBy === "secret") return "Secret Change";
+    if (triggeredBy === "rollback") return "Rollback";
+    if (triggeredBy === "promotion") return "Promotion";
+    return `Unknown (${triggeredBy})`;
+  }
+  const source = present(node.source) ? node.source : "";
+  if (present(source)) {
+    if (source === "api") return "API";
+    if (source === "dash") return "Dashboard";
+    if (source === "wrangler") return "Wrangler";
+    if (source === "terraform") return "Terraform";
+    return `Other (${source})`;
+  }
+  return "Unknown";
+}
+
+/** Provenance fields from a `wrangler deployments status --json` answer. */
+export function parseDeploymentProvenance(json) {
+  const node = json && typeof json === "object" && !Array.isArray(json) ? json : {};
+  const annotations = node.annotations && typeof node.annotations === "object" ? node.annotations : {};
+  const status = parseDeploymentStatus(json);
+  return {
+    deploymentId: typeof node.id === "string" ? node.id : "",
+    source: typeof node.source === "string" ? node.source : "",
+    triggeredBy: typeof annotations["workers/triggered_by"] === "string" ? annotations["workers/triggered_by"] : "",
+    message: typeof annotations["workers/message"] === "string" ? annotations["workers/message"] : "",
+    createdOn: typeof node.created_on === "string" ? node.created_on : "",
+    versionId: status?.versionId ?? null,
+  };
+}
+
+/** The sha from a canary upload message (`canary <sha> <iso>`), or null. */
+export function parseCanaryUploadMessage(message) {
+  if (typeof message !== "string") return null;
+  const match = /^canary\s+([0-9a-f]{7,40})(?:\s|$)/.exec(message.trim());
+  return match ? match[1] : null;
+}
+
+/** True when a deploy-free.yml run's head_sha matches and its window covers createdOn. */
+export function matchesDeployFreeRun(run, sha, createdOn) {
+  if (!run || typeof run !== "object") return false;
+  if (!present(sha) || !present(run.head_sha)) return false;
+  if (String(run.head_sha).toLowerCase() !== String(sha).toLowerCase()) return false;
+  const created = Date.parse(String(createdOn ?? ""));
+  const start = Date.parse(String(run.created_at ?? ""));
+  const end = Date.parse(String(run.updated_at ?? ""));
+  if (!Number.isFinite(created) || !Number.isFinite(start) || !Number.isFinite(end)) return false;
+  return created >= start && created <= end;
 }
 
 /** The newest version in the list that is not `excludeId` (the upload fallback). */
@@ -764,7 +829,7 @@ async function readCurrentVersion(config, deps, log) {
     log(`canary: ${error}`);
     return { ok: false, error };
   }
-  return { ok: true, versionId: parsed.versionId };
+  return { ok: true, versionId: parsed.versionId, raw: status.raw };
 }
 
 async function uploadVersion(config, currentVersionId, deps, log) {
@@ -976,6 +1041,101 @@ function writeStateFile(config, state, log) {
   }
 }
 
+async function readVersionListForProvenance(config, deps) {
+  let result;
+  try {
+    result = await deps.exec(wranglerArgs(config, ["versions", "list", "--json"]));
+  } catch (error) {
+    return { ok: false, error: `wrangler versions list threw: ${error?.message || String(error)}` };
+  }
+  if (!result || result.code !== 0) {
+    const code = result?.code ?? 1;
+    const output = firstLine(`${result?.stderr || ""} ${result?.stdout || ""}`, 200);
+    return { ok: false, error: `wrangler versions list exited ${code}${output ? `: ${output}` : ""}` };
+  }
+  try {
+    return { ok: true, entries: parseVersionList(JSON.parse(result.stdout)) };
+  } catch {
+    return { ok: false, error: `wrangler versions list answer is not JSON: ${firstLine(result.stdout, 120) || "(empty output)"}` };
+  }
+}
+
+async function fetchDeployFreeRuns(config, sha, fetchImpl) {
+  if (!present(config.githubRepository)) return { ok: false, error: "GITHUB_REPOSITORY is not set" };
+  const base = String(config.githubApiUrl || "https://api.github.com").replace(/\/+$/, "");
+  const url = `${base}/repos/${config.githubRepository}/actions/workflows/deploy-free.yml/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`;
+  const headers = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+  if (present(config.githubToken)) headers.Authorization = `Bearer ${config.githubToken}`;
+  const response = await fetchJson(fetchImpl, url, { headers }, 20_000);
+  if (response.error) return { ok: false, error: `GitHub Actions request failed: ${response.error}` };
+  if (response.status !== 200) return { ok: false, error: `GitHub Actions answered ${response.status}${response.text ? `: ${firstLine(response.text, 120)}` : ""}` };
+  const runs = response.body?.workflow_runs;
+  if (!Array.isArray(runs)) return { ok: false, error: "GitHub Actions answer has no workflow_runs" };
+  return { ok: true, runs };
+}
+
+/**
+ * ENG-909: prod-only deployment-source check. Logs the current deployment's Source label and
+ * alerts in #product-eng only for an `Unknown (deployment)` source that matches no
+ * deploy-free.yml workflow run. Never throws into the canary flow.
+ */
+async function checkDeploymentProvenance({ config, currentVersionId, raw, deps, log }) {
+  const provenance = parseDeploymentProvenance(raw);
+  const label = deploymentSourceLabel(provenance);
+  const depId = provenance.deploymentId || "(unknown)";
+  const createdOn = provenance.createdOn || "(unknown)";
+  log(`canary: current deployment ${depId}: Source ${label}, version ${currentVersionId}, created ${createdOn}`);
+  if (label === "Secret Change") {
+    log(`canary: current deployment is an expected Secret Change (source ${provenance.source || "(none)"}, triggered_by ${provenance.triggeredBy || "(none)"}, version ${currentVersionId}, created ${createdOn}); no alert`);
+    return;
+  }
+  if (label !== "Unknown (deployment)") return;
+
+  let reason = "";
+  let sha = null;
+  let runUrls = [];
+  const listed = await readVersionListForProvenance(config, deps);
+  if (!listed.ok) {
+    reason = `could not read the current version's upload message: ${listed.error}`;
+  } else {
+    const entry = listed.entries.find((candidate) => candidate.id === currentVersionId);
+    const message = entry?.message ?? "";
+    sha = parseCanaryUploadMessage(message);
+    if (!entry) reason = `version ${currentVersionId} was not found in wrangler versions list`;
+    else if (!sha) reason = `the current version's upload message is not a canary message: ${firstLine(message, 120) || "(empty)"}`;
+  }
+  if (sha) {
+    const gh = await fetchDeployFreeRuns(config, sha, deps.fetchImpl);
+    if (!gh.ok) {
+      reason = `could not query deploy-free.yml runs: ${gh.error}`;
+    } else {
+      runUrls = gh.runs
+        .filter((run) => present(run?.head_sha) && String(run.head_sha).toLowerCase() === sha.toLowerCase() && present(run?.html_url))
+        .map((run) => run.html_url);
+      const match = gh.runs.find((run) => matchesDeployFreeRun(run, sha, provenance.createdOn));
+      if (match) {
+        log(`canary: current deployment matches deploy-free.yml run ${match.id ?? "(unknown id)"}${match.html_url ? ` (${match.html_url})` : ""} for sha ${sha}`);
+        return;
+      }
+      reason = `no deploy-free.yml run for sha ${sha} covers deployment created_on ${provenance.createdOn || "(unknown)"}`;
+    }
+  }
+
+  const lines = [
+    `${ASH_MENTION} services/free canary deployment provenance alert (${config.environment}): current deployment \`${depId}\` has Source \`${label}\` and no matching deploy-free.yml run.`,
+    `Previous version: \`${currentVersionId}\``,
+    `Deployment created: ${provenance.createdOn || "(unknown)"}`,
+    `Deployment id: ${depId}`,
+    `Reason: ${reason}`,
+  ];
+  if (runUrls.length > 0) lines.push(`Runs for sha ${sha}: ${runUrls.join(", ")}`);
+  const text = lines.join("\n");
+  if (config.noSlack) return;
+  const posted = await postSlack(config.slackWebhook, text, deps.fetchImpl);
+  if (!posted.posted) log(`canary: Slack post failed: ${posted.error}`);
+  else log("canary: Slack provenance alert post sent to #product-eng");
+}
+
 /** Read the canary state file ({} when missing or unreadable). */
 export function readStateFile(stateFile) {
   if (!present(stateFile)) return {};
@@ -1021,6 +1181,13 @@ export async function runCanary(config, deps = {}) {
   log(`canary: worker ${config.scriptName} (${config.environment}), config ${config.config}, api ${config.apiBase}`);
   log(`canary: old version id: ${currentVersionId ?? "(none)"}`);
   if (currentVersionId) log(`canary: rollback command: ${rollbackCommand(config, currentVersionId)}`);
+  if (!config.staging && currentVersionId && current.raw !== undefined) {
+    try {
+      await checkDeploymentProvenance({ config, currentVersionId, raw: current.raw, deps: d, log });
+    } catch (error) {
+      log(`canary: WARNING: deployment provenance check failed: ${firstLine(error?.message || String(error))}`);
+    }
+  }
 
   let newVersionId = null;
   let mode = config.migrationsChanged || !currentVersionId ? "full" : "split";

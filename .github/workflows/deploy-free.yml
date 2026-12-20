@@ -65,6 +65,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   WRANGLER: wrangler@4.156.2
@@ -190,6 +191,7 @@ jobs:
           SMOKE_ADMIN_REFRESH_TOKEN: ${{ secrets.SMOKE_ADMIN_REFRESH_TOKEN }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           node services/free/scripts/canary.mjs --config="$STAGING_CONFIG" --skip-smoke --state-file="$RUNNER_TEMP/canary-state.json" ${{ needs.changes.outputs.migrations == 'true' && '--migrations-changed' || '' }}
       - name: Preflight — staging Worker has its required secrets
@@ -260,6 +262,7 @@ jobs:
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           node services/free/scripts/canary.mjs --config="$PROD_CONFIG" --state-file="$RUNNER_TEMP/canary-state.json" ${{ needs.changes.outputs.migrations == 'true' && '--migrations-changed' || '' }}
       # ENG-803 review: last-resort guard. If the job was cancelled, timed out or failed while a
