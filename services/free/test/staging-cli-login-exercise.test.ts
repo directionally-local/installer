@@ -567,7 +567,7 @@ describe("staging-cli-login-exercise released CLI checks", () => {
       const email = "exercise+released@staging.dl.new";
       const config = readExerciseConfig(
         { SMOKE_ADMIN_TOKEN: ADMIN_TOKEN },
-        { apiBase: server.url, siteUrl: server.url, email, deviceName: "staging-exercise" },
+        { apiBase: server.url, siteUrl: server.url, email, deviceName: "staging-exercise", cliCmd: `node ${scriptPath}` },
       );
       // Sign in the third disposable identity through the fake backend.
       const start = await fake.fetchImpl(`${server.url}/web/auth/email/start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email }) });
