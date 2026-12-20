@@ -70,7 +70,8 @@ No auth. What the plan cards show.
   card shows `fullyClaimedText`.
 - `promo`: the launch offer (Black Friday 2026). `active: true` only while plan Checkouts get the
   coupon (runtime settings `promoCouponId`, `promoStartsAt` 2026-11-27T00:00:00Z inclusive,
-  `promoEndsAt` 2026-12-01T00:00:00Z exclusive, `promoPercentOff` 50, `promoLabel`); otherwise
+  `promoEndsAt` 2026-12-01T00:00:00Z exclusive; missing or "none" means no end and
+  `endsAt: null`, `promoPercentOff` 50, `promoLabel`); otherwise
   `{"active": false, "percentOff": null, "label": null, "endsAt": null}`. Each plan then has
   `promoPriceUsd` (3.5 / 10 / 30 at 50%; null when inactive): the first month's price. A page
   shows a discount only when `promo.active` is true. `GET /v1/plans` carries the same `promo`

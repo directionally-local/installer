@@ -921,7 +921,8 @@ The HTTP contract the site calls is [docs/web-api-paid.md](docs/web-api-paid.md)
   it keeps to the runtime setting `refundWindowHours` (REFUND_WINDOW_HOURS, default 24) and
   refuses once a plan model is at 100% of its weekly limit this week.
 - **Launch offer** (Black Friday 2026; runtime settings `promoCouponId` "dlnew-bf-2026",
-  `promoStartsAt` 2026-11-27T00:00:00Z, `promoEndsAt` 2026-12-01T00:00:00Z exclusive,
+  `promoStartsAt` 2026-11-27T00:00:00Z, `promoEndsAt` 2026-12-01T00:00:00Z exclusive (missing or
+  "none": no end, `endsAt: null`),
   `promoPercentOff` 50, `promoLabel` "first month, ends Mon 30 Nov"): plan Checkouts started
   inside the window get the Stripe coupon automatically (no code; duration "once", so renewals
   are full price); `/web/plans` and `/v1/plans` show `promo` and each plan's `promoPriceUsd`. A

@@ -369,7 +369,7 @@ export interface PromoSettingsConfig {
   promoCouponId: string | undefined;
   /** Unix ms, inclusive; undefined: no offer. */
   promoStartsAt: number | undefined;
-  /** Unix ms, exclusive; undefined: no offer. */
+  /** Unix ms, exclusive; undefined ("none"): no end. */
   promoEndsAt: number | undefined;
   /** What the pages and emails say, 1 to 100 (the coupon itself decides what Stripe takes off). */
   promoPercentOff: number;
@@ -395,11 +395,13 @@ export function promoPlan(plan: PlanId): boolean {
   return !isFastPlan(plan) && !isLitePlan(plan);
 }
 
-/** The coupon for a plan Checkout started at `now`, or undefined outside the window (or with the offer off). */
+/** The coupon for a plan Checkout started at `now`, or undefined outside the window (or with the offer off). A missing promoEndsAt means no end. */
 export function activePromoCoupon(config: PromoSettingsConfig, now: number): string | undefined {
   const { promoCouponId, promoStartsAt, promoEndsAt, promoPercentOff } = config;
-  if (!promoCouponId || promoStartsAt === undefined || promoEndsAt === undefined || !(promoPercentOff > 0)) return undefined;
-  return now >= promoStartsAt && now < promoEndsAt ? promoCouponId : undefined;
+  if (!promoCouponId || promoStartsAt === undefined || !(promoPercentOff > 0)) return undefined;
+  if (now < promoStartsAt) return undefined;
+  if (promoEndsAt !== undefined && now >= promoEndsAt) return undefined;
+  return promoCouponId;
 }
 
 /** A price after `percentOff`, in dollars with cents: 7 at 50% → 3.5. */
@@ -407,10 +409,10 @@ export function promoPrice(priceUsd: number, percentOff: number): number {
   return Math.round(priceUsd * (100 - percentOff)) / 100;
 }
 
-/** /web/plans' `promo`. Inactive: everything but `active` is null, so no page can show a discount Checkout won't apply. */
+/** /web/plans' `promo`. Inactive: everything but `active` is null, so no page can show a discount Checkout won't apply. A missing promoEndsAt means no end (`endsAt: null`). */
 export function promoView(config: PromoSettingsConfig, now: number): PromoView {
   if (activePromoCoupon(config, now) === undefined) return INACTIVE_PROMO;
-  return { active: true, percentOff: config.promoPercentOff, label: config.promoLabel, endsAt: new Date(config.promoEndsAt!).toISOString() };
+  return { active: true, percentOff: config.promoPercentOff, label: config.promoLabel, endsAt: config.promoEndsAt === undefined ? null : new Date(config.promoEndsAt).toISOString() };
 }
 
 /** welcome_paid's sentence for a first payment that had the discount: " Your first month was 50% off. It renews at $7/mo." */
