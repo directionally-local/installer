@@ -51,13 +51,27 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   fastApiKey: string;
   claudeKey: string;
   slackWebhook: string;
+  githubToken: string;
+  githubRepository: string;
+  githubApiUrl: string;
 };
 export function versionOverrideHeader(scriptName: string, versionId: string): Record<string, string>;
 export function modelProbesFromPlans(body: unknown): Array<{ model: string; keyKind: "standard" | "fast" }>;
 export function parseDeploymentVersions(json: unknown): Array<{ versionId: string; percentage: number }>;
 export function parseDeploymentStatus(json: unknown): { versionId: string; percentage: number } | null;
 export function parseUploadedVersionId(output: string): string | null;
-export function parseVersionList(json: unknown): Array<{ id: string; createdOn: string }>;
+export function parseVersionList(json: unknown): Array<{ id: string; createdOn: string; message: string; triggeredBy: string }>;
+export function deploymentSourceLabel(input: unknown): string;
+export function parseDeploymentProvenance(json: unknown): {
+  deploymentId: string;
+  source: string;
+  triggeredBy: string;
+  message: string;
+  createdOn: string;
+  versionId: string | null;
+};
+export function parseCanaryUploadMessage(message: unknown): string | null;
+export function matchesDeployFreeRun(run: unknown, sha: string, createdOn: string): boolean;
 export function pickNewVersionId(entries: Array<{ id: string; createdOn: string }>, excludeId: string | null): string | null;
 export function rollbackCommand(config: { wrangler: string; config: string }, currentVersionId: string): string;
 export function isExceptionStatus(status: unknown): boolean;

@@ -8,12 +8,16 @@ import {
   ASH_MENTION,
   PROBE_USER_AGENT,
   buildSlackText,
+  deploymentSourceLabel,
   deriveApiBase,
   deriveHealthBase,
   evaluateGate,
   isExceptionStatus,
+  matchesDeployFreeRun,
   modelProbesFromPlans,
   parseArgs,
+  parseCanaryUploadMessage,
+  parseDeploymentProvenance,
   parseDeploymentStatus,
   parseDeploymentVersions,
   parseUploadedVersionId,
@@ -48,6 +52,37 @@ const BASE_ENV: Record<string, string> = {
   SMOKE_FAST_API_KEY: "dl_sk_fast_key",
   PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.test/services/eng",
   WRANGLER: "wrangler@4.156.2",
+  GITHUB_REPOSITORY: "directionally-local/installer",
+};
+
+/** Live `wrangler deployments status --json` shape (20 Dec 2026): triggered_by deployment. */
+const LIVE_DEPLOYMENT = {
+  id: "82da8535-99a7-4ffd-bb91-f19f5d6d35f1",
+  source: "wrangler",
+  strategy: "percentage",
+  author_email: "ops@example.com",
+  annotations: { "workers/message": "canary promote 100%", "workers/triggered_by": "deployment" },
+  versions: [{ version_id: "a9fc27a3-bc1d-4f35-8af6-d4f8b26d30f4", percentage: 100 }],
+  created_on: "2026-12-20T07:34:43.938502Z",
+};
+
+/** Live `wrangler deployments list --json` shape (20 Dec 2026): Secret Change deployment. */
+const LIVE_SECRET_DEPLOYMENT = {
+  id: "004aa4b9-c588-4cad-bde7-1befe6b0e2ce",
+  source: "wrangler",
+  strategy: "percentage",
+  author_email: "ops@example.com",
+  annotations: { "workers/triggered_by": "secret" },
+  versions: [{ version_id: "e0f5fd31-39f1-44ba-92b8-2c05c8194c3b", percentage: 100 }],
+  created_on: "2026-12-20T05:50:18.594676Z",
+};
+
+/** Live `wrangler versions list --json` entry shape (20 Dec 2026). */
+const LIVE_VERSION = {
+  id: "a9fc27a3-bc1d-4f35-8af6-d4f8b26d30f4",
+  number: 499,
+  metadata: { created_on: "2026-12-20T07:24:36.881503Z", source: "wrangler", author_email: "ops@example.com", has_preview: false },
+  annotations: { "workers/message": "canary 5106cc8ea96b4d8961742f4a4b9342f69d273e11 2026-12-20T07:24:31.950Z", "workers/triggered_by": "version_upload" },
 };
 
 const zero = { requests: 0, exceptions: 0, serverErrors: 0 };
@@ -409,6 +444,73 @@ describe("parsing helpers", () => {
   });
 });
 
+describe("deployment provenance helpers (ENG-909)", () => {
+  it("maps wrangler source labels from the live JSON fixtures and trigger rules", () => {
+    assert.equal(deploymentSourceLabel(LIVE_SECRET_DEPLOYMENT), "Secret Change");
+    assert.equal(deploymentSourceLabel(LIVE_DEPLOYMENT), "Unknown (deployment)");
+    assert.equal(deploymentSourceLabel({ annotations: { "workers/triggered_by": "rollback" } }), "Rollback");
+    assert.equal(deploymentSourceLabel({ annotations: { "workers/triggered_by": "upload" } }), "Upload");
+    assert.equal(deploymentSourceLabel({ annotations: { "workers/triggered_by": "promotion" } }), "Promotion");
+    assert.equal(deploymentSourceLabel({ source: "wrangler" }), "Wrangler");
+    assert.equal(deploymentSourceLabel({ source: "api" }), "API");
+    assert.equal(deploymentSourceLabel({ source: "dash" }), "Dashboard");
+    assert.equal(deploymentSourceLabel({ source: "terraform" }), "Terraform");
+    assert.equal(deploymentSourceLabel({ source: "other" }), "Other (other)");
+    assert.equal(deploymentSourceLabel({}), "Unknown");
+  });
+
+  it("parses deployment provenance from the live deployment status shape", () => {
+    const provenance = parseDeploymentProvenance(LIVE_DEPLOYMENT);
+    assert.equal(provenance.deploymentId, LIVE_DEPLOYMENT.id);
+    assert.equal(provenance.source, "wrangler");
+    assert.equal(provenance.triggeredBy, "deployment");
+    assert.equal(provenance.message, "canary promote 100%");
+    assert.equal(provenance.createdOn, LIVE_DEPLOYMENT.created_on);
+    assert.equal(provenance.versionId, LIVE_DEPLOYMENT.versions[0]!.version_id);
+    const secret = parseDeploymentProvenance(LIVE_SECRET_DEPLOYMENT);
+    assert.equal(secret.triggeredBy, "secret");
+    assert.equal(secret.versionId, LIVE_SECRET_DEPLOYMENT.versions[0]!.version_id);
+    const legacy = parseDeploymentProvenance({ versions: [{ version_id: OLD, percentage: 100 }] });
+    assert.equal(legacy.source, "");
+    assert.equal(legacy.triggeredBy, "");
+    assert.equal(legacy.createdOn, "");
+    assert.equal(legacy.versionId, OLD);
+  });
+
+  it("extracts the sha from a canary upload message and rejects non-canary messages", () => {
+    assert.equal(parseCanaryUploadMessage("canary 5106cc8ea96b4d8961742f4a4b9342f69d273e11 2026-12-20T07:24:31.950Z"), "5106cc8ea96b4d8961742f4a4b9342f69d273e11");
+    assert.equal(parseCanaryUploadMessage("canary abc1234 2026-12-20T07:24:31.950Z"), "abc1234");
+    assert.equal(parseCanaryUploadMessage("canary promote 100%"), null);
+    assert.equal(parseCanaryUploadMessage("not a canary message"), null);
+    assert.equal(parseCanaryUploadMessage("canary ABCDEF1 2026-12-20T07:24:31.950Z"), null);
+    assert.equal(parseCanaryUploadMessage("canary 12345 2026-12-20T07:24:31.950Z"), null);
+    assert.equal(parseCanaryUploadMessage(""), null);
+    assert.equal(parseCanaryUploadMessage(undefined), null);
+  });
+
+  it("matches a deploy-free.yml run only when head_sha matches and created_on is inside the run window", () => {
+    const sha = "5106cc8ea96b4d8961742f4a4b9342f69d273e11";
+    const run = {
+      id: 50594983037,
+      head_sha: sha,
+      created_at: "2026-12-20T07:10:49Z",
+      updated_at: "2026-12-20T07:35:26Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50594983037",
+      event: "workflow_run",
+      conclusion: "success",
+    };
+    assert.equal(matchesDeployFreeRun(run, sha, "2026-12-20T07:34:43.938502Z"), true);
+    assert.equal(matchesDeployFreeRun(run, sha, "2026-12-20T07:10:49Z"), true, "inclusive start");
+    assert.equal(matchesDeployFreeRun(run, sha, "2026-12-20T07:35:26Z"), true, "inclusive end");
+    assert.equal(matchesDeployFreeRun(run, sha, "2026-12-20T07:35:27Z"), false);
+    assert.equal(matchesDeployFreeRun(run, sha, "2026-12-20T07:10:48Z"), false);
+    assert.equal(matchesDeployFreeRun({ ...run, head_sha: "bcafab4aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, sha, "2026-12-20T07:34:43.938502Z"), false);
+    assert.equal(matchesDeployFreeRun({ ...run, head_sha: sha.toUpperCase() }, sha, "2026-12-20T07:34:43.938502Z"), true);
+    assert.equal(matchesDeployFreeRun({ ...run, created_at: "not-a-time" }, sha, "2026-12-20T07:34:43.938502Z"), false);
+    assert.equal(matchesDeployFreeRun({ ...run, updated_at: "" }, sha, "2026-12-20T07:34:43.938502Z"), false);
+  });
+});
+
 describe("buildSlackText", () => {
   it("rollback text mentions Ash, the ids, the failed check, the numbers and the rollback command", () => {
     const text = buildSlackText({
@@ -682,7 +784,7 @@ function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput
   return { exec, calls };
 }
 
-function makeFetch(options: { plansStatus?: number; chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void } = {}) {
+function makeFetch(options: { plansStatus?: number; chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; workflowRuns?: unknown[]; githubStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void; onGithub?: (url: string, init: any) => void } = {}) {
   const trafficRows = options.trafficRows ?? [
     { dimensions: { scriptVersion: NEW, status: "success", httpResponseStatus: 200 }, sum: { requests: 100, errors: 0 } },
     { dimensions: { scriptVersion: OLD, status: "success", httpResponseStatus: 200 }, sum: { requests: 500, errors: 0 } },
@@ -707,6 +809,11 @@ function makeFetch(options: { plansStatus?: number; chatStatus?: number; traffic
       options.onGraphql?.();
       if (options.graphqlStatus && options.graphqlStatus !== 200) return new Response("forbidden", { status: options.graphqlStatus });
       return new Response(JSON.stringify({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: trafficRows }] } }, errors: null }), { status: 200 });
+    }
+    if (href.startsWith("https://api.github.com/repos/")) {
+      options.onGithub?.(href, init);
+      if (options.githubStatus && options.githubStatus !== 200) return new Response("forbidden", { status: options.githubStatus });
+      return new Response(JSON.stringify({ workflow_runs: options.workflowRuns ?? [] }), { status: 200 });
     }
     throw new Error(`unexpected fetch ${href}`);
   };
@@ -1108,6 +1215,96 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     assert.equal(state.currentVersionId, OLD);
     assert.equal(state.newVersionId, NEW);
     assert.equal(state.phase, "done");
+  });
+
+  it("prod Secret Change deployment: logs the expected secret change, no alert, no GitHub request", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const status = { ...LIVE_SECRET_DEPLOYMENT, versions: [{ version_id: OLD, percentage: 100 }] };
+    const { exec, calls } = makeExec({ status });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    let githubCalls = 0;
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text), onGithub: () => { githubCalls += 1; } }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const joined = logs.join("\n");
+    assert.match(joined, new RegExp(`canary: current deployment ${LIVE_SECRET_DEPLOYMENT.id}: Source Secret Change, version ${OLD}, created ${LIVE_SECRET_DEPLOYMENT.created_on}`));
+    assert.match(joined, /expected Secret Change/);
+    assert.equal(githubCalls, 0, "no GitHub API request for a Secret Change");
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("list")), false, "no versions list for a Secret Change");
+    assert.equal(slack.length, 1, "only the normal promoted post");
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+  });
+
+  it("prod Unknown (deployment) with a matching deploy-free.yml run: logs the run, no alert", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const sha = "5106cc8ea96b4d8961742f4a4b9342f69d273e11";
+    const status = { ...LIVE_DEPLOYMENT, versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": `canary ${sha} 2026-12-20T07:24:31.950Z`, "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    let githubUrl = "";
+    const run = {
+      id: 50594983037,
+      head_sha: sha,
+      created_at: "2026-12-20T07:10:49Z",
+      updated_at: "2026-12-20T07:35:26Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50594983037",
+      event: "workflow_run",
+      conclusion: "success",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ workflowRuns: [run], onSlack: (text) => slack.push(text), onGithub: (url) => { githubUrl = url; } }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.match(logs.join("\n"), /50594983037/);
+    assert.match(githubUrl, /actions\/workflows\/deploy-free\.yml\/runs\?head_sha=5106cc8/);
+    assert.equal(slack.length, 1, "only the normal promoted post");
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+  });
+
+  it("prod Unknown (deployment) with no matching deploy-free.yml run: posts one alert and still promotes", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const sha = "5106cc8ea96b4d8961742f4a4b9342f69d273e11";
+    const status = { ...LIVE_DEPLOYMENT, versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": `canary ${sha} 2026-12-20T07:24:31.950Z`, "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ workflowRuns: [], onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 2, "provenance alert plus the normal promoted post");
+    const alert = slack.find((text) => text.includes(ASH_MENTION));
+    assert.ok(alert, "provenance alert posted");
+    assert.ok(alert.includes(OLD));
+    assert.match(alert, /Unknown \(deployment\)/);
+    assert.ok(alert.includes(LIVE_DEPLOYMENT.created_on));
+    assert.ok(alert.includes(LIVE_DEPLOYMENT.id));
+    assert.match(slack.find((text) => !text.includes(ASH_MENTION))!, /canary promoted \(prod\)/);
   });
 });
 
