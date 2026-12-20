@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.93.0](https://github.com/directionally-local/installer/compare/v0.92.0...v0.93.0) (2026-12-20)
+
+
+### Features
+
+* **free:** add disabled Inferact DeepSeek 1214 backup (ENG-824) ([#954](https://github.com/directionally-local/installer/issues/954)) ([c0b3899](https://github.com/directionally-local/installer/commit/c0b389903a46f1d033b6916c4c2a5f9c6aa13577))
+* **free:** add disabled pinned OpenRouter backup (ENG-816) ([#952](https://github.com/directionally-local/installer/issues/952)) ([29ff37d](https://github.com/directionally-local/installer/commit/29ff37dbbea2f72a1c6fc3190b1781a390be1d19))
+* **free:** add disabled Relace upstream (ENG-819) ([#951](https://github.com/directionally-local/installer/issues/951)) ([8723452](https://github.com/directionally-local/installer/commit/87234529d4ee097126dcf9ff99c1127448cadaaf))
+* **free:** canary prod deploy with forced probes, traffic gate and auto-rollback (ENG-803) ([#956](https://github.com/directionally-local/installer/issues/956)) ([d389575](https://github.com/directionally-local/installer/commit/d389575299a7d2fe53a4bb28f410762d8479f570))
+* **free:** expose ttftMs and latencyMs on GET /admin/requests (ENG-862) ([#970](https://github.com/directionally-local/installer/issues/970)) ([5106cc8](https://github.com/directionally-local/installer/commit/5106cc8ea96b4d8961742f4a4b9342f69d273e11))
+* **free:** one DeepSeek model — DeepSeek V4.1 Flash 1214 with hidden 1017 alias (ENG-785) ([#939](https://github.com/directionally-local/installer/issues/939)) ([0b80c6c](https://github.com/directionally-local/installer/commit/0b80c6c6cb6caf26f4bfde9aea8353b96fef779a))
+* **free:** preserve content-free per-request financial detail beyond raw-log pruning (ENG-902) ([#976](https://github.com/directionally-local/installer/issues/976)) ([60d29c8](https://github.com/directionally-local/installer/commit/60d29c8971b1cccb8c5676404b59ddaf0ca4a835))
+* **free:** prod canary logs deployment Source and alerts on unmatched deployments (ENG-909) ([#971](https://github.com/directionally-local/installer/issues/971)) ([0b9126e](https://github.com/directionally-local/installer/commit/0b9126ef8f3a98fe43685af9519af102e02b1950))
+* **free:** read-only customer supplier-cost aggregate for token economics (ENG-831) ([#958](https://github.com/directionally-local/installer/issues/958)) ([e9038fc](https://github.com/directionally-local/installer/commit/e9038fc8a07063a7805f5700398b4b099d1f7f9b))
+* **free:** record caller speed tier and show observed speed per tier on /admin/providers (ENG-914) ([#975](https://github.com/directionally-local/installer/issues/975)) ([0870f08](https://github.com/directionally-local/installer/commit/0870f0848bb734f3a8d5801967a72e260d4173e4))
+* **free:** record per-attempt request timings and expose them on /admin/requests (ENG-862) ([#973](https://github.com/directionally-local/installer/issues/973)) ([02d9a91](https://github.com/directionally-local/installer/commit/02d9a9138bb4ce9523c8fb97008499fe5249e462))
+* **free:** split customer supplier cost by paid and group by account (ENG-859) ([#966](https://github.com/directionally-local/installer/issues/966)) ([3681926](https://github.com/directionally-local/installer/commit/368192678bb65e89de84be2983f8021b1ca7b7de))
+* **free:** staging config seed, 1-token plan-model smoke, staging admin token (ENG-802) ([#943](https://github.com/directionally-local/installer/issues/943)) ([adc9514](https://github.com/directionally-local/installer/commit/adc95147914ddcbb9228c1f9d69e6d32eaf34f10))
+* **free:** staging-only sign-in email capture inbox for CLI login exercise (ENG-908) ([#972](https://github.com/directionally-local/installer/issues/972)) ([165feed](https://github.com/directionally-local/installer/commit/165feed50b59c7a381d2e7df6d3cb3d61436cef9))
+* **free:** tiered minimum-speed routing for Standard DeepSeek (ENG-904) ([#968](https://github.com/directionally-local/installer/issues/968)) ([bcafab4](https://github.com/directionally-local/installer/commit/bcafab4b02d0ce8dc72797710f94eea3974be94c))
+* **smoke:** probe every plan model id on OpenAI and Anthropic routes + 15-min prod watch (ENG-828) ([#977](https://github.com/directionally-local/installer/issues/977)) ([c8bfceb](https://github.com/directionally-local/installer/commit/c8bfcebef5ce3863aaa753fe86c569cefbbb3352))
+
+
+### Bug Fixes
+
+* **cli:** recover dl sign-in before agent launches (ENG-848) ([#964](https://github.com/directionally-local/installer/issues/964)) ([2b6919c](https://github.com/directionally-local/installer/commit/2b6919c064e3fb01013cc73fb177796ce0bc9b2b))
+* **deps:** install Autopilot 3.40.2 ([#961](https://github.com/directionally-local/installer/issues/961)) ([fa8f59f](https://github.com/directionally-local/installer/commit/fa8f59f13b044595ec685b448523349467ff466b))
+* **free:** let the promo offer run with no end date (ENG-857) ([#965](https://github.com/directionally-local/installer/issues/965)) ([7742ca1](https://github.com/directionally-local/installer/commit/7742ca131b5f0c53518a51efa2e40590eb3fef7d))
+* **free:** measure Ultra Fast in recurring probes (ENG-920) ([#974](https://github.com/directionally-local/installer/issues/974)) ([6170112](https://github.com/directionally-local/installer/commit/61701125fa5a831124292eb48f07725892e4faf0))
+* **free:** merge 1017→1214 rows instead of renaming, never throw from the DO migration (ENG-807) ([#945](https://github.com/directionally-local/installer/issues/945)) ([4a96c29](https://github.com/directionally-local/installer/commit/4a96c29d721a2a88caa15253284e65b4398f7747))
+* **free:** no credit-exhausted alert for a provider switched off with credit 0 (ENG-834) ([#962](https://github.com/directionally-local/installer/issues/962)) ([5e36d56](https://github.com/directionally-local/installer/commit/5e36d566ac283fa56a866a2931eb1e6b6341c10e))
+* **free:** preserve 90s provider first-byte timeouts ([#960](https://github.com/directionally-local/installer/issues/960)) ([22f5962](https://github.com/directionally-local/installer/commit/22f596242a6a8c3f76c38ba91217cab16ea53f68))
+* **free:** preserve referral codes on Free device sign-in ([#950](https://github.com/directionally-local/installer/issues/950)) ([53a7863](https://github.com/directionally-local/installer/commit/53a786349a026242c83f2cbbcc26e088e4a70dc4))
+* **free:** report model availability and provider budget alerts (ENG-821) ([#959](https://github.com/directionally-local/installer/issues/959)) ([fed28cc](https://github.com/directionally-local/installer/commit/fed28cc70a54f82a1a20300958ce39b22b9dd8f8))
+* **free:** route staging /admin and /web to the staging Worker (ENG-802) ([#947](https://github.com/directionally-local/installer/issues/947)) ([727a757](https://github.com/directionally-local/installer/commit/727a757e50b37d1b47e787024a8be4e6c9f9acdf))
+* **free:** route the abuse reviewer through the live DeepSeek providers, retry once, alert when down (ENG-806) ([#942](https://github.com/directionally-local/installer/issues/942)) ([430ccb4](https://github.com/directionally-local/installer/commit/430ccb469e815ccbc0881e6a65bc1ccc346b50aa))
+* **free:** route-aware last-upstream guard (ENG-880) ([#967](https://github.com/directionally-local/installer/issues/967)) ([2c56698](https://github.com/directionally-local/installer/commit/2c5669864e09f6f78f9a7734ebba26e7dca70ca5))
+* **free:** smoke reads the Fast plan from /v1/usage, not /v1/me (ENG-802) ([#948](https://github.com/directionally-local/installer/issues/948)) ([af78a64](https://github.com/directionally-local/installer/commit/af78a64c2a246b5440e0c48c7870301f9b5caa5b))
+* **free:** staging checkout skip only until SMOKE_STRIPE_TEST_KEY is set (ENG-802) ([#944](https://github.com/directionally-local/installer/issues/944)) ([45c14b4](https://github.com/directionally-local/installer/commit/45c14b45c5037b0d0dc7e1ac7f7ea4245fd4376e))
+* **free:** staging smoke uses a unique CLI device name and revokes the issued key (ENG-908) ([#978](https://github.com/directionally-local/installer/issues/978)) ([3ef0e24](https://github.com/directionally-local/installer/commit/3ef0e2439a3d005d9d4b55b47af1aeb6fb5e6200))
+* **free:** unique plus-free exercise emails so runs do not share one staging account (ENG-908) ([#979](https://github.com/directionally-local/installer/issues/979)) ([e03a668](https://github.com/directionally-local/installer/commit/e03a66800c0580a67314910e25abb282e621bc9d))
+
 ## [0.92.0](https://github.com/directionally-local/installer/compare/v0.91.0...v0.92.0) (2026-12-19)
 
 
