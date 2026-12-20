@@ -17,7 +17,7 @@ import type { FreeConfig } from "./config.js";
 import { creditPrices, onUpstream, type FreeModel } from "./models.js";
 import { toChatStream, toResponsesRequest } from "./openai-responses.js";
 import type { ProbeRecord } from "./provider-store.js";
-import { isRegistryProvider, openRouterPayload, openRelayPayload, providerKey, providerModels, providerSettings, PROVIDERS, upstreamBlock, type ProviderSpec, type ProviderSpend } from "./providers.js";
+import { isRegistryProvider, openRouterPayload, openRelayPayload, providerKey, providerModels, providerSettings, PROVIDERS, ultrafastBlock, upstreamBlock, type ProviderSpec, type ProviderSpend } from "./providers.js";
 import { costAtPrices } from "./quota.js";
 import { meterStream, type StreamOutcome } from "./sse.js";
 
@@ -52,10 +52,15 @@ export function probeTargets(config: FreeConfig, spend: ProviderSpend, at: numbe
     if (settings.status !== "on" || (spend.usedUsd[provider.id] ?? 0) >= settings.creditUsd) continue;
     // Every upstream of a model is probed on its own (GLM 5.3 Flash on DeepInfra and on Open Relay).
     for (const model of providerModels(provider.id)) {
-      // ENG-751: the Ultra Fast entry rides the gated ultra-fast route for Fast plans, not a probe.
-      if (model.ultraFastOnly === true) continue;
-      if (!settings.models.includes(model.id)) continue;
-      if (isRegistryProvider(provider.id) && upstreamBlock(config, model, provider.id, spend) !== undefined) continue;
+      if (model.ultraFastOnly === true) {
+        // ENG-920: probe the actual paid Ultra Fast route under its own model id. Match
+        // serving eligibility, including legacy model lists that predate this entry;
+        // never probe its nominal own provider (Luminal) or a Standard fallback.
+        if (provider.id !== "fireworks" || ultrafastBlock(config, model, spend) !== undefined) continue;
+      } else {
+        if (!settings.models.includes(model.id)) continue;
+        if (isRegistryProvider(provider.id) && upstreamBlock(config, model, provider.id, spend) !== undefined) continue;
+      }
       if (model.prices.output >= PRICEY_OUTPUT_USD && run % 6 !== 0) continue;
       out.push({ provider, model: onUpstream(model, provider.id) });
     }
@@ -92,6 +97,7 @@ export async function probeOnce(fetcher: Fetch, config: FreeConfig, target: Prob
   const failed = (error: string, costUsd = 0, outcome?: StreamOutcome): ProbeRecord => ({ at: started, provider: provider.id, model: model.id, ok: false, ttftMs: null, tokensPerSecond: null, completionTokens: null, costUsd, error });
   // A stale or direct probe target must not bypass the registry route's off switch.
   if (provider.id === "openrouter" && upstreamBlock(config, model, provider.id, { usedUsd: {}, weekUsd: {} }) !== undefined) return failed("provider_unavailable");
+  if (model.ultraFastOnly === true && (provider.id !== "fireworks" || ultrafastBlock(config, model, { usedUsd: {}, weekUsd: {} }) !== undefined)) return failed("provider_unavailable");
   const { url, body } = probeRequest(config, target);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
