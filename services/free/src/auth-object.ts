@@ -6,6 +6,7 @@ import { parseCampaign, type Campaign } from "./web-signup.js";
 import {
   beginAccountOAuth,
   beginGoogleOAuth,
+  captureSigninEmail as storeSigninEmailCapture,
   claimAccountHandoff,
   claimAccountOAuth,
   claimGoogleHandoff,
@@ -17,6 +18,7 @@ import {
   issueAccountHandoff,
   issueEmailCode,
   issueGoogleHandoff,
+  latestSigninEmailCapture,
   migrateAccountHandoffs,
   migrateAccountOAuth,
   migrateCliLoginTryKey,
@@ -30,6 +32,7 @@ import {
   type CliPoll,
   type EmailCodeCheck,
   type EmailCodeIssue,
+  type SigninEmailCapture,
 } from "./paid-auth.js";
 
 /**
@@ -771,6 +774,15 @@ export class AuthObject extends DurableObject {
 
   async verifyEmailCode(input: { emailNorm: string; purpose: string; code: string; now: number }): Promise<EmailCodeCheck> {
     return verifyEmailCode(this.ctx.storage.sql, input);
+  }
+
+  async captureSigninEmail(input: { emailNorm: string; to: string; purpose: string; subject: string; text: string; now: number }): Promise<void> {
+    storeSigninEmailCapture(this.ctx.storage.sql, input);
+    await this.#scheduleCleanup(input.now);
+  }
+
+  async latestSigninEmailCapture(input: { emailNorm: string; now: number }): Promise<SigninEmailCapture | undefined> {
+    return latestSigninEmailCapture(this.ctx.storage.sql, input);
   }
 
   async beginAccountOAuth(input: { returnUrl: string; pageState: string; referralCode?: string | null; now: number }): Promise<{ state: string; browser: string }> {

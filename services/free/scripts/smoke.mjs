@@ -35,6 +35,15 @@
 //     is skipped with a WARNING instead of failing (ENG-802) — but only while
 //     SMOKE_STRIPE_TEST_KEY is unset. Once that staging secret is set, billing_unavailable and
 //     every other failure fail the check hard, the same rule as SMOKE_FAST_API_KEY.
+//   - --staging only (ENG-908): disposable-identity sign-in email capture. POST
+//     /web/auth/email/start for a fresh smoke+<unique>@staging.dl.new address, read the captured
+//     6-digit code from GET /v1/admin/email-capture?to=<email>, verify it at
+//     POST /web/auth/email/verify and get a web session. Never prints the code or token.
+//   - --staging only (ENG-908): CLI login issue. Give the disposable account a Starter plan
+//     (POST /admin/e2e/plan), start a CLI login (POST /v1/cli-login/start), approve it with the
+//     disposable web session (POST /web/cli-login/:userCode/approve), poll it
+//     (POST /v1/cli-login/poll) for a dl_sk_ key and check GET /v1/me accepts the key. Never
+//     prints the key, token, code or loginId.
 //
 // Credentials (never printed; a *_FILE path is read instead of the env value; secrets stay on
 // dl-test):
@@ -365,6 +374,29 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       return record(name, false, message);
     }
   };
+  // Resolve the admin bearer once for reuse by admin-config and the staging-only checks.
+  let resolvedAdminToken = "";
+  let adminTokenPromise;
+  const adminTokenForChecks = () => {
+    if (resolvedAdminToken) return Promise.resolve(resolvedAdminToken);
+    if (!adminTokenPromise) {
+      adminTokenPromise = (async () => {
+        if (config.adminToken) {
+          resolvedAdminToken = config.adminToken;
+          return resolvedAdminToken;
+        }
+        if (!config.adminRefreshToken) return "";
+        const session = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/admin/session"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ refresh_token: config.adminRefreshToken }) }, config.timeoutMs);
+        if (session.response.status !== 200 || typeof session.body?.access_token !== "string" || !session.body.access_token) {
+          throw new Error(`POST /admin/session ${statusLine(session.response.status)} ${firstLine(session.body?.error?.message || session.text, 100)}`);
+        }
+        resolvedAdminToken = session.body.access_token;
+        return resolvedAdminToken;
+      })();
+    }
+    return adminTokenPromise;
+  };
+  let disposableSession = null;
 
   // 1. Site /health: fresh (never cached), live mode, a real build id.
   await guard("site-health", async () => {
@@ -509,14 +541,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
   if (!config.staging && !config.adminToken && !config.adminRefreshToken) {
     skipped.push({ name: "admin-config", detail: "prod read-only smoke: no admin credential set; admin config is checked on staging only" });
   } else await guard("admin-config", async () => {
-    let token = config.adminToken;
-    if (!token && config.adminRefreshToken) {
-      const session = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/admin/session"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ refresh_token: config.adminRefreshToken }) }, config.timeoutMs);
-      if (session.response.status !== 200 || typeof session.body?.access_token !== "string" || !session.body.access_token) {
-        return { ok: false, detail: `POST /admin/session ${statusLine(session.response.status)} ${firstLine(session.body?.error?.message || session.text, 100)}` };
-      }
-      token = session.body.access_token;
-    }
+    const token = await adminTokenForChecks();
     if (!token) return { ok: false, detail: "missing SMOKE_ADMIN_TOKEN or SMOKE_ADMIN_REFRESH_TOKEN (or their *_FILE paths)" };
     const { response, body, text } = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/admin/config"), { headers: { authorization: `Bearer ${token}` } }, config.timeoutMs);
     if (response.status !== 200) return { ok: false, detail: `GET /v1/admin/config ${statusLine(response.status)} ${firstLine(body?.error?.message || text, 100)}` };
@@ -525,6 +550,104 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     const overrides = Array.isArray(body.overrides) ? body.overrides.length : 0;
     return { ok: true, detail: `${Object.keys(body.effective).length} effective settings, paused=${body.paused}, ${overrides} override(s)` };
   });
+
+  // 6b. Staging only (ENG-908): disposable-identity sign-in email capture and CLI login issue.
+  // Prod smoke is read-only and never calls these endpoints.
+  if (config.staging) {
+    await guard("email-capture-signin", async () => {
+      const email = `smoke+${Math.floor(now).toString(36)}${Math.random().toString(36).slice(2, 8)}@staging.dl.new`;
+      const start = await fetchJson(
+        fetchImpl,
+        joinUrl(config.apiBase, "/web/auth/email/start"),
+        { method: "POST", headers: { origin: config.siteUrl, "content-type": "application/json" }, body: JSON.stringify({ email }) },
+        config.timeoutMs,
+      );
+      if (start.response.status !== 200) {
+        return { ok: false, detail: `POST /web/auth/email/start ${statusLine(start.response.status)} ${firstLine(start.body?.error?.message || "", 100)}`.trim() };
+      }
+      if (start.body?.sent !== true) return { ok: false, detail: `POST /web/auth/email/start 200 sent is ${JSON.stringify(start.body?.sent)}` };
+      const adminToken = await adminTokenForChecks();
+      if (!adminToken) return { ok: false, detail: "missing SMOKE_ADMIN_TOKEN or SMOKE_ADMIN_REFRESH_TOKEN (or their *_FILE paths)" };
+      const capture = await fetchJson(
+        fetchImpl,
+        joinUrl(config.apiBase, `/v1/admin/email-capture?to=${encodeURIComponent(email)}`),
+        { headers: { authorization: `Bearer ${adminToken}` } },
+        config.timeoutMs,
+      );
+      if (capture.response.status !== 200) {
+        return { ok: false, detail: `GET /v1/admin/email-capture ${statusLine(capture.response.status)} ${firstLine(capture.body?.error?.message || "", 100)}`.trim() };
+      }
+      const match = /\b(\d{6})\b/.exec(String(capture.body?.text ?? ""));
+      if (!match) return { ok: false, detail: "captured sign-in email has no 6-digit code" };
+      const verify = await fetchJson(
+        fetchImpl,
+        joinUrl(config.apiBase, "/web/auth/email/verify"),
+        { method: "POST", headers: { origin: config.siteUrl, "content-type": "application/json" }, body: JSON.stringify({ email, code: match[1] }) },
+        config.timeoutMs,
+      );
+      if (verify.response.status !== 200) {
+        return { ok: false, detail: `POST /web/auth/email/verify ${statusLine(verify.response.status)} ${firstLine(verify.body?.error?.message || "", 100)}`.trim() };
+      }
+      if (typeof verify.body?.token !== "string" || !verify.body.token) return { ok: false, detail: "POST /web/auth/email/verify 200 but no web session token" };
+      disposableSession = { email, token: verify.body.token };
+      return { ok: true, detail: "captured sign-in email, code accepted, web session issued" };
+    });
+
+    await guard("cli-login-issue", async () => {
+      if (!disposableSession) return { ok: false, detail: "no disposable web session (email-capture-signin failed)" };
+      const adminToken = await adminTokenForChecks();
+      if (!adminToken) return { ok: false, detail: "missing SMOKE_ADMIN_TOKEN or SMOKE_ADMIN_REFRESH_TOKEN (or their *_FILE paths)" };
+      const plan = await fetchJson(
+        fetchImpl,
+        joinUrl(config.apiBase, "/admin/e2e/plan"),
+        { method: "POST", headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" }, body: JSON.stringify({ email: disposableSession.email, plan: "starter" }) },
+        config.timeoutMs,
+      );
+      if (plan.response.status !== 200) {
+        return { ok: false, detail: `POST /admin/e2e/plan ${statusLine(plan.response.status)} ${firstLine(plan.body?.error?.message || "", 100)}`.trim() };
+      }
+      const start = await fetchJson(
+        fetchImpl,
+        joinUrl(config.apiBase, "/v1/cli-login/start"),
+        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tool: "dl", deviceName: "staging-smoke" }) },
+        config.timeoutMs,
+      );
+      if (start.response.status !== 200) {
+        return { ok: false, detail: `POST /v1/cli-login/start ${statusLine(start.response.status)} ${firstLine(start.body?.error?.message || "", 100)}`.trim() };
+      }
+      const loginId = start.body?.loginId;
+      const userCode = start.body?.userCode;
+      if (typeof loginId !== "string" || !loginId || typeof userCode !== "string" || !userCode) {
+        return { ok: false, detail: "POST /v1/cli-login/start 200 but loginId/userCode missing" };
+      }
+      const approve = await fetchJson(
+        fetchImpl,
+        joinUrl(config.apiBase, `/web/cli-login/${encodeURIComponent(userCode)}/approve`),
+        { method: "POST", headers: { authorization: `Bearer ${disposableSession.token}` } },
+        config.timeoutMs,
+      );
+      if (approve.response.status !== 200) {
+        return { ok: false, detail: `POST /web/cli-login/:userCode/approve ${statusLine(approve.response.status)} ${firstLine(approve.body?.error?.message || "", 100)}`.trim() };
+      }
+      const poll = await fetchJson(
+        fetchImpl,
+        joinUrl(config.apiBase, "/v1/cli-login/poll"),
+        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ loginId }) },
+        config.timeoutMs,
+      );
+      if (poll.response.status !== 200) {
+        const error = poll.body?.error?.message ? `${poll.body.error.code || "error"}: ${firstLine(poll.body.error.message, 100)}` : "";
+        return { ok: false, detail: `POST /v1/cli-login/poll ${statusLine(poll.response.status)}${error ? ` ${error}` : ""}` };
+      }
+      const key = poll.body?.key;
+      if (typeof key !== "string" || !key.startsWith("dl_sk_")) return { ok: false, detail: "POST /v1/cli-login/poll 200 but no dl_sk_ key" };
+      const me = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/me"), { headers: { authorization: `Bearer ${key}` } }, config.timeoutMs);
+      if (me.response.status !== 200) {
+        return { ok: false, detail: `GET /v1/me ${statusLine(me.response.status)} ${firstLine(me.body?.error?.message || "", 100)}`.trim() };
+      }
+      return { ok: true, detail: "email-code sign-in approved; disposable dl key issued and accepted" };
+    });
+  }
 
   // 7. Staging only: a Stripe test-mode Checkout Session is created (never against prod).
   // ENG-802: while the staging Worker has no test-mode Stripe secrets (STRIPE_SECRET_KEY / the

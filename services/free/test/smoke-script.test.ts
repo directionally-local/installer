@@ -77,8 +77,12 @@ interface Recorded {
 }
 
 /** A fake dl.new whose endpoints pass the smoke suite, recording each request. */
-function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; fallbackPlanModel?: string } = {}) {
+function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number } = {}) {
   const calls: Recorded[] = [];
+  const issuedKey = "dl_sk_test_000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const webSessionToken = "web-session-token-789";
+  const isAdmin = (h: Record<string, string>) => h.authorization === "Bearer admin-jwt-123" || h.authorization === "Bearer direct-admin-456";
+  let startedEmail = "";
   const fetchImpl = async (input: any, init: any = {}) => {
     const url = new URL(String(input));
     const headers: Record<string, string> = {};
@@ -113,6 +117,43 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
     }
     if (url.pathname === "/web/checkout/plan") {
       return json({ url: `https://checkout.stripe.com/c/pay/${String(body?.plan)}`, sessionId: "cs_test_abc123", trial: false, seats: 1 });
+    }
+    if (url.pathname === "/web/auth/email/start") {
+      startedEmail = String(body?.email ?? "");
+      return json({ sent: true });
+    }
+    if (url.pathname === "/v1/admin/email-capture") {
+      if (!isAdmin(headers)) return json({ error: { code: "invalid_token", message: "Admins only" } }, 401);
+      if (overrides.captureStatus !== undefined) return json({ error: { code: "not_found", message: "no captured email" } }, overrides.captureStatus);
+      const to = url.searchParams.get("to") ?? "";
+      if (!startedEmail || to !== startedEmail) return json({ error: { code: "not_found", message: "no captured email" } }, 404);
+      return json({
+        email: startedEmail,
+        to,
+        subject: "Your dl.new code",
+        text: overrides.captureText ?? "Your dl.new sign-in code:\n\n    123456\n\nIt works for 10 minutes.",
+        capturedAt: "2026-12-17T12:30:00.000Z",
+        expiresAt: "2026-12-17T12:40:00.000Z",
+      });
+    }
+    if (url.pathname === "/web/auth/email/verify") {
+      if (body?.code !== "123456" || !startedEmail || body?.email !== startedEmail) return json({ error: { code: "invalid_code", message: "That code is not valid." } }, 400);
+      return json({ token: webSessionToken, created: true, account: { accountId: "acct_test" } });
+    }
+    if (url.pathname === "/admin/e2e/plan") {
+      if (!isAdmin(headers)) return json({ error: { code: "invalid_token", message: "Admins only" } }, 401);
+      return json({ account: {} });
+    }
+    if (url.pathname === "/v1/cli-login/start") {
+      return json({ loginId: "L".repeat(32), userCode: "SMOK-1234", verificationUri: "https://smoke.test/cli-login?code=SMOK-1234", interval: 2, expiresIn: 600 });
+    }
+    if (url.pathname === "/web/cli-login/SMOK-1234/approve") {
+      if (headers.authorization !== `Bearer ${webSessionToken}`) return json({ error: { code: "unauthorized", message: "Sign in first." } }, 401);
+      return json({ status: "approved" });
+    }
+    if (url.pathname === "/v1/cli-login/poll") {
+      if (overrides.pollStatus !== undefined) return json({ error: { code: "login_failed", message: "login was not approved" } }, overrides.pollStatus);
+      return json({ key: issuedKey, keyId: "key123", accountId: "acct_test", plan: "starter", baseUrl: "https://api.smoke.test", anthropicBaseUrl: "https://api.smoke.test/anthropic" });
     }
     return json({ error: { code: "not_found", message: url.pathname } }, 404);
   };
@@ -202,6 +243,10 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.equal(result.checks.length, 15, "10 checks + one 1-token probe per model id in /v1/plans (5)");
     assert.deepEqual(result.skipped.map((s) => s.name), ["checkout-test-mode"]);
     assert.equal(calls.some((c) => c.url.startsWith("/web/checkout/plan")), false, "no Checkout Session on prod");
+    for (const path of ["/web/auth/email/start", "/web/auth/email/verify", "/v1/admin/email-capture", "/admin/e2e/plan", "/v1/cli-login/start", "/v1/cli-login/poll"]) {
+      assert.equal(calls.some((c) => c.url.startsWith(path)), false, `prod must not call ${path}`);
+    }
+    assert.equal(calls.some((c) => c.url.startsWith("/web/cli-login/")), false, "prod must not approve a CLI login");
     const chatCalls = calls.filter((c) => c.url === "/v1/chat/completions");
     const fullCalls = chatCalls.filter((c) => c.body?.max_tokens === 256);
     const oneTokenCalls = chatCalls.filter((c) => c.body?.max_tokens === 1);
@@ -380,25 +425,27 @@ describe("runSmoke: staging-only Checkout Session check", () => {
   });
 
   it("fails the checkout check when Stripe answers with a live session", async () => {
+    const site = fakeSite();
     const liveFetch = async (input: any, init: any = {}) => {
       const url = new URL(String(input));
       if (url.pathname === "/web/checkout/plan") return new Response(JSON.stringify({ url: "https://checkout.stripe.com/c/pay/x", sessionId: "cs_live_xyz" }), { status: 200, headers: { "content-type": "application/json" } });
-      return fakeSite().fetchImpl(input, init);
+      return site.fetchImpl(input, init);
     };
-    const result = await runSmoke({ ...fakeSite().cfg, staging: true }, { fetchImpl: liveFetch, now: NOW });
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: liveFetch, now: NOW });
     assert.equal(result.ok, false);
     assert.match(result.checks.find((c) => c.name === "checkout-test-mode")!.detail, /not test mode/);
   });
 
   it("skips the checkout check with a loud WARNING while the staging Worker has no Stripe secrets (ENG-802)", async () => {
+    const site = fakeSite();
     const noStripeFetch = async (input: any, init: any = {}) => {
       const url = new URL(String(input));
       if (url.pathname === "/web/checkout/plan") {
         return new Response(JSON.stringify({ error: { code: "billing_unavailable", message: "Paying isn't open yet. Try again soon." } }), { status: 503, headers: { "content-type": "application/json" } });
       }
-      return fakeSite().fetchImpl(input, init);
+      return site.fetchImpl(input, init);
     };
-    const result = await runSmoke({ ...fakeSite().cfg, staging: true }, { fetchImpl: noStripeFetch, now: NOW });
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: noStripeFetch, now: NOW });
     assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
     assert.equal(result.checks.some((c) => c.name === "checkout-test-mode"), false, "no placeholder PASS left in checks");
     const skip = result.skipped.find((s) => s.name === "checkout-test-mode")!;
@@ -406,21 +453,22 @@ describe("runSmoke: staging-only Checkout Session check", () => {
 
     // Once the staging Stripe secret is set (SMOKE_STRIPE_TEST_KEY present), billing_unavailable
     // is a real failure, not a skip (same rule as SMOKE_FAST_API_KEY).
-    const stripeOn = { ...fakeSite().cfg, staging: true, stripeTestKey: "sk_test_present" };
+    const stripeOn = { ...site.cfg, staging: true, stripeTestKey: "sk_test_present" };
     const hard = await runSmoke(stripeOn, { fetchImpl: noStripeFetch, now: NOW });
     assert.equal(hard.ok, false);
     assert.match(hard.checks.find((c) => c.name === "checkout-test-mode")!.detail, /503 billing_unavailable|503 Paying isn't open yet/);
     assert.equal(hard.skipped.some((s) => s.name === "checkout-test-mode"), false);
 
     // Any other refusal (not the missing-secrets code) still fails the check.
+    const otherSite = fakeSite();
     const otherError = async (input: any, init: any = {}) => {
       const url = new URL(String(input));
       if (url.pathname === "/web/checkout/plan") {
         return new Response(JSON.stringify({ error: { code: "upstream_unavailable", message: "Stripe down" } }), { status: 503, headers: { "content-type": "application/json" } });
       }
-      return fakeSite().fetchImpl(input, init);
+      return otherSite.fetchImpl(input, init);
     };
-    const failed = await runSmoke({ ...fakeSite().cfg, staging: true }, { fetchImpl: otherError, now: NOW });
+    const failed = await runSmoke({ ...otherSite.cfg, staging: true }, { fetchImpl: otherError, now: NOW });
     assert.equal(failed.ok, false);
     assert.match(failed.checks.find((c) => c.name === "checkout-test-mode")!.detail, /503 Stripe down/);
   });
@@ -574,5 +622,94 @@ describe("runSmoke: staging-only admin read and prod Fast skip (ENG-802)", () =>
     assert.equal(result.ok, false);
     assert.match(result.checks.find((c) => c.name === "models:fast")!.detail, /missing SMOKE_FAST_API_KEY/);
     assert.match(result.checks.find((c) => c.name === `models:plan:${ULTRAFAST}`)!.detail, /missing SMOKE_FAST_API_KEY/);
+  });
+});
+
+describe("runSmoke: staging-only disposable sign-in email capture and CLI login (ENG-908)", () => {
+  const ISSUED_KEY = "dl_sk_test_000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const WEB_TOKEN = "web-session-token-789";
+  const LOGIN_ID = "L".repeat(32);
+
+  it("runs both new checks on staging and passes against the fake", async () => {
+    const site = fakeSite();
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    const capture = result.checks.find((c) => c.name === "email-capture-signin")!;
+    assert.equal(capture.ok, true);
+    assert.equal(capture.detail, "captured sign-in email, code accepted, web session issued");
+    const cli = result.checks.find((c) => c.name === "cli-login-issue")!;
+    assert.equal(cli.ok, true);
+    assert.equal(cli.detail, "email-code sign-in approved; disposable dl key issued and accepted");
+
+    const start = site.calls.find((c) => c.url === "/web/auth/email/start")!;
+    assert.equal(start.method, "POST");
+    assert.equal(start.headers.origin, "https://smoke.test");
+    assert.match(start.body.email, /^smoke\+[a-z0-9]+@staging\.dl\.new$/);
+    const captureCall = site.calls.find((c) => c.url.startsWith("/v1/admin/email-capture?to="))!;
+    assert.equal(captureCall.headers.authorization, "Bearer admin-jwt-123");
+    assert.equal(captureCall.url, `/v1/admin/email-capture?to=${encodeURIComponent(start.body.email)}`);
+    const verify = site.calls.find((c) => c.url === "/web/auth/email/verify")!;
+    assert.equal(verify.body.email, start.body.email);
+    assert.equal(verify.body.code, "123456");
+    const plan = site.calls.find((c) => c.url === "/admin/e2e/plan")!;
+    assert.equal(plan.headers.authorization, "Bearer admin-jwt-123");
+    assert.deepEqual(plan.body, { email: start.body.email, plan: "starter" });
+    const cliStart = site.calls.find((c) => c.url === "/v1/cli-login/start")!;
+    assert.deepEqual(cliStart.body, { tool: "dl", deviceName: "staging-smoke" });
+    const approve = site.calls.find((c) => c.url === "/web/cli-login/SMOK-1234/approve")!;
+    assert.equal(approve.headers.authorization, `Bearer ${WEB_TOKEN}`);
+    const poll = site.calls.find((c) => c.url === "/v1/cli-login/poll")!;
+    assert.deepEqual(poll.body, { loginId: LOGIN_ID });
+    const me = site.calls.find((c) => c.url === "/v1/me")!;
+    assert.equal(me.headers.authorization, `Bearer ${ISSUED_KEY}`);
+  });
+
+  it("fails email-capture-signin when the capture read is 404 or has no 6-digit code, and cli-login-issue without a session", async () => {
+    const missing = fakeSite({ captureStatus: 404 });
+    const missingResult = await runSmoke({ ...missing.cfg, staging: true }, { fetchImpl: missing.fetchImpl, now: NOW });
+    assert.equal(missingResult.ok, false);
+    const missingCapture = missingResult.checks.find((c) => c.name === "email-capture-signin")!;
+    assert.equal(missingCapture.ok, false);
+    assert.match(missingCapture.detail, /GET \/v1\/admin\/email-capture 404/);
+    const missingCli = missingResult.checks.find((c) => c.name === "cli-login-issue")!;
+    assert.equal(missingCli.ok, false);
+    assert.equal(missingCli.detail, "no disposable web session (email-capture-signin failed)");
+    assert.equal(missing.calls.some((c) => c.url === "/admin/e2e/plan" || c.url === "/v1/cli-login/start"), false);
+
+    const noCode = fakeSite({ captureText: "Your dl.new sign-in code is missing." });
+    const noCodeResult = await runSmoke({ ...noCode.cfg, staging: true }, { fetchImpl: noCode.fetchImpl, now: NOW });
+    assert.equal(noCodeResult.ok, false);
+    const noCodeCapture = noCodeResult.checks.find((c) => c.name === "email-capture-signin")!;
+    assert.equal(noCodeCapture.ok, false);
+    assert.match(noCodeCapture.detail, /no 6-digit code/);
+    const noCodeCli = noCodeResult.checks.find((c) => c.name === "cli-login-issue")!;
+    assert.equal(noCodeCli.ok, false);
+    assert.equal(noCodeCli.detail, "no disposable web session (email-capture-signin failed)");
+    for (const result of [missingResult, noCodeResult]) {
+      const serialized = JSON.stringify(result);
+      for (const secret of [WEB_TOKEN, "123456", ISSUED_KEY, LOGIN_ID]) assert.equal(serialized.includes(secret), false, secret);
+    }
+  });
+
+  it("fails cli-login-issue with status and error only when poll fails", async () => {
+    const site = fakeSite({ pollStatus: 503 });
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, false);
+    assert.equal(result.checks.find((c) => c.name === "email-capture-signin")!.ok, true);
+    const cli = result.checks.find((c) => c.name === "cli-login-issue")!;
+    assert.equal(cli.ok, false);
+    assert.match(cli.detail, /^POST \/v1\/cli-login\/poll 503/);
+    assert.match(cli.detail, /login_failed/);
+    const serialized = JSON.stringify(result);
+    for (const secret of [WEB_TOKEN, "123456", ISSUED_KEY, LOGIN_ID]) assert.equal(serialized.includes(secret), false, secret);
+  });
+
+  it("never includes the web session token, disposable code or issued key in the result JSON", async () => {
+    const site = fakeSite();
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: site.fetchImpl, now: NOW });
+    const serialized = JSON.stringify(result);
+    for (const secret of [WEB_TOKEN, "123456", ISSUED_KEY, LOGIN_ID, "SMOK-1234"]) {
+      assert.equal(serialized.includes(secret), false, secret);
+    }
   });
 });

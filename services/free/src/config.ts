@@ -67,6 +67,11 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * entry starting with "@" matches that domain, like PILOT_EMAILS.
    */
   e2eAllowlist: string[];
+  /**
+   * Staging-only capture of sign-in code emails (SIGNIN_EMAIL_CAPTURE): configured only when
+   * SITE_BASE_URL is exactly https://staging.dl.new.
+   */
+  signinEmailCapture: boolean;
   /** Optional: without it the service never calls OpenRouter (Luminal serves, or nothing does). */
   openRouterApiKey: string | undefined;
   githubClientId: string;
@@ -668,6 +673,7 @@ export const DEFAULTS = {
   pilotSignup: false,
   pilotEmails: [] as string[],
   e2eAllowlist: [] as string[],
+  signinEmailCapture: false,
   domainSignupsPerDay: 10,
   domainLimitRefuse: false,
   openAdmission: false,
@@ -973,6 +979,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     pilotSignup: flag(env.PILOT_SIGNUP, DEFAULTS.pilotSignup, "PILOT_SIGNUP"),
     pilotEmails: pilotEmails(env.PILOT_EMAILS),
     e2eAllowlist: pilotEmails(env.E2E_ALLOWLIST),
+    signinEmailCapture: signinEmailCapture(env),
     autoTopupOn: flag(env.AUTO_TOPUP, FREE_PLAN_DEFAULTS.autoTopupOn, "AUTO_TOPUP"),
     autoTopupRealTokens: whole(env.AUTO_TOPUP_REAL_TOKENS, FREE_PLAN_DEFAULTS.autoTopupRealTokens, "AUTO_TOPUP_REAL_TOKENS"),
     referralRewardRealTokens: whole(env.REFERRAL_REWARD_REAL_TOKENS, FREE_PLAN_DEFAULTS.referralRewardRealTokens, "REFERRAL_REWARD_REAL_TOKENS"),
@@ -1670,6 +1677,15 @@ function prices(env: Record<string, unknown>, prefix: string, fallback: Prices):
     cached: amount(env[`${prefix}_CACHED`], fallback.cached, `${prefix}_CACHED`),
     output: amount(env[`${prefix}_OUTPUT`], fallback.output, `${prefix}_OUTPUT`),
   };
+}
+
+const STAGING_SIGNIN_CAPTURE_SITE = "https://staging.dl.new";
+
+function signinEmailCapture(env: Record<string, unknown>): boolean {
+  if (!flag(env.SIGNIN_EMAIL_CAPTURE, false, "SIGNIN_EMAIL_CAPTURE")) return false;
+  const site = (text(env.SITE_BASE_URL) ?? "").replace(/\/+$/, "");
+  if (site !== STAGING_SIGNIN_CAPTURE_SITE) throw new ConfigError(`SIGNIN_EMAIL_CAPTURE is staging-only and needs SITE_BASE_URL=${STAGING_SIGNIN_CAPTURE_SITE} (got "${site || "unset"}").`);
+  return true;
 }
 
 function flag(value: unknown, fallback: boolean, name: string): boolean {
