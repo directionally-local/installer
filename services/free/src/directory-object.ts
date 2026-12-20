@@ -460,6 +460,16 @@ export interface RequestRecord {
   trustSession?: string;
   /** ENG-514: the provider attempt this record settles, for the global ledger (provider-ledger.ts). */
   providerAttempt?: ProviderAttempt;
+  /** ENG-862: per-attempt timings (ms since epoch); NULL means unobserved, never 0. */
+  receivedAtMs?: number | null;
+  settleAtMs?: number | null;
+  streamEndAtMs?: number | null;
+  attemptIndex?: number | null;
+  attemptStartMs?: number | null;
+  headersMs?: number | null;
+  firstContentMs?: number | null;
+  lastContentMs?: number | null;
+  attemptEndMs?: number | null;
 }
 
 /**
@@ -863,6 +873,15 @@ export interface RequestLogRow {
   sessionKey: string | null;
   upstreamId: string | null;
   upstreamStatus: number | null;
+  receivedAtMs: number | null;
+  settleAtMs: number | null;
+  streamEndAtMs: number | null;
+  attemptIndex: number | null;
+  attemptStartMs: number | null;
+  headersMs: number | null;
+  firstContentMs: number | null;
+  lastContentMs: number | null;
+  attemptEndMs: number | null;
 }
 
 export interface ProviderReport {
@@ -1596,6 +1615,16 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["requests", "failover", "INTEGER NOT NULL DEFAULT 0"],
   // The model the client asked for (ENG-509), so asked-vs-served is provable; NULL for older rows.
   ["requests", "asked_model", "TEXT"],
+  // ENG-862: per-attempt timings; NULL means unobserved, never 0.
+  ["requests", "received_at_ms", "INTEGER"],
+  ["requests", "settle_at_ms", "INTEGER"],
+  ["requests", "stream_end_at_ms", "INTEGER"],
+  ["requests", "attempt_index", "INTEGER"],
+  ["requests", "attempt_start_ms", "INTEGER"],
+  ["requests", "headers_ms", "INTEGER"],
+  ["requests", "first_content_ms", "INTEGER"],
+  ["requests", "last_content_ms", "INTEGER"],
+  ["requests", "attempt_end_ms", "INTEGER"],
   // Whether the request succeeded, for the upstream p99 over successes only (ENG-351). Rows from
   // before this column existed default to 0 and are left out of that p99.
   ["upstream_timings", "ok", "INTEGER NOT NULL DEFAULT 0"],
@@ -5219,8 +5248,9 @@ export class DirectoryObject extends DurableObject {
       values.push(input.cursor.at, input.cursor.at, input.cursor.id);
     }
     const rows = this.ctx.storage.sql
-      .exec<{ id: number; at: number; model: string; asked_model: string | null; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; ttft_ms: number | null; latency_ms: number | null; failover: number; status: string; harness: string | null; session_key: string | null; upstream_id: string | null; upstream_status: number | null }>(
-        `SELECT id, at, model, asked_model, upstream, prompt_tokens, cached_tokens, completion_tokens, ttft_ms, latency_ms, failover, status, harness, session_key, upstream_id, upstream_status
+      .exec<{ id: number; at: number; model: string; asked_model: string | null; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; ttft_ms: number | null; latency_ms: number | null; failover: number; status: string; harness: string | null; session_key: string | null; upstream_id: string | null; upstream_status: number | null; received_at_ms: number | null; settle_at_ms: number | null; stream_end_at_ms: number | null; attempt_index: number | null; attempt_start_ms: number | null; headers_ms: number | null; first_content_ms: number | null; last_content_ms: number | null; attempt_end_ms: number | null }>(
+        `SELECT id, at, model, asked_model, upstream, prompt_tokens, cached_tokens, completion_tokens, ttft_ms, latency_ms, failover, status, harness, session_key, upstream_id, upstream_status,
+                received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms
            FROM requests
           WHERE ${conditions.join(" AND ")}
           ORDER BY at DESC, id DESC
@@ -5249,6 +5279,15 @@ export class DirectoryObject extends DurableObject {
         sessionKey: row.session_key,
         upstreamId: row.upstream_id,
         upstreamStatus: row.upstream_status,
+        receivedAtMs: row.received_at_ms,
+        settleAtMs: row.settle_at_ms,
+        streamEndAtMs: row.stream_end_at_ms,
+        attemptIndex: row.attempt_index,
+        attemptStartMs: row.attempt_start_ms,
+        headersMs: row.headers_ms,
+        firstContentMs: row.first_content_ms,
+        lastContentMs: row.last_content_ms,
+        attemptEndMs: row.attempt_end_ms,
       })),
       nextCursor: hasMore && last !== undefined ? `${last.at}:${last.id}` : null,
     };
@@ -6197,8 +6236,9 @@ export class DirectoryObject extends DurableObject {
       if (record.trustSession && !record.isAdmin && record.status !== "upstream_error") noteTrustSession(this.ctx.storage.sql, record.githubId, record.trustSession, record.at);
       this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
-                               upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                               upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model,
+                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         record.githubId,
         record.isAdmin ? 1 : 0,
         record.at,
@@ -6224,6 +6264,15 @@ export class DirectoryObject extends DurableObject {
         record.upstreamId ?? null,
         record.upstreamStatus ?? null,
         record.askedModel ?? null,
+        record.receivedAtMs ?? null,
+        record.settleAtMs ?? null,
+        record.streamEndAtMs ?? null,
+        record.attemptIndex ?? null,
+        record.attemptStartMs ?? null,
+        record.headersMs ?? null,
+        record.firstContentMs ?? null,
+        record.lastContentMs ?? null,
+        record.attemptEndMs ?? null,
       );
       // ENG-514: one row per provider attempt, in the same transaction as its request record.
       if (record.providerAttempt) recordProviderAttempt(this.ctx.storage.sql, record.providerAttempt);
