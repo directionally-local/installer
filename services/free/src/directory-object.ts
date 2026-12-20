@@ -4954,7 +4954,7 @@ export class DirectoryObject extends DurableObject {
         const measureKeyUltra = measureKey(ULTRAFAST_MODEL, "fireworks", ultraModel.provider);
         const measure = measures.get(measureKeyUltra) ?? this.#performanceMeasures(now).get(measureKeyUltra);
         const tps = measure ? measure.tokensPerSecond : null;
-        // No measure at all does not flag (the route is monitored only; probes do not cover it).
+        // No measure at all does not flag; recurring probes cover this route even without traffic.
         const above = tps === null ? true : tps >= rules.ultraFloorTps;
         const next = nextTierProviderState(previous, above, rules.switchEvaluations);
         this.ctx.storage.sql.exec(
