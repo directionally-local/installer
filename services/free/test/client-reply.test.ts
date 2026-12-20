@@ -75,10 +75,10 @@ describe("scrubUpstream", () => {
     });
   });
 
-  it("drops an upstream error's metadata but leaves dl's own refusal fields", () => {
-    const upstream = { error: { message: "boom", code: 502, metadata: { provider_name: "SomeHost", raw: "x" } } };
-    assert.equal(scrubUpstream(upstream), true);
-    assert.deepEqual(upstream, { error: { message: "boom", code: 502 } });
+  it("drops an upstream error's metadata and maps its message to dl's own; dl's own refusal fields stay", () => {
+    const upstream = { error: { message: "boom: provider org-abc prompt", code: 502, metadata: { provider_name: "SomeHost", raw: "x" } } };
+    assert.equal(scrubUpstream(upstream, true), true);
+    assert.deepEqual(upstream, { error: { message: "The model provider couldn't take this request. Send your message again; if it keeps happening, run `dl update`.", code: 502 } });
     const ours = { error: { code: "plan_limit", message: "Used up.", resetsAt: "2026-12-07T00:00:00.000Z", upstream: "openrelay", provider: "openrelay", pro: { priceUsd: 20 } } };
     const copy = structuredClone(ours);
     assert.equal(scrubUpstream(ours), false);
@@ -99,10 +99,10 @@ describe("scrubUpstream", () => {
     const chunk = { id: "c1", object: "chat.completion.chunk", ...extras, choices: [{ index: 0, delta: { content: "hi" } }] };
     assert.equal(scrubUpstream(chunk), true);
     assert.deepEqual(Object.keys(chunk), ["id", "object", "choices"]);
-    // An error chunk keeps its error.
-    const failed = { id: "c1", choices: [], error: { message: "boom" }, metrics: {} };
-    scrubUpstream(failed);
-    assert.deepEqual(failed, { id: "c1", choices: [], error: { message: "boom" } });
+    // An upstream error chunk keeps its shape, with dl's words for the message.
+    const failed = { id: "c1", choices: [], error: { message: "Provider said: org-abc secret prompt" }, metrics: {} };
+    scrubUpstream(failed, true);
+    assert.deepEqual(failed, { id: "c1", choices: [], error: { message: "The model provider couldn't take this request. Send your message again; if it keeps happening, run `dl update`." } });
   });
 
   it("passes a clean answer byte for byte", async () => {
@@ -203,11 +203,21 @@ describe("no upstream cost reaches a client", () => {
     }
   });
 
-  it("an upstream error inside a stream loses its host metadata", async () => {
+  it("an upstream error inside a stream loses its host metadata and its message (ENG-887)", async () => {
     const { service, token } = await member();
-    service.setOpenRouter(() => sse([JSON.stringify({ provider: "SomeHost", choices: [{ index: 0, delta: { content: "hi" } }] }), JSON.stringify({ error: { message: "Upstream failed", code: 502, metadata: { provider_name: "SomeHost", raw: "cost exceeded" } } })]));
+    service.setOpenRouter(() => sse([JSON.stringify({ provider: "SomeHost", choices: [{ index: 0, delta: { content: "hi" } }] }), JSON.stringify({ error: { message: "Upstream failed: provider org-abc said secret prompt", code: "invalid_request_error", metadata: { provider_name: "SomeHost", raw: "cost exceeded" } } })]));
     const text = await (await chat(service, token, MODEL, { stream: true })).text();
-    assert.match(text, /Upstream failed/);
-    assert.doesNotMatch(text, /SomeHost|metadata|cost/);
+    assert.match(text, /The model provider couldn't take this request\. Send your message again/);
+    assert.doesNotMatch(text, /Upstream failed|SomeHost|metadata|cost|org-abc|secret prompt/);
+  });
+
+  it("a 200 JSON error body from an upstream gets dl's own message (ENG-887)", async () => {
+    const { service, token } = await member();
+    service.setOpenRouter(() => Response.json({ error: { message: "Provider said: org-abc secret prompt", code: "invalid_request_error" } }));
+    const response = await chat(service, token, MODEL);
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.match(text, /The model provider couldn't take this request\. Send your message again/);
+    assert.doesNotMatch(text, /org-abc|secret prompt/);
   });
 });

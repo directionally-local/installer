@@ -751,7 +751,11 @@ export function createHandler(options: HandlerOptions = {}): {
       try {
         config = readFreeConfig(env as unknown as Record<string, unknown>);
       } catch (error) {
-        if (error instanceof ConfigError) return apiError(500, "misconfigured", error.message);
+        if (error instanceof ConfigError) {
+          // ENG-887: the setting name and expected format go to the Worker log, never to the caller.
+          console.error("config: invalid settings", error.message);
+          return apiError(500, "misconfigured", "The service isn't configured correctly. Try again later.");
+        }
         throw error;
       }
       const url = new URL(request.url);

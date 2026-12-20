@@ -333,8 +333,9 @@ describe("chat answers → Responses", () => {
     const cut = await events(toResponsesStream(chunkStream([delta({ content: "partial" })], { done: false }), answerOptions()));
     assert.equal(cut.at(-1)!.type, "response.failed");
     assert.equal(cut.at(-1)!.response.error.code, "server_error");
-    const errored = await events(toResponsesStream(chunkStream([delta({ content: "a" }), { error: { message: "boom" } }]), answerOptions()));
-    assert.deepEqual([errored.at(-1)!.type, errored.at(-1)!.response.error.message], ["response.failed", "boom"]);
+    const errored = await events(toResponsesStream(chunkStream([delta({ content: "a" }), { error: { message: "Provider said: org-abc secret prompt", code: "invalid_request_error" } }]), answerOptions()));
+    assert.deepEqual([errored.at(-1)!.type, errored.at(-1)!.response.error.message], ["response.failed", "The model provider couldn't take this request. Send your message again; if it keeps happening, run `dl update`."]);
+    assert.ok(!JSON.stringify(errored).includes("org-abc") && !JSON.stringify(errored).includes("secret prompt"), "never the provider's message");
     const limit = await events(toResponsesStream(chunkStream([delta({ content: "a" }), delta({}, "length"), usageChunk(5, 5)]), answerOptions()));
     assert.equal(limit.at(-1)!.type, "response.incomplete");
     assert.deepEqual(limit.at(-1)!.response.incomplete_details, { reason: "max_output_tokens" });
