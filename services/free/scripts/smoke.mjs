@@ -16,18 +16,27 @@
 //   - every plan model answers through api.*: DeepSeek, Kimi, Hy4, GLM with SMOKE_API_KEY and
 //     Ultra Fast with SMOKE_FAST_API_KEY (checked to be on a Fast plan), each without an
 //     x-dl-fallback header (a model that fell back is not answering).
-//   - every model id /v1/plans lists answers a 1-token request (max_tokens: 1, 200 and no
-//     x-dl-fallback; empty content is expected at 1 token), so a renamed or dead id fails here
-//     before it reaches prod (ENG-802). Fast-plan ids use SMOKE_FAST_API_KEY, the rest SMOKE_API_KEY.
+//   - every model id /v1/plans lists answers a 1-token request on BOTH routes: OpenAI
+//     (POST /v1/chat/completions) and Anthropic (POST /anthropic/v1/messages), with max_tokens: 1,
+//     200 and no x-dl-fallback (empty content is expected at 1 token), so a renamed or dead id
+//     fails here before it reaches prod (ENG-802/ENG-828). Fast-plan ids use SMOKE_FAST_API_KEY,
+//     the rest SMOKE_API_KEY. Each plan-probe check reports model, route, status and latency_ms
+//     (detail: "<model> route=<route> status=<status> latency=<latency_ms>ms").
+//   - one Anthropic-route content check (models:anthropic:content): POST /anthropic/v1/messages
+//     with DEEPSEEK and max_tokens: 256 (enough for reasoning models to return content, ENG-764),
+//     200, no x-dl-fallback, and at least one non-empty text block in content. Reports model,
+//     route, status and latency_ms like the plan probes (detail: "<model> route=anthropic
+//     status=<status> latency=<latency_ms>ms" plus any failure reason).
 //   - --wait-probes=SECONDS waits before the checks until the status probes are fresh (a fresh
 //     staging Worker gets its first probes from the 5-minute cron trigger).
 //   - admin config reads: GET /v1/admin/config with an admin bearer (SMOKE_ADMIN_TOKEN) or a
 //     refresh token exchanged at POST /admin/session (SMOKE_ADMIN_REFRESH_TOKEN). Required on
 //     staging; on prod (read-only, no prod admin credential in CI) the check is skipped when no
 //     admin credential is set.
-//   - Fast-plan checks (models:fast and the 1-token probe of a Fast-plan model id) need
-//     SMOKE_FAST_API_KEY. Staging requires it; on prod it is skipped with a WARNING while the
-//     secret is absent (the capped Fast test account is pending), and runs as soon as it is set.
+//   - Fast-plan checks (models:fast and the 1-token probes of a Fast-plan model id on both
+//     routes) need SMOKE_FAST_API_KEY. Staging requires it; on prod both route probes are skipped
+//     with a WARNING while the secret is absent (the capped Fast test account is pending), and
+//     run as soon as it is set.
 //   - --staging only: POST /web/checkout/plan creates a Stripe TEST-mode Checkout Session
 //     (cs_test_...). Staging mode refuses to run when the API or site host is a prod host
 //     (api.dl.new, dl.new, ...), so it can never write to prod; prod is read-only in this script.
@@ -361,14 +370,14 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
   if (config.waitProbesSeconds > 0) await waitForFreshProbes(config, { fetchImpl, clock, ...(sleep ? { sleep } : {}) });
   const checks = [];
   const skipped = [];
-  const record = (name, ok, detail) => {
-    checks.push({ name, ok, detail });
+  const record = (name, ok, detail, extra = {}) => {
+    checks.push({ name, ok, detail, ...extra });
     return ok;
   };
   const guard = async (name, fn) => {
     try {
-      const { ok, detail } = await fn();
-      return record(name, ok, detail);
+      const { ok, detail, ...extra } = await fn();
+      return record(name, ok, detail, extra);
     } catch (error) {
       const message = error?.name === "TimeoutError" ? `timed out after ${config.timeoutMs}ms` : firstLine(error?.message || String(error));
       return record(name, false, message);
@@ -504,37 +513,98 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
   }
   // Keep DeepSeek-standalone check ordering clear: the Fast check is its own check above.
 
-  // 5b. Every model id /v1/plans lists answers a 1-token request: a renamed or dead id fails here.
+  // 5b. Every model id /v1/plans lists answers a 1-token request on both the OpenAI and Anthropic
+  // routes: a renamed or dead id fails here before it reaches prod (ENG-802/ENG-828).
   const planModels = planModelIds(catalog);
   if (planModels.length === 0) {
     await guard("models:plan-ids", async () => ({ ok: false, detail: "no model ids in /v1/plans (the plans check above failed)" }));
   } else {
     for (const { model, fast } of planModels) {
-      if (fast && skipFastOnProd) {
-        skipped.push({ name: `models:plan:${model}`, detail: `WARNING: SMOKE_FAST_API_KEY is not set; the Fast model id ${model} is not probed on prod (ENG-802)` });
-        continue;
-      }
-      await guard(`models:plan:${model}`, async () => {
-        const key = fast ? config.fastApiKey : config.apiKey;
-        if (!key) return { ok: false, detail: `missing ${fast ? "SMOKE_FAST_API_KEY" : "SMOKE_API_KEY"}` };
-        const { response, body, text } = await fetchJson(
-          fetchImpl,
-          joinUrl(config.apiBase, "/v1/chat/completions"),
-          // 1 token: no content is expected (reasoning models spend tokens before content); this
-          // proves the id routes and answers without falling back.
-          { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) },
-          config.timeoutMs,
-        );
-        const fallback = response.headers.get("x-dl-fallback");
-        if (response.status !== 200) {
-          const error = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
-          return { ok: false, detail: `${model}: ${statusLine(response.status)} ${error}` };
+      for (const route of ["openai", "anthropic"]) {
+        const name = `models:plan:${route}:${model}`;
+        if (fast && skipFastOnProd) {
+          skipped.push({ name, detail: `WARNING: SMOKE_FAST_API_KEY is not set; the Fast model id ${model} is not probed on prod (${route} route) (ENG-802)` });
+          continue;
         }
-        if (fallback) return { ok: false, detail: `${model}: fell back to ${fallback} (x-dl-fallback)` };
-        return { ok: true, detail: `${model}: 200 (1 token)` };
-      });
+        await guard(name, async () => {
+          const key = fast ? config.fastApiKey : config.apiKey;
+          const started = clock();
+          let status = 0;
+          let latency = 0;
+          const detailBase = () => `${model} route=${route} status=${status} latency=${latency}ms`;
+          const result = (ok, suffix = "") => ({ ok, detail: suffix ? `${detailBase()} ${suffix}` : detailBase(), model, route, status, latency_ms: latency });
+          if (!key) {
+            latency = Math.max(0, Math.round(clock() - started));
+            return result(false, `missing ${fast ? "SMOKE_FAST_API_KEY" : "SMOKE_API_KEY"}`);
+          }
+          try {
+            const init = route === "openai"
+              ? { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) }
+              : { method: "POST", headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) };
+            const { response, body, text } = await fetchJson(
+              fetchImpl,
+              joinUrl(config.apiBase, route === "openai" ? "/v1/chat/completions" : "/anthropic/v1/messages"),
+              // 1 token: no content is expected (reasoning models spend tokens before content); this
+              // proves the id routes and answers without falling back.
+              init,
+              config.timeoutMs,
+            );
+            status = response.status;
+            latency = Math.max(0, Math.round(clock() - started));
+            const fallback = response.headers.get("x-dl-fallback");
+            if (status !== 200) {
+              const error = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
+              return result(false, error);
+            }
+            if (fallback) return result(false, `fell back to ${fallback} (x-dl-fallback)`);
+            const validBody = route === "openai" ? Array.isArray(body?.choices) && body.choices.length > 0 : Array.isArray(body?.content);
+            if (!validBody) return result(false, route === "openai" ? "response has no choices" : "response has no content array");
+            return result(true);
+          } catch (error) {
+            latency = Math.max(0, Math.round(clock() - started));
+            const message = error?.name === "TimeoutError" ? `timed out after ${config.timeoutMs}ms` : firstLine(error?.message || String(error));
+            return result(false, message);
+          }
+        });
+      }
     }
   }
+
+  // 5c. Anthropic-route content check: DEEPSEEK answers with a non-empty text block (ENG-764/ENG-828).
+  await guard("models:anthropic:content", async () => {
+    const started = clock();
+    let status = 0;
+    let latency = 0;
+    const detailBase = () => `${DEEPSEEK} route=anthropic status=${status} latency=${latency}ms`;
+    const result = (ok, suffix = "") => ({ ok, detail: suffix ? `${detailBase()} ${suffix}` : detailBase(), model: DEEPSEEK, route: "anthropic", status, latency_ms: latency });
+    if (!config.apiKey) {
+      latency = Math.max(0, Math.round(clock() - started));
+      return result(false, "missing SMOKE_API_KEY (or SMOKE_API_KEY_FILE)");
+    }
+    try {
+      const { response, body, text } = await fetchJson(
+        fetchImpl,
+        joinUrl(config.apiBase, "/anthropic/v1/messages"),
+        { method: "POST", headers: { "x-api-key": config.apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify({ model: DEEPSEEK, max_tokens: 256, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) },
+        config.timeoutMs,
+      );
+      status = response.status;
+      latency = Math.max(0, Math.round(clock() - started));
+      const fallback = response.headers.get("x-dl-fallback");
+      if (status !== 200) {
+        const error = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
+        return result(false, error);
+      }
+      if (fallback) return result(false, `fell back to ${fallback} (x-dl-fallback)`);
+      const hasText = Array.isArray(body?.content) && body.content.some((block) => block && block.type === "text" && typeof block.text === "string" && block.text.trim() !== "");
+      if (!hasText) return result(false, "200 but empty content");
+      return result(true);
+    } catch (error) {
+      latency = Math.max(0, Math.round(clock() - started));
+      const message = error?.name === "TimeoutError" ? `timed out after ${config.timeoutMs}ms` : firstLine(error?.message || String(error));
+      return result(false, message);
+    }
+  });
 
   // 6. Admin config reads. Staging requires it; on prod (no prod admin credential in CI) it is
   // skipped when no admin credential is set.
