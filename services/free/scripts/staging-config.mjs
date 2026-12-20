@@ -23,6 +23,8 @@ import { fileURLToPath } from "node:url";
 export const STAGING_NAME = "directionallylocal-free-staging";
 export const STAGING_SITE_URL = "https://staging.dl.new";
 export const STAGING_STATUS_PROBE_ORIGIN = "https://api-staging.dl.new";
+export const STAGING_SIGNIN_EMAIL_CAPTURE = "true";
+export const STAGING_TEST_EMAIL_ALLOWLIST = "@staging.dl.new";
 export const STAGING_ROUTES = [
   { pattern: "api-staging.dl.new/v1/*", zone_name: "dl.new" },
   { pattern: "api-staging.dl.new/anthropic/*", zone_name: "dl.new" },
@@ -44,7 +46,17 @@ export function stagingConfig(prod) {
   const out = structuredClone(prod);
   out.name = STAGING_NAME;
   out.routes = STAGING_ROUTES.map((route) => ({ ...route }));
-  out.vars = { ...out.vars, SITE_BASE_URL: STAGING_SITE_URL, STATUS_PROBE_ORIGIN: STAGING_STATUS_PROBE_ORIGIN };
+  // Staging-only test identity and sign-in email capture; prod must never carry these
+  // (config.ts refuses SIGNIN_EMAIL_CAPTURE outside SITE_BASE_URL https://staging.dl.new).
+  out.vars = {
+    ...out.vars,
+    SITE_BASE_URL: STAGING_SITE_URL,
+    STATUS_PROBE_ORIGIN: STAGING_STATUS_PROBE_ORIGIN,
+    SIGNIN_EMAIL_CAPTURE: STAGING_SIGNIN_EMAIL_CAPTURE,
+    PILOT_SIGNUP: "1",
+    PILOT_EMAILS: STAGING_TEST_EMAIL_ALLOWLIST,
+    E2E_ALLOWLIST: STAGING_TEST_EMAIL_ALLOWLIST,
+  };
   out.workers_dev = false;
   return out;
 }
@@ -56,6 +68,10 @@ export function stagingConfigErrors(config) {
   if (config.name !== STAGING_NAME) errors.push(`name is ${JSON.stringify(config.name)}, expected ${JSON.stringify(STAGING_NAME)}`);
   if (config.vars?.SITE_BASE_URL !== STAGING_SITE_URL) errors.push(`vars.SITE_BASE_URL is ${JSON.stringify(config.vars?.SITE_BASE_URL)}, expected ${JSON.stringify(STAGING_SITE_URL)}`);
   if (config.vars?.STATUS_PROBE_ORIGIN !== STAGING_STATUS_PROBE_ORIGIN) errors.push(`vars.STATUS_PROBE_ORIGIN is ${JSON.stringify(config.vars?.STATUS_PROBE_ORIGIN)}, expected ${JSON.stringify(STAGING_STATUS_PROBE_ORIGIN)}`);
+  if (config.vars?.SIGNIN_EMAIL_CAPTURE !== STAGING_SIGNIN_EMAIL_CAPTURE) errors.push(`vars.SIGNIN_EMAIL_CAPTURE is ${JSON.stringify(config.vars?.SIGNIN_EMAIL_CAPTURE)}, expected ${JSON.stringify(STAGING_SIGNIN_EMAIL_CAPTURE)}`);
+  if (config.vars?.PILOT_SIGNUP !== "1") errors.push(`vars.PILOT_SIGNUP is ${JSON.stringify(config.vars?.PILOT_SIGNUP)}, expected "1"`);
+  if (config.vars?.PILOT_EMAILS !== STAGING_TEST_EMAIL_ALLOWLIST) errors.push(`vars.PILOT_EMAILS is ${JSON.stringify(config.vars?.PILOT_EMAILS)}, expected ${JSON.stringify(STAGING_TEST_EMAIL_ALLOWLIST)}`);
+  if (config.vars?.E2E_ALLOWLIST !== STAGING_TEST_EMAIL_ALLOWLIST) errors.push(`vars.E2E_ALLOWLIST is ${JSON.stringify(config.vars?.E2E_ALLOWLIST)}, expected ${JSON.stringify(STAGING_TEST_EMAIL_ALLOWLIST)}`);
   const routes = Array.isArray(config.routes) ? config.routes : [];
   if (JSON.stringify(routes) !== JSON.stringify(STAGING_ROUTES)) errors.push(`routes are ${JSON.stringify(routes)}, expected only ${JSON.stringify(STAGING_ROUTES)}`);
   const custom = routes.filter((route) => route && route.custom_domain);

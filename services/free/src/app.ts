@@ -9196,6 +9196,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if (await directory(c).setPaused(rest === "pause", actor)) await alert(c, [pauseAlert(rest === "pause", identity.login)]);
     return json({ paused: c.config.paused || rest === "pause", pausedByEnv: c.config.paused });
   }
+  if (method === "GET" && rest === "email-capture") return adminEmailCapture(c, config, now);
   if (rest === "config") {
     if (method === "POST") {
       const body = await readJson(c);
@@ -10992,6 +10993,16 @@ async function adminE2E(c: Ctx, rest: string, method: string, config: FreeConfig
   // The directory's mirror too, as a completed Checkout writes it: /web/account reads its plan from there.
   if (applied) await directory(c).mirrorSubscription({ githubId: accountNumber, state: "active", periodEnd: null, eventAt });
   return json({ account: await accountView(c, accountNumber) });
+}
+
+async function adminEmailCapture(c: Ctx, config: FreeConfig, now: number): Promise<Response> {
+  if (!config.signinEmailCapture) return apiError(404, "not_found", "GET /admin/email-capture isn't a route.");
+  const raw = (c.url.searchParams.get("to") ?? "").trim();
+  if (!plausibleEmail(raw)) return apiError(400, "invalid_request", "Use ?to=<email address>.");
+  const norm = normalizeEmail(raw);
+  const found = await auth(c).latestSigninEmailCapture({ emailNorm: norm, now });
+  if (!found) return apiError(404, "not_found", "No captured sign-in email for that address.");
+  return json({ emailNorm: norm, to: found.to, subject: found.subject, text: found.text, capturedAt: new Date(found.capturedAt).toISOString(), expiresAt: new Date(found.expiresAt).toISOString() }, 200, { "cache-control": "no-store" });
 }
 
 async function adminSignIn(c: Ctx): Promise<Response> {

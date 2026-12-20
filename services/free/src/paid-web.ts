@@ -1163,8 +1163,10 @@ async function sendCode(c: Ctx, email: string, norm: string, purpose: string, co
     const retry = await limited(c, key, limit);
     if (retry !== undefined) return rateLimited(retry);
   }
-  const transport = userEmailVia(c);
-  if (!transport) return apiError(503, "email_unavailable", "We can't send email right now. Try GitHub, or again in a few minutes.");
+  const { config } = await runtime(c);
+  const capture = config.signinEmailCapture;
+  const transport = capture ? undefined : userEmailVia(c);
+  if (!capture && !transport) return apiError(503, "email_unavailable", "We can't send email right now. Try GitHub, or again in a few minutes.");
   const issued = await auth(c).issueEmailCode({ emailNorm: norm, purpose, now: c.now() });
   if (!issued.ok) return apiError(429, "resend_too_soon", `Wait ${issued.retryAfter} seconds before asking for another code.`, { retryAfter: issued.retryAfter, retryable: true }, { "retry-after": String(issued.retryAfter) });
   for (const [key, limit] of [[`paid:email:addr:${norm}`, PAID_LIMITS.emailAddress] as [string, Limit], ...(extra.address ?? [])]) {
@@ -1175,16 +1177,22 @@ async function sendCode(c: Ctx, email: string, norm: string, purpose: string, co
     }
   }
   // Codes never wait for the daily email cap, only for their own hard ceiling (email-budget.ts).
-  const { config } = await runtime(c);
   if (!(await directory(c).takeEmailBudget({ emailClass: "code", now: c.now(), budget: emailBudgetOf(config) }))) {
     await auth(c).dropEmailCode(norm, purpose);
     return apiError(503, "email_unavailable", "We can't send more codes today. Try GitHub, or again tomorrow.");
   }
-  const sent = await sendPlainEmail(transport, c.config, {
-    to: email,
-    ...(await compose(issued.code)),
-    idempotencyKey: `code-${purpose}-${norm}-${c.now()}`,
-  });
+  const message = { to: email, ...(await compose(issued.code)), idempotencyKey: `code-${purpose}-${norm}-${c.now()}` };
+  if (capture) {
+    try {
+      await auth(c).captureSigninEmail({ emailNorm: norm, to: email, purpose, subject: message.subject, text: message.text, now: c.now() });
+    } catch (error) {
+      await auth(c).dropEmailCode(norm, purpose);
+      console.error("signin email capture failed", error instanceof Error ? error.name : "error");
+      return apiError(502, "email_failed", "The email didn't go out. Try again in a minute, or use GitHub.");
+    }
+    return json({ sent: true, resendAfter: EMAIL_CODE_RESEND_MS / 1000, expiresIn: EMAIL_CODE_TTL_MS / 1000 });
+  }
+  const sent = await sendPlainEmail(transport!, c.config, message);
   if (!sent.ok) {
     await auth(c).dropEmailCode(norm, purpose);
     return apiError(502, "email_failed", "The email didn't go out. Try again in a minute, or use GitHub.");

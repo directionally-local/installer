@@ -46,6 +46,7 @@ function prodOverrides(): Record<string, unknown> {
     tryKeyInternalDevices: ["eng706-live-tor"],
     pilotEmails: ["pilot@example.com"],
     e2eAllowlist: ["e2e@example.com"],
+    pilotSignup: true,
     // live Stripe object id: never copied
     promoCouponId: "dlnew-dec21-50",
   };
@@ -64,6 +65,7 @@ describe("strip list: secret-like and per-user settings are never copied", () =>
       "tryKeyInternalDevices",
       "pilotEmails",
       "e2eAllowlist",
+      "pilotSignup",
       "promoCouponId",
     ]) {
       assert.equal(typeof stripReason(key), "string", `${key} must be stripped`);
@@ -108,6 +110,7 @@ describe("seedPlan: split prod's overrides", () => {
       "freePlanAllowlist",
       "moderationAllowlist",
       "pilotEmails",
+      "pilotSignup",
       "planStackedUntil",
       "promoCouponId",
       "providerAllowlist.fireworks",
@@ -217,16 +220,16 @@ describe("seedStaging: end to end against fake prod and staging", () => {
       fetchImpl,
     });
 
-    assert.equal(summary.prodOverrides, 19);
+    assert.equal(summary.prodOverrides, 20);
     // kept: weeklyTokens, freePlan, openAdmission, providerModels.deepinfra, firstChoicePercent (old alias), providerPersonWeeklyUsd.autoloops, promoEndsAt, topupPacks
     assert.equal(summary.copied, 8);
-    assert.equal(summary.stripped.length, 11);
+    assert.equal(summary.stripped.length, 12);
     assert.deepEqual(summary.clearedKeys.sort(), ["blockedEmails", "providerStatus.deepinfra"]);
 
     const posts = calls.filter((c) => c.url === "https://staging.test/admin/config" && c.method === "POST");
     assert.equal(posts.length, 3, "one POST for the kept settings, one to clear the stale overrides, one to stamp stagingSeededAt");
     const copied = posts[0]!.body;
-    for (const key of ["blockedEmails", "moderationAllowlist", "freePlanAllowlist", "freeForever", "providerAllowlist.fireworks", "planStackedUntil", "tryKeyBlockedIps", "tryKeyInternalDevices", "pilotEmails", "e2eAllowlist", "promoCouponId"]) {
+    for (const key of ["blockedEmails", "moderationAllowlist", "freePlanAllowlist", "freeForever", "providerAllowlist.fireworks", "planStackedUntil", "tryKeyBlockedIps", "tryKeyInternalDevices", "pilotEmails", "e2eAllowlist", "pilotSignup", "promoCouponId"]) {
       assert.equal(key in copied, false, `${key} must never be POSTed to staging`);
     }
     assert.equal(copied["providerPersonWeeklyUsd.autoloops"], "none");

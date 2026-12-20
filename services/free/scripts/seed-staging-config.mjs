@@ -58,6 +58,8 @@ export const STRIP_KEYS = {
   blockedEmails: "emails",
   pilotEmails: "emails",
   e2eAllowlist: "emails",
+  // staging enables its own pilot test identity from env; prod override must not overwrite it
+  pilotSignup: "staging test identity",
   // IP rules
   tryKeyBlockedIps: "ip rules",
   // internal device labels

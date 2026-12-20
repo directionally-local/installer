@@ -15,6 +15,8 @@ export const EMAIL_CODE_TTL_MS = 10 * 60_000;
 export const EMAIL_CODE_RESEND_MS = 30_000;
 /** Wrong tries before a code stops working. */
 export const EMAIL_CODE_ATTEMPTS = 5;
+/** A captured sign-in email (staging only) is kept this long. */
+export const SIGNIN_EMAIL_CAPTURE_TTL_MS = 30 * 60_000;
 const OAUTH_TTL_MS = 10 * 60_000;
 const HANDOFF_TTL_MS = 5 * 60_000;
 /** A cli-login waits this long for the browser. */
@@ -80,6 +82,18 @@ export const PAID_AUTH_SCHEMA = [
      try_key_hash TEXT,
      try_claim    TEXT
    )`,
+  // Staging-only capture of sign-in code emails (SIGNIN_EMAIL_CAPTURE): never written in prod.
+  `CREATE TABLE IF NOT EXISTS signin_email_capture (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     email_norm TEXT NOT NULL,
+     to_addr TEXT NOT NULL,
+     purpose TEXT NOT NULL,
+     subject TEXT NOT NULL,
+     body TEXT NOT NULL,
+     captured_at INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS signin_email_capture_email ON signin_email_capture (email_norm, id)`,
 ];
 
 /** ENG-706: `cli_logins.try_key_hash` / `try_claim` on a table created before try keys. */
@@ -97,11 +111,12 @@ export function prunePaidAuth(sql: Sql, now: number): void {
   sql.exec("DELETE FROM cli_logins WHERE expires_at <= ?", now);
   sql.exec("DELETE FROM google_oauth WHERE expires_at <= ?", now);
   sql.exec("DELETE FROM google_handoffs WHERE expires_at <= ?", now);
+  sql.exec("DELETE FROM signin_email_capture WHERE expires_at <= ?", now);
 }
 
 export function pendingPaidAuth(sql: Sql): number {
   return (
-    sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM email_codes) + (SELECT COUNT(*) FROM account_oauth) + (SELECT COUNT(*) FROM account_handoffs) + (SELECT COUNT(*) FROM cli_logins) + (SELECT COUNT(*) FROM google_oauth) + (SELECT COUNT(*) FROM google_handoffs) AS n").toArray()[0]?.n ?? 0
+    sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM email_codes) + (SELECT COUNT(*) FROM account_oauth) + (SELECT COUNT(*) FROM account_handoffs) + (SELECT COUNT(*) FROM cli_logins) + (SELECT COUNT(*) FROM google_oauth) + (SELECT COUNT(*) FROM google_handoffs) + (SELECT COUNT(*) FROM signin_email_capture) AS n").toArray()[0]?.n ?? 0
   );
 }
 
@@ -393,4 +408,48 @@ export async function pollCliLogin(sql: Sql, input: { loginId: string; now: numb
   const tooSoon = row.last_poll_at !== null && input.now - row.last_poll_at < CLI_LOGIN_INTERVAL_S * 1000 - 250;
   sql.exec("UPDATE cli_logins SET last_poll_at = ? WHERE login_hash = ?", input.now, loginHash);
   return { status: tooSoon ? "slow_down" : "pending" };
+}
+
+// ─── staging-only sign-in email capture ─────────────────────────────────────
+
+export interface SigninEmailCapture {
+  to: string;
+  purpose: string;
+  subject: string;
+  text: string;
+  capturedAt: number;
+  expiresAt: number;
+}
+
+interface SigninEmailCaptureRow {
+  to_addr: string;
+  purpose: string;
+  subject: string;
+  body: string;
+  captured_at: number;
+  expires_at: number;
+}
+
+/** Stores a sign-in code email instead of sending it (staging only). */
+export function captureSigninEmail(sql: Sql, input: { emailNorm: string; to: string; purpose: string; subject: string; text: string; now: number }): void {
+  sql.exec("DELETE FROM signin_email_capture WHERE expires_at <= ?", input.now);
+  sql.exec(
+    "INSERT INTO signin_email_capture (email_norm, to_addr, purpose, subject, body, captured_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    input.emailNorm,
+    input.to,
+    input.purpose,
+    input.subject,
+    input.text,
+    input.now,
+    input.now + SIGNIN_EMAIL_CAPTURE_TTL_MS,
+  );
+}
+
+/** The newest unexpired captured sign-in email for an address, if any. */
+export function latestSigninEmailCapture(sql: Sql, input: { emailNorm: string; now: number }): SigninEmailCapture | undefined {
+  const row = sql
+    .exec<SigninEmailCaptureRow>("SELECT to_addr, purpose, subject, body, captured_at, expires_at FROM signin_email_capture WHERE email_norm = ? AND expires_at > ? ORDER BY id DESC LIMIT 1", input.emailNorm, input.now)
+    .toArray()[0];
+  if (!row) return undefined;
+  return { to: row.to_addr, purpose: row.purpose, subject: row.subject, text: row.body, capturedAt: row.captured_at, expiresAt: row.expires_at };
 }
