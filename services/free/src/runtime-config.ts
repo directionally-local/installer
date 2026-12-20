@@ -477,12 +477,13 @@ export const RUNTIME_SETTINGS = {
   /**
    * The launch offer (plan-prices.ts): the Stripe coupon plan Checkouts started inside
    * [promoStartsAt, promoEndsAt) get, applied automatically (default "dlnew-bf-2026"; "none" turns
-   * the offer off). Turned off by itself, with an alert, when Stripe refuses the coupon.
+   * the offer off). A missing promoEndsAt ("none") means no end. Turned off by itself, with an
+   * alert, when Stripe refuses the coupon.
    */
   promoCouponId: { kind: "couponId", env: "PROMO_COUPON_ID" },
   /** The offer's start, inclusive (default 2026-11-27T00:00:00Z). */
   promoStartsAt: { kind: "instant", env: "PROMO_STARTS_AT" },
-  /** The offer's end, exclusive (default 2026-12-13T07:59:59Z). */
+  /** The offer's end, exclusive (default 2026-12-13T07:59:59Z); "none" means no end. */
   promoEndsAt: { kind: "instant", env: "PROMO_ENDS_AT" },
   /** The percent the pages and the welcome email show (default 50); the coupon decides what Stripe takes off. */
   promoPercentOff: { kind: "percent", env: "PROMO_PERCENT_OFF" },

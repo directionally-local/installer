@@ -142,6 +142,34 @@ describe("the launch offer: plan cards", () => {
   });
 });
 
+describe("the launch offer: no end", () => {
+  const farFuture = Date.UTC(2030, 0, 1);
+
+  it("stays on with no promoEndsAt, and still respects the start and the off switches", () => {
+    assert.equal(activePromoCoupon({ ...config, promoEndsAt: undefined }, farFuture), "dlnew-bf-2026");
+    assert.equal(activePromoCoupon({ ...config, promoEndsAt: undefined }, START - 1), undefined, "before promoStartsAt");
+    assert.equal(activePromoCoupon({ ...config, promoEndsAt: undefined, promoCouponId: undefined }, farFuture), undefined, "coupon none");
+    assert.equal(activePromoCoupon({ ...config, promoEndsAt: undefined, promoPercentOff: 0 }, farFuture), undefined, "percent 0");
+  });
+
+  it("shows endsAt: null when there is no end", () => {
+    assert.deepEqual(promoView({ ...config, promoEndsAt: undefined }, farFuture), { active: true, percentOff: 50, label: config.promoLabel, endsAt: null });
+  });
+
+  it("keeps the offer on past the old end after the owner sets promoEndsAt to none", async () => {
+    const { service, stripe } = await world();
+    service.clock.now = Date.UTC(2026, 11, 22, 12);
+    const response = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { promoEndsAt: "none" } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = await plans(service);
+    assert.deepEqual(body.promo, { active: true, percentOff: 50, label: "first month on Standard plans, ends Sat 12 Dec PT", endsAt: null });
+    assert.deepEqual(body.plans.map((plan: any) => [plan.id, plan.priceUsd, plan.promoPriceUsd]), [["lite", 3, null], ["starter", 7, 3.5], ["plus", 20, 10], ["max", 60, 30]]);
+    assert.deepEqual(body.fastPlans.map((plan: any) => [plan.id, plan.promoPriceUsd]), [["fast60", null], ["fast129", null], ["fast500", null]]);
+    assert.equal((await checkoutForm(service, stripe, "plus")).get("discounts[0][coupon]"), "dlnew-bf-2026");
+    assert.equal((await checkoutForm(service, stripe, "lite")).get("discounts[0][coupon]"), null);
+  });
+});
+
 describe("the launch offer: Checkout", () => {
   it("puts the coupon on plan Checkouts inside the window, with promotion codes still off", async () => {
     const { service, stripe } = await world();
