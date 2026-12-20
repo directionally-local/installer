@@ -316,37 +316,95 @@ describe("request_finance (ENG-902)", () => {
     assert.deepEqual(slice.map((row) => row.at), [t2], "start inclusive, end exclusive");
   });
 
-  it("backfills retained raw rows and preserves them through pruning", async () => {
-    const { service, directory } = await fresh();
-    const database = db(service);
-    const insert = database.prepare(
+  function insertRawRequests(service: Service, rows: Array<[number, number, number, number, number, number, number, string, string, number | null, string]>) {
+    const insert = db(service).prepare(
       `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, upstream, credit_usd, upstream_outcome)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
-    insert.run(10, 0, OLD, MODEL, 1000, 10, 100, 1010, 0.01, "ok", "openrouter", 0, "ok");
-    insert.run(10, 0, OLD + 1000, MODEL, 500, 5, 50, 505, 0.02, "ok", "luminal", 0.03, "ok");
-    insert.run(10, 0, TODAY - DAY, MODEL, 200, 2, 20, 202, 0.005, "ok", "openrouter", 0, "ok");
-    // As if request_finance had never been built: empty it and clear the flag, then restart the DO.
-    database.exec("DELETE FROM request_finance");
-    database.exec("DELETE FROM settings WHERE key = 'request_finance:backfilled'");
+    for (const [githubId, isAdmin, at, prompt, completion, cached, charged, status, upstream, credit, outcome] of rows) {
+      insert.run(githubId, isAdmin, at, MODEL, prompt, completion, cached, charged, 0.01, status, upstream, credit, outcome);
+    }
+  }
+
+  function restartDirectory(service: Service): void {
     const state = entry(service).state;
     const rebuilt = new DirectoryObject(state as never, service.env as never);
     (service.namespaces.DIRECTORY!.instances.get("directory") as { object: unknown }).object = rebuilt;
+  }
 
-    const before = financeRows(service);
-    assert.equal(before.length, 3);
-    assert.deepEqual(before.map((row) => [row.at, row.provider, row.rate_provenance]), [
-      [OLD, "openrouter", "openrouter_cash"],
-      [OLD + 1000, "luminal", "recorded_credit"],
-      [TODAY - DAY, "openrouter", "openrouter_cash"],
+  it("does not copy retained raw rows at startup", async () => {
+    const { service } = await fresh();
+    const database = db(service);
+    insertRawRequests(service, [
+      [10, 0, OLD, 1000, 10, 100, 1010, "ok", "openrouter", 0, "ok"],
+      [10, 0, OLD + 1000, 500, 5, 50, 505, "ok", "luminal", 0.03, "ok"],
+      [10, 0, TODAY - DAY, 200, 2, 20, 202, "ok", "openrouter", 0, "ok"],
     ]);
-    assert.equal(before[1]!.supplier_cash_usd, null);
-    assert.equal(before[1]!.supplier_credit_usd, 0.03);
+    // As if request_finance had never been built: empty it and clear both settings keys.
+    database.exec("DELETE FROM request_finance");
+    database.exec("DELETE FROM settings WHERE key IN ('request_finance:backfilled', 'request_finance:backfill_cursor')");
+    restartDirectory(service);
+    assert.equal(financeRows(service).length, 0, "startup does no bulk copy");
 
-    const pruned = await service.directory().pruneRawLogs(TODAY, 35);
-    assert.equal(pruned.requests, 2, "raw rows older than the cutoff are pruned");
-    assert.equal(count(service, "requests"), 1);
-    assert.deepEqual(financeRows(service), before, "request_finance keeps the pruned rows exactly");
+    const first = await service.directory().backfillRequestFinance(2);
+    assert.deepEqual(first, { done: false, copied: 2 });
+    assert.equal(financeRows(service).length, 2);
+    const second = await service.directory().backfillRequestFinance(2);
+    assert.deepEqual(second, { done: true, copied: 1 });
+    assert.equal(financeRows(service).length, 3);
+  });
+
+  it("backfills in bounded resumable batches and is idempotent", async () => {
+    const { service } = await fresh();
+    const database = db(service);
+    insertRawRequests(service, [
+      [10, 0, OLD, 1000, 10, 100, 1010, "ok", "openrouter", 0, "ok"],
+      [10, 0, OLD + 1000, 500, 5, 50, 505, "ok", "luminal", 0.03, "ok"],
+      [10, 0, OLD + 2000, 200, 2, 20, 202, "ok", "luminal", 0, "ok"],
+      [10, 0, OLD + 3000, 100, 1, 500, 101, "ok", "openrouter", 0, "ok"],
+      [10, 0, TODAY - DAY, 300, 3, 0, 303, "upstream_error", "openrouter", 0, "upstream_error"],
+    ]);
+    database.exec("DELETE FROM request_finance");
+    database.exec("DELETE FROM settings WHERE key IN ('request_finance:backfilled', 'request_finance:backfill_cursor')");
+    const ids = (database.prepare("SELECT id FROM requests ORDER BY id").all() as { id: number }[]).map((row) => row.id);
+    assert.equal(ids.length, 5);
+
+    const first = await service.directory().backfillRequestFinance(2);
+    assert.deepEqual(first, { done: false, copied: 2 });
+    assert.equal((database.prepare("SELECT value FROM settings WHERE key = 'request_finance:backfill_cursor'").get() as { value: string }).value, String(ids[1]));
+
+    // Restart after a committed batch: the cursor resumes where it left off.
+    restartDirectory(service);
+    // A failed batch rolls back its insert and cursor update, so the next call retries it.
+    database.exec(`CREATE TRIGGER fail_finance BEFORE INSERT ON request_finance WHEN NEW.id = ${ids[2]} BEGIN SELECT RAISE(ABORT, 'boom'); END`);
+    await assert.rejects(() => service.directory().backfillRequestFinance(2));
+    assert.equal(financeRows(service).length, 2, "failed batch copied nothing");
+    assert.equal((database.prepare("SELECT value FROM settings WHERE key = 'request_finance:backfill_cursor'").get() as { value: string }).value, String(ids[1]), "failed batch did not advance the cursor");
+    database.exec("DROP TRIGGER fail_finance");
+
+    const second = await service.directory().backfillRequestFinance(2);
+    assert.deepEqual(second, { done: false, copied: 2 });
+    const third = await service.directory().backfillRequestFinance(2);
+    assert.deepEqual(third, { done: true, copied: 1 });
+
+    const rows = financeRows(service);
+    assert.equal(rows.length, 5);
+    assert.deepEqual(rows.map((row) => [row.at, row.provider, row.rate_provenance, row.supplier_cash_usd, row.supplier_credit_usd]), [
+      [OLD, "openrouter", "openrouter_cash", 0.01, 0],
+      [OLD + 1000, "luminal", "recorded_credit", null, 0.03],
+      [OLD + 2000, "luminal", "recorded_credit", null, 0],
+      [OLD + 3000, "openrouter", "openrouter_cash", 0.01, 0],
+      [TODAY - DAY, "openrouter", "openrouter_cash", 0.01, 0],
+    ]);
+    assert.equal(rows[3]!.prompt_tokens, 100);
+    assert.equal(rows[3]!.cached_tokens, 100, "cached clamped to prompt");
+    assert.equal(rows[4]!.status, "upstream_error");
+    assert.equal(rows[4]!.upstream_outcome, "upstream_error");
+    assert.ok(rows.every((row) => row.account_id === 10 && row.is_admin === 0 && row.model === MODEL && row.currency === "USD" && row.schema_version === 1));
+
+    const again = await service.directory().backfillRequestFinance(2);
+    assert.deepEqual(again, { done: true, copied: 0 });
+    assert.equal(financeRows(service).length, 5, "idempotent once complete");
   });
 
   it("preserves every pruned request id and rolls back if preservation fails", async () => {
@@ -367,6 +425,9 @@ describe("request_finance (ENG-902)", () => {
       });
     }
     const ids = (db(service).prepare("SELECT id FROM requests ORDER BY id").all() as { id: number }[]).map((row) => row.id);
+    // Prune must still preserve its selected rows when the backfill flag and cursor are unset.
+    db(service).exec("DELETE FROM request_finance");
+    db(service).exec("DELETE FROM settings WHERE key IN ('request_finance:backfilled', 'request_finance:backfill_cursor')");
     const pruned = await directory.pruneRawLogs(TODAY, 35);
     assert.equal(pruned.requests, 5);
     const preserved = (db(service).prepare("SELECT id FROM request_finance ORDER BY id").all() as { id: number }[]).map((row) => row.id);
