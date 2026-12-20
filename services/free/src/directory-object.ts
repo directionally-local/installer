@@ -28,9 +28,10 @@ import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, queueStartedAlert, totalSpendAlert, weeklySpendAlert, type Alert, type DigestUsage, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { DIRECTORY_MODEL_COLUMNS, hasLegacyDirectoryKeys, hasStoredModelId, MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
-import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type UpstreamModelUsage } from "./provider-store.js";
-import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend } from "./providers.js";
+import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, recentMeasures, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type SpeedMeasure, type UpstreamModelUsage } from "./provider-store.js";
+import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend, type RegistrySettingsConfig } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
+import { nextTierProviderState, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierOrder, tierStateKey, ultraFastStatus, type SpeedTier, type TieredProviderState, type TieredRoutingView, type TieredSpeedRules } from "./tiered-speed-routing.js";
 import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
@@ -571,6 +572,8 @@ export interface Gate {
   recentlyOk?: Array<{ upstream: string; model: string }>;
   /** ENG-781: when `performanceRouting` is on, the 24h measures and the active first choice per model; absent when off. */
   performance?: PerformanceRoutingView;
+  /** ENG-904: when `tieredSpeedRouting` is on, the recent speed measures and the per-(model, tier, provider) states; absent when off. */
+  tiered?: TieredRoutingView;
 }
 
 /** ENG-781: what GET /admin/providers shows about performance routing: inputs, scores, order and the active first choice. */
@@ -600,6 +603,76 @@ export interface PerformanceRoutingAdmin {
       eligible: boolean;
     }>;
   }>;
+}
+
+/** ENG-904: what GET /admin/providers shows about tiered minimum-speed routing: rules, per-tier candidates, chosen order, state and the shadow log. */
+export interface TieredSpeedRoutingAdmin {
+  enabled: boolean;
+  rules: {
+    minTokensPerSecond: Record<SpeedTier, number>;
+    targetTokensPerSecond: Record<SpeedTier, number>;
+    priority: Record<SpeedTier, readonly string[]>;
+    excludeFromFirst: Record<SpeedTier, readonly string[]>;
+    evaluationIntervalMs: number;
+    switchEvaluations: number;
+    measureWindowMs: number;
+    ultraTargetTps: number;
+    ultraFloorTps: number;
+  };
+  models: Array<{
+    id: string;
+    name: string;
+    tiers: Array<{
+      tier: SpeedTier;
+      minTokensPerSecond: number;
+      targetTokensPerSecond: number;
+      priority: readonly string[];
+      excludeFromFirst: readonly string[];
+      /** Chosen first choice from the last evaluation (the stored shadow order). */
+      firstChoice: string | null;
+      /** Ordered backups from the last evaluation. */
+      backups: string[];
+      evaluatedAt: string | null;
+      /** Live order from the current measures and states: what a request would get right now. */
+      current: { firstChoice: string | null; backups: string[] };
+      candidates: Array<{
+        provider: string;
+        order: number;
+        usable: boolean;
+        tokensPerSecond: number | null;
+        ttftMs: number | null;
+        sampleCount: number | null;
+        source: string | null;
+        measuredAt: string | null;
+        successRate24h: number | null;
+        /** "target" (at/above the tier target), "min" (at/above the floor but under target), "below" (under the floor) or "unmeasured". */
+        band: "target" | "min" | "below" | "unmeasured";
+        /** Flagged below the tier floor (hysteresis state). */
+        below: boolean;
+        /** Consecutive evaluations toward flipping `below`. */
+        streak: number;
+        priority: number | null;
+        excluded: boolean;
+        /** What the live order would do with it. */
+        role: "first" | "backup" | "emergency" | "unmeasured";
+      }>;
+    }>;
+  }>;
+  /** ENG-904 Ultra Fast monitoring: the measured median and whether it is below the floor/target (routing unchanged). */
+  ultraFast: {
+    model: string;
+    provider: string;
+    tokensPerSecond: number | null;
+    ttftMs: number | null;
+    successRate24h: number | null;
+    sampleCount: number | null;
+    source: string | null;
+    measuredAt: string | null;
+    targetTps: number;
+    floorTps: number;
+    belowFloor: boolean;
+    belowTarget: boolean;
+  };
 }
 
 /** A registry provider's credit for GET /admin/providers: never shown publicly. */
@@ -1723,6 +1796,8 @@ function lowCacheWindowsOf(blocks: ReadonlyArray<{ b: number; n: number; p: numb
 export class DirectoryObject extends DurableObject {
   /** ENG-781: the last modelMeasures read, kept a minute so performance routing doesn't scan traffic on every request. */
   #performanceMeasuresCache?: { at: number; measures: Map<string, ModelMeasure> };
+  /** ENG-904: the last recentMeasures read (per window), kept a minute so tiered routing doesn't scan traffic on every request. */
+  #recentMeasuresCache?: { at: number; windowMs: number; measures: Map<string, SpeedMeasure> };
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -4514,6 +4589,9 @@ export class DirectoryObject extends DurableObject {
     // ENG-781: off by default; on, the active first-choice evaluation runs at most every
     // PERFORMANCE_EVAL_INTERVAL_MS and the measures are read at most once a minute.
     const performance = policy?.performanceRouting === true ? this.#performanceRouting(now, policy, providerSpendView) : undefined;
+    // ENG-904: off by default; on, each tier's speed state is evaluated at most every
+    // tierEvaluationIntervalMs and the recent measures are read at most once a minute.
+    const tiered = policy?.tieredSpeedRouting === true ? this.#tieredSpeedRouting(now, policy, providerSpendView) : undefined;
     return {
       paused: this.#paused(),
       weekUsd: spend.capWeekUsd,
@@ -4530,6 +4608,7 @@ export class DirectoryObject extends DurableObject {
       ...cooledDownProviders(this.ctx.storage.sql, now),
       ...this.#recentlyOk(now),
       ...(performance ? { performance } : {}),
+      ...(tiered ? { tiered } : {}),
     };
   }
 
@@ -4643,6 +4722,269 @@ export class DirectoryObject extends DurableObject {
         minProbes: PERFORMANCE_MIN_PROBES,
       },
       models,
+    };
+  }
+
+  /** ENG-904: the recent speed measures (provider-store.ts recentMeasures), cached in memory for a minute per window. */
+  #recentMeasures(now: number, windowMs: number): Map<string, SpeedMeasure> {
+    const cached = this.#recentMeasuresCache;
+    if (cached && cached.windowMs === windowMs && now - cached.at < PERFORMANCE_MEASURE_TTL_MS && now >= cached.at) return cached.measures;
+    const measures = recentMeasures(this.ctx.storage.sql, now, windowMs);
+    this.#recentMeasuresCache = { at: now, windowMs, measures };
+    return measures;
+  }
+
+  #tierStateRows(): Array<{ model: string; tier: string; provider: string; below: number; streak: number; tokens_per_second: number | null; source: string | null; samples: number | null; measured_at: number | null; evaluated_at: number }> {
+    return this.ctx.storage.sql
+      .exec<{ model: string; tier: string; provider: string; below: number; streak: number; tokens_per_second: number | null; source: string | null; samples: number | null; measured_at: number | null; evaluated_at: number }>(
+        "SELECT model, tier, provider, below, streak, tokens_per_second, source, samples, measured_at, evaluated_at FROM tier_speed_routing",
+      )
+      .toArray();
+  }
+
+  #tierOrderRows(): Array<{ model: string; tier: string; first_choice: string | null; backups: string; evaluated_at: number }> {
+    return this.ctx.storage.sql
+      .exec<{ model: string; tier: string; first_choice: string | null; backups: string; evaluated_at: number }>(
+        "SELECT model, tier, first_choice, backups, evaluated_at FROM tier_speed_order",
+      )
+      .toArray();
+  }
+
+  /**
+   * ENG-904: evaluate the per-(model, tier, provider) speed states and the ranked shadow order at
+   * most every `tierEvaluationIntervalMs`, and return the recent measures and states for the
+   * request path. Called only while `tieredSpeedRouting` is on.
+   */
+  #tieredSpeedRouting(now: number, policy: Policy, spend: ProviderSpend): TieredRoutingView {
+    const rules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
+    const config = policy as unknown as ProviderConfig;
+    const measures = this.#recentMeasures(now, rules.measureWindowMs);
+    const measuresRecord = Object.fromEntries(measures);
+    const stateRows = new Map(this.#tierStateRows().map((row) => [tierStateKey(row.model, row.tier as SpeedTier, row.provider), row]));
+    const orderRows = new Map(this.#tierOrderRows().map((row) => [`${row.model}|${row.tier}`, row]));
+    const states: Record<string, TieredProviderState> = {};
+    for (const model of FREE_MODELS) {
+      if (!model.firstChoice || model.firstChoice.length === 0 || model.ultraFastOnly === true) continue;
+      const providers = tierFirstChoiceProviders(model);
+      if (providers.length === 0) continue;
+      for (const tier of SPEED_TIERS) {
+        const orderKey = `${model.id}|${tier}`;
+        const existingOrder = orderRows.get(orderKey);
+        const due = !existingOrder || now - existingOrder.evaluated_at >= rules.evaluationIntervalMs || now < existingOrder.evaluated_at;
+        if (due) {
+          for (const { provider } of providers) {
+            const key = tierStateKey(model.id, tier, provider);
+            const previousRow = stateRows.get(key);
+            const previous = previousRow ? { below: previousRow.below === 1, streak: previousRow.streak } : undefined;
+            const measure = measures.get(measureKey(model.id, provider, model.provider));
+            const tps = measure ? measure.tokensPerSecond : null;
+            const above = tps !== null && tps >= rules.minTokensPerSecond[tier];
+            const next = nextTierProviderState(previous, above, rules.switchEvaluations);
+            this.ctx.storage.sql.exec(
+              `INSERT INTO tier_speed_routing (model, tier, provider, below, streak, tokens_per_second, source, samples, measured_at, evaluated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (model, tier, provider) DO UPDATE SET below = excluded.below, streak = excluded.streak,
+                 tokens_per_second = excluded.tokens_per_second, source = excluded.source, samples = excluded.samples,
+                 measured_at = excluded.measured_at, evaluated_at = excluded.evaluated_at`,
+              model.id,
+              tier,
+              provider,
+              next.below ? 1 : 0,
+              next.streak,
+              tps,
+              measure?.source ?? null,
+              measure?.sampleCount ?? null,
+              measure?.measuredAt ?? null,
+              now,
+            );
+            stateRows.set(key, { model: model.id, tier, provider, below: next.below ? 1 : 0, streak: next.streak, tokens_per_second: tps, source: measure?.source ?? null, samples: measure?.sampleCount ?? null, measured_at: measure?.measuredAt ?? null, evaluated_at: now });
+          }
+          const tierStates: Record<string, TieredProviderState> = {};
+          for (const { provider } of providers) {
+            const row = stateRows.get(tierStateKey(model.id, tier, provider));
+            tierStates[tierStateKey(model.id, tier, provider)] = { below: row?.below === 1, streak: row?.streak ?? 0 };
+          }
+          const ready = providers.filter(({ provider }) => performanceUsable(config, model, provider, spend)).map(({ provider }) => provider);
+          const order = tierOrder({ modelId: model.id, ownProvider: model.provider, tier, rules, ready, measures: measuresRecord, states: tierStates });
+          this.ctx.storage.sql.exec(
+            `INSERT INTO tier_speed_order (model, tier, first_choice, backups, evaluated_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (model, tier) DO UPDATE SET first_choice = excluded.first_choice, backups = excluded.backups, evaluated_at = excluded.evaluated_at`,
+            model.id,
+            tier,
+            order.first ?? null,
+            JSON.stringify(order.backups),
+            now,
+          );
+        }
+        for (const { provider } of providers) {
+          const key = tierStateKey(model.id, tier, provider);
+          const row = stateRows.get(key);
+          states[key] = { below: row?.below === 1, streak: row?.streak ?? 0 };
+        }
+      }
+    }
+    // Ultra Fast monitoring: the same 2-evaluation hysteresis on the rolling median against
+    // `ultraFloorTps`, stored under tier "ultra" (routing itself is unchanged in this slice).
+    const ultraModel = modelById(ULTRAFAST_MODEL);
+    if (ultraModel) {
+      const ultraKey = `${ULTRAFAST_MODEL}|ultra`;
+      const existingOrder = orderRows.get(ultraKey);
+      const due = !existingOrder || now - existingOrder.evaluated_at >= rules.evaluationIntervalMs || now < existingOrder.evaluated_at;
+      const stateKey = tierStateKey(ULTRAFAST_MODEL, "ultra", "fireworks");
+      if (due) {
+        const previousRow = stateRows.get(stateKey);
+        const previous = previousRow ? { below: previousRow.below === 1, streak: previousRow.streak } : undefined;
+        const measureKeyUltra = measureKey(ULTRAFAST_MODEL, "fireworks", ultraModel.provider);
+        const measure = measures.get(measureKeyUltra) ?? this.#performanceMeasures(now).get(measureKeyUltra);
+        const tps = measure ? measure.tokensPerSecond : null;
+        // No measure at all does not flag (the route is monitored only; probes do not cover it).
+        const above = tps === null ? true : tps >= rules.ultraFloorTps;
+        const next = nextTierProviderState(previous, above, rules.switchEvaluations);
+        this.ctx.storage.sql.exec(
+          `INSERT INTO tier_speed_routing (model, tier, provider, below, streak, tokens_per_second, source, samples, measured_at, evaluated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (model, tier, provider) DO UPDATE SET below = excluded.below, streak = excluded.streak,
+             tokens_per_second = excluded.tokens_per_second, source = excluded.source, samples = excluded.samples,
+             measured_at = excluded.measured_at, evaluated_at = excluded.evaluated_at`,
+          ULTRAFAST_MODEL,
+          "ultra",
+          "fireworks",
+          next.below ? 1 : 0,
+          next.streak,
+          tps,
+          measure?.source ?? null,
+          measure?.sampleCount ?? null,
+          measure?.measuredAt ?? null,
+          now,
+        );
+        this.ctx.storage.sql.exec(
+          `INSERT INTO tier_speed_order (model, tier, first_choice, backups, evaluated_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(model, tier) DO UPDATE SET first_choice = excluded.first_choice, backups = excluded.backups, evaluated_at = excluded.evaluated_at`,
+          ULTRAFAST_MODEL,
+          "ultra",
+          tps !== null ? "fireworks" : null,
+          "[]",
+          now,
+        );
+        stateRows.set(stateKey, { model: ULTRAFAST_MODEL, tier: "ultra", provider: "fireworks", below: next.below ? 1 : 0, streak: next.streak, tokens_per_second: tps, source: measure?.source ?? null, samples: measure?.sampleCount ?? null, measured_at: measure?.measuredAt ?? null, evaluated_at: now });
+      }
+      const row = stateRows.get(stateKey);
+      states[stateKey] = { below: row?.below === 1, streak: row?.streak ?? 0 };
+    }
+    return { measures: measuresRecord, states };
+  }
+
+  /** ENG-904: the admin view of tiered speed routing (#providersAdmin), computed on demand. */
+  #tieredSpeedAdmin(now: number, policy: Policy): TieredSpeedRoutingAdmin {
+    const rules: TieredSpeedRules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
+    const config = policy as unknown as ProviderConfig;
+    const spend: ProviderSpend = { ...providerSpend(this.ctx.storage.sql, now, this.#spendSync(now)), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
+    const measures = this.#recentMeasures(now, rules.measureWindowMs);
+    const measuresRecord = Object.fromEntries(measures);
+    const dayMeasures = this.#performanceMeasures(now);
+    const stateRows = this.#tierStateRows();
+    const orderRows = new Map(this.#tierOrderRows().map((row) => [`${row.model}|${row.tier}`, row]));
+    const iso = (at: number | null | undefined): string | null => (typeof at === "number" && at > 0 ? new Date(at).toISOString() : null);
+    const models: TieredSpeedRoutingAdmin["models"] = [];
+    for (const model of FREE_MODELS) {
+      if (!model.firstChoice || model.firstChoice.length === 0 || model.ultraFastOnly === true) continue;
+      const providers = tierFirstChoiceProviders(model);
+      if (providers.length === 0) continue;
+      const tiers: TieredSpeedRoutingAdmin["models"][number]["tiers"] = SPEED_TIERS.map((tier) => {
+        const states: Record<string, TieredProviderState> = {};
+        let lastEvaluated = 0;
+        for (const { provider } of providers) {
+          const row = stateRows.find((entry) => entry.model === model.id && entry.tier === tier && entry.provider === provider);
+          states[tierStateKey(model.id, tier, provider)] = { below: row?.below === 1, streak: row?.streak ?? 0 };
+          if (row && row.evaluated_at > lastEvaluated) lastEvaluated = row.evaluated_at;
+        }
+        const ready = providers.filter(({ provider }) => performanceUsable(config, model, provider, spend)).map(({ provider }) => provider);
+        const live = tierOrder({ modelId: model.id, ownProvider: model.provider, tier, rules, ready, measures: measuresRecord, states });
+        const stored = orderRows.get(`${model.id}|${tier}`);
+        let storedBackups: string[] = [];
+        if (stored) {
+          try {
+            const parsed = JSON.parse(stored.backups) as unknown;
+            if (Array.isArray(parsed)) storedBackups = parsed.filter((entry): entry is string => typeof entry === "string");
+          } catch {
+            storedBackups = [];
+          }
+        }
+        const min = rules.minTokensPerSecond[tier];
+        const target = rules.targetTokensPerSecond[tier];
+        const candidates: TieredSpeedRoutingAdmin["models"][number]["tiers"][number]["candidates"] = live.candidates.map((candidate) => {
+          const measure = measures.get(measureKey(model.id, candidate.provider, model.provider));
+          const day = dayMeasures.get(measureKey(model.id, candidate.provider, model.provider));
+          const tps = candidate.tokensPerSecond;
+          const priorityIndex = rules.priority[tier].indexOf(candidate.provider);
+          return {
+            provider: candidate.provider,
+            order: candidate.order,
+            usable: performanceUsable(config, model, candidate.provider, spend),
+            tokensPerSecond: tps,
+            ttftMs: measure?.ttftMs ?? null,
+            sampleCount: measure?.sampleCount ?? null,
+            source: measure?.source ?? null,
+            measuredAt: iso(measure?.measuredAt),
+            successRate24h: day?.successRate24h ?? null,
+            band: tps === null ? "unmeasured" : tps >= target ? "target" : tps >= min ? "min" : "below",
+            below: candidate.below,
+            streak: states[tierStateKey(model.id, tier, candidate.provider)]?.streak ?? 0,
+            priority: priorityIndex >= 0 ? priorityIndex : null,
+            excluded: candidate.excluded,
+            role: live.status[candidate.provider] ?? "unmeasured",
+          };
+        });
+        return {
+          tier,
+          minTokensPerSecond: min,
+          targetTokensPerSecond: target,
+          priority: rules.priority[tier],
+          excludeFromFirst: tier === "free" ? rules.excludeFromFirstFree : [],
+          firstChoice: stored?.first_choice ?? null,
+          backups: storedBackups,
+          evaluatedAt: iso(stored?.evaluated_at ?? lastEvaluated),
+          current: { firstChoice: live.first ?? null, backups: live.backups },
+          candidates,
+        };
+      });
+      models.push({ id: model.id, name: model.name, tiers });
+    }
+    const ultraKey = measureKey(ULTRAFAST_MODEL, "fireworks", "luminal");
+    const ultraRecent = measures.get(ultraKey);
+    const ultraDay = dayMeasures.get(ultraKey);
+    const ultraTps = ultraRecent?.tokensPerSecond ?? ultraDay?.tokensPerSecond ?? null;
+    const ultraState = ultraFastStatus(ultraTps, rules);
+    const ultraStateRow = stateRows.find((entry) => entry.model === ULTRAFAST_MODEL && entry.tier === "ultra" && entry.provider === "fireworks");
+    return {
+      enabled: policy.tieredSpeedRouting === true,
+      rules: {
+        minTokensPerSecond: rules.minTokensPerSecond,
+        targetTokensPerSecond: rules.targetTokensPerSecond,
+        priority: rules.priority,
+        excludeFromFirst: { internal: [], paid: [], free: rules.excludeFromFirstFree },
+        evaluationIntervalMs: rules.evaluationIntervalMs,
+        switchEvaluations: rules.switchEvaluations,
+        measureWindowMs: rules.measureWindowMs,
+        ultraTargetTps: rules.ultraTargetTps,
+        ultraFloorTps: rules.ultraFloorTps,
+      },
+      models,
+      ultraFast: {
+        model: ULTRAFAST_MODEL,
+        provider: "fireworks",
+        tokensPerSecond: ultraState.tokensPerSecond,
+        ttftMs: ultraRecent?.ttftMs ?? ultraDay?.ttftMs ?? null,
+        successRate24h: ultraDay?.successRate24h ?? null,
+        sampleCount: ultraRecent?.sampleCount ?? ultraDay?.sampleCount ?? null,
+        source: ultraRecent?.source ?? ultraDay?.source ?? null,
+        measuredAt: iso(ultraRecent?.measuredAt ?? ultraDay?.measuredAt),
+        targetTps: ultraState.targetTps,
+        floorTps: ultraState.floorTps,
+        // Hysteresis-held below-floor flag (2 evaluations, as Standard); belowTarget is immediate.
+        belowFloor: ultraStateRow ? ultraStateRow.below === 1 : ultraState.belowFloor,
+        belowTarget: ultraState.belowTarget,
+      },
     };
   }
 
@@ -5402,14 +5744,14 @@ export class DirectoryObject extends DurableObject {
   }
 
   /** GET /admin/providers: each provider's credit, used and left, the probes since `since`, and ENG-781's routing view. */
-  async providersAdmin(now: number, envPolicy: Policy, since: number, usageDays = 7): Promise<{ providers: ProviderAdminView[]; probes: ProbeRecord[]; usage: UpstreamModelUsage[]; routing: PerformanceRoutingAdmin }> {
+  async providersAdmin(now: number, envPolicy: Policy, since: number, usageDays = 7): Promise<{ providers: ProviderAdminView[]; probes: ProbeRecord[]; usage: UpstreamModelUsage[]; routing: PerformanceRoutingAdmin & { tiered: TieredSpeedRoutingAdmin } }> {
     const fromDay = Math.floor(now / DAY_MS) - (usageDays - 1);
     const policy = this.#policy(envPolicy);
     return {
       providers: this.#providersAdmin(now, policy),
       probes: probeHistory(this.ctx.storage.sql, since),
       usage: upstreamModelUsage(this.ctx.storage.sql, fromDay),
-      routing: this.#performanceAdmin(now, policy),
+      routing: { ...this.#performanceAdmin(now, policy), tiered: this.#tieredSpeedAdmin(now, policy) },
     };
   }
 
