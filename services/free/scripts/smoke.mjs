@@ -40,10 +40,11 @@
 //     6-digit code from GET /v1/admin/email-capture?to=<email>, verify it at
 //     POST /web/auth/email/verify and get a web session. Never prints the code or token.
 //   - --staging only (ENG-908): CLI login issue. Give the disposable account a Starter plan
-//     (POST /admin/e2e/plan), start a CLI login (POST /v1/cli-login/start), approve it with the
-//     disposable web session (POST /web/cli-login/:userCode/approve), poll it
-//     (POST /v1/cli-login/poll) for a dl_sk_ key and check GET /v1/me accepts the key. Never
-//     prints the key, token, code or loginId.
+//     (POST /admin/e2e/plan), start a CLI login (POST /v1/cli-login/start) with a unique
+//     per-run deviceName, approve it with the disposable web session
+//     (POST /web/cli-login/:userCode/approve), poll it (POST /v1/cli-login/poll) for a dl_sk_
+//     key, check GET /v1/me accepts the key and revoke the key
+//     (DELETE /web/api-keys/:keyId). Never prints the key, keyId, token, code or loginId.
 //
 // Credentials (never printed; a *_FILE path is read instead of the env value; secrets stay on
 // dl-test):
@@ -606,10 +607,11 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       if (plan.response.status !== 200) {
         return { ok: false, detail: `POST /admin/e2e/plan ${statusLine(plan.response.status)} ${firstLine(plan.body?.error?.message || "", 100)}`.trim() };
       }
+      const deviceName = `staging-smoke-${Math.floor(now).toString(36)}${Math.random().toString(36).slice(2, 8)}`.slice(0, 64);
       const start = await fetchJson(
         fetchImpl,
         joinUrl(config.apiBase, "/v1/cli-login/start"),
-        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tool: "dl", deviceName: "staging-smoke" }) },
+        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tool: "dl", deviceName }) },
         config.timeoutMs,
       );
       if (start.response.status !== 200) {
@@ -641,11 +643,26 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       }
       const key = poll.body?.key;
       if (typeof key !== "string" || !key.startsWith("dl_sk_")) return { ok: false, detail: "POST /v1/cli-login/poll 200 but no dl_sk_ key" };
+      const keyId = poll.body?.keyId;
+      if (typeof keyId !== "string" || !keyId) return { ok: false, detail: "POST /v1/cli-login/poll 200 but no keyId" };
       const me = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/me"), { headers: { authorization: `Bearer ${key}` } }, config.timeoutMs);
       if (me.response.status !== 200) {
         return { ok: false, detail: `GET /v1/me ${statusLine(me.response.status)} ${firstLine(me.body?.error?.message || "", 100)}`.trim() };
       }
-      return { ok: true, detail: "email-code sign-in approved; disposable dl key issued and accepted" };
+      const revoke = await fetchJson(
+        fetchImpl,
+        joinUrl(config.apiBase, `/web/api-keys/${encodeURIComponent(keyId)}`),
+        { method: "DELETE", headers: { authorization: `Bearer ${disposableSession.token}` } },
+        config.timeoutMs,
+      );
+      if (revoke.response.status !== 200) {
+        const code = revoke.body?.error?.code;
+        return { ok: false, detail: `DELETE /web/api-keys/:keyId ${statusLine(revoke.response.status)}${typeof code === "string" && code ? ` ${code}` : ""}` };
+      }
+      if (revoke.body?.revoked !== true) {
+        return { ok: false, detail: `DELETE /web/api-keys/:keyId 200 but revoked is ${JSON.stringify(revoke.body?.revoked)}` };
+      }
+      return { ok: true, detail: "email-code sign-in approved; disposable dl key issued, accepted and revoked" };
     });
   }
 

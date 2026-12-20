@@ -68,6 +68,7 @@ function validProbes(now: number) {
 }
 
 const SIGNIN_HTML = "<!doctype html><title>Sign in · dl.new</title><button>GitHub</button><button>Google</button>";
+const ISSUED_KEY_ID = "key123abc456";
 
 interface Recorded {
   url: string;
@@ -77,7 +78,7 @@ interface Recorded {
 }
 
 /** A fake dl.new whose endpoints pass the smoke suite, recording each request. */
-function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number } = {}) {
+function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number; revokeStatus?: number } = {}) {
   const calls: Recorded[] = [];
   const issuedKey = "dl_sk_test_000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const webSessionToken = "web-session-token-789";
@@ -153,7 +154,15 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
     }
     if (url.pathname === "/v1/cli-login/poll") {
       if (overrides.pollStatus !== undefined) return json({ error: { code: "login_failed", message: "login was not approved" } }, overrides.pollStatus);
-      return json({ key: issuedKey, keyId: "key123", accountId: "acct_test", plan: "starter", baseUrl: "https://api.smoke.test", anthropicBaseUrl: "https://api.smoke.test/anthropic" });
+      return json({ key: issuedKey, keyId: ISSUED_KEY_ID, accountId: "acct_test", plan: "starter", baseUrl: "https://api.smoke.test", anthropicBaseUrl: "https://api.smoke.test/anthropic" });
+    }
+    if (url.pathname.startsWith("/web/api-keys/")) {
+      if ((init.method ?? "GET") !== "DELETE") return json({ error: { code: "method_not_allowed", message: "DELETE only" } }, 405);
+      if (headers.authorization !== `Bearer ${webSessionToken}`) return json({ error: { code: "unauthorized", message: "Sign in first." } }, 401);
+      if (overrides.revokeStatus !== undefined) return json({ error: { code: "revoke_failed", message: "could not revoke" } }, overrides.revokeStatus);
+      const id = url.pathname.slice("/web/api-keys/".length);
+      if (id !== ISSUED_KEY_ID) return json({ error: { code: "not_found", message: "no such key" } }, 404);
+      return json({ id, revoked: true });
     }
     return json({ error: { code: "not_found", message: url.pathname } }, 404);
   };
@@ -639,7 +648,7 @@ describe("runSmoke: staging-only disposable sign-in email capture and CLI login 
     assert.equal(capture.detail, "captured sign-in email, code accepted, web session issued");
     const cli = result.checks.find((c) => c.name === "cli-login-issue")!;
     assert.equal(cli.ok, true);
-    assert.equal(cli.detail, "email-code sign-in approved; disposable dl key issued and accepted");
+    assert.equal(cli.detail, "email-code sign-in approved; disposable dl key issued, accepted and revoked");
 
     const start = site.calls.find((c) => c.url === "/web/auth/email/start")!;
     assert.equal(start.method, "POST");
@@ -655,13 +664,19 @@ describe("runSmoke: staging-only disposable sign-in email capture and CLI login 
     assert.equal(plan.headers.authorization, "Bearer admin-jwt-123");
     assert.deepEqual(plan.body, { email: start.body.email, plan: "starter" });
     const cliStart = site.calls.find((c) => c.url === "/v1/cli-login/start")!;
-    assert.deepEqual(cliStart.body, { tool: "dl", deviceName: "staging-smoke" });
+    assert.equal(cliStart.body.tool, "dl");
+    assert.match(cliStart.body.deviceName, /^staging-smoke-[a-z0-9]+$/);
+    assert.equal(cliStart.body.deviceName.length <= 64, true);
     const approve = site.calls.find((c) => c.url === "/web/cli-login/SMOK-1234/approve")!;
     assert.equal(approve.headers.authorization, `Bearer ${WEB_TOKEN}`);
     const poll = site.calls.find((c) => c.url === "/v1/cli-login/poll")!;
     assert.deepEqual(poll.body, { loginId: LOGIN_ID });
     const me = site.calls.find((c) => c.url === "/v1/me")!;
     assert.equal(me.headers.authorization, `Bearer ${ISSUED_KEY}`);
+    const revoke = site.calls.find((c) => c.url === `/web/api-keys/${ISSUED_KEY_ID}`)!;
+    assert.equal(revoke.method, "DELETE");
+    assert.equal(revoke.headers.authorization, `Bearer ${WEB_TOKEN}`);
+    assert.equal(site.calls.indexOf(revoke) > site.calls.indexOf(me), true);
   });
 
   it("fails email-capture-signin when the capture read is 404 or has no 6-digit code, and cli-login-issue without a session", async () => {
@@ -704,11 +719,25 @@ describe("runSmoke: staging-only disposable sign-in email capture and CLI login 
     for (const secret of [WEB_TOKEN, "123456", ISSUED_KEY, LOGIN_ID]) assert.equal(serialized.includes(secret), false, secret);
   });
 
+  it("fails cli-login-issue with status and error only when revoke fails", async () => {
+    const site = fakeSite({ revokeStatus: 500 });
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, false);
+    assert.equal(result.checks.find((c) => c.name === "email-capture-signin")!.ok, true);
+    const cli = result.checks.find((c) => c.name === "cli-login-issue")!;
+    assert.equal(cli.ok, false);
+    assert.match(cli.detail, /^DELETE \/web\/api-keys\/:keyId 500/);
+    assert.match(cli.detail, /revoke_failed/);
+    assert.equal(cli.detail.includes(ISSUED_KEY_ID), false);
+    const serialized = JSON.stringify(result);
+    for (const secret of [WEB_TOKEN, "123456", ISSUED_KEY, LOGIN_ID, ISSUED_KEY_ID]) assert.equal(serialized.includes(secret), false, secret);
+  });
+
   it("never includes the web session token, disposable code or issued key in the result JSON", async () => {
     const site = fakeSite();
     const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: site.fetchImpl, now: NOW });
     const serialized = JSON.stringify(result);
-    for (const secret of [WEB_TOKEN, "123456", ISSUED_KEY, LOGIN_ID, "SMOK-1234"]) {
+    for (const secret of [WEB_TOKEN, "123456", ISSUED_KEY, LOGIN_ID, "SMOK-1234", ISSUED_KEY_ID]) {
       assert.equal(serialized.includes(secret), false, secret);
     }
   });
