@@ -17,6 +17,8 @@ interface RequestRow {
   promptTokens: number;
   cachedTokens: number;
   completionTokens: number;
+  ttftMs: number | null;
+  latencyMs: number | null;
   failover: boolean;
   status: string;
   harness: string | null;
@@ -43,6 +45,8 @@ interface SeedRow {
   promptTokens?: number;
   cachedTokens?: number;
   completionTokens?: number;
+  ttftMs?: number | null;
+  latencyMs?: number | null;
   upstreamId?: string | null;
   upstreamStatus?: number | null;
   askedModel?: string | null;
@@ -53,14 +57,16 @@ const iso = (at: number) => new Date(at).toISOString();
 function seed(service: Service, rows: SeedRow[]): void {
   for (const row of rows) {
     service.directory().ctx.storage.sql.exec(
-      `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, status, upstream, failover, harness, session_key, upstream_id, upstream_status, asked_model)
-       VALUES (?, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, cached_tokens, completion_tokens, ttft_ms, latency_ms, charged_tokens, cost_usd, status, upstream, failover, harness, session_key, upstream_id, upstream_status, asked_model)
+       VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.githubId,
       row.at,
       MODEL,
       row.promptTokens ?? 1_000,
       row.cachedTokens ?? 0,
       row.completionTokens ?? 100,
+      row.ttftMs ?? null,
+      row.latencyMs ?? null,
       row.status ?? "ok",
       row.upstream ?? "luminal",
       row.failover ?? 0,
@@ -91,8 +97,23 @@ describe("GET /admin/requests", () => {
     assert.equal(body.since, iso(NOW - 3_600_000));
     assert.equal(body.until, iso(NOW));
     assert.deepEqual(body.requests, [
-      { at: iso(at + 1_000), model: MODEL, askedModel: "moonshotai/kimi-k3.1-pro", upstream: "openrelay", promptTokens: 500, cachedTokens: 400, completionTokens: 42, failover: true, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
-      { at: iso(at), model: MODEL, askedModel: MODEL, upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, failover: false, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
+      { at: iso(at + 1_000), model: MODEL, askedModel: "moonshotai/kimi-k3.1-pro", upstream: "openrelay", promptTokens: 500, cachedTokens: 400, completionTokens: 42, ttftMs: null, latencyMs: null, failover: true, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
+      { at: iso(at), model: MODEL, askedModel: MODEL, upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, ttftMs: null, latencyMs: null, failover: false, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null },
+    ]);
+  });
+
+  it("returns per-request timings, keeping NULL for legacy rows", async () => {
+    const { service, admin } = await world();
+    seed(service, [
+      { githubId: 100, at: NOW - 10_000, sessionKey: "timed", ttftMs: 312, latencyMs: 2_450 },
+      { githubId: 100, at: NOW - 20_000, sessionKey: "legacy" },
+    ]);
+    const response = await service.request("GET", "/admin/requests?githubId=100", admin);
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as RequestsLog;
+    assert.deepEqual(body.requests.map((row) => ({ sessionKey: row.sessionKey, ttftMs: row.ttftMs, latencyMs: row.latencyMs })), [
+      { sessionKey: "timed", ttftMs: 312, latencyMs: 2_450 },
+      { sessionKey: "legacy", ttftMs: null, latencyMs: null },
     ]);
   });
 
