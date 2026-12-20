@@ -26,7 +26,7 @@ import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
 import { ConfigError, luminalFirstByteTimeoutForPrompt, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
-import type { DirectoryObject, Gate, GithubCheckOutcome, HostFailure, LevelSignalRow, PersonRow, PersonState, PersonStatus, SpendSummary, UseClient } from "./directory-object.js";
+import { REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
@@ -627,6 +627,12 @@ export function createHandler(options: HandlerOptions = {}): {
           await pruneRawLogs(env, now);
         } catch (error) {
           console.error("raw log pruning: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-902: copy one bounded batch of retained raw requests into request_finance.
+        try {
+          await backfillRequestFinance(env);
+        } catch (error) {
+          console.error("request finance backfill: run failed", error instanceof Error ? error.name : "error");
         }
         // Mondays from 01:30 UTC through Tuesday, it carries on the weekly_reset email where the
         // daily run stopped (nothing on other days, without touching the Directory).
@@ -4256,6 +4262,12 @@ async function pruneRawLogs(env: Env, now: () => number): Promise<void> {
     const result = await directoryStub.pruneRawLogs(now(), config.rawLogKeepDays);
     if (!result.more) return;
   }
+}
+
+/** ENG-902: one bounded batch of the retained raw request log into request_finance per tick. */
+async function backfillRequestFinance(env: Env): Promise<void> {
+  const directoryStub = env.DIRECTORY.getByName("directory");
+  await directoryStub.backfillRequestFinance(REQUEST_FINANCE_BACKFILL_ROWS);
 }
 
 async function runProbes(env: Env, fetcher: Fetch, now: () => number, at: number): Promise<void> {

@@ -260,4 +260,67 @@ describe("POST /admin/export/durable-objects", () => {
     assert.deepEqual(Object.keys(parsed.tables), Object.keys(expected), "table order unchanged");
     assertSameTables(parsed.tables, expected);
   });
+
+  it("exports request_finance rows and keeps them content-free (ENG-902)", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    const directory = target.directory();
+    const at = Date.UTC(2026, 10, 4, 12, 0, 0);
+    await directory.recordRequest({
+      githubId: 501,
+      isAdmin: false,
+      at,
+      model: "test-model",
+      promptTokens: 1000,
+      completionTokens: 50,
+      cachedTokens: 200,
+      chargedTokens: 1050,
+      costUsd: 0.02,
+      status: "ok",
+      latencyMs: 100,
+    });
+
+    const walked = await collectChunks(directory, { maxRows: 1, maxBytes: 64 });
+    assert.ok(walked.tables.request_finance, "request_finance is exported");
+    assert.equal(walked.tables.request_finance!.length, 1);
+    for (const table of ["requests", "events"]) {
+      assert.ok(!walked.tables[table], `raw telemetry table exported: ${table}`);
+    }
+    for (const table of Object.keys(walked.tables)) {
+      assert.ok(!table.startsWith("host_"), `raw telemetry table exported: ${table}`);
+    }
+
+    const row = walked.tables.request_finance![0] as Record<string, unknown>;
+    const columns = Object.keys(row);
+    const forbidden = /prompt(?!_tokens)|body|email|login|name|secret|source|content/i;
+    for (const column of columns) {
+      assert.ok(!forbidden.test(column), `content-bearing column: ${column}`);
+    }
+    assert.deepEqual(columns.sort(), [
+      "account_id",
+      "at",
+      "cached_tokens",
+      "charged_tokens",
+      "charged_usd",
+      "completion_tokens",
+      "currency",
+      "id",
+      "is_admin",
+      "model",
+      "prompt_tokens",
+      "provider",
+      "rate_provenance",
+      "schema_version",
+      "status",
+      "supplier_cash_usd",
+      "supplier_credit_usd",
+      "upstream_outcome",
+    ]);
+    const values = JSON.stringify(row);
+    assert.ok(!values.includes("person501"), "no login in the row");
+    assert.equal(row.account_id, 501);
+    assert.equal(row.prompt_tokens, 1000);
+    assert.equal(row.cached_tokens, 200);
+    assert.equal(row.rate_provenance, "openrouter_cash");
+  });
 });
