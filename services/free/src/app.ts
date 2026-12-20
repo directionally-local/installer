@@ -8962,7 +8962,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if (!sinceRaw?.trim() || !untilRaw?.trim() || !Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || since >= until || until - since > 60 * DAY_MS || until > now) {
       return apiError(400, "invalid_request", "Use integer epoch ms, 0 <= since < until <= now, window <= 60 days.");
     }
-    return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays }));
+    const by = c.url.searchParams.get("by");
+    if (by !== null && by !== "account") return apiError(400, "invalid_request", "Use ?by=account for per-account rows.");
+    return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}) }));
   }
   if (method === "GET" && rest === "provider-report.json") {
     // Per-upstream, per-week aggregates for a provider report. ?since= and ?until= are epoch ms,

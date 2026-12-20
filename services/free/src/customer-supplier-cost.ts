@@ -1,20 +1,45 @@
 import type { Sql } from "./dashboard-data.js";
+import { accountIdOf } from "./accounts.js";
 import { DAY_MS } from "./week.js";
 
 interface CostRow {
-  day: number; upstream: string; model: string; requests: number; ok: number; errors: number;
+  day: number; upstream: string; model: string; paid: number; requests: number; ok: number; errors: number;
   prompt_tokens: number; cached_tokens: number; completion_tokens: number; credit_usd: number;
   zero_credit_token_rows: number;
 }
 
+interface AccountRow {
+  github_id: number; requests: number; ok: number; errors: number;
+  prompt_tokens: number; cached_tokens: number; completion_tokens: number; credit_usd: number;
+  zero_credit_token_rows: number;
+}
+
+interface Totals {
+  requests: number; ok: number; errors: number; promptTokens: number; cachedTokens: number;
+  completionTokens: number; creditUsd: number; zeroCreditTokenRows: number;
+}
+
+const EMPTY_TOTALS: Totals = {
+  requests: 0, ok: 0, errors: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, creditUsd: 0, zeroCreditTokenRows: 0,
+};
+
+function addTotals(sum: Totals, row: Omit<Totals, "creditUsd"> & { creditUsd: number }): Totals {
+  return {
+    requests: sum.requests + row.requests, ok: sum.ok + row.ok, errors: sum.errors + row.errors,
+    promptTokens: sum.promptTokens + row.promptTokens, cachedTokens: sum.cachedTokens + row.cachedTokens,
+    completionTokens: sum.completionTokens + row.completionTokens, creditUsd: sum.creditUsd + row.creditUsd,
+    zeroCreditTokenRows: sum.zeroCreditTokenRows + row.zeroCreditTokenRows,
+  };
+}
+
 /** Recorded supplier ledger, NOT a vendor invoice. Never reads allowance cost_usd or weekly model:* bookkeeping. */
-export function customerSupplierCost(sql: Sql, input: { since: number; until: number; adminIds: number[] }) {
+export function customerSupplierCost(sql: Sql, input: { since: number; until: number; adminIds: number[]; by?: "account" }) {
   const excluded = JSON.stringify(input.adminIds);
   const customer = `is_admin = 0
     AND github_id NOT IN (SELECT account FROM internal_accounts)
     AND github_id NOT IN (SELECT value FROM json_each(?))`;
   const rows = sql.exec<CostRow>(
-    `SELECT CAST(at / ${DAY_MS} AS INTEGER) AS day, upstream, model, COUNT(*) AS requests,
+    `SELECT CAST(at / ${DAY_MS} AS INTEGER) AS day, upstream, model, paid, COUNT(*) AS requests,
       SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok,
       SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errors,
       SUM(prompt_tokens) AS prompt_tokens, SUM(cached_tokens) AS cached_tokens,
@@ -23,20 +48,38 @@ export function customerSupplierCost(sql: Sql, input: { since: number; until: nu
      FROM requests WHERE at >= ? AND at < ? AND ${customer}
       AND LOWER(upstream) != 'openai' AND LOWER(model) NOT LIKE 'openai/%'
       AND upstream NOT LIKE 'model:%'
-     GROUP BY day, upstream, model ORDER BY day, upstream, model`,
+     GROUP BY day, upstream, model, paid ORDER BY day, upstream, model, paid`,
     input.since, input.until, excluded,
   ).toArray().map((row) => ({
     day: new Date(row.day * DAY_MS).toISOString().slice(0, 10), upstream: row.upstream, model: row.model,
+    paid: row.paid !== 0,
     requests: row.requests, ok: row.ok, errors: row.errors, promptTokens: row.prompt_tokens,
     cachedTokens: row.cached_tokens, completionTokens: row.completion_tokens,
     creditUsd: row.credit_usd, zeroCreditTokenRows: row.zero_credit_token_rows,
   }));
-  const totals = rows.reduce((sum, row) => ({
-    requests: sum.requests + row.requests, ok: sum.ok + row.ok, errors: sum.errors + row.errors,
-    promptTokens: sum.promptTokens + row.promptTokens, cachedTokens: sum.cachedTokens + row.cachedTokens,
-    completionTokens: sum.completionTokens + row.completionTokens, creditUsd: sum.creditUsd + row.creditUsd,
-    zeroCreditTokenRows: sum.zeroCreditTokenRows + row.zeroCreditTokenRows,
-  }), { requests: 0, ok: 0, errors: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, creditUsd: 0, zeroCreditTokenRows: 0 });
+  const totals = rows.reduce(addTotals, EMPTY_TOTALS);
+  const byPaid = {
+    free: rows.filter((row) => !row.paid).reduce(addTotals, EMPTY_TOTALS),
+    paid: rows.filter((row) => row.paid).reduce(addTotals, EMPTY_TOTALS),
+  };
+  // Per-account rows expose only the public `acct_<base36>` id, never logins, emails or names.
+  const accounts = input.by !== "account" ? undefined : sql.exec<AccountRow>(
+    `SELECT github_id, COUNT(*) AS requests,
+      SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok,
+      SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errors,
+      SUM(prompt_tokens) AS prompt_tokens, SUM(cached_tokens) AS cached_tokens,
+      SUM(completion_tokens) AS completion_tokens, SUM(credit_usd) AS credit_usd,
+      SUM(CASE WHEN credit_usd = 0 AND prompt_tokens + completion_tokens > 0 THEN 1 ELSE 0 END) AS zero_credit_token_rows
+     FROM requests WHERE at >= ? AND at < ? AND ${customer}
+      AND LOWER(upstream) != 'openai' AND LOWER(model) NOT LIKE 'openai/%'
+      AND upstream NOT LIKE 'model:%'
+     GROUP BY github_id ORDER BY credit_usd DESC, requests DESC, github_id ASC`,
+    input.since, input.until, excluded,
+  ).toArray().map((row) => ({
+    accountId: accountIdOf(row.github_id), requests: row.requests, ok: row.ok, errors: row.errors,
+    promptTokens: row.prompt_tokens, cachedTokens: row.cached_tokens, completionTokens: row.completion_tokens,
+    creditUsd: row.credit_usd, zeroCreditTokenRows: row.zero_credit_token_rows,
+  }));
   const oldest = sql.exec<{ at: number | null }>("SELECT MIN(at) AS at FROM requests").toArray()[0]?.at ?? null;
   // Compare whole UTC days on both sides, even for a partial-day requested window. OpenAI is
   // intentionally included on BOTH sides here: person_daily has no provider/model dimension.
@@ -61,7 +104,8 @@ export function customerSupplierCost(sql: Sql, input: { since: number; until: nu
   return {
     since: new Date(input.since).toISOString(), until: new Date(input.until).toISOString(),
     source: "requests.credit_usd", basis: "recorded_supplier_ledger_not_vendor_invoice",
-    rows, totals,
+    rows, totals, byPaid,
+    ...(accounts === undefined ? {} : { accounts }),
     coverage: {
       earliestRetainedRequestAt: oldest === null ? null : new Date(oldest).toISOString(),
       daysWithoutCustomerRows: days.filter((d) => d.rawRequests === 0).map((d) => d.day),
