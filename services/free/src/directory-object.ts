@@ -855,6 +855,8 @@ export interface RequestLogRow {
   promptTokens: number;
   cachedTokens: number;
   completionTokens: number;
+  ttftMs: number | null;
+  latencyMs: number | null;
   failover: boolean;
   status: string;
   harness: string | null;
@@ -5217,8 +5219,8 @@ export class DirectoryObject extends DurableObject {
       values.push(input.cursor.at, input.cursor.at, input.cursor.id);
     }
     const rows = this.ctx.storage.sql
-      .exec<{ id: number; at: number; model: string; asked_model: string | null; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; failover: number; status: string; harness: string | null; session_key: string | null; upstream_id: string | null; upstream_status: number | null }>(
-        `SELECT id, at, model, asked_model, upstream, prompt_tokens, cached_tokens, completion_tokens, failover, status, harness, session_key, upstream_id, upstream_status
+      .exec<{ id: number; at: number; model: string; asked_model: string | null; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; ttft_ms: number | null; latency_ms: number | null; failover: number; status: string; harness: string | null; session_key: string | null; upstream_id: string | null; upstream_status: number | null }>(
+        `SELECT id, at, model, asked_model, upstream, prompt_tokens, cached_tokens, completion_tokens, ttft_ms, latency_ms, failover, status, harness, session_key, upstream_id, upstream_status
            FROM requests
           WHERE ${conditions.join(" AND ")}
           ORDER BY at DESC, id DESC
@@ -5239,6 +5241,8 @@ export class DirectoryObject extends DurableObject {
         promptTokens: row.prompt_tokens,
         cachedTokens: row.cached_tokens,
         completionTokens: row.completion_tokens,
+        ttftMs: row.ttft_ms,
+        latencyMs: row.latency_ms,
         failover: row.failover === 1,
         status: row.status,
         harness: row.harness,
