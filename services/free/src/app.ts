@@ -21,14 +21,15 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, i
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
-import { accountView, adminCancelEmails, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
 import { ConfigError, luminalFirstByteTimeoutForPrompt, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
 import { REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
-import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
+import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
+import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
 import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
 import { modelsLeftDarkByRoute, userErrorRollup } from "./routing-safety.js";
@@ -128,7 +129,7 @@ import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing,
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
 import { speedTierFor, tieredSpeedRules, tierOrder, type SpeedTier, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
-import { sendDueClaimEmails } from "./claim-backfill.js";
+import { expireUnclaimedCheckouts, sendDueClaimEmails } from "./claim-backfill.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
 import { isResponse, toChatCompletion, toChatStream, toResponsesRequest } from "./openai-responses.js";
@@ -153,7 +154,7 @@ import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
 import { DEEPSEEK_TEST_ENDED_LINE, deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
-import { budgetWarning, capacityAllowanceText, isPlanId, planAllowanceText, PLAN_IDS, PLANS, plansView, promoPlan, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { budgetWarning, capacityAllowanceText, isPlanId, planAllowanceText, PLAN_IDS, PLANS, planOfPrice, plansView, promoPlan, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { BONUS_MODEL, bonusBlock } from "./gpt6-bonus.js";
 import type { PlanState } from "./account-object.js";
 import { allocateIfDue, allocatedLimits, anthropicSessionHint, limitedLevel, rescue, sessionKeyOf, stageOf, stepOf, usedShare, type AllocatorRun } from "./allocator.js";
@@ -634,6 +635,12 @@ export function createHandler(options: HandlerOptions = {}): {
         } catch (error) {
           console.error("price drift: run failed", error instanceof Error ? error.name : "error");
         }
+        // ENG-873: hourly Stripe-to-dl subscription reconciliation (alerts the owner on drift only).
+        try {
+          await runSubscriptionReconcile(env, fetcher, now);
+        } catch (error) {
+          console.error("subscription reconcile: run failed", error instanceof Error ? error.name : "error");
+        }
         // The same 10-minute tick prunes the raw log in small steps.
         try {
           await pruneRawLogs(env, now);
@@ -702,6 +709,14 @@ export function createHandler(options: HandlerOptions = {}): {
           await sendDueClaimEmails({ request: new Request(url), url, env, config, now: () => at, fetch: fetcher, ip: "127.0.0.1", ipNet: "127.0.0.1", base: DEFAULT_PUBLIC_URL, statusCache: { value: undefined, at: 0 }, providersCache: { value: undefined, at: 0 }, emailGapMs });
         } catch (error) {
           console.error("paid: claim email backfill: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-873: never-claimed plan Checkouts past the claim window: cancel the orphaned subscription.
+        try {
+          const at = now();
+          const url = new URL(DEFAULT_PUBLIC_URL);
+          await expireUnclaimedCheckouts({ request: new Request(url), url, env, config: readFreeConfig(env as unknown as Record<string, unknown>), now: () => at, fetch: fetcher, ip: "127.0.0.1", ipNet: "127.0.0.1", base: DEFAULT_PUBLIC_URL, statusCache: { value: undefined, at: 0 }, providersCache: { value: undefined, at: 0 }, emailGapMs });
+        } catch (error) {
+          console.error("paid: unclaimed checkout expiry: run failed", error instanceof Error ? error.name : "error");
         }
         return;
       }
@@ -4205,6 +4220,78 @@ export async function runPriceDrift(env: Env, fetcher: Fetch, now: () => number)
   return checks;
 }
 
+/** How often the Stripe-to-dl subscription reconciliation runs on the 10-minute tick (hourly). */
+export const SUBSCRIPTION_RECONCILE_WINDOW_MS = 60 * 60_000;
+/** How often the same subscription drift is alerted again (daily). */
+export const SUBSCRIPTION_DRIFT_ALERT_WINDOW_MS = 24 * 60 * 60_000;
+
+/**
+ * ENG-873: hourly Stripe-to-dl subscription reconciliation (read-only, alert-only on drift).
+ * Lists every live dl.new plan subscription from Stripe and compares it with dl's mirrored
+ * account subscriptions; emails the owner one alert listing any drift. Repeating drift with the
+ * same signature is alerted at most once a day. Unclaimed paid Checkouts are not drift.
+ */
+export async function runSubscriptionReconcile(env: Env, fetcher: Fetch, now: () => number, force = false): Promise<SubscriptionDrift | undefined> {
+  if (!env.DIRECTORY) return undefined;
+  const directoryStub = env.DIRECTORY.getByName("directory");
+  const at = now();
+  const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), await directoryStub.overrides());
+  const key = config.stripe?.secretKey;
+  const prices = config.stripe?.prices ?? {};
+  if (!key || Object.keys(prices).length === 0) return undefined;
+  if (!force && !(await directoryStub.claimGuardAlert("subscriptions-reconcile", at, SUBSCRIPTION_RECONCILE_WINDOW_MS))) return undefined;
+  const stripeSubs: StripePlanSubscription[] = [];
+  try {
+    let startingAfter: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const query: Record<string, unknown> = { status: "all", limit: 100 };
+      if (startingAfter) query.starting_after = startingAfter;
+      const listing = await stripeRequest(fetcher, key, "GET", "/v1/subscriptions", query);
+      const data = Array.isArray(listing.data) ? (listing.data as Record<string, any>[]) : [];
+      for (const sub of data) {
+        if (typeof sub.id !== "string") continue;
+        const isPlan = planOfPrice(prices, subscriptionPrice(sub)) !== undefined || sub.metadata?.product === "plan";
+        if (!isPlan) continue;
+        const status = typeof sub.status === "string" ? sub.status : "";
+        if (status !== "active" && status !== "past_due" && status !== "trialing") continue;
+        const fromMeta = parseAccountId(sub.metadata?.account_id);
+        const customerId = idOf(sub.customer);
+        const owner = fromMeta ?? (customerId ? await directoryStub.customerOwner(customerId) : undefined);
+        if (owner === undefined) {
+          // An unclaimed paid Checkout is expected (claim flow / claim-expiry sweep owns it), not drift.
+          const row = await directoryStub.paidCheckoutBySubscription(sub.id);
+          if (row && row.claimed_by === null) continue;
+        }
+        stripeSubs.push({ subscriptionId: sub.id, status, account: owner ?? null });
+      }
+      const last = data[data.length - 1];
+      if (listing.has_more !== true || typeof last?.id !== "string" || last.id === startingAfter) break;
+      startingAfter = last.id;
+    }
+  } catch (error) {
+    console.error("subscription reconcile: Stripe listing failed", error instanceof StripeError ? `stripe ${error.status}` : error instanceof Error ? error.name : "error");
+    return undefined;
+  }
+  const drift = reconcileSubscriptions(await directoryStub.subscriptionMirror(), stripeSubs);
+  if (drift.ok) return drift;
+  const signature = JSON.stringify([
+    drift.stripeOnly.map((s) => `${s.subscriptionId}:${s.account ?? "?"}:${s.status}`).sort(),
+    drift.dlOnly.map((d) => `${d.account}:${d.state}`).sort(),
+    drift.statusMismatch.map((m) => `${m.account}:${m.stripe}:${m.dl}`).sort(),
+  ]);
+  if (!force && !(await directoryStub.claimGuardAlert(`subscriptions-drift:${signature}`, at, SUBSCRIPTION_DRIFT_ALERT_WINDOW_MS))) return drift;
+  const lines = [
+    ...drift.stripeOnly.map((s) => `Stripe only: subscription ${s.subscriptionId} (${s.status})${s.account === null ? ", no dl account" : `, account ${accountIdOf(s.account)}`}`),
+    ...drift.dlOnly.map((d) => `dl only: account ${accountIdOf(d.account)} is ${d.state} on dl but has no live Stripe subscription`),
+    ...drift.statusMismatch.map((m) => `Status differs: account ${accountIdOf(m.account)} is ${m.stripe} in Stripe, ${m.dl} on dl`),
+  ];
+  const count = drift.stripeOnly.length + drift.dlOnly.length + drift.statusMismatch.length;
+  await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [
+    { subject: `dl.new: subscription drift: ${count} account(s) differ from Stripe`, text: `Hourly Stripe-to-dl reconciliation found ${count} difference(s). Nothing was changed automatically; check the Stripe Dashboard and dl's admin:\n${lines.join("\n")}` },
+  ]);
+  return drift;
+}
+
 /** ENG-588: how often each guard alert repeats while the condition lasts. */
 export const GUARD_ALERT_WINDOW_MS = 15 * 60_000;
 
@@ -5096,8 +5183,9 @@ async function billingPortal(c: Ctx): Promise<Response> {
  * POST /v1/billing/webhook: Stripe's events, verified with STRIPE_WEBHOOK_SECRET and handled
  * once per event id. Handled: checkout.session.completed,
  * checkout.session.async_payment_succeeded (a delayed payment method settling), invoice.paid,
- * invoice.payment_failed, customer.subscription.updated and customer.subscription.deleted;
- * anything else is acknowledged and ignored.
+ * invoice.payment_failed, customer.subscription.updated, customer.subscription.deleted,
+ * charge.refunded, charge.dispute.created and charge.dispute.closed; anything else is
+ * acknowledged and ignored.
  */
 async function billingWebhook(c: Ctx): Promise<Response> {
   const secret = c.config.stripe.webhookSecret;
@@ -5276,6 +5364,11 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
       if (outcome !== "stale" && event.type === "customer.subscription.deleted") await recordFunnel(c, { id: `cancel:${object.id}`, at: eventAt * 1000, event: "cancelled", account: githubId });
       return outcome;
     }
+    case "charge.refunded":
+      return applyChargeRefunded(c, object);
+    case "charge.dispute.created":
+    case "charge.dispute.closed":
+      return applyChargeDispute(c, event);
     default:
       return "ignored";
   }

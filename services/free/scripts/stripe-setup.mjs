@@ -7,8 +7,11 @@
  *
  * Creates, through Stripe's API:
  *   - Product "dl top-up" with a one-time Price of $1.00 (bought 2 to 20 at a time), tax behaviour exclusive
- *   - with --webhook: an endpoint for checkout.session.completed, invoice.paid,
- *     invoice.payment_failed, customer.subscription.updated and customer.subscription.deleted
+ *   - with --webhook: an endpoint for checkout.session.completed,
+ *     checkout.session.async_payment_succeeded, invoice.paid, invoice.payment_failed,
+ *     customer.subscription.updated, customer.subscription.deleted,
+ *     customer.subscription.trial_will_end, charge.refunded, charge.dispute.created and
+ *     charge.dispute.closed
  *
  * dl Pro needs nothing here: its Checkout prices it inline (stripe.ts proPriceData, $7 a month from
  * PRO_PRICE_USD_MONTHLY), so no Pro Product or Price is created ahead of time.
@@ -67,7 +70,7 @@ if (webhookUrl) {
   const endpoint = await stripe("/v1/webhook_endpoints", {
     url: webhookUrl,
     description: "Directionally Local free tier billing",
-    enabled_events: ["checkout.session.completed", "invoice.paid", "invoice.payment_failed", "customer.subscription.updated", "customer.subscription.deleted"],
+    enabled_events: ["checkout.session.completed", "checkout.session.async_payment_succeeded", "invoice.paid", "invoice.payment_failed", "customer.subscription.updated", "customer.subscription.deleted", "customer.subscription.trial_will_end", "charge.refunded", "charge.dispute.created", "charge.dispute.closed"],
   });
   console.log(`STRIPE_WEBHOOK_SECRET=${endpoint.secret}`);
 }

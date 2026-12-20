@@ -94,6 +94,9 @@ export class FakeStripe {
   sessions = new Map<string, FakeSession>();
   subscriptions = new Map<string, FakeSubscription>();
   invoices = new Map<string, FakeInvoice>();
+  /** Invoice id -> subscription id, for charges whose invoice isn't in `invoices`. */
+  invoiceSubs = new Map<string, string>();
+  charges = new Map<string, Record<string, any>>();
   customers = new Map<string, Record<string, unknown>>();
   refunds: URLSearchParams[] = [];
   /** The customer id each billing portal session was opened for (ENG-753). */
@@ -276,7 +279,15 @@ export class FakeStripe {
     match = /^\/v1\/invoices\/(.+)$/.exec(path);
     if (method === "GET" && match) {
       const invoice = this.invoices.get(match[1]!);
-      return Response.json(invoice ? { ...invoice, payment_intent: `pi_for_${match[1]}` } : { id: match[1], payment_intent: `pi_for_${match[1]}` });
+      if (invoice) return Response.json({ ...invoice, payment_intent: `pi_for_${match[1]}` });
+      const subscription = this.invoiceSubs.get(match[1]!);
+      return Response.json({ id: match[1], ...(subscription ? { subscription } : {}), payment_intent: `pi_for_${match[1]}` });
+    }
+    match = /^\/v1\/charges\/(.+)$/.exec(path);
+    if (method === "GET" && match) {
+      const charge = this.charges.get(match[1]!);
+      if (!charge) return Response.json({ error: { message: "No such charge", code: "resource_missing" } }, { status: 404 });
+      return Response.json(charge);
     }
     if (method === "POST" && path === "/v1/refunds") {
       // Stripe refuses to refund a payment that was refunded in full already.

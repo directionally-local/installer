@@ -47,3 +47,62 @@ export function reconcilePayments(recorded: PaidCheckoutRow[], stripe: StripePai
   const extra = paidRows.filter((row) => !stripeIds.has(row.session_id)).map((row) => row.session_id);
   return { ok: missing.length === 0 && extra.length === 0, since: new Date(sinceMs).toISOString(), stripePaid: stripePaid.length, recorded: paidRows.length, missing, extra };
 }
+
+/** One Stripe subscription that is live on a dl.new plan price or metadata.product "plan". */
+export interface StripePlanSubscription {
+  subscriptionId: string;
+  status: string; // active | past_due | trialing
+  /** dl account number, or null when no dl account or unclaimed-checkout row maps it. */
+  account: number | null;
+}
+
+export interface SubscriptionMirrorRow {
+  githubId: number;
+  state: string;
+  periodEnd: number | null;
+}
+
+export interface SubscriptionDrift {
+  ok: boolean;
+  /** Live in Stripe on an account dl has no live row for (account null: unmapped). */
+  stripeOnly: Array<{ subscriptionId: string; account: number | null; status: string }>;
+  /** dl's mirror says active/past_due but Stripe has no live plan subscription for the account. */
+  dlOnly: Array<{ account: number; state: string }>;
+  /** Both sides live, but one says past_due and the other active. */
+  statusMismatch: Array<{ account: number; stripe: "active" | "past_due"; dl: string }>;
+}
+
+/** Stripe's live plan subscriptions against dl's mirrored account subscriptions (read-only). */
+export function reconcileSubscriptions(mirror: SubscriptionMirrorRow[], stripe: StripePlanSubscription[]): SubscriptionDrift {
+  const stripeOnly: SubscriptionDrift["stripeOnly"] = [];
+  const dlOnly: SubscriptionDrift["dlOnly"] = [];
+  const statusMismatch: SubscriptionDrift["statusMismatch"] = [];
+  const stripeByAccount = new Map<number, StripePlanSubscription[]>();
+  for (const sub of stripe) {
+    if (sub.account === null) {
+      stripeOnly.push({ subscriptionId: sub.subscriptionId, account: null, status: sub.status });
+      continue;
+    }
+    const list = stripeByAccount.get(sub.account);
+    if (list) list.push(sub);
+    else stripeByAccount.set(sub.account, [sub]);
+  }
+  const dlLive = new Map<number, SubscriptionMirrorRow>();
+  for (const row of mirror) {
+    if (row.state === "active" || row.state === "past_due") dlLive.set(row.githubId, row);
+  }
+  for (const [account, row] of dlLive) {
+    const subs = stripeByAccount.get(account);
+    if (!subs || subs.length === 0) {
+      dlOnly.push({ account, state: row.state });
+      continue;
+    }
+    const stripeState: "active" | "past_due" = subs.some((s) => s.status === "active" || s.status === "trialing") ? "active" : "past_due";
+    if (stripeState !== row.state) statusMismatch.push({ account, stripe: stripeState, dl: row.state });
+  }
+  for (const [account, subs] of stripeByAccount) {
+    if (dlLive.has(account)) continue;
+    for (const sub of subs) stripeOnly.push({ subscriptionId: sub.subscriptionId, account, status: sub.status });
+  }
+  return { ok: stripeOnly.length === 0 && dlOnly.length === 0 && statusMismatch.length === 0, stripeOnly, dlOnly, statusMismatch };
+}

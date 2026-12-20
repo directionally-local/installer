@@ -64,7 +64,7 @@ import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { capacityFull, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
-import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
+import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "./referral-months.js";
 import { cleanInstallId, type FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
@@ -898,6 +898,13 @@ async function cancelOrphan(
     await alert(c, [{ subject: `dl.new: couldn't cancel an orphaned plan subscription (${input.reason})`, text: `Stripe refused to cancel ${input.subscriptionId} (${what}): ${message}\nCancel it in the Stripe Dashboard${input.refundInvoice && refundedCents === null ? " and refund its payment" : ""}; it is on its own Stripe customer, so the billing portal can't reach it.\n${ids}` }]);
     return undefined;
   }
+}
+
+/** ENG-873: cancels the subscription of an unclaimed paid Checkout whose claim window passed; idempotent (a canceled subscription is left alone, no alert). */
+export async function expireUnclaimedCheckout(c: Ctx, row: PaidCheckoutRow): Promise<boolean> {
+  if (!row.subscription_id) return true;
+  const done = await cancelOrphan(c, { subscriptionId: row.subscription_id, sessionId: row.session_id, reason: "unclaimed", email: row.email, refundInvoice: null });
+  return done !== undefined;
 }
 
 /**
@@ -2983,6 +2990,155 @@ async function adminRefund(c: Ctx): Promise<Response> {
 }
 
 // ─── Webhooks ───────────────────────────────────────────────────────────────
+
+const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+
+/** The account a Stripe charge belongs to: metadata, its customer (directory map), else its invoice's subscription's Checkout row. */
+async function chargeAccount(c: Ctx, charge: Record<string, any>): Promise<number | undefined> {
+  const fromMetadata = githubIdFrom(charge.metadata?.github_id) ?? parseAccountId(charge.metadata?.account_id);
+  if (fromMetadata !== undefined) return fromMetadata;
+  const dir = directory(c);
+  const customerId = idOf(charge.customer);
+  if (customerId) {
+    const owner = await dir.customerOwner(customerId);
+    if (owner !== undefined) return owner;
+  }
+  const invoiceId = idOf(charge.invoice);
+  if (invoiceId && c.config.stripe.secretKey) {
+    const invoice = await stripeRequest(c.fetch, c.config.stripe.secretKey, "GET", `/v1/invoices/${encodeURIComponent(invoiceId)}`);
+    const subscriptionId = invoiceSubscription(invoice).subscriptionId;
+    if (subscriptionId) {
+      const row = await dir.paidCheckoutBySubscription(subscriptionId);
+      if (row?.claimed_by !== undefined && row?.claimed_by !== null) return row.claimed_by;
+    }
+    const invoiceCustomer = idOf(invoice.customer);
+    if (invoiceCustomer) {
+      const owner = await dir.customerOwner(invoiceCustomer);
+      if (owner !== undefined) return owner;
+    }
+  }
+  return undefined;
+}
+
+/** The subscription a charge's invoice belongs to, else the account's first live subscription. */
+async function chargeSubscriptionId(c: Ctx, charge: Record<string, any>, person: ReturnType<typeof account>): Promise<string | undefined> {
+  const invoiceId = idOf(charge.invoice);
+  if (invoiceId && c.config.stripe.secretKey) {
+    const invoice = await stripeRequest(c.fetch, c.config.stripe.secretKey, "GET", `/v1/invoices/${encodeURIComponent(invoiceId)}`);
+    const fromInvoice = invoiceSubscription(invoice).subscriptionId;
+    if (fromInvoice) return fromInvoice;
+  }
+  const rows = await person.listSubscriptions();
+  return rows.find((row) => row.state === "active" || row.state === "past_due")?.subscriptionId;
+}
+
+/** Ends the account's plan after a full refund or a lost dispute: cancels the live subscription(s), marks the account refunded, mirrors the state and records the funnel row. */
+async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { subscriptionId?: string; funnelId: string; amountCents: number }): Promise<{ remaining: boolean }> {
+  const person = account(c, accountNumber);
+  const dir = directory(c);
+  const key = c.config.stripe.secretKey;
+  const eventAt = Math.floor(c.now() / 1000);
+  const rows = await person.listSubscriptions();
+  const live = rows.filter((row) => row.state === "active" || row.state === "past_due");
+  const targets = opts.subscriptionId ? live.filter((row) => row.subscriptionId === opts.subscriptionId) : live;
+  for (const row of targets) {
+    if (key) await cancelSubscription(c.fetch, key, row.subscriptionId).catch(() => undefined);
+    await person.applySubscription({ subscriptionId: row.subscriptionId, state: "canceled", periodEnd: null, eventAt });
+  }
+  const remaining = (await person.listSubscriptions()).some((row) => row.state === "active" || row.state === "past_due");
+  if (!remaining) {
+    await person.markRefunded(c.now());
+    await dir.markRefunded(accountNumber, c.now());
+  }
+  const summary = await person.subscriptionSummary();
+  await dir.mirrorSubscription({ githubId: accountNumber, state: summary.state, periodEnd: summary.periodEnd, eventAt });
+  await recordFunnel(c, { id: opts.funnelId, at: c.now(), event: "refunded", account: accountNumber, props: { amountCents: opts.amountCents } });
+  return { remaining };
+}
+
+/** charge.refunded: a refund issued in Stripe (Dashboard/API, or our own admin refund arriving late). */
+export async function applyChargeRefunded(c: Ctx, charge: Record<string, any>): Promise<string> {
+  const accountNumber = await chargeAccount(c, charge);
+  if (accountNumber === undefined) return "ignored";
+  const amount = typeof charge.amount === "number" ? Math.round(charge.amount) : 0;
+  const refunded = typeof charge.amount_refunded === "number" ? Math.round(charge.amount_refunded) : 0;
+  if (refunded <= 0) return "ignored";
+  const full = charge.refunded === true || (amount > 0 && refunded >= amount);
+  const person = account(c, accountNumber);
+  const billing = await person.billing();
+  if (billing.refundedAt) return "refund_already_recorded";
+  if (!full) {
+    await alert(c, [
+      {
+        subject: `dl.new: partial refund in Stripe for ${accountIdOf(accountNumber)}`,
+        text: `Stripe refunded $${(refunded / 100).toFixed(2)} of $${(amount / 100).toFixed(2)} on charge ${str(charge.id)}. The plan was NOT changed. Check the Stripe Dashboard.`,
+      },
+    ]);
+    return "plan_partial_refunded";
+  }
+  const subscriptionId = await chargeSubscriptionId(c, charge, person);
+  const { remaining } = await endPlanForRefund(c, accountNumber, {
+    ...(subscriptionId ? { subscriptionId } : {}),
+    funnelId: `refund:${str(charge.id) || "charge"}`,
+    amountCents: refunded,
+  });
+  await alert(c, [
+    {
+      subject: `dl.new: refund issued in Stripe, plan ended for ${accountIdOf(accountNumber)}`,
+      text: `Stripe refunded $${(refunded / 100).toFixed(2)} on charge ${str(charge.id)} (${str(charge.invoice) || "no invoice"}). The live subscription was cancelled and the account's plan ended; remaining active subscriptions: ${remaining ? "yes" : "none"}.`,
+    },
+  ]);
+  return "plan_refunded";
+}
+
+/** charge.dispute.created / charge.dispute.closed: a chargeback on a dl.new charge. */
+export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<string> {
+  const dispute = event.data.object;
+  const chargeId = idOf(dispute.charge);
+  const key = c.config.stripe.secretKey;
+  if (!chargeId || !key) return "ignored";
+  const charge = (await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(chargeId)}`)) as Record<string, any>;
+  const accountNumber = await chargeAccount(c, charge);
+  if (accountNumber === undefined) return "ignored";
+  const amount = typeof dispute.amount === "number" ? Math.round(dispute.amount) : 0;
+  const reason = typeof dispute.reason === "string" ? dispute.reason : "unknown";
+  const status = typeof dispute.status === "string" ? dispute.status : "unknown";
+  if (event.type === "charge.dispute.created") {
+    await alert(c, [
+      {
+        subject: `dl.new: Stripe dispute opened (${reason}) for ${accountIdOf(accountNumber)}`,
+        text: `Dispute ${str(dispute.id)}: $${(amount / 100).toFixed(2)} disputed on charge ${chargeId}, status ${status}. The plan is left active until the dispute closes; respond in the Stripe Dashboard.`,
+      },
+    ]);
+    return "plan_disputed";
+  }
+  if (event.type === "charge.dispute.closed") {
+    if (status === "lost") {
+      const person = account(c, accountNumber);
+      const subscriptionId = await chargeSubscriptionId(c, charge, person);
+      await endPlanForRefund(c, accountNumber, {
+        ...(subscriptionId ? { subscriptionId } : {}),
+        funnelId: `refund:${str(charge.id) || chargeId}`,
+        amountCents: amount,
+      });
+      await alert(c, [
+        {
+          subject: `dl.new: Stripe dispute lost, plan ended for ${accountIdOf(accountNumber)}`,
+          text: `Dispute ${str(dispute.id)} on charge ${chargeId} was lost: $${(amount / 100).toFixed(2)}. The live subscription was cancelled and the account's plan ended.`,
+        },
+      ]);
+      return "plan_dispute_lost";
+    }
+    await alert(c, [
+      {
+        subject: `dl.new: Stripe dispute closed (${status}) for ${accountIdOf(accountNumber)}`,
+        text: `Dispute ${str(dispute.id)} on charge ${chargeId} closed as ${status}; the plan was not changed.`,
+      },
+    ]);
+    return status === "won" ? "plan_dispute_won" : `plan_dispute_${status.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
+  }
+  return "ignored";
+}
 
 /** Whether an event is about a dl.new plan (its metadata, or one of the plans' prices). */
 function isPlanEvent(c: Ctx, event: StripeEvent): boolean {
