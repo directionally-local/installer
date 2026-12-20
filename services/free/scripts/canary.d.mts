@@ -70,8 +70,12 @@ export function parseDeploymentProvenance(json: unknown): {
   createdOn: string;
   versionId: string | null;
 };
+export function buildCanaryUploadMessage(input?: { sha?: string; runId?: string | number | null; runAttempt?: string | number | null; now?: number | string | Date }): string;
+export function resolveCanarySourceSha(deps: Record<string, any> | undefined, env: Record<string, string | undefined> | undefined): string;
+export function parseCanaryUploadProvenance(message: unknown): { sha: string; runId: string | null; runAttempt: number | null } | null;
 export function parseCanaryUploadMessage(message: unknown): string | null;
 export function matchesDeployFreeRun(run: unknown, sha: string, createdOn: string): boolean;
+export function matchesDeployFreeJob(job: unknown, createdOn: string, runAttempt?: number | null): boolean;
 export function pickNewVersionId(entries: Array<{ id: string; createdOn: string }>, excludeId: string | null): string | null;
 export function rollbackCommand(config: { wrangler: string; config: string }, currentVersionId: string): string;
 export function isExceptionStatus(status: unknown): boolean;
