@@ -5387,7 +5387,7 @@ export class DirectoryObject extends DurableObject {
     return { rows, totals, attempts };
   }
 
-  async customerSupplierCost(input: { since: number; until: number; adminIds: number[]; rawLogKeepDays: number }) {
+  async customerSupplierCost(input: { since: number; until: number; adminIds: number[]; rawLogKeepDays: number; by?: "account" }) {
     const report = readCustomerSupplierCost(this.ctx.storage.sql, input);
     return { ...report, coverage: { ...report.coverage, rawLogKeepDays: this.#keepDays(input.rawLogKeepDays), pruned: this.#pruned() } };
   }

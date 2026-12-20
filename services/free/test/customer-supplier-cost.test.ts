@@ -52,9 +52,16 @@ describe("customer supplier cost read", () => {
     assert.equal(result.totals.promptTokens, 800);
     assert.equal(result.totals.cachedTokens, 400);
     assert.equal(result.totals.completionTokens, 80);
-    assert.equal(result.rows.find((r) => r.upstream === "openrelay")?.requests, 2);
+    assert.equal(result.rows.filter((r) => r.upstream === "openrelay").reduce((n, r) => n + r.requests, 0), 2);
+    assert.deepEqual(result.rows.filter((r) => r.upstream === "openrelay").map((r) => r.paid), [false, true]);
     assert.equal(result.rows.reduce((n, r) => n + r.creditUsd, 0), result.totals.creditUsd);
     assert.equal(result.basis, "recorded_supplier_ledger_not_vendor_invoice");
+    assert.deepEqual(result.byPaid, {
+      free: { requests: 7, ok: 7, errors: 0, promptTokens: 700, cachedTokens: 350, completionTokens: 70, creditUsd: 16, zeroCreditTokenRows: 0 },
+      paid: { requests: 1, ok: 1, errors: 0, promptTokens: 100, cachedTokens: 50, completionTokens: 10, creditUsd: 0.5, zeroCreditTokenRows: 0 },
+    });
+    assert.equal(result.byPaid.free.creditUsd + result.byPaid.paid.creditUsd, result.totals.creditUsd);
+    assert.equal(result.accounts, undefined);
     const serialized = JSON.stringify(result);
     for (const field of ["githubId", "github_id", "login", "prompt\"", "private-internal-fixture-name", "424242"]) assert.ok(!serialized.includes(field), field);
   });
@@ -74,6 +81,67 @@ describe("customer supplier cost read", () => {
     assert.deepEqual(result.rows.map((r) => r.day), ["2026-12-12", "2026-12-13", "2026-12-18"]);
     assert.equal(result.rows[2]?.creditUsd, 0);
     assert.equal(result.rows[2]?.zeroCreditTokenRows, 1);
+  });
+
+  it("splits paid and free into separate rows and byPaid totals that add back to the whole", async () => {
+    const service = await createService();
+    seed(service, { account: 100, paid: 0, credit: 1.25, at: SINCE });
+    seed(service, { account: 100, paid: 1, credit: 2, at: SINCE });
+    seed(service, { account: 200, paid: 1, credit: 0.5, model: "different/model", status: "upstream_error", at: SINCE + DAY, prompt: 0 });
+    const result = await body(service);
+    assert.equal(result.rows.length, 3);
+    assert.deepEqual(result.rows.map((r) => [r.day, r.model, r.paid]), [
+      ["2026-12-12", MODEL, false], ["2026-12-12", MODEL, true], ["2026-12-13", "different/model", true],
+    ]);
+    assert.equal(result.byPaid.free.creditUsd, 1.25);
+    assert.equal(result.byPaid.free.requests, 1);
+    assert.equal(result.byPaid.paid.creditUsd, 2.5);
+    assert.equal(result.byPaid.paid.requests, 2);
+    assert.equal(result.byPaid.paid.errors, 1);
+    assert.equal(result.byPaid.free.creditUsd + result.byPaid.paid.creditUsd, result.totals.creditUsd);
+    assert.equal(result.byPaid.paid.requests + result.byPaid.free.requests, result.totals.requests);
+  });
+
+  it("groups by account with acct_ ids only, same exclusions and totals, and no login or email in output", async () => {
+    const service = await createService();
+    const sql = service.directory().ctx.storage.sql;
+    sql.exec("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (424242, 'private-internal-fixture-name', 0, ?)", ADMIN_ID);
+    sql.exec("INSERT INTO people (github_id, login, status, admitted_at, admitted_via, email, email_norm) VALUES (100, 'private-login-100', 'active', 0, 'web', 'private100@example.com', 'private100@example.com')");
+    sql.exec("INSERT INTO people (github_id, login, status, admitted_at, admitted_via, email, email_norm) VALUES (200, 'private-login-200', 'active', 0, 'web', 'private200@example.com', 'private200@example.com')");
+    seed(service, { account: 100, paid: 0, credit: 0.5 });
+    seed(service, { account: 100, paid: 1, credit: 2 });
+    seed(service, { account: 200, paid: 0, credit: 4, model: "different/model" });
+    seed(service, { account: 200, paid: 1, credit: 0, model: "different/model", prompt: 100 });
+    seed(service, { account: 300, paid: 0, credit: 0, at: UNTIL - 1, status: "upstream_error", prompt: 0 });
+    seed(service, { account: ADMIN_ID, credit: 100 });
+    seed(service, { admin: 1, credit: 100 });
+    seed(service, { account: 424242, credit: 100 });
+    seed(service, { upstream: "openai", credit: 100 });
+    seed(service, { upstream: "model:deepseek", credit: 100 });
+    const plain = await body(service);
+    const response = await report(service, `since=${SINCE}&until=${UNTIL}&by=account`);
+    assert.equal(response.status, 200, await response.clone().text());
+    const result = await response.json() as Report & { accounts?: Array<{ accountId: string; requests: number; ok: number; errors: number; promptTokens: number; cachedTokens: number; completionTokens: number; creditUsd: number; zeroCreditTokenRows: number }> };
+    assert.ok(result.accounts);
+    assert.deepEqual(result.totals, plain.totals);
+    assert.deepEqual(result.byPaid, plain.byPaid);
+    assert.equal(result.totals.creditUsd, 6.5);
+    assert.equal(result.totals.requests, 5);
+    assert.deepEqual(result.accounts.map((a) => [a.accountId, a.creditUsd, a.requests]), [
+      [`acct_${(200).toString(36)}`, 4, 2],
+      [`acct_${(100).toString(36)}`, 2.5, 2],
+      [`acct_${(300).toString(36)}`, 0, 1],
+    ]);
+    assert.equal(result.accounts.reduce((n, a) => n + a.creditUsd, 0), result.totals.creditUsd);
+    assert.equal(result.accounts.reduce((n, a) => n + a.requests, 0), result.totals.requests);
+    assert.equal(result.accounts.reduce((n, a) => n + a.promptTokens, 0), result.totals.promptTokens);
+    assert.equal(result.accounts.reduce((n, a) => n + a.completionTokens, 0), result.totals.completionTokens);
+    assert.equal(result.accounts.find((a) => a.accountId === `acct_${(300).toString(36)}`)?.errors, 1);
+    const serialized = JSON.stringify(result);
+    for (const field of ["githubId", "github_id", "private-login", "private100@example.com", "private200@example.com", "private-internal-fixture-name", `acct_${(424242).toString(36)}`, `acct_${ADMIN_ID.toString(36)}`]) {
+      assert.ok(!serialized.includes(field), field);
+    }
+    assert.equal((await report(service, `since=${SINCE}&until=${UNTIL}&by=login`)).status, 400);
   });
 
   it("reports missing raw days/partial days against retained customer counts, never reconstructs or treats absence as zero spend", async () => {
