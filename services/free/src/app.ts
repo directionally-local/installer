@@ -7118,6 +7118,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       agent: trackedAgent,
       // The requested model's budget paid, even when its fallback served.
       family: effective.family,
+      speedTier,
       ...(sessionKey ? { sessionKey } : {}),
       // Multi-turn use for GPT-6's trust gate, from any agent: the session id, or the harness key of a dl opencode run.
       ...(trustSession ? { trustSession } : {}),

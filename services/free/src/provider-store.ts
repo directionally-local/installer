@@ -29,6 +29,7 @@ import type { Sql } from "./dashboard-data.js";
 import { creditPrices, FREE_MODELS, modelById, onUpstream, upstreamsOf, type Provider } from "./models.js";
 import { isRegistryProvider, modelSpendKey, personSpendKey, PROVIDER_IDS, type ProviderId, type ProviderSpend } from "./providers.js";
 import { DAY_MS, WEEK_MS, weekStart } from "./week.js";
+import type { SpeedTier } from "./tiered-speed-routing.js";
 
 export const PROVIDER_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS provider_credit_weeks (
@@ -600,6 +601,90 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
     };
   };
   return probesFor(since) ?? probesFor(now - DAY_MS);
+}
+
+/** ENG-914: observed Standard DeepSeek 1214 speed per caller speed tier. */
+export interface TierSpeedStat {
+  tier: SpeedTier;
+  requests: number;
+  samples: number;
+  medianToksPerSec: number | null;
+  ttftP50Ms: number | null;
+  upstreams: Array<{ upstream: string; requests: number; samples: number; medianToksPerSec: number | null; ttftP50Ms: number | null }>;
+}
+
+/**
+ * ENG-914: observed speed per caller speed tier (internal, paid, free) for one model in
+ * [since, until). Speed and TTFT use the same definitions as speedExposure in directory-object.ts.
+ */
+export function observedTierSpeed(sql: Sql, input: { since: number; until: number; modelId: string }): TierSpeedStat[] {
+  const tiers: SpeedTier[] = ["internal", "paid", "free"];
+  const speedMedian = (tier: SpeedTier, upstream?: string): { samples: number; medianToksPerSec: number | null } => {
+    const upstreamFilter = upstream === undefined ? "" : " AND upstream = ?";
+    const params = [input.since, input.until, input.modelId, tier, ...(upstream === undefined ? [] : [upstream])];
+    const row = sql
+      .exec<{ samples: number | null; median_toks_per_sec: number | null }>(
+        `SELECT MAX(n) AS samples, AVG(speed) AS median_toks_per_sec FROM (
+           SELECT completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0) AS speed,
+             ROW_NUMBER() OVER (ORDER BY completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0)) AS rn,
+             COUNT(*) OVER () AS n
+           FROM requests
+           WHERE at >= ? AND at < ? AND model = ? AND speed_tier = ? AND status = 'ok' AND completion_tokens >= 100
+             AND latency_ms IS NOT NULL AND ttft_ms IS NOT NULL AND latency_ms > ttft_ms${upstreamFilter}
+         ) WHERE rn IN ((n + 1) / 2, (n + 2) / 2)`,
+        ...params,
+      )
+      .toArray()[0];
+    return { samples: Number(row?.samples ?? 0), medianToksPerSec: roundTo(row?.median_toks_per_sec ?? null, 1) };
+  };
+  const ttftP50 = (tier: SpeedTier, upstream?: string): number | null => {
+    const upstreamFilter = upstream === undefined ? "" : " AND upstream = ?";
+    const params = [input.since, input.until, input.modelId, tier, ...(upstream === undefined ? [] : [upstream])];
+    const row = sql
+      .exec<{ ttft_p50_ms: number | null }>(
+        `SELECT MAX(ttft_ms) AS ttft_p50_ms FROM (
+           SELECT ttft_ms, ROW_NUMBER() OVER (ORDER BY ttft_ms) AS rn, COUNT(*) OVER () AS n
+           FROM requests
+           WHERE at >= ? AND at < ? AND model = ? AND speed_tier = ? AND status = 'ok' AND ttft_ms IS NOT NULL${upstreamFilter}
+         ) WHERE rn = (n + 1) / 2`,
+        ...params,
+      )
+      .toArray()[0];
+    return row?.ttft_p50_ms ?? null;
+  };
+  return tiers.map((tier) => {
+    const upstreamRows = sql
+      .exec<{ upstream: string; requests: number }>(
+        `SELECT upstream, COUNT(*) AS requests FROM requests
+         WHERE at >= ? AND at < ? AND model = ? AND speed_tier = ?
+         GROUP BY upstream ORDER BY requests DESC, upstream ASC`,
+        input.since,
+        input.until,
+        input.modelId,
+        tier,
+      )
+      .toArray();
+    const requests = upstreamRows.reduce((sum, row) => sum + Number(row.requests), 0);
+    const overall = speedMedian(tier);
+    const upstreams = upstreamRows.map((row) => {
+      const speed = speedMedian(tier, row.upstream);
+      return {
+        upstream: row.upstream,
+        requests: Number(row.requests),
+        samples: speed.samples,
+        medianToksPerSec: speed.medianToksPerSec,
+        ttftP50Ms: ttftP50(tier, row.upstream),
+      };
+    });
+    return {
+      tier,
+      requests,
+      samples: overall.samples,
+      medianToksPerSec: overall.medianToksPerSec,
+      ttftP50Ms: ttftP50(tier),
+      upstreams,
+    };
+  });
 }
 
 function roundTo(value: number | null, digits: number): number | null {
