@@ -127,7 +127,8 @@ import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream,
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
 import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
-import { speedTierFor, tieredSpeedRules, tierOrder, type SpeedTier, type TieredRoutingView } from "./tiered-speed-routing.js";
+import { speedTierFor, tieredSpeedRules, tierOrder, tierStateKey, type SpeedTier, type TieredRoutingView } from "./tiered-speed-routing.js";
+import { conversationKeyFor, type ConversationServe } from "./conversation-affinity.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { expireUnclaimedCheckouts, sendDueClaimEmails } from "./claim-backfill.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
@@ -1675,10 +1676,11 @@ function servingModel(
   team = false,
   promptTokens?: number,
   tier?: SpeedTier,
+  affinity?: string | null,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
   const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier), gate.cooledDown ?? []);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier, affinity), gate.cooledDown ?? []);
 }
 
 /**
@@ -1724,6 +1726,7 @@ function routeServingCore(
   team = false,
   promptTokens?: number,
   tier?: SpeedTier,
+  affinity?: string | null,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   // ENG-189: a team seat's DeepSeek is costed on Luminal and Autoloops, so its traffic must not
   // ride the global split (or the owner's `primaryUpstream` pin) to Open Relay or DeepInfra.
@@ -1765,14 +1768,19 @@ function routeServingCore(
     if (tieredOn) {
       const view = gate.tiered;
       const same = usual && !usual.fallback ? usual : undefined;
+      const tierKey = tier ?? "free";
       const plan = tierOrder({
         modelId: requested.id,
         ownProvider: requested.provider,
-        tier: tier ?? "free",
+        tier: tierKey,
         rules: tieredSpeedRules(config),
         ready,
         measures: view?.measures ?? {},
         states: view?.states ?? {},
+        // ENG-815 cache-aware routing: keep the conversation's provider first while it qualifies,
+        // and hold the stored first choice unless a challenger beats it by the switch margin.
+        affinity: affinity ?? null,
+        incumbent: view?.orders?.[`${requested.id}|${tierKey}`]?.firstChoice ?? null,
       });
       if (plan.first !== undefined) {
         const first = plan.first as ProviderId;
@@ -7122,9 +7130,24 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // ENG-904: the caller's speed tier: internal (admin or internal service account), paid (an
   // active paid plan; trials count as free), else free.
   const speedTier: SpeedTier = speedTierFor({ unmetered, paidPlan: paidPlan !== undefined, trial: trialMeter !== undefined });
+  // ENG-815 cache-aware routing: the conversation (account + model + prompt prefix) stays on the
+  // provider that last served it. Looked up only while tiered routing is on for Standard DeepSeek.
+  let conversation: { key: string; home?: string } | undefined;
+  let conversationModelId: string | undefined;
+  const conversationFor = async (modelId: string): Promise<{ key: string; home?: string } | undefined> => {
+    if (gate.config.tieredSpeedRouting !== true || modelId !== DEEPSEEK_MODEL) return undefined;
+    const key = await conversationKeyFor(identity.githubId, modelId, body);
+    if (!key) return undefined;
+    const found = await directory(c).conversationProvider(key);
+    return found ? { key, home: found.provider } : { key };
+  };
+  if (gate.config.tieredSpeedRouting === true && effective.id === DEEPSEEK_MODEL) {
+    conversation = await conversationFor(effective.id);
+    conversationModelId = effective.id;
+  }
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
   if (!serving) {
     if (providerExhausted(requested.provider, gate.config, gate)) {
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
@@ -7320,7 +7343,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return planRefusalResponse(next, quotaHeaders(reservation.allowance));
     }
     const nextModel = modelById(next.model)!;
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier);
+    if (nextModel.id !== conversationModelId) {
+      conversation = await conversationFor(nextModel.id);
+      conversationModelId = nextModel.id;
+    }
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
     if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     planServe = next;
     requested = nextModel;
@@ -7481,6 +7508,20 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       : undefined;
     // A backup provider or a fallback model served (a plan's fallback, a provider's failover).
     const failover = model.id !== asked.id || provider !== serving!.provider;
+    // ENG-815 cache-aware routing: a successful, non-failover serve records the conversation's
+    // provider. A failover never overwrites it (the next request returns to the held provider).
+    let conversationServe: ConversationServe | undefined;
+    if (conversation && conversationModelId === model.id && !chargeNothing && (status === "ok" || status === "no_usage")) {
+      const home = conversation.home;
+      let reason: ConversationServe["reason"] = "error";
+      if (home !== undefined && home !== provider) {
+        const homeBelow = gate.tiered?.states?.[tierStateKey(model.id, speedTier, home)]?.below === true;
+        if (homeBelow) reason = "floor";
+        else if (speedTier === "free" && tieredSpeedRules(gate.config).excludeFromFirstFree.includes(home)) reason = "rank";
+        else reason = "error";
+      }
+      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover, reason };
+    }
     const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}) };
     // The request row. The settle writes it from inside the Account DO (ENG-142): the charge and
     // its record are then one call, so a client that hangs up (or any other way the request ends
@@ -7523,6 +7564,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // The requested model's budget paid, even when its fallback served.
       family: effective.family,
       speedTier,
+      ...(conversationServe ? { conversation: conversationServe } : {}),
       ...(sessionKey ? { sessionKey } : {}),
       // Multi-turn use for GPT-6's trust gate, from any agent: the session id, or the harness key of a dl opencode run.
       ...(trustSession ? { trustSession } : {}),

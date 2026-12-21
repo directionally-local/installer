@@ -1183,6 +1183,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "tierExcludeFromFirst.free": providers("TIER_EXCLUDE_FROM_FIRST_FREE", d["tierExcludeFromFirst.free"]),
     tierEvaluationIntervalMs: whole(env.TIER_EVALUATION_INTERVAL_MS, d.tierEvaluationIntervalMs, "TIER_EVALUATION_INTERVAL_MS"),
     tierSwitchEvaluations: whole(env.TIER_SWITCH_EVALUATIONS, d.tierSwitchEvaluations, "TIER_SWITCH_EVALUATIONS"),
+    tierSwitchSpeedMarginPercent: whole(env.TIER_SWITCH_SPEED_MARGIN_PERCENT, d.tierSwitchSpeedMarginPercent, "TIER_SWITCH_SPEED_MARGIN_PERCENT"),
     tierMeasureWindowMs: whole(env.TIER_MEASURE_WINDOW_MS, d.tierMeasureWindowMs, "TIER_MEASURE_WINDOW_MS"),
     ultraTargetTps: whole(env.ULTRA_TARGET_TPS, d.ultraTargetTps, "ULTRA_TARGET_TPS"),
     ultraFloorTps: whole(env.ULTRA_FLOOR_TPS, d.ultraFloorTps, "ULTRA_FLOOR_TPS"),

@@ -48,6 +48,8 @@ export interface TieredSpeedRules {
   excludeFromFirstFree: readonly string[];
   evaluationIntervalMs: number;
   switchEvaluations: number;
+  /** ENG-815: percent tok/s a challenger must beat the current first choice by before it moves (default 25). */
+  switchSpeedMarginPercent: number;
   measureWindowMs: number;
   ultraTargetTps: number;
   ultraFloorTps: number;
@@ -87,6 +89,7 @@ export function tieredSpeedRules(config: Partial<RegistrySettingsConfig>): Tiere
     excludeFromFirstFree: list("tierExcludeFromFirst.free", d["tierExcludeFromFirst.free"]),
     evaluationIntervalMs: evaluationRaw,
     switchEvaluations: switchRaw,
+    switchSpeedMarginPercent: num("tierSwitchSpeedMarginPercent", d.tierSwitchSpeedMarginPercent),
     measureWindowMs: Math.min(TIER_MEASURE_WINDOW_MAX_MS, Math.max(TIER_MEASURE_WINDOW_MIN_MS, windowRaw)),
     ultraTargetTps: num("ultraTargetTps", d.ultraTargetTps),
     ultraFloorTps: num("ultraFloorTps", d.ultraFloorTps),
@@ -99,6 +102,8 @@ export interface TieredRoutingView {
   measures: Readonly<Record<string, SpeedMeasure>>;
   /** Per (model, tier, provider) state by `tierStateKey`. */
   states: Readonly<Record<string, TieredProviderState>>;
+  /** ENG-815: the stored tier order (`${modelId}|${tier}`): the held first choice (switch margin applied) and backups. */
+  orders?: Readonly<Record<string, { firstChoice: string | null; backups: readonly string[] }>>;
 }
 
 /** One upstream's persisted tier state. */
@@ -215,6 +220,10 @@ export function tierOrder(input: {
   ready: readonly ProviderId[];
   measures: Readonly<Record<string, SpeedMeasure>> | ReadonlyMap<string, SpeedMeasure>;
   states: Readonly<Record<string, TieredProviderState>> | ReadonlyMap<string, TieredProviderState>;
+  /** ENG-815: the tier's current stored first choice; kept first unless a challenger beats it by the switch margin. */
+  incumbent?: string | null;
+  /** ENG-815: the provider a conversation last succeeded on; kept first while it is ready and not below its floor. */
+  affinity?: string | null;
 }): TierOrder {
   const { modelId, ownProvider, tier, rules } = input;
   const target = rules.targetTokensPerSecond[tier];
@@ -252,30 +261,59 @@ export function tierOrder(input: {
   const qualifyingCandidates = [...(nonExcluded.length > 0 ? nonExcluded : excluded)].sort(compareQualifying);
   const qualifyingSet = new Set(qualifyingCandidates.map((candidate) => candidate.provider));
 
+  // ENG-815 cache-aware routing: a conversation stays on the provider that last served it while
+  // that provider is ready and not flagged below its tier floor — a better rank alone never
+  // moves it. Free keeps its prepaid-first rule: an excluded cash provider does not hold a
+  // conversation while a non-excluded provider qualifies.
+  const affinityCandidate =
+    typeof input.affinity === "string" && input.affinity.length > 0
+      ? candidates.find((candidate) => candidate.provider === input.affinity && !candidate.below && !(candidate.excluded && nonExcluded.length > 0))
+      : undefined;
+  const affinitySet = affinityCandidate ? new Set<string>([affinityCandidate.provider]) : undefined;
+
   const emergencyMeasured = candidates
-    .filter((candidate) => !qualifyingSet.has(candidate.provider) && candidate.tokensPerSecond !== null)
+    .filter((candidate) => !qualifyingSet.has(candidate.provider) && !affinitySet?.has(candidate.provider) && candidate.tokensPerSecond !== null)
     .sort(compareEmergency)
     .map((candidate) => candidate.provider);
   const emergencyUnmeasured = candidates
-    .filter((candidate) => !qualifyingSet.has(candidate.provider) && candidate.tokensPerSecond === null)
+    .filter((candidate) => !qualifyingSet.has(candidate.provider) && !affinitySet?.has(candidate.provider) && candidate.tokensPerSecond === null)
     .sort((a, b) => a.order - b.order)
     .map((candidate) => candidate.provider);
   const emergency = [...emergencyMeasured, ...emergencyUnmeasured];
 
   let first: ProviderId | undefined;
   let backups: ProviderId[];
-  if (qualifyingCandidates.length > 0) {
-    first = qualifyingCandidates[0]!.provider;
-    backups = [...qualifyingCandidates.slice(1).map((candidate) => candidate.provider), ...emergency];
+  let qualifying: ProviderId[];
+  if (affinityCandidate) {
+    first = affinityCandidate.provider;
+    qualifying = [first, ...qualifyingCandidates.filter((candidate) => candidate.provider !== first).map((candidate) => candidate.provider)];
+    backups = [...qualifying.slice(1), ...emergency];
+  } else if (qualifyingCandidates.length > 0) {
+    let chosen = qualifyingCandidates[0]!;
+    // ENG-815 switch margin: the current first choice stays first unless the challenger is at
+    // least `switchSpeedMarginPercent` faster (or the incumbent is no longer qualifying below).
+    const margin = Math.max(0, rules.switchSpeedMarginPercent);
+    if (typeof input.incumbent === "string" && input.incumbent.length > 0 && chosen.provider !== input.incumbent) {
+      const incumbent = qualifyingCandidates.find((candidate) => candidate.provider === input.incumbent);
+      if (incumbent && (incumbent.tokensPerSecond ?? 0) > 0) {
+        const needed = (incumbent.tokensPerSecond ?? 0) * (1 + margin / 100);
+        if ((chosen.tokensPerSecond ?? 0) < needed) chosen = incumbent;
+      }
+    }
+    first = chosen.provider;
+    qualifying = [chosen, ...qualifyingCandidates.filter((candidate) => candidate !== chosen)].map((candidate) => candidate.provider);
+    backups = [...qualifyingCandidates.filter((candidate) => candidate !== chosen).map((candidate) => candidate.provider), ...emergency];
   } else if (emergencyMeasured.length > 0) {
     // Everything is below threshold or excluded: still serve, the best measured emergency backup
     // first, never a 503 while a measured upstream can serve.
     first = emergencyMeasured[0]!;
+    qualifying = [];
     backups = [...emergencyMeasured.slice(1), ...emergencyUnmeasured];
   } else {
     // No valid measure at all: no first-choice upstream is chosen here (the caller's usual route
     // decides); they stay as backups.
     first = undefined;
+    qualifying = [];
     backups = [];
   }
 
@@ -286,7 +324,7 @@ export function tierOrder(input: {
     else if (candidate.tokensPerSecond === null) status[candidate.provider] = "unmeasured";
     else status[candidate.provider] = "emergency";
   }
-  return { candidates, qualifying: qualifyingCandidates.map((candidate) => candidate.provider), emergency, first, backups, status };
+  return { candidates, qualifying, emergency, first, backups, status };
 }
 
 /** The first-choice providers the tiered router ranks for a model (registry providers in `firstChoice`, never allowlisted pilots like Fireworks). */

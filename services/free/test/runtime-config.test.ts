@@ -121,6 +121,7 @@ describe("runtime settings (units)", () => {
       "tierExcludeFromFirst.free": ["inferact", "relace", "fireworks"],
       tierEvaluationIntervalMs: 300_000,
       tierSwitchEvaluations: 2,
+      tierSwitchSpeedMarginPercent: 25,
       tierMeasureWindowMs: 2_700_000,
       ultraTargetTps: 1200,
       ultraFloorTps: 800,

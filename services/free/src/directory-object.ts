@@ -29,7 +29,8 @@ import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, queueStartedAlert, totalSpendAlert, weeklySpendAlert, type Alert, type DigestUsage, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { DIRECTORY_MODEL_COLUMNS, hasLegacyDirectoryKeys, hasStoredModelId, MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
-import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, observedSpeedMedian, observedTierSpeed, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, recentMeasures, SELECTOR_SHADOW_KEEP_MS, selectorMetricsApproximate, selectorMetricsPerAttempt, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type SpeedMeasure, type TierSpeedStat, type UpstreamModelUsage } from "./provider-store.js";
+import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, observedSpeedMedian, observedTierSpeed, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, recentMeasures, CONVERSATION_KEEP_MS, SELECTOR_SHADOW_KEEP_MS, selectorMetricsApproximate, selectorMetricsPerAttempt, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type SpeedMeasure, type TierSpeedStat, type UpstreamModelUsage } from "./provider-store.js";
+import type { ConversationServe } from "./conversation-affinity.js";
 import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend, type RegistrySettingsConfig } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
 import { nextTierProviderState, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierOrder, tierStateKey, ultraFastStatus, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
@@ -458,6 +459,8 @@ export interface RequestRecord {
   family?: Family;
   /** ENG-914 the caller's speed tier from speedTierFor. */
   speedTier?: SpeedTier;
+  /** ENG-815 cache-aware routing: conversation affinity update from a served request (only set on a successful settle). */
+  conversation?: ConversationServe;
   /** Held to a free trial (trials.ts): its counted tokens and cost go to the trial's budget. */
   trial?: TrialKind;
   /** Served on dl.new's Free plan (free-plan.ts): its cost goes to the Free plan's global weekly cap. */
@@ -683,6 +686,7 @@ export interface TieredSpeedRoutingAdmin {
     excludeFromFirst: Record<SpeedTier, readonly string[]>;
     evaluationIntervalMs: number;
     switchEvaluations: number;
+    switchSpeedMarginPercent: number;
     measureWindowMs: number;
     ultraTargetTps: number;
     ultraFloorTps: number;
@@ -728,6 +732,26 @@ export interface TieredSpeedRoutingAdmin {
   }>;
   /** ENG-914 observed Standard DeepSeek 1214 speed per caller speed tier. */
   observedSpeed: { model: string; days: number; since: string; until: string; tiers: TierSpeedStat[] };
+  /** ENG-815 cache-aware routing: cache hit rate per provider and caller tier over the same window as observedSpeed. */
+  cacheHitRate: {
+    model: string;
+    days: number;
+    since: string;
+    until: string;
+    tiers: Array<{
+      tier: SpeedTier;
+      providers: Array<{ provider: string; requests: number; promptTokens: number; cachedTokens: number; cacheHitRate: number | null }>;
+    }>;
+  };
+  /** ENG-815 cache-aware routing: conversations that moved provider, by reason and tier, in the same window. */
+  conversationSwitches: {
+    days: number;
+    since: string;
+    until: string;
+    total: number;
+    byReason: Record<"error" | "floor" | "rank", number>;
+    byTier: Record<SpeedTier, Record<"error" | "floor" | "rank", number>>;
+  };
   /** ENG-940 completed non-internal Ultra Fast requests, using the observedSpeed window. */
   observedUltraFast: { model: string; days: number; since: string; until: string; samples: number; medianToksPerSec: number | null };
   /** ENG-904 Ultra Fast monitoring: the measured median and whether it is below the floor/target (routing unchanged). */
@@ -4856,6 +4880,54 @@ export class DirectoryObject extends DurableObject {
     };
   }
 
+  /**
+   * ENG-815 cache-aware routing: the provider a conversation (opaque account + model +
+   * prompt-prefix hash) last succeeded on, or undefined for a new conversation.
+   */
+  async conversationProvider(key: string): Promise<{ provider: string; tier: string } | undefined> {
+    if (typeof key !== "string" || key.length === 0 || key.length > 128) return undefined;
+    const row = this.ctx.storage.sql.exec<{ provider: string; tier: string }>("SELECT provider, tier FROM conversation_provider WHERE conversation_key = ?", key).toArray()[0];
+    return row ? { provider: row.provider, tier: row.tier } : undefined;
+  }
+
+  /**
+   * ENG-815 cache-aware routing: record the provider that served a conversation. A new
+   * conversation takes the serving provider; the same provider keeps the row fresh; a different
+   * provider replaces it only when `allowMove` is true (an error or below-floor move), never on
+   * a failover (so the next request returns home). Each move is logged with its reason.
+   */
+  #recordConversationServe(conv: ConversationServe, at: number): void {
+    const sql = this.ctx.storage.sql;
+    const previous = sql.exec<{ provider: string }>("SELECT provider FROM conversation_provider WHERE conversation_key = ?", conv.key).toArray()[0];
+    if (!previous) {
+      sql.exec(
+        `INSERT INTO conversation_provider (conversation_key, model, tier, provider, updated_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (conversation_key) DO UPDATE SET model = excluded.model, tier = excluded.tier, provider = excluded.provider, updated_at = excluded.updated_at`,
+        conv.key,
+        conv.model,
+        conv.tier,
+        conv.provider,
+        at,
+      );
+      return;
+    }
+    if (previous.provider === conv.provider) {
+      sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, at, conv.key);
+      return;
+    }
+    if (!conv.allowMove) return;
+    sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, provider = ?, updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, conv.provider, at, conv.key);
+    sql.exec(
+      "INSERT INTO conversation_switches (at, model, tier, from_provider, to_provider, reason) VALUES (?, ?, ?, ?, ?, ?)",
+      at,
+      conv.model,
+      conv.tier,
+      previous.provider,
+      conv.provider,
+      conv.reason,
+    );
+  }
+
   /** ENG-781: the 24h measures (provider-store.ts modelMeasures), cached in memory for a minute. */
   #performanceMeasures(now: number): Map<string, ModelMeasure> {
     const cached = this.#performanceMeasuresCache;
@@ -5007,6 +5079,7 @@ export class DirectoryObject extends DurableObject {
     const stateRows = new Map(this.#tierStateRows().map((row) => [tierStateKey(row.model, row.tier as SpeedTier, row.provider), row]));
     const orderRows = new Map(this.#tierOrderRows().map((row) => [`${row.model}|${row.tier}`, row]));
     const states: Record<string, TieredProviderState> = {};
+    let pruned = false;
     for (const model of FREE_MODELS) {
       if (!model.firstChoice || model.firstChoice.length === 0 || model.ultraFastOnly === true) continue;
       const providers = tierFirstChoiceProviders(model);
@@ -5016,6 +5089,12 @@ export class DirectoryObject extends DurableObject {
         const existingOrder = orderRows.get(orderKey);
         const due = !existingOrder || now - existingOrder.evaluated_at >= rules.evaluationIntervalMs || now < existingOrder.evaluated_at;
         if (due) {
+          if (!pruned) {
+            // ENG-815: prune old conversation affinity rows and switch log entries once per evaluation.
+            this.ctx.storage.sql.exec("DELETE FROM conversation_provider WHERE updated_at < ?", now - CONVERSATION_KEEP_MS);
+            this.ctx.storage.sql.exec("DELETE FROM conversation_switches WHERE at < ?", now - CONVERSATION_KEEP_MS);
+            pruned = true;
+          }
           for (const { provider } of providers) {
             const key = tierStateKey(model.id, tier, provider);
             const previousRow = stateRows.get(key);
@@ -5049,7 +5128,9 @@ export class DirectoryObject extends DurableObject {
             tierStates[tierStateKey(model.id, tier, provider)] = { below: row?.below === 1, streak: row?.streak ?? 0 };
           }
           const ready = providers.filter(({ provider }) => performanceUsable(config, model, provider, spend)).map(({ provider }) => provider);
-          const order = tierOrder({ modelId: model.id, ownProvider: model.provider, tier, rules, ready, measures: measuresRecord, states: tierStates });
+          // ENG-815 switch margin: the stored first choice (incumbent) is kept unless a challenger
+          // beats it by tierSwitchSpeedMarginPercent, or the incumbent stopped qualifying.
+          const order = tierOrder({ modelId: model.id, ownProvider: model.provider, tier, rules, ready, measures: measuresRecord, states: tierStates, incumbent: existingOrder?.first_choice ?? null });
           this.ctx.storage.sql.exec(
             `INSERT INTO tier_speed_order (model, tier, first_choice, backups, evaluated_at) VALUES (?, ?, ?, ?, ?)
              ON CONFLICT (model, tier) DO UPDATE SET first_choice = excluded.first_choice, backups = excluded.backups, evaluated_at = excluded.evaluated_at`,
@@ -5059,6 +5140,7 @@ export class DirectoryObject extends DurableObject {
             JSON.stringify(order.backups),
             now,
           );
+          orderRows.set(orderKey, { model: model.id, tier, first_choice: order.first ?? null, backups: JSON.stringify(order.backups), evaluated_at: now });
         }
         for (const { provider } of providers) {
           const key = tierStateKey(model.id, tier, provider);
@@ -5111,12 +5193,26 @@ export class DirectoryObject extends DurableObject {
           "[]",
           now,
         );
+        orderRows.set(ultraKey, { model: ULTRAFAST_MODEL, tier: "ultra", first_choice: tps !== null ? "fireworks" : null, backups: "[]", evaluated_at: now });
         stateRows.set(stateKey, { model: ULTRAFAST_MODEL, tier: "ultra", provider: "fireworks", below: next.below ? 1 : 0, streak: next.streak, tokens_per_second: tps, source: measure?.source ?? null, samples: measure?.sampleCount ?? null, measured_at: measure?.measuredAt ?? null, evaluated_at: now });
       }
       const row = stateRows.get(stateKey);
       states[stateKey] = { below: row?.below === 1, streak: row?.streak ?? 0 };
     }
-    return { measures: measuresRecord, states };
+    // ENG-815: the stored tier order (switch margin applied) travels to routeServing so requests
+    // follow the held first choice instead of re-ranking on every request.
+    const orders: Record<string, { firstChoice: string | null; backups: readonly string[] }> = {};
+    for (const [key, row] of orderRows) {
+      let backups: string[] = [];
+      try {
+        const parsed: unknown = JSON.parse(row.backups);
+        if (Array.isArray(parsed)) backups = parsed.filter((entry): entry is string => typeof entry === "string");
+      } catch {
+        backups = [];
+      }
+      orders[key] = { firstChoice: row.first_choice ?? null, backups };
+    }
+    return { measures: measuresRecord, states, orders };
   }
 
   /**
@@ -5277,8 +5373,8 @@ export class DirectoryObject extends DurableObject {
           if (row && row.evaluated_at > lastEvaluated) lastEvaluated = row.evaluated_at;
         }
         const ready = providers.filter(({ provider }) => performanceUsable(config, model, provider, spend)).map(({ provider }) => provider);
-        const live = tierOrder({ modelId: model.id, ownProvider: model.provider, tier, rules, ready, measures: measuresRecord, states });
         const stored = orderRows.get(`${model.id}|${tier}`);
+        const live = tierOrder({ modelId: model.id, ownProvider: model.provider, tier, rules, ready, measures: measuresRecord, states, incumbent: stored?.first_choice ?? null });
         let storedBackups: string[] = [];
         if (stored) {
           try {
@@ -5331,6 +5427,63 @@ export class DirectoryObject extends DurableObject {
     const ultraState = ultraFastStatus(ultraTps, rules);
     const ultraStateRow = stateRows.find((entry) => entry.model === ULTRAFAST_MODEL && entry.tier === "ultra" && entry.provider === "fireworks");
     const { sinceMs, observedTiers } = this.#observedSpeed(now, usageDays);
+    // ENG-815 cache-aware routing: cache hit rate per provider and tier (weighted cached/prompt),
+    // and conversations that moved provider by reason and tier, both over the observedSpeed window.
+    const cacheRows = this.ctx.storage.sql
+      .exec<{ upstream: string; speed_tier: string | null; requests: number; prompt_tokens: number; cached_tokens: number }>(
+        `SELECT upstream, speed_tier, COUNT(*) AS requests, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(cached_tokens), 0) AS cached_tokens
+         FROM requests WHERE model = ? AND at >= ? AND at <= ? AND speed_tier IS NOT NULL
+         GROUP BY upstream, speed_tier`,
+        DEEPSEEK_MODEL,
+        sinceMs,
+        now,
+      )
+      .toArray();
+    const cacheHitRate: TieredSpeedRoutingAdmin["cacheHitRate"] = {
+      model: DEEPSEEK_MODEL,
+      days: usageDays,
+      since: new Date(sinceMs).toISOString(),
+      until: new Date(now).toISOString(),
+      tiers: SPEED_TIERS.map((tier) => ({
+        tier,
+        providers: cacheRows
+          .filter((row) => row.speed_tier === tier)
+          .map((row) => {
+            const promptTokens = Number(row.prompt_tokens);
+            const cachedTokens = Number(row.cached_tokens);
+            return {
+              provider: row.upstream,
+              requests: Number(row.requests),
+              promptTokens,
+              cachedTokens,
+              cacheHitRate: promptTokens > 0 ? Math.round((cachedTokens / promptTokens) * 10_000) / 10_000 : null,
+            };
+          })
+          .sort((a, b) => a.provider.localeCompare(b.provider)),
+      })),
+    };
+    const switchRows = this.ctx.storage.sql
+      .exec<{ tier: string; reason: string; n: number }>("SELECT tier, reason, COUNT(*) AS n FROM conversation_switches WHERE at >= ? AND at <= ? GROUP BY tier, reason", sinceMs, now)
+      .toArray();
+    const zeroReasons = (): Record<"error" | "floor" | "rank", number> => ({ error: 0, floor: 0, rank: 0 });
+    const switchByReason = zeroReasons();
+    const switchByTier: Record<SpeedTier, Record<"error" | "floor" | "rank", number>> = { internal: zeroReasons(), paid: zeroReasons(), free: zeroReasons() };
+    let switchTotal = 0;
+    for (const row of switchRows) {
+      if (row.reason !== "error" && row.reason !== "floor" && row.reason !== "rank") continue;
+      const count = Number(row.n);
+      switchByReason[row.reason] += count;
+      if (row.tier === "internal" || row.tier === "paid" || row.tier === "free") switchByTier[row.tier][row.reason] += count;
+      switchTotal += count;
+    }
+    const conversationSwitches: TieredSpeedRoutingAdmin["conversationSwitches"] = {
+      days: usageDays,
+      since: new Date(sinceMs).toISOString(),
+      until: new Date(now).toISOString(),
+      total: switchTotal,
+      byReason: switchByReason,
+      byTier: switchByTier,
+    };
     return {
       enabled: policy.tieredSpeedRouting === true,
       rules: {
@@ -5340,12 +5493,15 @@ export class DirectoryObject extends DurableObject {
         excludeFromFirst: { internal: [], paid: [], free: rules.excludeFromFirstFree },
         evaluationIntervalMs: rules.evaluationIntervalMs,
         switchEvaluations: rules.switchEvaluations,
+        switchSpeedMarginPercent: rules.switchSpeedMarginPercent,
         measureWindowMs: rules.measureWindowMs,
         ultraTargetTps: rules.ultraTargetTps,
         ultraFloorTps: rules.ultraFloorTps,
       },
       models,
       observedSpeed: { model: DEEPSEEK_MODEL, days: usageDays, since: new Date(sinceMs).toISOString(), until: new Date(now).toISOString(), tiers: observedTiers },
+      cacheHitRate,
+      conversationSwitches,
       observedUltraFast: {
         model: ULTRAFAST_MODEL, days: usageDays, since: new Date(sinceMs).toISOString(), until: new Date(now).toISOString(),
         ...observedSpeedMedian(this.ctx.storage.sql, { since: sinceMs, until: now, modelId: ULTRAFAST_MODEL, audience: "non-internal" }),
@@ -6759,6 +6915,8 @@ export class DirectoryObject extends DurableObject {
         record.attemptEndMs ?? null,
         record.speedTier ?? null,
       ).one().id;
+      // ENG-815 cache-aware routing: keep the conversation on the provider that last served it.
+      if (record.conversation) this.#recordConversationServe(record.conversation, record.at);
       // ENG-902: content-free financial detail, kept beyond the raw log's pruning. INSERT OR IGNORE
       // on the request id makes a replayed insert safe (no double count).
       const financeProvider = record.upstream ?? "openrouter";

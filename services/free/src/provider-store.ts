@@ -153,6 +153,28 @@ export const PROVIDER_SCHEMA = [
      baseline_window_ms INTEGER NOT NULL
    )`,
   `CREATE INDEX IF NOT EXISTS selector_shadow_log_at ON selector_shadow_log (at)`,
+  // ENG-815 cache-aware routing: the provider a conversation (account + model + prompt-prefix
+  // hash) last succeeded on. Never stores prompt text: only the opaque hash key and provider.
+  `CREATE TABLE IF NOT EXISTS conversation_provider (
+     conversation_key TEXT NOT NULL PRIMARY KEY,
+     model            TEXT NOT NULL,
+     tier             TEXT NOT NULL,
+     provider         TEXT NOT NULL,
+     updated_at       INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  // ENG-815 cache-aware routing: one row each time a conversation moved provider, with the
+  // reason (error: home unavailable; floor: home below its tier floor; rank: rank/eligibility).
+  `CREATE TABLE IF NOT EXISTS conversation_switches (
+     id            INTEGER PRIMARY KEY AUTOINCREMENT,
+     at            INTEGER NOT NULL,
+     model         TEXT NOT NULL,
+     tier          TEXT NOT NULL,
+     from_provider TEXT NOT NULL,
+     to_provider   TEXT NOT NULL,
+     reason        TEXT NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS conversation_switches_at ON conversation_switches (at)`,
+  `CREATE INDEX IF NOT EXISTS conversation_provider_updated ON conversation_provider (updated_at)`,
   `CREATE TABLE IF NOT EXISTS burn_daily (
      day          INTEGER NOT NULL,
      github_id    INTEGER NOT NULL,
@@ -173,6 +195,9 @@ export const PROBES_KEEP_MS = 15 * DAY_MS;
 
 /** ENG-815: shadow selector log rows older than this are pruned. */
 export const SELECTOR_SHADOW_KEEP_MS = 2 * DAY_MS;
+
+/** ENG-815 cache-aware routing: conversation affinity rows and switches older than this are pruned. */
+export const CONVERSATION_KEEP_MS = 30 * DAY_MS;
 
 /** One spend on a registry provider's credit. */
 export interface ProviderCharge {
