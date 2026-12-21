@@ -133,6 +133,21 @@ export const PROVIDER_SCHEMA = [
      evaluated_at      INTEGER NOT NULL,
      PRIMARY KEY (model, tier, provider)
    ) WITHOUT ROWID`,
+  // ENG-815: dwell state and lifetime counters per model and tier: the current first choice, the
+  // challenger's consecutive-lead streak, how many first-choice switches and dwell holds happened.
+  `CREATE TABLE IF NOT EXISTS selector_shadow_choice (
+     model        TEXT NOT NULL,
+     tier         TEXT NOT NULL,
+     first_choice TEXT,
+     challenger   TEXT,
+     streak       INTEGER NOT NULL DEFAULT 0,
+     switches     INTEGER NOT NULL DEFAULT 0,
+     dwell_holds  INTEGER NOT NULL DEFAULT 0,
+     evaluations  INTEGER NOT NULL DEFAULT 0,
+     since        INTEGER NOT NULL,
+     updated_at   INTEGER NOT NULL,
+     PRIMARY KEY (model, tier)
+   ) WITHOUT ROWID`,
   // ENG-815: one row per shadow selector evaluation (model, tier): the selector's decision beside
   // the live tiered order, whether they differ, and the reasons. Write-only; never feeds routing.
   `CREATE TABLE IF NOT EXISTS selector_shadow_log (

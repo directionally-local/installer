@@ -265,6 +265,8 @@ export const RUNTIME_SETTINGS = {
   selectorMaxSampleAgeMs: { kind: "count", env: "SELECTOR_MAX_SAMPLE_AGE_MS" },
   /** ENG-815: how often (ms) the shadow selector evaluates and logs (default 60000). */
   selectorEvaluationIntervalMs: { kind: "count", env: "SELECTOR_EVALUATION_INTERVAL_MS" },
+  /** ENG-815 dwell: consecutive evaluations a challenger must lead before paid/internal first choice switches (default 5; 0/1 = no dwell; free unchanged). */
+  selectorDwellEvaluations: { kind: "count", env: "SELECTOR_DWELL_EVALUATIONS" },
   /** DeepInfra "on" or "paused" (the default: nobody is served by it until the owner turns it on). */
   "providerStatus.deepinfra": { kind: "providerStatus", env: "DEEPINFRA_STATUS" },
   /** Prepaid DeepInfra credit, USD ($1,000 of promo credit by default). At 80% one alert; at 100% the model's next upstream serves. */

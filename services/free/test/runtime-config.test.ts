@@ -135,6 +135,7 @@ describe("runtime settings (units)", () => {
       selectorMinReliabilityAttempts: 5,
       selectorMaxSampleAgeMs: 1_800_000,
       selectorEvaluationIntervalMs: 60_000,
+      selectorDwellEvaluations: 5,
       openaiCreditUsd: 5000,
       openaiWeeklyCreditUsd: 2000,
       openaiFirstByteTimeoutSeconds: 30,
