@@ -851,6 +851,22 @@ describe("Routing selector: Directory shadow integration", () => {
     }
   });
 
+  it("enabled reflects the runtime override, not only the env flag", async () => {
+    const service = await createService(PAID_ENV);
+    const admin = await adminCookie(service);
+    setProbes(service, probeSet({ inferact: 395, relace: 260, deepinfra: 140, openrelay: 75 }, service.clock.now));
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: admin }, body: { adaptiveSelectorShadow: true } });
+    assert.equal(set.status, 200, await set.clone().text());
+    const response = await chat(service, 101, "bob");
+    assert.equal(response.status, 200, await response.clone().text());
+    const view = (await (await service.request("GET", "/v1/admin/routing-shadow", { headers: { cookie: admin } })).json()) as {
+      enabled: boolean;
+      recent: unknown[];
+    };
+    assert.equal(view.enabled, true);
+    assert.equal(view.recent.length, 3);
+  });
+
   it("non-admin GET /admin/routing-shadow is rejected", async () => {
     const service = await createService(PAID_ENV);
     const response = await service.request("GET", "/v1/admin/routing-shadow");
