@@ -83,7 +83,7 @@ import {
   type SignInRefusal,
 } from "./messages.js";
 import { codeAge, confirmPage, consentPage, detailsPage, donePage, emailStopPage, enterCodePage, INVITE_ONLY_INTRO, invitePage, NO_GITHUB_ACTIVITY_INTRO, shell, signedInDonePage, tooNewIntro } from "./pages.js";
-import { chargedTokens, costAtPrices, costOf, DEEPSEEK_MAX_OUTPUT_TOKENS, estimateCostUsd, estimatePromptTokens, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, realisticPromptTokens, streamedOutputTokens, type Usage } from "./quota.js";
+import { chargedTokens, costAtPrices, costOf, DEEPSEEK_MAX_OUTPUT_TOKENS, estimateCostUsd, estimatePromptTokens, estimatedUsage, isAllowedModel, MIN_OUTPUT_TOKENS, parseUsage, realisticPromptTokens, streamedOutputTokens, type Usage } from "./quota.js";
 import { ALLOWED_MODELS, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, FREE_MODELS, POOLS, ULTRAFAST_MODEL, attemptListPrices, canonicalModelId, creditPrices, fallbackOf, familyOfPool, modelById, onUpstream, upstreamsOf, type Family, type FreeModel, type Pool } from "./models.js";
 import { emailBlocked, emailDomain, normalizeEmail, plausibleEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
 import { EMAIL_CODE_TTL_MS } from "./paid-auth.js";
@@ -7361,6 +7361,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // Without usage the person is charged an estimate (AccountObject.settle): nothing when no
     // output was streamed, else a realistic prompt plus the output streamed, at the model's prices.
     const noUsage = charged === undefined ? { outputTokens: options.outputTokens ?? 0, prices: model.prices, cachedTokenWeight: gate.config.cachedTokenWeight } : undefined;
+    // ENG-895: a chargeNothing settle still records the provider's side of the attempt in the
+    // provider_attempts ledger: the usage the provider reported, or (with no usage) the prompt
+    // estimate plus any output streamed. The person is charged 0 and the meters record 0 charged.
+    const providerUsage = chargeNothing
+      ? usage ?? (options.outputTokens ? estimatedUsage(promptEstimate, options.outputTokens, 0) : undefined)
+      : undefined;
     // A backup provider or a fallback model served (a plan's fallback, a provider's failover).
     const failover = model.id !== asked.id || provider !== serving!.provider;
     const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}) };
@@ -7417,6 +7423,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       costUsd: cost,
       ...(rawTokens !== undefined ? { rawTokens } : {}),
       ...(usage && !chargeNothing ? { usage } : {}),
+      ...(providerUsage ? { providerUsage, providerUsageEstimated: usage === undefined } : {}),
       ...(noUsage ? { noUsage } : {}),
       meter,
       // ENG-428: the budget draws at the rate of the model the person asked for, not the fallback's.
@@ -8819,7 +8826,11 @@ async function compatibleChat(
   const received = await response.text();
   if (input.attempt) input.attempt.endMs = c.now();
   const text = target.toolNames ? restoreToolNamesInCompletion(received, target.toolNames) : received;
-  const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
+  const parsed = parseJson(text) as { usage?: unknown; error?: unknown; choices?: unknown } | undefined;
+  // ENG-895: compute the provider's usage and reported cost before any failure path so a
+  // chargeNothing settle can still record the provider side of the attempt (see settle).
+  const usage = (target.usageParser ?? parseUsage)(parsed?.usage);
+  const charge = reportedCharge(parsed, response.headers.get("openrelay-cost-nano-usd"));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     // ENG-895: a 2xx we cannot read is a provider error, not a free request: retry the next
     // upstream when there is one, and charge nothing for the failed attempt.
@@ -8833,15 +8844,21 @@ async function compatibleChat(
       ttfbMs,
       upstreamId,
       upstreamStatus: httpStatus,
+      outputTokens: streamedOutputTokens(text.length, 0),
+      ...(charge !== undefined ? { creditUsd: charge } : {}),
     });
     if (input.retry) return input.retry(canRetry, retryElapsedMs);
     return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: target.upstream }, quotaHeaders(allowance));
   }
-  if ((parsed as { error?: unknown }).error) {
+  const choices = (parsed as { choices?: unknown }).choices;
+  const hasChoices = Array.isArray(choices) && choices.length > 0;
+  // ENG-895: a top-level error is an error only when there is no non-empty choices array; a
+  // valid answer with a stray error (or error: null) is still the answer.
+  if ((parsed as { error?: unknown }).error && !hasChoices) {
     // ENG-895: a 2xx carrying an error body is never a success; retry or fail as unavailable.
     const canRetry = retryAvailable(input.retry);
     const retryElapsedMs = c.now() - started;
-    const allowance = await settle(undefined, "upstream_error", {
+    const allowance = await settle(usage, "upstream_error", {
       chargeNothing: true,
       upstreamError: true,
       outcome: "error",
@@ -8849,6 +8866,7 @@ async function compatibleChat(
       ttfbMs,
       upstreamId,
       upstreamStatus: httpStatus,
+      ...(charge !== undefined ? { creditUsd: charge } : {}),
     });
     if (input.retry) return input.retry(canRetry, retryElapsedMs);
     return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
@@ -8857,30 +8875,42 @@ async function compatibleChat(
   if (junk) return degenerateHead({ reason: junk, outputChars: outputChars(parsed) }, "response");
   // ENG-385: a 200 chat completion that finished with no content, no tool calls and no reasoning
   // is an empty answer, not a success (Autoloops' finish_reason "length" case is one of these).
-  // ENG-895: a missing, non-array or empty `choices` array is empty too.
-  const choices = (parsed as { choices?: unknown }).choices;
-  const emptyChoices = !Array.isArray(choices) || choices.length === 0;
-  const emptyChoice = Array.isArray(choices) ? (choices[0] as { finish_reason?: unknown; message?: Record<string, unknown> } | undefined) : undefined;
+  // ENG-895: a missing, non-array or empty `choices` array is empty too, as is a non-object
+  // choices[0]; emptiness is judged on the choice object whether or not finish_reason is set.
+  const emptyChoices = !hasChoices;
+  const firstChoice = hasChoices ? choices[0] : undefined;
   let emptyAnswer = false;
-  if (emptyChoice && emptyChoice.finish_reason !== undefined && emptyChoice.finish_reason !== null) {
-    const message = emptyChoice.message ?? {};
-    const toolCalls = message.tool_calls;
-    const content = message.content;
-    const noToolCalls = toolCalls === undefined || (Array.isArray(toolCalls) && toolCalls.length === 0);
-    const noContent = content === undefined || content === null || (typeof content === "string" && content.trim() === "");
-    const reasoning = [message.reasoning, message.reasoning_content, message.reasoningContent].some((value) => value !== undefined && value !== null && (typeof value !== "string" || value.trim() !== ""));
-    emptyAnswer = noToolCalls && noContent && !reasoning;
+  if (hasChoices) {
+    if (!firstChoice || typeof firstChoice !== "object" || Array.isArray(firstChoice)) {
+      emptyAnswer = true;
+    } else {
+      const choice = firstChoice as { message?: unknown };
+      const message = choice.message && typeof choice.message === "object" && !Array.isArray(choice.message) ? (choice.message as Record<string, unknown>) : {};
+      const toolCalls = message.tool_calls;
+      const content = message.content;
+      const noToolCalls = toolCalls === undefined || (Array.isArray(toolCalls) && toolCalls.length === 0);
+      const noContent = content === undefined || content === null || (typeof content === "string" && content.trim() === "");
+      const reasoning = [message.reasoning, message.reasoning_content, message.reasoningContent].some((value) => value !== undefined && value !== null && (typeof value !== "string" || value.trim() !== ""));
+      emptyAnswer = noToolCalls && noContent && !reasoning;
+    }
   }
   if (emptyChoices || emptyAnswer) {
     const canRetry = retryAvailable(input.retry);
     const retryElapsedMs = c.now() - started;
-    const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !canRetry, ttfbMs, upstreamId, upstreamStatus: httpStatus });
+    const allowance = await settle(usage, "upstream_empty", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+      ...(charge !== undefined ? { creditUsd: charge } : {}),
+    });
     if (input.retry) return input.retry(canRetry, retryElapsedMs);
     return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
   }
-  const usage = (target.usageParser ?? parseUsage)(parsed.usage);
-  const charge = reportedCharge(parsed, response.headers.get("openrelay-cost-nano-usd"));
-  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}), ...(charge !== undefined ? { creditUsd: charge } : {}) });
+  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(charge !== undefined ? { creditUsd: charge } : {}) });
   return new Response(text, {
     status: 200,
     headers: { "content-type": contentType || "application/json", "cache-control": "no-store", ...quotaHeaders(allowance) },

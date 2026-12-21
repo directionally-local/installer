@@ -1543,6 +1543,14 @@ export class AccountObject extends DurableObject<AccountEnv> {
     rawTokens?: number;
     /** The usage the provider reported, when it did: kept for the person's cached share. */
     usage?: Usage;
+    /**
+     * ENG-895: provider-side usage for the attempt ledger when the person is charged nothing
+     * (a failed 2xx attempt). The person and meters still record 0 charged; the ledger keeps
+     * the provider's tokens and cost.
+     */
+    providerUsage?: Usage;
+    /** Whether `providerUsage` is an estimate (the provider reported no usage). */
+    providerUsageEstimated?: boolean;
     /** With `charged` undefined: what was streamed, the serving model's prices (undefined: none known) and the cached-token weight. */
     noUsage?: { outputTokens: number; prices: TokenPrices | undefined; cachedTokenWeight: number };
     /** For the per-model meters (plan-meter.ts): the client, whether a backup or fallback served, and whether the GPT-6 bonus paid. */
@@ -1605,7 +1613,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const planUsd = input.credit ? (usdPerMillionReal(input.credit.prices) * realTokens) / 1_000_000 : 0;
     // ENG-514: the actual provider cost of an experimental DeepSeek attempt, at the serving
     // upstream's credit prices, for the per-account weekly dollar guard.
-    const providerUsage = input.usage ?? estimate?.usage ?? estimate?.prompt ?? (reservation.prompt_estimate ? this.#estimate(row, reservation.prompt_estimate, 0).prompt : undefined);
+    const providerUsage = input.providerUsage ?? input.usage ?? estimate?.usage ?? estimate?.prompt ?? (reservation.prompt_estimate ? this.#estimate(row, reservation.prompt_estimate, 0).prompt : undefined);
     const providerPrices = input.credit?.prices ?? (reservation.model ? modelById(reservation.model)?.prices : undefined);
     const providerUsd = reservation.uncapped === 1 && reservation.model === DEEPSEEK_MODEL && providerUsage && providerPrices
       ? (input.credit?.reportedUsd ?? costAtPrices(providerUsage, providerPrices))
@@ -1678,7 +1686,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       const prices = input.credit.prices;
       // A failed attempt that charged nothing still read the prompt: cost that prompt-only
       // estimate, never assume the attempt was free.
-      const ledgerUsage = input.usage ?? estimate?.usage ?? estimate?.prompt ?? (reservation.prompt_estimate ? this.#estimate(row, reservation.prompt_estimate, 0).prompt : undefined);
+      const ledgerUsage = input.providerUsage ?? input.usage ?? estimate?.usage ?? estimate?.prompt ?? (reservation.prompt_estimate ? this.#estimate(row, reservation.prompt_estimate, 0).prompt : undefined);
       const actualUsd = input.credit.cash && input.credit.reportedUsd !== undefined
         ? input.credit.reportedUsd
         : ledgerUsage ? costAtPrices(ledgerUsage, prices) : 0;
@@ -1711,7 +1719,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         shadowUsd,
         incrementalUsd,
         status: record.status,
-        estimated: input.usage === undefined ? 1 : 0,
+        estimated: input.providerUsage !== undefined ? (input.providerUsageEstimated ? 1 : 0) : input.usage === undefined ? 1 : 0,
         uncapped: reservation.uncapped === 1 ? 1 : 0,
         internal: readMeta(this.ctx.storage.sql, INTERNAL_META) !== undefined ? 1 : 0,
         weekStart: weekStart(record.at),
