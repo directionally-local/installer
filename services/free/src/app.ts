@@ -9548,6 +9548,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         heardFrom: person.heard_from ?? null,
         heardFromText: person.heard_from_text ?? null,
         heardFromAt: person.heard_from_at === null ? null : new Date(person.heard_from_at).toISOString(),
+        // ENG-88: where the sign-up came from (utm_source, referring host or "direct") and the utm_campaign.
+        signupSource: person.signup_source ?? null,
+        signupCampaign: person.signup_campaign ?? null,
         networks: networks.get(person.github_id) ?? 0,
         allowance: allowanceView(allowance),
         // An admin's own weekly caps for this person (a grant, or POST /admin/people/:id/grant); null: the level's.

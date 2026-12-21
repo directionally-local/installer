@@ -417,7 +417,8 @@ unprofitable without turning away real developers.
   previous page's `nextCursor`); without `limit` it lists everyone, as before. The answer is
   `{people, nextCursor, total}`. Network counts come from one Directory query and each person
   costs one account call, at most 16 in flight at once. `POST /admin/people/:id/level {level}` sets it
-  (`full`, `basic` or `starter`).
+  (`full`, `basic` or `starter`). ENG-941: rows also carry `signupSource` and `signupCampaign`
+  (people.signup_source / signup_campaign, ENG-88), on the list and on /admin/people/:id.
 
 ## Admission
 
