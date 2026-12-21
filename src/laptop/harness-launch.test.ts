@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { launchHarness, type HarnessLaunch } from "./harness-launch.js";
 import type { DlKey } from "./dl-key.js";
 import { tryKeyLine } from "./try-key.js";
+import { FREE_SPEED_LINE, freeSpeedLine } from "./free-speed.js";
+import { readAgentHistory } from "./router.js";
 
 /** A fake agent process: records nothing, exits with `code` on the next tick. */
 function fakeChild(code = 0): ChildProcess {
@@ -310,5 +312,74 @@ describe("launchHarness on win32", () => {
     assert.match(call!.args[3]!, /a b/);
     assert.equal(call!.options.windowsVerbatimArguments, true);
     assert.deepEqual(signals, ["SIGINT"]);
+  });
+});
+
+describe("launchHarness: the Free speed line (ENG-940)", () => {
+  const planFetch = (plan: string) => async (url: string) => {
+    if (url.endsWith("/v1/me")) return new Response(JSON.stringify({ plan }), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response(null, { status: 200 });
+  };
+
+  async function launchWith(freeSpeed: (key: typeof DL_KEY) => Promise<string | undefined>, historyPath: string) {
+    let out = "";
+    let err = "";
+    const code = await launchHarness(SPEC, [], { out: (text) => { out += text; }, err: (text) => { err += text; } }, {
+      env: { PATH: "/x" },
+      platform: "linux",
+      find: async () => "/bin/stub",
+      dlKey: async () => DL_KEY,
+      fetch: async () => new Response(null, { status: 200 }),
+      spawn: () => fakeChild(0),
+      onSignal: () => () => {},
+      setInterval: () => ({ unref: () => {} }),
+      clearInterval: () => {},
+      terminal: false,
+      stdoutIsTerminal: false,
+      historyPath,
+      freeSpeed,
+    });
+    return { code, out, err };
+  }
+
+  it("prints the line to stderr, never stdout, and marks agents.json", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-harness-speed-"));
+    const path = join(dir, "agents.json");
+    const { code, out, err } = await launchWith((key) => freeSpeedLine(key, { fetch: planFetch("free"), historyPath: path }), path);
+    assert.equal(code, 0);
+    assert.ok(err.includes(FREE_SPEED_LINE), err);
+    assert.ok(!out.includes(FREE_SPEED_LINE), "stdout stays clean");
+    assert.ok((await readAgentHistory(path)).freeSpeedShown, "marked as shown");
+  });
+
+  it("prints nothing on a second launch the same day", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-harness-speed-"));
+    const path = join(dir, "agents.json");
+    const hook = (key: typeof DL_KEY) => freeSpeedLine(key, { fetch: planFetch("free"), historyPath: path });
+    const first = await launchWith(hook, path);
+    assert.ok(first.err.includes(FREE_SPEED_LINE), first.err);
+    const second = await launchWith(hook, path);
+    assert.equal(second.code, 0);
+    assert.ok(!second.err.includes(FREE_SPEED_LINE), second.err);
+    assert.ok(!second.out.includes(FREE_SPEED_LINE), second.out);
+  });
+
+  it("prints nothing for a paid plan", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-harness-speed-"));
+    const path = join(dir, "agents.json");
+    const { code, out, err } = await launchWith((key) => freeSpeedLine(key, { fetch: planFetch("plus"), historyPath: path }), path);
+    assert.equal(code, 0);
+    assert.ok(!err.includes(FREE_SPEED_LINE), err);
+    assert.ok(!out.includes(FREE_SPEED_LINE), out);
+    assert.equal((await readAgentHistory(path)).freeSpeedShown, undefined);
+  });
+
+  it("a freeSpeed hook that throws still launches the agent and keeps the exit code", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-harness-speed-"));
+    const path = join(dir, "agents.json");
+    const { code, out, err } = await launchWith(async () => { throw new Error("boom"); }, path);
+    assert.equal(code, 0);
+    assert.ok(!err.includes(FREE_SPEED_LINE), err);
+    assert.ok(!out.includes(FREE_SPEED_LINE), out);
   });
 });

@@ -46,6 +46,8 @@ export interface AgentHistory {
   firstTokensShown?: string;
   /** When the first run's setup check passed here (ISO time); the check never runs again. */
   selfTestDone?: string;
+  /** When the Free speed line was last shown (ISO time); at most once a UTC day. */
+  freeSpeedShown?: string;
 }
 
 export function agentHistoryPath(env: Env = process.env): string {
@@ -55,10 +57,10 @@ export function agentHistoryPath(env: Env = process.env): string {
 
 export async function readAgentHistory(path: string = agentHistoryPath()): Promise<AgentHistory> {
   try {
-    const value = JSON.parse(await readFile(path, "utf8")) as { version?: unknown; lastUsed?: unknown; used?: unknown; firstTokensShown?: unknown; selfTestDone?: unknown };
+    const value = JSON.parse(await readFile(path, "utf8")) as { version?: unknown; lastUsed?: unknown; used?: unknown; firstTokensShown?: unknown; selfTestDone?: unknown; freeSpeedShown?: unknown };
     if (value.version !== 1) return { used: {} };
     const used = Object.fromEntries(Object.entries(value.used && typeof value.used === "object" ? value.used as Record<string, unknown> : {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
-    return { ...(typeof value.lastUsed === "string" ? { lastUsed: value.lastUsed } : {}), used, ...(typeof value.firstTokensShown === "string" ? { firstTokensShown: value.firstTokensShown } : {}), ...(typeof value.selfTestDone === "string" ? { selfTestDone: value.selfTestDone } : {}) };
+    return { ...(typeof value.lastUsed === "string" ? { lastUsed: value.lastUsed } : {}), used, ...(typeof value.firstTokensShown === "string" ? { firstTokensShown: value.firstTokensShown } : {}), ...(typeof value.selfTestDone === "string" ? { selfTestDone: value.selfTestDone } : {}), ...(typeof value.freeSpeedShown === "string" ? { freeSpeedShown: value.freeSpeedShown } : {}) };
   } catch {
     return { used: {} };
   }
@@ -76,6 +78,12 @@ export async function markFirstTokensShown(path: string = agentHistoryPath(), no
   await writeAgentHistory(path, { ...history, firstTokensShown: now().toISOString() });
 }
 
+/** Marks the Free speed line as shown (at most once a UTC day). */
+export async function markFreeSpeedShown(path: string = agentHistoryPath(), at: Date = new Date()): Promise<void> {
+  const history = await readAgentHistory(path);
+  await writeAgentHistory(path, { ...history, freeSpeedShown: at.toISOString() });
+}
+
 /** Marks the first run's setup check as passed on this computer (it never runs again). */
 export async function markSelfTestDone(path: string = agentHistoryPath(), now: () => Date = () => new Date()): Promise<void> {
   const history = await readAgentHistory(path);
@@ -83,7 +91,7 @@ export async function markSelfTestDone(path: string = agentHistoryPath(), now: (
 }
 
 async function writeAgentHistory(path: string, history: AgentHistory): Promise<void> {
-  const next = { version: 1, ...(history.lastUsed ? { lastUsed: history.lastUsed } : {}), used: history.used, ...(history.firstTokensShown ? { firstTokensShown: history.firstTokensShown } : {}), ...(history.selfTestDone ? { selfTestDone: history.selfTestDone } : {}) };
+  const next = { version: 1, ...(history.lastUsed ? { lastUsed: history.lastUsed } : {}), used: history.used, ...(history.firstTokensShown ? { firstTokensShown: history.firstTokensShown } : {}), ...(history.selfTestDone ? { selfTestDone: history.selfTestDone } : {}), ...(history.freeSpeedShown ? { freeSpeedShown: history.freeSpeedShown } : {}) };
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${process.pid}.tmp`;
   await writeFile(temp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
@@ -195,6 +203,8 @@ export interface RouterDeps {
    * prints nothing and never blocks the launch.
    */
   weekStatus?: (key: DlKey) => Promise<string | undefined>;
+  /** The Free speed line (free-speed.ts), at most once a UTC day for Free keys. Never throws. */
+  freeSpeed?: (key: DlKey) => Promise<string | undefined>;
   /**
    * The first run's setup check (selftest.ts), after the sign-in and before anything else: the key,
    * a model, one token and a temp file, one line each. It prints its own lines; `ok: false` stops
@@ -231,6 +241,13 @@ export async function routerHome(deps: RouterDeps, options: { continue?: boolean
   if (deps.weekStatus && !isTryKey) {
     const line = await deps.weekStatus(key).catch(() => undefined);
     if (line) io.out(`  ${c.dim(line)}\n`);
+  }
+  if (deps.freeSpeed && !isTryKey) {
+    const line = await deps.freeSpeed(key).catch(() => undefined);
+    if (line) {
+      io.out(`  ${c.dim(line)}\n`);
+      await markFreeSpeedShown(deps.historyPath, deps.now?.() ?? new Date()).catch(() => undefined);
+    }
   }
   // The first run here proves the setup before any agent opens (ENG-166): the key, a model, one
   // token and a temp file. A failure names the step and its fix and stops dl; a pass is marked, so

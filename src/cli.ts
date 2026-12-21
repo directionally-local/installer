@@ -52,10 +52,11 @@ import { logoutCommand } from "./laptop/logout.js";
 import { tryKeyOver } from "./laptop/try-key.js";
 import { firstTokens } from "./laptop/onboarding.js";
 import { weekStatus } from "./laptop/week-status.js";
+import { freeSpeedLine } from "./laptop/free-speed.js";
 import { runSelfTest } from "./laptop/selftest.js";
 import { plainStartLines, startLines, startLinesText } from "./laptop/start-lines.js";
 import { notePick, sendAgentPick, type AgentPickReport } from "./laptop/agent-pick.js";
-import { autopilotKeyEnv, autopilotProvider, orderAgents, readAgentHistory, recordAgentUse, routerHome, type RouterDeps } from "./laptop/router.js";
+import { autopilotKeyEnv, autopilotProvider, markFreeSpeedShown, orderAgents, readAgentHistory, recordAgentUse, routerHome, type RouterDeps } from "./laptop/router.js";
 import { autopilotConfigFile } from "./laptop/free-tier.js";
 import { readAgentChoice } from "./laptop/agent-choice.js";
 import { detectGitHubRepository } from "./laptop/git.js";
@@ -82,7 +83,7 @@ const execFileAsync = promisify(execFile);
  * printed to stderr before the agent starts. The router prints its own, so its launches don't
  * get this (no double line).
  */
-const launchDeps = { weekStatus: (key: DlKey) => weekStatus(key) };
+const launchDeps = { weekStatus: (key: DlKey) => weekStatus(key), freeSpeed: (key: DlKey) => freeSpeedLine(key) };
 
 const HELP = () => `Directionally Local: dl gives your coding agent open models (DeepSeek, Kimi) on one
 flat plan. It finds the coding agents on this computer and opens the one you pick on your plan.
@@ -507,6 +508,7 @@ export async function main(
     readKey: options.dlKey, fetch: options.keyFetch, terminal: options.terminal,
     ...(options.signIn ? { signIn: () => options.signIn!(io) } : {}),
     weekStatus,
+    freeSpeed: (key) => freeSpeedLine(key),
   };
   // `dl claude ARGS`: every argument after `claude` is Claude Code's, flags included. Each of these
   // becomes the agent bare dl offers first ("last used").
@@ -1373,6 +1375,7 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
     ...(io.color === true ? { sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) } : {}),
     firstTokens: options.firstTokens ?? ((key) => firstTokens(key)),
     weekStatus: (key) => weekStatus(key),
+    freeSpeed: (key) => freeSpeedLine(key),
     // The first run's setup check: with the agents found replaced (tests), nothing goes out.
     selfTest: options.selfTest ?? (options.detectAgents ? () => Promise.resolve({ ok: true }) : (key) => runSelfTest(key, { color: io.color === true })),
     models: options.agentModels ?? (async (key) => (await freeTierModels((url, init) => fetch(url, init), key.baseUrl, key.key)).map((model) => model.id)),
@@ -1411,6 +1414,10 @@ export interface AutopilotOnKeyDeps extends LaunchAuthDeps {
   withKey?: typeof withAutopilotKey;
   /** Experiment R1's one line (week-status.ts), printed to stderr before the agent starts. */
   weekStatus?: (key: DlKey) => Promise<string | undefined>;
+  /** The Free speed line (free-speed.ts), at most once a UTC day for Free keys. Never throws. */
+  freeSpeed?: (key: DlKey) => Promise<string | undefined>;
+  /** Where agents.json lives (tests); agentHistoryPath unless replaced. */
+  historyPath?: string;
 }
 
 /**
@@ -1451,6 +1458,13 @@ export async function autopilotOnKey(
   if (key && deps.weekStatus) {
     const line = await deps.weekStatus(key).catch(() => undefined);
     if (line) io.err(`  ${line}\n`);
+  }
+  if (key && deps.freeSpeed) {
+    const line = await deps.freeSpeed(key).catch(() => undefined);
+    if (line) {
+      io.err(`  ${line}\n`);
+      await markFreeSpeedShown(deps.historyPath, new Date()).catch(() => undefined);
+    }
   }
   const start = () => (deps.start ?? startHere)({ ...(input.autopilot ? {} : { autopilot: () => ensureAutopilot(io) }), ...(key ? { invite: { origin: key.baseUrl, key: key.key } } : {}), ...input }, io);
   Object.assign(process.env, autopilotKeyEnv(key, own));

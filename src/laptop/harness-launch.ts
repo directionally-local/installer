@@ -13,6 +13,7 @@ import { dlVersion } from "../versions.js";
 import { oneLine } from "./printable.js";
 import { telemetryOff } from "./telemetry.js";
 import { offerInvite } from "./invite.js";
+import { markFreeSpeedShown } from "./router.js";
 
 /**
  * Another coding agent on the free tier, launched by dl (`dl claude`, `dl opencode`, `dl pi`, `dl codex`, `dl t3`). The flow is
@@ -130,6 +131,10 @@ export interface LaunchDeps {
    * prints nothing and never blocks the launch.
    */
   weekStatus?: (key: DlKey) => Promise<string | undefined>;
+  /** The Free speed line (free-speed.ts), at most once a UTC day for Free keys. Never throws. */
+  freeSpeed?: (key: DlKey) => Promise<string | undefined>;
+  /** Where agents.json lives (tests); agentHistoryPath unless replaced. */
+  historyPath?: string;
   /** Asks the service for an unclaimed try key on a first run; try-key.ts requestTryKey unless replaced. */
   requestTryKey?: () => Promise<DlKey | undefined>;
   /** Whether an unclaimed try key is over (expired or spent); try-key.ts tryKeyOver unless replaced. Never throws. */
@@ -326,6 +331,8 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   // launch nothing; printed below once prepare has succeeded, before the agent starts. Silent on
   // failure, and never waited on past its own timeout.
   const weekLine = deps.weekStatus && dlKey && !dlKey.unclaimed ? deps.weekStatus(dlKey).catch(() => undefined) : undefined;
+  // The Free speed line (ENG-940): read alongside prepare, printed below once prepare succeeds.
+  const speedLine = deps.freeSpeed && dlKey && !dlKey.unclaimed ? deps.freeSpeed(dlKey).catch(() => undefined) : undefined;
 
   // dl's own key names its plan in every picker, read fresh from /v1/me so an upgrade is followed;
   // the saved plan is the fallback, and an older Autopilot free tier sign-in is Free. Asked for only
@@ -370,6 +377,13 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   if (weekLine) {
     const line = await weekLine;
     if (line) io.err(`  ${palette(!env.NO_COLOR && env.TERM !== "dumb").dim(line)}\n`);
+  }
+  if (speedLine) {
+    const line = await speedLine;
+    if (line) {
+      io.err(`  ${palette(!env.NO_COLOR && env.TERM !== "dumb").dim(line)}\n`);
+      await markFreeSpeedShown(deps.historyPath, new Date(now())).catch(() => undefined);
+    }
   }
 
   const started = now();

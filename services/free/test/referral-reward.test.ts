@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, allowServerKeys, authorize, completion, createService, errorCode, finishGitHub, luminalUsage, MODEL, usage, submitDetails, type Service, type Tokens } from "./harness.js";
 import { countedLimit } from "../src/plans.js";
 import { parseAccountId } from "../src/accounts.js";
-import { FREE_PLAN_DEFAULTS, freePlanLimitMessage, referralInviteLine, referralRewardCounted, referralRewardOn } from "../src/free-plan.js";
+import { FREE_PLAN_DEFAULTS, FREE_SPEED_LINE, freePlanLimitMessage, referralInviteLine, referralRewardCounted, referralRewardOn } from "../src/free-plan.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
@@ -95,7 +95,7 @@ describe("the referral reward: settings and copy", () => {
     const line = referralInviteLine("https://dl.new/r/ref", REWARD);
     // No meter row: the plain line, no plan figure and no guide (there is no share to explain).
     const message = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realLimit: 10_000_000, config });
-    assert.equal(message, "Your Free week is used up. Your week resets Mon 00:00 UTC.");
+    assert.equal(message, `Your Free week is used up. Your week resets Mon 00:00 UTC. ${FREE_SPEED_LINE}`);
     assert.ok(!message.includes("invite a friend"));
     const withInvite = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realLimit: 10_000_000, config, referralLine: line });
     assert.ok(withInvite.endsWith(` ${line}`), withInvite);
