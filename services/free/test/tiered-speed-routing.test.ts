@@ -457,6 +457,55 @@ describe("Tiered speed routing: recent measures", () => {
     insertProbe.run(now - 60_000, "relace", MODEL, 0, null, null, null);
     assert.equal(recentMeasures(sqlOf(db), now, 45 * 60_000).has(measureKey(MODEL, "relace", "luminal")), false);
   });
+
+  it("ENG-939: no 24h probe fallback when the recent window has failed attempts", async () => {
+    const service = await createService(BASE_ENV);
+    const db = dbOf(service);
+    db.prepare("DELETE FROM requests").run();
+    db.prepare("DELETE FROM provider_probes").run();
+    const now = service.clock.now;
+    insertRequest(db, Array.from({ length: 12 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "inferact", error: 1, status: "upstream_error", completion: 0 })));
+    const insertProbe = db.prepare("INSERT INTO provider_probes (at, provider, model, ok, ttft_ms, tokens_per_second, completion_tokens, cost_usd, error) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)");
+    for (const tps of [380, 395, 410]) insertProbe.run(now - 3 * 60 * 60_000, "inferact", MODEL, 1, 200, tps, 50);
+    for (const tps of [70, 75, 80]) insertProbe.run(now - 3 * 60 * 60_000, "openrelay", MODEL, 1, 300, tps, 50);
+    const measures = recentMeasures(sqlOf(db), now, 45 * 60_000);
+    assert.equal(measures.has(measureKey(MODEL, "inferact", "luminal")), false);
+    assert.equal(measures.has(measureKey(MODEL, "openrelay", "luminal")), true);
+  });
+
+  it("ENG-939: failing flag on failures/successes and on a failure rate over 20% with 10+ attempts", async () => {
+    const service = await createService(BASE_ENV);
+    const db = dbOf(service);
+    db.prepare("DELETE FROM requests").run();
+    db.prepare("DELETE FROM provider_probes").run();
+    const now = service.clock.now;
+    const insertProbe = db.prepare("INSERT INTO provider_probes (at, provider, model, ok, ttft_ms, tokens_per_second, completion_tokens, cost_usd, error) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)");
+    // relace: 10 failed requests + 3 good probes in the window -> 10/13 = 77% > 20% with 13 >= 10 attempts.
+    insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "relace", error: 1, status: "upstream_error", completion: 0 })));
+    for (const tps of [250, 260, 270]) insertProbe.run(now - 5 * 60_000, "relace", MODEL, 1, 200, tps, 50);
+    // deepinfra: 10 completed good requests + 3 failed probes -> 3/13 = 23% > 20%.
+    insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "deepinfra", completion: 30, ttft: 200, latency: 1000 })));
+    for (let i = 0; i < 3; i++) insertProbe.run(now - 5 * 60_000, "deepinfra", MODEL, 0, null, null, null);
+    // openrelay: 10 completed good requests + 1 failed probe -> 1/11 = 9%.
+    insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "openrelay", completion: 30, ttft: 200, latency: 1000 })));
+    insertProbe.run(now - 5 * 60_000, "openrelay", MODEL, 0, null, null, null);
+    const measures = recentMeasures(sqlOf(db), now, 45 * 60_000);
+    const relace = measures.get(measureKey(MODEL, "relace", "luminal"))!;
+    assert.equal(relace.source, "probes");
+    assert.equal(relace.failing, true);
+    assert.equal(relace.recentAttempts, 13);
+    assert.equal(relace.recentFailures, 10);
+    const deepinfra = measures.get(measureKey(MODEL, "deepinfra", "luminal"))!;
+    assert.equal(deepinfra.source, "traffic");
+    assert.equal(deepinfra.failing, true);
+    assert.equal(deepinfra.recentAttempts, 13);
+    assert.equal(deepinfra.recentFailures, 3);
+    const openrelay = measures.get(measureKey(MODEL, "openrelay", "luminal"))!;
+    assert.equal(openrelay.source, "traffic");
+    assert.equal(openrelay.failing, false);
+    assert.equal(openrelay.recentAttempts, 11);
+    assert.equal(openrelay.recentFailures, 1);
+  });
 });
 
 // ─── End to end through the Directory object and the service ─────────────────
@@ -641,6 +690,72 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
     assert.equal(row.source, "traffic");
     assert.equal(row.samples, 10);
     assert.equal(row.tokens_per_second, 320);
+  });
+
+  it("ENG-939: all failing in the window plus good 24h probes = demoted after 2 evaluations", async () => {
+    const { service } = await tieredWorld();
+    await subscribe(service, "plus", 100);
+    setProbes(service, probeSet({ inferact: 395, relace: 260 }, service.clock.now));
+    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal(lastUpstream(service), "inferact");
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 0 });
+
+    // Inferact's good probes are 2h old (outside 45 min, inside 24h); 12 failed requests in the window.
+    setProbes(service, [
+      ...probeSet({ inferact: 395 }, service.clock.now - 2 * 3_600_000),
+      ...probeSet({ relace: 260 }, service.clock.now),
+    ]);
+    const db = dbOf(service);
+    const now = service.clock.now;
+    insertRequest(db, Array.from({ length: 12 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "inferact", error: 1, status: "upstream_error", completion: 0 })));
+
+    advance(service);
+    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 1 });
+    assert.equal(lastUpstream(service), "relace");
+
+    advance(service);
+    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 0 });
+    assert.equal(lastUpstream(service), "relace");
+    assert.equal(orderRow(service, "paid").first_choice, "relace");
+  });
+
+  it("ENG-939: a failing provider with plenty of completed traffic is demoted after 2 evaluations and recovers after 2 good checks", async () => {
+    const { service } = await tieredWorld();
+    await subscribe(service, "plus", 100);
+    setProbes(service, probeSet({ inferact: 395, relace: 260 }, service.clock.now));
+    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal(lastUpstream(service), "inferact");
+
+    const db = dbOf(service);
+    const now = service.clock.now;
+    insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "inferact", completion: 320, ttft: 200, latency: 1200 })));
+    insertRequest(db, Array.from({ length: 5 }, (_, i) => ({ at: now - 50_000 + i * 1000, provider: "inferact", error: 1, status: "upstream_error", completion: 0 })));
+
+    advance(service);
+    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 1 });
+    assert.equal(lastUpstream(service), "inferact");
+
+    advance(service);
+    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 0 });
+    assert.equal(lastUpstream(service), "relace");
+    assert.equal(orderRow(service, "paid").first_choice, "relace");
+
+    // Recovery: clear the failed traffic and add 10 fresh good requests at 350 tok/s.
+    db.prepare("DELETE FROM requests WHERE upstream = 'inferact'").run();
+    const recoveryNow = service.clock.now;
+    insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: recoveryNow - 60_000 + i * 1000, provider: "inferact", completion: 350, ttft: 200, latency: 1200 })));
+    advance(service);
+    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 1 });
+    assert.equal(lastUpstream(service), "relace");
+    advance(service);
+    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 0 });
+    assert.equal(lastUpstream(service), "inferact");
   });
 
   it("Ultra Fast monitoring: rolling median against the 800 floor with 2-evaluation hysteresis, so one slow evaluation does not flag it", async () => {

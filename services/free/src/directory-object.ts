@@ -4932,7 +4932,7 @@ export class DirectoryObject extends DurableObject {
             const previous = previousRow ? { below: previousRow.below === 1, streak: previousRow.streak } : undefined;
             const measure = measures.get(measureKey(model.id, provider, model.provider));
             const tps = measure ? measure.tokensPerSecond : null;
-            const above = tps !== null && tps >= rules.minTokensPerSecond[tier];
+            const above = measure?.failing !== true && tps !== null && tps >= rules.minTokensPerSecond[tier];
             const next = nextTierProviderState(previous, above, rules.switchEvaluations);
             this.ctx.storage.sql.exec(
               `INSERT INTO tier_speed_routing (model, tier, provider, below, streak, tokens_per_second, source, samples, measured_at, evaluated_at)
@@ -4992,7 +4992,8 @@ export class DirectoryObject extends DurableObject {
         const measure = measures.get(measureKeyUltra) ?? this.#performanceMeasures(now).get(measureKeyUltra);
         const tps = measure ? measure.tokensPerSecond : null;
         // No measure at all does not flag; recurring probes cover this route even without traffic.
-        const above = tps === null ? true : tps >= rules.ultraFloorTps;
+        const failing = measure !== undefined && "failing" in measure && measure.failing === true;
+        const above = failing ? false : tps === null ? true : tps >= rules.ultraFloorTps;
         const next = nextTierProviderState(previous, above, rules.switchEvaluations);
         this.ctx.storage.sql.exec(
           `INSERT INTO tier_speed_routing (model, tier, provider, below, streak, tokens_per_second, source, samples, measured_at, evaluated_at)

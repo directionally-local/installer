@@ -527,12 +527,21 @@ export interface SpeedMeasure {
   measuredAt: number;
   /** The window the measure looked at (ms). */
   windowMs: number;
+  /** ENG-939: recent-window attempts and failures (non-abandoned traffic plus probes in the window). */
+  recentAttempts?: number;
+  recentFailures?: number;
+  /** ENG-939: the recent window shows the provider failing (failures with no successes, or a failure rate over RECENT_FAILURE_RATE with at least RECENT_FAILURE_MIN_ATTEMPTS attempts). */
+  failing?: boolean;
 }
 
 /** ENG-904: completed real-traffic requests (completion ≥ 20 tokens) needed in the recent window before traffic measures speed. */
 export const RECENT_TRAFFIC_MIN_REQUESTS = 10;
 /** ENG-904: ok probes needed in the window before probes measure speed. */
 export const RECENT_MIN_PROBES = 3;
+/** ENG-939: attempts needed in the recent window before a failure rate flags the provider as failing. */
+export const RECENT_FAILURE_MIN_ATTEMPTS = 10;
+/** ENG-939: failure rate over this share of recent attempts flags the provider as failing. */
+export const RECENT_FAILURE_RATE = 0.2;
 
 /** Recent measures of every model upstream (ENG-904): see recentUpstreamMeasure. */
 export function recentMeasures(sql: Sql, now: number, windowMs: number): Map<string, SpeedMeasure> {
@@ -548,11 +557,14 @@ export function recentMeasures(sql: Sql, now: number, windowMs: number): Map<str
 }
 
 /**
- * ENG-904: one upstream's recent speed over the last `windowMs`. Real traffic when at least
- * RECENT_TRAFFIC_MIN_REQUESTS completed requests (upstream ok, ttft and latency known, completion
- * ≥ SPEED_MIN_TOKENS) fall in the window; else its probes when at least RECENT_MIN_PROBES ok
- * probes fall in the window, or in the last 24 hours when the window has fewer (thin traffic).
- * Undefined with neither: never first choice.
+ * ENG-904 / ENG-939: one upstream's recent speed over the last `windowMs`. Real traffic when at
+ * least RECENT_TRAFFIC_MIN_REQUESTS completed requests (upstream ok, ttft and latency known,
+ * completion ≥ SPEED_MIN_TOKENS) fall in the window; else its probes when at least
+ * RECENT_MIN_PROBES ok probes fall in the window. ENG-939: a window with any attempts (traffic
+ * or probes) but no qualifying measure returns undefined instead of falling back to stale 24h
+ * probes, and the measure carries the window's recent attempts, failures and `failing` flag.
+ * Only a window with no attempts at all (thin traffic) falls back to good probes in the last 24
+ * hours. Undefined with neither: never first choice.
  */
 function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now: number, windowMs: number): SpeedMeasure | undefined {
   const since = now - windowMs;
@@ -565,6 +577,22 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
       provider,
     )
     .toArray();
+  const probeRows = sql
+    .exec<{ at: number; ok: number; ttft_ms: number | null; tokens_per_second: number | null }>(
+      "SELECT at, ok, ttft_ms, tokens_per_second FROM provider_probes WHERE model = ? AND provider = ? AND at >= ? ORDER BY at DESC",
+      modelId,
+      provider,
+      since,
+    )
+    .toArray();
+  const goodProbes = probeRows.filter((row) => row.ok === 1 && row.tokens_per_second !== null && Number.isFinite(row.tokens_per_second) && row.tokens_per_second > 0);
+  const trafficFailures = traffic.filter((row) => row.upstream_error !== 0).length;
+  const probeFailures = probeRows.filter((row) => row.ok !== 1).length;
+  const attempts = traffic.length + probeRows.length;
+  const failures = trafficFailures + probeFailures;
+  const successes = attempts - failures;
+  const failing = attempts > 0 && ((failures > 0 && successes === 0) || (attempts >= RECENT_FAILURE_MIN_ATTEMPTS && failures / attempts > RECENT_FAILURE_RATE));
+  const health = { recentAttempts: attempts, recentFailures: failures, failing };
   const completed = traffic.filter((row) => row.upstream_error === 0 && row.ttft_ms !== null && row.latency_ms !== null && row.latency_ms > row.ttft_ms && row.completion_tokens >= SPEED_MIN_TOKENS);
   if (completed.length >= RECENT_TRAFFIC_MIN_REQUESTS) {
     const speeds = completed.map((row) => (row.completion_tokens * 1000) / (row.latency_ms! - row.ttft_ms!));
@@ -576,31 +604,46 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
       source: "traffic",
       measuredAt: completed[0]!.at,
       windowMs,
+      ...health,
     };
   }
-  const probesFor = (sinceAt: number): SpeedMeasure | undefined => {
-    const probes = sql
-      .exec<{ at: number; ok: number; ttft_ms: number | null; tokens_per_second: number | null }>(
-        "SELECT at, ok, ttft_ms, tokens_per_second FROM provider_probes WHERE model = ? AND provider = ? AND at >= ? ORDER BY at DESC",
-        modelId,
-        provider,
-        sinceAt,
-      )
-      .toArray();
-    const good = probes.filter((row) => row.ok === 1 && row.tokens_per_second !== null && Number.isFinite(row.tokens_per_second) && row.tokens_per_second > 0);
-    if (good.length < RECENT_MIN_PROBES) return undefined;
-    const speeds = good.map((row) => row.tokens_per_second!);
-    const ttfts = good.map((row) => row.ttft_ms).filter((value): value is number => value !== null);
+  if (goodProbes.length >= RECENT_MIN_PROBES) {
+    const speeds = goodProbes.map((row) => row.tokens_per_second!);
+    const ttfts = goodProbes.map((row) => row.ttft_ms).filter((value): value is number => value !== null);
     return {
       tokensPerSecond: roundTo(median(speeds), 1) ?? 0,
       ttftMs: roundTo(median(ttfts), 0),
-      sampleCount: good.length,
+      sampleCount: goodProbes.length,
       source: "probes",
-      measuredAt: good[0]!.at,
-      windowMs: now - sinceAt,
+      measuredAt: goodProbes[0]!.at,
+      windowMs,
+      ...health,
     };
+  }
+  if (attempts > 0) return undefined;
+  const staleProbes = sql
+    .exec<{ at: number; ok: number; ttft_ms: number | null; tokens_per_second: number | null }>(
+      "SELECT at, ok, ttft_ms, tokens_per_second FROM provider_probes WHERE model = ? AND provider = ? AND at >= ? ORDER BY at DESC",
+      modelId,
+      provider,
+      now - DAY_MS,
+    )
+    .toArray();
+  const goodStale = staleProbes.filter((row) => row.ok === 1 && row.tokens_per_second !== null && Number.isFinite(row.tokens_per_second) && row.tokens_per_second > 0);
+  if (goodStale.length < RECENT_MIN_PROBES) return undefined;
+  const staleSpeeds = goodStale.map((row) => row.tokens_per_second!);
+  const staleTtfts = goodStale.map((row) => row.ttft_ms).filter((value): value is number => value !== null);
+  return {
+    tokensPerSecond: roundTo(median(staleSpeeds), 1) ?? 0,
+    ttftMs: roundTo(median(staleTtfts), 0),
+    sampleCount: goodStale.length,
+    source: "probes",
+    measuredAt: goodStale[0]!.at,
+    windowMs: DAY_MS,
+    recentAttempts: 0,
+    recentFailures: 0,
+    failing: false,
   };
-  return probesFor(since) ?? probesFor(now - DAY_MS);
 }
 
 /** ENG-914: observed Standard DeepSeek 1214 speed per caller speed tier. */
