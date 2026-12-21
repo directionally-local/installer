@@ -23,6 +23,42 @@ async function tick(service: Service): Promise<void> {
 const alertEmails = (service: Service, subject: string) => service.calls.emails.filter((message) => message.raw.includes(`Subject: ${subject}`));
 
 describe("ENG-873: unclaimed Checkout expiry sweep", () => {
+  it("keeps a failed cancellation pending, continues other rows, and retries next tick", async () => {
+    const { service, stripe } = await world();
+    const failed = await buy(service, stripe, "starter", "retry@example.com");
+    await webhook(service, "checkout.session.completed", stripe.sessionObject(failed, false));
+    const other = await buy(service, stripe, "starter", "other@example.com");
+    await webhook(service, "checkout.session.completed", stripe.sessionObject(other, false));
+    let failCancel = true;
+    service.setStripe((path, form, method) => method === "DELETE" && path === "/v1/subscriptions/" + failed.subscription && failCancel
+      ? Response.json({ error: { message: "temporary cancellation failure" } }, { status: 503 })
+      : stripe.handle(path, form, method));
+    const dir = (service.namespaces.DIRECTORY as any).getByName("directory");
+    const marked: string[] = [];
+    const markExpired = dir.markCheckoutExpired.bind(dir);
+    dir.markCheckoutExpired = async (id: string, at: number) => {
+      marked.push(id);
+      return markExpired(id, at);
+    };
+    service.clock.now += 8 * 86_400_000;
+    await tick(service);
+    assert.equal(stripe.subscriptions.get(failed.subscription!)!.status, "active");
+    assert.equal((await dir.paidCheckout(failed.id)).expired_at, null);
+    assert.equal(stripe.subscriptions.get(other.subscription!)!.status, "canceled");
+    assert.ok((await dir.paidCheckout(other.id)).expired_at > 0);
+    assert.deepEqual(marked, [other.id]);
+    assert.equal(alertEmails(service, "dl.new: orphaned plan subscription cancelled (unclaimed)").length, 1);
+    failCancel = false;
+    service.clock.now += 10 * 60_000;
+    await tick(service);
+    assert.equal(stripe.subscriptions.get(failed.subscription!)!.status, "canceled");
+    assert.ok((await dir.paidCheckout(failed.id)).expired_at > 0);
+    assert.deepEqual(marked, [other.id, failed.id]);
+    assert.equal(alertEmails(service, "dl.new: orphaned plan subscription cancelled (unclaimed)").length, 2);
+    await tick(service);
+    assert.deepEqual(marked, [other.id, failed.id]);
+  });
+
   it("cancels a never-claimed subscription once the claim window passes, and only once", async () => {
     const { service, stripe } = await world();
     const session = await buy(service, stripe, "starter", "never@example.com");

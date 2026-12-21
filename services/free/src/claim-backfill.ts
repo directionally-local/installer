@@ -51,9 +51,13 @@ export async function expireUnclaimedCheckouts(c: Ctx): Promise<number> {
     for (const row of await directory(c).paidCheckouts("unclaimed")) {
       if (expired >= CLAIM_EXPIRY_MAX) break;
       if (!claimExpired(row, c.now())) continue;
-      await expireUnclaimedCheckout(c, row);
-      await directory(c).markCheckoutExpired(row.session_id, c.now());
-      expired++;
+      try {
+        if (!(await expireUnclaimedCheckout(c, row))) continue;
+        await directory(c).markCheckoutExpired(row.session_id, c.now());
+        expired++;
+      } catch (error) {
+        console.error("paid: unclaimed checkout expiry failed", error instanceof Error ? error.name : "error");
+      }
     }
   } catch (error) {
     console.error("paid: unclaimed checkout expiry failed", error instanceof Error ? error.name : "error");

@@ -26,6 +26,124 @@ async function paidAccount(service: Service, stripe: FakeStripe, plan: "starter"
 const alertEmails = (service: Service, subject: string) => service.calls.emails.filter((message) => message.raw.includes(`Subject: ${subject}`));
 
 describe("Stripe-side refunds and disputes", () => {
+  for (const kind of ["refund", "lost dispute"] as const) {
+    for (const source of ["no invoice", "topup", "one-off invoice", "unknown subscription", "foreign subscription"] as const) {
+      it(`alerts only for a ${kind} with ${source}`, async () => {
+        const { service, stripe } = await world();
+        const { session, person } = await paidAccount(service, stripe);
+        const foreign = source === "foreign subscription" ? await paidAccount(service, stripe, "starter", "foreign@example.com") : undefined;
+        const invoice = source === "no invoice" || source === "topup" ? undefined : "in_unrelated";
+        if (source === "unknown subscription") stripe.invoiceSubs.set(invoice!, "sub_unknown");
+        if (foreign) stripe.invoiceSubs.set(invoice!, foreign.session.subscription!);
+        const charge = { id: "ch_unrelated", customer: session.customer, invoice, amount: 2000, amount_refunded: 2000, refunded: true, metadata: source === "topup" ? { product: "topup" } : {} };
+        stripe.charges.set(charge.id, charge);
+        const billingBefore = await person.billing();
+        const subsBefore = await person.listSubscriptions();
+        const result = kind === "refund"
+          ? await webhook(service, "charge.refunded", charge)
+          : await webhook(service, "charge.dispute.closed", { id: "dp_unrelated", charge: charge.id, amount: 2000, status: "lost" });
+        assert.equal(result.status, 200);
+        assert.equal(result.body.outcome, kind === "refund" ? "refund_alert_only" : "dispute_alert_only");
+        assert.deepEqual(await person.billing(), billingBefore);
+        assert.deepEqual(await person.listSubscriptions(), subsBefore);
+        assert.equal(await person.paidPlan(service.clock.now), "plus");
+        assert.equal(stripe.subscriptions.get(session.subscription!)!.status, "active");
+        if (foreign) {
+          assert.equal(await foreign.person.paidPlan(service.clock.now), "starter");
+          assert.equal(stripe.subscriptions.get(foreign.session.subscription!)!.status, "active");
+        }
+        assert.equal(service.calls.stripe.filter((call) => call.method === "DELETE").length, 0);
+        assert.equal(alertEmails(service, kind === "refund" ? "dl.new: refund issued in Stripe, plan unchanged" : "dl.new: Stripe dispute lost, plan unchanged").length, 1);
+      });
+    }
+  }
+
+  for (const kind of ["refund", "lost dispute"] as const) {
+    it(`retries a ${kind} cancellation failure without prematurely ending entitlement`, async () => {
+      const { service, stripe } = await world();
+      const { session, person } = await paidAccount(service, stripe);
+      stripe.invoiceSubs.set("in_retry", session.subscription!);
+      const charge = { id: "ch_retry", customer: session.customer, invoice: "in_retry", amount: 2000, amount_refunded: 2000, refunded: true };
+      stripe.charges.set(charge.id, charge);
+      let failCancel = true;
+      service.setStripe((path, form, method) => method === "DELETE" && failCancel
+        ? Response.json({ error: { message: "temporary cancellation failure" } }, { status: 503 })
+        : stripe.handle(path, form, method));
+      const type = kind === "refund" ? "charge.refunded" : "charge.dispute.closed";
+      const object = kind === "refund" ? charge : { id: "dp_retry", charge: charge.id, amount: 2000, status: "lost" };
+      const dir = (service.namespaces.DIRECTORY as any).getByName("directory");
+      const before = await person.billing();
+      await assert.rejects(webhook(service, type, object, "evt_retry"), /temporary cancellation failure/);
+      assert.deepEqual(await person.billing(), before);
+      assert.equal(await person.paidPlan(service.clock.now), "plus");
+      assert.equal(stripe.subscriptions.get(session.subscription!)!.status, "active");
+      assert.equal(await dir.billingEventSeen("evt_retry"), false);
+      assert.equal(await dir.billingEventSeen("refund-complete:ch_retry:full"), false);
+      assert.equal(alertEmails(service, kind === "refund" ? "dl.new: refund issued in Stripe" : "dl.new: Stripe dispute lost").length, 0);
+      failCancel = false;
+      const retry = await webhook(service, type, object, "evt_retry");
+      assert.equal(retry.status, 200);
+      assert.equal(retry.body.outcome, kind === "refund" ? "plan_refunded" : "plan_dispute_lost");
+      assert.equal(await person.paidPlan(service.clock.now), null);
+      assert.ok((await person.billing()).refundedAt);
+      assert.equal(stripe.subscriptions.get(session.subscription!)!.status, "canceled");
+      assert.equal(await dir.billingEventSeen("refund-complete:ch_retry:full"), true);
+      const duplicate = await webhook(service, type, object, "evt_retry_distinct");
+      assert.equal(duplicate.body.outcome, "refund_already_recorded");
+      assert.equal(alertEmails(service, kind === "refund" ? "dl.new: refund issued in Stripe" : "dl.new: Stripe dispute lost").length, 1);
+    });
+  }
+
+  it("dedupes partial amounts while allowing progression to a full refund", async () => {
+    const { service, stripe } = await world();
+    const { session, person } = await paidAccount(service, stripe);
+    stripe.invoiceSubs.set("in_progress", session.subscription!);
+    const charge = { id: "ch_progress", customer: session.customer, invoice: "in_progress", amount: 2000, amount_refunded: 500, refunded: false };
+    assert.equal((await webhook(service, "charge.refunded", charge)).body.outcome, "plan_partial_refunded");
+    assert.equal((await webhook(service, "charge.refunded", charge)).body.outcome, "refund_already_recorded");
+    assert.equal(alertEmails(service, "dl.new: partial refund in Stripe").length, 1);
+    assert.equal(await person.paidPlan(service.clock.now), "plus");
+    assert.equal((await person.billing()).refundedAt, null);
+    assert.equal((await webhook(service, "charge.refunded", { ...charge, amount_refunded: 1000 })).body.outcome, "plan_partial_refunded");
+    assert.equal(alertEmails(service, "dl.new: partial refund in Stripe").length, 2);
+    const full = { ...charge, amount_refunded: 2000, refunded: true };
+    assert.equal((await webhook(service, "charge.refunded", full)).body.outcome, "plan_refunded");
+    assert.equal(await person.paidPlan(service.clock.now), null);
+    assert.equal(stripe.subscriptions.get(session.subscription!)!.status, "canceled");
+    assert.equal((await webhook(service, "charge.refunded", full)).body.outcome, "refund_already_recorded");
+    assert.equal((await webhook(service, "charge.refunded", charge)).body.outcome, "refund_already_recorded");
+    assert.equal(alertEmails(service, "dl.new: refund issued in Stripe").length, 1);
+  });
+
+  it("does not let an old charge touch a new subscription, but refunds a distinct new charge", async () => {
+    const { service, stripe } = await world();
+    const { session, person, account } = await paidAccount(service, stripe);
+    stripe.invoiceSubs.set("in_old", session.subscription!);
+    const oldCharge = { id: "ch_old", customer: session.customer, invoice: "in_old", amount: 2000, amount_refunded: 2000, refunded: true };
+    assert.equal((await webhook(service, "charge.refunded", oldCharge)).body.outcome, "plan_refunded");
+    const oldRefundedAt = (await person.billing()).refundedAt;
+    service.clock.now += 60_000;
+    const renewed = await paidAccount(service, stripe);
+    assert.equal(renewed.account, account);
+    assert.equal(await person.paidPlan(service.clock.now), "plus");
+    const before = await person.billing();
+    const callsBefore = service.calls.stripe.length;
+    assert.equal((await webhook(service, "charge.refunded", oldCharge)).body.outcome, "refund_already_recorded");
+    assert.equal(service.calls.stripe.length, callsBefore);
+    assert.deepEqual(await person.billing(), before);
+    assert.equal(stripe.subscriptions.get(renewed.session.subscription!)!.status, "active");
+    assert.equal(alertEmails(service, "dl.new: refund issued in Stripe").length, 1);
+    stripe.invoiceSubs.set("in_new", renewed.session.subscription!);
+    // Preserve the historical account-wide marker: it must not dedupe this new charge.
+    await person.markRefunded(oldRefundedAt);
+    const newCharge = { ...oldCharge, id: "ch_new", customer: renewed.session.customer, invoice: "in_new" };
+    assert.equal((await webhook(service, "charge.refunded", newCharge)).body.outcome, "plan_refunded");
+    assert.equal(await person.paidPlan(service.clock.now), null);
+    assert.equal(stripe.subscriptions.get(renewed.session.subscription!)!.status, "canceled");
+    assert.equal((await person.billing()).refundedAt, service.clock.now);
+    assert.equal(alertEmails(service, "dl.new: refund issued in Stripe").length, 2);
+  });
+
   it("ends the plan on an external full refund, alerts once, and is idempotent", async () => {
     const { service, stripe } = await world();
     const { session, person } = await paidAccount(service, stripe);
@@ -93,7 +211,8 @@ describe("Stripe-side refunds and disputes", () => {
   it("ends the plan when a dispute is lost", async () => {
     const { service, stripe } = await world();
     const { session, person } = await paidAccount(service, stripe);
-    stripe.charges.set("ch_d", { id: "ch_d", customer: session.customer, amount: 2000 });
+    stripe.invoiceSubs.set("in_dispute", session.subscription!);
+    stripe.charges.set("ch_d", { id: "ch_d", customer: session.customer, invoice: "in_dispute", amount: 2000 });
     const dispute = { id: "dp_3", charge: "ch_d", amount: 2000, reason: "fraudulent", status: "lost" };
     const result = await webhook(service, "charge.dispute.closed", dispute, "evt_dp_3");
     assert.equal(result.body.outcome, "plan_dispute_lost");

@@ -3020,29 +3020,30 @@ async function chargeAccount(c: Ctx, charge: Record<string, any>): Promise<numbe
   return undefined;
 }
 
-/** The subscription a charge's invoice belongs to, else the account's first live subscription. */
+/** Only a plan subscription on this account that the charge's invoice explicitly identifies. */
 async function chargeSubscriptionId(c: Ctx, charge: Record<string, any>, person: ReturnType<typeof account>): Promise<string | undefined> {
   const invoiceId = idOf(charge.invoice);
   if (invoiceId && c.config.stripe.secretKey) {
     const invoice = await stripeRequest(c.fetch, c.config.stripe.secretKey, "GET", `/v1/invoices/${encodeURIComponent(invoiceId)}`);
     const fromInvoice = invoiceSubscription(invoice).subscriptionId;
-    if (fromInvoice) return fromInvoice;
+    if (fromInvoice && (await person.listSubscriptions()).some((row) => row.subscriptionId === fromInvoice && isPlanId(row.tier))) return fromInvoice;
   }
-  const rows = await person.listSubscriptions();
-  return rows.find((row) => row.state === "active" || row.state === "past_due")?.subscriptionId;
+  return undefined;
 }
 
-/** Ends the account's plan after a full refund or a lost dispute: cancels the live subscription(s), marks the account refunded, mirrors the state and records the funnel row. */
-async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { subscriptionId?: string; funnelId: string; amountCents: number }): Promise<{ remaining: boolean }> {
+/** Ends only the identified, owned plan after Stripe cancellation succeeds. */
+async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { subscriptionId: string; funnelId: string; amountCents: number }): Promise<{ remaining: boolean }> {
   const person = account(c, accountNumber);
   const dir = directory(c);
   const key = c.config.stripe.secretKey;
   const eventAt = Math.floor(c.now() / 1000);
   const rows = await person.listSubscriptions();
-  const live = rows.filter((row) => row.state === "active" || row.state === "past_due");
-  const targets = opts.subscriptionId ? live.filter((row) => row.subscriptionId === opts.subscriptionId) : live;
-  for (const row of targets) {
-    if (key) await cancelSubscription(c.fetch, key, row.subscriptionId).catch(() => undefined);
+  const target = rows.find((row) => row.subscriptionId === opts.subscriptionId && isPlanId(row.tier));
+  if (!target) throw new Error("Refund subscription is not an owned plan");
+  if (target.state === "active" || target.state === "past_due") {
+    if (!key) throw new Error("Stripe is not configured");
+    await cancelSubscription(c.fetch, key, target.subscriptionId);
+    const row = target;
     await person.applySubscription({ subscriptionId: row.subscriptionId, state: "canceled", periodEnd: null, eventAt });
   }
   const remaining = (await person.listSubscriptions()).some((row) => row.state === "active" || row.state === "past_due");
@@ -3065,8 +3066,14 @@ export async function applyChargeRefunded(c: Ctx, charge: Record<string, any>): 
   if (refunded <= 0) return "ignored";
   const full = charge.refunded === true || (amount > 0 && refunded >= amount);
   const person = account(c, accountNumber);
-  const billing = await person.billing();
-  if (billing.refundedAt) return "refund_already_recorded";
+  const chargeId = idOf(charge);
+  if (!chargeId) return "ignored";
+  // Separate cumulative partial amounts from full completion: a partial must not block a full
+  // refund, and another charge on a resubscribed account must still be reconciled.
+  const dir = directory(c);
+  const fullCompletion = `refund-complete:${chargeId}:full`;
+  const completion = full ? fullCompletion : `refund-complete:${chargeId}:partial:${refunded}`;
+  if (await dir.billingEventSeen(fullCompletion) || await dir.billingEventSeen(completion)) return "refund_already_recorded";
   if (!full) {
     await alert(c, [
       {
@@ -3074,12 +3081,21 @@ export async function applyChargeRefunded(c: Ctx, charge: Record<string, any>): 
         text: `Stripe refunded $${(refunded / 100).toFixed(2)} of $${(amount / 100).toFixed(2)} on charge ${str(charge.id)}. The plan was NOT changed. Check the Stripe Dashboard.`,
       },
     ]);
+    await dir.markBillingEvent(completion, "charge.refunded", c.now());
     return "plan_partial_refunded";
   }
   const subscriptionId = await chargeSubscriptionId(c, charge, person);
+  if (!subscriptionId) {
+    await alert(c, [{
+      subject: `dl.new: refund issued in Stripe, plan unchanged for ${accountIdOf(accountNumber)}`,
+      text: `Stripe refunded $${(refunded / 100).toFixed(2)} on charge ${chargeId}. Its invoice does not identify a plan subscription owned by this account. The plan was NOT changed. Check the Stripe Dashboard.`,
+    }]);
+    await dir.markBillingEvent(completion, "charge.refunded", c.now());
+    return "refund_alert_only";
+  }
   const { remaining } = await endPlanForRefund(c, accountNumber, {
-    ...(subscriptionId ? { subscriptionId } : {}),
-    funnelId: `refund:${str(charge.id) || "charge"}`,
+    subscriptionId,
+    funnelId: `refund:${chargeId}`,
     amountCents: refunded,
   });
   await alert(c, [
@@ -3088,6 +3104,7 @@ export async function applyChargeRefunded(c: Ctx, charge: Record<string, any>): 
       text: `Stripe refunded $${(refunded / 100).toFixed(2)} on charge ${str(charge.id)} (${str(charge.invoice) || "no invoice"}). The live subscription was cancelled and the account's plan ended; remaining active subscriptions: ${remaining ? "yes" : "none"}.`,
     },
   ]);
+  await dir.markBillingEvent(completion, "charge.refunded", c.now());
   return "plan_refunded";
 }
 
@@ -3114,10 +3131,21 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
   }
   if (event.type === "charge.dispute.closed") {
     if (status === "lost") {
+      const dir = directory(c);
+      const completion = `refund-complete:${chargeId}:full`;
+      if (await dir.billingEventSeen(completion)) return "refund_already_recorded";
       const person = account(c, accountNumber);
       const subscriptionId = await chargeSubscriptionId(c, charge, person);
+      if (!subscriptionId) {
+        await alert(c, [{
+          subject: `dl.new: Stripe dispute lost, plan unchanged for ${accountIdOf(accountNumber)}`,
+          text: `Dispute ${str(dispute.id)} on charge ${chargeId} was lost: $${(amount / 100).toFixed(2)}. Its invoice does not identify a plan subscription owned by this account. The plan was NOT changed. Check the Stripe Dashboard.`,
+        }]);
+        await dir.markBillingEvent(completion, "charge.dispute.closed", c.now());
+        return "dispute_alert_only";
+      }
       await endPlanForRefund(c, accountNumber, {
-        ...(subscriptionId ? { subscriptionId } : {}),
+        subscriptionId,
         funnelId: `refund:${str(charge.id) || chargeId}`,
         amountCents: amount,
       });
@@ -3127,6 +3155,7 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
           text: `Dispute ${str(dispute.id)} on charge ${chargeId} was lost: $${(amount / 100).toFixed(2)}. The live subscription was cancelled and the account's plan ended.`,
         },
       ]);
+      await dir.markBillingEvent(completion, "charge.dispute.closed", c.now());
       return "plan_dispute_lost";
     }
     await alert(c, [
