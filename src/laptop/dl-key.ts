@@ -6,6 +6,7 @@ import { FREE_TIER_DEFAULT_URL } from "./free-tier.js";
 import { imageProtocol, introBlock, mascotPng, rockFrame, WAITING_TEXT, welcomeHandle, welcomeText, type ImageProtocol } from "./onboarding.js";
 import { isHeadless, openBrowser } from "./open-browser.js";
 import { oneLine } from "./printable.js";
+import { installIdPath, readInstallId } from "./install-id.js";
 import { CLAIM_KEY_FIELD, requestTryKey, tryKeyOver } from "./try-key.js";
 
 /**
@@ -201,6 +202,8 @@ export interface SignInDeps {
   claimKey?: string;
   /** Whether dl is at a terminal, for the try key (try-key.ts tryKeyAtTerminal); the TTY check unless replaced. */
   terminal?: boolean;
+  /** The install script's id to send on the sign-in start (ENG-889); read from the config dir unless set. */
+  installId?: string;
 }
 
 /** The mascot to draw beside the intro, when this terminal draws inline images. */
@@ -239,6 +242,9 @@ export async function browserSignIn(io: SignInIO, deps: SignInDeps = {}): Promis
   const now = deps.now ?? Date.now;
   const c = palette(io.color === true);
   const service = dlSignInOrigin(env);
+  // ENG-889: the install script's id (next to dl-key.json unless a test path says where), sent on
+  // the start so the service can join this install to the account that approves the sign-in.
+  const installId = deps.installId ?? (await readInstallId(env, deps.path ? join(dirname(deps.path), "install-id") : installIdPath(env)));
 
   if (deps.intro !== false) io.out(introBlock(c.bold(DL_PITCH), (deps.image === undefined ? detectImage(env) : deps.image) ?? undefined));
   // A saved unclaimed try key is attached to the account on this sign-in, so its usage carries over.
@@ -249,7 +255,7 @@ export async function browserSignIn(io: SignInIO, deps: SignInDeps = {}): Promis
   }
   let started: { status: number; body: Record<string, any> | undefined };
   try {
-    started = await post(call, `${service}/v1/cli-login/start`, { tool: "dl", deviceName: deps.deviceName ?? deviceName(), ...(claimKey ? { [CLAIM_KEY_FIELD]: claimKey } : {}) });
+    started = await post(call, `${service}/v1/cli-login/start`, { tool: "dl", deviceName: deps.deviceName ?? deviceName(), ...(installId ? { installId } : {}), ...(claimKey ? { [CLAIM_KEY_FIELD]: claimKey } : {}) });
   } catch (error) {
     io.err(`\n  ${c.red("✗")} Couldn't reach dl.new to sign in (${error instanceof Error ? error.message : String(error)}). Check your connection and run dl again.\n`);
     return undefined;

@@ -66,7 +66,7 @@ import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialChe
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import { inviteeFreeMonth, inviterSkip, referralVisit } from "./referral-months.js";
-import type { FunnelEventInput } from "./funnel-events.js";
+import { cleanInstallId, type FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { cancelPlanLine } from "./user-emails.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign, parseTouch, touchFromCampaign, touchFromFlat, type Touch } from "./web-signup.js";
@@ -2121,10 +2121,14 @@ async function cliStart(c: Ctx): Promise<Response> {
   // stale keys are simply ignored at approval; an invalid shape is ignored here too (the login
   // still succeeds): the contract says a claim refusal never fails the sign-in.
   const tryKeyHash = typeof body.tryKey === "string" && body.tryKey.trim() !== "" ? await sha256Hex(body.tryKey.trim()) : null;
-  const started = await auth(c).startCliLogin({ tool, deviceName, now: c.now(), tryKeyHash });
+  // ENG-889: the install script's random id (install.sh → dl), so the funnel can join this sign-in
+  // to the install and the account. A malformed one is ignored: the sign-in still works.
+  const installId = cleanInstallId(body.installId) ?? null;
+  const started = await auth(c).startCliLogin({ tool, deviceName, now: c.now(), tryKeyHash, installId });
   // The first step a new install takes: `dl` (or an agent command) asking to sign in. No account
-  // yet: it is known only when the browser approves, so this row has none.
-  await recordFunnel(c, { id: `cli:${started.userCode}`, at: c.now(), event: "cli_started", props: { tool } });
+  // yet: it is known only when the browser approves, so this row has none; the install id joins it
+  // to the install's install_finished row.
+  await recordFunnel(c, { id: `cli:${started.userCode}`, at: c.now(), event: "cli_started", ...(installId ? { install: installId } : {}), props: { tool } });
   return json({
     loginId: started.loginId,
     userCode: started.userCode,
@@ -2198,6 +2202,8 @@ async function cliDecide(c: Ctx, raw: string, approve: boolean): Promise<Respons
   if (decided === "missing" || decided === "expired") return apiError(404, "cli_login_not_found", "That code is unknown or expired. Run the command again.");
   if (decided === "decided") return apiError(409, "cli_login_decided", "This sign-in was already answered.");
   if (decided === "approved") {
+    // ENG-889: the account joins the cli_started row and every install_finished row of the login's install id.
+    await linkCliLoginInstall(c, caller.account, userCode);
     // ENG-706: the browser approved, so the account is known: claim the try key the CLI carried.
     // Never fails the login (a claim refusal is only a line in the poll's `tryClaim`).
     try {
@@ -2209,6 +2215,20 @@ async function cliDecide(c: Ctx, raw: string, approve: boolean): Promise<Respons
     }
   }
   return json({ status: decided });
+}
+
+/**
+ * ENG-889: writes the account onto the login's cli_started row and onto the install_finished rows
+ * of the install id the CLI sent with the login start. Never fails the approval.
+ */
+async function linkCliLoginInstall(c: Ctx, accountNumber: number, userCode: string): Promise<void> {
+  try {
+    await recordFunnel(c, { id: `cli:${userCode}`, at: c.now(), event: "cli_started", account: accountNumber });
+    const installId = await auth(c).cliLoginInstall(userCode);
+    if (installId !== null) await directory(c).linkInstall(installId, accountNumber);
+  } catch (error) {
+    console.error("cli login install link failed", error instanceof Error ? error.name : "error");
+  }
 }
 
 /**

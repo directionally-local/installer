@@ -4,7 +4,8 @@
  * counts twice), so the counts are facts. The one exception is install_finished: an install
  * script sends no id, so each report gets a random one and a retried send counts twice. Props
  * are a short allowlisted set: never an email, login, IP or prompt content. GET /admin/funnel
- * reads the rows back.
+ * reads the rows back. ENG-889: the `install` column (not props) holds the install script's
+ * random install id, so a terminal install's rows can be joined to the account that signed in.
  */
 
 /**
@@ -88,6 +89,13 @@ export const FUNNEL_EVENTS = [
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
+/** ENG-889: the install script's random id: 16 random bytes as 32 lowercase hex characters. Opaque, never a person. */
+export const INSTALL_ID_RE = /^[0-9a-f]{32}$/;
+/** An install id from a request body, or undefined when it isn't one (32 lowercase hex). */
+export function cleanInstallId(raw: unknown): string | undefined {
+  return typeof raw === "string" && INSTALL_ID_RE.test(raw) ? raw : undefined;
+}
+
 /**
  * The only prop keys a row may carry. `path`, `utm_source`, `utm_campaign`, `referrer`,
  * `variant` and `method` are the website steps' (ENG-151): the page, the link's tags, the
@@ -110,6 +118,7 @@ export const FUNNEL_EVENT_SCHEMA = [
      at      INTEGER NOT NULL,
      event   TEXT NOT NULL,
      account INTEGER,
+     install TEXT,
      props   TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS funnel_events_at ON funnel_events (at)`,
@@ -129,6 +138,8 @@ export interface FunnelEventInput {
   /** The account number: a GitHub id, or a dl.new account number (both are `people.github_id`). */
   account?: number;
   props?: FunnelProps;
+  /** ENG-889: the install script's random id this row belongs to (install_finished, cli_started); never a person. */
+  install?: string;
 }
 
 function propsJson(props: FunnelProps | undefined): string | null {
@@ -152,7 +163,8 @@ function propsJson(props: FunnelProps | undefined): string | null {
  */
 export function recordFunnelEvent(sql: Sql, input: FunnelEventInput): boolean {
   const account = input.account !== undefined && Number.isSafeInteger(input.account) ? input.account : null;
-  const inserted = sql.exec("INSERT OR IGNORE INTO funnel_events (id, at, event, account, props) VALUES (?, ?, ?, ?, ?) RETURNING id", input.id, input.at, input.event, account, propsJson(input.props)).toArray().length > 0;
+  const install = cleanInstallId(input.install) ?? null;
+  const inserted = sql.exec("INSERT OR IGNORE INTO funnel_events (id, at, event, account, props, install) VALUES (?, ?, ?, ?, ?, ?) RETURNING id", input.id, input.at, input.event, account, propsJson(input.props), install).toArray().length > 0;
   if (!inserted && account !== null) sql.exec("UPDATE funnel_events SET account = ? WHERE id = ? AND account IS NULL", account, input.id);
   return inserted;
 }
@@ -174,11 +186,82 @@ export interface FunnelNewAccount {
   tool: string | null;
 }
 
+export interface FunnelTerminalReport {
+  /** Distinct install ids the install script reported (install_finished rows carrying an install id) in the window. */
+  installs: number;
+  /** Distinct install ids whose `dl` sign-in started (cli_started rows carrying an install id) in the window. */
+  loginsStarted: number;
+  /** Distinct install ids in the install_finished rows of the window that have an account linked. */
+  linked: number;
+  /** The linked accounts, by step: installed, started a login, were created, got a key, made a first request. */
+  steps: { installed: number; cliStarted: number; accountCreated: number; keyCreated: number; firstRequest: number };
+  /** Each step's linked accounts / the previous step's; null when the previous step has none. */
+  conversion: { cliStarted: number | null; accountCreated: number | null; keyCreated: number | null; firstRequest: number | null };
+}
+
+/**
+ * ENG-889: the terminal sign-up funnel. The install script's random install id joins
+ * install_finished → cli_started → account_created → key_created → first_request for one
+ * account: those rows carry it in `install`, and an approved sign-in writes the account onto
+ * every row with that id. `installs`/`loginsStarted` count distinct install ids in the window;
+ * `steps` follows the accounts linked to the window's installs through the later steps whenever
+ * they happened. Internal accounts are left out, as everywhere in the funnel.
+ */
+function terminalReport(sql: Sql, window: { since: number; until: number }): FunnelTerminalReport {
+  const distinct = (event: string): number =>
+    sql.exec<{ n: number }>("SELECT COUNT(DISTINCT install) AS n FROM funnel_events WHERE event = ? AND install IS NOT NULL AND at >= ? AND at <= ?", event, window.since, window.until).toArray()[0]?.n ?? 0;
+  const installs = distinct("install_finished");
+  const loginsStarted = distinct("cli_started");
+  const linked =
+    sql
+      .exec<{ n: number }>(
+        `SELECT COUNT(DISTINCT f.install) AS n FROM funnel_events f
+          WHERE f.install IS NOT NULL AND f.account IS NOT NULL AND f.at >= ? AND f.at <= ?
+            AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = f.account)`,
+        window.since,
+        window.until,
+      )
+      .toArray()[0]?.n ?? 0;
+  const row = sql
+    .exec<{ installed: number; cli_started: number; account_created: number; key_created: number; first_request: number }>(
+      `WITH cohort(account) AS (
+         SELECT DISTINCT f.account FROM funnel_events f
+          WHERE f.event = 'install_finished' AND f.install IS NOT NULL AND f.account IS NOT NULL
+            AND f.at >= ? AND f.at <= ?
+            AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = f.account)
+       )
+       SELECT
+         (SELECT COUNT(*) FROM cohort) AS installed,
+         (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'cli_started' AND e.account = c.account)) AS cli_started,
+         (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'account_created' AND e.account = c.account)) AS account_created,
+         (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'key_created' AND e.account = c.account)) AS key_created,
+         (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'first_request' AND e.account = c.account)) AS first_request`,
+      window.since,
+      window.until,
+    )
+    .toArray()[0];
+  const steps = { installed: row?.installed ?? 0, cliStarted: row?.cli_started ?? 0, accountCreated: row?.account_created ?? 0, keyCreated: row?.key_created ?? 0, firstRequest: row?.first_request ?? 0 };
+  const rate = (part: number, whole: number): number | null => (whole === 0 ? null : Math.round((part / whole) * 10_000) / 10_000);
+  return {
+    installs,
+    loginsStarted,
+    linked,
+    steps,
+    conversion: {
+      cliStarted: rate(steps.cliStarted, steps.installed),
+      accountCreated: rate(steps.accountCreated, steps.cliStarted),
+      keyCreated: rate(steps.keyCreated, steps.accountCreated),
+      firstRequest: rate(steps.firstRequest, steps.keyCreated),
+    },
+  };
+}
+
 export interface FunnelReport {
   events: Record<FunnelEvent, FunnelEventCount>;
   /** Per step, its distinct accounts / the previous step's distinct accounts, in FUNNEL_EVENTS order. */
   conversion: Record<FunnelEvent, number | null>;
   newAccounts: FunnelNewAccount[];
+  terminal: FunnelTerminalReport;
 }
 
 function prop(props: string | null, key: FunnelPropKey): string | null {
@@ -236,7 +319,7 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
       firstOkAt: row.first_ok_at,
       tool: prop(row.first_props, "tool"),
     }));
-  return { events, conversion, newAccounts };
+  return { events, conversion, newAccounts, terminal: terminalReport(sql, window) };
 }
 
 /**

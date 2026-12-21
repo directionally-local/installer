@@ -11,7 +11,7 @@ import { githubSignals } from "../../shared/src/github-signals.js";
 import { hmacKey, signJwt, verifyJwt } from "../../shared/src/jwt.js";
 import { hmacHex, subkey } from "../../shared/src/keys.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
-import type { FunnelEventInput } from "./funnel-events.js";
+import { cleanInstallId, type FunnelEventInput } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
 import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLabel, toolLimitMessage, toolName } from "./tool-keys.js";
@@ -2798,7 +2798,9 @@ async function deviceCode(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const deviceId = typeof body.device_id === "string" && /^[A-Za-z0-9._:-]{8,128}$/.test(body.device_id) ? body.device_id : null;
   const referralCode = normalizeReferralCode(body.referral_code) ?? null;
-  const issued = await auth(c).issueDeviceCode({ clientDeviceId: deviceId, referralCode, now: c.now() });
+  // ENG-889: the install script's id, which joins this sign-in to the install (from DL_INSTALL_ID).
+  const installId = cleanInstallId(body.install_id) ?? null;
+  const issued = await auth(c).issueDeviceCode({ clientDeviceId: deviceId, referralCode, installId, now: c.now() });
   const verificationUri = `${c.base}/device`;
   return json({
     device_code: issued.deviceCode,
@@ -3228,6 +3230,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
         console.error("touches: device sign-in", error instanceof Error ? error.name : "error");
       }
     }
+    await linkDeviceInstall(c, target.deviceRef, started.account);
     await auth(c).decide(target.deviceRef, "approved", identity, c.now());
     return signedInDonePage(`Signed in as ${identity.login}. Return to your terminal; you can close this tab.`);
   }
@@ -3651,7 +3654,8 @@ async function admitAndFinish(
     // A pre-grant's personal weekly dollar cap, now that the account exists.
     if (result.grantUsdPerWeek !== undefined) await raiseGrantCap(c, identity.githubId, result.grantUsdPerWeek);
     await auth(c).decide(deviceRef, "approved", identity, c.now());
-    await recordFunnel(c, { id: `signin:${deviceRef}`, at: c.now(), event: "signin_finished", account: identity.githubId, props: { via: result.via } });
+    const installId = await linkDeviceInstall(c, deviceRef, identity.githubId);
+    await recordFunnel(c, { id: `signin:${deviceRef}`, at: c.now(), event: "signin_finished", account: identity.githubId, ...(installId ? { install: installId } : {}), props: { via: result.via } });
     if (result.queueStarted) await alert(c, [await directory(c).queueStartedAlert(c.now(), policyOf(c.config))]);
     if (result.firstSignup) await alert(c, [result.firstSignup]);
     // A dl.new web sign-up: back to the page with a one-time code instead of "return to your terminal".
@@ -5930,9 +5934,10 @@ async function telemetry(c: Ctx, kind: "download" | "install" | "gpu"): Promise<
     const count = cleanInstall(body);
     if (typeof count === "string") return apiError(400, "invalid_request", count);
     await directory(c).countInstall(count, day);
-    // The funnel's first step, anonymous like the count: an install script sends no id, so each
-    // report gets its own random id (a retried send counts twice; that is accepted).
-    await recordFunnel(c, { id: `install:${crypto.randomUUID()}`, at: c.now(), event: "install_finished", props: { os: count.os, result: count.result } });
+    // The funnel's first step: each report gets its own random row id (a retried send counts
+    // twice; that is accepted); a report from the install script also carries its install id
+    // (ENG-889), which joins it to the sign-in and account later.
+    await recordFunnel(c, { id: `install:${crypto.randomUUID()}`, at: c.now(), event: "install_finished", ...(count.installId ? { install: count.installId } : {}), props: { os: count.os, result: count.result } });
   }
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
@@ -11242,6 +11247,22 @@ async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
     await directory(c).funnelEvent(input);
   } catch (error) {
     console.error("funnel: write failed", error instanceof Error ? error.name : "error");
+  }
+}
+
+/**
+ * ENG-889: joins a terminal device sign-in to its install: the install_finished rows carrying the
+ * device code's install id get the account. Returns that install id (for the signin_finished
+ * row), or undefined; never fails the sign-in.
+ */
+async function linkDeviceInstall(c: Ctx, deviceRef: string, accountNumber: number): Promise<string | undefined> {
+  try {
+    const installId = await auth(c).deviceInstall(deviceRef);
+    if (installId !== null) await directory(c).linkInstall(installId, accountNumber);
+    return installId ?? undefined;
+  } catch (error) {
+    console.error("device install link failed", error instanceof Error ? error.name : "error");
+    return undefined;
   }
 }
 

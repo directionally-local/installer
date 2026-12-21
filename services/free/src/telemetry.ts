@@ -13,6 +13,7 @@
  */
 
 import { isPlanId, PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { cleanInstallId } from "./funnel-events.js";
 
 /**
  * Where a script was served. `run` is directionallylocal.run itself: a laptop and a server get
@@ -60,6 +61,8 @@ export interface InstallCount {
   /** "" for an install that finished, or failed without saying where; `step:reason` when it said why. */
   failedStep: (typeof INSTALL_STEPS)[number] | `${(typeof INSTALL_STEPS)[number]}:${(typeof INSTALL_FAIL_REASONS)[number]}` | "";
   via: (typeof INSTALL_VIA)[number];
+  /** ENG-889: the install script's random id (32 hex) when it sent a valid one; dropped when malformed. */
+  installId?: string;
 }
 
 function oneOf<T extends string>(list: readonly T[], value: unknown): T | undefined {
@@ -108,7 +111,8 @@ export function cleanInstall(input: unknown): InstallCount | string {
     const reason = oneOf(INSTALL_FAIL_REASONS, raw.failedReason);
     failedStep = reason ? `${step}:${reason}` : step;
   }
-  return { os, arch, mode, dlVersion, result, failedStep, via };
+  const installId = cleanInstallId(raw.installId);
+  return { os, arch, mode, dlVersion, result, failedStep, via, ...(installId ? { installId } : {}) };
 }
 
 /**
