@@ -139,13 +139,13 @@ import { planResetValues } from "./plan-reset.js";
 import { adminPersonPlan } from "./plan-admin.js";
 import { adminTeams } from "./team-admin.js";
 import { teamWebRoute } from "./team-invites.js";
-import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, capacityMeterFor, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, warningEmailValues, withNotices } from "./plan-limits.js";
+import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, RESET_LABEL, capacityMeterFor, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, timeLeft, warningEmailValues, withNotices } from "./plan-limits.js";
 import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, realTokenLabel } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
-import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
+import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { isDeviceId, newTryKey, parseTryKey, sameDigest, tryClaimedError, tryKeyHint, tryLimitedMessage, tryModelLimitedMessage, tryNetworkRefusal, trySettingsOf, TRY_CLAIMED_MESSAGE, TRY_DATACENTER_MESSAGE, TRY_DAILY_CAP_MESSAGE, TRY_DISABLED_MESSAGE, TRY_KEY_PREFIX, TRY_SOURCE_LIMIT_MESSAGE, TRY_UNSUPPORTED_MESSAGE, type RequestCf, type TryKeyRow, type TryKeyState, type TryLimitReason } from "./try-key.js";
 import type { ReserveMeter } from "./account-object.js";
@@ -2920,6 +2920,8 @@ export function keyView(key: ServerKeyView) {
     lastUsedAt: key.lastUsedAt === null ? null : new Date(key.lastUsedAt).toISOString(),
     /** A tool key's last tool ("cursor", "opencode"…, tool-keys.ts), null for a server key or one never used. */
     lastTool: key.lastTool,
+    /** ENG-942: this key's weekly real-token limit; null when unset. */
+    weeklyLimit: key.weeklyLimit,
   };
 }
 
@@ -2992,9 +2994,16 @@ async function keys(c: Ctx, rest: string, method: string): Promise<Response> {
  * setting for a tool key, `serverKeysAllowed` for a server key), the per-kind limit, the
  * account's state. `revokeHint`: how to revoke one, for the limit's message.
  */
-export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind: KeyKind, revokeHint: string, format: KeyFormat = "dlk"): Promise<Response> {
+export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind: KeyKind, revokeHint: string, format: KeyFormat = "dlk", rawWeeklyLimit?: unknown): Promise<Response> {
   const name = typeof rawName === "string" ? rawName.trim() : "";
   if (!KEY_NAME.test(name)) return apiError(400, "invalid_request", kind === "tool" ? "Send {name}: 1 to 64 printable characters, e.g. the tool's name." : "Send {name}: 1 to 64 printable characters, e.g. the server's hostname.");
+  let weeklyLimit: number | null = null;
+  if (rawWeeklyLimit !== undefined && rawWeeklyLimit !== null) {
+    if (typeof rawWeeklyLimit !== "number" || !Number.isSafeInteger(rawWeeklyLimit) || rawWeeklyLimit <= 0) {
+      return apiError(400, "invalid_request", "Send {weeklyLimit}: a positive whole number of tokens, or null for no limit.");
+    }
+    weeklyLimit = rawWeeklyLimit;
+  }
   const person = account(c, githubId);
   const stored = await directory(c).getPerson(githubId);
   let max = MAX_SERVER_KEYS;
@@ -3009,7 +3018,7 @@ export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind
   } else if (stored?.status === "active" && !(await serverKeysAllowed(c, githubId, stored))) {
     return serverKeysUnavailable();
   }
-  const created = await person.createKey({ name, now: c.now(), kind, max, format });
+  const created = await person.createKey({ name, now: c.now(), kind, max, format, weeklyLimit });
   if (created.ok) {
     // The account object wrote the same funnel row; INSERT OR IGNORE keeps it one.
     await recordFunnel(c, { id: `key:${githubId}:${created.view.id}`, at: c.now(), event: "key_created", account: githubId, props: { via: kind } });
@@ -7019,6 +7028,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       ...(meter ? { meter } : {}),
       ...(stopLossReservation ? { stopLossId: stopLossReservation.id } : {}),
       ...(stopLossReservation && paidPlan ? { shadowCapCounted: capacityLimitFor(capacity ?? { tier: paidPlan }, DEEPSEEK_MODEL, gate.config)?.countedTokens } : {}),
+      ...(identity.keyId !== undefined ? { keyId: identity.keyId } : {}),
     });
     if (!result.ok && stopLossReservation) {
       await stopLossCall(c, (object) => object.release({ id: stopLossReservation!.id, now: c.now() }), undefined);
@@ -7055,6 +7065,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const refusal = limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, servingState.counted, undefined, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }, capacity);
     await countLimitHit(`plan_limit:${failed.meter.model}`);
     return planRefusalResponse(refusal, quota);
+  };
+  /** ENG-942: the refusal for a key over its own weekly real-token limit (that key only). */
+  const keyLimitError = async (failed: Extract<Awaited<ReturnType<typeof reserveFor>>, { code: "key_limit" }>): Promise<Response> => {
+    await countLimitHit("key_limit");
+    const resetsAt = new Date(weekEnd(c.now())).toISOString();
+    const retryAfter = String(Math.max(1, Math.ceil((weekEnd(c.now()) - c.now()) / 1000)));
+    const message = `This API key reached its weekly limit of ${allowanceTokens(failed.limit)} tokens. Resets ${RESET_LABEL} (in ${timeLeft(c.now(), weekEnd(c.now()))}). Other keys on this account keep working.`;
+    return apiError(402, "key_limit", message, { reason: "key_limit", keyId: failed.keyId, limit: failed.limit, used: failed.used, resetsAt, retryAfterSeconds: Math.max(1, Math.ceil((weekEnd(c.now()) - c.now()) / 1000)) }, { ...quotaHeaders(failed.allowance), "retry-after": retryAfter });
   };
   let reservation = await reserveFor(pool, serving);
   // Top-ups (a DeepSeek pack or an admin grant) are the Standard entry's only (ENG-366, ENG-751):
@@ -7144,6 +7162,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   if (!reservation.ok) {
     const quota = quotaHeaders(reservation.allowance);
+    if (reservation.code === "key_limit") return await keyLimitError(reservation);
     if (reservation.code === "plan_limit") return (await planLimitError(reservation)) ?? apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quota);
     // Another coding agent's share is used up while the whole allowance isn't: say so, and that
     // Autopilot can still use the rest.
@@ -7396,7 +7415,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "failover_budget" });
       }
       const again = await reserveFor(pool, next);
-      if (!again.ok) return (again.code === "plan_limit" ? await planLimitError(again) : undefined) ?? apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(again.allowance));
+      if (!again.ok) {
+        if (again.code === "key_limit") return await keyLimitError(again);
+        return (again.code === "plan_limit" ? await planLimitError(again) : undefined) ?? apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(again.allowance));
+      }
       const response = await attempt(next.model, next.provider, again, rest);
       if (!next.fallback) return response;
       // Tell the client which model actually answered, so it can say so.
