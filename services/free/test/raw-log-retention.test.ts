@@ -117,7 +117,7 @@ describe("raw log retention", () => {
     const oldDay = (before.metrics.daily as Array<Record<string, unknown>>).find((day) => day.date === "2026-11-04")!;
     assert.deepEqual([oldDay.requests, oldDay.activePeople, oldDay.latencyP50Ms, oldDay.latencyP95Ms], [4, 2, 200, 300]);
     assert.equal((before.metrics.daily as Array<Record<string, unknown>>).find((day) => day.date === "2026-11-05")!.errorEvents, 1);
-    assert.deepEqual(before.metrics.funnel, { signedIn: 5, firstRequest: 4, firstSessionEnd: 1, activeSecondWeek: 2, firstPrOpened: 1 });
+    assert.deepEqual(before.metrics.funnel, { signedIn: 5, firstRequest: 4, firstOkRequest: 4, firstSessionEnd: 1, activeSecondWeek: 2, firstPrOpened: 1 });
     assert.deepEqual((before.people[10] as any).sessions, { count: 2, started: 2, ended: 1, totalDurationMs: 600_000, totalTurns: 6, lastEventAt: new Date(TODAY - 2 * DAY).toISOString() });
 
     await scheduled(service, PROBE_CRON);

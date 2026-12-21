@@ -1761,6 +1761,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   // ENG-706 follow-up: when a claimed try key's usage was moved into the account's week
   // (NULL until then, so a carry that failed after the claim is retried).
   ["try_keys", "carried_at", "INTEGER"],
+  // ENG-890: when the account's first successful (status ok) request happened; NULL until one.
+  ["people", "first_ok_at", "INTEGER"],
 ];
 
 /** Days of `daily_activity` whose DeepSeek cost is filled in from the request log when the column is added. */
@@ -1892,6 +1894,19 @@ export class DirectoryObject extends DurableObject {
       // ENG-706 follow-up: keys claimed before `carried_at` existed already had their usage moved.
       if (added.has("try_keys.carried_at")) {
         this.ctx.storage.sql.exec("UPDATE try_keys SET carried_at = claimed_at WHERE claimed_by IS NOT NULL AND carried_at IS NULL");
+      }
+      // ENG-890: accounts that already had an ok request in the raw request log still kept
+      // (rawLogKeepDays) get their first_ok_request funnel row and people.first_ok_at once.
+      if (added.has("people.first_ok_at")) {
+        this.ctx.storage.sql.exec(
+          `INSERT OR IGNORE INTO funnel_events (id, at, event, account, props)
+           SELECT 'first_ok:' || github_id, MIN(at), 'first_ok_request', github_id, NULL
+             FROM requests WHERE status = 'ok' GROUP BY github_id`,
+        );
+        this.ctx.storage.sql.exec(
+          `UPDATE people SET first_ok_at = (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_ok_request' AND f.account = people.github_id)
+           WHERE first_ok_at IS NULL AND EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'first_ok_request' AND f.account = people.github_id)`,
+        );
       }
       this.#migrateModelId();
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
@@ -6501,6 +6516,20 @@ export class DirectoryObject extends DurableObject {
           props: { tool: record.agent ?? (record.harness ? record.harness.replace(/^tool:/, "") : "autopilot"), model: record.model },
         });
       }
+      // ENG-890: the account's first successful (status ok) request, kept apart from the first
+      // recorded attempt above (which can be a failed or abandoned request). recordFunnelEvent's
+      // INSERT OR IGNORE returns whether this was the first, so later ok requests cost one
+      // ignored insert.
+      if (record.status === "ok") {
+        const firstOk = recordFunnelEvent(this.ctx.storage.sql, {
+          id: `first_ok:${record.githubId}`,
+          at: record.at,
+          event: "first_ok_request",
+          account: record.githubId,
+          props: { tool: record.agent ?? (record.harness ? record.harness.replace(/^tool:/, "") : "autopilot"), model: record.model },
+        });
+        if (firstOk) this.ctx.storage.sql.exec("UPDATE people SET first_ok_at = ? WHERE github_id = ? AND first_ok_at IS NULL", record.at, record.githubId);
+      }
       this.ctx.storage.sql.exec(
         `INSERT INTO upstream_daily (day, upstream, requests, errors, prompt_tokens, cached_tokens, completion_tokens, cash_usd, credit_usd) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (day, upstream) DO UPDATE SET requests = requests + 1, errors = errors + excluded.errors,
@@ -8738,9 +8767,11 @@ export class DirectoryObject extends DurableObject {
     const requested = has("SELECT github_id FROM person_totals");
     const ended = has("SELECT github_id FROM person_event_types WHERE type = 'session.end'");
     const opened = has("SELECT github_id FROM person_event_types WHERE type = 'pr.opened'");
+    const firstOk = has("SELECT github_id FROM people WHERE first_ok_at IS NOT NULL");
     const funnelOf = (ids: number[]) => ({
       signedIn: ids.length,
       firstRequest: ids.filter((id) => requested.has(id)).length,
+      firstOkRequest: ids.filter((id) => firstOk.has(id)).length,
       firstSessionEnd: ids.filter((id) => ended.has(id)).length,
       activeSecondWeek: ids.filter((id) => (weeksByPerson.get(id)?.size ?? 0) >= 2).length,
       firstPrOpened: ids.filter((id) => opened.has(id)).length,
@@ -8755,9 +8786,11 @@ export class DirectoryObject extends DurableObject {
     // first pick (self-reported), else unknown. The time comes from `people.first_request_at`
     // (written with that same funnel row); `withFirstRequestAt` says how many of each week's
     // sign-ups carry it (it is never backfilled from the raw request log, so older sign-ups may
-    // have made a request without a stored time).
-    const signupPeople = sql.exec<{ github_id: number; admitted_at: number; first_request_at: number | null; signup_source: string | null; signup_campaign: string | null }>(
-      "SELECT github_id, admitted_at, first_request_at, signup_source, signup_campaign FROM people WHERE admitted_at >= ? AND admitted_at < ?",
+    // have made a request without a stored time). The same split for the first successful (status
+    // ok) request (`first_ok_request` row, `people.first_ok_at`) is reported as `firstOkRequest`
+    // and `medianMinutesToFirstOk`.
+    const signupPeople = sql.exec<{ github_id: number; admitted_at: number; first_request_at: number | null; first_ok_at: number | null; signup_source: string | null; signup_campaign: string | null }>(
+      "SELECT github_id, admitted_at, first_request_at, first_ok_at, signup_source, signup_campaign FROM people WHERE admitted_at >= ? AND admitted_at < ?",
       from,
       until,
     ).toArray();
@@ -8788,16 +8821,20 @@ export class DirectoryObject extends DurableObject {
       const mid = Math.floor(sorted.length / 2);
       return round(sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2, 1);
     };
-    const signupWeeks = new Map<number, { signedUp: number; firstRequest: number; withFirstRequestAt: number; times: number[]; agents: Map<string, number>; agentFrom: { funnel: number; pick: number; unknown: number }; sources: Map<string, number>; campaigns: Map<string, number> }>();
+    const signupWeeks = new Map<number, { signedUp: number; firstRequest: number; withFirstRequestAt: number; firstOk: number; firstOkTimes: number[]; times: number[]; agents: Map<string, number>; agentFrom: { funnel: number; pick: number; unknown: number }; sources: Map<string, number>; campaigns: Map<string, number> }>();
     for (const person of signupPeople) {
       const week = weekStart(person.admitted_at);
-      const row = signupWeeks.get(week) ?? { signedUp: 0, firstRequest: 0, withFirstRequestAt: 0, times: [] as number[], agents: new Map(), agentFrom: { funnel: 0, pick: 0, unknown: 0 }, sources: new Map(), campaigns: new Map() };
+      const row = signupWeeks.get(week) ?? { signedUp: 0, firstRequest: 0, withFirstRequestAt: 0, firstOk: 0, firstOkTimes: [] as number[], times: [] as number[], agents: new Map(), agentFrom: { funnel: 0, pick: 0, unknown: 0 }, sources: new Map(), campaigns: new Map() };
       signupWeeks.set(week, row);
       row.signedUp++;
       if (requested.has(person.github_id)) row.firstRequest++;
       if (person.first_request_at !== null) {
         row.withFirstRequestAt++;
         row.times.push(Math.max(0, person.first_request_at - person.admitted_at) / 60_000);
+      }
+      if (person.first_ok_at !== null) {
+        row.firstOk++;
+        row.firstOkTimes.push(Math.max(0, person.first_ok_at - person.admitted_at) / 60_000);
       }
       const ran = funnelAgent.get(person.github_id);
       const picked = firstPicks.get(person.github_id);
@@ -8846,6 +8883,8 @@ export class DirectoryObject extends DurableObject {
         firstRequest: row.firstRequest,
         withFirstRequestAt: row.withFirstRequestAt,
         medianMinutesToFirstRequest: median(row.times),
+        firstOkRequest: row.firstOk,
+        medianMinutesToFirstOk: median(row.firstOkTimes),
         firstAgent: topCounts(row.agents, "agent"),
         firstAgentFrom: row.agentFrom,
         source: topCounts(row.sources, "source"),

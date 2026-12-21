@@ -2731,6 +2731,7 @@ a refused chat request, from `refused_days`); `GET /admin/metrics` has it as
 
 **First request and first touch, per sign-up week** (ENG-88): `GET /admin/metrics` returns
 `signupFirst: [{signupWeek, signedUp, firstRequest, withFirstRequestAt, medianMinutesToFirstRequest,
+firstOkRequest, medianMinutesToFirstOk,
 firstAgent: [{agent, people}], firstAgentFrom: {funnel, pick, unknown}, source: [{source, people}],
 campaign: [{campaign, people}]}]`, one row per Monday (UTC) with sign-ups in the window. The time
 comes from `people.first_request_at`, written once when the account's first served request records
@@ -2741,7 +2742,7 @@ actually ran); where it has none, the dl router's first pick (`agent_pick_people
 else `unknown`. `firstAgentFrom` counts which source each person's row used. `source`/`campaign`
 come from `people.signup_source`/`signup_campaign`, copied once at admission from a dl.new
 sign-up link's `utm_*` tags; a sign-up with none (a CLI sign-in, a paid web checkout) stays NULL
-and is shown as `unknown`, never dropped. The top 5 of each list show, the rest as `other`.
+and is shown as `unknown`, never dropped. The top 5 of each list show, the rest as `other`. ENG-890: firstOkRequest and medianMinutesToFirstOk are the same over the first successful (status ok) request: people.first_ok_at and the first_ok_request funnel row (written once, on the first status ok request) — firstRequest stays the first recorded attempt, which can be a failed or abandoned request. first_ok_at was backfilled once from the raw request log still kept (rawLogKeepDays), so older weeks read 0 and null.
 
 **Upstreams** (`upstreams.csv`): per upstream for today, this week and all time: requests,
 errors, median and p90 time to first token, median time to first byte, cache-hit share, tokens,
