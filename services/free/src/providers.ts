@@ -272,6 +272,8 @@ export type RegistrySettingsConfig = {
   selectorMaxSampleAgeMs: number;
   /** ENG-815: how often (ms) the shadow selector evaluates and logs (default 60000). */
   selectorEvaluationIntervalMs: number;
+  /** ENG-815 dwell: consecutive evaluations a challenger must lead before first choice switches on paid/internal (default 5; 0/1 = no dwell; free is unchanged). */
+  selectorDwellEvaluations: number;
   /** GLM 5.3 Flash's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
   "modelPersonWeeklyUsd.glm-5.3-flash": number | undefined;
   /** Kimi K3.1 Pro's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
@@ -446,6 +448,7 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   selectorMinReliabilityAttempts: 5,
   selectorMaxSampleAgeMs: 1_800_000,
   selectorEvaluationIntervalMs: 60_000,
+  selectorDwellEvaluations: 5,
   "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
   "modelPersonWeeklyUsd.kimi-k3.1-pro": 0.25,
   "providerStatus.openrelay": "paused",

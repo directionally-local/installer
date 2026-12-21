@@ -1205,6 +1205,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     selectorMinReliabilityAttempts: whole(env.SELECTOR_MIN_RELIABILITY_ATTEMPTS, d.selectorMinReliabilityAttempts, "SELECTOR_MIN_RELIABILITY_ATTEMPTS"),
     selectorMaxSampleAgeMs: whole(env.SELECTOR_MAX_SAMPLE_AGE_MS, d.selectorMaxSampleAgeMs, "SELECTOR_MAX_SAMPLE_AGE_MS"),
     selectorEvaluationIntervalMs: whole(env.SELECTOR_EVALUATION_INTERVAL_MS, d.selectorEvaluationIntervalMs, "SELECTOR_EVALUATION_INTERVAL_MS"),
+    selectorDwellEvaluations: whole(env.SELECTOR_DWELL_EVALUATIONS, d.selectorDwellEvaluations, "SELECTOR_DWELL_EVALUATIONS"),
     "modelPersonWeeklyUsd.glm-5.3-flash": usd(env.GLM_5_3_FLASH_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.glm-5.3-flash"]!, "GLM_5_3_FLASH_PERSON_WEEKLY_USD"),
     "modelPersonWeeklyUsd.kimi-k3.1-pro": usd(env.KIMI_PERSON_WEEKLY_USD, d["modelPersonWeeklyUsd.kimi-k3.1-pro"]!, "KIMI_PERSON_WEEKLY_USD"),
     "providerStatus.openrelay": status("OPENRELAY_STATUS", d["providerStatus.openrelay"]),

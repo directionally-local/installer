@@ -34,7 +34,7 @@ import type { ConversationServe } from "./conversation-affinity.js";
 import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend, type RegistrySettingsConfig } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
 import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierOrder, tierStateKey, ultraFastStatus, type PublicSpeed, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
-import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
+import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorDwellState, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
 import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
@@ -608,6 +608,7 @@ export interface RoutingShadowAdmin {
     baselineWindowMs: number;
     evaluationIntervalMs: number;
     switchEvaluations: number;
+    dwellEvaluations: number;
     minSuccessPercent: number;
     minTokensPerSecond: Record<SpeedTier, number>;
     targetTokensPerSecond: Record<SpeedTier, number>;
@@ -645,6 +646,19 @@ export interface RoutingShadowAdmin {
     candidates: unknown;
     recentWindowMs: number;
     baselineWindowMs: number;
+  }>;
+  /** ENG-815 dwell counters per model and tier (since the first shadow evaluation on this state). */
+  summary: Array<{
+    model: string;
+    tier: string;
+    firstChoice: string | null;
+    challenger: string | null;
+    streak: number;
+    switches: number;
+    dwellHolds: number;
+    evaluations: number;
+    since: string | null;
+    updatedAt: string | null;
   }>;
 }
 
@@ -5263,6 +5277,14 @@ export class DirectoryObject extends DurableObject {
         .map((row) => [tierStateKey(row.model, row.tier as SpeedTier, row.provider), row]),
     );
     const tieredOrders = new Map(this.#tierOrderRows().map((row) => [`${row.model}|${row.tier}`, row]));
+    const choiceRows = new Map(
+      sql
+        .exec<{ model: string; tier: string; first_choice: string | null; challenger: string | null; streak: number; switches: number; dwell_holds: number; evaluations: number; since: number; updated_at: number }>(
+          "SELECT model, tier, first_choice, challenger, streak, switches, dwell_holds, evaluations, since, updated_at FROM selector_shadow_choice",
+        )
+        .toArray()
+        .map((row) => [`${row.model}|${row.tier}`, row]),
+    );
     const parseBackups = (raw: string | undefined): string[] => {
       if (!raw) return [];
       try {
@@ -5283,6 +5305,11 @@ export class DirectoryObject extends DurableObject {
           const row = stateRows.get(tierStateKey(model.id, tier, provider));
           if (row) previousStates[provider] = { below: row.below === 1, streak: row.streak };
         }
+        const choiceKey = `${model.id}|${tier}`;
+        const previousChoiceRow = choiceRows.get(choiceKey);
+        const previousChoice: SelectorDwellState | undefined = previousChoiceRow
+          ? { first: previousChoiceRow.first_choice, challenger: previousChoiceRow.challenger, streak: previousChoiceRow.streak }
+          : undefined;
         const decision = evaluateSelectorTier({
           modelId: model.id,
           tier,
@@ -5290,6 +5317,42 @@ export class DirectoryObject extends DurableObject {
           candidates: providers.map(({ provider, order }) => ({ provider, usable: ready.has(provider), order })),
           metrics,
           previousStates,
+          previousChoice,
+        });
+        const prevFirst = previousChoiceRow?.first_choice ?? null;
+        const nextFirst = decision.first ?? null;
+        const switchedCount = (previousChoiceRow?.switches ?? 0) + (previousChoiceRow !== undefined && prevFirst !== null && prevFirst !== nextFirst ? 1 : 0);
+        const dwellHolds = (previousChoiceRow?.dwell_holds ?? 0) + (decision.dwell.held ? 1 : 0);
+        const evaluations = (previousChoiceRow?.evaluations ?? 0) + 1;
+        const since = previousChoiceRow?.since ?? now;
+        sql.exec(
+          `INSERT INTO selector_shadow_choice (model, tier, first_choice, challenger, streak, switches, dwell_holds, evaluations, since, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (model, tier) DO UPDATE SET first_choice = excluded.first_choice, challenger = excluded.challenger,
+             streak = excluded.streak, switches = excluded.switches, dwell_holds = excluded.dwell_holds,
+             evaluations = excluded.evaluations, updated_at = excluded.updated_at`,
+          model.id,
+          tier,
+          decision.choice.first,
+          decision.choice.challenger,
+          decision.choice.streak,
+          switchedCount,
+          dwellHolds,
+          evaluations,
+          since,
+          now,
+        );
+        choiceRows.set(choiceKey, {
+          model: model.id,
+          tier,
+          first_choice: decision.choice.first,
+          challenger: decision.choice.challenger,
+          streak: decision.choice.streak,
+          switches: switchedCount,
+          dwell_holds: dwellHolds,
+          evaluations,
+          since,
+          updated_at: now,
         });
         for (const candidate of decision.candidates) {
           sql.exec(
@@ -6411,6 +6474,24 @@ export class DirectoryObject extends DurableObject {
       latest.push(row);
     }
     const usePerAttempt = (policy as Partial<RegistrySettingsConfig>).selectorUsePerAttempt === true;
+    const iso = (at: number | null | undefined): string | null => (typeof at === "number" && at > 0 ? new Date(at).toISOString() : null);
+    const summary = this.ctx.storage.sql
+      .exec<{ model: string; tier: string; first_choice: string | null; challenger: string | null; streak: number; switches: number; dwell_holds: number; evaluations: number; since: number; updated_at: number }>(
+        "SELECT model, tier, first_choice, challenger, streak, switches, dwell_holds, evaluations, since, updated_at FROM selector_shadow_choice ORDER BY model, tier",
+      )
+      .toArray()
+      .map((row) => ({
+        model: row.model,
+        tier: row.tier,
+        firstChoice: row.first_choice,
+        challenger: row.challenger,
+        streak: row.streak,
+        switches: row.switches,
+        dwellHolds: row.dwell_holds,
+        evaluations: row.evaluations,
+        since: iso(row.since),
+        updatedAt: iso(row.updated_at),
+      }));
     return {
       enabled: policy.adaptiveSelectorShadow === true,
       quality: usePerAttempt ? "per_attempt" : "approximate",
@@ -6420,6 +6501,7 @@ export class DirectoryObject extends DurableObject {
         baselineWindowMs: rules.baselineWindowMs,
         evaluationIntervalMs: rules.evaluationIntervalMs,
         switchEvaluations: rules.switchEvaluations,
+        dwellEvaluations: rules.dwellEvaluations,
         minSuccessPercent: rules.minSuccessPercent,
         minTokensPerSecond: rules.minTokensPerSecond,
         targetTokensPerSecond: rules.targetTokensPerSecond,
@@ -6428,6 +6510,7 @@ export class DirectoryObject extends DurableObject {
       },
       latest,
       recent,
+      summary,
     };
   }
 
