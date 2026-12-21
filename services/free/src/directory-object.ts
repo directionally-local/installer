@@ -29,10 +29,10 @@ import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, queueStartedAlert, totalSpendAlert, weeklySpendAlert, type Alert, type DigestUsage, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { DIRECTORY_MODEL_COLUMNS, hasLegacyDirectoryKeys, hasStoredModelId, MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
-import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, observedTierSpeed, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, recentMeasures, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type SpeedMeasure, type TierSpeedStat, type UpstreamModelUsage } from "./provider-store.js";
+import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, observedSpeedMedian, observedTierSpeed, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, recentMeasures, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type SpeedMeasure, type TierSpeedStat, type UpstreamModelUsage } from "./provider-store.js";
 import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend, type RegistrySettingsConfig } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
-import { nextTierProviderState, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierOrder, tierStateKey, ultraFastStatus, type SpeedTier, type TieredProviderState, type TieredRoutingView, type TieredSpeedRules } from "./tiered-speed-routing.js";
+import { nextTierProviderState, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierOrder, tierStateKey, ultraFastStatus, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
@@ -673,6 +673,8 @@ export interface TieredSpeedRoutingAdmin {
   }>;
   /** ENG-914 observed Standard DeepSeek 1214 speed per caller speed tier. */
   observedSpeed: { model: string; days: number; since: string; until: string; tiers: TierSpeedStat[] };
+  /** ENG-940 completed non-internal Ultra Fast requests, using the observedSpeed window. */
+  observedUltraFast: { model: string; days: number; since: string; until: string; samples: number; medianToksPerSec: number | null };
   /** ENG-904 Ultra Fast monitoring: the measured median and whether it is below the floor/target (routing unchanged). */
   ultraFast: {
     model: string;
@@ -694,7 +696,8 @@ export interface TieredSpeedRoutingAdmin {
  * ENG-940: the public speed figures (GET /v1/speed, and `speed` on GET /v1/plans and /web/plans):
  * the typical tok/s a caller gets on Standard DeepSeek 1214 by plan tier over the last `days` UTC
  * days (median of completed requests, rounded down so we never promise more than we measured),
- * and Ultra Fast's measured median (routing.tiered.ultraFast). Null for a tier with no samples.
+ * and Ultra Fast's completed non-internal request median (routing.tiered.observedUltraFast).
+ * Free and paid are both null unless their floored medians are positive and paid > free.
  */
 export interface PublicSpeed {
   model: string;
@@ -706,7 +709,7 @@ export interface PublicSpeed {
     free: number | null;
     /** Starter, Plus and Max (active paid plans; trials count as free). */
     paid: number | null;
-    /** Ultra Fast: its own measured median, not part of the Standard tier split. */
+    /** Ultra Fast: completed non-internal requests (legacy NULL tiers included), never probes. */
     ultrafast: number | null;
   };
 }
@@ -4911,21 +4914,6 @@ export class DirectoryObject extends DurableObject {
     return measures;
   }
 
-  /**
-   * ENG-940: the recent-window and 24h speed measures tiered routing reads, and Ultra Fast's
-   * measured median from them. The admin view (routing.tiered.ultraFast) and the public
-   * GET /v1/speed read the same numbers.
-   */
-  #speedMeasures(now: number, policy: Policy): { rules: TieredSpeedRules; measures: Map<string, SpeedMeasure>; dayMeasures: Map<string, ModelMeasure>; ultraRecent: SpeedMeasure | undefined; ultraDay: ModelMeasure | undefined; ultraTps: number | null } {
-    const rules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
-    const measures = this.#recentMeasures(now, rules.measureWindowMs);
-    const dayMeasures = this.#performanceMeasures(now);
-    const ultraKey = measureKey(ULTRAFAST_MODEL, "fireworks", "luminal");
-    const ultraRecent = measures.get(ultraKey);
-    const ultraDay = dayMeasures.get(ultraKey);
-    return { rules, measures, dayMeasures, ultraRecent, ultraDay, ultraTps: ultraRecent?.tokensPerSecond ?? ultraDay?.tokensPerSecond ?? null };
-  }
-
   #tierStateRows(): Array<{ model: string; tier: string; provider: string; below: number; streak: number; tokens_per_second: number | null; source: string | null; samples: number | null; measured_at: number | null; evaluated_at: number }> {
     return this.ctx.storage.sql
       .exec<{ model: string; tier: string; provider: string; below: number; streak: number; tokens_per_second: number | null; source: string | null; samples: number | null; measured_at: number | null; evaluated_at: number }>(
@@ -5079,7 +5067,13 @@ export class DirectoryObject extends DurableObject {
 
   /** ENG-904: the admin view of tiered speed routing (#providersAdmin), computed on demand. */
   #tieredSpeedAdmin(now: number, policy: Policy, usageDays = 7): TieredSpeedRoutingAdmin {
-    const { rules, measures, dayMeasures, ultraRecent, ultraDay, ultraTps } = this.#speedMeasures(now, policy);
+    const rules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
+    const measures = this.#recentMeasures(now, rules.measureWindowMs);
+    const dayMeasures = this.#performanceMeasures(now);
+    const ultraKey = measureKey(ULTRAFAST_MODEL, "fireworks", "luminal");
+    const ultraRecent = measures.get(ultraKey);
+    const ultraDay = dayMeasures.get(ultraKey);
+    const ultraTps = ultraRecent?.tokensPerSecond ?? ultraDay?.tokensPerSecond ?? null;
     const config = policy as unknown as ProviderConfig;
     const spend: ProviderSpend = { ...providerSpend(this.ctx.storage.sql, now, this.#spendSync(now)), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
     const measuresRecord = Object.fromEntries(measures);
@@ -5169,6 +5163,10 @@ export class DirectoryObject extends DurableObject {
       },
       models,
       observedSpeed: { model: DEEPSEEK_MODEL, days: usageDays, since: new Date(sinceMs).toISOString(), until: new Date(now).toISOString(), tiers: observedTiers },
+      observedUltraFast: {
+        model: ULTRAFAST_MODEL, days: usageDays, since: new Date(sinceMs).toISOString(), until: new Date(now).toISOString(),
+        ...observedSpeedMedian(this.ctx.storage.sql, { since: sinceMs, until: now, modelId: ULTRAFAST_MODEL, audience: "non-internal" }),
+      },
       ultraFast: {
         model: ULTRAFAST_MODEL,
         provider: "fireworks",
@@ -5960,23 +5958,25 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * ENG-940: the public speed figures, from the same data as /admin/providers' routing.tiered
-   * (observedSpeed and ultraFast): each plan tier's median tok/s over the last `days` UTC days,
-   * rounded down, kept a minute in memory.
+   * (observedSpeed and observedUltraFast): completed-request medians over the last `days` UTC
+   * days, rounded down, kept ten minutes in memory. Backwards clocks invalidate the cache.
    */
-  async publicSpeed(now: number, envPolicy: Policy, days = 7): Promise<PublicSpeed> {
+  async publicSpeed(now: number, _envPolicy: Policy, days = 7): Promise<PublicSpeed> {
     const cached = this.#publicSpeedCache;
-    if (cached && cached.days === days && now >= cached.at && now - cached.at < PERFORMANCE_MEASURE_TTL_MS) return cached.value;
-    const policy = this.#policy(envPolicy);
+    if (cached && cached.days === days && now >= cached.at && now - cached.at < 10 * 60_000) return cached.value;
     const { sinceMs, observedTiers } = this.#observedSpeed(now, days);
-    const { ultraTps } = this.#speedMeasures(now, policy);
-    const floor = (value: number | null | undefined): number | null => (typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : null);
+    const ultra = observedSpeedMedian(this.ctx.storage.sql, { since: sinceMs, until: now, modelId: ULTRAFAST_MODEL, audience: "non-internal" });
+    const floor = (value: number | null | undefined): number | null => (typeof value === "number" && Number.isFinite(value) && Math.floor(value) > 0 ? Math.floor(value) : null);
     const median = (tier: SpeedTier): number | null => floor(observedTiers.find((stat) => stat.tier === tier)?.medianToksPerSec);
+    const free = median("free");
+    const paid = median("paid");
+    const validPair = free !== null && paid !== null && paid > free;
     const value: PublicSpeed = {
       model: DEEPSEEK_MODEL,
       days,
       since: new Date(sinceMs).toISOString(),
       until: new Date(now).toISOString(),
-      typical: { free: median("free"), paid: median("paid"), ultrafast: floor(ultraTps) },
+      typical: { free: validPair ? free : null, paid: validPair ? paid : null, ultrafast: floor(ultra.medianToksPerSec) },
     };
     this.#publicSpeedCache = { at: now, days, value };
     return value;

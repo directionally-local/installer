@@ -67,10 +67,17 @@ No auth. What the plan cards show.
 - `speed` (ENG-940): the typical tok/s per plan tier over the last `days` UTC days (today
   included): `free` and `paid` are the two-middle medians of completed Standard DeepSeek 1214
   requests by caller tier (`routing.tiered.observedSpeed` on `/admin/providers`), and `ultrafast`
-  is Ultra Fast's own measured median (`routing.tiered.ultrafast` on `/admin/providers`), each
-  rounded **down** so a displayed number is never above what was measured. `null` for a tier with
-  no samples yet; `internal` accounts never appear. `GET /v1/speed` returns the same object alone
-  (public, 60 s cache); `/v1/plans` carries the same `speed` field.
+  is the completed-request median for the Ultra Fast model (`routing.tiered.observedUltraFast`),
+  never probes or the separate `routing.tiered.ultraFast` monitoring figures. All use the same
+  `[since, until)` window, successful (`status = 'ok'`) requests with at least 100 completion
+  tokens and known latency/TTFT with positive latency minus TTFT; tok/s excludes TTFT.
+  Ultra Fast excludes both admin rows and internal-tier rows, but includes legacy NULL tiers.
+  Each median is rounded **down**; Free and Paid are **both null** unless both floored numbers
+  are positive and Paid > Free. Ultra Fast is null without a positive floored median.
+  `observedUltraFast` exposes `model/days/since/until/samples/medianToksPerSec` for admin verification.
+  The public object is cached in memory for 10 minutes (a backwards clock invalidates it).
+  `GET /v1/speed` returns it alone with `Cache-Control: public, max-age=600`;
+  `/v1/plans` carries the same `speed` field but retains its existing HTTP cache policy.
 
 - `tokensPerWeek` is **real** tokens at the assumed caching mix (what the page shows, always with
   `caching.label`); `countedTokensPerWeek` is what is enforced. Both come from part B's
