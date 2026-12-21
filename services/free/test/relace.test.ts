@@ -69,11 +69,12 @@ describe("Relace: settings", () => {
     assert.equal(settings.optIn, false);
     assert.equal(settings.plans, "all");
     assert.deepEqual(settings.models, []);
-    assert.equal(defaults.relaceFirstByteTimeoutSeconds, 30);
+    assert.equal(defaults.relaceFirstByteTimeoutSeconds, 12);
+    assert.equal(defaults.relaceNonStreamTimeoutSeconds, 12);
   });
 
   it("reads its env names, including the first-byte timeout", () => {
-    const config = readFreeConfig({ ...BASE_ENV, ...FIRST, RELACE_CREDIT_USD: "500", RELACE_PERSON_WEEKLY_USD: "none", RELACE_FIRST_BYTE_TIMEOUT_SECONDS: "45" });
+    const config = readFreeConfig({ ...BASE_ENV, ...FIRST, RELACE_CREDIT_USD: "500", RELACE_PERSON_WEEKLY_USD: "none", RELACE_FIRST_BYTE_TIMEOUT_SECONDS: "45", RELACE_NON_STREAM_TIMEOUT_SECONDS: "45" });
     const settings = providerSettings(config, "relace");
     assert.equal(settings.status, "on");
     assert.equal(settings.creditUsd, 500);
@@ -81,6 +82,7 @@ describe("Relace: settings", () => {
     assert.deepEqual(settings.models, [MODEL]);
     assert.equal(config.relaceApiKey, KEY);
     assert.equal(config.relaceFirstByteTimeoutSeconds, 45);
+    assert.equal(config.relaceNonStreamTimeoutSeconds, 45);
   });
 
   it("is the third first-choice upstream of DeepSeek, after Open Relay and DeepInfra and before Luminal", () => {

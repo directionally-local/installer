@@ -1510,18 +1510,22 @@ const TIMEOUT_UPSTREAM_COOLDOWN_S = 30;
  */
 export const FAILOVER_BUDGET_MS = 45_000;
 
-/** The first-byte timeout in milliseconds a request to `provider` actually uses. */
-export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, config: FreeConfig, promptEstimate: number): number {
+/**
+ * The first-byte timeout in milliseconds a request to `provider` actually uses. ENG-817: the
+ * providers that split their timeouts use the non-stream one for a non-stream request (`stream`
+ * false), so the failover budget is not clipped to the shorter streaming timeout.
+ */
+export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, config: FreeConfig, promptEstimate: number, stream = true): number {
   let seconds = 0;
   if (provider === "openai") seconds = config.openaiFirstByteTimeoutSeconds;
   else if (provider === "luminal") seconds = luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate);
-  else if (provider === "openrelay") seconds = config.openrelayFirstByteTimeoutSeconds;
-  else if (provider === "deepinfra") seconds = config.deepinfraFirstByteTimeoutSeconds;
-  else if (provider === "relace") seconds = config.relaceFirstByteTimeoutSeconds;
-  else if (provider === "inferact") seconds = config.inferactFirstByteTimeoutSeconds;
+  else if (provider === "openrelay") seconds = stream ? config.openrelayFirstByteTimeoutSeconds : config.openrelayNonStreamTimeoutSeconds;
+  else if (provider === "deepinfra") seconds = stream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds;
+  else if (provider === "relace") seconds = stream ? config.relaceFirstByteTimeoutSeconds : config.relaceNonStreamTimeoutSeconds;
+  else if (provider === "inferact") seconds = stream ? config.inferactFirstByteTimeoutSeconds : config.inferactNonStreamTimeoutSeconds;
   else if (provider === "autoloops") seconds = config.autoloopsFirstByteTimeoutSeconds;
   else if (provider === "fireworks") seconds = config.fireworksFirstByteTimeoutSeconds;
-  else if (provider === "openrouter") seconds = registryOpenRouterModel(model, config) ? config.deepinfraFirstByteTimeoutSeconds : 0;
+  else if (provider === "openrouter") seconds = registryOpenRouterModel(model, config) ? (stream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds) : 0;
   return Math.round(seconds * 1000);
 }
 
@@ -1531,14 +1535,14 @@ export function failoverBudgetMs(primaryTimeoutMs: number, backupTimeoutMs: numb
 }
 
 /** The failover budget for one request, scaled to its primary and next-hop first-byte timeouts. */
-function requestFailoverBudgetMs(model: FreeModel, provider: Upstream, backups: readonly Upstream[] | undefined, config: FreeConfig, promptEstimate: number): number {
-  const primaryTimeoutMs = firstByteTimeoutMsFor(provider, model, config, promptEstimate);
+function requestFailoverBudgetMs(model: FreeModel, provider: Upstream, backups: readonly Upstream[] | undefined, config: FreeConfig, promptEstimate: number, stream = true): number {
+  const primaryTimeoutMs = firstByteTimeoutMsFor(provider, model, config, promptEstimate, stream);
   const nextProvider = backups?.[0];
   const fallback = nextProvider === undefined ? fallbackOf(model.id) : undefined;
   const backupTimeoutMs = nextProvider !== undefined
-    ? firstByteTimeoutMsFor(nextProvider, model, config, promptEstimate)
+    ? firstByteTimeoutMsFor(nextProvider, model, config, promptEstimate, stream)
     : fallback !== undefined
-      ? firstByteTimeoutMsFor(fallback.provider, fallback, config, promptEstimate)
+      ? firstByteTimeoutMsFor(fallback.provider, fallback, config, promptEstimate, stream)
       : 0;
   return failoverBudgetMs(primaryTimeoutMs, backupTimeoutMs);
 }
@@ -6432,7 +6436,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
   const sessionKey = sessionKeyOf(c.request.headers, body, input.sessionHint);
   const user = `dl-${(await sha256Hex(`try:${tryKeyId}`)).slice(0, 32)}`;
   const started = now;
-  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, config, promptEstimate);
+  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, config, promptEstimate, stream);
   const settings = trySettingsOf(config);
   const reserveTry = async (model: FreeModel, provider: Upstream): Promise<{ reservationId: string; maxTokens: number; remainingCounted: number; expiresAt: number } | Response> => {
     const out = await dir.reserveTry({
@@ -6504,16 +6508,27 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
     }
     if (provider === "openrelay") {
       const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey ?? `day:${dayStart(c.now())}`) : undefined;
-      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.openrelayFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(config.openrelayFirstByteTimeoutSeconds * 1000), reservedAllowance, ...(cacheKey ? { cacheKey } : {}), ...(retryNext ? { retry: retryNext } : {}) });
+      const relayMs = (stream ? config.openrelayFirstByteTimeoutSeconds : config.openrelayNonStreamTimeoutSeconds) * 1000;
+      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: stream ? config.openrelayFirstByteTimeoutSeconds : config.openrelayNonStreamTimeoutSeconds, timeoutMs: hopTimeoutMs(relayMs), reservedAllowance, ...(cacheKey ? { cacheKey } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
-    if (provider === "deepinfra") return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(config.deepinfraFirstByteTimeoutSeconds * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
-    if (provider === "relace") return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.relaceFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(config.relaceFirstByteTimeoutSeconds * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
-    if (provider === "inferact") return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.inferactFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(config.inferactFirstByteTimeoutSeconds * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    if (provider === "deepinfra") {
+      const sec = stream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds;
+      return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    }
+    if (provider === "relace") {
+      const sec = stream ? config.relaceFirstByteTimeoutSeconds : config.relaceNonStreamTimeoutSeconds;
+      return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    }
+    if (provider === "inferact") {
+      const sec = stream ? config.inferactFirstByteTimeoutSeconds : config.inferactNonStreamTimeoutSeconds;
+      return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+    }
     if (provider === "autoloops") return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(config.autoloopsFirstByteTimeoutSeconds * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "fireworks") return fireworksChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.fireworksFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(config.fireworksFirstByteTimeoutSeconds * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "luminal") return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate), timeoutMs: hopTimeoutMs(luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate) * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     if (provider === "openrouter" && registryOpenRouterModel(model, config)) {
-      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: config.deepinfraFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(config.deepinfraFirstByteTimeoutSeconds * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
+      const sec = stream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds;
+      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     }
     return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance, failingHosts });
   };
@@ -7429,7 +7444,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const cooldownMs = gate.config.openRouterHostCooldownMinutes * 60_000;
   const failingHosts = cooldownMs > 0 && serving.provider === "openrouter" ? await hosts(c).failingHosts(c.now() - cooldownMs) : [];
   const started = c.now();
-  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate);
+  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, stream);
   const trustSession = sessionId ?? (identity.harnessKeyId ? `harness:${identity.harnessKeyId}` : undefined);
 
   /**
@@ -7648,16 +7663,20 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // With no session id, a key must still be prune-safe: the same per-week day bucket the plan
       // notices use, never an invented constant and never a raw Date (plan_meters keeps one week).
       const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey ?? `day:${dayStart(c.now())}`) : undefined;
-      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.openrelayFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(gate.config.openrelayFirstByteTimeoutSeconds * 1000), reservedAllowance: res.allowance, ...(cacheKey ? { cacheKey } : {}), ...(retry ? { retry } : {}) });
+      const relaySec = stream ? gate.config.openrelayFirstByteTimeoutSeconds : gate.config.openrelayNonStreamTimeoutSeconds;
+      return openRelayChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: relaySec, timeoutMs: hopTimeoutMs(relaySec * 1000), reservedAllowance: res.allowance, ...(cacheKey ? { cacheKey } : {}), ...(retry ? { retry } : {}) });
     }
     if (provider === "deepinfra") {
-      return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(gate.config.deepinfraFirstByteTimeoutSeconds * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      const sec = stream ? gate.config.deepinfraFirstByteTimeoutSeconds : gate.config.deepinfraNonStreamTimeoutSeconds;
+      return deepinfraChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "relace") {
-      return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.relaceFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(gate.config.relaceFirstByteTimeoutSeconds * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      const sec = stream ? gate.config.relaceFirstByteTimeoutSeconds : gate.config.relaceNonStreamTimeoutSeconds;
+      return relaceChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "inferact") {
-      return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.inferactFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(gate.config.inferactFirstByteTimeoutSeconds * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      const sec = stream ? gate.config.inferactFirstByteTimeoutSeconds : gate.config.inferactNonStreamTimeoutSeconds;
+      return inferactChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "autoloops") {
       return autoloopsChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.autoloopsFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(gate.config.autoloopsFirstByteTimeoutSeconds * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
@@ -7670,7 +7689,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return luminalChat(c, { model, body, stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: luminalFirstByteTimeoutForPrompt(gate.config.luminalFirstByteTimeoutSeconds, promptEstimate), timeoutMs: hopTimeoutMs(luminalFirstByteTimeoutForPrompt(gate.config.luminalFirstByteTimeoutSeconds, promptEstimate) * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     if (provider === "openrouter" && registryOpenRouterModel(model, gate.config)) {
-      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.deepinfraFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(gate.config.deepinfraFirstByteTimeoutSeconds * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
+      const sec = stream ? gate.config.deepinfraFirstByteTimeoutSeconds : gate.config.deepinfraNonStreamTimeoutSeconds;
+      return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
     return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance: res.allowance, failingHosts });
   };

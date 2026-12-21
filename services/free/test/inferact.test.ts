@@ -65,7 +65,8 @@ describe("Inferact: disabled registration and settings", () => {
       const config = readFreeConfig({ ...BASE_ENV, ...vars });
       assert.deepEqual(providerSettings(config, "inferact"), { status: "paused", creditUsd: 0, weeklyCreditUsd: 0, personWeeklyUsd: 0.5, optIn: false, plans: "all", models: [] });
       assert.equal(config[SHARE], 0);
-      assert.equal(config.inferactFirstByteTimeoutSeconds, 30);
+      assert.equal(config.inferactFirstByteTimeoutSeconds, 12);
+      assert.equal(config.inferactNonStreamTimeoutSeconds, 20);
       assert.deepEqual(firstChoiceUpstreams(config, modelById(MODEL)!, { usedUsd: {}, weekUsd: {} }), []);
       assert.equal(firstChoiceFor(config, modelById(MODEL)!, "inferact", 100), false);
     }
@@ -85,9 +86,10 @@ describe("Inferact: disabled registration and settings", () => {
   });
 
   it("reads env and validates/applies runtime settings without changing other providers", () => {
-    const config = readFreeConfig({ ...BASE_ENV, ...FIRST, INFERACT_FIRST_BYTE_TIMEOUT_SECONDS: "0.05", INFERACT_PERSON_WEEKLY_USD: "none" });
+    const config = readFreeConfig({ ...BASE_ENV, ...FIRST, INFERACT_FIRST_BYTE_TIMEOUT_SECONDS: "0.05", INFERACT_NON_STREAM_TIMEOUT_SECONDS: "0.05", INFERACT_PERSON_WEEKLY_USD: "none" });
     assert.equal(config.inferactApiKey, KEY);
     assert.equal(config.inferactFirstByteTimeoutSeconds, 0.05);
+    assert.equal(config.inferactNonStreamTimeoutSeconds, 0.05);
     assert.equal(providerSettings(config, "inferact").personWeeklyUsd, undefined);
     assert.deepEqual(firstChoiceUpstreams(config, modelById(MODEL)!, { usedUsd: {}, weekUsd: {} }), ["inferact"]);
     const parsed = parseSettingsUpdate({ "providerCredit.inferact": 25, "modelWeeklyCredit.inferact.deepseek-v4.1-flash-1214": 2, [SHARE]: 5 });

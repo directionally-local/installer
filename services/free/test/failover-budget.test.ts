@@ -47,7 +47,8 @@ const answered = () =>
 
 describe("ENG-518: the failover budget", () => {
   it("stops starting new hops once the request has waited past the budget", async () => {
-    const { service, token } = await member(FIRST);
+    // ENG-817: non-stream timeouts are their own setting; keep the budget at the 45 s floor here.
+    const { service, token } = await member({ ...FIRST, OPENRELAY_NON_STREAM_TIMEOUT_SECONDS: "12" });
     // The first hop spends the whole budget before it fails, as a 30 s timeout plus a slow 503 would.
     service.setOpenRelay(() => {
       service.clock.now += FAILOVER_BUDGET_MS + 1_000;
@@ -131,6 +132,9 @@ describe("ENG-894: the failover budget clips the last hop", () => {
       OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "90",
       DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS: "90",
       LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS: "90",
+      // ENG-817: this request is non-stream, so its budget follows the non-stream timeouts.
+      OPENRELAY_NON_STREAM_TIMEOUT_SECONDS: "90",
+      DEEPINFRA_NON_STREAM_TIMEOUT_SECONDS: "90",
     });
     const realSetTimeout = globalThis.setTimeout;
     const delays: number[] = [];
