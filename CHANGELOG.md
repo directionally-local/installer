@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.94.0](https://github.com/directionally-local/installer/compare/v0.93.0...v0.94.0) (2026-12-21)
+
+
+### Features
+
+* **free:** cache heavy admin dashboard CSVs from the 10-min tick (ENG-926) ([#989](https://github.com/directionally-local/installer/issues/989)) ([744cb90](https://github.com/directionally-local/installer/commit/744cb90e7c629d5af77020a820fe55dc893ebce4))
+* **free:** price-drift alarm for provider billed cost over models.ts table (ENG-912) ([#969](https://github.com/directionally-local/installer/issues/969)) ([25957c8](https://github.com/directionally-local/installer/commit/25957c84088a355ab9542fef829464730eafc262))
+
+
+### Bug Fixes
+
+* **deps:** install Autopilot 3.40.3 ([#987](https://github.com/directionally-local/installer/issues/987)) ([bad9d05](https://github.com/directionally-local/installer/commit/bad9d05ac20d78c3d89228ce0a9806dbea29fa1c))
+* **free:** enforce the top-up pack weekly limit at webhook grant time (ENG-874) ([#990](https://github.com/directionally-local/installer/issues/990)) ([eb01576](https://github.com/directionally-local/installer/commit/eb01576a814990381617c15f5cf0f4b7da42a89d))
+* **free:** join a terminal sign-up to its account per person (ENG-889) ([#985](https://github.com/directionally-local/installer/issues/985)) ([43963bf](https://github.com/directionally-local/installer/commit/43963bfc4ce66d8252ee9be24f1e31e6b10e823d))
+* **free:** pin canary provenance to checked-out sha, run id and job window (ENG-921) ([#981](https://github.com/directionally-local/installer/issues/981)) ([b72f188](https://github.com/directionally-local/installer/commit/b72f1882aba1c0e2ff0f85d258534507e0416666))
+* **free:** report the first successful (200) request separately from first attempt (ENG-890) ([#986](https://github.com/directionally-local/installer/issues/986)) ([17941c3](https://github.com/directionally-local/installer/commit/17941c33039ab36b8e5f7b8c64defc009b1dba1d))
+* **free:** staging smoke uses a unique smoke-&lt;id&gt; address, not a +tag that normalizes to one (ENG-936) ([#992](https://github.com/directionally-local/installer/issues/992)) ([c53b5cd](https://github.com/directionally-local/installer/commit/c53b5cde307caea7751342cfe98a155b79d4c1a0))
+
 ## [0.93.0](https://github.com/directionally-local/installer/compare/v0.92.0...v0.93.0) (2026-12-20)
 
 
