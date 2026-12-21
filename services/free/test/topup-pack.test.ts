@@ -30,14 +30,14 @@ const COUNTED = countedLimit(1_000_000_000, config().cachedTokenWeight);
 let ips = 0;
 const ip = () => `10.31.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
-async function world(vars: Record<string, string> = {}) {
-  const service = await createService({ OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", ...KEYS, ...BILLING, ...vars });
+async function world(vars: Record<string, string> = {}, options: { email?: boolean } = {}) {
+  const service = await createService({ OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", ...KEYS, ...BILLING, ...vars }, options);
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   return { service, token };
 }
 
 /** Makes account `githubId` a paying subscriber on `tier`. */
-async function subscribe(service: Service, tier: "starter" | "plus" | "max" | "fast20", githubId = 100): Promise<void> {
+async function subscribe(service: Service, tier: "lite" | "starter" | "plus" | "max" | "fast20", githubId = 100): Promise<void> {
   await service.account(githubId).applySubscription({ subscriptionId: `sub_${githubId}`, state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1 });
   assert.equal(await service.account(githubId).setPlanTier(tier), true);
 }
@@ -55,6 +55,12 @@ const chat = (service: Service, token: string, model: string) =>
 const big = () => completion(luminalUsage(2000, 10));
 
 const activePacks = (service: Service, now = service.clock.now) => service.account(100).packsActive(now);
+
+/** The decoded body of an alert email captured by the fake ALERT_EMAIL binding. */
+function emailBody(raw: string): string {
+  const match = /Content-Transfer-Encoding: base64\r?\n\r?\n([\s\S]*)$/.exec(raw);
+  return match ? Buffer.from(match[1]!.replace(/\s+/g, ""), "base64").toString("utf8") : raw;
+}
 
 /** The next Monday 00:00 UTC after `now`, as the refusal's nextAvailableAt writes it. */
 const nextMonday = (now: number) => new Date(packWeekOpensAt(now)).toISOString();
@@ -282,6 +288,7 @@ describe("the DeepSeek top-up pack: the webhook's grant", () => {
     mode: "payment",
     client_reference_id: String(githubId),
     customer: `cus_${githubId}`,
+    payment_intent: `pi_${id}`,
     payment_status: "paid",
     amount_subtotal: 2000,
     amount_total: 2000,
@@ -330,6 +337,80 @@ describe("the DeepSeek top-up pack: the webhook's grant", () => {
     const packs = await activePacks(service);
     assert.deepEqual(packs.map((pack: { id: string }) => pack.id), ["pack:cs_week_a", "pack:cs_week_b"]);
     assert.equal(await service.account(100).packsGrantedSince(weekStart(service.clock.now)), 1, "this week's count is the new pack");
+  });
+
+  it("refuses and refunds a second paid session in the same week (ENG-874)", async () => {
+    const { service } = await world({ ALERT_EMAIL_TO: "owner@example.com" }, { email: true });
+    await subscribe(service, "starter");
+    const first = await signed(service, "checkout.session.completed", session("cs_pack_first"), "evt_pack_first");
+    assert.equal(first.status, 200);
+    assert.equal(((await first.json()) as { outcome: string }).outcome, "topup_pack_granted");
+    const second = await signed(service, "checkout.session.completed", session("cs_pack_second"), "evt_pack_second");
+    assert.equal(second.status, 200);
+    assert.equal(((await second.json()) as { outcome: string }).outcome, "topup_pack_week_limit");
+    const packs = await activePacks(service);
+    assert.deepEqual(packs.map((pack: { id: string }) => pack.id), ["pack:cs_pack_first"]);
+    const refunds = service.calls.stripe.filter((call) => call.path === "/v1/refunds");
+    assert.equal(refunds.length, 1);
+    assert.equal(refunds[0]!.form.get("payment_intent"), "pi_cs_pack_second");
+    assert.equal(refunds[0]!.form.get("metadata[dl_reason]"), "pack_week_limit");
+    assert.equal(refunds[0]!.form.get("metadata[checkout]"), "cs_pack_second");
+    const alerts = service.calls.emails.filter((message) => message.raw.includes("Subject: dl.new: second top-up pack in one week not granted"));
+    assert.equal(alerts.length, 1);
+    const body = emailBody(alerts[0]!.raw);
+    assert.match(body, /pack:cs_pack_first/);
+    assert.match(body, /cs_pack_second/);
+  });
+
+  it("keeps a replayed paid session granted and never refunds it (ENG-874)", async () => {
+    const { service } = await world({}, { email: true });
+    await subscribe(service, "starter");
+    const first = await signed(service, "checkout.session.completed", session("cs_pack_replay"), "evt_pack_replay_1");
+    assert.equal(((await first.json()) as { outcome: string }).outcome, "topup_pack_granted");
+    const replay = await signed(service, "checkout.session.completed", session("cs_pack_replay"), "evt_pack_replay_2");
+    assert.equal(replay.status, 200);
+    assert.equal(((await replay.json()) as { outcome: string }).outcome, "topup_pack_granted");
+    assert.equal(service.calls.stripe.filter((call) => call.path === "/v1/refunds").length, 0);
+    assert.equal((await activePacks(service)).length, 1);
+  });
+
+  it("still answers 200 and alerts the owner when Stripe refuses the refund (ENG-874)", async () => {
+    const { service } = await world({ ALERT_EMAIL_TO: "owner@example.com" }, { email: true });
+    await subscribe(service, "starter");
+    const first = await signed(service, "checkout.session.completed", session("cs_pack_ok"), "evt_pack_ok");
+    assert.equal(((await first.json()) as { outcome: string }).outcome, "topup_pack_granted");
+    service.setStripe((path) => {
+      if (path === "/v1/refunds") return Response.json({ error: { code: "charge_already_refunded", message: "Charge has already been refunded." } }, { status: 400 });
+      return Response.json({ id: "cs_test", url: "https://checkout.stripe.com/c/pay/cs_test" });
+    });
+    const second = await signed(service, "checkout.session.completed", session("cs_pack_fail"), "evt_pack_fail");
+    assert.equal(second.status, 200);
+    assert.equal(((await second.json()) as { outcome: string }).outcome, "topup_pack_week_limit");
+    assert.equal((await activePacks(service)).length, 1);
+    const alerts = service.calls.emails.filter((message) => message.raw.includes("Subject: dl.new: second top-up pack in one week not granted"));
+    assert.equal(alerts.length, 1);
+    const body = emailBody(alerts[0]!.raw);
+    assert.match(body, /Not refunded: Charge has already been refunded\./);
+    assert.match(body, /Refund it in the Stripe Dashboard\./);
+  });
+
+  it("never limits the Lite unlimited pack: two sessions in one week both grant (ENG-874)", async () => {
+    const packs = JSON.stringify([...TOPUP_PACK_DEFAULTS, LITE_TOPUP_PACK]);
+    const { service } = await world({ TOPUP_PACKS: packs }, { email: true });
+    await subscribe(service, "lite");
+    const lite = (id: string) => ({
+      ...session(id),
+      amount_subtotal: 200,
+      amount_total: 200,
+      metadata: { github_id: "100", product: "topup_pack", pack: "ds-50m", pack_usd: "2", pack_real_tokens: "50000000", pack_days: "90" },
+    });
+    const first = await signed(service, "checkout.session.completed", lite("cs_lite_week_1"), "evt_lite_week_1");
+    assert.equal(((await first.json()) as { outcome: string }).outcome, "topup_pack_granted");
+    const second = await signed(service, "checkout.session.completed", lite("cs_lite_week_2"), "evt_lite_week_2");
+    assert.equal(((await second.json()) as { outcome: string }).outcome, "topup_pack_granted");
+    const active = await activePacks(service);
+    assert.deepEqual(active.map((pack: { id: string }) => pack.id), ["pack:cs_lite_week_1", "pack:cs_lite_week_2"]);
+    assert.equal(service.calls.stripe.filter((call) => call.path === "/v1/refunds").length, 0);
   });
 
   it("grants a pack that pays asynchronously, once per event id (ENG-633)", async () => {

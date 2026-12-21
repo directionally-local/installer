@@ -156,6 +156,8 @@ export async function sendGrowthPaymentNotice(c: Ctx, event: StripeEvent, outcom
   try {
     // An orphaned renewal was just refunded and cancelled: that money is not revenue.
     if (outcome === "plan_orphan_canceled") return false;
+    // ENG-874: a second pack in one week was refused and refunded (or the owner is handling it).
+    if (outcome === "topup_pack_week_limit") return false;
     const webhookUrl = c.env.GROWTH_WEBHOOK_URL;
     if (!webhookUrl) return false;
     const notice = growthPayment(event, c.config.stripe.prices ?? {});

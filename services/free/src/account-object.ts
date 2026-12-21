@@ -2325,8 +2325,18 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * and answers with what was granted the first time. Each session is its own row; the checkout
    * routes cap how many an account may buy in a week (packsPerWeek, ENG-471).
    */
-  async buyPack(input: { sessionId: string; tokens: number; createdAt: number; expiresAt: number }): Promise<{ created: boolean; tokens: number; used: number; expiresAt: number }> {
-    return this.grantTopup({ id: `pack:${input.sessionId}`, tokens: input.tokens, createdAt: input.createdAt, expiresAt: input.expiresAt, model: DEEPSEEK_MODEL });
+  async buyPack(input: { sessionId: string; tokens: number; createdAt: number; expiresAt: number; weekLimit?: { since: number; perWeek: number } }): Promise<{ created: boolean; tokens: number; used: number; expiresAt: number; refused?: "week_limit" }> {
+    const id = `pack:${input.sessionId}`;
+    // Idempotency first: a replayed webhook for a paid session stays granted, never refused.
+    const existing = this.ctx.storage.sql.exec<{ tokens: number; used: number; expires_at: number }>("SELECT tokens, used, expires_at FROM topups WHERE id = ?", id).toArray()[0];
+    if (existing) return { created: false, tokens: existing.tokens, used: existing.used, expiresAt: existing.expires_at };
+    // ENG-874: the weekly ceiling is enforced here, atomically with the insert (no await between
+    // the count and the insert), so two paid Checkout Sessions in one week cannot both grant.
+    if (input.weekLimit) {
+      const granted = this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM topups WHERE id LIKE 'pack:%' AND created_at >= ?", input.weekLimit.since).toArray()[0]?.n ?? 0;
+      if (granted >= input.weekLimit.perWeek) return { created: false, refused: "week_limit", tokens: 0, used: 0, expiresAt: input.expiresAt };
+    }
+    return this.grantTopup({ id, tokens: input.tokens, createdAt: input.createdAt, expiresAt: input.expiresAt, model: DEEPSEEK_MODEL });
   }
 
   /**
