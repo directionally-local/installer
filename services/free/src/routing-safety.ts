@@ -7,6 +7,12 @@
  * attribution (attribute = 0) count to every upstream of the model, an estimate. A failure is an
  * upstream error, a timeout, an error or a rate limit; a stream_error with upstreamError = 0 is
  * not (the content was clamped, not the upstream failing).
+ *
+ * ENG-897: decisions are keyed by (upstream, model), but applying one writes the provider-wide
+ * `providerStatus.<upstream>` = "paused", so the alert subject/text/slack say provider-wide and
+ * the applied alert names every model the upstream serves. Counting 429s/timeouts as failures is
+ * the current policy owned by ENG-821; this wording/scope change does not alter thresholds or
+ * counting.
  */
 
 import { FREE_MODELS, modelById, upstreamsOf } from "./models.js";
@@ -101,7 +107,10 @@ function percent(rate: number): string {
   return `${Math.round(rate * 1000) / 10}%`;
 }
 
-/** Which upstreams to pause, from the counts. */
+/**
+ * Which upstreams to pause, from the counts. ENG-897: the decision is keyed by (upstream, model),
+ * but the applied pause is provider-wide, so the wording states that scope.
+ */
 export function autoPauseDecisions(entryCounts: ReadonlyMap<string, FailureCounts>): AutoPauseDecision[] {
   const decisions: AutoPauseDecision[] = [];
   for (const [key, counts] of entryCounts) {
@@ -118,9 +127,9 @@ export function autoPauseDecisions(entryCounts: ReadonlyMap<string, FailureCount
       requests: counts.requests,
       failures: counts.failures,
       rate,
-      subject: `dl free tier: auto-paused ${upstream} for ${model}`,
-      text: `${first} It is paused for that model now (auto: error rate); requests go to the model's other upstreams.`,
-      slack: first,
+      subject: `dl free tier: auto-paused ${upstream} (provider-wide) after ${model} failures`,
+      text: `${first} It is paused provider-wide now (auto: error rate): requests for every model ${upstream} serves go to their other upstreams.`,
+      slack: `${first} ${upstream} is paused provider-wide (all models) for now.`,
     });
   }
   return decisions;

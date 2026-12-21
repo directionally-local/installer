@@ -262,7 +262,10 @@ export function moderationAlert(input: {
   };
 }
 
-/** ENG-385: an upstream was auto-paused for one model (the decision's own subject and text). */
+/**
+ * ENG-385/ENG-897: an upstream was auto-paused provider-wide after one model's failures (the
+ * decision's own subject and text; the caller appends the affected models).
+ */
 export function autoPauseAlert(decision: AutoPauseDecision): Alert {
   return { subject: decision.subject, text: decision.text };
 }
@@ -276,13 +279,14 @@ export function userErrorAlert(decision: UserErrorDecision): Alert {
 }
 
 /**
- * ENG-588: an auto-pause the guard refused, because pausing the upstream would have left a model
- * with no upstream that can serve it. Says which models and that it was left on.
+ * ENG-588/ENG-897: an auto-pause the guard refused, because pausing the upstream provider-wide
+ * would have left a model with no upstream that can serve it. Says which models and that it was
+ * left on.
  */
 export function lastUpstreamAlert(upstream: string, model: string, models: readonly string[]): Alert {
   return {
     subject: `dl free tier: left ${upstream} on (last upstream for ${models.join(", ")})`,
-    text: `dl free tier: auto-pause would have paused ${upstream} for ${model} (auto: error rate), but it is the last upstream for ${models.join(", ")}; left on.`,
+    text: `dl free tier: auto-pause would have paused ${upstream} provider-wide (triggered by ${model} failures), but ${upstream} is the last upstream for ${models.join(", ")}; left on.`,
   };
 }
 

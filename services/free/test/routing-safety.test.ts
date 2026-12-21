@@ -10,6 +10,13 @@ import { adminCookie } from "./admin-web.js";
 import { FIRST_CHOICE_CANARY_PERCENT, firstChoicePercent, firstChoicePercentCapped, splitBucket, type ProviderId } from "../src/providers.js";
 import { autoPauseDecisions, upstreamFailureCounts, userErrorDecisions, userErrorRollup, type UpstreamFailureRow } from "../src/routing-safety.js";
 
+function decode(raw: string): { subject: string; body: string } {
+  const [head, body] = raw.split("\r\n\r\n") as [string, string];
+  const subject = /\r\nSubject: ([^\r\n]*)\r\n/.exec(head)![1]!;
+  const text = new TextDecoder().decode(Uint8Array.from(atob(body.replace(/\r\n/g, "")), (char) => char.charCodeAt(0)));
+  return { subject, body: text.replace(/\r\n/g, "\n") };
+}
+
 /**
  * ENG-385 routing safety: the canary cap on a first-choice upstream's share, empty 200s and
  * broken streams counted as failures and retried on the next upstream, the 2-minute per-upstream
@@ -201,9 +208,9 @@ describe("ENG-385 auto-pause decisions", () => {
     const counts = (requests: number, failures: number) => new Map([["openrelay|m", { requests, failures }]]);
     const decided = autoPauseDecisions(counts(20, 5));
     assert.equal(decided.length, 1);
-    assert.equal(decided[0]!.subject, "dl free tier: auto-paused openrelay for m");
-    assert.equal(decided[0]!.text, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%). It is paused for that model now (auto: error rate); requests go to the model's other upstreams.");
-    assert.equal(decided[0]!.slack, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%).");
+    assert.equal(decided[0]!.subject, "dl free tier: auto-paused openrelay (provider-wide) after m failures");
+    assert.equal(decided[0]!.text, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%). It is paused provider-wide now (auto: error rate): requests for every model openrelay serves go to their other upstreams.");
+    assert.equal(decided[0]!.slack, "dl free tier: openrelay failed 5 of 20 requests for m in the last 2 minutes (25%). openrelay is paused provider-wide (all models) for now.");
     assert.equal(autoPauseDecisions(counts(19, 19)).length, 0, "under 20 requests");
     assert.equal(autoPauseDecisions(counts(20, 4)).length, 0, "exactly 20%");
   });
@@ -437,6 +444,32 @@ describe("ENG-588 the last upstream is never paused", () => {
     assert.ok(setting, "Open Relay is paused");
     assert.equal(JSON.parse(setting!.value), "paused");
     assert.ok(posts.join("\n").includes("openrelay failed 5 of 20"), posts.join("\n"));
+  });
+
+  it("ENG-897: a DeepSeek burst on Open Relay pauses it provider-wide and names every affected model", async () => {
+    const KIMI = "moonshotai/kimi-k3.1-pro";
+    const service = await createService({
+      OPEN_ADMISSION: "true",
+      ...WITH_DEEPINFRA,
+      OPENRELAY_MODELS: [MODEL, KIMI].join(","),
+      DEEPINFRA_MODELS: [MODEL, KIMI].join(","),
+      ALERT_EMAIL_TO: "owner@example.com",
+      SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/test",
+    }, { email: true });
+    insertMinutes(service, Math.floor(NOW / 60_000), "openrelay", MODEL, 20, 5);
+    const { posts, fetcher } = slackCapture();
+    await runUpstreamSafety(service.env as never, fetcher as never, () => NOW);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const setting = override(service, "providerStatus.openrelay");
+    assert.ok(setting, "Open Relay is paused");
+    assert.equal(JSON.parse(setting!.value), "paused");
+    const slack = posts.join("\n");
+    assert.match(slack, /provider-wide/);
+    assert.match(slack, /Kimi K3\.1 Pro/);
+    const mail = service.calls.emails.map((call) => decode(call.raw)).find((entry) => entry.subject.includes("auto-paused openrelay"));
+    assert.ok(mail, "the auto-pause email was sent");
+    assert.match(mail!.body, /provider-wide/);
+    assert.match(mail!.body, /Kimi K3\.1 Pro/);
   });
 
   it("a pause applied earlier in the run cannot take a model's second-to-last upstream too", async () => {
