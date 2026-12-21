@@ -348,6 +348,17 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   autoloopsApiKey: string | undefined;
   /** Seconds to wait for Autoloops' response headers before a transient 503 (AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS). */
   autoloopsFirstByteTimeoutSeconds: number;
+  /**
+   * Seconds a streamed response may go without stream progress after its 200 SSE headers before
+   * the router cancels the stalled upstream (STREAM_IDLE_TIMEOUT_SECONDS, default 60).
+   */
+  streamIdleTimeoutSeconds: number;
+  /**
+   * Seconds from stream start (200 SSE headers received) to visible assistant content or
+   * finish/end when the head was passed through without visible content
+   * (STREAM_VISIBLE_TIMEOUT_SECONDS, default 60).
+   */
+  streamVisibleTimeoutSeconds: number;
   /** The speed probes (SPEED_PROBES, default on; also a runtime setting): one tiny request per model every 10 minutes (probes.ts). */
   speedProbes: boolean;
   /** Where the status probe POSTs /v1/chat/completions (STATUS_PROBE_ORIGIN; default "" = https://api.dl.new, the public path). */
@@ -759,6 +770,8 @@ export const DEFAULTS = {
   billingPortalReturnUrl: "https://dl.new/billing",
   primaryUpstream: "openai" as PrimaryUpstream,
   openaiFirstByteTimeoutSeconds: 30,
+  streamIdleTimeoutSeconds: 60,
+  streamVisibleTimeoutSeconds: 60,
   openaiCreditUsd: 5000,
   openaiWeeklyCreditUsd: 2000,
   // ENG-351: Luminal's slow tail (a 30 s first-byte wait hung users). 12 s is the floor of the
@@ -934,6 +947,8 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     fireworksFirstByteTimeoutSeconds: timeoutSeconds(env.FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS"),
     autoloopsApiKey: text(env.AUTOLOOPS_API_KEY),
     autoloopsFirstByteTimeoutSeconds: timeoutSeconds(env.AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS"),
+    streamIdleTimeoutSeconds: timeoutSeconds(env.STREAM_IDLE_TIMEOUT_SECONDS, DEFAULTS.streamIdleTimeoutSeconds, "STREAM_IDLE_TIMEOUT_SECONDS"),
+    streamVisibleTimeoutSeconds: timeoutSeconds(env.STREAM_VISIBLE_TIMEOUT_SECONDS, DEFAULTS.streamVisibleTimeoutSeconds, "STREAM_VISIBLE_TIMEOUT_SECONDS"),
     speedProbes: flag(env.SPEED_PROBES, true, "SPEED_PROBES"),
     statusProbeOrigin: text(env.STATUS_PROBE_ORIGIN)?.replace(/\/+$/, "") ?? "",
     statusProbeKey: text(env.STATUS_PROBE_KEY) ?? "",

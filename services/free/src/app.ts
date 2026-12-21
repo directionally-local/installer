@@ -122,7 +122,7 @@ import { applyOverrides, parseSettingsUpdate, settingsView, type RuntimeKey } fr
 import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClients, type ModelClient } from "./gpt6-clients.js";
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { parseInferactUsage } from "./inferact-usage.js";
-import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate } from "./degenerate.js";
+import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate, logStreamTimeout } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
 import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
@@ -454,6 +454,10 @@ export interface Env {
   /** A secret: Autoloops' API key. Never logged. Its settings are AUTOLOOPS_* (config.ts registrySettings). */
   AUTOLOOPS_API_KEY?: string;
   AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS?: string;
+  /** Seconds a streamed response may go without progress after headers before the upstream is cancelled (STREAM_IDLE_TIMEOUT_SECONDS, default 60). */
+  STREAM_IDLE_TIMEOUT_SECONDS?: string;
+  /** Seconds from stream start to visible content or finish before a stream is cut (STREAM_VISIBLE_TIMEOUT_SECONDS, default 60). */
+  STREAM_VISIBLE_TIMEOUT_SECONDS?: string;
   SPEED_PROBES?: string;
   /** A secret: Resend's API key for emails to users, when USER_EMAIL isn't bound. Never logged. */
   RESEND_API_KEY?: string;
@@ -8483,10 +8487,17 @@ async function compatibleChat(
   if (stream && response.body && contentType.includes("text/event-stream")) {
     // Junk that starts later is cut with an error event; the part that reached the client is billed.
     let cut: DegenerateInfo | undefined;
+    let timedOut: { reason: "idle" | "no_visible_content"; outputChars: number } | undefined;
     const guarded = await guardStream(response.body, {
       onDegenerate: (info) => {
         cut = info;
         logDegenerate({ upstream: target.upstream, model, stage: "stream", info, retried: false });
+      },
+      idleTimeoutMs: c.config.streamIdleTimeoutSeconds * 1000,
+      visibleWaitMs: c.config.streamVisibleTimeoutSeconds * 1000,
+      onTimeout: (info) => {
+        timedOut = info;
+        logStreamTimeout({ upstream: target.upstream, model, ...info });
       },
       // ENG-385: a stream that ends with no finish reason or [DONE], or (every upstream but
       // OpenRouter, which has its own host retry) one that finishes with no visible content, is a
@@ -8536,6 +8547,21 @@ async function compatibleChat(
             streamEndAtMs: endedAt ?? null,
             upstreamError: true,
             outcome: "error",
+            ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
+            ...(chargeUsd !== undefined ? { creditUsd: chargeUsd } : {}),
+          });
+          return;
+        }
+        if (timedOut) {
+          await settle(usage, "upstream_timeout", {
+            ttfbMs,
+            upstreamId,
+            upstreamStatus: httpStatus,
+            outputTokens,
+            streamEndAtMs: endedAt ?? null,
+            upstreamError: true,
+            outcome: "timeout",
+            visibleError: true,
             ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
             ...(chargeUsd !== undefined ? { creditUsd: chargeUsd } : {}),
           });

@@ -11,7 +11,7 @@
  * reason leave this module, never the text.
  */
 
-import { outputText } from "./sse.js";
+import { hasContent, outputText } from "./sse.js";
 
 export type DegenerateReason = "special_tokens" | "repetition";
 
@@ -57,6 +57,17 @@ export const HEAD_WAIT_MS = 3_000;
  * content within the window is left alone.
  */
 export const EMPTY_VISIBLE_WAIT_MS = 60_000;
+/** Default maximum gap with no stream progress after headers before the upstream is cancelled. */
+export const STREAM_IDLE_TIMEOUT_MS = 60_000;
+/** Default maximum time from stream start to visible content or finish when the head had none. */
+export const STREAM_VISIBLE_TIMEOUT_MS = 60_000;
+/** The user-facing sentence a stream cut for a timeout ends with. */
+export const STREAM_TIMEOUT_ERROR_MESSAGE = "Our model provider stopped responding, so the response was stopped. Try again.";
+export type StreamTimeoutReason = "idle" | "no_visible_content";
+export interface StreamTimeoutInfo {
+  reason: StreamTimeoutReason;
+  outputChars: number;
+}
 
 /** Why `text` (recent output) is degenerate, or undefined when it isn't. */
 export function degenerate(text: string): DegenerateReason | undefined {
@@ -121,27 +132,30 @@ class SseText {
 
   constructor(private readonly onText: (text: string) => void) {}
 
-  push(bytes: Uint8Array | undefined): void {
+  push(bytes: Uint8Array | undefined): boolean {
     this.#buffer += bytes ? this.#decoder.decode(bytes, { stream: true }) : this.#decoder.decode();
     const lines = this.#buffer.split("\n");
     this.#buffer = bytes ? (lines.pop() ?? "") : "";
     // A line this long without a newline isn't SSE worth reading; drop it rather than grow.
     if (this.#buffer.length > HEAD_MAX_BYTES * 4) this.#buffer = "";
+    let progressed = false;
     for (const raw of lines) {
       const line = raw.trimEnd();
       if (!line.startsWith("data:")) continue;
       const data = line.slice(5).trim();
       if (data === "[DONE]") {
         this.finished = true;
+        progressed = true;
         continue;
       }
       if (!data) continue;
-      let parsed: { choices?: Array<{ delta?: Record<string, unknown>; finish_reason?: unknown }>; usage?: unknown } | undefined;
+      let parsed: { choices?: Array<{ delta?: Record<string, unknown>; finish_reason?: unknown }>; usage?: unknown; error?: unknown } | undefined;
       try {
         parsed = JSON.parse(data) as typeof parsed;
       } catch {
         continue;
       }
+      if (hasContent(parsed) || parsed?.error) progressed = true;
       const text = outputText(parsed);
       if (text) this.onText(text);
       const choices = parsed?.choices;
@@ -155,11 +169,16 @@ class SseText {
           if (typeof choice?.finish_reason === "string") {
             this.finishReason = choice.finish_reason;
             this.finished = true;
+            progressed = true;
           }
         }
       }
-      if (parsed?.usage) this.finished = true;
+      if (parsed?.usage) {
+        this.finished = true;
+        progressed = true;
+      }
     }
+    return progressed;
   }
 }
 
@@ -167,6 +186,8 @@ class SseText {
 export const DEGENERATE_ERROR_MESSAGE = "The model started repeating junk instead of answering, so the response was stopped. Try again.";
 const cutEvent = (): Uint8Array =>
   new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: DEGENERATE_ERROR_MESSAGE, type: "upstream_error", code: "degenerate_stream" } })}\n\ndata: [DONE]\n\n`);
+const timeoutEvent = (reason: StreamTimeoutReason): Uint8Array =>
+  new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: STREAM_TIMEOUT_ERROR_MESSAGE, type: "upstream_error", code: "stream_timeout", reason } })}\n\ndata: [DONE]\n\n`);
 
 export type GuardResult = { degenerate: DegenerateInfo } | { empty: true; timedOut?: boolean } | { stream: ReadableStream<Uint8Array> };
 
@@ -192,7 +213,7 @@ export type GuardResult = { degenerate: DegenerateInfo } | { empty: true; timedO
  * model that thinks silently for longer is passed through (its first byte reaches the client, and
  * a client that cancels is handled) rather than held with no response at all.
  */
-export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyWaitMs?: number; emptyOnTruncated?: boolean | "no-visible" }): Promise<GuardResult> {
+export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyWaitMs?: number; emptyOnTruncated?: boolean | "no-visible"; idleTimeoutMs?: number; visibleWaitMs?: number; onTimeout?: (info: StreamTimeoutInfo) => void }): Promise<GuardResult> {
   const headChars = options.headChars ?? HEAD_CHARS;
   const headWaitMs = options.headWaitMs ?? HEAD_WAIT_MS;
   const emptyWaitMs = options.emptyWaitMs ?? EMPTY_VISIBLE_WAIT_MS;
@@ -217,8 +238,18 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   const emptyDeadline = new Promise<"empty-timeout">((resolve) => {
     if (emptyOnTruncated === true) emptyTimer = setTimeout(() => resolve("empty-timeout"), emptyWaitMs);
   });
-  const guard = { sse, onCaught: () => caught, onDegenerate: options.onDegenerate };
   const startedAt = Date.now();
+  const guard: ReplayGuard = {
+    sse,
+    onCaught: () => caught,
+    onDegenerate: options.onDegenerate,
+    startedAt,
+    waitForContent,
+    idleTimeoutMs: options.idleTimeoutMs,
+    visibleWaitMs: options.visibleWaitMs,
+    onTimeout: options.onTimeout,
+    outputChars: () => watch.chars,
+  };
   try {
     while (!caught && !sse.finished && (waitForContent ? !sse.hasVisibleContent : watch.chars < headChars) && headBytes < HEAD_MAX_BYTES) {
       // ENG-378: the timer alone can be starved by a fast chunk flood; check the wall clock too.
@@ -277,17 +308,47 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   return { stream: replay(head, reader, guard) };
 }
 
+interface ReplayGuard {
+  sse: SseText;
+  onCaught: () => DegenerateInfo | undefined;
+  onDegenerate: (info: DegenerateInfo) => void;
+  startedAt: number;
+  waitForContent: boolean;
+  idleTimeoutMs?: number;
+  visibleWaitMs?: number;
+  onTimeout?: (info: StreamTimeoutInfo) => void;
+  outputChars: () => number;
+}
+
 /** `head` again, then the rest of `reader`, watched by `guard` when given. */
 function replay(
   head: Uint8Array[],
   reader: ReadableStreamDefaultReader<Uint8Array>,
-  guard: { sse: SseText; onCaught: () => DegenerateInfo | undefined; onDegenerate: (info: DegenerateInfo) => void } | undefined,
+  guard: ReplayGuard | undefined,
   options: { failure?: unknown; pending?: Promise<ReadableStreamReadResult<Uint8Array>> } = {},
 ): ReadableStream<Uint8Array> {
   let index = 0;
   let cut = false;
   const { failure } = options;
   let pending = options.pending;
+  let lastProgressAt = guard?.startedAt ?? Date.now();
+  let activeTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearActiveTimer = () => {
+    if (activeTimer !== undefined) {
+      clearTimeout(activeTimer);
+      activeTimer = undefined;
+    }
+  };
+  const nextDeadline = (): { at: number; reason: StreamTimeoutReason } | undefined => {
+    if (!guard) return undefined;
+    let best: { at: number; reason: StreamTimeoutReason } | undefined;
+    if (guard.idleTimeoutMs !== undefined) best = { at: lastProgressAt + guard.idleTimeoutMs, reason: "idle" };
+    if (guard.visibleWaitMs !== undefined && guard.waitForContent && !guard.sse.hasVisibleContent && !guard.sse.finished) {
+      const at = guard.startedAt + guard.visibleWaitMs;
+      if (!best || at < best.at) best = { at, reason: "no_visible_content" };
+    }
+    return best;
+  };
   return new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
@@ -304,13 +365,36 @@ function replay(
           controller.close();
           return;
         }
-        let result: ReadableStreamReadResult<Uint8Array>;
+        const next = pending ?? reader.read();
+        pending = undefined;
+        const deadline = nextDeadline();
+        let result: ReadableStreamReadResult<Uint8Array> | "timeout";
         try {
-          const next = pending ?? reader.read();
-          pending = undefined;
-          result = await next;
+          if (deadline) {
+            const delay = Math.max(0, deadline.at - Date.now());
+            const timeout = new Promise<"timeout">((resolve) => {
+              activeTimer = setTimeout(() => resolve("timeout"), delay);
+            });
+            result = await Promise.race([next, timeout]);
+          } else {
+            result = await next;
+          }
         } catch (error) {
+          clearActiveTimer();
           controller.error(error);
+          return;
+        }
+        clearActiveTimer();
+        if (result === "timeout") {
+          // Abandon the read still in flight; a later rejection must not go unhandled.
+          next.catch(() => undefined);
+          const reason = deadline!.reason;
+          const cancelReason = reason === "idle" ? "idle-timeout" : "visible-timeout";
+          // Do not let a hanging upstream cancel hold the client open.
+          void reader.cancel(cancelReason).catch(() => undefined);
+          cut = true;
+          guard!.onTimeout?.({ reason, outputChars: guard!.outputChars() });
+          controller.enqueue(timeoutEvent(reason));
           return;
         }
         if (result.done) {
@@ -318,7 +402,8 @@ function replay(
           return;
         }
         if (guard) {
-          guard.sse.push(result.value);
+          const progressed = guard.sse.push(result.value);
+          if (progressed) lastProgressAt = Date.now();
           const caught = guard.onCaught();
           if (caught) {
             // The junk chunk itself isn't passed on: the client gets the error instead.
@@ -332,10 +417,24 @@ function replay(
         controller.enqueue(result.value);
       },
       async cancel(reason) {
+        clearActiveTimer();
         await reader.cancel(reason).catch(() => undefined);
       },
     },
     { highWaterMark: 0 },
+  );
+}
+
+/** One structured count of a timed-out stream, by upstream, for Workers logs (`free.stream_timeout`). */
+export function logStreamTimeout(input: { upstream: string; model: string; reason: StreamTimeoutReason; outputChars: number }): void {
+  console.error(
+    JSON.stringify({
+      event: "free.stream_timeout",
+      upstream: input.upstream,
+      model: input.model,
+      reason: input.reason,
+      outputChars: input.outputChars,
+    }),
   );
 }
 
