@@ -1765,7 +1765,7 @@ function servingModel(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
-): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
+): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[]; cooledFrom?: Upstream } | undefined {
   // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
   const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
   return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier, affinity), gate.cooledDown ?? []);
@@ -1776,13 +1776,15 @@ function servingModel(
  * an upstream cooling down for the requested model is skipped and gives way to the next
  * upstream, and is left out of the backups. With no other upstream to serve, it serves anyway.
  */
-export function withoutCooledDown<S extends { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] }>(requested: FreeModel, serving: S | undefined, cooled: readonly string[]): S | undefined {
+export function withoutCooledDown<S extends { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] }>(requested: FreeModel, serving: S | undefined, cooled: readonly string[]): (S & { cooledFrom?: Upstream }) | undefined {
   if (!serving || cooled.length === 0) return serving;
   const backups = (serving.backups ?? []).filter((provider) => !isCooledDown(cooled, provider, requested.id));
   if (!isCooledDown(cooled, serving.provider, requested.id)) return serving.backups ? { ...serving, backups } : serving;
   const [next, ...rest] = backups;
   if (!next) return serving;
-  return { ...serving, model: onUpstream(requested, next), provider: next, backups: rest };
+  // ENG-815: a backup serving only because the planned provider is in cooldown; `cooledFrom`
+  // lets the conversation affinity keep home instead of re-homing to this backup.
+  return { ...serving, model: onUpstream(requested, next), provider: next, backups: rest, cooledFrom: serving.provider };
 }
 
 /** Whether `provider` is cooling down for `modelId`: a provider-wide wait ("deepinfra"), or one for that model ("deepinfra:tencent/hy4-flash"). */
@@ -7765,18 +7767,23 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // A backup provider or a fallback model served (a plan's fallback, a provider's failover).
     const failover = model.id !== asked.id || provider !== serving!.provider;
     // ENG-815 cache-aware routing: a successful, non-failover serve records the conversation's
-    // provider. A failover never overwrites it (the next request returns to the held provider).
+    // provider. A failover or a cooldown substitution serves the backup for this request only
+    // (home stays), so the next request returns to the held provider. Home moves only on
+    // below-floor, a home genuinely not ready, or the free-tier cash exclusion.
     let conversationServe: ConversationServe | undefined;
     if (conversation && conversationModelId === model.id && !chargeNothing && (status === "ok" || status === "no_usage")) {
       const home = conversation.home;
-      let reason: ConversationServe["reason"] = "error";
+      // The planned provider was skipped because it is in error cooldown (withoutCooledDown).
+      const cooledHome = home !== undefined && home !== provider && serving?.cooledFrom === home;
+      let reason: ConversationServe["reason"] = "not_ready";
       if (home !== undefined && home !== provider) {
         const homeBelow = gate.tiered?.states?.[tierStateKey(model.id, speedTier, home)]?.below === true;
         if (homeBelow) reason = "floor";
+        else if (cooledHome) reason = "cooldown";
         else if (speedTier === "free" && tieredSpeedRules(gate.config).excludeFromFirstFree.includes(home)) reason = "rank";
-        else reason = "error";
+        else reason = "not_ready";
       }
-      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover, reason };
+      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover && !cooledHome, reason };
     }
     const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}) };
     // The request row. The settle writes it from inside the Account DO (ENG-142): the charge and

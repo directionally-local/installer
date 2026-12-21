@@ -13,7 +13,14 @@ import { sha256Hex } from "../../shared/src/auth.js";
 /** How many characters of the opening messages form the conversation's prompt prefix. */
 export const CONVERSATION_PREFIX_CHARS = 8000;
 
-export type ConversationSwitchReason = "error" | "floor" | "rank";
+/**
+ * Why a request was served away from the conversation's home provider:
+ * - cooldown: home is in error cooldown; the backup serves this request only and home stays;
+ * - not_ready: home is genuinely unavailable (paused, out of credit/week cap, not listed);
+ * - floor: home is flagged below its tier floor;
+ * - rank: free-tier cash exclusion (home is a cash provider while a prepaid one qualifies).
+ */
+export type ConversationSwitchReason = "cooldown" | "not_ready" | "floor" | "rank";
 
 /** What a settle records for a conversation: the provider that served it and whether affinity may move there. */
 export interface ConversationServe {
@@ -21,7 +28,7 @@ export interface ConversationServe {
   model: string;
   tier: string;
   provider: string;
-  /** False on a failover from the conversation's own first choice: failover returns home next request. */
+  /** False on a failover or cooldown substitution: the request is served by the backup and home stays. */
   allowMove: boolean;
   reason: ConversationSwitchReason;
 }

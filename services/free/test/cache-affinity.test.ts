@@ -227,15 +227,25 @@ describe("Cache-aware routing: conversation affinity and margin (integration)", 
         tiered: {
           rules: { switchSpeedMarginPercent: number };
           cacheHitRate: { model: string; tiers: Array<{ tier: string; providers: Array<{ provider: string; requests: number; cacheHitRate: number | null }> }> };
-          conversationSwitches: { total: number; byReason: { error: number; floor: number; rank: number }; byTier: { paid: { error: number; floor: number; rank: number } } };
+          conversationSwitches: {
+            total: number;
+            moved: number;
+            homeKept: number;
+            byReason: { cooldown: number; not_ready: number; floor: number; rank: number };
+            byTier: { paid: { cooldown: number; not_ready: number; floor: number; rank: number } };
+            byTransition: Array<{ tier: string; reason: string; fromProvider: string; toProvider: string; count: number }>;
+          };
         };
       };
     };
     const tiered = view.routing.tiered;
     assert.equal(tiered.rules.switchSpeedMarginPercent, 25);
     assert.equal(tiered.conversationSwitches.total, 1);
-    assert.deepEqual(tiered.conversationSwitches.byReason, { error: 0, floor: 1, rank: 0 });
+    assert.equal(tiered.conversationSwitches.moved, 1);
+    assert.equal(tiered.conversationSwitches.homeKept, 0);
+    assert.deepEqual(tiered.conversationSwitches.byReason, { cooldown: 0, not_ready: 0, floor: 1, rank: 0 });
     assert.equal(tiered.conversationSwitches.byTier.paid.floor, 1);
+    assert.deepEqual(tiered.conversationSwitches.byTransition, [{ tier: "paid", reason: "floor", fromProvider: "inferact", toProvider: "relace", count: 1 }]);
     assert.equal(tiered.cacheHitRate.model, MODEL);
     const paidTier = tiered.cacheHitRate.tiers.find((entry) => entry.tier === "paid")!;
     const inferactRow = paidTier.providers.find((entry) => entry.provider === "inferact");
@@ -283,7 +293,7 @@ describe("Cache-aware routing: conversation affinity and margin (integration)", 
     const service = await createService(PAID_ENV);
     const directory = service.directory();
     const key = "a".repeat(64);
-    const record = (provider: string, allowMove: boolean, reason: "error" | "floor" | "rank" = "error") => ({
+    const record = (provider: string, allowMove: boolean, reason: "cooldown" | "not_ready" | "floor" | "rank" = "not_ready") => ({
       githubId: 100,
       isAdmin: false,
       at: service.clock.now,
@@ -301,15 +311,64 @@ describe("Cache-aware routing: conversation affinity and margin (integration)", 
     });
     await directory.recordRequest(record("inferact", true));
     assert.deepEqual(await directory.conversationProvider(key), { provider: "inferact", tier: "paid" });
-    // A failover to Relace (allowMove false) leaves the home provider on Inferact.
-    await directory.recordRequest(record("relace", false));
+    // A failover to Relace (allowMove false, not a cooldown event) leaves the home on Inferact and logs nothing.
+    await directory.recordRequest(record("relace", false, "not_ready"));
     assert.deepEqual(await directory.conversationProvider(key), { provider: "inferact", tier: "paid" });
-    // An unavailable-provider move (error) updates it and logs one switch.
-    await directory.recordRequest(record("relace", true, "error"));
+    assert.equal((dbOf(service).prepare("SELECT COUNT(*) AS n FROM conversation_switches").get() as { n: number }).n, 0);
+    // A cooldown substitution (allowMove false, reason cooldown) serves Relace for that request:
+    // home stays Inferact, and the cooldown event is logged once for the request timestamp.
+    await directory.recordRequest(record("relace", false, "cooldown"));
+    await directory.recordRequest(record("relace", false, "cooldown"));
+    assert.deepEqual(await directory.conversationProvider(key), { provider: "inferact", tier: "paid" });
+    const cooldownRows = dbOf(service).prepare("SELECT from_provider, to_provider, reason FROM conversation_switches").all() as Array<Record<string, any>>;
+    assert.equal(cooldownRows.length, 1);
+    assert.deepEqual({ ...cooldownRows[0] }, { from_provider: "inferact", to_provider: "relace", reason: "cooldown" });
+    // A home genuinely not ready (allowMove true) updates it and logs one move.
+    await directory.recordRequest(record("relace", true, "not_ready"));
     assert.deepEqual(await directory.conversationProvider(key), { provider: "relace", tier: "paid" });
-    const switches = dbOf(service).prepare("SELECT from_provider, to_provider, reason FROM conversation_switches").all() as Array<Record<string, any>>;
-    assert.equal(switches.length, 1);
-    assert.deepEqual({ ...switches[0] }, { from_provider: "inferact", to_provider: "relace", reason: "error" });
+    const switches = dbOf(service).prepare("SELECT from_provider, to_provider, reason FROM conversation_switches ORDER BY id").all() as Array<Record<string, any>>;
+    assert.deepEqual(switches.map((row) => ({ from: row.from_provider, to: row.to_provider, reason: row.reason })), [
+      { from: "inferact", to: "relace", reason: "cooldown" },
+      { from: "inferact", to: "relace", reason: "not_ready" },
+    ]);
+  });
+
+  it("a cooldown substitution serves the backup for that request only; home stays and the next request returns to it", async () => {
+    const { service, admin } = await world({ TIER_PRIORITY_PAID: "none" });
+    setProbes(service, { inferact: 395, relace: 260 });
+    // Conversation alpha is served by Inferact, its home provider.
+    assert.equal((await chat(service, 100, "alice", "conversation alpha")).status, 200);
+    assert.equal(lastUpstream(service), "inferact");
+    const db = dbOf(service);
+    const home = (db.prepare("SELECT provider FROM conversation_provider").get() as { provider: string }).provider;
+    assert.equal(home, "inferact");
+    // Put the home provider (inferact) in error cooldown for a few minutes, as coolDownProvider does.
+    service.directory();
+    const directory = service.directory() as unknown as { coolDownProvider?: (provider: string, until: number, model?: string) => Promise<void> };
+    assert.equal(typeof directory.coolDownProvider, "function");
+    await directory.coolDownProvider!("inferact", service.clock.now + 120_000);
+    // Next request in the same conversation: Inferact is cooled, so the backup serves it, and the
+    // conversation's home stays Inferact (reason cooldown, allowMove false).
+    assert.equal((await chat(service, 100, "alice", "conversation alpha")).status, 200);
+    assert.equal(lastUpstream(service), "relace");
+    assert.equal((db.prepare("SELECT provider FROM conversation_provider").get() as { provider: string }).provider, "inferact");
+    const events = db.prepare("SELECT from_provider, to_provider, reason FROM conversation_switches").all() as Array<Record<string, any>>;
+    assert.deepEqual(events.map((row) => ({ ...row })), [{ from_provider: "inferact", to_provider: "relace", reason: "cooldown" }]);
+    // The cooldown ends: the conversation goes back to its home provider.
+    service.clock.now += 180_000;
+    setProbes(service, { inferact: 395, relace: 260 });
+    assert.equal((await chat(service, 100, "alice", "conversation alpha")).status, 200);
+    assert.equal(lastUpstream(service), "inferact");
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM conversation_switches").get() as { n: number }).n, 1);
+    // /admin/providers splits the cooldown event from real home moves.
+    const view = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: admin } })).json()) as {
+      routing: { tiered: { conversationSwitches: { total: number; moved: number; homeKept: number; byReason: Record<string, number> } } };
+    };
+    const counters = view.routing.tiered.conversationSwitches;
+    assert.equal(counters.total, 1);
+    assert.equal(counters.moved, 0);
+    assert.equal(counters.homeKept, 1);
+    assert.equal(counters.byReason.cooldown, 1);
   });
 
   it("routeServing prefers the conversation's provider while it qualifies", () => {
