@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createService, FakeState, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, approveTerminal, authorize, completion, createService, FakeState, finishGitHub, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelReport, recordFunnelEvent, refusalRows, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
 import { parseAccountId } from "../src/accounts.js";
@@ -619,5 +619,119 @@ describe("funnel-events: first successful request (ENG-890)", () => {
     assert.equal(row.firstRequestAt, NOW + 60_000, "the first attempt stays");
     assert.equal(row.firstOkAt, NOW + 180_000, "the first successful request has its own time");
     assert.equal(directoryDb(service).prepare("SELECT first_ok_at FROM people WHERE github_id = ?").get(account)!.first_ok_at, NOW + 180_000, "people.first_ok_at mirrors it");
+  });
+});
+
+describe("funnel-events: the terminal sign-up funnel (ENG-889)", () => {
+  const INSTALL_ID = "0123456789abcdef0123456789abcdef";
+  const from = (service: Service, ip: string): Service["request"] => (method, path, options = {}) => service.request(method, path, { ...options, ip });
+
+  it("joins a terminal install, its sign-in, the account, key and first request, and reports the step conversion", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    let report = await funnel(service, "?since=0");
+    assert.deepEqual(report.terminal, { installs: 0, loginsStarted: 0, linked: 0, accounts: { new: 0, returning: 0 }, steps: { installed: 0, cliStarted: 0, accountCreated: 0, keyCreated: 0, firstRequest: 0 }, conversion: { cliStarted: null, accountCreated: null, keyCreated: null, firstRequest: null } });
+    // install.sh's count with its install id, then dl's sign-in start with the same id.
+    const installBody = { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.92.0", result: "ok", via: "run", installId: INSTALL_ID };
+    assert.equal((await service.request("POST", "/v1/telemetry/install", { body: installBody, ip: "192.0.2.10" })).status, 204);
+    const started = (await (await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", deviceName: "laptop", installId: INSTALL_ID } })).json()) as any;
+    // Before approval: both rows exist and carry the install id, neither has an account.
+    report = await funnel(service, "?since=0");
+    assert.equal(report.terminal.installs, 1);
+    assert.equal(report.terminal.loginsStarted, 1);
+    assert.equal(report.terminal.linked, 0);
+    const cliRow = directoryDb(service).prepare("SELECT account, install FROM funnel_events WHERE id = ?").get(`cli:${started.userCode}`);
+    assert.equal(cliRow!.account, null);
+    assert.equal(cliRow!.install, INSTALL_ID);
+    const installRow = directoryDb(service).prepare("SELECT account, install FROM funnel_events WHERE event = 'install_finished'").get();
+    assert.equal(installRow!.install, INSTALL_ID);
+    assert.equal(installRow!.account, null);
+    // The person signs up in the browser (Free plan, GitHub old enough) and approves the code.
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    const joined = await github(service, { id: 8070, login: "fromterm", email: "fromterm@example.com", createdAt });
+    assert.equal(joined.status, 200, await joined.clone().text());
+    const signup = (await joined.json()) as any;
+    const account = parseAccountId(signup.account.accountId);
+    assert.ok(account, signup.account.accountId);
+    const approved = await service.request("POST", `/web/cli-login/${started.userCode}/approve`, { token: signup.token, headers: DL });
+    assert.equal(approved.status, 200, await approved.clone().text());
+    // One account id on the install's row and on the sign-in row now.
+    assert.equal(directoryDb(service).prepare("SELECT account FROM funnel_events WHERE event = 'install_finished'").get()!.account, account);
+    assert.equal(directoryDb(service).prepare("SELECT account FROM funnel_events WHERE id = ?").get(`cli:${started.userCode}`)!.account, account);
+    // dl polls its key (key_created), then makes its first request (first_request).
+    const poll = await service.request("POST", "/v1/cli-login/poll", { body: { loginId: started.loginId } });
+    assert.equal(poll.status, 200, await poll.clone().text());
+    const got = (await poll.json()) as any;
+    const chat = await service.request("POST", "/v1/chat/completions", { token: got.key, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] }, headers: { "user-agent": "claude-cli/2.1 (external, cli)" } });
+    assert.equal(chat.status, 200, await chat.clone().text());
+    report = await funnel(service, "?since=0");
+    assert.equal(report.terminal.installs, 1);
+    assert.equal(report.terminal.loginsStarted, 1);
+    assert.equal(report.terminal.linked, 1);
+    assert.deepEqual(report.terminal.steps, { installed: 1, cliStarted: 1, accountCreated: 1, keyCreated: 1, firstRequest: 1 });
+    assert.deepEqual(report.terminal.conversion, { cliStarted: 1, accountCreated: 1, keyCreated: 1, firstRequest: 1 });
+    assert.deepEqual(report.terminal.accounts, { new: 1, returning: 0 });
+  });
+
+  it("does not count a returning account's earlier sign-up or its later steps as a new sign-up", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    // An account that already exists (signed up an hour before this install).
+    const signup = await github(service, { id: 8075, login: "returning", email: "returning@example.com", createdAt });
+    assert.equal(signup.status, 200, await signup.clone().text());
+    const first = (await signup.json()) as any;
+    const account = parseAccountId(first.account.accountId);
+    assert.ok(account, first.account.accountId);
+    service.clock.now = NOW + 3_600_000;
+    // A fresh install on another computer, signed in by the same account.
+    const installId = "fedcba9876543210fedcba9876543210";
+    assert.equal((await service.request("POST", "/v1/telemetry/install", { body: { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.93.0", result: "ok", via: "run", installId }, ip: "192.0.2.14" })).status, 204);
+    const started = (await (await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", deviceName: "laptop", installId } })).json()) as any;
+    const again = await github(service, { id: 8075, login: "returning", email: "returning@example.com", createdAt });
+    assert.equal(again.status, 200, await again.clone().text());
+    const token = ((await again.json()) as any).token;
+    const approved = await service.request("POST", `/web/cli-login/${started.userCode}/approve`, { token, headers: DL });
+    assert.equal(approved.status, 200, await approved.clone().text());
+    const poll = await service.request("POST", "/v1/cli-login/poll", { body: { loginId: started.loginId } });
+    assert.equal(poll.status, 200, await poll.clone().text());
+    const got = (await poll.json()) as any;
+    const chat = await service.request("POST", "/v1/chat/completions", { token: got.key, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] }, headers: { "user-agent": "claude-cli/2.1 (external, cli)" } });
+    assert.equal(chat.status, 200, await chat.clone().text());
+    const report = await funnel(service, "?since=0");
+    assert.equal(report.terminal.installs, 1);
+    assert.equal(report.terminal.loginsStarted, 1);
+    assert.equal(report.terminal.linked, 1, "the install is linked to the account");
+    assert.deepEqual(report.terminal.accounts, { new: 0, returning: 1 }, "the account existed before the install");
+    assert.deepEqual(report.terminal.steps, { installed: 0, cliStarted: 0, accountCreated: 0, keyCreated: 0, firstRequest: 0 }, "a returning account's sign-up, key and request are not a new sign-up");
+    assert.deepEqual(report.terminal.conversion, { cliStarted: null, accountCreated: null, keyCreated: null, firstRequest: null });
+  });
+
+  it("drops a malformed install id without refusing the count or the sign-in", async () => {
+    const service = await world();
+    assert.equal((await service.request("POST", "/v1/telemetry/install", { body: { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.92.0", result: "ok", via: "run", installId: "not-an-id" }, ip: "192.0.2.11" })).status, 204);
+    assert.equal(directoryDb(service).prepare("SELECT install FROM funnel_events WHERE event = 'install_finished'").get()!.install, null);
+    const started = await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", installId: "../../x" } });
+    assert.equal(started.status, 200, await started.clone().text());
+    const { userCode } = (await started.json()) as any;
+    assert.equal(directoryDb(service).prepare("SELECT install FROM funnel_events WHERE id = ?").get(`cli:${userCode}`)!.install, null);
+  });
+
+  it("records the install id on a device code and links the account at the device sign-in", async () => {
+    const service = await world({ FREE_PLAN_DEVICE_SIGN_IN: "true" });
+    await setConfig(service, { freePlan: "on", freePlanDeviceSignIn: true });
+    assert.equal((await service.request("POST", "/v1/telemetry/install", { body: { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.92.0", result: "ok", via: "run", installId: INSTALL_ID }, ip: "192.0.2.12" })).status, 204);
+    const request = from(service, "192.0.2.13");
+    const issued = (await (await request("POST", "/v1/device/code", { body: { install_id: INSTALL_ID } })).json()) as { device_code: string; user_code: string };
+    const { state, cookie } = await authorize(request, issued.user_code);
+    const user = { id: 8080, login: "devterm", email: "devterm@example.com", createdAt: new Date(NOW - 400 * DAY).toISOString() };
+    const page = (await finishGitHub(request, user, state, cookie)).page;
+    const token = await request("POST", "/v1/device/token", { body: { device_code: issued.device_code } });
+    assert.equal(token.status, 200, page);
+    const installRow = directoryDb(service).prepare("SELECT account FROM funnel_events WHERE event = 'install_finished'").get();
+    assert.notEqual(installRow!.account, null);
+    const report = await funnel(service, "?since=0");
+    assert.equal(report.terminal.linked, 1);
+    assert.equal(report.terminal.steps.installed, 1);
   });
 });

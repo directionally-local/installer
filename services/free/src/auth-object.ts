@@ -12,6 +12,7 @@ import {
   claimGoogleHandoff,
   claimGoogleOAuth,
   cliLogin,
+  cliLoginInstallId,
   decideCliLogin,
   dropEmailCode,
   isAccountOAuthState,
@@ -110,6 +111,8 @@ interface DeviceRow {
   web_state_hash: string | null;
   /** A web sign-up's link campaign (web-signup.ts Campaign) as JSON, or null. Tags only. */
   web_campaign: string | null;
+  /** ENG-889: the install script's id the terminal sent with the device code; null when none. */
+  install_id: string | null;
 }
 
 interface RefreshRow {
@@ -213,6 +216,7 @@ export class AuthObject extends DurableObject {
       for (const statement of [...SCHEMA, ...PAID_AUTH_SCHEMA]) this.ctx.storage.sql.exec(statement);
       this.#migrateOAuthPurpose();
       this.#migrateReferralCode();
+      this.#migrateInstall();
       this.#migrateDetails();
       this.#migrateWeb();
       this.#migrateAdminTarget();
@@ -241,7 +245,7 @@ export class AuthObject extends DurableObject {
    * `web`: a dl.new web sign-up (web-signup.ts) instead of the CLI's: the same code, GitHub round
    * trip, details and invite steps and admission, then `finishWebSignIn` hands it back to `web.returnUrl`.
    */
-  async issueDeviceCode(input: { clientDeviceId: string | null; referralCode?: string | null; now: number; web?: { returnUrl: string; state: string; campaign?: Campaign } }): Promise<{ deviceCode: string; userCode: string; expiresAt: number; interval: number }> {
+  async issueDeviceCode(input: { clientDeviceId: string | null; referralCode?: string | null; installId?: string | null; now: number; web?: { returnUrl: string; state: string; campaign?: Campaign } }): Promise<{ deviceCode: string; userCode: string; expiresAt: number; interval: number }> {
     const deviceCode = randomToken();
     const deviceHash = await sha256Hex(deviceCode);
     const expiresAt = input.now + DEVICE_CODE_TTL_MS;
@@ -254,8 +258,8 @@ export class AuthObject extends DurableObject {
         continue;
       }
       this.ctx.storage.sql.exec(
-        `INSERT INTO device_codes (device_hash, user_code, status, created_at, expires_at, interval_s, client_device_id, referral_code, web_return, web_state_hash, web_campaign)
-         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO device_codes (device_hash, user_code, status, created_at, expires_at, interval_s, client_device_id, referral_code, web_return, web_state_hash, web_campaign, install_id)
+         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         deviceHash,
         userCode,
         input.now,
@@ -266,6 +270,7 @@ export class AuthObject extends DurableObject {
         input.web?.returnUrl ?? null,
         input.web ? await sha256Hex(input.web.state) : null,
         input.web?.campaign ? JSON.stringify(input.web.campaign) : null,
+        input.installId ?? null,
       );
       await this.#scheduleCleanup(input.now);
       return { deviceCode, userCode, expiresAt, interval: POLL_INTERVAL_S };
@@ -662,6 +667,12 @@ export class AuthObject extends DurableObject {
     return row?.web_campaign ? parseCampaign(JSON.parse(row.web_campaign)) : undefined;
   }
 
+  /** ENG-889: the install script's id a device code carried (POST /v1/device/code), for linking the account at sign-in; null when none. */
+  async deviceInstall(deviceRef: string): Promise<string | null> {
+    const row = this.ctx.storage.sql.exec<{ install_id: string | null }>("SELECT install_id FROM device_codes WHERE device_hash = ?", deviceRef).toArray()[0];
+    return row?.install_id ?? null;
+  }
+
   /**
    * A web sign-up that admission just approved: the device code is used up (nobody polls it) and
    * a one-time handoff code is issued for the page to exchange (`claimWebHandoff`). Undefined for
@@ -821,7 +832,7 @@ export class AuthObject extends DurableObject {
     return claimGoogleHandoff(this.ctx.storage.sql, input);
   }
 
-  async startCliLogin(input: { tool: string; deviceName: string | null; now: number; tryKeyHash?: string | null }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
+  async startCliLogin(input: { tool: string; deviceName: string | null; now: number; tryKeyHash?: string | null; installId?: string | null }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
     const started = await startCliLogin(this.ctx.storage.sql, input);
     await this.#scheduleCleanup(input.now);
     return started;
@@ -847,6 +858,11 @@ export class AuthObject extends DurableObject {
   async cliLoginTryKeyHash(userCode: string): Promise<string | null> {
     const row = this.ctx.storage.sql.exec<{ try_key_hash: string | null }>("SELECT try_key_hash FROM cli_logins WHERE user_code = ?", userCode).toArray()[0];
     return row?.try_key_hash ?? null;
+  }
+
+  /** ENG-889: the install script's id this cli-login carried, for the account link at approval; null when it carried none. */
+  async cliLoginInstall(userCode: string): Promise<string | null> {
+    return cliLoginInstallId(this.ctx.storage.sql, userCode);
   }
 
   async cliLogin(userCode: string, now: number): Promise<CliLoginView | undefined> {
@@ -940,6 +956,12 @@ export class AuthObject extends DurableObject {
   #migrateReferralCode(): void {
     const columns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('device_codes')").toArray();
     if (!columns.some((column) => column.name === "referral_code")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN referral_code TEXT");
+  }
+
+  /** Adds `device_codes.install_id` to databases created before it existed (ENG-889). */
+  #migrateInstall(): void {
+    const columns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('device_codes')").toArray();
+    if (!columns.some((column) => column.name === "install_id")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN install_id TEXT");
   }
 
   async #scheduleCleanup(now: number): Promise<void> {

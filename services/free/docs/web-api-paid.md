@@ -423,10 +423,13 @@ may use is the account's plan **[B]**. A bad or revoked key is 401 `invalid_key`
 
 Device-code style; the CLI never sees a password or pastes a key.
 
-1. **POST /v1/cli-login/start {tool?, deviceName?}** (no auth, from the CLI) →
+1. **POST /v1/cli-login/start {tool?, deviceName?, installId?}** (no auth, from the CLI) →
    `{"loginId": "<secret>", "userCode": "WXYZ-2345", "verificationUri": "https://dl.new/cli-login?code=WXYZ-2345", "interval": 2, "expiresIn": 600}`.
    `tool`: `"claude-code"` (default), `"opencode"`, `"cursor"`…; `deviceName`: the host name,
-   ≤ 64 chars. The CLI opens `verificationUri` and polls.
+   ≤ 64 chars. The CLI opens `verificationUri` and polls. `installId` (optional, ENG-889): the
+   install script's random id (32 lowercase hex), kept on the login and written with the account
+   onto its `cli_started` funnel row and the install's `install_finished` rows at approval; a
+   malformed one is ignored.
 2. **GET /web/cli-login/:userCode** (web token) → `{"userCode", "tool", "deviceName", "createdAt", "expiresAt", "status": "pending" | "approved" | "denied" | "expired"}`.
    The page shows "Sign in dl claude on <deviceName>?" with Approve / Deny. Signed out, the page
    signs in first (GitHub `return=https://dl.new/cli-login` keeps `?code=` in `sessionStorage`).

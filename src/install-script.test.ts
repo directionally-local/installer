@@ -454,12 +454,12 @@ describe("install.sh on a laptop", () => {
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /Ignoring DL_REFERRAL: an invite code is a GitHub username\./);
       assert.equal(result.read(join(result.dir, "referral.log")), "unset\n", bad);
-      assert.ok(!existsSync(join(result.home, ".config", "directionallylocal")));
+      assert.ok(!existsSync(join(result.home, ".config", "directionallylocal", "pending-referral")));
     }
     const plain = run({ terminal: true });
     assert.equal(plain.read(join(plain.dir, "referral.log")), "unset\n");
     assert.doesNotMatch(plain.stdout, /DL_REFERRAL/);
-    assert.ok(!existsSync(join(plain.home, ".config", "directionallylocal")));
+    assert.ok(!existsSync(join(plain.home, ".config", "directionallylocal", "pending-referral")));
   });
 
   it("from a personal install command (dl.new/i/CODE), starts dl with DL_INSTALL_CODE and keeps it for dl's next start", () => {
@@ -728,7 +728,11 @@ describe("install.sh: the anonymous install count", () => {
     assert.equal(result.status, 0, result.stderr);
     const counts = result.counts();
     assert.equal(counts.length, 1);
-    assert.deepEqual(counts[0]!.body, { os: "darwin", arch: "arm64", mode: "laptop", dlVersion: "0.10.0", result: "ok", via: "run" });
+    const { installId, ...rest } = counts[0]!.body;
+    assert.match(String(installId), /^[0-9a-f]{32}$/);
+    assert.deepEqual(rest, { os: "darwin", arch: "arm64", mode: "laptop", dlVersion: "0.10.0", result: "ok", via: "run" });
+    assert.equal(result.read(join(result.home, ".config", "directionallylocal", "install-id")), `${installId}\n`);
+    assert.equal(statSync(join(result.home, ".config", "directionallylocal", "install-id")).mode & 0o777, 0o600);
     assert.match(counts[0]!.args, /^-fsS --proto =https --tlsv1\.2 -m 3 -X POST -H Content-Type: application\/json -d \{/);
     assert.doesNotMatch(result.stdout + result.stderr, /telemetry|free\.directionallylocal|anonymous|count/i);
   });
@@ -742,7 +746,9 @@ describe("install.sh: the anonymous install count", () => {
   it("counts a failed install with the step it failed at, and still fails the same way", () => {
     const npm = run({ npmFails: true });
     assert.equal(npm.status, 1);
-    assert.deepEqual(npm.counts().map((count) => count.body), [{ os: "darwin", arch: "arm64", mode: "laptop", dlVersion: "", result: "failed", failedStep: "install_dl", via: "run" }]);
+    const { installId, ...rest } = npm.counts()[0]!.body;
+    assert.match(String(installId), /^[0-9a-f]{32}$/);
+    assert.deepEqual(rest, { os: "darwin", arch: "arm64", mode: "laptop", dlVersion: "", result: "failed", failedStep: "install_dl", via: "run" });
     const node = run({ nodePatched: false, dist: (dist) => nodeDist(dist, { corrupt: true }) });
     assert.equal(node.status, 1);
     assert.equal(node.counts()[0]!.body.failedStep, "node");
@@ -793,7 +799,9 @@ describe("install.sh: the anonymous install count", () => {
     const bundled = run({ dist: (dist) => bundleDist(dist) });
     assert.equal(bundled.status, 0, bundled.stderr);
     assert.equal(bundled.npm, undefined, "from the bundle");
-    assert.deepEqual(bundled.counts().map((count) => count.body), [{ os: "darwin", arch: "arm64", mode: "laptop", dlVersion: "0.10.0", result: "ok", via: "run" }]);
+    const { installId, ...rest } = bundled.counts()[0]!.body;
+    assert.match(String(installId), /^[0-9a-f]{32}$/);
+    assert.deepEqual(rest, { os: "darwin", arch: "arm64", mode: "laptop", dlVersion: "0.10.0", result: "ok", via: "run" });
     const fellBack = run({ dist: (dist) => bundleDist(dist, { corrupt: true }) });
     assert.equal(fellBack.status, 0, fellBack.stderr);
     assert.match(fellBack.stdout, /installing with npm instead/);
@@ -801,6 +809,19 @@ describe("install.sh: the anonymous install count", () => {
     const failed = run({ dist: (dist) => bundleDist(dist, { corrupt: true }), npmFails: true });
     assert.equal(failed.status, 1);
     assert.deepEqual(failed.counts().map((count) => [count.body.result, count.body.failedStep]), [["failed", "install_dl"]]);
+  });
+
+  it("reuses one install id from the config dir for the computer's later runs, and on a failed install", () => {
+    const home = (home: string) => {
+      mkdirSync(join(home, ".config", "directionallylocal"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".config", "directionallylocal", "install-id"), "a".repeat(32) + "\n", { mode: 0o600 });
+    };
+    const ok = run({ home });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(ok.counts()[0]!.body.installId, "a".repeat(32));
+    const failed = run({ home, npmFails: true });
+    assert.equal(failed.status, 1);
+    assert.equal(failed.counts()[0]!.body.installId, "a".repeat(32));
   });
 
   it("is sent before dl starts, once, whatever dl does after", () => {
@@ -814,13 +835,16 @@ describe("install.sh: the anonymous install count", () => {
       const result = run({ env });
       assert.equal(result.status, 0, result.stderr);
       assert.deepEqual(result.counts(), [], JSON.stringify(env));
+      assert.ok(!existsSync(join(result.home, ".config", "directionallylocal", "install-id")), "no install id when telemetry is off");
     }
   });
 
   it("on a server, counts the install after dl up, or the step that failed", { skip: !supportedHost() && "needs Ubuntu or Debian" }, () => {
     const only = install({ DL_NO_TELEMETRY: "", DL_INSTALL_ONLY: "1" }, { counts: true });
     assert.equal(only.status, 0, only.stderr);
-    assert.deepEqual(only.counts.map((count) => count.body), [{ os: "linux", arch: "x64", mode: "server", dlVersion: "0.1.2", result: "ok", via: "run" }]);
+    const { installId, ...rest } = only.counts[0]!.body;
+    assert.match(String(installId), /^[0-9a-f]{32}$/);
+    assert.deepEqual(rest, { os: "linux", arch: "x64", mode: "server", dlVersion: "0.1.2", result: "ok", via: "run" });
     const full = install({ DL_NO_TELEMETRY: "", DL_MODE: "server", DL_INSTALL_VIA: "home" }, { counts: true });
     assert.equal(full.up, "up\n");
     assert.deepEqual(full.counts.map((count) => [count.body.result, count.body.via]), [["ok", "home"]]);

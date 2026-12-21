@@ -1770,6 +1770,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["try_keys", "carried_at", "INTEGER"],
   // ENG-890: when the account's first successful (status ok) request happened; NULL until one.
   ["people", "first_ok_at", "INTEGER"],
+  // ENG-889: the install script's random id on funnel rows (install_finished, cli_started).
+  ["funnel_events", "install", "TEXT"],
 ];
 
 /** Days of `daily_activity` whose DeepSeek cost is filled in from the request log when the column is added. */
@@ -1915,6 +1917,8 @@ export class DirectoryObject extends DurableObject {
            WHERE first_ok_at IS NULL AND EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'first_ok_request' AND f.account = people.github_id)`,
         );
       }
+      // ENG-889: the column was just added to older databases above, so its index is made here.
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_install ON funnel_events (install)");
       this.#migrateModelId();
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
       // ENG-88: the first request's time, taken from the same `first_request` funnel rows the
@@ -6243,6 +6247,14 @@ export class DirectoryObject extends DurableObject {
       if (seen) return false;
     }
     return recordFunnelEvent(sql, input);
+  }
+
+  /**
+   * ENG-889: writes the account onto every funnel row of one install id (install_finished,
+   * cli_started) that has none yet; an existing account is never replaced. Analytics only.
+   */
+  async linkInstall(install: string, account: number): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE funnel_events SET account = ? WHERE install = ? AND account IS NULL", account, install);
   }
 
   /** GET /admin/funnel: per-event counts and the accounts created in the window. */

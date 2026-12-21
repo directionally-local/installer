@@ -50,7 +50,7 @@
 # DL_INSTALL_CODE=CODE, a one-time code: it's passed on to dl, which passes it to Autopilot, which
 # trades it once with the free tier for a sign-in (no second GitHub sign-in). On a laptop it's
 # also kept in ~/.config/directionallylocal/pending-install-code until dl's next start.
-# At the end it sends one anonymous count to free.directionallylocal.com (OS, chip, laptop or server, dl version, ok or the step that failed and, when known, a word for why, which page); no IP or identity is kept, and DL_NO_TELEMETRY=1, DO_NOT_TRACK=1 or CI turns it off.
+# At the end it sends one count to free.directionallylocal.com (OS, chip, laptop or server, dl version, ok or the step where it failed and, when known, a word for why, which page) with a random install id it saves in ~/.config/directionallylocal/install-id; dl sends the same id when you sign in, so the install is linked to your account and used only for sign-up funnel counts. No IP address, hostname, login or email is kept. DL_NO_TELEMETRY=1, DO_NOT_TRACK=1 or CI turns the count and the id off: no id is created or sent.
 set -eu
 
 # DL_HOME_SET: the install goes where DL_HOME says, not into $HOME.
@@ -98,6 +98,7 @@ STAGE=preflight
 REASON=""
 COUNT_MODE=""
 COUNT_VERSION=""
+COUNT_INSTALL_ID=""
 COUNTED=""
 
 # Sends the one count, in the background: never waits, prints nothing, never fails the install.
@@ -117,6 +118,12 @@ count_install() {
     *[!0-9.]*) ;;
     [0-9]*.[0-9]*.[0-9]*) c_version=$COUNT_VERSION ;;
   esac
+  c_id=""
+  case "${COUNT_INSTALL_ID:-}" in
+    "") ;;
+    *[!0-9a-f]*) ;;
+    *) if [ "${#COUNT_INSTALL_ID}" -eq 32 ]; then c_id=",\"installId\":\"$COUNT_INSTALL_ID\""; fi ;;
+  esac
   c_body=$(printf '{"os":"%s","arch":"%s","mode":"%s","dlVersion":"%s","result":"%s",' "$c_os" "$c_arch" "$COUNT_MODE" "$c_version" "$1")
   if [ "$1" = failed ]; then
     c_body="$c_body\"failedStep\":\"$STAGE\","
@@ -124,7 +131,7 @@ count_install() {
       termux|arm32|musl|tools|glibc|fetch|download|checksum|unpack|run|unpatched) c_body="$c_body\"failedReason\":\"$REASON\"," ;;
     esac
   fi
-  c_body="$c_body\"via\":\"$c_via\"}"
+  c_body="$c_body\"via\":\"$c_via\"$c_id}"
   (curl -fsS --proto '=https' --tlsv1.2 -m 3 -X POST -H 'Content-Type: application/json' -d "$c_body" https://free.directionallylocal.com/v1/telemetry/install >/dev/null 2>&1 &) 2>/dev/null || true
 }
 # What root's commands keep from this environment when this runs through sudo (which starts
@@ -670,6 +677,38 @@ keep_install_code() {
   (umask 077 && mkdir -p "$config/directionallylocal" && printf '%s\n' "$DL_INSTALL_CODE" >"$file") 2>/dev/null || true
 }
 
+# ENG-889: this install's random id, kept in dl's config dir. The install count and dl's sign-in
+# (dl-key.ts) carry the same id, so the funnel can join install → login → account → key → first
+# request for one person. 16 random bytes as 32 hex characters; it names the install, never the
+# person. An earlier id is reused; a read-only home just sends no id. Off with DL_NO_TELEMETRY,
+# DO_NOT_TRACK or CI: no id is created or sent. Never fails the install.
+keep_install_id() {
+  COUNT_INSTALL_ID=""
+  case "${DL_NO_TELEMETRY:-}" in ""|0|false) ;; *) return 0 ;; esac
+  case "${DO_NOT_TRACK:-}" in ""|0|false) ;; *) return 0 ;; esac
+  if [ -n "${CI:-}" ]; then return 0; fi
+  if [ -z "${XDG_CONFIG_HOME:-}" ] && [ -z "${HOME:-}" ]; then return 0; fi
+  config="${XDG_CONFIG_HOME:-$HOME/.config}"
+  dir="$config/directionallylocal"
+  file="$dir/install-id"
+  id=""
+  if [ -f "$file" ]; then
+    id=$(head -n 1 "$file" 2>/dev/null | tr -d ' \r\n')
+  fi
+  case $id in
+    *[!0-9a-f]*) id="" ;;
+  esac
+  if [ "${#id}" -ne 32 ]; then
+    id=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    case $id in
+      ""|*[!0-9a-f]*) return 0 ;;
+    esac
+    if [ "${#id}" -ne 32 ]; then return 0; fi
+    (umask 077 && mkdir -p "$dir" && printf '%s\n' "$id" >"$file") 2>/dev/null || true
+  fi
+  COUNT_INSTALL_ID=$id
+}
+
 # dl's prebuilt bundle for this computer (scripts/build-bundle.sh, built by the release
 # workflow from the same npm package): one download with a known size, instead of npm looking
 # up and fetching ~170 packages one at a time. Unpacks to the same $DL_HOME/dl that npm
@@ -949,6 +988,7 @@ main() {
     ""|server|laptop) ;;
     *) fail "DL_MODE is server or laptop (got ${DL_MODE})" ;;
   esac
+  keep_install_id
   # An invite link's code stays in the environment of dl (and of dl up, through sudo: ROOT_ENV).
   if [ -n "${DL_REFERRAL:-}" ]; then
     if DL_REFERRAL=$(normalize_referral "$DL_REFERRAL"); then

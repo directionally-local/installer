@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 import { autopilotAuth, installedAutopilotVersion, pathAutopilotVersion, type AutopilotAuth, type AutopilotCommand } from "./autopilot.js";
 import { ensureAutopilot } from "./autopilot-install.js";
 import { withAutopilotKey } from "./autopilot-key.js";
+import { readInstallId, withInstallId } from "./install-id.js";
+import { telemetryOff } from "./telemetry.js";
 import { freeTierAccessToken } from "./free-tier-token.js";
 import { launchDlKey, type LaunchAuthDeps } from "./launch-auth.js";
 import { readDlKey, type DlKey } from "./dl-key.js";
@@ -80,7 +82,8 @@ const realRun = (command: string, args: string[], env: Env): Promise<number> =>
 /** The environment dl starts Autopilot with (as plain dl does on this computer). */
 async function autopilotEnv(env: Env): Promise<Env> {
   const referral = await referralForAutopilot({ env: env as NodeJS.ProcessEnv }).catch(() => undefined);
-  return withReferral({ ...(env as NodeJS.ProcessEnv), AUTOPILOT_LAUNCHED_BY: "dl", DL_VERSION: dlVersion(), DL_UPDATE_COMMAND: DL_UPDATE }, referral);
+  const installId = telemetryOff(env as NodeJS.ProcessEnv) ? undefined : await readInstallId(env as NodeJS.ProcessEnv);
+  return withInstallId(withReferral({ ...(env as NodeJS.ProcessEnv), AUTOPILOT_LAUNCHED_BY: "dl", DL_VERSION: dlVersion(), DL_UPDATE_COMMAND: DL_UPDATE }, referral), installId);
 }
 
 /** What editor-process deps share: the key to hand Autopilot, and what it needs for it. */

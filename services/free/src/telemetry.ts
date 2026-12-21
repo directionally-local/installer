@@ -2,8 +2,10 @@
  * Anonymous install counts: one count per install script served (from the dl.new and
  * directionallylocal.run Workers) and one per install that finished (from install.sh itself).
  * Each body is a handful of allowlisted words; anything else is refused before storage. The
- * counts keep only per-day totals: no IP address, user agent, invite code, account or device id,
- * so they can't be joined to people or to each other.
+ * counts keep only per-day totals: no IP address, user agent, invite code or account. The one
+ * exception is the finished-install count's random install id (ENG-889, funnel-events.ts): stored
+ * on the funnel row, never in the daily totals, and linked to an account only when that computer
+ * signs in.
  *
  * The dl.new plan page's two checkout steps (ENG-658) are the exception to "no user agent": a
  * checkout_clicked / checkout_redirected row keeps the browser's own user-agent string (control
@@ -13,6 +15,7 @@
  */
 
 import { isPlanId, PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { cleanInstallId } from "./funnel-events.js";
 
 /**
  * Where a script was served. `run` is directionallylocal.run itself: a laptop and a server get
@@ -60,6 +63,8 @@ export interface InstallCount {
   /** "" for an install that finished, or failed without saying where; `step:reason` when it said why. */
   failedStep: (typeof INSTALL_STEPS)[number] | `${(typeof INSTALL_STEPS)[number]}:${(typeof INSTALL_FAIL_REASONS)[number]}` | "";
   via: (typeof INSTALL_VIA)[number];
+  /** ENG-889: the install script's random id (32 hex) when it sent a valid one; dropped when malformed. */
+  installId?: string;
 }
 
 function oneOf<T extends string>(list: readonly T[], value: unknown): T | undefined {
@@ -108,7 +113,8 @@ export function cleanInstall(input: unknown): InstallCount | string {
     const reason = oneOf(INSTALL_FAIL_REASONS, raw.failedReason);
     failedStep = reason ? `${step}:${reason}` : step;
   }
-  return { os, arch, mode, dlVersion, result, failedStep, via };
+  const installId = cleanInstallId(raw.installId);
+  return { os, arch, mode, dlVersion, result, failedStep, via, ...(installId ? { installId } : {}) };
 }
 
 /**

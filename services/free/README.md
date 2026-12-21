@@ -655,6 +655,10 @@ at their first sign-in.
 
 - `POST /v1/device/code {"referral_code": "alice"}`: optional. A code, any case, or the whole link
   (`https://dl.new/r/alice`). Anything that isn't a code is ignored, never an error.
+- `POST /v1/device/code {"install_id": "<32 hex>"}`: optional (ENG-889). The install script's random
+  id (dl hands it to plain Autopilot as `DL_INSTALL_ID`), kept on the device code and written onto
+  the install's `install_finished` row at sign-in, so the funnel can join install → login → account
+  → key → first request. Anything that isn't 32 lowercase hex characters is ignored.
 - `GET /device?ref=alice` (also with `user_code`): the browser carries the code through GitHub
   sign-in. A code from the terminal wins over one from the browser.
 
@@ -948,6 +952,9 @@ The HTTP contract the site calls is [docs/web-api-paid.md](docs/web-api-paid.md)
   `GET /admin/paid/trials`. Needs the webhook event `customer.subscription.trial_will_end`.
 - **Keys.** `dl_sk_<account>_<id>_<secret>` tool keys, shown once; old `dlk_` keys unchanged.
 - **cli-login.** `POST /v1/cli-login/start` and `/poll` (the CLI), approved on dl.new/cli-login.
+  `start` takes an optional `installId` (the install script's random id, 32 lowercase hex), kept on
+  the login and, when the browser approves, written with the account onto its `cli_started` row and
+  the install's `install_finished` rows (ENG-889; a malformed one is ignored).
 
 ### Stripe setup (the owner, once)
 
@@ -2564,15 +2571,18 @@ with props `{result}` and, on a fail, `{step}`. It is a branch event at the end 
 
 ## Install counts
 
-Two public endpoints count the top of the funnel, anonymously. No sign-in; each adds one to a
-per-UTC-day total for its values, and nothing else is stored: no IP address, user agent, invite
-code, account or device. `204` when counted, `400 invalid_request` for any value outside the
-lists, `413` over 1 KB, `429` when rate-limited.
+Two public endpoints count the top of the funnel. No sign-in; each adds one to a per-UTC-day total
+for its values. Nothing else is stored with those totals: no IP address, user agent, invite code
+or account. The finished-install count also carries a random install id (ENG-889; see below), kept
+on the `install_finished` funnel row, linked to the account when that computer signs in, and used
+only for sign-up funnel counts; without that id (telemetry off, or an older script) the counts
+can't be linked to an account or to each other. `204` when counted, `400 invalid_request` for any
+value outside the lists, `413` over 1 KB, `429` when rate-limited.
 
 | request | sent by |
 |---|---|
 | `POST /v1/telemetry/download {"route", "client"}` | the dl.new and directionallylocal.run Workers, after serving an install script (`ctx.waitUntil`, never delaying it) |
-| `POST /v1/telemetry/install {"os", "arch", "mode", "dlVersion", "result", "failedStep"?, "via"}` | `install.sh`, once at the end, in the background with `curl -m 3` |
+| `POST /v1/telemetry/install {"os", "arch", "mode", "dlVersion", "result", "failedStep"?, "via", "installId"?}` | `install.sh`, once at the end, in the background with `curl -m 3` |
 
 - `route`: `home` (dl.new), `invite` (dl.new/r/…), `private_invite` (dl.new/i/…), `continue`
   (dl.new/continue), `run` (directionallylocal.run; laptops and servers fetch the same URL, so
@@ -2582,12 +2592,28 @@ lists, `413` over 1 KB, `429` when rate-limited.
   when it failed before dl was installed), `result` `ok|failed`, `failedStep` (with `failed`
   only) `preflight|node|install_dl|path|dl_up`, `via` `home|invite|continue|run` (from
   `DL_INSTALL_VIA`, which the dl.new scripts set).
-- install.sh skips it with `DL_NO_TELEMETRY=1`, `DO_NOT_TRACK=1` or `CI` set.
+- install.sh skips it with `DL_NO_TELEMETRY=1`, `DO_NOT_TRACK=1` or `CI` set. With any of these set it also creates and sends no install id, and dl does not send one at sign-in.
 - Rate limits per IP (per /64 for IPv6): 600 downloads a minute (they come from a few Cloudflare addresses) and 20
   installs an hour. The limiter's key is an HMAC of the IP under `TOKEN_SIGNING_KEY`'s `ip-hash` subkey and
   the day, so the address isn't stored there either.
 - Stored in the Directory's `download_daily` and `install_daily`. The counts are best effort:
   anyone can post one, so read them as trends, not exact numbers.
+- `installId` (optional, ENG-889): the random 32-hex id `install.sh` keeps in
+  `~/.config/directionallylocal/install-id` (random, not derived from the machine: no hostname, IP, login or email) and also sends with `dl`'s sign-in start (`cli-login`).
+  It goes in the `install_finished` funnel row's `install` column (never in props, never with an
+  account until a sign-in links one); a malformed one is dropped and the count still lands.
+- **Terminal funnel join (ENG-889).** `GET /admin/funnel` returns a `terminal` block:
+  `{installs, loginsStarted, linked, accounts: {new, returning}, steps: {installed, cliStarted,
+  accountCreated, keyCreated, firstRequest}, conversion: {cliStarted, accountCreated, keyCreated,
+  firstRequest}}`. `installs`/`loginsStarted` count distinct install ids in the window's
+  `install_finished` / `cli_started` rows; when a `dl` sign-in (or a device sign-in carrying
+  `install_id`) is approved, the account is written onto the `cli_started` row and every
+  `install_finished` row with that install id (`funnel_events.account`). `linked` is the distinct
+  install ids an account is on; `accounts` splits the linked accounts into new ones (an
+  `account_created` row at or after the install) and returning ones (the account existed before
+  it). `steps` covers only the new accounts, each step counted when its row is at or after that
+  account's install, so a returning account's earlier rows never count as a new sign-up;
+  `conversion` chains the new-account steps. Internal accounts are left out.
 
 **GPU first run.** Before sign-in, Autopilot's GPU-aware first run counts its steps the same way:
 `POST /v1/telemetry/gpu {"event", "gpuVendor"?, "gpuModel"?, "gpuVramGb"?, "gpuCount"?, "answer"?,

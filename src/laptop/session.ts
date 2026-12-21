@@ -16,6 +16,8 @@ import { RemoteApiError, type RemoteClient, type RemoteConversation } from "./cl
 import { describeError, pickModel, type LaptopIO } from "./commands.js";
 import { referralForAutopilot, settleReferral, withReferral, type ReferralOptions } from "./referral.js";
 import { installCodeForAutopilot, withInstallCode } from "./install-code.js";
+import { readInstallId, withInstallId } from "./install-id.js";
+import { telemetryOff } from "./telemetry.js";
 import { placeModel, saveModel } from "./settings.js";
 import { recordLastUsed, resolveTarget, type RemoteServer, type TargetReason } from "./config.js";
 import { detectGitHubRepository, snapshotWorkingTree, type WorkingTreeSnapshot } from "./git.js";
@@ -237,6 +239,9 @@ async function runPlainAutopilot(input: SessionInput, io: LaptopIO): Promise<num
     ...(input.args ?? []),
   ];
   const referral = await referralForAutopilot({ env: process.env, ...input.referral });
+  // ENG-889: the install script's id, for plain Autopilot's device sign-in (when it signs in itself).
+  const installEnv = input.referral?.env ?? process.env;
+  const installId = telemetryOff(installEnv) ? undefined : await readInstallId(installEnv);
   // dl.new's personal install command: handed on once, to the first start only.
   const installCode = await installCodeForAutopilot({ env: process.env, ...input.installCode });
   const signals = input.signals ?? process;
@@ -267,7 +272,7 @@ async function runPlainAutopilot(input: SessionInput, io: LaptopIO): Promise<num
         // DL_VERSION left over from the install script (its version pin) can't leak through.
         // DL_GPU_HANDOFF and, after a model setup, DL_GPU_RESULT/DL_GPU_ERROR/DL_GPU: gpu-handoff.ts.
         // DL_INSTALL_CODE: dl.new's install command's one-time code (install-code.ts), on the first start only.
-        const env = withInstallCode(withReferral({
+        const env = withInstallId(withInstallCode(withReferral({
           ...process.env,
           AUTOPILOT_LAUNCHED_BY: "dl",
           DL_VERSION: dlVersion(),
@@ -275,7 +280,7 @@ async function runPlainAutopilot(input: SessionInput, io: LaptopIO): Promise<num
           // Not on the last relaunch allowed: Autopilot mustn't offer a retry dl wouldn't run.
           ...(handoff && round < MAX_HANDOFFS ? { DL_GPU_HANDOFF: handoff.path } : {}),
           ...gpuEnv,
-        }, referral), round === 0 ? installCode : undefined);
+        }, referral), round === 0 ? installCode : undefined), installId);
         const started = (input.spawn ?? realSpawn)(autopilot.command, args, env, { cwd: input.cwd });
         child = started;
         started.on("exit", (code, signal) => resolve({ code, signal }));
