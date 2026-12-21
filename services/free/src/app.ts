@@ -8821,24 +8821,47 @@ async function compatibleChat(
   const text = target.toolNames ? restoreToolNamesInCompletion(received, target.toolNames) : received;
   const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    // A 2xx we cannot read is a provider error, not a free request: bill what came back.
+    // ENG-895: a 2xx we cannot read is a provider error, not a free request: retry the next
+    // upstream when there is one, and charge nothing for the failed attempt.
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
     const allowance = await settle(undefined, "upstream_unreadable", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
       ttfbMs,
       upstreamId,
       upstreamStatus: httpStatus,
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: target.upstream }, quotaHeaders(allowance));
+  }
+  if ((parsed as { error?: unknown }).error) {
+    // ENG-895: a 2xx carrying an error body is never a success; retry or fail as unavailable.
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(undefined, "upstream_error", {
+      chargeNothing: true,
       upstreamError: true,
       outcome: "error",
-      visibleError: true,
-      outputTokens: streamedOutputTokens(text.length, 0),
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
     });
-    return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: target.upstream }, quotaHeaders(allowance));
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
   }
   const junk = degenerate(outputText(parsed));
   if (junk) return degenerateHead({ reason: junk, outputChars: outputChars(parsed) }, "response");
   // ENG-385: a 200 chat completion that finished with no content, no tool calls and no reasoning
   // is an empty answer, not a success (Autoloops' finish_reason "length" case is one of these).
-  // Only a body with `choices` is judged; an error body or other JSON keeps the logic below.
-  const emptyChoice = (parsed as { choices?: Array<{ finish_reason?: unknown; message?: Record<string, unknown> }> } | undefined)?.choices?.[0];
+  // ENG-895: a missing, non-array or empty `choices` array is empty too.
+  const choices = (parsed as { choices?: unknown }).choices;
+  const emptyChoices = !Array.isArray(choices) || choices.length === 0;
+  const emptyChoice = Array.isArray(choices) ? (choices[0] as { finish_reason?: unknown; message?: Record<string, unknown> } | undefined) : undefined;
+  let emptyAnswer = false;
   if (emptyChoice && emptyChoice.finish_reason !== undefined && emptyChoice.finish_reason !== null) {
     const message = emptyChoice.message ?? {};
     const toolCalls = message.tool_calls;
@@ -8846,13 +8869,14 @@ async function compatibleChat(
     const noToolCalls = toolCalls === undefined || (Array.isArray(toolCalls) && toolCalls.length === 0);
     const noContent = content === undefined || content === null || (typeof content === "string" && content.trim() === "");
     const reasoning = [message.reasoning, message.reasoning_content, message.reasoningContent].some((value) => value !== undefined && value !== null && (typeof value !== "string" || value.trim() !== ""));
-    if (noToolCalls && noContent && !reasoning) {
-      const canRetry = retryAvailable(input.retry);
+    emptyAnswer = noToolCalls && noContent && !reasoning;
+  }
+  if (emptyChoices || emptyAnswer) {
+    const canRetry = retryAvailable(input.retry);
     const retryElapsedMs = c.now() - started;
-      const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !canRetry, ttfbMs, upstreamId, upstreamStatus: httpStatus });
-      if (input.retry) return input.retry(canRetry, retryElapsedMs);
-      return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
-    }
+    const allowance = await settle(undefined, "upstream_empty", { chargeNothing: true, upstreamError: true, outcome: "error", visibleError: !canRetry, ttfbMs, upstreamId, upstreamStatus: httpStatus });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
   }
   const usage = (target.usageParser ?? parseUsage)(parsed.usage);
   const charge = reportedCharge(parsed, response.headers.get("openrelay-cost-nano-usd"));

@@ -58,7 +58,7 @@ describe("stream normalisation", () => {
     assert.equal(await usedThisWeek(service, token), 100 + 10 + Math.ceil(0));
   });
 
-  it("bills a provider's unreadable 200 instead of returning it free", async () => {
+  it("rejects a provider's unreadable 200 without charging the user", async () => {
     const { service, token } = await member();
     service.setLuminal(() => new Response("not json at all", { status: 200, headers: { "content-type": "application/json" } }));
     const response = await chat(service, token, { model: MODEL, messages: [{ role: "user", content: "hello" }], stream: false });
@@ -67,7 +67,7 @@ describe("stream normalisation", () => {
     assert.equal(body.error.code, "upstream_error");
     const row = lastRow(service);
     assert.equal(row.status, "upstream_unreadable");
-    assert.ok(row.charged_tokens > 0, `charged ${row.charged_tokens}`);
-    assert.ok(row.cost_usd > 0, `cost ${row.cost_usd}`);
+    assert.equal(row.charged_tokens, 0);
+    assert.equal(row.cost_usd, 0);
   });
 });
