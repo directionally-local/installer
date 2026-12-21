@@ -19,6 +19,7 @@
  * free_80 and free_100 (once per week each). tips_d0 is Nicole's day-0 tips email, to every new
  * dl.new account an hour in, with one line that depends on the plan the account is on (tipsPlanLine).
  * The one capitalised line is plan_reset's subject, "Your ~62M tokens reset.", as the owner wrote it.
+ * nudge_d1 (ENG-951) is the activation nudge: the draft text below until Joe's final copy and Sina's OK.
  *
  * When each one goes out is in user-email-send.ts.
  */
@@ -53,6 +54,7 @@ export type UserEmailKind =
   | "free_100"
   | "tips_d0"
   | "nudge_30"
+  | "nudge_d1"
   | "c1_low_cache"
   | "cancel_why";
 
@@ -493,6 +495,31 @@ the 2 things that trip people up most:
 - dl isn't found after the install: open a new terminal, then run dl claude (or dl opencode, dl codex)
 - on windows: irm https://dl.new/install.ps1 | iex (beta)
 or just reply with what happened. one line helps a lot.
+sina`,
+  },
+
+  // 3l2. ENG-951 (Sina 21 Dec, #growth): the activation nudge, sent once, 24 to 48 hours after
+  // sign-up, only to accounts that have made no request yet (app.ts scheduledD1Nudge). Draft
+  // copy: Joe's final text goes in before this is switched on; the exact words and the recipient
+  // list need Sina's OK first. No numbers, no business-sensitive figures; the first-request
+  // how-to (plus the free try key) and an offer to reply, signed by Sina (USER_EMAIL_SENDERS).
+  nudge_d1: {
+    subject: "getting your first request working on dl.new",
+    body: `hey,
+
+you signed up for dl.new but haven't run a request yet. it's 2 commands, and no card is needed:
+
+- install: curl -fsSL https://dl.new | sh
+- start your agent: dl claude (or dl opencode, dl codex)
+
+if nothing happens, close and reopen your terminal, then run dl claude again. on windows: irm https://dl.new/install.ps1 | iex (beta)
+
+in a hurry and no key saved yet? dl hands out a free try key for 24 hours, no card and no account.
+
+dl.new puts open models in your coding agent from one key. more people are paying for it every week, more inference providers are coming on behind it, and the installer and router are open source. who serves each model and what they keep: https://dl.new/trust
+
+if something got in the way, reply to this email with what happened. it comes straight to me.
+
 sina`,
   },
 

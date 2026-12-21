@@ -219,6 +219,7 @@ describe("runtime settings (units)", () => {
       weeklyResetEmail: true,
       onboardingTips: false,
       onboardingNudge: false,
+      onboardingNudgeD1: false,
       nudgeExperimentStartsAt: 0,
       // ENG-495: the low-cache warning, dark behind its flag.
       lowCacheWarning: false,

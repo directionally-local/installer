@@ -56,6 +56,12 @@ export const FUNNEL_EVENTS = [
   "a1_assigned",
   "a1_sent",
   "a1_skipped",
+  // ENG-951 (the activation nudge email, nudge_d1): the arm every candidate 24 to 48 hours after
+  // sign-up is assigned to, the treatment's send, and a treatment skipped because the account
+  // activated first. Branch events, not path steps.
+  "d1_assigned",
+  "d1_sent",
+  "d1_skipped",
   // Experiment C1 (the low-cache warning email): the arm every eligible account is assigned to
   // (once, ever) and the email arm's send. Branch events, not path steps.
   "c1_assigned",

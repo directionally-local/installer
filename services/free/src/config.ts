@@ -433,6 +433,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   onboardingNudge: boolean;
   /**
+   * ENG-951: the automatic activation nudge email (nudge_d1, user-email-send.ts) to dl.new
+   * accounts with no first request 24 to 48 hours after sign-up, once per account; on or off
+   * (ONBOARDING_NUDGE_D1, default off); also a runtime setting. `userEmails` off stops it too.
+   * Nothing goes until the text and list have Sina's OK.
+   */
+  onboardingNudgeD1: boolean;
+  /**
    * Experiment A1: when the nudge experiment started (NUDGE_EXPERIMENT_STARTS_AT, Unix ms); 0 means
    * never started, so nothing is sent. Accounts admitted before it are never nudged.
    */
@@ -1056,6 +1063,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     weeklyResetEmail: flag(env.WEEKLY_RESET_EMAIL, true, "WEEKLY_RESET_EMAIL"),
     onboardingTips: flag(env.ONBOARDING_TIPS, false, "ONBOARDING_TIPS"),
     onboardingNudge: flag(env.ONBOARDING_NUDGE, false, "ONBOARDING_NUDGE"),
+    onboardingNudgeD1: flag(env.ONBOARDING_NUDGE_D1, false, "ONBOARDING_NUDGE_D1"),
     nudgeExperimentStartsAt: env.NUDGE_EXPERIMENT_STARTS_AT === undefined ? 0 : instant(env.NUDGE_EXPERIMENT_STARTS_AT, "NUDGE_EXPERIMENT_STARTS_AT") ?? 0,
     lowCacheWarning: flag(env.LOW_CACHE_WARNING, false, "LOW_CACHE_WARNING"),
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),

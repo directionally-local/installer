@@ -184,9 +184,11 @@ import {
   type WeeklyResetSkip,
   TIPS_AFTER_MS,
   TIPS_WINDOW_MS,
+  NUDGE_D1_AFTER_MS,
+  NUDGE_D1_WINDOW_MS,
 } from "./user-email-send.js";
 import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
-import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant } from "./nudge.js";
+import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant, d1NudgeVariant } from "./nudge.js";
 import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage, type LowCacheWindow } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
 import { adminEmailLog, adminEmailStats, emailLogRoute, normaliseAddress } from "./email-log.js";
@@ -688,6 +690,13 @@ export function createHandler(options: HandlerOptions = {}): {
           await scheduledNudge(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
         } catch (error) {
           console.error("user emails (nudge_30): run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-951: the activation nudge email to sign-ups with no request yet, 24 to 48 hours in
+        // (off by default; nothing goes until onboardingNudgeD1 is switched on).
+        try {
+          await scheduledD1Nudge(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
+        } catch (error) {
+          console.error("user emails (nudge_d1): run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-676 (Sina's rule: judged soon after crossing request 30, not up to a day late): the
         // low-cache warning runs on this 10-minute tick too, not only on the 01:00 UTC daily run.
@@ -2498,7 +2507,9 @@ async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, no
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport) || !config.onboardingTips) return;
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
-  const candidates = await store.tipsCandidates({ from: now - TIPS_WINDOW_MS, to: now - TIPS_AFTER_MS });
+  // ENG-951: when nudge_d1 is on, the activation nudge is the one tip for accounts with no
+  // request yet; tips_d0 goes only to accounts that have already made their first request.
+  const candidates = await store.tipsCandidates({ from: now - TIPS_WINDOW_MS, to: now - TIPS_AFTER_MS, onlyActivated: config.onboardingNudgeD1 });
   if (candidates.length === 0) return;
   const key = await unsubscribeKey(config);
   const outcomes: Array<"sent" | "failed" | "skipped"> = [];
@@ -2543,6 +2554,8 @@ async function scheduledNudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, n
   const store = env.DIRECTORY.getByName("directory");
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport) || !config.onboardingNudge) return;
+  // ENG-951: when the activation nudge is on, it replaces the earlier A1 nudge (one tip, not two).
+  if (config.onboardingNudgeD1) return;
   const startsAt = config.nudgeExperimentStartsAt ?? 0;
   if (!(startsAt > 0)) return;
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
@@ -2583,6 +2596,63 @@ async function scheduledNudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, n
     }
   }
   logUserEmails("nudge_30", outcomes);
+}
+
+/**
+ * ENG-951 (Sina 21 Dec, #growth): the activation nudge, nudge_d1 (user-emails.ts), a 50/50
+ * account holdout. Every 10-minute tick, dl.new accounts made 24 to 48 hours ago with no first
+ * request yet (d1NudgeCandidates; admins and internal service accounts are left out) are assigned
+ * an arm from their account number (d1NudgeVariant) and the assignment is recorded as d1_assigned.
+ * The treatment arm gets the email through deliverUserEmail; its claim re-reads first_request_at
+ * inside its transaction (noFirstRequest), so a request landing between the candidate query and
+ * the claim is never nudged; when the claim is refused and the account has now activated,
+ * d1_skipped records reason "activated". d1_sent is recorded only when the provider accepted it;
+ * the control gets no email and no user_emails row. nudge_d1 is a capped automatic kind: one
+ * counted email a UTC day, at most one automatic capped email per rolling 7 days, the day's
+ * budget, and not a first-week exempt one; a failed send is retried on a later tick while the
+ * account is still in the window (attempts < 2). Needs `userEmails` and `onboardingNudgeD1` on.
+ * Never throws for one bad account.
+ */
+async function scheduledD1Nudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
+  const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
+  if (!transport) return;
+  const store = env.DIRECTORY.getByName("directory");
+  const config = applyOverrides(envConfig, await store.overrides());
+  if (!userEmailsOn(config, transport) || !config.onboardingNudgeD1) return;
+  const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
+  const candidates = await store.d1NudgeCandidates({ from: now - NUDGE_D1_AFTER_MS - NUDGE_D1_WINDOW_MS, to: now - NUDGE_D1_AFTER_MS, adminIds: [...config.adminGithubIds], includeAdmins: config.userEmailsToAdmins });
+  if (candidates.length === 0) return;
+  const key = await unsubscribeKey(config);
+  const outcomes: Array<"sent" | "failed" | "skipped"> = [];
+  for (const candidate of candidates.slice(0, config.userEmailsDailyMax)) {
+    try {
+      const variant = await d1NudgeVariant(candidate.githubId);
+      await store.funnelEvent({ id: `d1_assigned:${candidate.githubId}`, at: now, event: "d1_assigned", account: candidate.githubId, props: { variant } });
+      if (variant === "control") continue;
+      const outcome = await deliverUserEmail({
+        store: store as unknown as UserEmailStore,
+        routes,
+        config,
+        unsubscribeKey: key,
+        base: config.publicUrl ?? EMAIL_STOP_BASE,
+        kind: "nudge_d1",
+        githubId: candidate.githubId,
+        period: "",
+        now,
+        ...(candidate.retry ? { retry: true } : {}),
+        noFirstRequest: true,
+      });
+      outcomes.push(outcome);
+      if (outcome === "sent") await store.funnelEvent({ id: `d1_sent:${candidate.githubId}`, at: now, event: "d1_sent", account: candidate.githubId, props: { variant: "treatment" } });
+      else if (outcome === "skipped" && (await store.firstRequestAt(candidate.githubId)) !== null) {
+        await store.funnelEvent({ id: `d1_skipped:${candidate.githubId}`, at: now, event: "d1_skipped", account: candidate.githubId, props: { variant: "treatment", reason: "activated" } });
+      }
+      if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
+    } catch (error) {
+      console.error("user emails (nudge_d1): candidate failed", error instanceof Error ? error.name : "error");
+    }
+  }
+  logUserEmails("nudge_d1", outcomes);
 }
 
 /** The models whose counted tokens make up the weekly budget C1 measures against (plans.ts). */
@@ -11034,7 +11104,7 @@ async function adminConfigView(c: Ctx, extra: Record<string, unknown> = {}): Pro
   });
 }
 
-/** ENG-771: GET /admin/experiments/outcomes — per-arm outcome counts for A1 (nudge) and R1 (tokens-left line). Assigned-account cohorts; counts only, no logins. */
+/** ENG-771: GET /admin/experiments/outcomes — per-arm outcome counts for A1 (nudge), R1 (tokens-left line) and D1 (ENG-951 activation nudge). Assigned-account cohorts; counts only, no logins. */
 async function adminExperimentOutcomes(c: Ctx): Promise<Response> {
   const now = c.now();
   const { config } = await runtime(c);

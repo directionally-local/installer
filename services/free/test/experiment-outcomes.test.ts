@@ -45,7 +45,7 @@ async function admit(service: Service, githubId: number, at: number): Promise<vo
   assert.equal(result.ok, true, `admit ${githubId}`);
 }
 
-async function funnel(service: Service, id: string, at: number, event: "a1_assigned" | "r1_assigned" | "r1_shown", account: number, props: Record<string, string>): Promise<void> {
+async function funnel(service: Service, id: string, at: number, event: "a1_assigned" | "r1_assigned" | "r1_shown" | "d1_assigned", account: number, props: Record<string, string>): Promise<void> {
   await service.directory().funnelEvent({ id, at, event, account, props });
 }
 
@@ -126,6 +126,40 @@ describe("experimentOutcomes: A1 (nudge)", () => {
     const report = await service.directory().experimentOutcomes({ now: NOW, nudgeStartsAt: 0 });
     assert.equal(report.a1.startsAt, null);
     assert.equal(report.r1.startsAt, "2026-12-10T03:18:25.000Z");
+  });
+});
+
+describe("experimentOutcomes: D1 (activation nudge, ENG-951)", () => {
+  it("counts assigned and d7 first request per arm, deduping accounts and skipping bad variants", async () => {
+    const service = await world();
+
+    // Treatment: 401 activates inside 7 days; 402 activates after 7 days; 405 is too recent for the d7 window.
+    await admit(service, 401, BASE);
+    await funnel(service, "d1:401", BASE, "d1_assigned", 401, { variant: "treatment" });
+    await funnel(service, "d1:401:dup", BASE + 3_600_000, "d1_assigned", 401, { variant: "control" });
+    setPerson(service, 401, { first_request_at: BASE + 2 * DAY });
+
+    await admit(service, 402, BASE);
+    await funnel(service, "d1:402", BASE, "d1_assigned", 402, { variant: "treatment" });
+    setPerson(service, 402, { first_request_at: BASE + 8 * DAY });
+
+    await admit(service, 405, NOW - 2 * DAY);
+    await funnel(service, "d1:405", NOW - 2 * DAY, "d1_assigned", 405, { variant: "treatment" });
+
+    // Control: 403 activates inside 7 days; 404 never does; 406 has a bad variant and is skipped.
+    await admit(service, 403, BASE);
+    await funnel(service, "d1:403", BASE, "d1_assigned", 403, { variant: "control" });
+    setPerson(service, 403, { first_request_at: BASE + 6 * DAY });
+
+    await admit(service, 404, BASE);
+    await funnel(service, "d1:404", BASE, "d1_assigned", 404, { variant: "control" });
+
+    await admit(service, 406, BASE);
+    await funnel(service, "d1:406", BASE, "d1_assigned", 406, { variant: "other" });
+
+    const report = await service.directory().experimentOutcomes({ now: NOW, nudgeStartsAt: NUDGE_STARTS });
+    assert.deepEqual(report.d1.arms.treatment, { assigned: 3, d7: { eligible: 2, firstRequest: 1 } });
+    assert.deepEqual(report.d1.arms.control, { assigned: 2, d7: { eligible: 2, firstRequest: 1 } });
   });
 });
 
@@ -251,7 +285,7 @@ describe("GET /admin/experiments/outcomes", () => {
       a1: { startsAt: string | null; arms: { treatment: { assigned: number }; control: { assigned: number } } };
       r1: { startsAt: string; arms: { treatment: { assigned: number; shown: number }; control: { assigned: number; shown: number } } };
     };
-    assert.deepEqual(Object.keys(body).sort(), ["a1", "fetchedAt", "r1"]);
+    assert.deepEqual(Object.keys(body).sort(), ["a1", "d1", "fetchedAt", "r1"]);
     assert.equal(body.fetchedAt, new Date(NOW).toISOString());
     assert.equal(body.a1.startsAt, new Date(NUDGE_STARTS).toISOString());
     assert.equal(body.r1.startsAt, "2026-12-10T03:18:25.000Z");
