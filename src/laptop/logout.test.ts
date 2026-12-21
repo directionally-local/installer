@@ -34,13 +34,43 @@ describe("dl logout (ENG-883)", () => {
     assert.doesNotMatch(result.out, new RegExp(DL_KEY.key));
   });
 
-  it("treats 401 as already revoked (the key no longer works anyway)", async () => {
+  it("treats 401 invalid_key as already revoked (the key no longer works anyway)", async () => {
     let forgot = false;
     const fetch = async () => new Response(JSON.stringify({ error: { code: "invalid_key" } }), { status: 401 });
     const result = await run({ dlKey: async () => DL_KEY, fetch, forget: async () => { forgot = true; } });
     assert.equal(result.code, 0);
     assert.equal(forgot, true);
     assert.match(result.out, /revoked/);
+  });
+
+  it("treats 404 key_not_found as already revoked", async () => {
+    let forgot = false;
+    const fetch = async () => new Response(JSON.stringify({ error: { code: "key_not_found" } }), { status: 404 });
+    const result = await run({ dlKey: async () => DL_KEY, fetch, forget: async () => { forgot = true; } });
+    assert.equal(result.code, 0);
+    assert.equal(forgot, true);
+    assert.match(result.out, /revoked/);
+  });
+
+  it("does not treat 401 invalid_token from the old server as revoked", async () => {
+    let forgot = false;
+    const fetch = async () => new Response(JSON.stringify({ error: { code: "invalid_token" } }), { status: 401 });
+    const result = await run({ dlKey: async () => DL_KEY, fetch, forget: async () => { forgot = true; } });
+    assert.equal(result.code, 0);
+    assert.equal(forgot, true);
+    assert.match(result.out, /couldn't be reached/);
+    assert.match(result.out, /https:\/\/dl\.new\/keys/);
+    assert.doesNotMatch(result.out, /revoked/);
+  });
+
+  it("does not treat a 401 with a non-JSON body as revoked", async () => {
+    let forgot = false;
+    const fetch = async () => new Response("not json", { status: 401 });
+    const result = await run({ dlKey: async () => DL_KEY, fetch, forget: async () => { forgot = true; } });
+    assert.equal(result.code, 0);
+    assert.equal(forgot, true);
+    assert.match(result.out, /couldn't be reached/);
+    assert.doesNotMatch(result.out, /revoked/);
   });
 
   it("still forgets the key when dl.new can't be reached, and says where to revoke it", async () => {
