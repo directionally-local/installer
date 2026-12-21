@@ -23,7 +23,7 @@ interface FakeCharge {
 
 /** FakeStripe plus what the reset reads and writes: lists, charges, refunds by charge, customer deletion. */
 class ResetStripe extends FakeStripe {
-  charges = new Map<string, FakeCharge>();
+  override charges = new Map<string, FakeCharge>();
   deletedCustomers = new Set<string>();
   /** A path (and method) answered with a Stripe API error, for the failure test. */
   failOn: { method: string; path: RegExp } | null = null;

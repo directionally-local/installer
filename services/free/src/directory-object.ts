@@ -80,6 +80,7 @@ import {
   listPaidCheckouts,
   listRefundRequests,
   liveRows,
+  markCheckoutExpired,
   markClaimEmail,
   markRefunded,
   PAID_SCHEMA,
@@ -1713,6 +1714,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["requests", "paid", "INTEGER NOT NULL DEFAULT 0"],
   // ENG-675: when the claim email last failed, so the backfill retries it after a day.
   ["paid_checkouts", "claim_email_failed_at", "INTEGER"],
+  // ENG-873: when the claim-expiry sweep cancelled an unclaimed Checkout's subscription (paid-web.ts).
+  ["paid_checkouts", "expired_at", "INTEGER"],
   ["spend_weeks", "paid_usd", "REAL NOT NULL DEFAULT 0"],
   ["spend_weeks", "paid_tokens", "INTEGER NOT NULL DEFAULT 0"],
   ["spend_weeks", "paid_requests", "INTEGER NOT NULL DEFAULT 0"],
@@ -6450,6 +6453,10 @@ export class DirectoryObject extends DurableObject {
     return releaseClaimEmail(this.ctx.storage.sql, sessionId, now);
   }
 
+  async markCheckoutExpired(sessionId: string, now: number): Promise<void> {
+    markCheckoutExpired(this.ctx.storage.sql, sessionId, now);
+  }
+
   async clearClaimEmailFailure(sessionId: string): Promise<void> {
     clearClaimEmailFailure(this.ctx.storage.sql, sessionId);
   }
@@ -6530,6 +6537,11 @@ export class DirectoryObject extends DurableObject {
     const login = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", input.githubId).toArray()[0]?.login;
     const totals = sql.exec<{ payments: number; payers: number; cents: number }>("SELECT COUNT(*) AS payments, COUNT(DISTINCT github_id) AS payers, COALESCE(SUM(amount_cents), 0) AS cents FROM payments").one();
     return paymentAlert({ login, kind: input.kind, renewal: input.renewal === true, amountCents: input.amountCents, payments: totals.payments, payers: totals.payers, totalCents: totals.cents, ...(input.product ? { product: input.product } : {}) });
+  }
+
+  /** Every mirrored account subscription (github_id, state, period_end): local side of the Stripe subscription reconciliation (app.ts runSubscriptionReconcile). */
+  async subscriptionMirror(): Promise<Array<{ githubId: number; state: string; periodEnd: number | null }>> {
+    return this.ctx.storage.sql.exec<{ githubId: number; state: string; periodEnd: number | null }>("SELECT github_id AS githubId, state, period_end AS periodEnd FROM subscriptions").toArray();
   }
 
   /** The dashboard's copy of a Pro subscription's state; older events don't overwrite newer ones. */

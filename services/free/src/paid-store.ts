@@ -91,6 +91,8 @@ export interface PaidCheckoutRow {
   campaign: string | null;
   /** ENG-745: the seat quantity bought (1 for a single membership). */
   seats: number;
+  /** When the claim-expiry sweep cancelled this unclaimed Checkout's subscription (Unix ms); null until then. */
+  expired_at: number | null;
 }
 
 /** The identity's subject as stored: a GitHub id as digits, an address normalized. */
@@ -256,6 +258,11 @@ export function markClaimEmail(sql: Sql, sessionId: string, now: number): boolea
 /** Records that the claim email did not go out: a later backfill sends it again after a day. */
 export function releaseClaimEmail(sql: Sql, sessionId: string, now: number): boolean {
   return sql.exec("UPDATE paid_checkouts SET claim_email_sent_at = NULL, claim_email_failed_at = ? WHERE session_id = ? AND claim_email_sent_at IS NOT NULL RETURNING session_id", now, sessionId).toArray().length > 0;
+}
+
+/** Marks an unclaimed Checkout's subscription cancelled by the claim-expiry sweep (ENG-873). */
+export function markCheckoutExpired(sql: Sql, sessionId: string, now: number): void {
+  sql.exec("UPDATE paid_checkouts SET expired_at = ? WHERE session_id = ? AND expired_at IS NULL", now, sessionId);
 }
 
 /** Clears the failed mark once the provider accepted the claim email. */
