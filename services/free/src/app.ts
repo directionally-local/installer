@@ -9292,6 +9292,14 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       routing: view.routing,
     });
   }
+  if (method === "GET" && rest === "routing-shadow") {
+    // ENG-815: the adaptive routing selector in shadow mode: rules and recent logged decisions
+    // (never feeds routing). Admins only. ?limit= (1 to 500, default 120).
+    const rawLimit = c.url.searchParams.get("limit");
+    const limit = rawLimit === null ? 120 : Number(rawLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return apiError(400, "invalid_request", "Use ?limit=1 to 500.");
+    return json(await directory(c).routingShadowAdmin(now, policyOf(c.config), limit));
+  }
   if (method === "GET" && rest === "tool-usage") {
     // Which tools people use dl API keys in (tool-keys.ts): per tool, over ?days= (1 to 30,
     // default 7), requests, people and charged tokens, from the request log (so within its

@@ -250,6 +250,26 @@ export type RegistrySettingsConfig = {
   ultraTargetTps: number;
   /** ENG-904: Ultra Fast measured median floor (tok/s); below it is flagged in admin, routing unchanged. */
   ultraFloorTps: number;
+  /** ENG-815: adaptive routing selector in shadow mode (default false). On: it computes and logs decisions, never changes routing. */
+  adaptiveSelectorShadow: boolean;
+  /** ENG-815: use the per-attempt upstream-only adapter (default false = approximate legacy adapter). */
+  selectorUsePerAttempt: boolean;
+  /** ENG-815: recent window (ms) for the selector's speed evidence (default 300000). */
+  selectorRecentWindowMs: number;
+  /** ENG-815: baseline window (ms) for the selector's speed evidence and reliability (default 1800000). */
+  selectorBaselineWindowMs: number;
+  /** ENG-815: minimum speed samples in the recent window before traffic/probes measure speed (default 3). */
+  selectorMinRecentSamples: number;
+  /** ENG-815: minimum speed samples in the baseline window before traffic/probes measure speed (default 3). */
+  selectorMinBaselineSamples: number;
+  /** ENG-815: minimum baseline success percent for a provider to be reliable (default 80). */
+  selectorMinSuccessPercent: number;
+  /** ENG-815: minimum baseline traffic attempts before reliability is computed from traffic (default 5). */
+  selectorMinReliabilityAttempts: number;
+  /** ENG-815: a sample older than this (ms) is stale and not usable as speed evidence (default 1800000). */
+  selectorMaxSampleAgeMs: number;
+  /** ENG-815: how often (ms) the shadow selector evaluates and logs (default 60000). */
+  selectorEvaluationIntervalMs: number;
   /** GLM 5.3 Flash's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
   "modelPersonWeeklyUsd.glm-5.3-flash": number | undefined;
   /** Kimi K3.1 Pro's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
@@ -410,6 +430,18 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   tierMeasureWindowMs: 45 * 60_000,
   ultraTargetTps: 1200,
   ultraFloorTps: 800,
+  // ENG-815: adaptive selector shadow off: it computes and logs only, never routes.
+  adaptiveSelectorShadow: false,
+  // ENG-815: approximate legacy adapter until the per-attempt swap.
+  selectorUsePerAttempt: false,
+  selectorRecentWindowMs: 300_000,
+  selectorBaselineWindowMs: 1_800_000,
+  selectorMinRecentSamples: 3,
+  selectorMinBaselineSamples: 3,
+  selectorMinSuccessPercent: 80,
+  selectorMinReliabilityAttempts: 5,
+  selectorMaxSampleAgeMs: 1_800_000,
+  selectorEvaluationIntervalMs: 60_000,
   "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
   "modelPersonWeeklyUsd.kimi-k3.1-pro": 0.25,
   "providerStatus.openrelay": "paused",
