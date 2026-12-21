@@ -77,6 +77,28 @@ describe("dl's own sign-in", () => {
     assert.deepEqual(calls[0], { url: "https://api.dl.new/v1/cli-login/start", body: { tool: "dl", deviceName: "mac", installId: "0123456789abcdef0123456789abcdef" } });
   });
 
+  it("does not send the saved install id when telemetry is off (DL_NO_TELEMETRY, DO_NOT_TRACK, CI)", async () => {
+    for (const env of [{ DL_NO_TELEMETRY: "1" }, { DO_NOT_TRACK: "1" }, { CI: "true" }] as Array<Record<string, string>>) {
+      const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+      const path = join(dir, "directionallylocal", "dl-key.json");
+      await mkdir(join(dir, "directionallylocal"), { recursive: true });
+      await writeFile(join(dir, "directionallylocal", "install-id"), "0123456789abcdef0123456789abcdef\n");
+      const calls: Array<{ url: string; body: any }> = [];
+      const answers = [
+        json(200, { loginId: "L".repeat(32), userCode: "WXYZ-2345", verificationUri: "https://dl.new/cli-login?code=WXYZ-2345", interval: 2, expiresIn: 600 }),
+        json(200, { key: KEY.key, keyId: "k1", accountId: "a1", plan: null, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic" }),
+      ];
+      const io = capture();
+      const key = await browserSignIn(io, {
+        env: { ...env }, path, deviceName: "mac", headless: false, image: null,
+        fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
+        open: () => true, sleep: async () => {}, now: () => 0,
+      });
+      assert.equal(key?.key, KEY.key);
+      assert.deepEqual(calls[0], { url: "https://api.dl.new/v1/cli-login/start", body: { tool: "dl", deviceName: "mac" } }, JSON.stringify(env));
+    }
+  });
+
   it("says why when it's denied, expires or can't reach dl.new, and saves nothing", async () => {
     const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
     const path = join(dir, "dl-key.json");

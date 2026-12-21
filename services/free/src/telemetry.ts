@@ -2,8 +2,10 @@
  * Anonymous install counts: one count per install script served (from the dl.new and
  * directionallylocal.run Workers) and one per install that finished (from install.sh itself).
  * Each body is a handful of allowlisted words; anything else is refused before storage. The
- * counts keep only per-day totals: no IP address, user agent, invite code, account or device id,
- * so they can't be joined to people or to each other.
+ * counts keep only per-day totals: no IP address, user agent, invite code or account. The one
+ * exception is the finished-install count's random install id (ENG-889, funnel-events.ts): stored
+ * on the funnel row, never in the daily totals, and linked to an account only when that computer
+ * signs in.
  *
  * The dl.new plan page's two checkout steps (ENG-658) are the exception to "no user agent": a
  * checkout_clicked / checkout_redirected row keeps the browser's own user-agent string (control

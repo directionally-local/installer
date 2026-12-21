@@ -7,6 +7,7 @@ import { imageProtocol, introBlock, mascotPng, rockFrame, WAITING_TEXT, welcomeH
 import { isHeadless, openBrowser } from "./open-browser.js";
 import { oneLine } from "./printable.js";
 import { installIdPath, readInstallId } from "./install-id.js";
+import { telemetryOff } from "./telemetry.js";
 import { CLAIM_KEY_FIELD, requestTryKey, tryKeyOver } from "./try-key.js";
 
 /**
@@ -244,7 +245,8 @@ export async function browserSignIn(io: SignInIO, deps: SignInDeps = {}): Promis
   const service = dlSignInOrigin(env);
   // ENG-889: the install script's id (next to dl-key.json unless a test path says where), sent on
   // the start so the service can join this install to the account that approves the sign-in.
-  const installId = deps.installId ?? (await readInstallId(env, deps.path ? join(dirname(deps.path), "install-id") : installIdPath(env)));
+  // An opted-out computer sends no install id either (ENG-889, Ash review): no link to an account.
+  const installId = telemetryOff(env) ? undefined : (deps.installId ?? (await readInstallId(env, deps.path ? join(dirname(deps.path), "install-id") : installIdPath(env))));
 
   if (deps.intro !== false) io.out(introBlock(c.bold(DL_PITCH), (deps.image === undefined ? detectImage(env) : deps.image) ?? undefined));
   // A saved unclaimed try key is attached to the account on this sign-in, so its usage carries over.

@@ -17,6 +17,7 @@ import { describeError, pickModel, type LaptopIO } from "./commands.js";
 import { referralForAutopilot, settleReferral, withReferral, type ReferralOptions } from "./referral.js";
 import { installCodeForAutopilot, withInstallCode } from "./install-code.js";
 import { readInstallId, withInstallId } from "./install-id.js";
+import { telemetryOff } from "./telemetry.js";
 import { placeModel, saveModel } from "./settings.js";
 import { recordLastUsed, resolveTarget, type RemoteServer, type TargetReason } from "./config.js";
 import { detectGitHubRepository, snapshotWorkingTree, type WorkingTreeSnapshot } from "./git.js";
@@ -239,7 +240,8 @@ async function runPlainAutopilot(input: SessionInput, io: LaptopIO): Promise<num
   ];
   const referral = await referralForAutopilot({ env: process.env, ...input.referral });
   // ENG-889: the install script's id, for plain Autopilot's device sign-in (when it signs in itself).
-  const installId = await readInstallId(input.referral?.env ?? process.env);
+  const installEnv = input.referral?.env ?? process.env;
+  const installId = telemetryOff(installEnv) ? undefined : await readInstallId(installEnv);
   // dl.new's personal install command: handed on once, to the first start only.
   const installCode = await installCodeForAutopilot({ env: process.env, ...input.installCode });
   const signals = input.signals ?? process;

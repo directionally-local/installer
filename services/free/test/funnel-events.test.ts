@@ -630,7 +630,7 @@ describe("funnel-events: the terminal sign-up funnel (ENG-889)", () => {
     const service = await world();
     await setConfig(service, { freePlan: "on" });
     let report = await funnel(service, "?since=0");
-    assert.deepEqual(report.terminal, { installs: 0, loginsStarted: 0, linked: 0, steps: { installed: 0, cliStarted: 0, accountCreated: 0, keyCreated: 0, firstRequest: 0 }, conversion: { cliStarted: null, accountCreated: null, keyCreated: null, firstRequest: null } });
+    assert.deepEqual(report.terminal, { installs: 0, loginsStarted: 0, linked: 0, accounts: { new: 0, returning: 0 }, steps: { installed: 0, cliStarted: 0, accountCreated: 0, keyCreated: 0, firstRequest: 0 }, conversion: { cliStarted: null, accountCreated: null, keyCreated: null, firstRequest: null } });
     // install.sh's count with its install id, then dl's sign-in start with the same id.
     const installBody = { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.92.0", result: "ok", via: "run", installId: INSTALL_ID };
     assert.equal((await service.request("POST", "/v1/telemetry/install", { body: installBody, ip: "192.0.2.10" })).status, 204);
@@ -670,6 +670,41 @@ describe("funnel-events: the terminal sign-up funnel (ENG-889)", () => {
     assert.equal(report.terminal.linked, 1);
     assert.deepEqual(report.terminal.steps, { installed: 1, cliStarted: 1, accountCreated: 1, keyCreated: 1, firstRequest: 1 });
     assert.deepEqual(report.terminal.conversion, { cliStarted: 1, accountCreated: 1, keyCreated: 1, firstRequest: 1 });
+    assert.deepEqual(report.terminal.accounts, { new: 1, returning: 0 });
+  });
+
+  it("does not count a returning account's earlier sign-up or its later steps as a new sign-up", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    // An account that already exists (signed up an hour before this install).
+    const signup = await github(service, { id: 8075, login: "returning", email: "returning@example.com", createdAt });
+    assert.equal(signup.status, 200, await signup.clone().text());
+    const first = (await signup.json()) as any;
+    const account = parseAccountId(first.account.accountId);
+    assert.ok(account, first.account.accountId);
+    service.clock.now = NOW + 3_600_000;
+    // A fresh install on another computer, signed in by the same account.
+    const installId = "fedcba9876543210fedcba9876543210";
+    assert.equal((await service.request("POST", "/v1/telemetry/install", { body: { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.93.0", result: "ok", via: "run", installId }, ip: "192.0.2.14" })).status, 204);
+    const started = (await (await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", deviceName: "laptop", installId } })).json()) as any;
+    const again = await github(service, { id: 8075, login: "returning", email: "returning@example.com", createdAt });
+    assert.equal(again.status, 200, await again.clone().text());
+    const token = ((await again.json()) as any).token;
+    const approved = await service.request("POST", `/web/cli-login/${started.userCode}/approve`, { token, headers: DL });
+    assert.equal(approved.status, 200, await approved.clone().text());
+    const poll = await service.request("POST", "/v1/cli-login/poll", { body: { loginId: started.loginId } });
+    assert.equal(poll.status, 200, await poll.clone().text());
+    const got = (await poll.json()) as any;
+    const chat = await service.request("POST", "/v1/chat/completions", { token: got.key, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] }, headers: { "user-agent": "claude-cli/2.1 (external, cli)" } });
+    assert.equal(chat.status, 200, await chat.clone().text());
+    const report = await funnel(service, "?since=0");
+    assert.equal(report.terminal.installs, 1);
+    assert.equal(report.terminal.loginsStarted, 1);
+    assert.equal(report.terminal.linked, 1, "the install is linked to the account");
+    assert.deepEqual(report.terminal.accounts, { new: 0, returning: 1 }, "the account existed before the install");
+    assert.deepEqual(report.terminal.steps, { installed: 0, cliStarted: 0, accountCreated: 0, keyCreated: 0, firstRequest: 0 }, "a returning account's sign-up, key and request are not a new sign-up");
+    assert.deepEqual(report.terminal.conversion, { cliStarted: null, accountCreated: null, keyCreated: null, firstRequest: null });
   });
 
   it("drops a malformed install id without refusing the count or the sign-in", async () => {

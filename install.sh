@@ -50,7 +50,7 @@
 # DL_INSTALL_CODE=CODE, a one-time code: it's passed on to dl, which passes it to Autopilot, which
 # trades it once with the free tier for a sign-in (no second GitHub sign-in). On a laptop it's
 # also kept in ~/.config/directionallylocal/pending-install-code until dl's next start.
-# At the end it sends one anonymous count to free.directionallylocal.com (OS, chip, laptop or server, dl version, ok or the step that failed and, when known, a word for why, which page) plus a random install id also kept in ~/.config/directionallylocal/install-id for dl's sign-in (ENG-889); no IP or identity is kept, and DL_NO_TELEMETRY=1, DO_NOT_TRACK=1 or CI turns it off.
+# At the end it sends one count to free.directionallylocal.com (OS, chip, laptop or server, dl version, ok or the step where it failed and, when known, a word for why, which page) with a random install id it saves in ~/.config/directionallylocal/install-id; dl sends the same id when you sign in, so the install is linked to your account and used only for sign-up funnel counts. No IP address, hostname, login or email is kept. DL_NO_TELEMETRY=1, DO_NOT_TRACK=1 or CI turns the count and the id off: no id is created or sent.
 set -eu
 
 # DL_HOME_SET: the install goes where DL_HOME says, not into $HOME.
@@ -680,9 +680,13 @@ keep_install_code() {
 # ENG-889: this install's random id, kept in dl's config dir. The install count and dl's sign-in
 # (dl-key.ts) carry the same id, so the funnel can join install → login → account → key → first
 # request for one person. 16 random bytes as 32 hex characters; it names the install, never the
-# person. An earlier id is reused; a read-only home just sends no id. Never fails the install.
+# person. An earlier id is reused; a read-only home just sends no id. Off with DL_NO_TELEMETRY,
+# DO_NOT_TRACK or CI: no id is created or sent. Never fails the install.
 keep_install_id() {
   COUNT_INSTALL_ID=""
+  case "${DL_NO_TELEMETRY:-}" in ""|0|false) ;; *) return 0 ;; esac
+  case "${DO_NOT_TRACK:-}" in ""|0|false) ;; *) return 0 ;; esac
+  if [ -n "${CI:-}" ]; then return 0; fi
   if [ -z "${XDG_CONFIG_HOME:-}" ] && [ -z "${HOME:-}" ]; then return 0; fi
   config="${XDG_CONFIG_HOME:-$HOME/.config}"
   dir="$config/directionallylocal"
