@@ -19,7 +19,7 @@
  * free_80 and free_100 (once per week each). tips_d0 is Nicole's day-0 tips email, to every new
  * dl.new account an hour in, with one line that depends on the plan the account is on (tipsPlanLine).
  * The one capitalised line is plan_reset's subject, "Your ~62M tokens reset.", as the owner wrote it.
- * nudge_d1 (ENG-951) is the activation nudge: the draft text below until Joe's final copy and Sina's OK.
+ * nudge_d1 (ENG-951) is the activation nudge: Joe's final text, approved by Sina (21 Dec).
  *
  * When each one goes out is in user-email-send.ts.
  */
@@ -499,26 +499,28 @@ sina`,
   },
 
   // 3l2. ENG-951 (Sina 21 Dec, #growth): the activation nudge, sent once, 24 to 48 hours after
-  // sign-up, only to accounts that have made no request yet (app.ts scheduledD1Nudge). Draft
-  // copy: Joe's final text goes in before this is switched on; the exact words and the recipient
-  // list need Sina's OK first. No numbers, no business-sensitive figures; the first-request
-  // how-to (plus the free try key) and an offer to reply, signed by Sina (USER_EMAIL_SENDERS).
+  // sign-up, only to accounts that have made no request yet (app.ts scheduledD1Nudge). Joe's
+  // final text, approved by Sina (21 Dec 17:42 SGT), verbatim. Plan-agnostic on purpose (the
+  // trigger is all sign-ups with 0 requests, paid included); 50/50 holdout; signed by Sina
+  // (USER_EMAIL_SENDERS).
   nudge_d1: {
-    subject: "getting your first request working on dl.new",
+    subject: "did you get dl running?",
     body: `hey,
 
-you signed up for dl.new but haven't run a request yet. it's 2 commands, and no card is needed:
+you signed up for dl.new and haven't run anything yet. if you just got busy, no problem. if something got in the way, i'd like to know.
 
-- install: curl -fsSL https://dl.new | sh
-- start your agent: dl claude (or dl opencode, dl codex)
+to get going, 2 commands in a terminal:
+    curl -fsSL https://dl.new | sh
+then, in a project folder:
+    dl claude
 
-if nothing happens, close and reopen your terminal, then run dl claude again. on windows: irm https://dl.new/install.ps1 | iex (beta)
+dl claude starts claude code on dl. it also works with opencode, codex, t3 code and other coding agents: run dl and pick.
 
-in a hurry and no key saved yet? dl hands out a free try key for 24 hours, no card and no account.
+if dl isn't found after the install, open a new terminal and run dl claude again. on windows, run irm https://dl.new/install.ps1 | iex in powershell first.
 
-dl.new puts open models in your coding agent from one key. more people are paying for it every week, more inference providers are coming on behind it, and the installer and router are open source. who serves each model and what they keep: https://dl.new/trust
+we're getting more paying customers every day. dl is open source, the installer and router are public, and https://dl.new/trust shows who serves your requests and what they keep.
 
-if something got in the way, reply to this email with what happened. it comes straight to me.
+if anything breaks or feels off, just reply and tell me what happened. one line helps a lot.
 
 sina`,
   },
