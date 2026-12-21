@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.95.1](https://github.com/directionally-local/installer/compare/v0.95.0...v0.95.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **auth:** make CLI login key issuance collision-safe ([#963](https://github.com/directionally-local/installer/issues/963)) ([81c00a4](https://github.com/directionally-local/installer/commit/81c00a45d81f4ac86b8476156021bc1ec78cb32c))
+* **deps:** install Autopilot 3.40.4 ([#1010](https://github.com/directionally-local/installer/issues/1010)) ([83affc3](https://github.com/directionally-local/installer/commit/83affc3b3524a864a8146edc339e1c7f842699a6))
+* **free:** never 500 chat or Anthropic routes when the Directory has no conversationProvider yet (ENG-815) ([#1008](https://github.com/directionally-local/installer/issues/1008)) ([60fe97e](https://github.com/directionally-local/installer/commit/60fe97e1a0b534a2067cd6d5eb3fce8dbacbe21c))
+
 ## [0.95.0](https://github.com/directionally-local/installer/compare/v0.94.0...v0.95.0) (2026-12-21)
 
 
