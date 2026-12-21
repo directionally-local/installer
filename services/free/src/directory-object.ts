@@ -744,14 +744,31 @@ export interface TieredSpeedRoutingAdmin {
       providers: Array<{ provider: string; requests: number; promptTokens: number; cachedTokens: number; cacheHitRate: number | null }>;
     }>;
   };
-  /** ENG-815 cache-aware routing: conversations that moved provider, by reason and tier, in the same window. */
+  /**
+   * ENG-815 cache-aware routing: requests served away from the conversation's home provider in
+   * the same window. `moved` are home changes (not_ready / floor / rank); `homeKept` are
+   * cooldown substitutions where the backup served one request and home stayed. `byTransition`
+   * gives the from → to provider pairs. Older rows logged as "error" count as "not_ready".
+   */
   conversationSwitches: {
     days: number;
     since: string;
     until: string;
+    /** All logged events (moved + homeKept). */
     total: number;
-    byReason: Record<"error" | "floor" | "rank", number>;
-    byTier: Record<SpeedTier, Record<"error" | "floor" | "rank", number>>;
+    /** Home provider changed (not_ready + floor + rank). */
+    moved: number;
+    /** Cooldown substitutions that kept home. */
+    homeKept: number;
+    byReason: Record<"cooldown" | "not_ready" | "floor" | "rank", number>;
+    byTier: Record<SpeedTier, Record<"cooldown" | "not_ready" | "floor" | "rank", number>>;
+    byTransition: Array<{
+      tier: SpeedTier;
+      reason: "cooldown" | "not_ready" | "floor" | "rank";
+      fromProvider: string;
+      toProvider: string;
+      count: number;
+    }>;
   };
   /** ENG-940 completed non-internal Ultra Fast requests, using the observedSpeed window. */
   observedUltraFast: { model: string; days: number; since: string; until: string; samples: number; medianToksPerSec: number | null };
@@ -4939,7 +4956,28 @@ export class DirectoryObject extends DurableObject {
       sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, at, conv.key);
       return;
     }
-    if (!conv.allowMove) return;
+    if (!conv.allowMove) {
+      // A cooldown substitution served the backup for this request only and home stays (a plain
+      // failover is deliberately not logged). Log the cooldown event, once per request, so admin
+      // can split why a request left home from real home moves.
+      if (conv.reason === "cooldown") {
+        sql.exec(
+          `INSERT INTO conversation_switches (at, model, tier, from_provider, to_provider, reason)
+           SELECT ?, ?, ?, ?, ?, 'cooldown'
+           WHERE NOT EXISTS (SELECT 1 FROM conversation_switches WHERE at = ? AND tier = ? AND from_provider = ? AND to_provider = ? AND reason = 'cooldown')`,
+          at,
+          conv.model,
+          conv.tier,
+          previous.provider,
+          conv.provider,
+          at,
+          conv.tier,
+          previous.provider,
+          conv.provider,
+        );
+      }
+      return;
+    }
     sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, provider = ?, updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, conv.provider, at, conv.key);
     sql.exec(
       "INSERT INTO conversation_switches (at, model, tier, from_provider, to_provider, reason) VALUES (?, ?, ?, ?, ?, ?)",
@@ -5486,27 +5524,44 @@ export class DirectoryObject extends DurableObject {
           .sort((a, b) => a.provider.localeCompare(b.provider)),
       })),
     };
+    type SwitchReason = "cooldown" | "not_ready" | "floor" | "rank";
     const switchRows = this.ctx.storage.sql
-      .exec<{ tier: string; reason: string; n: number }>("SELECT tier, reason, COUNT(*) AS n FROM conversation_switches WHERE at >= ? AND at <= ? GROUP BY tier, reason", sinceMs, now)
+      .exec<{ tier: string; reason: string; from_provider: string; to_provider: string; n: number }>(
+        "SELECT tier, reason, from_provider, to_provider, COUNT(*) AS n FROM conversation_switches WHERE at >= ? AND at <= ? GROUP BY tier, reason, from_provider, to_provider ORDER BY n DESC LIMIT 200",
+        sinceMs,
+        now,
+      )
       .toArray();
-    const zeroReasons = (): Record<"error" | "floor" | "rank", number> => ({ error: 0, floor: 0, rank: 0 });
+    const zeroReasons = (): Record<SwitchReason, number> => ({ cooldown: 0, not_ready: 0, floor: 0, rank: 0 });
     const switchByReason = zeroReasons();
-    const switchByTier: Record<SpeedTier, Record<"error" | "floor" | "rank", number>> = { internal: zeroReasons(), paid: zeroReasons(), free: zeroReasons() };
+    const switchByTier: Record<SpeedTier, Record<SwitchReason, number>> = { internal: zeroReasons(), paid: zeroReasons(), free: zeroReasons() };
+    const switchByTransition: TieredSpeedRoutingAdmin["conversationSwitches"]["byTransition"] = [];
     let switchTotal = 0;
+    let switchMoved = 0;
+    let switchHomeKept = 0;
     for (const row of switchRows) {
-      if (row.reason !== "error" && row.reason !== "floor" && row.reason !== "rank") continue;
+      // Legacy "error" rows from the first deploy count as not_ready (home unavailable).
+      const reason: SwitchReason | undefined = row.reason === "error" ? "not_ready" : row.reason === "cooldown" || row.reason === "not_ready" || row.reason === "floor" || row.reason === "rank" ? row.reason : undefined;
+      const tier = row.tier === "internal" || row.tier === "paid" || row.tier === "free" ? row.tier : undefined;
+      if (reason === undefined || tier === undefined) continue;
       const count = Number(row.n);
-      switchByReason[row.reason] += count;
-      if (row.tier === "internal" || row.tier === "paid" || row.tier === "free") switchByTier[row.tier][row.reason] += count;
+      switchByReason[reason] += count;
+      switchByTier[tier][reason] += count;
+      if (reason === "cooldown") switchHomeKept += count;
+      else switchMoved += count;
       switchTotal += count;
+      switchByTransition.push({ tier, reason, fromProvider: row.from_provider, toProvider: row.to_provider, count });
     }
     const conversationSwitches: TieredSpeedRoutingAdmin["conversationSwitches"] = {
       days: usageDays,
       since: new Date(sinceMs).toISOString(),
       until: new Date(now).toISOString(),
       total: switchTotal,
+      moved: switchMoved,
+      homeKept: switchHomeKept,
       byReason: switchByReason,
       byTier: switchByTier,
+      byTransition: switchByTransition,
     };
     return {
       enabled: policy.tieredSpeedRouting === true,
