@@ -56,28 +56,26 @@ No auth. What the plan cards show.
                 "fullyClaimedText": "GPT-6 launch bonus: fully claimed", "endsAt": "2027-02-01T00:00:00.000Z"},
   "signIn": {"google": true},
   "available": true,
-  "speed": {"model": "deepseek/deepseek-v4.1-flash-1214", "days": 7,
-            "since": "2026-12-15T00:00:00.000Z", "until": "2026-12-21T04:20:40.291Z",
-            "typical": {"free": 185, "paid": 840, "ultrafast": 1134}}
+  "speed": {"basis": "routing-floor", "min": {"free": 60, "paid": 200},
+            "target": {"paid": 300}, "ultraTargetTps": 1200}
 }
 ```
 
 - `signIn.google`: "Continue with Google" is on (§ 2, Google); the pages hide its button when false.
 - `referralMonths.available`: whether paid referral free months are enabled (`referralMonthsMax > 0`). Pages show the invite-offer picker only when true; missing means unavailable (older service). This is availability, not an individual buyer's reward eligibility.
-- `speed` (ENG-940): the typical tok/s per plan tier over the last `days` UTC days (today
-  included): `free` and `paid` are the two-middle medians of completed Standard DeepSeek 1214
-  requests by caller tier (`routing.tiered.observedSpeed` on `/admin/providers`), and `ultrafast`
-  is the completed-request median for the Ultra Fast model (`routing.tiered.observedUltraFast`),
-  never probes or the separate `routing.tiered.ultraFast` monitoring figures. All use the same
-  `[since, until)` window, successful (`status = 'ok'`) requests with at least 100 completion
-  tokens and known latency/TTFT with positive latency minus TTFT; tok/s excludes TTFT.
-  Ultra Fast excludes both admin rows and internal-tier rows, but includes legacy NULL tiers.
-  Each median is rounded **down**; Free and Paid are **both null** unless both floored numbers
-  are positive and Paid > Free. Ultra Fast is null without a positive floored median.
-  `observedUltraFast` exposes `model/days/since/until/samples/medianToksPerSec` for admin verification.
-  The public object is cached in memory for 10 minutes (a backwards clock invalidates it).
+- `speed` (ENG-940): the **speed floors** shown on `/pricing`, read from the live tiered-routing
+  settings (`tierMinTokensPerSecond.free`, `tierMinTokensPerSecond.paid`,
+  `tierTargetTokensPerSecond.paid`, `ultraTargetTps`; see `routing.tiered.rules` on
+  `/admin/providers`): `min.free` and `min.paid` are the minimum tok/s the router keeps per plan
+  tier, `target.paid` is the paid tier's target above its floor, `ultraTargetTps` is Ultra Fast's
+  target. Never a measured median: speeds fluctuate and routing enforces a floor per plan.
+  `basis: "routing-floor"` lets a cached copy be told apart from the earlier measured payload.
+  Free and Paid are **both null** unless both are positive and Paid > Free; Paid's target is null
+  with its floor; a missing Ultra Fast target is null. Nothing is exposed for internal accounts.
+  The object is cached in memory for 10 minutes (a backwards clock invalidates it).
   `GET /v1/speed` returns it alone with `Cache-Control: public, max-age=600`;
-  `/v1/plans` carries the same `speed` field but retains its existing HTTP cache policy.
+  `/v1/plans` and `/web/plans` carry the same `speed` field but retain their HTTP cache policy.
+  (`routing.tiered.observedSpeed` and `observedUltraFast` remain the admin-only measured medians.)
 
 - `tokensPerWeek` is **real** tokens at the assumed caching mix (what the page shows, always with
   `caching.label`); `countedTokensPerWeek` is what is enforced. Both come from part B's

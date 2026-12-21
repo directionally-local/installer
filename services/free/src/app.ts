@@ -4475,12 +4475,12 @@ async function plansPublic(c: Ctx): Promise<Response> {
     return { ...plan, priceUsd: price ?? null, promoPriceUsd: promo.active && price !== undefined && promo.percentOff !== null && isPlanId(plan.id) && promoPlan(plan.id) ? promoPrice(price, promo.percentOff) : null };
   });
   const trials = trialsOffer(gate.config, await directory(c).trialBudgets(gate.config, c.now()));
-  // ENG-940: completed-request medians (observedSpeed/observedUltraFast), seven UTC days, floored.
+  // ENG-940: the per-plan speed floors from the live routing rules (never a measured median).
   const speed = await directory(c).publicSpeed(c.now(), policyOf(gate.config));
   return json({ ...catalog, plans, promo, trials, speed }, 200, cors);
 }
 
-/** GET /v1/speed: public, like /v1/plans (ENG-940). The typical tok/s per plan tier over the last 7 days. */
+/** GET /v1/speed: public, like /v1/plans (ENG-940). The per-plan speed floors from the live routing rules. */
 async function speedPublic(c: Ctx): Promise<Response> {
   const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET", "cache-control": "public, max-age=600" };
   if (c.request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });

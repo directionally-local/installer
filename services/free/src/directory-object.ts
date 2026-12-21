@@ -693,25 +693,24 @@ export interface TieredSpeedRoutingAdmin {
 }
 
 /**
- * ENG-940: the public speed figures (GET /v1/speed, and `speed` on GET /v1/plans and /web/plans):
- * the typical tok/s a caller gets on Standard DeepSeek 1214 by plan tier over the last `days` UTC
- * days (median of completed requests, rounded down so we never promise more than we measured),
- * and Ultra Fast's completed non-internal request median (routing.tiered.observedUltraFast).
- * Free and paid are both null unless their floored medians are positive and paid > free.
+ * ENG-940: the speed floors shown on /pricing (GET /v1/speed, and `speed` on GET /v1/plans and
+ * /web/plans), read from the live tiered-routing rules: the minimum tok/s the router keeps per
+ * plan tier and the targets above it. Never a measured median: speeds fluctuate and the router
+ * enforces a floor per plan. `basis` tells a cached copy apart from the earlier measured payload.
  */
 export interface PublicSpeed {
-  model: string;
-  days: number;
-  since: string;
-  until: string;
-  typical: {
-    /** Free: the slower route, internal accounts excluded. */
+  basis: "routing-floor";
+  /** Minimum tok/s the router requires per plan tier; Free and paid are both null unless both are positive and paid > free. */
+  min: {
     free: number | null;
-    /** Starter, Plus and Max (active paid plans; trials count as free). */
     paid: number | null;
-    /** Ultra Fast: completed non-internal requests (legacy NULL tiers included), never probes. */
-    ultrafast: number | null;
   };
+  /** Paid plans' target above the floor (the "usually 300+" line); null when the paid floor is unset. */
+  target: {
+    paid: number | null;
+  };
+  /** Ultra Fast route's target (the "up to 1,200 tok/s" line). */
+  ultraTargetTps: number | null;
 }
 
 /** A registry provider's credit for GET /admin/providers: never shown publicly. */
@@ -1906,8 +1905,8 @@ export class DirectoryObject extends DurableObject {
   #performanceMeasuresCache?: { at: number; measures: Map<string, ModelMeasure> };
   /** ENG-904: the last recentMeasures read (per window), kept a minute so tiered routing doesn't scan traffic on every request. */
   #recentMeasuresCache?: { at: number; windowMs: number; measures: Map<string, SpeedMeasure> };
-  /** ENG-940: the last public speed read (GET /v1/speed), kept a minute so every page load doesn't scan the week's traffic. */
-  #publicSpeedCache?: { at: number; days: number; value: PublicSpeed };
+  /** ENG-940: the last public speed floors read (GET /v1/speed), kept ten minutes. */
+  #publicSpeedCache?: { at: number; value: PublicSpeed };
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -5957,28 +5956,30 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * ENG-940: the public speed figures, from the same data as /admin/providers' routing.tiered
-   * (observedSpeed and observedUltraFast): completed-request medians over the last `days` UTC
-   * days, rounded down, kept ten minutes in memory. Backwards clocks invalidate the cache.
+   * ENG-940: the public speed floors, read from the live tiered-routing rules
+   * (tieredSpeedRules): the minimum tok/s the router keeps for Free and paid plans, paid's target
+   * above it, and Ultra Fast's target. Free and paid are both null unless both are positive and
+   * paid > free. Kept ten minutes in memory; a backwards clock invalidates it.
    */
-  async publicSpeed(now: number, _envPolicy: Policy, days = 7): Promise<PublicSpeed> {
+  async publicSpeed(now: number, envPolicy: Policy): Promise<PublicSpeed> {
     const cached = this.#publicSpeedCache;
-    if (cached && cached.days === days && now >= cached.at && now - cached.at < 10 * 60_000) return cached.value;
-    const { sinceMs, observedTiers } = this.#observedSpeed(now, days);
-    const ultra = observedSpeedMedian(this.ctx.storage.sql, { since: sinceMs, until: now, modelId: ULTRAFAST_MODEL, audience: "non-internal" });
-    const floor = (value: number | null | undefined): number | null => (typeof value === "number" && Number.isFinite(value) && Math.floor(value) > 0 ? Math.floor(value) : null);
-    const median = (tier: SpeedTier): number | null => floor(observedTiers.find((stat) => stat.tier === tier)?.medianToksPerSec);
-    const free = median("free");
-    const paid = median("paid");
-    const validPair = free !== null && paid !== null && paid > free;
+    if (cached && now >= cached.at && now - cached.at < 10 * 60_000) return cached.value;
+    const policy = this.#policy(envPolicy);
+    const rules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
+    const tok = (value: number | undefined): number | null => (typeof value === "number" && Number.isFinite(value) && Math.floor(value) > 0 ? Math.floor(value) : null);
+    let free = tok(rules.minTokensPerSecond.free);
+    let paid = tok(rules.minTokensPerSecond.paid);
+    if (free === null || paid === null || paid <= free) {
+      free = null;
+      paid = null;
+    }
     const value: PublicSpeed = {
-      model: DEEPSEEK_MODEL,
-      days,
-      since: new Date(sinceMs).toISOString(),
-      until: new Date(now).toISOString(),
-      typical: { free: validPair ? free : null, paid: validPair ? paid : null, ultrafast: floor(ultra.medianToksPerSec) },
+      basis: "routing-floor",
+      min: { free, paid },
+      target: { paid: paid === null ? null : tok(rules.targetTokensPerSecond.paid) },
+      ultraTargetTps: tok(rules.ultraTargetTps),
     };
-    this.#publicSpeedCache = { at: now, days, value };
+    this.#publicSpeedCache = { at: now, value };
     return value;
   }
 
