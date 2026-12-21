@@ -73,6 +73,38 @@ describe("ENG-518: the failover budget", () => {
     assert.equal((await chat(service, token)).status, 200);
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"], ["luminal", "ok"]]);
   });
+
+  it("a primary that times out at a long first-byte timeout still fails over in the same request", async () => {
+    const { service, token } = await member({ ...FIRST, OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "90", LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS: "90" });
+    service.setOpenRelay(() => {
+      service.clock.now += 90_001;
+      return Response.json({ error: { type: "api_error" } }, { status: 503 });
+    });
+    service.setLuminal(() => answered());
+    const response = await chat(service, token);
+    assert.equal(response.status, 200);
+    assert.equal(service.calls.luminal.length, 1);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"], ["luminal", "ok"]]);
+    const counts = db(service).prepare("SELECT SUM(requests) AS requests, SUM(failures) AS failures FROM user_error_minutes").get() as { requests: number; failures: number };
+    assert.deepEqual({ requests: counts.requests, failures: counts.failures }, { requests: 1, failures: 0 });
+  });
+
+  it("the failover budget refusal counts as a user-visible failure", async () => {
+    const { service, token } = await member({ ...FIRST, OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "90", LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS: "90" });
+    service.setOpenRelay(() => {
+      service.clock.now += 200_000;
+      return Response.json({ error: { type: "api_error" } }, { status: 503 });
+    });
+    service.setLuminal(() => answered());
+    const response = await chat(service, token);
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as any;
+    assert.equal(body.error.reason, "failover_budget");
+    assert.equal(service.calls.luminal.length, 0);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"]]);
+    const counts = db(service).prepare("SELECT SUM(requests) AS requests, SUM(failures) AS failures FROM user_error_minutes").get() as { requests: number; failures: number };
+    assert.deepEqual({ requests: counts.requests, failures: counts.failures }, { requests: 1, failures: 1 });
+  });
 });
 
 describe("ENG-518: a long prompt keeps its first choice", () => {
@@ -86,5 +118,77 @@ describe("ENG-518: a long prompt keeps its first choice", () => {
     assert.equal(response.status, 200, await response.clone().text());
     assert.equal(service.calls.openrelay.length, 1, "Open Relay is asked first");
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "ok"]]);
+  });
+});
+
+describe("ENG-894: the failover budget clips the last hop", () => {
+  it("clips hop 3's timeout to the remaining budget instead of waiting another 90 s", async () => {
+    const { service, token } = await member({
+      ...FIRST,
+      DEEPINFRA_API_KEY: "di_test_dummy",
+      DEEPINFRA_STATUS: "on",
+      DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "0",
+      OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "90",
+      DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS: "90",
+      LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS: "90",
+    });
+    const realSetTimeout = globalThis.setTimeout;
+    const delays: number[] = [];
+    globalThis.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+      delays.push(ms ?? 0);
+      // Only a timer that actually fires advances the simulated clock: a fetch timeout that is
+      // cleared because the upstream answered in time must not move it.
+      const wrapped = (ms ?? 0) >= 1_000 ? ((...a: any[]) => { service.clock.now += ms!; return fn(...a); }) : fn;
+      return realSetTimeout(wrapped, 0, ...args);
+    }) as typeof setTimeout;
+    try {
+      // Hop 1 times out at its configured 90 s; hop 2 answers 429 at 179 s; hop 3 stalls.
+      const start = service.clock.now;
+      service.setOpenRelay(() => new Promise<Response>(() => undefined));
+      service.setDeepInfra(() => {
+        service.clock.now += 89_000;
+        return Response.json({ error: { type: "api_error" } }, { status: 429 });
+      });
+      service.setLuminal(() => new Promise<Response>(() => undefined));
+      const response = await chat(service, token);
+      const body = (await response.json()) as any;
+      assert.equal(response.status, 503);
+      assert.equal(body.error.code, "upstream_timeout");
+      const elapsed = service.clock.now - start;
+      assert.ok(elapsed <= 180_000, `ended at ${elapsed} ms, past the 180 s budget`);
+      assert.ok(elapsed < 270_000, "never waits the full 270 s of three 90 s hops");
+      const hop3Timeout = delays[delays.length - 1]!;
+      assert.ok(hop3Timeout <= 1_000, `hop 3 timeout ${hop3Timeout} ms exceeds the 1 s remaining budget`);
+      assert.equal(service.calls.luminal.length, 1);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+  });
+
+  it("decides retry once before settling, so a budget expiry during settle cannot hide a visible error", async () => {
+    const { service, token } = await member({ ...FIRST, OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "90", LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS: "90" });
+    // Budget 150 s: Open Relay 90 s + Luminal, capped at LUMINAL_TIMEOUT_MAX_SECONDS 60 s. The
+    // primary fails at 149 s (retry allowed), then its settle pushes the clock 2 s past budget.
+    service.setOpenRelay(() => {
+      service.clock.now += 149_000;
+      return Response.json({ error: { type: "api_error" } }, { status: 503 });
+    });
+    service.setLuminal(() => answered());
+    const dir = service.directory();
+    const original = dir.recordRequest.bind(dir);
+    let advanced = false;
+    dir.recordRequest = async (...args: any[]) => {
+      if (!advanced) {
+        advanced = true;
+        service.clock.now += 2_000;
+      }
+      return original(...args);
+    };
+    const response = await chat(service, token);
+    assert.equal(response.status, 200, "the retry decided before settle still runs");
+    assert.equal(service.calls.luminal.length, 1);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"], ["luminal", "ok"]]);
+    const counts = db(service).prepare("SELECT SUM(requests) AS requests, SUM(failures) AS failures FROM user_error_minutes").get() as { requests: number; failures: number };
+    assert.deepEqual({ requests: counts.requests, failures: counts.failures }, { requests: 1, failures: 0 });
   });
 });
