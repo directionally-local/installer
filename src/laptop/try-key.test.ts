@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import { DL_DEFAULT_MODEL, readDlKey, saveDlKey } from "./dl-key.js";
 import { GLM_MODEL, HY4_MODEL, KIMI_MODEL } from "./plan-models.js";
 import { deepseekOnly, deviceIdPath, readOrCreateDeviceId, requestTryKey, sayTryKey, TRY_KEY_PATH, TRY_KEY_STATE_TIMEOUT_MS, tryKeyAtTerminal, tryKeyExpired, tryKeyLine, tryKeyOver } from "./try-key.js";
+import { dlVersion } from "../versions.js";
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -29,10 +30,11 @@ describe("try key", () => {
     assert.equal(calls[0]!.init.redirect, "error");
     assert.equal((calls[0]!.init.headers as Record<string, string>).accept, "application/json");
     assert.equal((calls[0]!.init.headers as Record<string, string>)["content-type"], "application/json");
-    assert.deepEqual(Object.keys(calls[0]!.body).sort(), ["deviceId", "deviceName", "tool"]);
+    assert.deepEqual(Object.keys(calls[0]!.body).sort(), ["deviceId", "deviceName", "source", "tool"]);
     assert.equal(calls[0]!.body.tool, "dl");
     assert.equal(calls[0]!.body.deviceName, "mac");
     assert.match(calls[0]!.body.deviceId, /^[A-Za-z0-9._-]{8,64}$/);
+    assert.deepEqual(calls[0]!.body.source, { dlVersion: dlVersion(), os: process.platform });
     assert.equal((await readFile(path, "utf8")).trim(), calls[0]!.body.deviceId);
     assert.equal((await stat(path)).mode & 0o777, 0o600);
     assert.deepEqual(key, {
@@ -50,6 +52,35 @@ describe("try key", () => {
     await requestTryKey({ env, fetch, deviceName: "mac", terminal: true });
     assert.equal(calls[1]!.body.deviceId, calls[0]!.body.deviceId);
     assert.equal(await readOrCreateDeviceId(env), calls[0]!.body.deviceId);
+  });
+
+  it("passes UTM and referrer env vars through in source and omits absent ones", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dl-try-"));
+    const env = {
+      XDG_CONFIG_HOME: dir,
+      DL_UTM_SOURCE: "hn",
+      DL_UTM_MEDIUM: "post",
+      DL_UTM_CAMPAIGN: "launch",
+      DL_REFERRER: "news.ycombinator.com",
+    };
+    const bodies: any[] = [];
+    const fetch = async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return json(200, { key: "dl_try_abc", expiresAt: EXPIRES });
+    };
+    await requestTryKey({ env, fetch, deviceId: "device-1234", deviceName: "mac", terminal: true });
+    assert.deepEqual(bodies[0].source, {
+      dlVersion: dlVersion(),
+      os: process.platform,
+      utmSource: "hn",
+      utmMedium: "post",
+      utmCampaign: "launch",
+      referrer: "news.ycombinator.com",
+    });
+    // Unset env vars leave the optional source fields out entirely.
+    const bareEnv = { XDG_CONFIG_HOME: dir };
+    await requestTryKey({ env: bareEnv, fetch, deviceId: "device-1234", deviceName: "mac", terminal: true });
+    assert.deepEqual(Object.keys(bodies[1].source).sort(), ["dlVersion", "os"]);
   });
 
   it("uses DL_SERVICE_URL and the body's base URLs when given", async () => {

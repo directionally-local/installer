@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
-import { parseTryKey, newTryKey, sameDigest, sha256Hex, tryNetworkRefusal, tryKeyState, carryCounted, trySettingsOf, isIpRule, parseIpRules } from "../src/try-key.js";
+import { cleanTrySource, parseTryKey, newTryKey, sameDigest, sha256Hex, tryNetworkRefusal, tryKeyState, carryCounted, trySettingsOf, isIpRule, parseIpRules } from "../src/try-key.js";
 import { readFreeConfig } from "../src/config.js";
 import { countedLimit } from "../src/plans.js";
 import { adminCookie } from "./admin-web.js";
@@ -642,5 +642,150 @@ describe("try keys: the funnel", () => {
     const byName = await (await service.request("GET", `/admin/try-keys?since=${NOW - HOUR}&until=${NOW + HOUR}`, { headers: { cookie: await adminCookie(service) } })).json() as any;
     assert.equal(byName.window.internal.issued, 1);
     assert.equal(byName.window.issued, 1);
+  });
+
+  it("stores the key's source on the row and shows it on GET /admin/try-keys (ENG-935)", async () => {
+    const service = await world();
+    const key = await issued(
+      service,
+      {
+        deviceId: "device-src-aaaa",
+        source: {
+          utmSource: "HN",
+          utmMedium: "Post",
+          utmCampaign: "Launch",
+          utmContent: "Hero",
+          referrer: "www.Example.com",
+          dlVersion: "1.2.3",
+          os: "darwin",
+        },
+      },
+      { cf: { country: "US" } },
+    );
+    const row = await tryRow(service, key.keyId);
+    assert.equal(row.utm_source, "hn");
+    assert.equal(row.utm_medium, "post");
+    assert.equal(row.utm_campaign, "launch");
+    assert.equal(row.utm_content, "hero");
+    assert.equal(row.referrer, "example.com");
+    assert.equal(row.dl_version, "1.2.3");
+    assert.equal(row.os, "darwin");
+    assert.equal(row.country, "US");
+    const report = (await (await service.request("GET", "/admin/try-keys", { headers: { cookie: await adminCookie(service) } })).json()) as any;
+    const listed = report.keys.find((entry: any) => entry.id === key.keyId);
+    assert.deepEqual(listed.source, {
+      utmSource: "hn",
+      utmMedium: "post",
+      utmCampaign: "launch",
+      utmContent: "hero",
+      referrer: "example.com",
+      dlVersion: "1.2.3",
+      os: "darwin",
+      country: "US",
+    });
+  });
+
+  it("drops invalid source fields instead of storing them (ENG-935)", async () => {
+    const service = await world();
+    const key = await issued(
+      service,
+      {
+        deviceId: "device-badsrc-aaaa",
+        source: {
+          utmSource: "Bad Tag!",
+          utmMedium: "",
+          utmCampaign: "a".repeat(65),
+          utmContent: "ok",
+          referrer: "https://evil.example/path",
+          dlVersion: "1.2",
+          os: "plan9",
+          ip: "198.51.100.9",
+        },
+      },
+      { cf: { country: "XX" } },
+    );
+    const row = await tryRow(service, key.keyId);
+    assert.equal(row.utm_source, null);
+    assert.equal(row.utm_medium, null);
+    assert.equal(row.utm_campaign, null);
+    assert.equal(row.utm_content, "ok");
+    assert.equal(row.referrer, null);
+    assert.equal(row.dl_version, null);
+    assert.equal(row.os, null);
+    assert.equal(row.country, null);
+    assert.equal(row.ip, undefined, "no raw IP is stored from the body");
+  });
+
+  it("groups the window by source and client family, excluding internal devices (ENG-935)", async () => {
+    const service = await world();
+    await adminConfig(service, { tryKeyInternalDevices: ["device-test-aaaa"] });
+    const real1 = await issued(
+      service,
+      {
+        deviceId: "device-real-1111",
+        source: { utmSource: "hn", utmCampaign: "launch", referrer: "news.ycombinator.com", dlVersion: "1.2.3", os: "darwin" },
+      },
+      { cf: { country: "US" } },
+    );
+    const real2 = await issued(
+      service,
+      {
+        deviceId: "device-real-2222",
+        source: { utmSource: "hn", utmCampaign: "launch", referrer: "news.ycombinator.com", dlVersion: "1.2.3", os: "darwin" },
+      },
+      { cf: { country: "US" } },
+    );
+    await issued(
+      service,
+      {
+        deviceId: "device-real-3333",
+        source: { utmSource: "x", dlVersion: "1.2.4", os: "linux" },
+      },
+      { cf: { country: "DE" } },
+    );
+    await issued(
+      service,
+      {
+        deviceId: "device-test-aaaa",
+        source: { utmSource: "hn", utmCampaign: "launch", referrer: "news.ycombinator.com", dlVersion: "1.2.3", os: "darwin" },
+      },
+      { cf: { country: "US" } },
+    );
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    assert.equal((await chat(service, real1.key)).status, 200);
+    const { poll } = await cliClaim(service, real2.key, { id: 9201, login: "trysource" });
+    assert.equal(poll.tryClaim, "claimed");
+    const report = (await (await service.request("GET", `/admin/try-keys?since=${NOW - HOUR}&until=${NOW + HOUR}`, { headers: { cookie: await adminCookie(service) } })).json()) as any;
+    assert.deepEqual(report.window.bySource, [
+      { referrer: "news.ycombinator.com", utmSource: "hn", utmCampaign: "launch", keys: 2, firstRequest: 1, claimed: 1 },
+      { referrer: "", utmSource: "x", utmCampaign: "", keys: 1, firstRequest: 0, claimed: 0 },
+    ]);
+    assert.deepEqual(report.window.byClient, [
+      { dlVersion: "1.2.3", os: "darwin", keys: 2 },
+      { dlVersion: "1.2.4", os: "linux", keys: 1 },
+    ]);
+  });
+
+  it("cleanTrySource validates and normalizes untrusted source fields (ENG-935)", () => {
+    const empty = { utmSource: null, utmMedium: null, utmCampaign: null, utmContent: null, referrer: null, dlVersion: null, os: null, country: null };
+    assert.deepEqual(cleanTrySource(undefined, undefined), empty);
+    assert.deepEqual(cleanTrySource("not-an-object", undefined), empty);
+    assert.deepEqual(
+      cleanTrySource(
+        { utmSource: "HN", utmMedium: "Email", utmCampaign: "Launch_2026", utmContent: "hero-1", referrer: "WWW.Example.COM", dlVersion: "1.2.3", os: "linux" },
+        { country: "us" },
+      ),
+      { utmSource: "hn", utmMedium: "email", utmCampaign: "launch_2026", utmContent: "hero-1", referrer: "example.com", dlVersion: "1.2.3", os: "linux", country: "US" },
+    );
+    assert.deepEqual(
+      cleanTrySource(
+        { utmSource: "bad tag", utmMedium: "-lead", utmCampaign: "a".repeat(65), utmContent: "", referrer: "https://x.com", dlVersion: "1.2", os: "plan9" },
+        { country: "T1" },
+      ),
+      empty,
+    );
+    assert.equal(cleanTrySource({}, { country: "XX" }).country, null);
+    assert.equal(cleanTrySource({ referrer: "www." }, undefined).referrer, null);
+    assert.equal(cleanTrySource({ os: "termux" }, undefined).os, "termux");
   });
 });

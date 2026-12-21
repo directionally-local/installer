@@ -443,7 +443,15 @@ export const TRY_KEY_SCHEMA = [
      carried_prompt  INTEGER,
      carried_cached  INTEGER,
      carried_output  INTEGER,
-     carried_at      INTEGER
+     carried_at      INTEGER,
+     utm_source      TEXT,
+     utm_medium      TEXT,
+     utm_campaign    TEXT,
+     utm_content     TEXT,
+     referrer        TEXT,
+     dl_version      TEXT,
+     os              TEXT,
+     country         TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS try_keys_ip ON try_keys (ip_net, created_at)`,
   `CREATE INDEX IF NOT EXISTS try_keys_device ON try_keys (device_id, created_at)`,
@@ -505,6 +513,14 @@ export interface TryKeyRow {
   carried_cached: number | null;
   carried_output: number | null;
   carried_at: number | null;
+  utm_source: string | null;
+  utm_medium: string | null;
+  utm_campaign: string | null;
+  utm_content: string | null;
+  referrer: string | null;
+  dl_version: string | null;
+  os: string | null;
+  country: string | null;
 }
 
 export type TryKeyState = "live" | "spent" | "expired" | "claimed";
@@ -542,6 +558,69 @@ function noteTryCap(sql: TryKeySql, keyId: string, tool: string, counted: number
 
 // ─── Issue: POST /v1/try-keys ────────────────────────────────────────────────
 
+/** Where a try key came from (ENG-935): page referrer, UTM first-touch, coarse client family and country. */
+export interface TryKeySource {
+  utmSource: string | null;
+  utmMedium: string | null;
+  utmCampaign: string | null;
+  utmContent: string | null;
+  referrer: string | null;
+  dlVersion: string | null;
+  os: string | null;
+  country: string | null;
+}
+
+const TRY_UTM_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const TRY_REFERRER_RE = /^[a-z0-9]([a-z0-9.-]{0,98}[a-z0-9])?$/;
+const TRY_DL_VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
+const TRY_OS_VALUES = new Set(["darwin", "linux", "win32", "termux", "other"]);
+
+function cleanUtmTag(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim().toLowerCase();
+  return TRY_UTM_RE.test(value) ? value : null;
+}
+
+/**
+ * Validates the untrusted source fields a client sends on POST /v1/try-keys (ENG-935). Only the
+ * allowlisted fields are kept: UTM tags, a lowercase referrer host, a dl version, a coarse OS
+ * family and Cloudflare's country. Never an IP or any other request body field.
+ */
+export function cleanTrySource(raw: unknown, cf: { country?: string } | undefined): TryKeySource {
+  const body = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  let referrer: string | null = null;
+  if (typeof body.referrer === "string") {
+    let host = body.referrer.trim().toLowerCase();
+    if (host.startsWith("www.")) host = host.slice(4);
+    if (TRY_REFERRER_RE.test(host)) referrer = host;
+  }
+  let dlVersion: string | null = null;
+  if (typeof body.dlVersion === "string") {
+    const value = body.dlVersion.trim();
+    if (TRY_DL_VERSION_RE.test(value)) dlVersion = value;
+  }
+  let os: string | null = null;
+  if (typeof body.os === "string") {
+    const value = body.os.trim().toLowerCase();
+    if (TRY_OS_VALUES.has(value)) os = value;
+  }
+  let country: string | null = null;
+  if (typeof cf?.country === "string") {
+    const value = cf.country.trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(value) && value !== "T1" && value !== "XX") country = value;
+  }
+  return {
+    utmSource: cleanUtmTag(body.utmSource),
+    utmMedium: cleanUtmTag(body.utmMedium),
+    utmCampaign: cleanUtmTag(body.utmCampaign),
+    utmContent: cleanUtmTag(body.utmContent),
+    referrer,
+    dlVersion,
+    os,
+    country,
+  };
+}
+
 export interface TryIssueInput {
   id: string;
   keyHash: string;
@@ -553,6 +632,7 @@ export interface TryIssueInput {
   now: number;
   settings: TryKeySettingsConfig;
   cachedTokenWeight: number;
+  source?: TryKeySource;
 }
 
 /** Why an issue was refused, for the `try_refused` funnel event (ENG-723). */
@@ -602,8 +682,18 @@ export function tryIssueKey(sql: TryKeySql, input: TryIssueInput): TryIssueResul
     return { ok: false, code: "try_source_limit", reason };
   }
   const expiresAt = now + Math.max(1, settings.tryKeyHours) * 3_600_000;
+  const source: TryKeySource = input.source ?? {
+    utmSource: null,
+    utmMedium: null,
+    utmCampaign: null,
+    utmContent: null,
+    referrer: null,
+    dlVersion: null,
+    os: null,
+    country: null,
+  };
   sql.exec(
-    `INSERT INTO try_keys (id, key_hash, hint, device_id, device_name, tool, ip_net, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO try_keys (id, key_hash, hint, device_id, device_name, tool, ip_net, created_at, expires_at, utm_source, utm_medium, utm_campaign, utm_content, referrer, dl_version, os, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     input.id,
     input.keyHash,
     input.hint,
@@ -613,8 +703,23 @@ export function tryIssueKey(sql: TryKeySql, input: TryIssueInput): TryIssueResul
     input.ipNet,
     now,
     expiresAt,
+    source.utmSource,
+    source.utmMedium,
+    source.utmCampaign,
+    source.utmContent,
+    source.referrer,
+    source.dlVersion,
+    source.os,
+    source.country,
   );
-  recordFunnelEvent(sql, { id: `try_issue:${input.id}`, at: now, event: "try_issued", props: { tool: input.tool } as FunnelProps });
+  const props: FunnelProps = { tool: input.tool };
+  if (source.utmSource !== null) props.utm_source = source.utmSource;
+  if (source.utmCampaign !== null) props.utm_campaign = source.utmCampaign;
+  if (source.referrer !== null) props.referrer = source.referrer;
+  if (source.dlVersion !== null) props.dl_version = source.dlVersion;
+  if (source.os !== null) props.os = source.os;
+  if (source.country !== null) props.country = source.country;
+  recordFunnelEvent(sql, { id: `try_issue:${input.id}`, at: now, event: "try_issued", props });
   return { ok: true, expiresAt };
 }
 
@@ -865,6 +970,10 @@ export interface TryKeyWindow extends TryKeyFunnelCounts {
   internal: TryKeyFunnelCounts;
   /** Issue attempts refused inside the window, by reason (try_refused funnel events). */
   refused: TryKeyRefusals;
+  /** Top source groups (referrer, utm_source, utm_campaign) by keys issued, internal test devices excluded. "" means not recorded (keys issued before ENG-935 or by an older dl). */
+  bySource: { referrer: string; utmSource: string; utmCampaign: string; keys: number; firstRequest: number; claimed: number }[];
+  /** Top client families (dl version, OS) by keys issued, internal test devices excluded. */
+  byClient: { dlVersion: string; os: string; keys: number }[];
 }
 
 export interface TryKeyReport {
@@ -916,7 +1025,27 @@ export function tryKeyWindow(sql: TryKeySql, input: { since: number; until: numb
   for (const row of sql.exec<{ reason: string | null; n: number }>("SELECT json_extract(props, '$.reason') AS reason, COUNT(*) AS n FROM funnel_events WHERE event = 'try_refused' AND at >= ? AND at < ? GROUP BY reason", since, until).toArray()) {
     if (row.reason !== null && row.reason in refused) refused[row.reason as keyof TryKeyRefusals] = row.n;
   }
-  return { since, until, ...funnel(false), internal: funnel(true), refused };
+  const internalFilter = internal ? ` AND NOT ${internal.sql}` : "";
+  const internalParams = internal ? internal.params : [];
+  const bySource = sql
+    .exec<{ referrer: string; utm_source: string; utm_campaign: string; keys: number; first_request: number; claimed: number }>(
+      `SELECT COALESCE(referrer, '') AS referrer, COALESCE(utm_source, '') AS utm_source, COALESCE(utm_campaign, '') AS utm_campaign, COUNT(*) AS keys, SUM(CASE WHEN first_request_at IS NOT NULL THEN 1 ELSE 0 END) AS first_request, SUM(CASE WHEN claimed_at IS NOT NULL THEN 1 ELSE 0 END) AS claimed FROM try_keys WHERE created_at >= ? AND created_at < ?${internalFilter} GROUP BY COALESCE(referrer, ''), COALESCE(utm_source, ''), COALESCE(utm_campaign, '') ORDER BY keys DESC LIMIT 20`,
+      since,
+      until,
+      ...internalParams,
+    )
+    .toArray()
+    .map((row) => ({ referrer: row.referrer, utmSource: row.utm_source, utmCampaign: row.utm_campaign, keys: row.keys, firstRequest: row.first_request, claimed: row.claimed }));
+  const byClient = sql
+    .exec<{ dl_version: string; os: string; keys: number }>(
+      `SELECT COALESCE(dl_version, '') AS dl_version, COALESCE(os, '') AS os, COUNT(*) AS keys FROM try_keys WHERE created_at >= ? AND created_at < ?${internalFilter} GROUP BY COALESCE(dl_version, ''), COALESCE(os, '') ORDER BY keys DESC LIMIT 20`,
+      since,
+      until,
+      ...internalParams,
+    )
+    .toArray()
+    .map((row) => ({ dlVersion: row.dl_version, os: row.os, keys: row.keys }));
+  return { since, until, ...funnel(false), internal: funnel(true), refused, bySource, byClient };
 }
 
 /** GET /admin/try-keys: the day's provider cost against the $20 cap, live key count and recent keys; with since/until, the window's funnel. */
@@ -958,6 +1087,16 @@ export function tryKeyReport(sql: TryKeySql, input: { settings: TryKeySettingsCo
       realUsed: row.real,
       usd: row.usd,
       claimedBy: row.claimed_by === null ? null : `acct_${row.claimed_by.toString(36)}`,
+      source: {
+        utmSource: row.utm_source,
+        utmMedium: row.utm_medium,
+        utmCampaign: row.utm_campaign,
+        utmContent: row.utm_content,
+        referrer: row.referrer,
+        dlVersion: row.dl_version,
+        os: row.os,
+        country: row.country,
+      },
     })),
     claimedAccounts,
     ...(window ? { window } : {}),

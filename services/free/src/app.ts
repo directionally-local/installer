@@ -149,7 +149,7 @@ import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWi
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
 import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
-import { isDeviceId, newTryKey, parseTryKey, sameDigest, tryClaimedError, tryKeyHint, tryLimitedMessage, tryModelLimitedMessage, tryNetworkRefusal, trySettingsOf, TRY_CLAIMED_MESSAGE, TRY_DATACENTER_MESSAGE, TRY_DAILY_CAP_MESSAGE, TRY_DISABLED_MESSAGE, TRY_KEY_PREFIX, TRY_SOURCE_LIMIT_MESSAGE, TRY_UNSUPPORTED_MESSAGE, type RequestCf, type TryKeyRow, type TryKeyState, type TryLimitReason } from "./try-key.js";
+import { cleanTrySource, isDeviceId, newTryKey, parseTryKey, sameDigest, tryClaimedError, tryKeyHint, tryLimitedMessage, tryModelLimitedMessage, tryNetworkRefusal, trySettingsOf, TRY_CLAIMED_MESSAGE, TRY_DATACENTER_MESSAGE, TRY_DAILY_CAP_MESSAGE, TRY_DISABLED_MESSAGE, TRY_KEY_PREFIX, TRY_SOURCE_LIMIT_MESSAGE, TRY_UNSUPPORTED_MESSAGE, type RequestCf, type TryKeyRow, type TryKeyState, type TryLimitReason } from "./try-key.js";
 import type { ReserveMeter } from "./account-object.js";
 import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
 import { DEEPSEEK_TEST_ENDED_LINE, deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
@@ -5779,6 +5779,7 @@ async function tryKeysIssue(c: Ctx): Promise<Response> {
   }
   const tool = typeof body.tool === "string" ? body.tool : "dl";
   const cf = (c.request as Request & { cf?: RequestCf }).cf;
+  const source = cleanTrySource(body.source, cf);
   const network = tryNetworkRefusal(c.ip, cf, config.tryKeyBlockedIps);
   if (network !== undefined) {
     await recordFunnel(c, { id: `try_refuse:${crypto.randomUUID()}`, at: c.now(), event: "try_refused", props: { reason: network, tool } });
@@ -5796,6 +5797,7 @@ async function tryKeysIssue(c: Ctx): Promise<Response> {
     now: c.now(),
     settings: trySettingsOf(config),
     cachedTokenWeight: config.cachedTokenWeight,
+    source,
   });
   if (!issued.ok) {
     if (issued.code === "try_daily_cap") return apiError(429, "try_daily_cap", TRY_DAILY_CAP_MESSAGE, { signIn: true, resetsAt: new Date(issued.resetsAt).toISOString() });
