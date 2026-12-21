@@ -790,6 +790,8 @@ async function route(c: Ctx): Promise<Response> {
   if (path === "/v1/providers" && (method === "GET" || method === "OPTIONS")) return providersPublic(c);
   if (method === "GET" && path === "/v1/me") return me(c);
   if (path === "/v1/plans" && (method === "GET" || method === "OPTIONS")) return plansPublic(c);
+  // ENG-940: the typical tok/s per plan tier, public (the site's /pricing speed row and the CLI's Free line).
+  if (path === "/v1/speed" && (method === "GET" || method === "OPTIONS")) return speedPublic(c);
   if (method === "GET" && path === "/v1/usage") return usage(c);
   if (method === "POST" && path === "/v1/plan/fallback") return planFallback(c);
   if (method === "GET" && path === "/v1/models") return models(c);
@@ -4473,7 +4475,17 @@ async function plansPublic(c: Ctx): Promise<Response> {
     return { ...plan, priceUsd: price ?? null, promoPriceUsd: promo.active && price !== undefined && promo.percentOff !== null && isPlanId(plan.id) && promoPlan(plan.id) ? promoPrice(price, promo.percentOff) : null };
   });
   const trials = trialsOffer(gate.config, await directory(c).trialBudgets(gate.config, c.now()));
-  return json({ ...catalog, plans, promo, trials }, 200, cors);
+  // ENG-940: the typical tok/s per plan tier (observedSpeed/ultraFast, 7-day median rounded down).
+  const speed = await directory(c).publicSpeed(c.now(), policyOf(gate.config));
+  return json({ ...catalog, plans, promo, trials, speed }, 200, cors);
+}
+
+/** GET /v1/speed: public, like /v1/plans (ENG-940). The typical tok/s per plan tier over the last 7 days. */
+async function speedPublic(c: Ctx): Promise<Response> {
+  const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET", "cache-control": "public, max-age=60" };
+  if (c.request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+  const gate = await runtime(c);
+  return json(await directory(c).publicSpeed(c.now(), policyOf(gate.config)), 200, cors);
 }
 
 /** GET /v1/usage: the caller's plan usage this week (a sign-in, a server key or a tool key). */

@@ -690,6 +690,27 @@ export interface TieredSpeedRoutingAdmin {
   };
 }
 
+/**
+ * ENG-940: the public speed figures (GET /v1/speed, and `speed` on GET /v1/plans and /web/plans):
+ * the typical tok/s a caller gets on Standard DeepSeek 1214 by plan tier over the last `days` UTC
+ * days (median of completed requests, rounded down so we never promise more than we measured),
+ * and Ultra Fast's measured median (routing.tiered.ultraFast). Null for a tier with no samples.
+ */
+export interface PublicSpeed {
+  model: string;
+  days: number;
+  since: string;
+  until: string;
+  typical: {
+    /** Free: the slower route, internal accounts excluded. */
+    free: number | null;
+    /** Starter, Plus and Max (active paid plans; trials count as free). */
+    paid: number | null;
+    /** Ultra Fast: its own measured median, not part of the Standard tier split. */
+    ultrafast: number | null;
+  };
+}
+
 /** A registry provider's credit for GET /admin/providers: never shown publicly. */
 export interface ProviderAdminView {
   id: ProviderId;
@@ -1882,6 +1903,8 @@ export class DirectoryObject extends DurableObject {
   #performanceMeasuresCache?: { at: number; measures: Map<string, ModelMeasure> };
   /** ENG-904: the last recentMeasures read (per window), kept a minute so tiered routing doesn't scan traffic on every request. */
   #recentMeasuresCache?: { at: number; windowMs: number; measures: Map<string, SpeedMeasure> };
+  /** ENG-940: the last public speed read (GET /v1/speed), kept a minute so every page load doesn't scan the week's traffic. */
+  #publicSpeedCache?: { at: number; days: number; value: PublicSpeed };
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -4888,6 +4911,21 @@ export class DirectoryObject extends DurableObject {
     return measures;
   }
 
+  /**
+   * ENG-940: the recent-window and 24h speed measures tiered routing reads, and Ultra Fast's
+   * measured median from them. The admin view (routing.tiered.ultraFast) and the public
+   * GET /v1/speed read the same numbers.
+   */
+  #speedMeasures(now: number, policy: Policy): { rules: TieredSpeedRules; measures: Map<string, SpeedMeasure>; dayMeasures: Map<string, ModelMeasure>; ultraRecent: SpeedMeasure | undefined; ultraDay: ModelMeasure | undefined; ultraTps: number | null } {
+    const rules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
+    const measures = this.#recentMeasures(now, rules.measureWindowMs);
+    const dayMeasures = this.#performanceMeasures(now);
+    const ultraKey = measureKey(ULTRAFAST_MODEL, "fireworks", "luminal");
+    const ultraRecent = measures.get(ultraKey);
+    const ultraDay = dayMeasures.get(ultraKey);
+    return { rules, measures, dayMeasures, ultraRecent, ultraDay, ultraTps: ultraRecent?.tokensPerSecond ?? ultraDay?.tokensPerSecond ?? null };
+  }
+
   #tierStateRows(): Array<{ model: string; tier: string; provider: string; below: number; streak: number; tokens_per_second: number | null; source: string | null; samples: number | null; measured_at: number | null; evaluated_at: number }> {
     return this.ctx.storage.sql
       .exec<{ model: string; tier: string; provider: string; below: number; streak: number; tokens_per_second: number | null; source: string | null; samples: number | null; measured_at: number | null; evaluated_at: number }>(
@@ -5028,14 +5066,23 @@ export class DirectoryObject extends DurableObject {
     return { measures: measuresRecord, states };
   }
 
+  /**
+   * ENG-914 / ENG-940: the observed Standard DeepSeek 1214 speed per caller tier over the last
+   * `usageDays` UTC days (today included). One read, shared by the admin view
+   * (routing.tiered.observedSpeed) and the public GET /v1/speed (speedView).
+   */
+  #observedSpeed(now: number, usageDays = 7): { sinceMs: number; observedTiers: TierSpeedStat[] } {
+    const fromDay = Math.floor(now / DAY_MS) - (usageDays - 1);
+    const sinceMs = fromDay * DAY_MS;
+    return { sinceMs, observedTiers: observedTierSpeed(this.ctx.storage.sql, { since: sinceMs, until: now, modelId: DEEPSEEK_MODEL }) };
+  }
+
   /** ENG-904: the admin view of tiered speed routing (#providersAdmin), computed on demand. */
   #tieredSpeedAdmin(now: number, policy: Policy, usageDays = 7): TieredSpeedRoutingAdmin {
-    const rules: TieredSpeedRules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
+    const { rules, measures, dayMeasures, ultraRecent, ultraDay, ultraTps } = this.#speedMeasures(now, policy);
     const config = policy as unknown as ProviderConfig;
     const spend: ProviderSpend = { ...providerSpend(this.ctx.storage.sql, now, this.#spendSync(now)), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
-    const measures = this.#recentMeasures(now, rules.measureWindowMs);
     const measuresRecord = Object.fromEntries(measures);
-    const dayMeasures = this.#performanceMeasures(now);
     const stateRows = this.#tierStateRows();
     const orderRows = new Map(this.#tierOrderRows().map((row) => [`${row.model}|${row.tier}`, row]));
     const iso = (at: number | null | undefined): string | null => (typeof at === "number" && at > 0 ? new Date(at).toISOString() : null);
@@ -5104,15 +5151,9 @@ export class DirectoryObject extends DurableObject {
       });
       models.push({ id: model.id, name: model.name, tiers });
     }
-    const ultraKey = measureKey(ULTRAFAST_MODEL, "fireworks", "luminal");
-    const ultraRecent = measures.get(ultraKey);
-    const ultraDay = dayMeasures.get(ultraKey);
-    const ultraTps = ultraRecent?.tokensPerSecond ?? ultraDay?.tokensPerSecond ?? null;
     const ultraState = ultraFastStatus(ultraTps, rules);
     const ultraStateRow = stateRows.find((entry) => entry.model === ULTRAFAST_MODEL && entry.tier === "ultra" && entry.provider === "fireworks");
-    const fromDay = Math.floor(now / DAY_MS) - (usageDays - 1);
-    const sinceMs = fromDay * DAY_MS;
-    const observedTiers = observedTierSpeed(this.ctx.storage.sql, { since: sinceMs, until: now, modelId: DEEPSEEK_MODEL });
+    const { sinceMs, observedTiers } = this.#observedSpeed(now, usageDays);
     return {
       enabled: policy.tieredSpeedRouting === true,
       rules: {
@@ -5915,6 +5956,30 @@ export class DirectoryObject extends DurableObject {
   /** Measured speed per model over the last 24 hours (provider-store.ts modelMeasures), for /v1/providers. */
   async providerMeasures(now: number): Promise<Record<string, ModelMeasure>> {
     return Object.fromEntries(this.#performanceMeasures(now));
+  }
+
+  /**
+   * ENG-940: the public speed figures, from the same data as /admin/providers' routing.tiered
+   * (observedSpeed and ultraFast): each plan tier's median tok/s over the last `days` UTC days,
+   * rounded down, kept a minute in memory.
+   */
+  async publicSpeed(now: number, envPolicy: Policy, days = 7): Promise<PublicSpeed> {
+    const cached = this.#publicSpeedCache;
+    if (cached && cached.days === days && now >= cached.at && now - cached.at < PERFORMANCE_MEASURE_TTL_MS) return cached.value;
+    const policy = this.#policy(envPolicy);
+    const { sinceMs, observedTiers } = this.#observedSpeed(now, days);
+    const { ultraTps } = this.#speedMeasures(now, policy);
+    const floor = (value: number | null | undefined): number | null => (typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : null);
+    const median = (tier: SpeedTier): number | null => floor(observedTiers.find((stat) => stat.tier === tier)?.medianToksPerSec);
+    const value: PublicSpeed = {
+      model: DEEPSEEK_MODEL,
+      days,
+      since: new Date(sinceMs).toISOString(),
+      until: new Date(now).toISOString(),
+      typical: { free: median("free"), paid: median("paid"), ultrafast: floor(ultraTps) },
+    };
+    this.#publicSpeedCache = { at: now, days, value };
+    return value;
   }
 
   /** GET /admin/providers: each provider's credit, used and left, the probes since `since`, and ENG-781's routing view. */

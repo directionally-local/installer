@@ -55,12 +55,22 @@ No auth. What the plan cards show.
                 "line": "$2/week of GPT-6.1 Sol usage in dl", "weeklyUsd": 2, "fullyClaimed": false,
                 "fullyClaimedText": "GPT-6 launch bonus: fully claimed", "endsAt": "2027-02-01T00:00:00.000Z"},
   "signIn": {"google": true},
-  "available": true
+  "available": true,
+  "speed": {"model": "deepseek/deepseek-v4.1-flash-1214", "days": 7,
+            "since": "2026-12-15T00:00:00.000Z", "until": "2026-12-21T04:20:40.291Z",
+            "typical": {"free": 185, "paid": 840, "ultrafast": 1134}}
 }
 ```
 
 - `signIn.google`: "Continue with Google" is on (§ 2, Google); the pages hide its button when false.
 - `referralMonths.available`: whether paid referral free months are enabled (`referralMonthsMax > 0`). Pages show the invite-offer picker only when true; missing means unavailable (older service). This is availability, not an individual buyer's reward eligibility.
+- `speed` (ENG-940): the typical tok/s per plan tier over the last `days` UTC days (today
+  included): `free` and `paid` are the two-middle medians of completed Standard DeepSeek 1214
+  requests by caller tier (`routing.tiered.observedSpeed` on `/admin/providers`), and `ultrafast`
+  is Ultra Fast's own measured median (`routing.tiered.ultrafast` on `/admin/providers`), each
+  rounded **down** so a displayed number is never above what was measured. `null` for a tier with
+  no samples yet; `internal` accounts never appear. `GET /v1/speed` returns the same object alone
+  (public, 60 s cache); `/v1/plans` carries the same `speed` field.
 
 - `tokensPerWeek` is **real** tokens at the assumed caching mix (what the page shows, always with
   `caching.label`); `countedTokensPerWeek` is what is enforced. Both come from part B's
