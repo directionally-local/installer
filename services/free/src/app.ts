@@ -7285,7 +7285,18 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (gate.config.tieredSpeedRouting !== true || modelId !== DEEPSEEK_MODEL) return undefined;
     const key = await conversationKeyFor(identity.githubId, modelId, body);
     if (!key) return undefined;
-    const found = await directory(c).conversationProvider(key);
+    let found: { provider: string; tier: string } | undefined;
+    try {
+      found = await directory(c).conversationProvider(key);
+    } catch (error) {
+      // Just after a deploy the Directory instance can still run the previous version, which does
+      // not implement conversationProvider yet ("does not implement the method"): serve the
+      // request without a known home (same routing as before, `{ key }`) instead of 500ing the
+      // chat/Anthropic routes (same as ENG-940's publicSpeed fallback, #1007). The successful
+      // serve still records the provider, so affinity resumes on the next request.
+      console.error("conversation affinity: lookup failed", error instanceof Error ? error.name : "error");
+      return { key };
+    }
     return found ? { key, home: found.provider } : { key };
   };
   if (gate.config.tieredSpeedRouting === true && effective.id === DEEPSEEK_MODEL) {

@@ -243,6 +243,42 @@ describe("Cache-aware routing: conversation affinity and margin (integration)", 
     assert.equal(typeof inferactRow.cacheHitRate === "number" || inferactRow.cacheHitRate === null, true);
   });
 
+  it("never 500s chat or the Anthropic route when the Directory instance has no conversationProvider yet (just after a deploy)", async () => {
+    const { service } = await world();
+    setProbes(service, { inferact: 395, relace: 260 });
+    const object = service.directory() as unknown as { conversationProvider?: unknown };
+    const saved = object.conversationProvider;
+    const before = service.clock.now;
+    object.conversationProvider = () => {
+      throw new Error('The Durable Object does not implement the method "conversationProvider".');
+    };
+    try {
+      const response = await chat(service, 100, "alice", "conversation during deploy skew");
+      assert.equal(response.status, 200, await response.clone().text());
+      assert.equal(lastUpstream(service), "inferact");
+      // `{ key }` with no home is the same routing as a new conversation, and the successful
+      // serve still records the provider so affinity resumes once the Directory is on new code.
+      const recorded = dbOf(service).prepare("SELECT provider FROM conversation_provider").all() as Array<{ provider: string }>;
+      assert.deepEqual(recorded.map((row) => row.provider), ["inferact"]);
+      // The anthropic route goes through the same chat path: it stays a 200 too.
+      const access = (await service.signIn({ id: 100, login: "alice" })).access_token;
+      const minted = await service.request("POST", "/v1/harness-keys", { token: access, body: { harness: "claude-code" } });
+      assert.equal(minted.status, 201, await minted.clone().text());
+      const { key } = (await minted.json()) as { key: string };
+      const anthropic = await service.request("POST", "/anthropic/v1/messages", {
+        token: key,
+        ip: `10.96.${++ips % 250}.1`,
+        headers: { "anthropic-version": "2023-06-01" },
+        body: { model: "claude-sonnet-4-5", max_tokens: 20, messages: [{ role: "user", content: "conversation during deploy skew" }] },
+      });
+      assert.equal(anthropic.status, 200, await anthropic.clone().text());
+    } finally {
+      if (saved === undefined) delete object.conversationProvider;
+      else object.conversationProvider = saved;
+    }
+    assert.equal(service.clock.now >= before, true);
+  });
+
   it("failover does not overwrite the conversation's provider; the next request returns home", async () => {
     const service = await createService(PAID_ENV);
     const directory = service.directory();
