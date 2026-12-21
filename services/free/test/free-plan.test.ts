@@ -907,6 +907,25 @@ describe("the Free plan: switched on", () => {
     // A source that isn't a plain tag is simply no source, and never fails the sign-in.
     const badSource = await github(service, { id: 8054, login: "badsource", email: "badsource@example.com" }, "/signin", { source: "Not A Tag!" });
     assert.equal(badSource.status, 200, await badSource.clone().text());
+    // ENG-941: the admin endpoints expose the same sign-up source, read-only.
+    const cookie = await adminCookie(service);
+    const listedResponse = await service.request("GET", "/admin/people", { headers: { cookie } });
+    assert.equal(listedResponse.status, 200, await listedResponse.clone().text());
+    const listed = (await listedResponse.json()) as { people: Array<Record<string, any>> };
+    const blogRows = listed.people.filter((p) => p.signupSource === "blog");
+    assert.equal(blogRows.length, 1);
+    const blogRow = blogRows[0];
+    assert.ok(blogRow, JSON.stringify(listed.people));
+    assert.equal(blogRow.signupCampaign, "claude-code-deepseek-setup");
+    const plainRow = listed.people.find((p) => p.contact?.address === "plain@example.com");
+    assert.ok(plainRow, JSON.stringify(listed.people));
+    assert.equal(plainRow.signupSource, "direct");
+    assert.equal(plainRow.signupCampaign, null);
+    const detailResponse = await service.request("GET", `/admin/people/${blogRow.githubId}`, { headers: { cookie } });
+    assert.equal(detailResponse.status, 200, await detailResponse.clone().text());
+    const detail = (await detailResponse.json()) as Record<string, any>;
+    assert.equal(detail.signupSource, "blog");
+    assert.equal(detail.signupCampaign, "claude-code-deepseek-setup");
   });
 });
 

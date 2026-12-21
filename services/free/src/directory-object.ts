@@ -222,6 +222,9 @@ export interface PersonRow {
   status: PersonStatus;
   admitted_at: number;
   admitted_via: string;
+  /** ENG-88: where the sign-up came from (utm_source or the referring host, or "direct") and the utm_campaign; null when none. */
+  signup_source: string | null;
+  signup_campaign: string | null;
   /** "full", "basic" or "starter" (see admission.ts). */
   level: Level;
   /** Why the level is what it is: qualifies, account_too_new, few_repos_and_contributions, network_limit, domain_limit, invite, admin. */
@@ -9461,6 +9464,8 @@ export class DirectoryObject extends DurableObject {
       status: person.status,
       admittedAt: new Date(person.admitted_at).toISOString(),
       admittedVia: person.admitted_via,
+      signupSource: person.signup_source ?? null,
+      signupCampaign: person.signup_campaign ?? null,
       contact: { address: person.email ?? null, updates: person.email_updates === null ? null : person.email_updates === 1, stopped: person.email_stop === 1 },
       // ENG-697: the optional sign-up answer ("skipped" when passed), its free text and when.
       heardFrom: person.heard_from ?? null,
