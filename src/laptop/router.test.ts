@@ -12,6 +12,7 @@ import {
   AGAIN_QUESTION, ALSO_FOUND, AUTOPILOT_PITCH, AUTOPILOT_ROW, autopilotKeyEnv, FIRST_QUESTION, markFirstTokensShown, OUR_AGENT, ANOTHER_AGENT, keyCard, setupText, NOTHING_FOUND, orderAgents, pickerOptions, readAgentHistory, recordAgentUse, routerHome, setupSteps, THANKS,
   type RouterDeps,
 } from "./router.js";
+import { FREE_SPEED_LINE, freeSpeedLine } from "./free-speed.js";
 
 const KEY: DlKey = { key: "dl_sk_0123456789abcdef", plan: "starter", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" };
 const CLAUDE: DetectedAgent = { id: "claude-code", name: "Claude Code", how: ["claude"], path: "/bin/claude", dl: "claude" };
@@ -563,5 +564,23 @@ describe("bare dl: an unclaimed try key", () => {
     });
     assert.equal(await routerHome(w.deps), 1);
     assert.equal(signs, 1);
+  });
+});
+
+describe("bare dl: the Free speed line (ENG-940)", () => {
+  it("prints the line once for a Free key, and nothing on a second run the same day", async () => {
+    const freeKey: DlKey = { ...KEY, plan: "free" };
+    const w = await world([CLAUDE], { [FIRST_QUESTION]: "Claude Code", [AGAIN_QUESTION]: "" }, { key: freeKey });
+    const fetch = async (url: string) => {
+      if (url.endsWith("/v1/me")) return new Response(JSON.stringify({ plan: "free" }), { status: 200, headers: { "content-type": "application/json" } });
+      return new Response(null, { status: 200 });
+    };
+    const deps: RouterDeps = { ...w.deps, freeSpeed: (key) => freeSpeedLine(key, { fetch, historyPath: w.path, now: w.deps.now }) };
+    assert.equal(await routerHome(deps), 0);
+    assert.ok(w.out().includes(FREE_SPEED_LINE), w.out());
+    assert.ok((await readAgentHistory(w.path)).freeSpeedShown, "marked as shown");
+    const before = w.out().length;
+    assert.equal(await routerHome(deps), 0);
+    assert.ok(!w.out().slice(before).includes(FREE_SPEED_LINE), "second run prints nothing");
   });
 });

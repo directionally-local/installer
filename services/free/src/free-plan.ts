@@ -344,6 +344,9 @@ export function freeEmailTipLine(cachedShare: number | null, config: Pick<PlanSe
 
 // ─── Copy ────────────────────────────────────────────────────────────────────
 
+/** The Free vs paid route line (ENG-940): words only, no tok/s numbers. */
+export const FREE_SPEED_LINE = "Free runs on the standard route. Paid plans run on the faster route.";
+
 /** Tokens without the tilde: "10M" (a setting is exact). */
 function exact(tokens: number): string {
   return approxTokens(tokens).replace(/^~/, "");
@@ -486,7 +489,7 @@ export function freePlanLimitMessage(input: {
   // the plan-mix line rather than rendering "0 real tokens" at 100% used.
   if (input.realUsed === undefined || !(input.realUsed > 0)) {
     // One line, no upgrade prompt: the figure is the plan mix, not this week (Sina, 15 Dec).
-    const base = `Your Free week is used up. Your week resets Mon 00:00 UTC.`;
+    const base = `Your Free week is used up. Your week resets Mon 00:00 UTC. ${FREE_SPEED_LINE}`;
     return input.referralLine ? `${base} ${input.referralLine}` : base;
   }
   const share = typeof input.cachedShare === "number" && Number.isFinite(input.cachedShare) ? input.cachedShare : null;
@@ -495,7 +498,7 @@ export function freePlanLimitMessage(input: {
   const guide = belowPlanMix(share)
     ? ` ${belowMixSentence(share, input.config.cachedTokenWeight, "prompt")}`
     : "";
-  const base = `Your Free week is used up: ${realTokensText(input.realUsed)} real tokens${cached}. Your week resets Mon 00:00 UTC.${guide}`;
+  const base = `Your Free week is used up: ${realTokensText(input.realUsed)} real tokens${cached}. Your week resets Mon 00:00 UTC.${guide} ${FREE_SPEED_LINE}`;
   return input.referralLine ? `${base} ${input.referralLine}` : base;
 }
 

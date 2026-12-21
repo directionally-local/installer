@@ -6,7 +6,7 @@ import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { weekStart } from "../src/week.js";
-import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
+import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, FREE_SPEED_LINE, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
 import { renderUserEmail } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -226,7 +226,7 @@ describe("the Free plan: settings, math and copy", () => {
     const lowCache = freePlanLimitMessage({ counted: 748_500, limit: 641_000, realUsed: 1_767_000, cachedShare: 0.595, config });
     assert.equal(
       lowCache,
-      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`,
+      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL} ${FREE_SPEED_LINE}`,
     );
     // The guide is dl.new/caching now that the page is live (15 Dec 12:35 SGT); the one constant
     // still falls back to dl.new/pricing if it ever has to be turned back off.
@@ -235,11 +235,11 @@ describe("the Free plan: settings, math and copy", () => {
     assertNoPlanFigure(lowCache);
     // A high-cache week reads the same way: their own numbers, no cache caveat, no plan figure.
     const highCache = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realUsed: 9_900_000, cachedShare: 0.98, config });
-    assert.equal(highCache, "Your Free week is used up: 9.9M real tokens, 98% cached. Your week resets Mon 00:00 UTC.");
+    assert.equal(highCache, `Your Free week is used up: 9.9M real tokens, 98% cached. Your week resets Mon 00:00 UTC. ${FREE_SPEED_LINE}`);
     assertNoPlanFigure(highCache);
     // A missing meter row (realUsed 0) never renders "0 real tokens" or a plan-mix figure.
     const message = freePlanLimitMessage({ counted: 641_000, limit: 641_000, config });
-    assert.equal(message, "Your Free week is used up. Your week resets Mon 00:00 UTC.");
+    assert.equal(message, `Your Free week is used up. Your week resets Mon 00:00 UTC. ${FREE_SPEED_LINE}`);
     // The 80% notice: the week's share used, their own real tokens out of what the week holds at
     // their cache rate (641K counted at 59.5% is ~1.54M real), what is left, and the guide.
     assert.equal(
@@ -253,6 +253,14 @@ describe("the Free plan: settings, math and copy", () => {
     );
     assert.ok(Math.abs(realCeilingAtShare(641_000, 0.96, 0.02) - 10_827_703) < 1, "641K counted at 96% cached is ~11M real");
     assert.equal(freeCapacityFullMessage(config), `Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $7/mo: Upgrade at https://dl.new: ${STARTER}.`);
+    // ENG-940: the Free speed line is in both branches, before the referral line when there is one.
+    assert.ok(lowCache.includes(FREE_SPEED_LINE), lowCache);
+    assert.ok(highCache.includes(FREE_SPEED_LINE), highCache);
+    assert.ok(message.includes(FREE_SPEED_LINE), message);
+    const withReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realUsed: 9_900_000, cachedShare: 0.98, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 100M tokens." });
+    assert.ok(withReferral.includes(`${FREE_SPEED_LINE} invite a friend:`), withReferral);
+    const missingWithReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 100M tokens." });
+    assert.ok(missingWithReferral.includes(`${FREE_SPEED_LINE} invite a friend:`), missingWithReferral);
     // The emails carry the same own numbers: 80% their real tokens, cache share and the one-line tip;
     // 100% is the exact 402 text, so the tool and the email agree.
     const values = { realUsed: "1.21M", cachePct: ", 59.5% cached", tip: freeEmailCacheLine(0.595, config), message: lowCache };
@@ -606,7 +614,7 @@ describe("the Free plan: switched on", () => {
     assert.equal(third.status, 402);
     const error = ((await third.json()) as any).error;
     assert.equal(error.code, "free_plan_limit");
-    assert.equal(error.message, `Your Free week is used up: 8.02K real tokens, 95% cached. Your week resets Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`);
+    assert.equal(error.message, `Your Free week is used up: 8.02K real tokens, 95% cached. Your week resets Mon 00:00 UTC. At 95% cached the work you sent cost about 1.1x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL} ${FREE_SPEED_LINE}`);
     assertNoPlanFigure(error.message);
     // Below the mix the offer is the plans page, with no token figure on it.
     assert.deepEqual(error.upgrade, { url: "https://dl.new/pricing", line: "See the plans: https://dl.new/pricing" });
@@ -667,7 +675,7 @@ describe("the Free plan: switched on", () => {
     // token figure on a below-mix week, and the offer is the plans page.
     assert.equal(
       error.message,
-      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL}`,
+      `Your Free week is used up: 1.77M real tokens, 59.5% cached. Your week resets Mon 00:00 UTC. At 59.5% cached the work you sent cost about 6.5x the tokens it would at the usual 96%. How to fix it, with worked examples: ${FREE_PLAN_GUIDE_URL} ${FREE_SPEED_LINE}`,
     );
     assertNoPlanFigure(error.message);
     assert.deepEqual(error.upgrade, { url: "https://dl.new/pricing", line: "See the plans: https://dl.new/pricing" });
