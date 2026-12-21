@@ -807,7 +807,10 @@ describe("runSmoke: staging-only disposable sign-in email capture and CLI login 
     const start = site.calls.find((c) => c.url === "/web/auth/email/start")!;
     assert.equal(start.method, "POST");
     assert.equal(start.headers.origin, "https://smoke.test");
-    assert.match(start.body.email, /^smoke\+[a-z0-9]+@staging\.dl\.new$/);
+    // ENG-936: a unique local part with no "+" tag, so each run's normalized address (which
+    // strips "+...") is its own and does not share the sign-in rate-limit buckets.
+    assert.match(start.body.email, /^smoke-[a-z0-9]+@staging\.dl\.new$/);
+    assert.equal(start.body.email.split("@")[0]!.includes("+"), false);
     const captureCall = site.calls.find((c) => c.url.startsWith("/v1/admin/email-capture?to="))!;
     assert.equal(captureCall.headers.authorization, "Bearer admin-jwt-123");
     assert.equal(captureCall.url, `/v1/admin/email-capture?to=${encodeURIComponent(start.body.email)}`);
