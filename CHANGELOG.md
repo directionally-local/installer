@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.95.0](https://github.com/directionally-local/installer/compare/v0.94.0...v0.95.0) (2026-12-21)
+
+
+### Features
+
+* **dl:** dl logout revokes the key server-side; dl api-key revoke-all (ENG-883) ([#980](https://github.com/directionally-local/installer/issues/980)) ([285abe5](https://github.com/directionally-local/installer/commit/285abe5b92c4aacca996b55af793a6b67bb85ed4))
+* **free:** adaptive routing selector in shadow mode (ENG-815) ([#1004](https://github.com/directionally-local/installer/issues/1004)) ([73fbfeb](https://github.com/directionally-local/installer/commit/73fbfebac3a855c80ac43dbdda63824e55ce6ce3))
+* **free:** add terminal funnel firstOk success step on first_ok_request (ENG-934) ([#997](https://github.com/directionally-local/installer/issues/997)) ([4de0d60](https://github.com/directionally-local/installer/commit/4de0d6081e89a03721123c4d3654290dde590edf))
+* **free:** cache-aware routing: conversation affinity, 25% switch margin, failover returns home (ENG-815) ([#1006](https://github.com/directionally-local/installer/issues/1006)) ([7e4a5b7](https://github.com/directionally-local/installer/commit/7e4a5b74d14b66599ffd30d221d1021de679173a))
+* **free:** expose signupSource/signupCampaign on admin people endpoints (ENG-941) ([#1001](https://github.com/directionally-local/installer/issues/1001)) ([2ae0c3d](https://github.com/directionally-local/installer/commit/2ae0c3d5829934a26856ddcb4a526732b7d9d1c5))
+* **free:** invite-link checkout picks one offer, no stacking (ENG-932) ([#993](https://github.com/directionally-local/installer/issues/993)) ([8dd034a](https://github.com/directionally-local/installer/commit/8dd034a98e39b6e1f6473d2330cbe5cc76100191))
+* **free:** per-key weekly real-token limits for API keys (ENG-942) ([#998](https://github.com/directionally-local/installer/issues/998)) ([e05c67a](https://github.com/directionally-local/installer/commit/e05c67a9b1c008a77da206aec4ea5c818e9d0cca))
+* **free:** public typical tok/s per plan tier (GET /v1/speed, speed on /v1/plans and /web/plans) (ENG-940) ([#1000](https://github.com/directionally-local/installer/issues/1000)) ([7e530b8](https://github.com/directionally-local/installer/commit/7e530b85f81e519b40e8c74c8341a3f9de4c1a70))
+* **free:** tell Free users paid runs on the faster route in CLI and cap-hit message (ENG-940) ([#1005](https://github.com/directionally-local/installer/issues/1005)) ([c5b12d7](https://github.com/directionally-local/installer/commit/c5b12d7d82e92909d787ab7517398994eb82609b))
+
+
+### Bug Fixes
+
+* **free:** auto-pause alerts state the provider-wide scope and affected models (ENG-897) ([#1003](https://github.com/directionally-local/installer/issues/1003)) ([e832a0f](https://github.com/directionally-local/installer/commit/e832a0f53b6750ac151ed7acf57099fb55734a28))
+* **free:** bound stalled streams after response headers (ENG-896) ([#991](https://github.com/directionally-local/installer/issues/991)) ([48b4aad](https://github.com/directionally-local/installer/commit/48b4aad42d62e397f53457558bb4b7057001d21d))
+* **free:** cut first-byte timeouts for Open Relay, DeepInfra, Inferact and Relace to 12 s (ENG-817) ([#996](https://github.com/directionally-local/installer/issues/996)) ([c628bd3](https://github.com/directionally-local/installer/commit/c628bd367ab46b12725027257a2dc912a385484f))
+* **free:** demote a provider failing in the recent window instead of trusting 24h probes (ENG-939) ([#1002](https://github.com/directionally-local/installer/issues/1002)) ([04e7e23](https://github.com/directionally-local/installer/commit/04e7e23af0bbc74a27b9b4585a22ddbe067b1ba2))
+* **free:** dl's own words for upstream errors on streams and 2xx bodies; hide ConfigError detail (ENG-887) ([#984](https://github.com/directionally-local/installer/issues/984)) ([c3e5e1d](https://github.com/directionally-local/installer/commit/c3e5e1d52be5896196b65f4c030fb518ce6bf47a))
+* **free:** never 500 /v1/plans, /v1/speed or /web/plans when the Directory has no publicSpeed yet (ENG-940) ([#1007](https://github.com/directionally-local/installer/issues/1007)) ([9fd97e3](https://github.com/directionally-local/installer/commit/9fd97e3eaccdf6f18a0b517635366070002366b7))
+* **free:** retry or reject malformed non-stream 2xx answers instead of billing or passing them (ENG-895) ([#995](https://github.com/directionally-local/installer/issues/995)) ([e161363](https://github.com/directionally-local/installer/commit/e1613630324fd29042d3fe668ab0b096a98e4c28))
+* **free:** scale failover budget to first-byte timeouts and count budget refusals as user-visible errors (ENG-894) ([#994](https://github.com/directionally-local/installer/issues/994)) ([dbe9498](https://github.com/directionally-local/installer/commit/dbe9498ac01e7c05cb44059b3942eef3b49e46e3))
+* **free:** Stripe refund/dispute webhooks, unclaimed-checkout expiry sweep, subscription reconcile + past_due grace test (ENG-873, ENG-872) ([#982](https://github.com/directionally-local/installer/issues/982)) ([449ddf4](https://github.com/directionally-local/installer/commit/449ddf4352c373cdb2ff7bac11f62beb03a2e35c))
+* **free:** truthful upstream/plan/Pro-model messages; no-route 503 names the real cause (ENG-881, ENG-886, ENG-898) ([#983](https://github.com/directionally-local/installer/issues/983)) ([6a0ffea](https://github.com/directionally-local/installer/commit/6a0ffea2dfceb4564a0d4ff39c20eb8828a17962))
+
 ## [0.94.0](https://github.com/directionally-local/installer/compare/v0.93.0...v0.94.0) (2026-12-21)
 
 
