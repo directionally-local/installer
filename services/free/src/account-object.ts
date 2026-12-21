@@ -31,7 +31,7 @@ import { formatApiKey, formatAutopilotKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
 import { InternalAccountError } from "./internal-accounts.js";
-import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
+import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, keyUsageThisWeek, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordKeyUsage, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
@@ -172,6 +172,8 @@ export interface ServerKeyView {
   format: KeyFormat;
   /** The secret's last four characters (dl_sk keys only), for "dl_sk_…a1b2"; null otherwise. */
   hint: string | null;
+  /** ENG-942: this key's weekly real-token limit; null when unset. */
+  weeklyLimit: number | null;
 }
 
 export type CreateKeyResult =
@@ -373,6 +375,8 @@ export type ReserveResult =
   | { ok: true; reservationId: string; amount: number; maxTokens: number; source: Source; paid: boolean; allowance: Allowance; /** ENG-514 slice 2: the global stop-loss reservation this attempt was admitted under. */ stopLoss?: { id: string; estimateUsd: number }; /** A personal notice is due (personal-notice.ts). */ noticeDue?: true; /** ENG-719: a one-time admin-grant notice may be due; read the cheap meta flag. */ grantNoticeDue?: true }
   /** A paid plan's meter (ReserveMeter) has no room left for this request. */
   | { ok: false; code: "plan_limit"; meter: ReserveMeter; used: number; allowance: Allowance; /** The plan's weekly real-token cap stopped it (ENG-317). */ cost?: true }
+  /** ENG-942: this API key reached its own weekly real-token limit. */
+  | { ok: false; code: "key_limit"; keyId: string; limit: number; used: number; allowance: Allowance }
   | { ok: false; code: "not_invited" | "suspended" | "blocked"; allowance: Allowance }
   /** A trial account on the free plan used its trial, with no top-up left: Pro or a top-up from here. */
   | { ok: false; code: "trial_ended"; allowance: Allowance; trial: TrialState }
@@ -699,6 +703,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // ENG-514 slice 2: the plan's normal DeepSeek counted-token cap at admission, for the
       // stop-loss's incremental split (spend past the cap).
       if (!columns.includes("shadow_cap_counted")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN shadow_cap_counted INTEGER");
+      // ENG-942: the API key that made the reservation, for its in-flight key-limit check.
+      if (!columns.includes("key_id")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN key_id TEXT");
       // Dollar top-ups: `usd` is the usage dollars bought (null on a token top-up), `used_usd` what is spent.
       const topupColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('topups')").toArray().map((column) => column.name);
       if (!topupColumns.includes("usd")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN usd REAL");
@@ -720,6 +726,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       if (!keyColumns.includes("kind")) this.ctx.storage.sql.exec("ALTER TABLE server_keys ADD COLUMN kind TEXT NOT NULL DEFAULT 'server'");
       // The tool a tool key was last used from (a short name only, never a header as sent).
       if (!keyColumns.includes("last_tool")) this.ctx.storage.sql.exec("ALTER TABLE server_keys ADD COLUMN last_tool TEXT");
+      // ENG-942: an optional weekly real-token limit per API key.
+      if (!keyColumns.includes("weekly_limit")) this.ctx.storage.sql.exec("ALTER TABLE server_keys ADD COLUMN weekly_limit INTEGER");
       if (!accountColumns.includes("trial_used")) this.ctx.storage.sql.exec("ALTER TABLE account ADD COLUMN trial_used INTEGER NOT NULL DEFAULT 0");
       // Prompt and cached tokens the providers reported for this person, all time: their cached
       // share, which a request that ended without usage is estimated with. 0 for accounts from before.
@@ -852,6 +860,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     stopLossId?: string;
     /** ENG-514 slice 2: the plan's normal DeepSeek counted-token cap, for the incremental split. */
     shadowCapCounted?: number;
+    /** ENG-942: the API key making the request, for its weekly real-token limit. */
+    keyId?: string;
   }): Promise<ReserveResult> {
     // ENG-807: a 1017 → 1214 merge that failed at construction is retried here, never thrown.
     this.#retryModelIdMigration();
@@ -876,6 +886,19 @@ export class AccountObject extends DurableObject<AccountEnv> {
     if (!row) return { ok: false, code: "not_invited", allowance: before };
     if (row.status === "blocked") return { ok: false, code: "blocked", allowance: before };
     if (row.status === "suspended") return { ok: false, code: "suspended", allowance: before };
+    // ENG-942: a key's own weekly real-token limit, checked before any source (allowance, plan
+    // meter, top-up, credit) so it applies to every path and refuses only that key.
+    if (input.keyId !== undefined) {
+      const keyRow = this.ctx.storage.sql.exec<{ weekly_limit: number | null }>("SELECT weekly_limit FROM server_keys WHERE id = ?", input.keyId).toArray()[0];
+      if (keyRow && keyRow.weekly_limit !== null) {
+        const limit = keyRow.weekly_limit;
+        const used = keyUsageThisWeek(this.ctx.storage.sql, input.now)[input.keyId]?.real ?? 0;
+        const flight = this.ctx.storage.sql.exec<{ n: number; est: number }>("SELECT COUNT(*) AS n, COALESCE(SUM(prompt_estimate), 0) AS est FROM reservations WHERE key_id = ? AND expires_at > ?", input.keyId, input.now).toArray()[0]!;
+        if (used >= limit || (flight.n > 0 && used + flight.est + Math.max(0, input.promptEstimate) > limit)) {
+          return { ok: false, code: "key_limit", keyId: input.keyId, limit, used, allowance: before };
+        }
+      }
+    }
     if (input.meter) return this.#reserveOnMeter(row, before, pool, input as typeof input & { meter: ReserveMeter });
     // The weekly allowance first (free or Pro), then top-ups.
     const family = familyOfPool(pool);
@@ -929,7 +952,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const reservationId = crypto.randomUUID();
     const expiresAt = input.now + RESERVATION_TTL_MS;
     this.ctx.storage.sql.exec(
-      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, stop_loss_id, shadow_cap_counted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, stop_loss_id, shadow_cap_counted, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       reservationId,
       plan.amount,
       input.now,
@@ -943,6 +966,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       estimate(plan.maxTokens),
       input.stopLossId ?? null,
       input.shadowCapCounted ?? null,
+      input.keyId ?? null,
     );
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > expiresAt) await this.ctx.storage.setAlarm(expiresAt);
@@ -959,7 +983,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     row: AccountRow,
     before: Allowance,
     pool: Pool,
-    input: { promptEstimate: number; requestedMaxTokens: number | undefined; now: number; provider?: Upstream; model?: string; meter: ReserveMeter; limits: Limits; stopLossId?: string; shadowCapCounted?: number },
+    input: { promptEstimate: number; requestedMaxTokens: number | undefined; now: number; provider?: Upstream; model?: string; meter: ReserveMeter; limits: Limits; stopLossId?: string; shadowCapCounted?: number; keyId?: string },
   ): Promise<ReserveResult> {
     const { meter } = input;
     const sql = this.ctx.storage.sql;
@@ -1044,7 +1068,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // for top-ups, but the reservation should describe itself as it is).
       const topupCost = model ? estimateCostUsd(input.promptEstimate, topup.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + topup.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
       sql.exec(
-        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL)",
+        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted, key_id) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?)",
         topupId,
         topup.amount,
         input.now,
@@ -1054,6 +1078,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
         input.model ?? meter.model,
         Math.max(0, Math.round(input.promptEstimate)),
         topupCost,
+        input.keyId ?? null,
       );
       const alarm = await this.ctx.storage.getAlarm();
       if (alarm === null || alarm > expiresAt) await this.ctx.storage.setAlarm(expiresAt);
@@ -1061,7 +1086,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const reservationId = crypto.randomUUID();
     sql.exec(
-      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted, key_id) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       reservationId,
       plan.amount,
       input.now,
@@ -1078,6 +1103,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       uncappedDeepseek ? meter.test!.guardUsd : null,
       input.stopLossId ?? null,
       input.shadowCapCounted ?? null,
+      input.keyId ?? null,
     );
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > expiresAt) await this.ctx.storage.setAlarm(expiresAt);
@@ -1545,8 +1571,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     credit?: { cash?: boolean; reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices };
   }): Promise<{ charged: number; costUsd: number; paid: boolean; allowance: Allowance; estimate?: NoUsageEstimate; trial?: TrialMeter | null; alerts?: Alert[] }> {
     const reservation = this.ctx.storage.sql
-      .exec<{ amount: number; source: Source; paid: number; pool: Pool; model: string | null; prompt_estimate: number | null; uncapped: number | null; test_guard: number | null; shadow_cap_counted: number | null }>(
-        "SELECT amount, source, paid, pool, model, prompt_estimate, uncapped, test_guard, shadow_cap_counted FROM reservations WHERE id = ?",
+      .exec<{ amount: number; source: Source; paid: number; pool: Pool; model: string | null; prompt_estimate: number | null; uncapped: number | null; test_guard: number | null; shadow_cap_counted: number | null; key_id: string | null }>(
+        "SELECT amount, source, paid, pool, model, prompt_estimate, uncapped, test_guard, shadow_cap_counted, key_id FROM reservations WHERE id = ?",
         input.reservationId,
       )
       .toArray()[0];
@@ -1587,6 +1613,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     this.ctx.storage.transactionSync(() => {
       this.#charge(row.github_id, input.reservationId, reservation.source, reservation.pool, finalCharged, finalCost, input.now, reservation.model);
       this.#addTokens(reservation.pool, finalRaw, input.now);
+      // ENG-942: every settled request with a key id counts its real tokens against that key's week.
+      if (reservation.key_id !== null) recordKeyUsage(this.ctx.storage.sql, reservation.key_id, input.now, finalRaw, finalCharged);
       if (reservation.source === "weekly" && reservation.paid !== 1) this.#addTrial(row.github_id, finalRaw);
       // A grant paid (a top-up reservation on a plan's meter): it comes off the grant, never the
       // plan's week, so it is not recorded to the meter (nor to a trial's count).
@@ -2668,7 +2696,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * Creates a named key of one kind (a server key unless said). The secret is returned here once;
    * only its hash is kept. `max`: that kind's keys per account (MAX_SERVER_KEYS for server keys).
    */
-  async createKey(input: { name: string; now: number; kind?: KeyKind; max?: number; format?: KeyFormat }): Promise<CreateKeyResult> {
+  async createKey(input: { name: string; now: number; kind?: KeyKind; max?: number; format?: KeyFormat; weeklyLimit?: number | null }): Promise<CreateKeyResult> {
     const row = this.#row();
     if (!row) return { ok: false, code: "not_invited" };
     if (row.status === "blocked") return { ok: false, code: "blocked" };
@@ -2682,7 +2710,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const secret = randomToken();
     const format = input.format ?? "dlk";
     const hint = format === "dl_sk" ? secret.slice(-4) : null;
-    sql.exec("INSERT INTO server_keys (id, name, key_hash, created_at, kind, format, hint) VALUES (?, ?, ?, ?, ?, ?, ?)", id, input.name, await sha256Hex(secret), input.now, kind, format, hint);
+    const weeklyLimit = input.weeklyLimit ?? null;
+    sql.exec("INSERT INTO server_keys (id, name, key_hash, created_at, kind, format, hint, weekly_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, input.name, await sha256Hex(secret), input.now, kind, format, hint, weeklyLimit);
     // The funnel row (funnel-events.ts). app.ts createKey writes the same id after this call; INSERT OR IGNORE keeps it one row.
     // A lost count never costs the person a key they can't see again.
     try {
@@ -2691,20 +2720,35 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       console.error("funnel: key_created write failed", error instanceof Error ? error.name : "error");
     }
     const key = format === "dl_sk" ? formatApiKey(row.github_id, id, secret) : `dlk_${row.github_id}_${id}_${secret}`;
-    return { ok: true, key, view: { id, name: input.name, kind, createdAt: input.now, lastUsedAt: null, lastTool: null, format, hint } };
+    return { ok: true, key, view: { id, name: input.name, kind, createdAt: input.now, lastUsedAt: null, lastTool: null, format, hint, weeklyLimit } };
   }
 
   async listKeys(): Promise<ServerKeyView[]> {
     return this.ctx.storage.sql
-      .exec<{ id: string; name: string; kind: string; created_at: number; last_used_at: number | null; last_tool: string | null; format: string; hint: string | null }>(
-        "SELECT id, name, kind, created_at, last_used_at, last_tool, format, hint FROM server_keys ORDER BY created_at, id",
+      .exec<{ id: string; name: string; kind: string; created_at: number; last_used_at: number | null; last_tool: string | null; format: string; hint: string | null; weekly_limit: number | null }>(
+        "SELECT id, name, kind, created_at, last_used_at, last_tool, format, hint, weekly_limit FROM server_keys ORDER BY created_at, id",
       )
       .toArray()
       .map((key) => {
         const kind = keyKind(key.kind);
         const format: KeyFormat = key.format === "dl_sk" ? "dl_sk" : "dlk";
-        return { id: key.id, name: key.name, kind, createdAt: key.created_at, lastUsedAt: key.last_used_at, lastTool: kind === "tool" ? key.last_tool : null, format, hint: key.hint };
+        return { id: key.id, name: key.name, kind, createdAt: key.created_at, lastUsedAt: key.last_used_at, lastTool: kind === "tool" ? key.last_tool : null, format, hint: key.hint, weeklyLimit: key.weekly_limit };
       });
+  }
+
+  /** ENG-942: sets or clears one key's weekly real-token limit; undefined when no such key. */
+  async setKeyWeeklyLimit(id: string, weeklyLimit: number | null, kind?: KeyKind): Promise<ServerKeyView | undefined> {
+    const sql = this.ctx.storage.sql;
+    const found = (kind === undefined ? sql.exec("SELECT 1 FROM server_keys WHERE id = ?", id) : sql.exec("SELECT 1 FROM server_keys WHERE id = ? AND kind = ?", id, kind)).toArray().length > 0;
+    if (!found) return undefined;
+    if (kind === undefined) sql.exec("UPDATE server_keys SET weekly_limit = ? WHERE id = ?", weeklyLimit, id);
+    else sql.exec("UPDATE server_keys SET weekly_limit = ? WHERE id = ? AND kind = ?", weeklyLimit, id, kind);
+    return (await this.listKeys()).find((key) => key.id === id);
+  }
+
+  /** ENG-942: this week's real and counted tokens and request count per key id. */
+  async keyUsageThisWeek(now: number): Promise<Record<string, { real: number; counted: number; requests: number }>> {
+    return keyUsageThisWeek(this.ctx.storage.sql, now);
   }
 
   /** The allowance and the key counts in one call, for the admin people list (one RPC per person, not two). */
@@ -2759,6 +2803,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const found = (kind === undefined ? this.ctx.storage.sql.exec("SELECT 1 FROM server_keys WHERE id = ?", id) : this.ctx.storage.sql.exec("SELECT 1 FROM server_keys WHERE id = ? AND kind = ?", id, kind)).toArray().length > 0;
     if (found) {
       this.ctx.storage.sql.exec("DELETE FROM server_keys WHERE id = ?", id);
+      this.ctx.storage.sql.exec("DELETE FROM key_usage WHERE key_id = ?", id);
       // The Autopilot keys it minted end with it.
       this.ctx.storage.sql.exec("DELETE FROM autopilot_keys WHERE parent = ?", id);
     }
@@ -2769,6 +2814,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
   async revokeAllKeys(): Promise<number> {
     const count = this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM server_keys").toArray()[0]?.n ?? 0;
     this.ctx.storage.sql.exec("DELETE FROM server_keys");
+    this.ctx.storage.sql.exec("DELETE FROM key_usage");
     this.ctx.storage.sql.exec("DELETE FROM harness_keys");
     this.ctx.storage.sql.exec("DELETE FROM autopilot_keys");
     return count;

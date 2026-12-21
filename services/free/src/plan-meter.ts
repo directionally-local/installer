@@ -122,6 +122,15 @@ export const METER_SCHEMA = [
      last_at    INTEGER,
      PRIMARY KEY (week_start, plan)
    ) WITHOUT ROWID`,
+  // ENG-942: per-key weekly real-token usage (prompt + completion), reset with the account week.
+  `CREATE TABLE IF NOT EXISTS key_usage (
+     week_start INTEGER NOT NULL,
+     key_id     TEXT NOT NULL,
+     real       INTEGER NOT NULL DEFAULT 0,
+     counted    INTEGER NOT NULL DEFAULT 0,
+     requests   INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (week_start, key_id)
+   ) WITHOUT ROWID`,
 ];
 
 /** One settled request, as the meters record it. */
@@ -248,6 +257,26 @@ export function recordTopupMeter(sql: MeterSql, record: MeterRecord): void {
   );
 }
 
+/** ENG-942: adds one settled request's real and counted tokens to a key's week. */
+export function recordKeyUsage(sql: MeterSql, keyId: string, now: number, real: number, counted: number): void {
+  sql.exec(
+    `INSERT INTO key_usage (week_start, key_id, real, counted, requests) VALUES (?, ?, ?, ?, 1)
+     ON CONFLICT (week_start, key_id) DO UPDATE SET real = real + excluded.real, counted = counted + excluded.counted, requests = requests + 1`,
+    weekStart(now),
+    keyId,
+    Math.max(0, Math.round(real)),
+    Math.max(0, Math.round(counted)),
+  );
+}
+
+/** ENG-942: this week's real and counted tokens and request count per key id. */
+export function keyUsageThisWeek(sql: MeterSql, now: number): Record<string, { real: number; counted: number; requests: number }> {
+  const rows = sql.exec<{ key_id: string; real: number; counted: number; requests: number }>("SELECT key_id, real, counted, requests FROM key_usage WHERE week_start = ?", weekStart(now)).toArray();
+  const usage: Record<string, { real: number; counted: number; requests: number }> = {};
+  for (const row of rows) usage[row.key_id] = { real: row.real, counted: row.counted, requests: row.requests };
+  return usage;
+}
+
 /** Drops rows older than METER_KEEP_DAYS. */
 export function pruneMeters(sql: MeterSql, now: number): void {
   const cutoff = dayStart(now) - METER_KEEP_DAYS * DAY_MS;
@@ -264,6 +293,7 @@ export function pruneMeters(sql: MeterSql, now: number): void {
   sql.exec("DELETE FROM plan_extra WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM plan_cost_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM cost_guard WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM key_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM deepseek_test_spend WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM deepseek_test_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM plan_notices WHERE week_start < ?", weekStart(now));

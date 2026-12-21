@@ -206,7 +206,7 @@ export function paidWebRoute(path: string): PaidRoute | undefined {
   const checkout = /^\/web\/checkout\/(cs_[A-Za-z0-9_]{10,220})$/.exec(path);
   if (checkout) return { GET: (c) => checkoutStatus(c, checkout[1]!) };
   const key = /^\/web\/api-keys\/([a-z0-9]{12})$/.exec(path);
-  if (key) return { DELETE: (c) => revokeApiKey(c, key[1]!) };
+  if (key) return { DELETE: (c) => revokeApiKey(c, key[1]!), PUT: (c) => updateApiKey(c, key[1]!) };
   const cli = /^\/web\/cli-login\/([A-Za-z0-9-]{8,9})(?:\/(approve|deny))?$/.exec(path);
   if (cli) return cli[2] ? { POST: (c) => cliDecide(c, cli[1]!, cli[2] === "approve") } : { GET: (c) => cliView(c, cli[1]!) };
   return ROUTES[path];
@@ -1792,8 +1792,8 @@ async function putSettings(c: Ctx): Promise<Response> {
 
 // ─── API keys ───────────────────────────────────────────────────────────────
 
-function apiKeyView(key: ServerKeyView) {
-  return { ...keyView(key), format: key.format, hint: key.format === "dl_sk" ? keyHint(key.hint) : "dlk_…" };
+function apiKeyView(key: ServerKeyView, weeklyUsed = 0) {
+  return { ...keyView(key), format: key.format, hint: key.format === "dl_sk" ? keyHint(key.hint) : "dlk_…", weeklyUsed };
 }
 
 async function listApiKeys(c: Ctx): Promise<Response> {
@@ -1802,29 +1802,47 @@ async function listApiKeys(c: Ctx): Promise<Response> {
   const { config } = await runtime(c);
   const person = account(c, caller.account);
   const keys = (await person.listKeys()).filter((key) => key.kind === "tool");
+  const usage = await person.keyUsageThisWeek(c.now());
   const paid = (await person.paidPlan(c.now())) !== null || (await person.trialAccess(c.now()));
-  return json({ keys: keys.map(apiKeyView), max: paid ? Math.max(config.toolKeysMax, PAID_KEYS_MAX) : config.toolKeysMax });
+  return json({ keys: keys.map((key) => apiKeyView(key, usage[key.id]?.real ?? 0)), max: paid ? Math.max(config.toolKeysMax, PAID_KEYS_MAX) : config.toolKeysMax });
 }
 
 /** Makes a dl_sk_ key with app.ts's checks; a missing name becomes "key N". */
-async function makeApiKey(c: Ctx, accountNumber: number, rawName: unknown, revokeHint: string): Promise<Response> {
+async function makeApiKey(c: Ctx, accountNumber: number, rawName: unknown, revokeHint: string, rawWeeklyLimit?: unknown): Promise<Response> {
   let name = rawName;
   if (name === undefined || name === null || name === "") {
     const count = (await account(c, accountNumber).keyCount("tool")) + 1;
     name = `key ${count}`;
   }
   c.callerId = accountNumber;
-  const response = await createKey(c, accountNumber, name, "tool", revokeHint, "dl_sk");
+  const response = await createKey(c, accountNumber, name, "tool", revokeHint, "dl_sk", rawWeeklyLimit);
   if (response.status !== 201) return response;
   const made = (await response.json()) as Record<string, unknown> & { key: string };
-  return json({ ...made, format: "dl_sk", hint: keyHint(made.key.slice(-4)) }, 201);
+  return json({ ...made, format: "dl_sk", hint: keyHint(made.key.slice(-4)), weeklyUsed: 0 }, 201);
 }
 
 async function createApiKey(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);
   if (caller instanceof Response) return caller;
   const body = (await readJson(c)) ?? {};
-  return makeApiKey(c, caller.account, body.name, "on dl.new/keys");
+  return makeApiKey(c, caller.account, body.name, "on dl.new/keys", body.weeklyLimit);
+}
+
+/** PUT /web/api-keys/:id {weeklyLimit}: sets or clears one key's weekly real-token limit. */
+async function updateApiKey(c: Ctx, id: string): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  const body = (await readJson(c)) ?? {};
+  if (!Object.hasOwn(body, "weeklyLimit")) return apiError(400, "invalid_request", "Send {weeklyLimit}: a positive whole number of tokens, or null for no limit.");
+  const raw = body.weeklyLimit;
+  if (raw !== null && (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0)) {
+    return apiError(400, "invalid_request", "Send {weeklyLimit}: a positive whole number of tokens, or null for no limit.");
+  }
+  const person = account(c, caller.account);
+  const updated = await person.setKeyWeeklyLimit(id, raw, "tool");
+  if (!updated) return apiError(404, "key_not_found", "No API key with that id on this account.");
+  const usage = await person.keyUsageThisWeek(c.now());
+  return json(apiKeyView(updated, usage[id]?.real ?? 0));
 }
 
 async function revokeApiKey(c: Ctx, id: string): Promise<Response> {

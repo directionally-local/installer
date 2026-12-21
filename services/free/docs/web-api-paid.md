@@ -364,14 +364,21 @@ secret's SHA-256 is stored, so **the secret exists once, in the create response*
 the page keeps it in memory/`sessionStorage` for Reveal/Copy and shows `dl_sk_…<last4>` after.
 Old `dlk_` keys keep working unchanged.
 
-- **GET /web/api-keys** → `{"keys": [{"id", "name", "kind": "tool", "format": "dl_sk", "hint": "dl_sk_…a1b2", "createdAt", "lastUsedAt", "lastTool"}], "max": 10}`
+- **GET /web/api-keys** → `{"keys": [{"id", "name", "kind": "tool", "format": "dl_sk", "hint": "dl_sk_…a1b2", "createdAt", "lastUsedAt", "lastTool", "weeklyLimit", "weeklyUsed"}], "max": 10}`
   (`max`: 10 with a plan, the free tier's tool key limit otherwise; older `dlk_` tool keys are listed too, `format: "dlk"`, `hint: "dlk_…"`).
   (`lastTool`: a short tool name from the User-Agent, e.g. `"claude-code"`, `"opencode"`, `"cline"`; null when unused).
-- **POST /web/api-keys {name?}** → `201 {"id", "name", "kind", "format", "key": "dl_sk_...", "hint", "createdAt", "lastUsedAt": null, "lastTool": null}`.
-  `name` defaults to `"key N"`. Errors: 409 `key_limit_reached` (`max`), 409 `key_name_taken`,
-  400 `invalid_name`, 403 `suspended` / `blocked`.
+  (`weeklyLimit`: the key's weekly real-token limit — prompt + completion, the same numbers as dl.new/pricing — or `null` when unset; `weeklyUsed`: real tokens this key used this week, 0 when none).
+- **POST /web/api-keys {name?, weeklyLimit?}** → `201 {"id", "name", "kind", "format", "key": "dl_sk_...", "hint", "createdAt", "lastUsedAt": null, "lastTool": null, "weeklyLimit", "weeklyUsed": 0}`.
+  `name` defaults to `"key N"`. `weeklyLimit` is an optional positive whole number of real tokens, or `null` for no limit.
+  Errors: 409 `key_limit_reached` (`max`), 409 `key_name_taken`,
+  400 `invalid_name`, 400 `invalid_request` (bad `weeklyLimit`), 403 `suspended` / `blocked`.
+- **PUT /web/api-keys/:id {weeklyLimit}** → `200 {"id", "name", "kind", "format", "hint", "createdAt", "lastUsedAt", "lastTool", "weeklyLimit", "weeklyUsed"}`.
+  Sets or clears (`null`) one key's weekly real-token limit; `weeklyLimit` must be present and be a positive
+  whole number or `null` (else 400 `invalid_request`). 404 `key_not_found` when the id is not a tool key on this account.
 - **DELETE /web/api-keys/:id** → `{"id", "revoked": true}`; 404 `key_not_found`. Revoked keys
   stop at once.
+
+A key over its `weeklyLimit` is refused with **402 `key_limit`** (`{"error": {"code": "key_limit", "message", "details": {"reason": "key_limit", "keyId", "limit", "used", "resetsAt", "retryAfterSeconds"}}}`, plus `retry-after` and the quota headers). Only that key is refused: other keys on the account keep working. The limit resets with the account week, Monday 00:00 UTC.
 
 A `dl_sk_` key is the bearer (or `x-api-key`) on `https://api.dl.new/v1/chat/completions`,
 `/v1/models`, `/v1/me` and `/anthropic/v1/messages`, served like a tool key (not `/v1/events`).
