@@ -352,7 +352,7 @@ describe("metrics", () => {
     assert.equal(november.size, 1);
     assert.deepEqual(november.weeks.map((week: any) => week.active), [1]);
 
-    assert.deepEqual(metrics.funnel, { signedIn: 4, firstRequest: 4, firstSessionEnd: 1, activeSecondWeek: 1, firstPrOpened: 1 });
+    assert.deepEqual(metrics.funnel, { signedIn: 4, firstRequest: 4, firstOkRequest: 3, firstSessionEnd: 1, activeSecondWeek: 1, firstPrOpened: 1 });
 
     assert.deepEqual(metrics.top.byTokens.map((row: any) => row.githubId), [12, 10, 11, ADMIN_ID]);
     assert.deepEqual(metrics.top.byCost.map((row: any) => row.githubId), [ADMIN_ID, 12, 11, 10]);

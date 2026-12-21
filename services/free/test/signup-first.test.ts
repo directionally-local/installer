@@ -164,6 +164,33 @@ describe("ENG-88 read: usage.signupFirst", () => {
     assert.equal(second.signedUp, 2);
     assert.deepEqual(second.source, [{ source: "unknown", people: 2 }]);
   });
+
+  it("reports the first successful request and time to first 200 separately from the first attempt (ENG-890)", async () => {
+    const service = await createService();
+    const directory = service.directory();
+    const admit = (githubId: number, at: number) =>
+      directory.admit({ githubId, login: `p${githubId}`, isAdmin: false, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, inviteOnly: false, maxActive: 50, now: at });
+    await admit(20, MON + 1000);
+    await admit(21, MON + 2000);
+    const req = (githubId: number, at: number, status: string) =>
+      directory.recordRequest({ githubId, isAdmin: false, at, model: MODEL, promptTokens: 100, completionTokens: 10, cachedTokens: 0, chargedTokens: 110, costUsd: 0.001, status, latencyMs: 100 });
+    // 20: its first attempt fails (abandoned), its first ok request is ~180 min in.
+    await req(20, MON + 3_600_000, "abandoned");
+    await req(20, MON + 3 * 3_600_000 + 1000, "ok");
+    // 21: only a failed attempt (upstream_error), never a success.
+    await req(21, MON + 600_000, "upstream_error");
+    const data = await metrics(service, "2026-10-26", "2026-10-26");
+    const week = data.signupFirst[0];
+    assert.equal(week.signedUp, 2);
+    assert.equal(week.firstRequest, 2, "both made a recorded attempt");
+    assert.equal(week.withFirstRequestAt, 2);
+    assert.equal(week.medianMinutesToFirstRequest, 35, "median of ~60 and ~10 minutes");
+    assert.equal(week.firstOkRequest, 1, "only 20 had a successful request");
+    assert.equal(week.medianMinutesToFirstOk, 180, "20's first ok, 180 minutes in");
+    // The whole-window funnel carries the same split.
+    assert.equal(data.funnel.firstRequest, 2);
+    assert.equal(data.funnel.firstOkRequest, 1);
+  });
 });
 
 describe("ENG-721 sign-up route x first-touch source", () => {

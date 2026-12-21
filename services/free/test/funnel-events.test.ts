@@ -148,7 +148,7 @@ describe("funnel-events: the rows", () => {
     assert.deepEqual(report.events.first_request, { count: 1, accounts: 1 });
     assert.deepEqual(report.events.signin_finished, { count: 1, accounts: 1 });
     assert.deepEqual(report.events.free_refused, { count: 0, accounts: 0 });
-    assert.deepEqual(report.newAccounts, [{ account: 42, createdAt: 1100, via: "free_plan", keys: 1, firstRequestAt: 1300, tool: "claude-code" }]);
+    assert.deepEqual(report.newAccounts, [{ account: 42, createdAt: 1100, via: "free_plan", keys: 1, firstRequestAt: 1300, firstOkAt: null, tool: "claude-code" }]);
   });
 
   it("leaves internal service accounts out of every count and the new accounts, and deletes nothing", () => {
@@ -228,6 +228,7 @@ describe("funnel-events: the rows", () => {
       try_expired: null,
       try_claimed: null,
       try_refused: null, // ENG-723: one row per refused issue attempt, props.reason says why
+      first_ok_request: null,
     });
   });
 });
@@ -582,5 +583,41 @@ describe("funnel-events: through the Worker", () => {
       report.newAccounts.map((entry: any) => entry.via).sort(),
       ["admin", "open"],
     );
+  });
+});
+
+describe("funnel-events: first successful request (ENG-890)", () => {
+  it("writes first_ok_request once on the first status ok request, not on a failed or abandoned first attempt", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    const joined = await github(service, { id: 8090, login: "okfirst", email: "okfirst@example.com", createdAt });
+    assert.equal(joined.status, 200, await joined.clone().text());
+    const signup = (await joined.json()) as any;
+    const account = parseAccountId(signup.account.accountId);
+    assert.ok(account, signup.account.accountId);
+    const record = (at: number, status: string) =>
+      service.directory().recordRequest({ githubId: account, isAdmin: false, at, model: MODEL, promptTokens: 100, completionTokens: 10, cachedTokens: 0, chargedTokens: 110, costUsd: 0.001, status, latencyMs: 100 });
+    const until = NOW + 1_000_000;
+    await record(NOW + 60_000, "abandoned");
+    let report = await funnel(service, `?since=0&until=${until}`);
+    assert.deepEqual(report.events.first_request, { count: 1, accounts: 1 });
+    assert.deepEqual(report.events.first_ok_request, { count: 0, accounts: 0 });
+    let row = report.newAccounts.find((entry: any) => entry.account === account);
+    assert.ok(row, JSON.stringify(report.newAccounts));
+    assert.equal(row.firstRequestAt, NOW + 60_000);
+    assert.equal(row.firstOkAt, null);
+    await record(NOW + 120_000, "upstream_error");
+    report = await funnel(service, `?since=0&until=${until}`);
+    assert.deepEqual(report.events.first_ok_request, { count: 0, accounts: 0 });
+    await record(NOW + 180_000, "ok");
+    await record(NOW + 240_000, "ok");
+    report = await funnel(service, `?since=0&until=${until}`);
+    assert.deepEqual(report.events.first_request, { count: 1, accounts: 1 });
+    assert.deepEqual(report.events.first_ok_request, { count: 1, accounts: 1 });
+    row = report.newAccounts.find((entry: any) => entry.account === account);
+    assert.equal(row.firstRequestAt, NOW + 60_000, "the first attempt stays");
+    assert.equal(row.firstOkAt, NOW + 180_000, "the first successful request has its own time");
+    assert.equal(directoryDb(service).prepare("SELECT first_ok_at FROM people WHERE github_id = ?").get(account)!.first_ok_at, NOW + 180_000, "people.first_ok_at mirrors it");
   });
 });

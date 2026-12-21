@@ -81,6 +81,10 @@ export const FUNNEL_EVENTS = [
   "try_claimed",
   // ENG-723: an issue attempt refused, with props.reason = datacenter | blocked | ip | device | daily_cap (anonymous: one row per refusal).
   "try_refused",
+  // ENG-890: the account's first successful (status ok) request, separately from first_request
+  // (the first recorded attempt, which can be a failed or abandoned request). A branch event:
+  // its own count and the account's first_ok_at are what's read; it is not in the path.
+  "first_ok_request",
 ] as const;
 export type FunnelEvent = (typeof FUNNEL_EVENTS)[number];
 
@@ -165,6 +169,8 @@ export interface FunnelNewAccount {
   via: string | null;
   keys: number;
   firstRequestAt: number | null;
+  /** ENG-890: when the account's first successful (status ok) request happened (its `first_ok_request` row); null until one. */
+  firstOkAt: number | null;
   tool: string | null;
 }
 
@@ -207,10 +213,11 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
     previous = event;
   }
   const newAccounts = sql
-    .exec<{ account: number; at: number; props: string | null; keys: number; first_at: number | null; first_props: string | null }>(
+    .exec<{ account: number; at: number; props: string | null; keys: number; first_at: number | null; first_ok_at: number | null; first_props: string | null }>(
       `SELECT c.account AS account, c.at AS at, c.props AS props,
               (SELECT COUNT(*) FROM funnel_events k WHERE k.event = 'key_created' AND k.account = c.account) AS keys,
               (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_request' AND f.account = c.account) AS first_at,
+              (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_ok_request' AND f.account = c.account) AS first_ok_at,
               (SELECT f.props FROM funnel_events f WHERE f.event = 'first_request' AND f.account = c.account ORDER BY f.at, f.id LIMIT 1) AS first_props
          FROM funnel_events c
         WHERE c.event = 'account_created' AND c.at >= ? AND c.at <= ? AND c.account IS NOT NULL
@@ -226,6 +233,7 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
       via: prop(row.props, "via"),
       keys: row.keys,
       firstRequestAt: row.first_at,
+      firstOkAt: row.first_ok_at,
       tool: prop(row.first_props, "tool"),
     }));
   return { events, conversion, newAccounts };
