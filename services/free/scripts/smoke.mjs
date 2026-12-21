@@ -45,7 +45,9 @@
 //     SMOKE_STRIPE_TEST_KEY is unset. Once that staging secret is set, billing_unavailable and
 //     every other failure fail the check hard, the same rule as SMOKE_FAST_API_KEY.
 //   - --staging only (ENG-908): disposable-identity sign-in email capture. POST
-//     /web/auth/email/start for a fresh smoke+<unique>@staging.dl.new address, read the captured
+//     /web/auth/email/start for a fresh smoke-<unique>@staging.dl.new address (no "+" tag:
+//     normalizeEmail strips it, so every run would share one address's rate-limit bucket,
+//     ENG-936), read the captured
 //     6-digit code from GET /v1/admin/email-capture?to=<email>, verify it at
 //     POST /web/auth/email/verify and get a web session. Never prints the code or token.
 //   - --staging only (ENG-908): CLI login issue. Give the disposable account a Starter plan
@@ -626,7 +628,10 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
   // Prod smoke is read-only and never calls these endpoints.
   if (config.staging) {
     await guard("email-capture-signin", async () => {
-      const email = `smoke+${Math.floor(now).toString(36)}${Math.random().toString(36).slice(2, 8)}@staging.dl.new`;
+      // ENG-936: no "+" tag. normalizeEmail strips "+..." from the local part, so smoke+<unique>
+      // all normalized to smoke@staging.dl.new and shared one sign-in rate-limit bucket (3/hour,
+      // 10/day): after a few staging runs every smoke got 429 for hours and the deploy stopped.
+      const email = `smoke-${Math.floor(now).toString(36)}${Math.random().toString(36).slice(2, 8)}@staging.dl.new`;
       const start = await fetchJson(
         fetchImpl,
         joinUrl(config.apiBase, "/web/auth/email/start"),
