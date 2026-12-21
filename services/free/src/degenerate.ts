@@ -59,8 +59,12 @@ export const HEAD_WAIT_MS = 3_000;
 export const EMPTY_VISIBLE_WAIT_MS = 60_000;
 /** Default maximum gap with no stream progress after headers before the upstream is cancelled. */
 export const STREAM_IDLE_TIMEOUT_MS = 60_000;
-/** Default maximum time from stream start to visible content or finish when the head had none. */
-export const STREAM_VISIBLE_TIMEOUT_MS = 60_000;
+/**
+ * Default maximum time from stream start to visible content or finish when the head had none.
+ * A high safety net only (0 disables it): reasoning streams that make progress are bounded by the
+ * idle timeout instead.
+ */
+export const STREAM_VISIBLE_TIMEOUT_MS = 600_000;
 /** The user-facing sentence a stream cut for a timeout ends with. */
 export const STREAM_TIMEOUT_ERROR_MESSAGE = "Our model provider stopped responding, so the response was stopped. Try again.";
 export type StreamTimeoutReason = "idle" | "no_visible_content";
@@ -119,7 +123,15 @@ export class DegenerateWatch {
   }
 }
 
-/** Reads SSE `data:` lines out of byte chunks and hands each chunk's output text to `onText`. */
+/**
+ * Reads SSE `data:` lines out of byte chunks and hands each chunk's output text to `onText`.
+ *
+ * The idle timer resets only on real token progress: a parsed data chunk with content,
+ * reasoning/reasoning_content, tool_calls, finish_reason, usage, `[DONE]`, or an error — exactly
+ * what `push` returns true for. SSE comment lines (`:`), blank lines and role-only deltas do NOT
+ * reset it, on purpose: a provider that sends keepalives with no token progress is treated as
+ * stalled and cut at the idle timeout.
+ */
 class SseText {
   #decoder = new TextDecoder();
   #buffer = "";
@@ -230,6 +242,7 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   const head: Uint8Array[] = [];
   let headBytes = 0;
   let ended = false;
+  let lastProgressAt: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let emptyTimer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"wait">((resolve) => {
@@ -244,6 +257,7 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
     onCaught: () => caught,
     onDegenerate: options.onDegenerate,
     startedAt,
+    lastProgressAt,
     waitForContent,
     idleTimeoutMs: options.idleTimeoutMs,
     visibleWaitMs: options.visibleWaitMs,
@@ -284,7 +298,10 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
       }
       head.push(result.value);
       headBytes += result.value.byteLength;
-      sse.push(result.value);
+      if (sse.push(result.value)) {
+        lastProgressAt = Date.now();
+        guard.lastProgressAt = lastProgressAt;
+      }
     }
   } finally {
     clearTimeout(timer);
@@ -313,6 +330,8 @@ interface ReplayGuard {
   onCaught: () => DegenerateInfo | undefined;
   onDegenerate: (info: DegenerateInfo) => void;
   startedAt: number;
+  /** Last real token progress seen while reading the head, so replay's idle timer starts from it. */
+  lastProgressAt?: number;
   waitForContent: boolean;
   idleTimeoutMs?: number;
   visibleWaitMs?: number;
@@ -331,7 +350,7 @@ function replay(
   let cut = false;
   const { failure } = options;
   let pending = options.pending;
-  let lastProgressAt = guard?.startedAt ?? Date.now();
+  let lastProgressAt = guard?.lastProgressAt ?? guard?.startedAt ?? Date.now();
   let activeTimer: ReturnType<typeof setTimeout> | undefined;
   const clearActiveTimer = () => {
     if (activeTimer !== undefined) {

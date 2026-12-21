@@ -8493,8 +8493,8 @@ async function compatibleChat(
         cut = info;
         logDegenerate({ upstream: target.upstream, model, stage: "stream", info, retried: false });
       },
-      idleTimeoutMs: c.config.streamIdleTimeoutSeconds * 1000,
-      visibleWaitMs: c.config.streamVisibleTimeoutSeconds * 1000,
+      idleTimeoutMs: c.config.streamIdleTimeoutSeconds > 0 ? c.config.streamIdleTimeoutSeconds * 1000 : undefined,
+      visibleWaitMs: c.config.streamVisibleTimeoutSeconds > 0 ? c.config.streamVisibleTimeoutSeconds * 1000 : undefined,
       onTimeout: (info) => {
         timedOut = info;
         logStreamTimeout({ upstream: target.upstream, model, ...info });
@@ -8554,6 +8554,9 @@ async function compatibleChat(
         }
         if (timedOut) {
           await settle(usage, "upstream_timeout", {
+            // A no-visible-content cut never delivered an answer, so it is not charged; an idle
+            // cut keeps billing what was streamed before the upstream stalled.
+            chargeNothing: timedOut.reason === "no_visible_content",
             ttfbMs,
             upstreamId,
             upstreamStatus: httpStatus,
