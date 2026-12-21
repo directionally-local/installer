@@ -937,13 +937,16 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     luminalCreditUsd: amount(env.LUMINAL_CREDIT_USD, DEFAULTS.luminalCreditUsd, "LUMINAL_CREDIT_USD"),
     luminalWeeklyCreditUsd: usd(env.LUMINAL_WEEKLY_CREDIT_USD, DEFAULTS.luminalWeeklyCreditUsd, "LUMINAL_WEEKLY_CREDIT_USD"),
     openrelayApiKey: text(env.OPENRELAY_API_KEY),
-    openrelayFirstByteTimeoutSeconds: timeoutSeconds(env.OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS, 30, "OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS"),
+    // ENG-817: measured p99 TTFB on successful streaming requests (21 Dec 01:51-04:03Z, 3,302 rows):
+    // Inferact 3.8 s, Open Relay 5.4 s, DeepInfra 5.6 s (n=37 streams), Relace 3.0 s. Rule: p99 + 3 s
+    // kept between 12 and 15 s, same as Luminal (ENG-351) -> 12 s for all four.
+    openrelayFirstByteTimeoutSeconds: timeoutSeconds(env.OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS, 12, "OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS"),
     deepinfraApiKey: text(env.DEEPINFRA_API_KEY),
-    deepinfraFirstByteTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS, 30, "DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS"),
+    deepinfraFirstByteTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS, 12, "DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS"),
     relaceApiKey: text(env.RELACE_API_KEY),
-    relaceFirstByteTimeoutSeconds: timeoutSeconds(env.RELACE_FIRST_BYTE_TIMEOUT_SECONDS, 30, "RELACE_FIRST_BYTE_TIMEOUT_SECONDS"),
+    relaceFirstByteTimeoutSeconds: timeoutSeconds(env.RELACE_FIRST_BYTE_TIMEOUT_SECONDS, 12, "RELACE_FIRST_BYTE_TIMEOUT_SECONDS"),
     inferactApiKey: text(env.INFERACT_API_KEY),
-    inferactFirstByteTimeoutSeconds: timeoutSeconds(env.INFERACT_FIRST_BYTE_TIMEOUT_SECONDS, 30, "INFERACT_FIRST_BYTE_TIMEOUT_SECONDS"),
+    inferactFirstByteTimeoutSeconds: timeoutSeconds(env.INFERACT_FIRST_BYTE_TIMEOUT_SECONDS, 12, "INFERACT_FIRST_BYTE_TIMEOUT_SECONDS"),
     fireworksApiKey: text(env.FIREWORKS_API_KEY),
     fireworksFirstByteTimeoutSeconds: timeoutSeconds(env.FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS"),
     autoloopsApiKey: text(env.AUTOLOOPS_API_KEY),

@@ -65,7 +65,7 @@ describe("Inferact: disabled registration and settings", () => {
       const config = readFreeConfig({ ...BASE_ENV, ...vars });
       assert.deepEqual(providerSettings(config, "inferact"), { status: "paused", creditUsd: 0, weeklyCreditUsd: 0, personWeeklyUsd: 0.5, optIn: false, plans: "all", models: [] });
       assert.equal(config[SHARE], 0);
-      assert.equal(config.inferactFirstByteTimeoutSeconds, 30);
+      assert.equal(config.inferactFirstByteTimeoutSeconds, 12);
       assert.deepEqual(firstChoiceUpstreams(config, modelById(MODEL)!, { usedUsd: {}, weekUsd: {} }), []);
       assert.equal(firstChoiceFor(config, modelById(MODEL)!, "inferact", 100), false);
     }

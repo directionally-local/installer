@@ -69,7 +69,7 @@ describe("Relace: settings", () => {
     assert.equal(settings.optIn, false);
     assert.equal(settings.plans, "all");
     assert.deepEqual(settings.models, []);
-    assert.equal(defaults.relaceFirstByteTimeoutSeconds, 30);
+    assert.equal(defaults.relaceFirstByteTimeoutSeconds, 12);
   });
 
   it("reads its env names, including the first-byte timeout", () => {
