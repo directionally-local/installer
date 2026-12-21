@@ -73,6 +73,38 @@ describe("ENG-518: the failover budget", () => {
     assert.equal((await chat(service, token)).status, 200);
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"], ["luminal", "ok"]]);
   });
+
+  it("a primary that times out at a long first-byte timeout still fails over in the same request", async () => {
+    const { service, token } = await member({ ...FIRST, OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "90", LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS: "90" });
+    service.setOpenRelay(() => {
+      service.clock.now += 90_001;
+      return Response.json({ error: { type: "api_error" } }, { status: 503 });
+    });
+    service.setLuminal(() => answered());
+    const response = await chat(service, token);
+    assert.equal(response.status, 200);
+    assert.equal(service.calls.luminal.length, 1);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"], ["luminal", "ok"]]);
+    const counts = db(service).prepare("SELECT SUM(requests) AS requests, SUM(failures) AS failures FROM user_error_minutes").get() as { requests: number; failures: number };
+    assert.deepEqual({ requests: counts.requests, failures: counts.failures }, { requests: 1, failures: 0 });
+  });
+
+  it("the failover budget refusal counts as a user-visible failure", async () => {
+    const { service, token } = await member({ ...FIRST, OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "90", LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS: "90" });
+    service.setOpenRelay(() => {
+      service.clock.now += 200_000;
+      return Response.json({ error: { type: "api_error" } }, { status: 503 });
+    });
+    service.setLuminal(() => answered());
+    const response = await chat(service, token);
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as any;
+    assert.equal(body.error.reason, "failover_budget");
+    assert.equal(service.calls.luminal.length, 0);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"]]);
+    const counts = db(service).prepare("SELECT SUM(requests) AS requests, SUM(failures) AS failures FROM user_error_minutes").get() as { requests: number; failures: number };
+    assert.deepEqual({ requests: counts.requests, failures: counts.failures }, { requests: 1, failures: 1 });
+  });
 });
 
 describe("ENG-518: a long prompt keeps its first choice", () => {
