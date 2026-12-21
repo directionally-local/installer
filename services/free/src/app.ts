@@ -9784,7 +9784,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const rawLimit = c.url.searchParams.get("limit");
     const limit = rawLimit === null ? 120 : Number(rawLimit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) return apiError(400, "invalid_request", "Use ?limit=1 to 500.");
-    return json(await directory(c).routingShadowAdmin(now, policyOf(c.config), limit));
+    // The effective config from runtime(c) includes runtime overrides (adaptiveSelectorShadow is flipped there).
+    return json(await directory(c).routingShadowAdmin(now, policyOf(config), limit));
   }
   if (method === "GET" && rest === "tool-usage") {
     // Which tools people use dl API keys in (tool-keys.ts): per tool, over ?days= (1 to 30,
