@@ -11,10 +11,12 @@ import {
   claimAccountOAuth,
   claimGoogleHandoff,
   claimGoogleOAuth,
+  claimCliLogin,
   cliLogin,
   cliLoginInstallId,
   decideCliLogin,
   dropEmailCode,
+  finishCliLogin,
   isAccountOAuthState,
   issueAccountHandoff,
   issueEmailCode,
@@ -875,6 +877,17 @@ export class AuthObject extends DurableObject {
 
   async pollCliLogin(input: { loginId: string; now: number }): Promise<CliPoll> {
     return pollCliLogin(this.ctx.storage.sql, input);
+  }
+
+  /** Opt-in protocol: old Workers keep pollCliLogin's consume-on-poll contract. */
+  async claimCliLogin(input: { loginId: string; now: number }): Promise<CliPoll> {
+    const loginHash = await sha256Hex(input.loginId);
+    return this.ctx.storage.transactionSync(() => claimCliLogin(this.ctx.storage.sql, { loginHash, now: input.now, claimId: crypto.randomUUID() }));
+  }
+
+  async finishCliLogin(input: { loginId: string; claimId: string; retry: boolean }): Promise<void> {
+    const loginHash = await sha256Hex(input.loginId);
+    this.ctx.storage.transactionSync(() => finishCliLogin(this.ctx.storage.sql, { loginHash, claimId: input.claimId, retry: input.retry }));
   }
 
   async issueSession(identity: Identity, now: number): Promise<{ refreshToken: string; family: string }> {

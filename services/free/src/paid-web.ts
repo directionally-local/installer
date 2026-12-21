@@ -1837,14 +1837,14 @@ async function listApiKeys(c: Ctx): Promise<Response> {
 }
 
 /** Makes a dl_sk_ key with app.ts's checks; a missing name becomes "key N". */
-async function makeApiKey(c: Ctx, accountNumber: number, rawName: unknown, revokeHint: string, rawWeeklyLimit?: unknown): Promise<Response> {
+async function makeApiKey(c: Ctx, accountNumber: number, rawName: unknown, revokeHint: string, rawWeeklyLimit?: unknown, cliIssuance?: { beforeCreate: () => void }): Promise<Response> {
   let name = rawName;
   if (name === undefined || name === null || name === "") {
     const count = (await account(c, accountNumber).keyCount("tool")) + 1;
     name = `key ${count}`;
   }
   c.callerId = accountNumber;
-  const response = await createKey(c, accountNumber, name, "tool", revokeHint, "dl_sk", rawWeeklyLimit);
+  const response = await createKey(c, accountNumber, name, "tool", revokeHint, "dl_sk", rawWeeklyLimit, cliIssuance);
   if (response.status !== 201) return response;
   const made = (await response.json()) as Record<string, unknown> & { key: string };
   return json({ ...made, format: "dl_sk", hint: keyHint(made.key.slice(-4)), weeklyUsed: 0 }, 201);
@@ -2191,7 +2191,14 @@ async function cliPoll(c: Ctx): Promise<Response> {
   if (retry !== undefined) return rateLimited(retry);
   const body = (await readJson(c)) ?? {};
   if (typeof body.loginId !== "string" || !LOGIN_ID.test(body.loginId)) return apiError(400, "invalid_request", "Send {loginId}.");
-  const polled = await auth(c).pollCliLogin({ loginId: body.loginId, now: c.now() });
+  let polled;
+  try {
+    // A distinct RPC is the capability boundary: an old AuthObject fails before consuming
+    // approval. Never call legacy poll as a fallback; it cannot recover a failed issuance.
+    polled = await auth(c).claimCliLogin({ loginId: body.loginId, now: c.now() });
+  } catch {
+    return apiError(503, "login_upgrading", "Sign-in is temporarily unavailable while the service updates. Try again shortly.", { retryable: true });
+  }
   switch (polled.status) {
     case "pending":
       return apiError(428, "authorization_pending", "Waiting for you to approve the sign-in in your browser.", { interval: CLI_LOGIN_INTERVAL_S });
@@ -2202,29 +2209,35 @@ async function cliPoll(c: Ctx): Promise<Response> {
     case "expired":
       return apiError(410, "expired_token", "This sign-in expired. Run the command again.");
   }
-  // ENG-706 follow-up: retry any carry that failed after its claim (a no-op when the approval's
-  // carry landed or this login carried no try key).
-  await flushTryCarries(c, polled.account);
-  // The key's name: "dl" for dl itself (tool "dl"), "dl claude" for dl claude (the default), else `dl <tool>`.
-  const toolName = polled.tool === "claude-code" ? "dl claude" : polled.tool === "dl" ? "dl" : `dl ${polled.tool}`;
-  const base = `${toolName}${polled.deviceName ? ` on ${polled.deviceName}` : ""}`.slice(0, 56);
-  let made: Response | undefined;
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    made = await makeApiKey(c, polled.account, attempt === 1 ? base : `${base} (${attempt})`, "on dl.new/keys");
-    if (made.status !== 409 || ((await made.clone().json()) as { error?: { code?: string } }).error?.code !== "key_name_taken") break;
+  if (!polled.claimId) return apiError(503, "login_upgrading", "Sign-in is temporarily unavailable while the service updates. Try again shortly.", { retryable: true });
+  // One persisted issuer owns this approval. Retry only when we know no key was created;
+  // an interrupted/ambiguous create must never recover an old secret or mint a second key.
+  let retryIssuance = true;
+  try {
+    await flushTryCarries(c, polled.account);
+    // Read response metadata before issuance, so a read outage cannot discard a new secret.
+    const [plan, person, identities] = await Promise.all([
+      account(c, polled.account).paidPlan(c.now()),
+      directory(c).getPerson(polled.account),
+      directory(c).identities(polled.account),
+    ]);
+    const apiBase = new URL(c.config.webApiUrl).origin;
+    const github = identities.find((identity) => identity.kind === "github");
+    const login = github ? (github.label ?? (github.subject === String(polled.account) ? (person?.login ?? null) : null)) : null;
+    const toolName = polled.tool === "claude-code" ? "dl claude" : polled.tool === "dl" ? "dl" : `dl ${polled.tool}`;
+    const base = `${toolName}${polled.deviceName ? ` on ${polled.deviceName}` : ""}`.slice(0, 56);
+    const made = await makeApiKey(c, polled.account, base, "on dl.new/keys", undefined, { beforeCreate: () => { retryIssuance = false; } });
+    if (made.status !== 201) {
+      retryIssuance = true;
+      return made;
+    }
+    const key = await made.json() as { id: string; key: string };
+    return json({ key: key.key, keyId: key.id, accountId: accountIdOf(polled.account), plan, baseUrl: apiBase, anthropicBaseUrl: `${apiBase}/anthropic`, login, email: person?.email ?? null, ...(polled.tryClaim !== null ? { tryClaim: polled.tryClaim } : {}) });
+  } finally {
+    // A failed acknowledgement leaves the separate claim durable and cannot enable another issuer.
+    // In particular, do not throw away a successfully issued key's only response for cleanup.
+    await auth(c).finishCliLogin({ loginId: body.loginId, claimId: polled.claimId, retry: retryIssuance }).catch(() => console.error("CLI login completion failed"));
   }
-  if (!made || made.status !== 201) return made ?? apiError(500, "key_failed", "The key couldn't be made. Run the command again.");
-  const key = (await made.json()) as { id: string; key: string };
-  const [plan, person, identities] = await Promise.all([
-    account(c, polled.account).paidPlan(c.now()),
-    directory(c).getPerson(polled.account),
-    directory(c).identities(polled.account),
-  ]);
-  const apiBase = new URL(c.config.webApiUrl).origin;
-  // Who signed in, for dl's welcome line: the GitHub login when the account has one, and the email.
-  const github = identities.find((identity) => identity.kind === "github");
-  const login = github ? (github.label ?? (github.subject === String(polled.account) ? (person?.login ?? null) : null)) : null;
-  return json({ key: key.key, keyId: key.id, accountId: accountIdOf(polled.account), plan, baseUrl: apiBase, anthropicBaseUrl: `${apiBase}/anthropic`, login, email: person?.email ?? null, ...(polled.tryClaim !== null ? { tryClaim: polled.tryClaim } : {}) });
 }
 
 async function cliView(c: Ctx, raw: string): Promise<Response> {
