@@ -4,7 +4,7 @@ import { FREE_TIER_DEFAULT_URL } from "./free-tier.js";
 import { freeTierAccessToken, type FreeTierToken } from "./free-tier-token.js";
 import { type LaunchIO } from "./harness-launch.js";
 import { hostname } from "node:os";
-import { browserSignIn, DL_DEFAULT_MODEL, keyUrls, planName, readDlKey, saveDlKey, type DlKey } from "./dl-key.js";
+import { browserSignIn, DL_DEFAULT_MODEL, forgetDlKey, keyUrls, planName, readDlKey, saveDlKey, type DlKey } from "./dl-key.js";
 import { PROXY_MODEL } from "./proxy.js";
 
 /**
@@ -17,6 +17,7 @@ import { PROXY_MODEL } from "./proxy.js";
  *   dl api-key [NAME]        make a key (NAME: what it's for, e.g. "cursor"; default "tools")
  *   dl api-key list          the account's keys (never their secrets)
  *   dl api-key revoke ID     delete one; it stops working at once
+ *   dl api-key revoke-all    delete every key on the account, including this computer's (ENG-883)
  *
  * Making and managing keys uses Autopilot's free tier sign-in, as `dl claude` does; a key
  * itself can't make or revoke keys. Not to be confused with `dl keys`, the server's provider
@@ -34,6 +35,8 @@ export interface ApiKeyDeps {
   signIn?: () => Promise<boolean>;
   fetch?: Fetch;
   terminal?: boolean;
+  /** Removes the saved dl key after revoke-all (0600 file); the real one unless replaced. */
+  forgetKey?: () => Promise<void>;
 }
 
 interface KeyRow {
@@ -47,12 +50,13 @@ interface KeyRow {
 const REQUEST_TIMEOUT_MS = 15_000;
 const NAME_RE = /^[\x20-\x7e]{1,64}$/;
 
-export const API_KEY_USAGE = `  Usage: dl api-key [NAME] | dl api-key list | dl api-key revoke ID
+export const API_KEY_USAGE = `  Usage: dl api-key [NAME] | dl api-key list | dl api-key revoke ID | dl api-key revoke-all
 
-  dl api-key [NAME]      make an API key for another tool (Cursor, Cline, Zed, Aider…) and
-                         print it once, with the base URLs to use (NAME: e.g. cursor)
-  dl api-key list        your API keys (never their secrets)
-  dl api-key revoke ID   delete one; it stops working at once
+  dl api-key [NAME]       make an API key for another tool (Cursor, Cline, Zed, Aider…) and
+                          print it once, with the base URLs to use (NAME: e.g. cursor)
+  dl api-key list         your API keys (never their secrets)
+  dl api-key revoke ID    delete one; it stops working at once
+  dl api-key revoke-all   revoke every key on the account, including this computer's
 `;
 
 /** The public API address of the hosted free tier: the same service, routed at /v1 and /anthropic. */
@@ -193,6 +197,20 @@ export async function apiKeyCommand(args: string[], io: LaunchIO, deps: ApiKeyDe
     }
   }
   if (dlKey) {
+    if (args[0] === "revoke-all") {
+      if (args.length !== 1) {
+        io.err(API_KEY_USAGE);
+        return 2;
+      }
+      const keysUrl = `${dlKey.baseUrl.replace(/\/+$/, "")}/v1/keys`;
+      const result = await call(deps, keysUrl, dlKey.key, { method: "DELETE" });
+      if ("error" in result) return (io.err(`  ${result.error}\n`), 1);
+      if (result.status !== 200) return (io.err(`  ${refusal(result)}\n`), 1);
+      const n = typeof result.body?.revoked === "number" ? (result.body.revoked as number) : undefined;
+      await (deps.forgetKey ?? (() => forgetDlKey(env)))();
+      io.out(`  Revoked ${n === undefined ? "every key" : `${n} key${n === 1 ? "" : "s"}`} on this account, including this computer's. Run dl login to sign in again.\n`);
+      return 0;
+    }
     if (args[0] === "list" || args[0] === "revoke") {
       io.out(`  Your keys are on dl.new/keys: see, make and revoke them there.\n`);
       return 0;
@@ -205,7 +223,11 @@ export async function apiKeyCommand(args: string[], io: LaunchIO, deps: ApiKeyDe
     io.err(`  Give the key's id, from dl api-key list.\n${API_KEY_USAGE}`);
     return 2;
   }
-  if (sub !== "list" && sub !== "revoke" && (rest.length > 0 || (sub !== undefined && (sub.startsWith("-") || !NAME_RE.test(sub))))) {
+  if (sub !== "list" && sub !== "revoke" && sub !== "revoke-all" && (rest.length > 0 || (sub !== undefined && (sub.startsWith("-") || !NAME_RE.test(sub))))) {
+    io.err(API_KEY_USAGE);
+    return 2;
+  }
+  if (sub === "revoke-all" && rest.length > 0) {
     io.err(API_KEY_USAGE);
     return 2;
   }
@@ -218,6 +240,14 @@ export async function apiKeyCommand(args: string[], io: LaunchIO, deps: ApiKeyDe
     if ("error" in result) return (io.err(`  ${result.error}\n`), 1);
     if (result.status !== 200) return (io.err(`  ${refusal(result)}\n`), 1);
     io.out(`  Revoked ${rest[0]}: it no longer works anywhere.\n`);
+    return 0;
+  }
+  if (sub === "revoke-all") {
+    const result = await call(deps, keysUrl, session.accessToken, { method: "DELETE" });
+    if ("error" in result) return (io.err(`  ${result.error}\n`), 1);
+    if (result.status !== 200) return (io.err(`  ${refusal(result)}\n`), 1);
+    const n = typeof result.body?.revoked === "number" ? (result.body.revoked as number) : undefined;
+    io.out(`  Revoked ${n === undefined ? "every key" : `${n} key${n === 1 ? "" : "s"}`} on this account.\n`);
     return 0;
   }
 

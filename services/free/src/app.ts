@@ -3004,16 +3004,33 @@ async function toolKeysAllowed(c: Ctx, githubId: number, stored: PersonRow | und
  * POST/GET /v1/keys and DELETE /v1/keys/:id. Managing keys takes a signed-in access token, not a
  * key. Anyone may list and revoke their keys; creating a server key needs `serverKeysAllowed`,
  * a tool key (`{kind: "tool"}`) `toolKeysAllowed` and the `toolKeys` setting on.
+ *
+ * ENG-883: two key-authenticated self-service routes so `dl logout` can revoke the key on this
+ * machine and `dl api-key revoke-all` works from the CLI: DELETE /v1/keys/self (the calling key
+ * only) and DELETE /v1/keys (every key on the account). A key still can't list, create or
+ * revoke-by-id anything; those stay access-token only.
  */
 async function keys(c: Ctx, rest: string, method: string): Promise<Response> {
-  const identity = await authenticate(c);
+  const selfRevoke = rest === "self" && method === "DELETE";
+  const revokeAll = rest === "" && method === "DELETE";
+  const identity = await authenticate(c, selfRevoke || revokeAll ? { keys: true, ungrantedKeys: true, toolKeys: true } : {});
   if (identity instanceof Response) return identity;
+  const viaKey = identity.via === "key";
+  if (viaKey && !selfRevoke && !revokeAll) return apiError(401, "invalid_token", "API keys can't manage keys.");
   const guarded = await apiGuard(c, identity);
   if (guarded) return guarded;
   const person = account(c, identity.githubId);
   // Before any runtime(c): it is read once per request, with the caller's state (toolKeysAllowed).
   c.callerId = identity.githubId;
 
+  if (selfRevoke) {
+    if (!viaKey || !identity.keyId || !identity.keyKind) return apiError(401, "invalid_token", "Only an API key can revoke itself. Sign in to manage keys.");
+    if (!(await person.revokeKey(identity.keyId, identity.keyKind))) return apiError(404, "key_not_found", "This key is no longer on the account.");
+    return json({ id: identity.keyId, revoked: true });
+  }
+  if (revokeAll) {
+    return json({ revoked: await person.revokeAllKeys() });
+  }
   if (rest === "" && method === "GET") {
     const { config } = await runtime(c);
     return json({ keys: (await person.listKeys()).map(keyView), max: MAX_SERVER_KEYS, maxToolKeys: config.toolKeysMax, toolKeys: config.toolKeys });

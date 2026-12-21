@@ -158,6 +158,45 @@ describe("server keys", () => {
     assert.equal(await errorCode(await service.request("DELETE", `/v1/keys/${id}`, { token: alice.access_token })), "key_not_found");
   });
 
+  it("lets a key revoke itself (dl logout, DELETE /v1/keys/self)", async () => {
+    const { service, alice } = await setup();
+    const made = (await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "box" } })).json()) as { id: string; key: string };
+    const other = ((await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "laptop" } })).json()) as { key: string }).key;
+    const self = await service.request("DELETE", "/v1/keys/self", { token: made.key });
+    assert.equal(self.status, 200);
+    assert.deepEqual(await self.json(), { id: made.id, revoked: true });
+    assert.equal(await errorCode(await chat(service, made.key)), "invalid_key");
+    assert.equal((await chat(service, other)).status, 200, "the account's other keys stay");
+    assert.equal(await errorCode(await service.request("DELETE", "/v1/keys/self", { token: made.key })), "invalid_key", "a revoked key can't call again");
+    assert.equal(await errorCode(await service.request("DELETE", "/v1/keys/self", { token: alice.access_token })), "invalid_token", "an access token has no key to revoke");
+  });
+
+  it("revokes every key with the access token or any live key (dl api-key revoke-all, DELETE /v1/keys)", async () => {
+    const { service, alice } = await setup();
+    const a = (await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "box-1" } })).json()) as { key: string };
+    const b = (await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "box-2" } })).json()) as { key: string };
+    const bob = await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) });
+    await service.request("POST", "/admin/people/101/level", { headers: { cookie: await adminCookie(service) }, body: { level: "full" } });
+    const bobKey = ((await (await service.request("POST", "/v1/keys", { token: bob.access_token, body: { name: "bob-box" } })).json()) as { key: string }).key;
+    const response = await service.request("DELETE", "/v1/keys", { token: a.key });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { revoked: 2 });
+    for (const token of [a.key, b.key]) assert.equal(await errorCode(await chat(service, token)), "invalid_key");
+    assert.equal((await chat(service, bobKey)).status, 200, "another account's key stays");
+    const listed = (await (await service.request("GET", "/v1/keys", { token: alice.access_token })).json()) as { keys: unknown[] };
+    assert.deepEqual(listed.keys, []);
+    const again = await service.request("DELETE", "/v1/keys", { token: alice.access_token });
+    assert.deepEqual(await again.json(), { revoked: 0 });
+  });
+
+  it("still refuses key management by a key and reaches admin routes never", async () => {
+    const { service, alice } = await setup();
+    const { key } = (await (await service.request("POST", "/v1/keys", { token: alice.access_token, body: { name: "box" } })).json()) as { key: string };
+    assert.equal(await errorCode(await service.request("GET", "/v1/keys", { token: key })), "invalid_token");
+    assert.equal(await errorCode(await service.request("POST", "/v1/keys", { token: key, body: { name: "another" } })), "invalid_token");
+    assert.equal(await errorCode(await service.request("DELETE", "/v1/keys/abcdefabcdef", { token: key })), "invalid_token");
+  });
+
   it("only its owner can revoke a key", async () => {
     const { service, admin, alice } = await setup();
     const bob = await service.signIn({ id: 101, login: "bob" }, { invite: await createInvite(service) });

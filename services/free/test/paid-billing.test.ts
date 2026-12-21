@@ -70,6 +70,23 @@ describe("dl_sk_ keys", () => {
     assert.equal(await errorCode(await service.request("DELETE", `/web/api-keys/${key.id}`, { token })), "key_not_found");
   });
 
+  it("lets a dl_sk_ key revoke itself (dl logout) and revoke every key (dl api-key revoke-all)", async () => {
+    const { service, stripe } = await world();
+    const { token } = await paidAccount(service, stripe);
+    const first = (await (await service.request("POST", "/web/api-keys", { token, body: {}, headers: DL })).json()) as { id: string; key: string };
+    const second = (await (await service.request("POST", "/web/api-keys", { token, body: {}, headers: DL })).json()) as { id: string; key: string };
+    const self = await service.request("DELETE", "/v1/keys/self", { token: first.key });
+    assert.equal(self.status, 200, await self.clone().text());
+    assert.deepEqual(await self.json(), { id: first.id, revoked: true });
+    assert.equal(await errorCode(await service.request("POST", "/v1/chat/completions", { token: first.key, body: { model: MODEL, messages: [] } })), "invalid_key");
+    const all = await service.request("DELETE", "/v1/keys", { token: second.key });
+    assert.equal(all.status, 200, await all.clone().text());
+    assert.deepEqual(await all.json(), { revoked: 1 });
+    assert.equal(await errorCode(await service.request("POST", "/v1/chat/completions", { token: second.key, body: { model: MODEL, messages: [] } })), "invalid_key");
+    const listed = (await (await service.request("GET", "/web/api-keys", { token })).json()) as { keys: unknown[] };
+    assert.deepEqual(listed.keys, []);
+  });
+
   it("says 'Missing or invalid API key' to API callers on /v1 and /anthropic, and 'Sign in again' to a bad access token", async () => {
     const { service } = await world();
     const API_KEY = "Missing or invalid API key. Create one at dl.new/keys.";
