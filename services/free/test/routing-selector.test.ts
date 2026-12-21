@@ -620,7 +620,7 @@ describe("Routing selector: per-attempt adapter (ENG-862 #973 columns)", () => {
       { at: NOW - 30_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 500, attemptStartMs: 1000, headersMs: 1100, firstContentMs: 1400, lastContentMs: 2400 },
       // 150 ms to headers, 500 ms to first content, 1000 ms of visible generation for 600 tokens = 600 tok/s
       { at: NOW - 25_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 600, attemptStartMs: 2000, headersMs: 2150, firstContentMs: 2500, lastContentMs: 3500 },
-      { at: NOW - 20_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 12, attemptStartMs: 3000, headersMs: 3050, firstContentMs: 3100, lastContentMs: 5000 }, // < 20 tokens: no speed sample
+      { at: NOW - 20_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 12, attemptStartMs: 3000, headersMs: 3050, firstContentMs: 3100, lastContentMs: 5000 }, // < 100 tokens: TTFT counts, no speed sample
       { at: NOW - 15_000, model: MODEL, upstream: "inferact", status: "upstream_error", upstreamError: true, completionTokens: 0, attemptStartMs: 4000, headersMs: null, firstContentMs: null, lastContentMs: null },
       { at: NOW - 10_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 500, attemptStartMs: null, headersMs: null, firstContentMs: null, lastContentMs: null }, // old row: skipped
     ];
@@ -640,6 +640,31 @@ describe("Routing selector: per-attempt adapter (ENG-862 #973 columns)", () => {
     assert.equal(evidence.ttfbMs, 100);
     assert.equal(evidence.successRate, 0.8); // 5 attempts, 1 failure
     assert.equal(evidence.tokensPerSecond, 500);
+  });
+
+  it("generation-only speed samples need at least 100 completion tokens", () => {
+    const row = (completionTokens: number, offset: number): SelectorAttemptRow => ({
+      at: NOW - offset,
+      model: MODEL,
+      upstream: "inferact",
+      status: "ok",
+      completionTokens,
+      attemptStartMs: 1000,
+      headersMs: 1100,
+      firstContentMs: 1200,
+      lastContentMs: 2200,
+    });
+    const short = buildPerAttemptSelectorMetrics({ now: NOW, rules, attempts: [row(99, 40_000), row(99, 30_000), row(99, 20_000)], probes: [] });
+    const shortStats = short.upstreams[selectorMeasureKey(MODEL, "inferact", "luminal")]!.recent;
+    assert.equal(shortStats.trafficSpeedSamples, 0);
+    assert.equal(shortStats.trafficTokensPerSecond, null);
+    assert.equal(shortStats.trafficAttempts, 3);
+    assert.equal(shortStats.trafficTtftMs, 200);
+
+    const enough = buildPerAttemptSelectorMetrics({ now: NOW, rules, attempts: [row(100, 40_000), row(100, 30_000), row(100, 20_000)], probes: [] });
+    const enoughStats = enough.upstreams[selectorMeasureKey(MODEL, "inferact", "luminal")]!.recent;
+    assert.equal(enoughStats.trafficSpeedSamples, 3);
+    assert.equal(enoughStats.trafficTokensPerSecond, 100);
   });
 
   it("per-attempt reliability uses the same 80% gate and falls back to probes when traffic is thin", () => {
