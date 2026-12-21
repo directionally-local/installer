@@ -4149,6 +4149,21 @@ export async function runPriceDrift(env: Env, fetcher: Fetch, now: () => number)
 export const GUARD_ALERT_WINDOW_MS = 15 * 60_000;
 
 /**
+ * ENG-897: the display names of every model the upstream serves in the live config. An auto-pause
+ * writes `providerStatus.<upstream>`, so it takes the upstream off for all of them, not just the
+ * model whose failures triggered it.
+ */
+export function autoPauseAffectedModels(config: FreeConfig, upstream: string): string[] {
+  const ids = providerSettings(config, upstream as ProviderId).models;
+  return [...new Set(ids.map((id) => modelById(id)?.name ?? id))];
+}
+
+/** ENG-897: the provider-wide scope line appended to the applied pause's email and Slack text. */
+export function autoPauseScopeLine(upstream: string, names: readonly string[]): string {
+  return `\nPaused provider-wide: ${upstream} is off for all ${names.length} model(s) it serves: ${names.join(", ")}. Requests for them route to other upstreams where one exists.`;
+}
+
+/**
  * ENG-385: the auto-rollback's cron step. Checks the last minutes' failure rates, applies the
  * queued pauses (emailing the owner and posting to Slack), and alerts on a poor model. Never
  * throws: the caller wraps it.
@@ -4160,6 +4175,7 @@ export const GUARD_ALERT_WINDOW_MS = 15 * 60_000;
  * - a manual `providerStatus.<upstream>` = "paused" through /admin/config is refused (409) for
  *   the same reason, unless the request says `"force": true`.
  */
+
 export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => number): Promise<void> {
   // The Slack webhook is optional: without it the emails still go out, and nothing throws.
   const slack = env.SLACK_ALERT_WEBHOOK_URL;
@@ -4213,7 +4229,10 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
       pausedThisRun.add(job.upstream);
       const decision = result.decisions.find((entry) => entry.upstream === job.upstream && entry.model === job.model);
       if (!decision) continue;
-      await send(autoPauseAlert(decision), decision.slack, [decision]);
+      const scope = autoPauseScopeLine(job.upstream, autoPauseAffectedModels(config, job.upstream));
+      const alert = autoPauseAlert(decision);
+      alert.text += scope;
+      await send(alert, decision.slack + scope, [decision]);
     }
   }
   try {

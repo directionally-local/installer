@@ -6822,6 +6822,10 @@ export class DirectoryObject extends DurableObject {
    * Applies one queued pause: removes the queue row (false when it is gone, so a retried step
    * doesn't pause twice), then writes `providerStatus.<upstream>` = "paused" unless an override
    * already says so. The change is logged as "auto: error rate".
+   *
+   * ENG-897: the pause is intentionally provider-wide (it writes `providerStatus.<upstream>`, not
+   * a per-model setting). The last-upstream guard (`modelsLeftDarkByRoute`) covers every model the
+   * provider serves, and the alert names the affected models.
    */
   async applyAutoPause(upstream: string, model: string, queueId: number, now: number): Promise<boolean> {
     return this.ctx.storage.transactionSync(() => {
