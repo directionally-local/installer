@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.96.0](https://github.com/directionally-local/installer/compare/v0.95.1...v0.96.0) (2026-12-21)
+
+
+### Features
+
+* **free:** automatic activation nudge email at 24-48h to sign-ups with no request (ENG-951) ([#1013](https://github.com/directionally-local/installer/issues/1013)) ([ac126c9](https://github.com/directionally-local/installer/commit/ac126c98aa60690b7c0fb5eaefe445edf077aa07))
+* **free:** record where each try key came from — referrer, UTM first-touch, dl version, OS, country (ENG-935) ([#1017](https://github.com/directionally-local/installer/issues/1017)) ([0b0abd8](https://github.com/directionally-local/installer/commit/0b0abd8700f668233e1dddad231aebe5b2e6e32f))
+* **free:** swap Joe's final copy into the ENG-951 activation nudge ([#1016](https://github.com/directionally-local/installer/issues/1016)) ([619a42e](https://github.com/directionally-local/installer/commit/619a42ed06b1f087a907ccb9e02d60b94f1f8c11))
+
+
+### Bug Fixes
+
+* **free:** admin routing-shadow enabled follows the runtime override (ENG-815) ([#1014](https://github.com/directionally-local/installer/issues/1014)) ([f46de8e](https://github.com/directionally-local/installer/commit/f46de8ea8f161c3a181ddbb1fd80d79e7652f81f))
+* **free:** make observational first-byte timeout notices Slack-only ([#1018](https://github.com/directionally-local/installer/issues/1018)) ([8689df1](https://github.com/directionally-local/installer/commit/8689df1b6c0d456cb7d990e2e443575ead6c382d))
+* **free:** per-attempt selector speed samples need at least 100 completion tokens (ENG-815) ([#1022](https://github.com/directionally-local/installer/issues/1022)) ([d8d1e17](https://github.com/directionally-local/installer/commit/d8d1e1761631d538582a853d6d21fb41cb0ec53b))
+* **free:** report latency_ms 0 for missing-key smoke checks (ENG-954) ([#1011](https://github.com/directionally-local/installer/issues/1011)) ([3518675](https://github.com/directionally-local/installer/commit/3518675f3a5821bda1287a26a25f855d679034b3))
+
 ## [0.95.1](https://github.com/directionally-local/installer/compare/v0.95.0...v0.95.1) (2026-12-21)
 
 
