@@ -33,7 +33,7 @@ import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscrip
 import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
 import { modelsLeftDarkByRoute, userErrorRollup } from "./routing-safety.js";
-import { policyOf, waitText } from "./queue.js";
+import { policyOf, waitText, type Policy } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { networkOf, rateLimitNetwork } from "./network.js";
 import { feedbackEmail, MAX_FEEDBACK_BYTES, parseFeedback, publicGithubEmail, type Sender } from "./feedback.js";
@@ -124,10 +124,10 @@ import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClien
 import { meterStream, outputChars, outputText } from "./sse.js";
 import { parseInferactUsage } from "./inferact-usage.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate, logStreamTimeout } from "./degenerate.js";
-import type { ProviderId, RegistryProviderId, RegistryRoute } from "./providers.js";
+import type { ProviderId, RegistryProviderId, RegistryRoute, RegistrySettingsConfig } from "./providers.js";
 import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
-import { speedTierFor, tieredSpeedRules, tierOrder, tierStateKey, type SpeedTier, type TieredRoutingView } from "./tiered-speed-routing.js";
+import { publicSpeedFromPolicy, speedTierFor, tieredSpeedRules, tierOrder, tierStateKey, type PublicSpeed, type SpeedTier, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { conversationKeyFor, type ConversationServe } from "./conversation-affinity.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { expireUnclaimedCheckouts, sendDueClaimEmails } from "./claim-backfill.js";
@@ -1354,6 +1354,20 @@ export function account(c: Ctx, githubId: number) {
 
 export function directory(c: Ctx) {
   return c.env.DIRECTORY.getByName("directory");
+}
+
+/**
+ * ENG-940: the public speed floors from the Directory's live routing rules. For about a minute
+ * after every deploy a request can meet a Directory instance still on the previous version,
+ * which has no `publicSpeed` method (the RPC throws "does not implement the method"). Never
+ * 500 /v1/speed, /v1/plans or /web/plans over that: compute the same floors from the policy.
+ */
+export async function publicSpeedFloors(c: Ctx, policy: Policy): Promise<PublicSpeed> {
+  try {
+    return await directory(c).publicSpeed(c.now(), policy);
+  } catch {
+    return publicSpeedFromPolicy(policy as Partial<RegistrySettingsConfig>);
+  }
 }
 
 /** ENG-514: the global stop-loss coordinator of the uncapped-DeepSeek test (stop-loss-object.ts). */
@@ -4730,7 +4744,7 @@ async function plansPublic(c: Ctx): Promise<Response> {
   });
   const trials = trialsOffer(gate.config, await directory(c).trialBudgets(gate.config, c.now()));
   // ENG-940: the per-plan speed floors from the live routing rules (never a measured median).
-  const speed = await directory(c).publicSpeed(c.now(), policyOf(gate.config));
+  const speed = await publicSpeedFloors(c, policyOf(gate.config));
   return json({ ...catalog, plans, promo, trials, speed }, 200, cors);
 }
 
@@ -4739,7 +4753,7 @@ async function speedPublic(c: Ctx): Promise<Response> {
   const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET", "cache-control": "public, max-age=600" };
   if (c.request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   const gate = await runtime(c);
-  return json(await directory(c).publicSpeed(c.now(), policyOf(gate.config)), 200, cors);
+  return json(await publicSpeedFloors(c, policyOf(gate.config)), 200, cors);
 }
 
 /** GET /v1/usage: the caller's plan usage this week (a sign-in, a server key or a tool key). */

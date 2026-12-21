@@ -110,4 +110,29 @@ describe("ENG-940: public speed floors per plan tier", () => {
     const backwards = await publicSpeed(service);
     assert.deepEqual(backwards.min, { free: 90, paid: 240 });
   });
+
+  it("never 500s /v1/speed, /v1/plans or /web/plans when the Directory instance has no publicSpeed yet (just after a deploy)", async () => {
+    const service = await createService(ENV);
+    await setConfig(service, { "tierMinTokensPerSecond.free": 80, "tierMinTokensPerSecond.paid": 220, "tierTargetTokensPerSecond.paid": 350 });
+    const object = service.directory() as unknown as { publicSpeed?: unknown };
+    // An old Directory instance still running the previous Worker version: calling publicSpeed throws
+    // ("does not implement the method"), as it does for about a minute after every deploy.
+    const expected = { basis: "routing-floor", min: { free: 80, paid: 220 }, target: { paid: 350 }, ultraTargetTps: 1200 };
+    const calls = { speed: 0 };
+    const fail = () => {
+      calls.speed++;
+      throw new Error("The Durable Object does not implement the method publicSpeed");
+    };
+    object.publicSpeed = fail;
+    const speedResponse = await service.request("GET", "/v1/speed");
+    assert.equal(speedResponse.status, 200);
+    assert.deepEqual(await speedResponse.json(), expected);
+    for (const path of ["/v1/plans", "/web/plans"]) {
+      const response = await service.request("GET", path);
+      assert.equal(response.status, 200, path);
+      assert.deepEqual(((await response.json()) as { speed: PublicSpeed }).speed, expected, path);
+    }
+    // Each endpoint tried the Directory first, then fell back on its own.
+    assert.equal(calls.speed, 3);
+  });
 });

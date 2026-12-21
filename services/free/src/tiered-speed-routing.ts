@@ -96,6 +96,50 @@ export function tieredSpeedRules(config: Partial<RegistrySettingsConfig>): Tiere
   };
 }
 
+/**
+ * ENG-940: the speed floors shown on /pricing (GET /v1/speed, and `speed` on GET /v1/plans and
+ * /web/plans), read from the live tiered-routing rules: the minimum tok/s the router keeps per
+ * plan tier and the targets above it. Never a measured median: speeds fluctuate and the router
+ * enforces a floor per plan. `basis` tells a cached copy apart from the earlier measured payload.
+ */
+export interface PublicSpeed {
+  basis: "routing-floor";
+  /** Minimum tok/s the router requires per plan tier; Free and paid are both null unless both are positive and paid > free. */
+  min: {
+    free: number | null;
+    paid: number | null;
+  };
+  /** Paid plans' target above the floor (the "usually 300+" line); null when the paid floor is unset. */
+  target: {
+    paid: number | null;
+  };
+  /** Ultra Fast route's target (the "up to 1,200 tok/s" line). */
+  ultraTargetTps: number | null;
+}
+
+/**
+ * ENG-940: the public speed floors from the routing rules. Pure, so the Directory object can
+ * cache it and the Worker can compute the same answer itself when a freshly deployed Worker
+ * talks to a Directory instance still running the previous version (which has no publicSpeed
+ * method yet, so the RPC throws for about a minute after every deploy).
+ */
+export function publicSpeedFromPolicy(policy: Partial<RegistrySettingsConfig>): PublicSpeed {
+  const rules = tieredSpeedRules(policy);
+  const tok = (value: number | undefined): number | null => (typeof value === "number" && Number.isFinite(value) && Math.floor(value) > 0 ? Math.floor(value) : null);
+  let free = tok(rules.minTokensPerSecond.free);
+  let paid = tok(rules.minTokensPerSecond.paid);
+  if (free === null || paid === null || paid <= free) {
+    free = null;
+    paid = null;
+  }
+  return {
+    basis: "routing-floor",
+    min: { free, paid },
+    target: { paid: paid === null ? null : tok(rules.targetTokensPerSecond.paid) },
+    ultraTargetTps: tok(rules.ultraTargetTps),
+  };
+}
+
 /** The tiered view the Directory object hands the request runtime when `tieredSpeedRouting` is on. */
 export interface TieredRoutingView {
   /** Recent-window speed measures by `measureKey` (provider-store.ts recentMeasures). */
