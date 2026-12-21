@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { createService, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 import { PROBE_CRON } from "../src/probes.js";
+import type { DirectoryObject } from "../src/directory-object.js";
 
 async function openService(): Promise<{ service: Service; cookie: string }> {
   const service = await createService({ OPEN_ADMISSION: "true" });
@@ -60,6 +61,79 @@ describe("dashboard CSV cache (ENG-926)", () => {
     const upstreamLines = (await upstreams.text()).trim().split("\r\n");
     assert.match(upstreamLines[0]!, /^window,upstream,requests,errors,/);
     assert.ok(upstreamLines.length >= 2);
+  });
+
+  for (const age of [0, 10 * 60 * 1000, 60 * 60 * 1000]) {
+    it(`skips dashboard reads, writes and build logs when both caches are ${age} ms old`, async (t) => {
+      const { service } = await openService();
+      const directory = service.namespaces.DIRECTORY!.getByName("directory") as DirectoryObject;
+      const builtAt = service.clock.now - age;
+      await directory.saveDashboardCsv("referrals", "cached referrals", builtAt);
+      await directory.saveDashboardCsv("upstreams", "cached upstreams", builtAt);
+      const build = t.mock.method(directory, "dashboard");
+      const save = t.mock.method(directory, "saveDashboardCsv");
+      const gate = t.mock.method(directory, "gate");
+      const log = t.mock.method(console, "log", () => {});
+      const before = cacheRows(service);
+      const { refreshDashboardCsvCache } = await import("../src/app.js");
+      await refreshDashboardCsvCache(service.env as never, () => service.clock.now);
+      assert.equal(build.mock.callCount(), 0);
+      assert.equal(save.mock.callCount(), 0);
+      assert.equal(gate.mock.callCount(), 0);
+      assert.equal(log.mock.callCount(), 0);
+      assert.deepEqual(cacheRows(service), before);
+    });
+  }
+
+  for (const missing of [false, true]) {
+    it(`rebuilds both CSVs once when one cache is ${missing ? "missing" : "older than 60 minutes"}`, async (t) => {
+      const { service } = await openService();
+      const directory = service.namespaces.DIRECTORY!.getByName("directory") as DirectoryObject;
+      await directory.saveDashboardCsv("referrals", "fresh", service.clock.now);
+      if (!missing) await directory.saveDashboardCsv("upstreams", "stale", service.clock.now - 60 * 60 * 1000 - 1);
+      const build = t.mock.method(directory, "dashboard");
+      const save = t.mock.method(directory, "saveDashboardCsv");
+      const { refreshDashboardCsvCache } = await import("../src/app.js");
+      await refreshDashboardCsvCache(service.env as never, () => service.clock.now);
+      assert.equal(build.mock.callCount(), 1);
+      assert.equal(save.mock.callCount(), 2);
+      assert.ok(cacheRows(service).every((row) => row.built_at === service.clock.now));
+    });
+  }
+
+  it("logs build wall time including cache saves, and does not log on the next fresh tick", async (t) => {
+    const { service } = await openService();
+    const directory = service.namespaces.DIRECTORY!.getByName("directory") as DirectoryObject;
+    const originalBuild = directory.dashboard.bind(directory);
+    t.mock.method(directory, "dashboard", async (...args: Parameters<DirectoryObject["dashboard"]>) => {
+      service.clock.now += 12000;
+      return originalBuild(...args);
+    });
+    const originalSave = directory.saveDashboardCsv.bind(directory);
+    t.mock.method(directory, "saveDashboardCsv", async (...args: Parameters<DirectoryObject["saveDashboardCsv"]>) => {
+      service.clock.now += 5;
+      return originalSave(...args);
+    });
+    const log = t.mock.method(console, "log", () => {});
+    const { refreshDashboardCsvCache } = await import("../src/app.js");
+    await refreshDashboardCsvCache(service.env as never, () => service.clock.now);
+    assert.equal(log.mock.callCount(), 1);
+    assert.deepEqual(log.mock.calls[0]!.arguments, ["dashboard csv cache: built in 12010 ms"]);
+    await refreshDashboardCsvCache(service.env as never, () => service.clock.now);
+    assert.equal(log.mock.callCount(), 1);
+  });
+
+  it("preserves old cache rows and emits no success log when the build fails", async (t) => {
+    const { service } = await openService();
+    const directory = service.namespaces.DIRECTORY!.getByName("directory") as DirectoryObject;
+    await directory.saveDashboardCsv("referrals", "old", service.clock.now - 60 * 60 * 1000 - 1);
+    const before = cacheRows(service);
+    t.mock.method(directory, "dashboard", async () => { throw new Error("build failed"); });
+    const log = t.mock.method(console, "log", () => {});
+    const { refreshDashboardCsvCache } = await import("../src/app.js");
+    await assert.rejects(refreshDashboardCsvCache(service.env as never, () => service.clock.now), /build failed/);
+    assert.deepEqual(cacheRows(service), before);
+    assert.equal(log.mock.callCount(), 0);
   });
 
   it("writes both cache entries in one scheduled PROBE_CRON tick", async () => {

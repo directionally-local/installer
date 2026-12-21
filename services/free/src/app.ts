@@ -4306,19 +4306,28 @@ async function buildDashboardCsvBodies(
   };
 }
 
-/** ENG-926: refreshes the cached admin dashboard CSVs from the 10-minute tick. */
+/** ENG-926: the 10-minute tick rebuilds only missing or older-than-60-minute CSV entries. */
 export async function refreshDashboardCsvCache(env: Env, now: () => number): Promise<void> {
-  const envConfig = readFreeConfig(env as unknown as Record<string, unknown>);
   const directoryStub = env.DIRECTORY.getByName("directory");
   const at = now();
+  const cached = await Promise.all([
+    directoryStub.dashboardCsv("referrals"),
+    directoryStub.dashboardCsv("upstreams"),
+  ]);
+  if (cached.every((row) => row !== null && Number.isFinite(row.builtAt) && row.builtAt >= 0 && row.builtAt <= at && at - row.builtAt <= 60 * 60 * 1000)) return;
+
+  const startedAt = now();
+  const envConfig = readFreeConfig(env as unknown as Record<string, unknown>);
   const gate = await directoryStub.gate(at);
   const config = applyOverrides(envConfig, gate.overrides);
   const paused = envConfig.paused || gate.paused;
   const bodies = await buildDashboardCsvBodies(directoryStub, envConfig, config, paused, at);
+  const builtAt = now();
   await Promise.all([
-    directoryStub.saveDashboardCsv("referrals", bodies.referrals, at),
-    directoryStub.saveDashboardCsv("upstreams", bodies.upstreams, at),
+    directoryStub.saveDashboardCsv("referrals", bodies.referrals, builtAt),
+    directoryStub.saveDashboardCsv("upstreams", bodies.upstreams, builtAt),
   ]);
+  console.log(`dashboard csv cache: built in ${Math.max(0, now() - startedAt)} ms`);
 }
 
 async function runProbes(env: Env, fetcher: Fetch, now: () => number, at: number): Promise<void> {
