@@ -71,6 +71,7 @@ describe("ENG-704: per-person email frequency cap", () => {
       "plan_reset",
       "gone_quiet",
       "didnt_start",
+      "nudge_d1",
       "broadcast",
     ]);
     assert.deepEqual([...EMAIL_EXEMPT_KINDS], ["welcome_paid", "trial_converted", "cancel_why", "access_granted", "access_granted_trial"]);

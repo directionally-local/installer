@@ -298,6 +298,7 @@ export const EMAIL_CAPPED_KINDS: readonly (UserEmailKind | "broadcast")[] = [
   "plan_reset",
   "gone_quiet",
   "didnt_start",
+  "nudge_d1",
   "broadcast",
 ];
 
@@ -3289,9 +3290,9 @@ export class DirectoryObject extends DurableObject {
    * Reserves one email to a person, or undefined when it mustn't go: no such active person, no
    * email, stop pressed, an admin (unless `includeAdmins`), this kind and period already sent or
    * being sent, a counted (non-exempt) email already sent or being sent today, or (with `retry` only) a failed attempt
-   * that may be tried once more. With `noFirstRequest` (experiment A1's nudge), also refuses when
-   * the person has made a first request, re-read here so a request that lands between the
-   * candidate query and the claim can't be nudged. With `cooldownDays` (experiment C1's
+   * that may be tried once more. With `noFirstRequest` (the A1 nudge and ENG-951's nudge_d1),
+   * also refuses when the person has made a first request, re-read here so a request that lands
+   * between the candidate query and the claim can't be nudged. With `cooldownDays` (experiment C1's
    * low-cache warning), it refuses when this kind went to the person in the last that many days.
    * Atomic, so two runs can't both claim it.
    */
@@ -3306,8 +3307,8 @@ export class DirectoryObject extends DurableObject {
         )
         .toArray()[0];
       if (!person || person.status !== "active" || !person.email || person.email_stop === 1) return undefined;
-      // Experiment A1's nudge: the account must still have no first request, checked in the same
-      // transaction as the claim.
+      // The A1 nudge and ENG-951's nudge_d1: the account must still have no first request,
+      // checked in the same transaction as the claim.
       if (input.noFirstRequest && person.first_request_at !== null) return undefined;
       if (!input.includeAdmins && (person.admitted_via === "admin" || input.adminIds.includes(input.githubId))) return undefined;
       // The free tier's lifecycle emails don't apply to accounts made on dl.new (paid sign-up);
@@ -3397,7 +3398,7 @@ export class DirectoryObject extends DurableObject {
            UNION ALL
            SELECT e.address AS recipient, e.purpose AS grp
              FROM email_log e
-            WHERE e.ts >= ? AND e.source != 'broadcast'
+            WHERE e.ts >= ? AND e.source NOT IN ('broadcast', 'automated')
          )
          SELECT COUNT(*) AS emails_sent, COUNT(DISTINCT recipient) AS recipients FROM sends`,
         input.since,
@@ -3416,7 +3417,7 @@ export class DirectoryObject extends DurableObject {
            UNION ALL
            SELECT e.address AS recipient
              FROM email_log e
-            WHERE e.ts >= ? AND e.source != 'broadcast'
+            WHERE e.ts >= ? AND e.source NOT IN ('broadcast', 'automated')
          )
          SELECT recipient, COUNT(*) AS n FROM sends GROUP BY recipient`,
         input.since,
@@ -3438,7 +3439,7 @@ export class DirectoryObject extends DurableObject {
            UNION ALL
            SELECT e.address AS recipient, e.purpose AS grp
              FROM email_log e
-            WHERE e.ts >= ? AND e.source != 'broadcast'
+            WHERE e.ts >= ? AND e.source NOT IN ('broadcast', 'automated')
          )
          SELECT grp AS grp, COUNT(*) AS emails, COUNT(DISTINCT recipient) AS recipients
            FROM sends
@@ -3543,7 +3544,7 @@ export class DirectoryObject extends DurableObject {
    * not stopped, not an internal service account, and with no tips_d0 row yet or one failed
    * attempt left (`retry`). claimUserEmail checks the rest (admins, one a day, the budget).
    */
-  async tipsCandidates(input: { from: number; to: number }): Promise<Array<{ githubId: number; retry: boolean }>> {
+  async tipsCandidates(input: { from: number; to: number; onlyActivated?: boolean }): Promise<Array<{ githubId: number; retry: boolean }>> {
     return this.ctx.storage.sql
       .exec<{ github_id: number; email_status: string | null }>(
         `SELECT p.github_id, e.status AS email_status
@@ -3552,7 +3553,39 @@ export class DirectoryObject extends DurableObject {
           WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
             AND p.github_id >= ?
             AND p.admitted_at > ? AND p.admitted_at <= ?
+            AND (? = 0 OR p.first_request_at IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+            AND (e.status IS NULL OR (e.status = 'failed' AND e.attempts < 2))
+          ORDER BY p.github_id`,
+        PAID_ACCOUNT_BASE,
+        input.from,
+        input.to,
+        input.onlyActivated ? 1 : 0,
+      )
+      .toArray()
+      .map((row) => ({ githubId: row.github_id, retry: row.email_status === "failed" }));
+  }
+
+  /**
+   * ENG-951: the accounts the 10-minute tick may send nudge_d1 (the activation nudge) to:
+   * dl.new accounts (account numbers from PAID_ACCOUNT_BASE) made between `from` and `to`
+   * (people.admitted_at), active, with an email, not stopped, not an internal service account,
+   * with no first request yet, with no tips_d0 or nudge_30 row (the earlier tip already went), and
+   * with no nudge_d1 row yet or one failed attempt left (`retry`). claimUserEmail re-checks
+   * noFirstRequest inside the claim (admins, one a day, the cap, budget).
+   */
+  async d1NudgeCandidates(input: { from: number; to: number; adminIds: number[]; includeAdmins: boolean }): Promise<Array<{ githubId: number; retry: boolean }>> {
+    return this.ctx.storage.sql
+      .exec<{ github_id: number; email_status: string | null; admitted_via: string }>(
+        `SELECT p.github_id, p.admitted_via, e.status AS email_status
+           FROM people p
+           LEFT JOIN user_emails e ON e.github_id = p.github_id AND e.kind = 'nudge_d1' AND e.period = ''
+          WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
+            AND p.github_id >= ?
+            AND p.admitted_at > ? AND p.admitted_at <= ?
+            AND p.first_request_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+            AND NOT EXISTS (SELECT 1 FROM user_emails t WHERE t.github_id = p.github_id AND t.kind IN ('tips_d0', 'nudge_30') AND t.status IN ('pending', 'sent'))
             AND (e.status IS NULL OR (e.status = 'failed' AND e.attempts < 2))
           ORDER BY p.github_id`,
         PAID_ACCOUNT_BASE,
@@ -3560,6 +3593,7 @@ export class DirectoryObject extends DurableObject {
         input.to,
       )
       .toArray()
+      .filter((row) => input.includeAdmins || (row.admitted_via !== "admin" && !input.adminIds.includes(row.github_id)))
       .map((row) => ({ githubId: row.github_id, retry: row.email_status === "failed" }));
   }
 
@@ -3768,7 +3802,7 @@ export class DirectoryObject extends DurableObject {
         // request's, and a retry would repeat the subject with stale or missing values (ENG-702).
         // tips_d0 retries inside its own window in the 10-minute tick (tipsCandidates), where its plan line is rebuilt.
         // nudge_30 too: its window is the 10-minute tick (nudgeCandidates), never the daily run.
-        "SELECT github_id, kind, period FROM user_emails WHERE status = 'failed' AND attempts < 2 AND kind NOT IN ('broadcast', 'plan_80', 'free_80', 'free_tip', 'free_100', 'welcome_trial_card', 'welcome_trial_nocard', 'trial_card_80', 'trial_converted', 'tips_d0', 'nudge_30') AND (kind NOT IN ('week_80', 'weekly_reset') OR period = ?) ORDER BY claimed_at",
+        "SELECT github_id, kind, period FROM user_emails WHERE status = 'failed' AND attempts < 2 AND kind NOT IN ('broadcast', 'plan_80', 'free_80', 'free_tip', 'free_100', 'welcome_trial_card', 'welcome_trial_nocard', 'trial_card_80', 'trial_converted', 'tips_d0', 'nudge_30', 'nudge_d1') AND (kind NOT IN ('week_80', 'weekly_reset') OR period = ?) ORDER BY claimed_at",
         week,
       )
       .toArray()
@@ -9863,6 +9897,23 @@ export class DirectoryObject extends DurableObject {
    * Records outbound user emails in `email_log`, one row per (message_id, address). Invalid rows
    * are skipped defensively; the route validates first. Returns how many rows were inserted.
    */
+  /** ENG-951: records one sent automatic email in the shared email log, source "automated". */
+  async logEmailEntry(_githubId: number, email: string, kind: string, _period: string, subject: string, sender: string, at: number, messageId: string): Promise<void> {
+    const match = /<([^<>\s]+)>/.exec(sender);
+    await this.logEmailEntries([
+      {
+        address: normaliseAddress(email),
+        subject,
+        purpose: kind,
+        sender: normaliseAddress(match ? match[1]! : sender),
+        ts: at,
+        messageId,
+        source: "automated",
+        agent: null,
+      },
+    ]);
+  }
+
   async logEmailEntries(entries: readonly unknown[]): Promise<{ inserted: number }> {
     if (!Array.isArray(entries)) return { inserted: 0 };
     const sql = this.ctx.storage.sql;

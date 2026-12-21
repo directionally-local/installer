@@ -11,7 +11,7 @@ import { DAY_MS, weekStart } from "./week.js";
  * the SQLite table; this module holds the types, validation, query parsing and routes.
  */
 
-export type EmailLogSource = "send_email" | "mailbox" | "broadcast";
+export type EmailLogSource = "send_email" | "mailbox" | "broadcast" | "automated";
 
 export interface EmailLogEntry {
   address: string;
@@ -112,7 +112,7 @@ export function parseEmailLogEntry(raw: unknown): { ok: true; value: EmailLogEnt
   const messageId = normaliseMessageId(r.messageId);
   if (messageId.length < 1 || messageId.length > 512) return { ok: false, message: "messageId must be 1 to 512 characters." };
   const source = r.source;
-  if (source !== "send_email" && source !== "mailbox" && source !== "broadcast") return { ok: false, message: "source must be send_email, mailbox or broadcast." };
+  if (source !== "send_email" && source !== "mailbox" && source !== "broadcast" && source !== "automated") return { ok: false, message: "source must be send_email, mailbox, broadcast or automated." };
   let agent: string | null = null;
   if (r.agent !== undefined && r.agent !== null) {
     if (typeof r.agent !== "string") return { ok: false, message: "agent must be a string." };

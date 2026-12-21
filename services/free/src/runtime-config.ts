@@ -404,6 +404,8 @@ export const RUNTIME_SETTINGS = {
   onboardingTips: { kind: "flag", env: "ONBOARDING_TIPS" },
   /** Experiment A1: the +30 minute "no first request" nudge email (nudge_30); off until switched on. userEmails off stops it too. */
   onboardingNudge: { kind: "flag", env: "ONBOARDING_NUDGE" },
+  /** ENG-951: the activation nudge (nudge_d1) to sign-ups with no request 24 to 48 hours in; off until its copy is approved and it is switched on. userEmails off stops it too. */
+  onboardingNudgeD1: { kind: "flag", env: "ONBOARDING_NUDGE_D1" },
   /** Experiment A1: when the nudge experiment started (Unix ms); accounts admitted before it are never nudged. 0 (the default): never started. */
   nudgeExperimentStartsAt: { kind: "instant", env: "NUDGE_EXPERIMENT_STARTS_AT" },
   /** Experiment C1: the low-cache warning email (c1_low_cache); off until Sina approves the copy. userEmails off stops it too. */

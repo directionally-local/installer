@@ -211,6 +211,10 @@ describe("funnel-events: the rows", () => {
       a1_assigned: null,
       a1_sent: null,
       a1_skipped: null,
+      // ENG-951's activation nudge branch events: their own counts are what's read.
+      d1_assigned: null,
+      d1_sent: null,
+      d1_skipped: null,
       // Experiment C1's branch events: their own counts are what's read.
       c1_assigned: null,
       c1_sent: null,

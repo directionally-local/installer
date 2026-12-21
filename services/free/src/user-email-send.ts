@@ -43,6 +43,9 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
  *   nudge_30     experiment A1: every 10-minute tick, dl.new accounts 30 to 40 minutes old with
  *                no first request, treatment arm only (app.ts scheduledNudge); not held by the
  *                one-a-day rule
+ *   nudge_d1     ENG-951: every 10-minute tick, dl.new accounts 24 to 48 hours old with no first
+ *                request yet, once per person (app.ts scheduledD1Nudge); off until
+ *                `onboardingNudgeD1` is switched on
  *   c1_low_cache experiment C1: the daily run, Free and Starter accounts whose week's cache-miss
  *                cost is at least a fifth of their weekly budget, email arm only (app.ts
  *                scheduledLowCache); once per account, with a 4-week cooldown
@@ -70,6 +73,9 @@ const BINDING_TIMEOUT_MS = 10_000;
 /** tips_d0 goes to an account 60 minutes after it was made (TIPS_AFTER_MS), inside a 4-hour window. */
 export const TIPS_AFTER_MS = 60 * 60_000;
 export const TIPS_WINDOW_MS = 4 * 60 * 60_000;
+/** ENG-951: nudge_d1 goes to an account 24 hours after it was made (NUDGE_D1_AFTER_MS), inside a 24-hour window (so 24 to 48 hours old). */
+export const NUDGE_D1_AFTER_MS = 24 * 60 * 60_000;
+export const NUDGE_D1_WINDOW_MS = 24 * 60 * 60_000;
 
 /**
  * Per-kind sender overrides, beside config.emailFrom/emailReplyTo: tips_d0 comes from Nicole (its
@@ -86,6 +92,8 @@ export const USER_EMAIL_SENDERS: Partial<Record<UserEmailKind, { from: string; r
   welcome_paid: SINA_SENDER,
   welcome_free: SINA_SENDER,
   nudge_30: SINA_SENDER,
+  // ENG-951's activation nudge signs sina too; replies go to his inbox.
+  nudge_d1: SINA_SENDER,
   // Experiment C1's warning signs sina too.
   c1_low_cache: SINA_SENDER,
   // The founder follow-up after a cancellation: replies go to sina's inbox.
@@ -114,6 +122,8 @@ export type BroadcastClaim = Omit<UserEmailClaim, "kind"> & { kind: "broadcast" 
 export interface UserEmailStore {
   claimUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; now: number; adminIds: number[]; includeAdmins: boolean; retry?: boolean; dailyLimit?: number; budget?: EmailBudget; budgetClass?: EmailClass; noFirstRequest?: boolean; cooldownDays?: number }): Promise<UserEmailClaim | undefined>;
   finishUserEmail(input: { githubId: number; kind: UserEmailKind; period: string; ok: boolean; now: number }): Promise<void>;
+  /** ENG-951: the optional shared-log write of a sent automatic email (directory-object.ts). */
+  logEmailEntry?(githubId: number, email: string, kind: string, period: string, subject: string, sender: string, at: number, messageId: string): Promise<void>;
 }
 
 /**
@@ -376,7 +386,7 @@ export async function deliverUserEmail(input: {
   cancelWhy?: CancelWhyValues;
   /** Claim only while fewer than this many emails to users were claimed today (every kind). */
   dailyLimit?: number;
-  /** Refuse the claim when the person has made a first request (experiment A1's nudge). */
+  /** Refuse the claim when the person has made a first request (experiment A1's nudge, ENG-951's nudge_d1). */
   noFirstRequest?: boolean;
   /** Refuse the claim when this kind went to the person in the last this many days (experiment C1). */
   cooldownDays?: number;
@@ -407,7 +417,7 @@ export async function deliverUserEmail(input: {
   const unsubscribeUrl = await stopUrl(input.base, input.unsubscribeKey, claim.githubId);
   const email = renderUserEmail(claim.kind, { resets: resetsText(weekEnd(input.now)), unsubscribeUrl, proOffered: config.proOffered, ...(input.weeklyReset ? { weeklyReset: input.weeklyReset } : {}), ...(input.planWarning ? { planWarning: input.planWarning } : {}), ...(input.planCap ? { planCap: input.planCap } : {}), ...(input.planWelcome ? { planWelcome: input.planWelcome } : {}), ...(input.planReset ? { planReset: input.planReset } : {}), ...(input.trial ? { trial: input.trial } : {}), ...(input.tips ? { tips: input.tips } : {}), ...(input.cancelWhy ? { cancelWhy: input.cancelWhy } : {}), ...(input.lowCache ? { lowCache: input.lowCache } : {}) });
   const sender = userEmailSender(config, claim.kind);
-  const { ok } = await sendPlainEmail(transport, config, {
+  const { ok, messageId } = await sendPlainEmail(transport, config, {
     to: claim.email,
     subject: email.subject,
     text: trackEmailLinks(email.body, claim.kind),
@@ -421,6 +431,16 @@ export async function deliverUserEmail(input: {
     await input.store.finishUserEmail({ githubId: claim.githubId, kind: claim.kind, period: claim.period, ok, now: input.now });
   } catch {
     // The claim stays pending; the next daily run counts it as a failed attempt.
+  }
+  // ENG-951: the shared email log (email_log) gets the sent automatic emails too, so the
+  // delivery record (message id, sender, time) is queryable from one place, like broadcasts.
+  // Best effort: a log failure never changes the send's outcome; never log an address.
+  if (ok && claim.kind === "nudge_d1" && input.store.logEmailEntry) {
+    try {
+      await input.store.logEmailEntry(claim.githubId, claim.email, claim.kind, claim.period || "once", email.subject, sender.from, input.now, messageId ?? `local-${claim.kind}-${claim.githubId}-${claim.period || "once"}`);
+    } catch (error) {
+      console.error(`email log write failed: ${error instanceof Error ? error.name : "error"}`);
+    }
   }
   return ok ? "sent" : "failed";
 }

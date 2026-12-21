@@ -31,9 +31,16 @@ export interface R1Arm {
   week1: { eligible: number; active: number };
 }
 
+/** ENG-951's activation nudge (nudge_d1): first request within 7 days of assignment, per arm. */
+export interface D1Arm {
+  assigned: number;
+  d7: { eligible: number; firstRequest: number };
+}
+
 export interface ExperimentOutcomes {
   a1: { startsAt: string | null; arms: { treatment: A1Arm; control: A1Arm } };
   r1: { startsAt: string; arms: { treatment: R1Arm; control: R1Arm } };
+  d1: { arms: { treatment: D1Arm; control: D1Arm } };
 }
 
 /** Parses a funnel row's props JSON; null when absent or not an object. */
@@ -102,6 +109,22 @@ function a1Cohort(sql: Sql): Map<number, CohortEntry> {
   return cohort;
 }
 
+function d1Cohort(sql: Sql): Map<number, CohortEntry> {
+  const cohort = new Map<number, CohortEntry>();
+  // Internal service accounts drop out, as in GET /admin/funnel's counts.
+  for (const row of sql
+    .exec<CohortRow>(
+      "SELECT account, at, props FROM funnel_events WHERE event = 'd1_assigned' AND account IS NOT NULL AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account) ORDER BY at, id",
+    )
+    .toArray()) {
+    if (cohort.has(row.account)) continue;
+    const variant = parseProps(row.props)?.variant;
+    if (variant !== "treatment" && variant !== "control") continue;
+    cohort.set(row.account, { arm: variant, assignedAt: row.at });
+  }
+  return cohort;
+}
+
 function r1Cohort(sql: Sql): Map<number, CohortEntry> {
   const cohort = new Map<number, CohortEntry>();
   for (const row of sql
@@ -157,6 +180,10 @@ function emptyA1Arm(): A1Arm {
 
 function emptyR1Arm(): R1Arm {
   return { assigned: 0, shown: 0, week1: { eligible: 0, active: 0 } };
+}
+
+function emptyD1Arm(): D1Arm {
+  return { assigned: 0, d7: { eligible: 0, firstRequest: 0 } };
 }
 
 /** Per-arm outcome counts for experiments A1 and R1 (assigned-account cohorts; counts only). */
@@ -249,8 +276,24 @@ export function experimentOutcomes(sql: Sql, input: { now: number; nudgeStartsAt
     }
   }
 
+  // D1: ENG-951's activation nudge, assigned 24 to 48 hours after sign-up with no first request;
+  // the ticket's readout is first request within 7 days of assignment, exposed vs holdout.
+  const d1Arms: { treatment: D1Arm; control: D1Arm } = { treatment: emptyD1Arm(), control: emptyD1Arm() };
+  const d1 = d1Cohort(sql);
+  const d1Facts = peopleFacts(sql, [...d1.keys()]);
+  for (const [account, entry] of d1) {
+    const arm = d1Arms[entry.arm];
+    arm.assigned += 1;
+    if (entry.assignedAt <= now - 7 * DAY) {
+      arm.d7.eligible += 1;
+      const firstRequestAt = d1Facts.get(account)?.first_request_at ?? null;
+      if (firstRequestAt !== null && firstRequestAt <= entry.assignedAt + 7 * DAY) arm.d7.firstRequest += 1;
+    }
+  }
+
   return {
     a1: { startsAt: nudgeStartsAt > 0 ? new Date(nudgeStartsAt).toISOString() : null, arms: a1Arms },
     r1: { startsAt: new Date(R1_LINE_SHIPPED_AT).toISOString(), arms: r1Arms },
+    d1: { arms: d1Arms },
   };
 }
