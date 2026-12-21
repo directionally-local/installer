@@ -28,7 +28,7 @@ import type { KeyFormat } from "./account-object.js";
 import { ConfigError, luminalFirstByteTimeoutForPrompt, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
 import { REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
-import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
+import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
 import { modelsLeftDarkByRoute, userErrorRollup } from "./routing-safety.js";
@@ -4968,7 +4968,61 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
         if (!pack) return "unknown_pack";
         const createdAt = eventAt * 1000;
         const paidCents = cents(object.amount_subtotal ?? object.amount_total);
-        await account(c, githubId).buyPack({ sessionId: String(object.id), tokens: packCounted(pack, config.cachedTokenWeight), createdAt, expiresAt: createdAt + pack.days * DAY_MS });
+        // ENG-874: enforce the weekly ceiling at grant time too, not only at Checkout creation.
+        // packFromSession reads metadata, which does not carry unlimited/perWeek; config does.
+        const rules = packById(config.topupPacks, pack.id) ?? pack;
+        const weekLimit = rules.unlimited === true ? undefined : { since: weekStart(createdAt), perWeek: packsPerWeek(rules) };
+        const granted = await account(c, githubId).buyPack({
+          sessionId: String(object.id),
+          tokens: packCounted(pack, config.cachedTokenWeight),
+          createdAt,
+          expiresAt: createdAt + pack.days * DAY_MS,
+          ...(weekLimit ? { weekLimit } : {}),
+        });
+        if (granted.refused === "week_limit") {
+          const key = c.config.stripe.secretKey;
+          let paymentIntent = idOf(object.payment_intent);
+          let refund: Record<string, any> | null = null;
+          let refundError: string | null = null;
+          try {
+            if (!key) refundError = "Stripe isn't configured";
+            else {
+              if (!paymentIntent) {
+                const session = await stripeRequest(c.fetch, key, "GET", `/v1/checkout/sessions/${encodeURIComponent(String(object.id))}`);
+                paymentIntent = idOf(session.payment_intent);
+              }
+              if (!paymentIntent) refundError = "no payment on the Checkout Session";
+              else {
+                refund = await stripeRequest(
+                  c.fetch,
+                  key,
+                  "POST",
+                  "/v1/refunds",
+                  { payment_intent: paymentIntent, reason: "duplicate", metadata: { checkout: String(object.id), dl_reason: "pack_week_limit" } },
+                  `pack-week-limit-refund-${object.id}`,
+                );
+              }
+            }
+          } catch (error) {
+            refundError = error instanceof Error ? error.message : String(error);
+          }
+          if (refund) {
+            await sendGrowthRefundNotice(c, {
+              reason: "duplicate",
+              amountCents: typeof refund.amount === "number" ? Math.round(refund.amount) : null,
+              currency: typeof refund.currency === "string" ? refund.currency : "usd",
+            });
+          }
+          const weekPacks = (await account(c, githubId).packsActive(c.now())).filter((row) => row.createdAt >= weekStart(createdAt)).map((row) => row.id);
+          const refundLine = refund
+            ? `Stripe refunded it (refund ${typeof refund.id === "string" ? refund.id : "unknown"}, ${typeof refund.amount === "number" ? `${refund.amount} ${typeof refund.currency === "string" ? refund.currency : "usd"}` : "amount unknown"}).`
+            : `Not refunded: ${(refundError ?? "unknown error").replace(/\.$/, "")}. Refund it in the Stripe Dashboard.`;
+          await alert(c, [{
+            subject: "dl.new: second top-up pack in one week not granted",
+            text: `Account ${accountIdOf(githubId)} (GitHub ${githubId}) paid for top-up pack ${pack.id} in Checkout Session ${String(object.id)}, but this week's pack was already granted (${weekPacks.length > 0 ? weekPacks.join(", ") : "an earlier pack"}). ${refundLine}`,
+          }]);
+          return "topup_pack_week_limit";
+        }
         await alert(c, [await directory(c).recordPayment({ id: String(object.id), githubId, kind: "topup", amountCents: paidCents, at: createdAt })].filter(isAlert));
         return "topup_pack_granted";
       }
