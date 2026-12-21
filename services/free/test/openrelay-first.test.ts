@@ -179,7 +179,7 @@ describe("Open Relay first: DeepSeek", () => {
   });
 
   it("on a timeout before the first byte, Luminal serves", async () => {
-    const { service, token } = await member({ ...FIRST, OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "0.05" });
+    const { service, token } = await member({ ...FIRST, OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "0.05", OPENRELAY_NON_STREAM_TIMEOUT_SECONDS: "0.05" });
     service.setOpenRelay((_body, init) => new Promise<Response>((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted")))));
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"], ["luminal", "ok"]]);

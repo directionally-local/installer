@@ -140,7 +140,7 @@ describe("GLM 5.3 Flash upstreams: routing", () => {
   });
 
   it("DeepInfra timing out before its first byte: Open Relay serves", async () => {
-    const { service, token } = await member({ ...ON, DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS: "0.05" });
+    const { service, token } = await member({ ...ON, DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS: "0.05", DEEPINFRA_NON_STREAM_TIMEOUT_SECONDS: "0.05" });
     service.setDeepInfra((_body, init) => new Promise<Response>((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted")))));
     const response = await chat(service, token, GLM_FLASH);
     assert.equal(response.status, 200);

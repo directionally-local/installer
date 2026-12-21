@@ -311,29 +311,37 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * are the registry ones (`providerCredit.openrelay` and the like, providers.ts).
    */
   openrelayApiKey: string | undefined;
-  /** Seconds to wait for Open Relay's response headers before a transient 503 (OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS). */
+  /** Seconds to wait for Open Relay's response headers on a streaming request before a transient 503 (OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS). */
   openrelayFirstByteTimeoutSeconds: number;
+  /** Seconds to wait for Open Relay's response headers on a non-streaming request (OPENRELAY_NON_STREAM_TIMEOUT_SECONDS). */
+  openrelayNonStreamTimeoutSeconds: number;
   /**
    * DeepInfra's API key (DEEPINFRA_API_KEY, a secret). Never logged. Its other settings are the
    * registry ones (`providerCredit.deepinfra` and the like, providers.ts).
    */
   deepinfraApiKey: string | undefined;
-  /** Seconds to wait for DeepInfra's response headers before a transient 503 (DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS). */
+  /** Seconds to wait for DeepInfra's response headers on a streaming request before a transient 503 (DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS). */
   deepinfraFirstByteTimeoutSeconds: number;
+  /** Seconds to wait for DeepInfra's response headers on a non-streaming request (DEEPINFRA_NON_STREAM_TIMEOUT_SECONDS). */
+  deepinfraNonStreamTimeoutSeconds: number;
   /**
    * Relace's API key (RELACE_API_KEY, a secret). Never logged. Its other settings are the
    * registry ones (`providerCredit.relace` and the like, providers.ts).
    */
   relaceApiKey: string | undefined;
-  /** Seconds to wait for Relace's response headers before a transient 503 (RELACE_FIRST_BYTE_TIMEOUT_SECONDS). */
+  /** Seconds to wait for Relace's response headers on a streaming request before a transient 503 (RELACE_FIRST_BYTE_TIMEOUT_SECONDS). */
   relaceFirstByteTimeoutSeconds: number;
+  /** Seconds to wait for Relace's response headers on a non-streaming request (RELACE_NON_STREAM_TIMEOUT_SECONDS). */
+  relaceNonStreamTimeoutSeconds: number;
   /**
    * Inferact's API key (INFERACT_API_KEY, a secret). Never logged. Its other settings are the
    * registry ones (`providerCredit.inferact` and the like, providers.ts).
    */
   inferactApiKey: string | undefined;
-  /** Seconds to wait for Inferact response headers before trying the next upstream (INFERACT_FIRST_BYTE_TIMEOUT_SECONDS). */
+  /** Seconds to wait for Inferact response headers on a streaming request before trying the next upstream (INFERACT_FIRST_BYTE_TIMEOUT_SECONDS). */
   inferactFirstByteTimeoutSeconds: number;
+  /** Seconds to wait for Inferact response headers on a non-streaming request (INFERACT_NON_STREAM_TIMEOUT_SECONDS). */
+  inferactNonStreamTimeoutSeconds: number;
   /**
    * Fireworks' API key (FIREWORKS_API_KEY, a secret), for the per-person Ultra-fast pilot (ENG-266).
    * Never logged. Its other settings are the registry ones (`providerAllowlist.fireworks` and the like).
@@ -783,6 +791,24 @@ export const DEFAULTS = {
   // so it only sees the prompts nothing else takes, and its prefill on those is 10-40 s:
   // luminalFirstByteTimeoutForPrompt extends this floor for them.
   luminalFirstByteTimeoutSeconds: 12,
+  // ENG-817: streaming first-byte timeouts for the four standard providers. Measured on
+  // /admin/requests, 21 Dec 03:00-05:00 UTC (3,266 rows): streaming headers p99 Inferact 3.8 s,
+  // Open Relay 4.3 s, DeepInfra 5.5 s (n=153 streams, under 300), Relace too thin to measure.
+  // Rule: p99 + margin, kept at 12 s; DeepInfra stays at 20 s until at least 300 streams are
+  // measured, then tighten.
+  openrelayFirstByteTimeoutSeconds: 12,
+  deepinfraFirstByteTimeoutSeconds: 20,
+  relaceFirstByteTimeoutSeconds: 12,
+  inferactFirstByteTimeoutSeconds: 12,
+  // ENG-817: non-stream requests buffer the whole reply before headers, so they get their own
+  // per-provider timeout from the measured non-stream p99 + margin (same window, 3,266 rows):
+  // Open Relay p99 68.0 s (n=112 ok, max 68.3 s) -> 90 s; DeepInfra p99 2.46 s (n=138, max
+  // 7.6 s) -> 12 s floor; Relace n=3, max 650 ms -> 12 s floor; Inferact p99 13.0 s (n=284 ok,
+  // max 21.8 s) -> 20 s.
+  openrelayNonStreamTimeoutSeconds: 90,
+  deepinfraNonStreamTimeoutSeconds: 12,
+  relaceNonStreamTimeoutSeconds: 12,
+  inferactNonStreamTimeoutSeconds: 20,
   /** https://luminal.com/pricing, 2026-11-04. */
   luminalPrices: { input: 0.1425, cached: 0.0029, output: 0.57 } as Prices,
   /**
@@ -937,16 +963,19 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     luminalCreditUsd: amount(env.LUMINAL_CREDIT_USD, DEFAULTS.luminalCreditUsd, "LUMINAL_CREDIT_USD"),
     luminalWeeklyCreditUsd: usd(env.LUMINAL_WEEKLY_CREDIT_USD, DEFAULTS.luminalWeeklyCreditUsd, "LUMINAL_WEEKLY_CREDIT_USD"),
     openrelayApiKey: text(env.OPENRELAY_API_KEY),
-    // ENG-817: measured p99 TTFB on successful streaming requests (21 Dec 01:51-04:03Z, 3,302 rows):
-    // Inferact 3.8 s, Open Relay 5.4 s, DeepInfra 5.6 s (n=37 streams), Relace 3.0 s. Rule: p99 + 3 s
-    // kept between 12 and 15 s, same as Luminal (ENG-351) -> 12 s for all four.
-    openrelayFirstByteTimeoutSeconds: timeoutSeconds(env.OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS, 12, "OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS"),
+    // ENG-817: streaming first-byte timeouts (see DEFAULTS). Non-stream requests use the
+    // separate *_NON_STREAM_TIMEOUT_SECONDS settings below.
+    openrelayFirstByteTimeoutSeconds: timeoutSeconds(env.OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS, DEFAULTS.openrelayFirstByteTimeoutSeconds, "OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS"),
+    openrelayNonStreamTimeoutSeconds: timeoutSeconds(env.OPENRELAY_NON_STREAM_TIMEOUT_SECONDS, DEFAULTS.openrelayNonStreamTimeoutSeconds, "OPENRELAY_NON_STREAM_TIMEOUT_SECONDS"),
     deepinfraApiKey: text(env.DEEPINFRA_API_KEY),
-    deepinfraFirstByteTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS, 12, "DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS"),
+    deepinfraFirstByteTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS, DEFAULTS.deepinfraFirstByteTimeoutSeconds, "DEEPINFRA_FIRST_BYTE_TIMEOUT_SECONDS"),
+    deepinfraNonStreamTimeoutSeconds: timeoutSeconds(env.DEEPINFRA_NON_STREAM_TIMEOUT_SECONDS, DEFAULTS.deepinfraNonStreamTimeoutSeconds, "DEEPINFRA_NON_STREAM_TIMEOUT_SECONDS"),
     relaceApiKey: text(env.RELACE_API_KEY),
-    relaceFirstByteTimeoutSeconds: timeoutSeconds(env.RELACE_FIRST_BYTE_TIMEOUT_SECONDS, 12, "RELACE_FIRST_BYTE_TIMEOUT_SECONDS"),
+    relaceFirstByteTimeoutSeconds: timeoutSeconds(env.RELACE_FIRST_BYTE_TIMEOUT_SECONDS, DEFAULTS.relaceFirstByteTimeoutSeconds, "RELACE_FIRST_BYTE_TIMEOUT_SECONDS"),
+    relaceNonStreamTimeoutSeconds: timeoutSeconds(env.RELACE_NON_STREAM_TIMEOUT_SECONDS, DEFAULTS.relaceNonStreamTimeoutSeconds, "RELACE_NON_STREAM_TIMEOUT_SECONDS"),
     inferactApiKey: text(env.INFERACT_API_KEY),
-    inferactFirstByteTimeoutSeconds: timeoutSeconds(env.INFERACT_FIRST_BYTE_TIMEOUT_SECONDS, 12, "INFERACT_FIRST_BYTE_TIMEOUT_SECONDS"),
+    inferactFirstByteTimeoutSeconds: timeoutSeconds(env.INFERACT_FIRST_BYTE_TIMEOUT_SECONDS, DEFAULTS.inferactFirstByteTimeoutSeconds, "INFERACT_FIRST_BYTE_TIMEOUT_SECONDS"),
+    inferactNonStreamTimeoutSeconds: timeoutSeconds(env.INFERACT_NON_STREAM_TIMEOUT_SECONDS, DEFAULTS.inferactNonStreamTimeoutSeconds, "INFERACT_NON_STREAM_TIMEOUT_SECONDS"),
     fireworksApiKey: text(env.FIREWORKS_API_KEY),
     fireworksFirstByteTimeoutSeconds: timeoutSeconds(env.FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS, 30, "FIREWORKS_FIRST_BYTE_TIMEOUT_SECONDS"),
     autoloopsApiKey: text(env.AUTOLOOPS_API_KEY),
