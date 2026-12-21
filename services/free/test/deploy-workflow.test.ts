@@ -232,13 +232,31 @@ describe("deploy-free workflow", () => {
 
   it("computes whether migrations changed and runs the canary on staging behind staging_canary", () => {
     assert.match(workflow, /migrations: \$\{\{ steps\.diff\.outputs\.migrations \}\}/);
-    assert.match(workflow, /migrations=\$migrations/);
+    assert.match(workflow, /node services\/free\/scripts\/deploy-target\.mjs/);
     assert.match(workflow, /staging_only:/);
     assert.match(workflow, /staging_canary:/);
     const stagingJob = workflow.slice(stagingAt, prodAt);
     assert.match(stagingJob, /if: inputs\.staging_canary != true/);
     assert.match(stagingJob, /if: inputs\.staging_canary == true/);
     assert.match(stagingJob, /canary\.mjs --config="\$STAGING_CONFIG" --skip-smoke/);
+  });
+
+  it("resolves and guards the deploy target before staging/prod work (ENG-962)", () => {
+    const changesJob = workflow.slice(workflow.indexOf("  changes:"), stagingAt);
+    assert.match(changesJob, /fetch-depth: 0/);
+    assert.match(changesJob, /node services\/free\/scripts\/deploy-target\.mjs/);
+    assert.match(changesJob, /GITHUB_EVENT_NAME: \$\{\{ github\.event_name \}\}/);
+    assert.match(changesJob, /FULL_DEPLOY_INPUT: \$\{\{ inputs\.full_deploy \}\}/);
+    assert.match(workflow, /target: \$\{\{ steps\.diff\.outputs\.target \}\}/);
+    const targetRef = "ref: ${{ needs.changes.outputs.target || github.event.workflow_run.head_sha || github.sha }}";
+    const targetSha = "CANARY_SOURCE_SHA: ${{ needs.changes.outputs.target || github.event.workflow_run.head_sha || github.sha }}";
+    const stagingJob = workflow.slice(stagingAt, prodAt);
+    const prodJob = workflow.slice(prodAt);
+    assert.ok(stagingJob.includes(targetRef), "staging checkout uses the resolved target");
+    assert.ok(prodJob.includes(targetRef), "prod checkout uses the resolved target");
+    assert.ok(stagingJob.includes(targetSha), "staging canary uses the resolved target");
+    assert.ok(prodJob.includes(targetSha), "prod canary uses the resolved target");
+    assert.equal(workflow.includes("git diff --name-only HEAD^1 HEAD"), false, "old inline diff is gone");
   });
 
   it("can be proven green by a manual dispatch before FREE_CI_DEPLOY is set, without touching prod (ENG-802)", () => {
@@ -289,7 +307,8 @@ describe("deploy-free workflow", () => {
   it("has the full-deploy escape hatch (dispatch input and Deploy: full commit trailer) and the cleanup step", () => {
     assert.match(workflow, /full_deploy:/);
     assert.match(workflow, /inputs\.full_deploy/);
-    assert.match(workflow, /grep -qiE '\^Deploy:\[\[:space:\]\]\*full/);
+    assert.match(workflow, /FULL_DEPLOY_INPUT: \$\{\{ inputs\.full_deploy \}\}/);
+    assert.match(workflow, /deploy-target\.mjs/);
     assert.match(workflow, /--state-file="\$RUNNER_TEMP\/canary-state\.json"/);
     assert.match(workflow, /if: cancelled\(\) \|\| failure\(\)/);
     assert.equal(workflow.split("--cleanup --state-file").length - 1, 2, "one cleanup step in staging and one in prod");
