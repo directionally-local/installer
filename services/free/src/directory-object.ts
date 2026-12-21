@@ -29,10 +29,11 @@ import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, queueStartedAlert, totalSpendAlert, weeklySpendAlert, type Alert, type DigestUsage, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { DIRECTORY_MODEL_COLUMNS, hasLegacyDirectoryKeys, hasStoredModelId, MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
-import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, observedSpeedMedian, observedTierSpeed, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, recentMeasures, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type SpeedMeasure, type TierSpeedStat, type UpstreamModelUsage } from "./provider-store.js";
+import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, observedSpeedMedian, observedTierSpeed, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, recentMeasures, SELECTOR_SHADOW_KEEP_MS, selectorMetricsApproximate, selectorMetricsPerAttempt, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type SpeedMeasure, type TierSpeedStat, type UpstreamModelUsage } from "./provider-store.js";
 import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend, type RegistrySettingsConfig } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
 import { nextTierProviderState, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierOrder, tierStateKey, ultraFastStatus, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
+import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
 import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
@@ -587,6 +588,56 @@ export interface Gate {
   performance?: PerformanceRoutingView;
   /** ENG-904: when `tieredSpeedRouting` is on, the recent speed measures and the per-(model, tier, provider) states; absent when off. */
   tiered?: TieredRoutingView;
+}
+
+/** ENG-815: what GET /admin/routing-shadow shows about the adaptive selector in shadow mode. */
+export interface RoutingShadowAdmin {
+  enabled: boolean;
+  quality: SelectorMeasurementQuality;
+  note: string;
+  rules: {
+    recentWindowMs: number;
+    baselineWindowMs: number;
+    evaluationIntervalMs: number;
+    switchEvaluations: number;
+    minSuccessPercent: number;
+    minTokensPerSecond: Record<SpeedTier, number>;
+    targetTokensPerSecond: Record<SpeedTier, number>;
+    priority: Record<SpeedTier, readonly string[]>;
+    excludeFromFirstFree: readonly string[];
+  };
+  latest: Array<{
+    at: string;
+    model: string;
+    tier: string;
+    quality: string;
+    approximate: boolean;
+    firstChoice: string | null;
+    backups: string[];
+    tieredFirstChoice: string | null;
+    tieredBackups: string[];
+    differs: boolean;
+    reasons: string[];
+    candidates: unknown;
+    recentWindowMs: number;
+    baselineWindowMs: number;
+  }>;
+  recent: Array<{
+    at: string;
+    model: string;
+    tier: string;
+    quality: string;
+    approximate: boolean;
+    firstChoice: string | null;
+    backups: string[];
+    tieredFirstChoice: string | null;
+    tieredBackups: string[];
+    differs: boolean;
+    reasons: string[];
+    candidates: unknown;
+    recentWindowMs: number;
+    baselineWindowMs: number;
+  }>;
 }
 
 /** ENG-781: what GET /admin/providers shows about performance routing: inputs, scores, order and the active first choice. */
@@ -4771,6 +4822,14 @@ export class DirectoryObject extends DurableObject {
     // ENG-904: off by default; on, each tier's speed state is evaluated at most every
     // tierEvaluationIntervalMs and the recent measures are read at most once a minute.
     const tiered = policy?.tieredSpeedRouting === true ? this.#tieredSpeedRouting(now, policy, providerSpendView) : undefined;
+    // ENG-815: adaptive selector shadow; write-only, never feeds routing.
+    if (policy?.adaptiveSelectorShadow === true) {
+      try {
+        this.#selectorShadow(now, policy, providerSpendView);
+      } catch (error) {
+        console.error("selector shadow: evaluation failed", error instanceof Error ? error.name : "error");
+      }
+    }
     return {
       paused: this.#paused(),
       weekUsd: spend.capWeekUsd,
@@ -5052,6 +5111,124 @@ export class DirectoryObject extends DurableObject {
       states[stateKey] = { below: row?.below === 1, streak: row?.streak ?? 0 };
     }
     return { measures: measuresRecord, states };
+  }
+
+  /**
+   * ENG-815: evaluate the adaptive selector in shadow mode at most every
+   * selectorEvaluationIntervalMs and log each decision beside the live tiered order. Write-only:
+   * never writes tier_speed_routing / tier_speed_order and never returns anything to routing.
+   */
+  #selectorShadow(now: number, policy: Policy, spend: ProviderSpend): void {
+    const sql = this.ctx.storage.sql;
+    const rules = selectorRules(policy as Partial<RegistrySettingsConfig>);
+    const lastRow = sql.exec<{ at: number | null }>("SELECT MAX(evaluated_at) AS at FROM selector_shadow_state").toArray()[0];
+    const lastAt = lastRow?.at ?? 0;
+    if (lastAt > 0 && now >= lastAt && now - lastAt < rules.evaluationIntervalMs) return;
+    if (lastAt > 0 && now < lastAt - 60_000) return;
+    const config = policy as unknown as ProviderConfig;
+    const usePerAttempt = (policy as Partial<RegistrySettingsConfig>).selectorUsePerAttempt === true;
+    const metrics = usePerAttempt ? selectorMetricsPerAttempt(sql, now, rules) : selectorMetricsApproximate(sql, now, rules);
+    const stateRows = new Map(
+      sql
+        .exec<{ model: string; tier: string; provider: string; below: number; streak: number }>(
+          "SELECT model, tier, provider, below, streak FROM selector_shadow_state",
+        )
+        .toArray()
+        .map((row) => [tierStateKey(row.model, row.tier as SpeedTier, row.provider), row]),
+    );
+    const tieredOrders = new Map(this.#tierOrderRows().map((row) => [`${row.model}|${row.tier}`, row]));
+    const parseBackups = (raw: string | undefined): string[] => {
+      if (!raw) return [];
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
+      } catch {
+        return [];
+      }
+    };
+    for (const model of FREE_MODELS) {
+      if (!model.firstChoice || model.firstChoice.length === 0 || model.ultraFastOnly === true) continue;
+      const providers = tierFirstChoiceProviders(model);
+      if (providers.length === 0) continue;
+      const ready = new Set(providers.filter(({ provider }) => performanceUsable(config, model, provider, spend)).map(({ provider }) => provider));
+      for (const tier of SPEED_TIERS) {
+        const previousStates: Record<string, SelectorState> = {};
+        for (const { provider } of providers) {
+          const row = stateRows.get(tierStateKey(model.id, tier, provider));
+          if (row) previousStates[provider] = { below: row.below === 1, streak: row.streak };
+        }
+        const decision = evaluateSelectorTier({
+          modelId: model.id,
+          tier,
+          rules,
+          candidates: providers.map(({ provider, order }) => ({ provider, usable: ready.has(provider), order })),
+          metrics,
+          previousStates,
+        });
+        for (const candidate of decision.candidates) {
+          sql.exec(
+            `INSERT INTO selector_shadow_state (model, tier, provider, below, streak, tokens_per_second, quality, evidence_window, source, samples, evaluated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (model, tier, provider) DO UPDATE SET below = excluded.below, streak = excluded.streak,
+               tokens_per_second = excluded.tokens_per_second, quality = excluded.quality,
+               evidence_window = excluded.evidence_window, source = excluded.source,
+               samples = excluded.samples, evaluated_at = excluded.evaluated_at`,
+            model.id,
+            tier,
+            candidate.provider,
+            candidate.below ? 1 : 0,
+            candidate.streak,
+            candidate.evidence.tokensPerSecond,
+            decision.quality,
+            candidate.evidence.window,
+            candidate.evidence.source,
+            candidate.evidence.samples,
+            now,
+          );
+        }
+        const tieredRow = tieredOrders.get(`${model.id}|${tier}`);
+        const current = { first: tieredRow?.first_choice ?? null, backups: parseBackups(tieredRow?.backups) };
+        const comparison = compareSelectorWithOrder(decision, current);
+        const compactCandidates = decision.candidates.map((candidate) => ({
+          provider: candidate.provider,
+          usable: candidate.usable,
+          role: candidate.role,
+          reason: candidate.reason,
+          band: candidate.band,
+          excluded: candidate.excluded,
+          below: candidate.below,
+          streak: candidate.streak,
+          tokensPerSecond: candidate.evidence.tokensPerSecond,
+          source: candidate.evidence.source,
+          window: candidate.evidence.window,
+          samples: candidate.evidence.samples,
+          ttftMs: candidate.evidence.ttftMs,
+          stale: candidate.evidence.stale,
+          successRate: candidate.evidence.successRate,
+          costPerMillionRealUsd: candidate.costPerMillionRealUsd,
+          costBasis: candidate.costBasis,
+        }));
+        sql.exec(
+          `INSERT INTO selector_shadow_log (at, model, tier, quality, approximate, first_choice, backups, tiered_first_choice, tiered_backups, differs, reasons, candidates, recent_window_ms, baseline_window_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          now,
+          model.id,
+          tier,
+          decision.quality,
+          decision.quality === "approximate" ? 1 : 0,
+          decision.first ?? null,
+          JSON.stringify(decision.backups),
+          tieredRow?.first_choice ?? null,
+          JSON.stringify(current.backups),
+          comparison.differs ? 1 : 0,
+          JSON.stringify(comparison.differs ? [...comparison.reasons, ...decision.reasons] : decision.reasons),
+          JSON.stringify(compactCandidates),
+          rules.recentWindowMs,
+          rules.baselineWindowMs,
+        );
+      }
+    }
+    sql.exec("DELETE FROM selector_shadow_log WHERE at < ?", now - SELECTOR_SHADOW_KEEP_MS);
   }
 
   /**
@@ -5993,6 +6170,91 @@ export class DirectoryObject extends DurableObject {
       probes: probeHistory(this.ctx.storage.sql, since),
       usage: upstreamModelUsage(this.ctx.storage.sql, fromDay),
       routing: { ...this.#performanceAdmin(now, policy), tiered: this.#tieredSpeedAdmin(now, policy, usageDays) },
+    };
+  }
+
+  /** ENG-815: GET /admin/routing-shadow: the shadow selector's rules and recent logged decisions. */
+  async routingShadowAdmin(now: number, policy: Policy, limit = 120): Promise<RoutingShadowAdmin> {
+    const rules = selectorRules(policy as Partial<RegistrySettingsConfig>);
+    const clamped = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.trunc(limit))) : 120;
+    const rows = this.ctx.storage.sql
+      .exec<{
+        at: number;
+        model: string;
+        tier: string;
+        quality: string;
+        approximate: number;
+        first_choice: string | null;
+        backups: string;
+        tiered_first_choice: string | null;
+        tiered_backups: string;
+        differs: number;
+        reasons: string;
+        candidates: string;
+        recent_window_ms: number;
+        baseline_window_ms: number;
+      }>(
+        "SELECT at, model, tier, quality, approximate, first_choice, backups, tiered_first_choice, tiered_backups, differs, reasons, candidates, recent_window_ms, baseline_window_ms FROM selector_shadow_log ORDER BY at DESC, id DESC LIMIT ?",
+        clamped,
+      )
+      .toArray();
+    const parseList = (raw: string): string[] => {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
+      } catch {
+        return [];
+      }
+    };
+    const parseUnknown = (raw: string): unknown => {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return [];
+      }
+    };
+    const recent = rows.map((row) => ({
+      at: new Date(row.at).toISOString(),
+      model: row.model,
+      tier: row.tier,
+      quality: row.quality,
+      approximate: row.approximate === 1,
+      firstChoice: row.first_choice,
+      backups: parseList(row.backups),
+      tieredFirstChoice: row.tiered_first_choice,
+      tieredBackups: parseList(row.tiered_backups),
+      differs: row.differs === 1,
+      reasons: parseList(row.reasons),
+      candidates: parseUnknown(row.candidates),
+      recentWindowMs: row.recent_window_ms,
+      baselineWindowMs: row.baseline_window_ms,
+    }));
+    const seen = new Set<string>();
+    const latest: typeof recent = [];
+    for (const row of recent) {
+      const key = `${row.model}|${row.tier}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      latest.push(row);
+    }
+    const usePerAttempt = (policy as Partial<RegistrySettingsConfig>).selectorUsePerAttempt === true;
+    return {
+      enabled: policy.adaptiveSelectorShadow === true,
+      quality: usePerAttempt ? "per_attempt" : "approximate",
+      note: usePerAttempt ? PER_ATTEMPT_QUALITY_NOTE : APPROXIMATE_QUALITY_NOTE,
+      rules: {
+        recentWindowMs: rules.recentWindowMs,
+        baselineWindowMs: rules.baselineWindowMs,
+        evaluationIntervalMs: rules.evaluationIntervalMs,
+        switchEvaluations: rules.switchEvaluations,
+        minSuccessPercent: rules.minSuccessPercent,
+        minTokensPerSecond: rules.minTokensPerSecond,
+        targetTokensPerSecond: rules.targetTokensPerSecond,
+        priority: rules.priority,
+        excludeFromFirstFree: rules.excludeFromFirstFree,
+      },
+      latest,
+      recent,
     };
   }
 

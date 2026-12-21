@@ -243,6 +243,26 @@ export const RUNTIME_SETTINGS = {
   ultraTargetTps: { kind: "count", env: "ULTRA_TARGET_TPS" },
   /** ENG-904: Ultra Fast measured speed floor (tok/s, default 800); below it is flagged in admin, routing unchanged. */
   ultraFloorTps: { kind: "count", env: "ULTRA_FLOOR_TPS" },
+  /** ENG-815: adaptive routing selector in shadow mode (default false): computes and logs decisions, never changes routing. */
+  adaptiveSelectorShadow: { kind: "flag", env: "ADAPTIVE_SELECTOR_SHADOW" },
+  /** ENG-815: read the selector's upstream metrics from the per-attempt timings (default false = approximate legacy adapter). */
+  selectorUsePerAttempt: { kind: "flag", env: "SELECTOR_USE_PER_ATTEMPT" },
+  /** ENG-815: recent window (ms) for the selector's speed evidence (default 300000). */
+  selectorRecentWindowMs: { kind: "count", env: "SELECTOR_RECENT_WINDOW_MS" },
+  /** ENG-815: baseline window (ms) for the selector's speed evidence and reliability (default 1800000). */
+  selectorBaselineWindowMs: { kind: "count", env: "SELECTOR_BASELINE_WINDOW_MS" },
+  /** ENG-815: minimum speed samples in the recent window before traffic/probes measure speed (default 3). */
+  selectorMinRecentSamples: { kind: "count", env: "SELECTOR_MIN_RECENT_SAMPLES" },
+  /** ENG-815: minimum speed samples in the baseline window before traffic/probes measure speed (default 3). */
+  selectorMinBaselineSamples: { kind: "count", env: "SELECTOR_MIN_BASELINE_SAMPLES" },
+  /** ENG-815: minimum baseline success percent for a provider to be reliable (default 80). */
+  selectorMinSuccessPercent: { kind: "count", env: "SELECTOR_MIN_SUCCESS_PERCENT" },
+  /** ENG-815: minimum baseline traffic attempts before reliability is computed from traffic (default 5). */
+  selectorMinReliabilityAttempts: { kind: "count", env: "SELECTOR_MIN_RELIABILITY_ATTEMPTS" },
+  /** ENG-815: a sample older than this (ms) is stale and not usable as speed evidence (default 1800000). */
+  selectorMaxSampleAgeMs: { kind: "count", env: "SELECTOR_MAX_SAMPLE_AGE_MS" },
+  /** ENG-815: how often (ms) the shadow selector evaluates and logs (default 60000). */
+  selectorEvaluationIntervalMs: { kind: "count", env: "SELECTOR_EVALUATION_INTERVAL_MS" },
   /** DeepInfra "on" or "paused" (the default: nobody is served by it until the owner turns it on). */
   "providerStatus.deepinfra": { kind: "providerStatus", env: "DEEPINFRA_STATUS" },
   /** Prepaid DeepInfra credit, USD ($1,000 of promo credit by default). At 80% one alert; at 100% the model's next upstream serves. */

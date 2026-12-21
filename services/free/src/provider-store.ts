@@ -30,6 +30,7 @@ import { creditPrices, FREE_MODELS, modelById, onUpstream, upstreamsOf, type Pro
 import { isRegistryProvider, modelSpendKey, personSpendKey, PROVIDER_IDS, type ProviderId, type ProviderSpend } from "./providers.js";
 import { DAY_MS, WEEK_MS, weekStart } from "./week.js";
 import type { SpeedTier } from "./tiered-speed-routing.js";
+import { buildApproximateSelectorMetrics, buildPerAttemptSelectorMetrics, buildSelectorCosts, type SelectorAttemptRow, type SelectorCost, type SelectorCostInput, type SelectorMetricsView, type SelectorProbeRow, type SelectorRequestRow, type SelectorRules } from "./routing-selector.js";
 
 export const PROVIDER_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS provider_credit_weeks (
@@ -116,6 +117,42 @@ export const PROVIDER_SCHEMA = [
      evaluated_at INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (model, tier)
    ) WITHOUT ROWID`,
+  // ENG-815: adaptive routing selector shadow state, per model, tier and upstream: the hysteresis
+  // flag and streak plus the evidence the last shadow evaluation saw. Never read by routing.
+  `CREATE TABLE IF NOT EXISTS selector_shadow_state (
+     model             TEXT NOT NULL,
+     tier              TEXT NOT NULL,
+     provider          TEXT NOT NULL,
+     below             INTEGER NOT NULL DEFAULT 0,
+     streak            INTEGER NOT NULL DEFAULT 0,
+     tokens_per_second REAL,
+     quality           TEXT,
+     evidence_window   TEXT,
+     source            TEXT,
+     samples           INTEGER,
+     evaluated_at      INTEGER NOT NULL,
+     PRIMARY KEY (model, tier, provider)
+   ) WITHOUT ROWID`,
+  // ENG-815: one row per shadow selector evaluation (model, tier): the selector's decision beside
+  // the live tiered order, whether they differ, and the reasons. Write-only; never feeds routing.
+  `CREATE TABLE IF NOT EXISTS selector_shadow_log (
+     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+     at                 INTEGER NOT NULL,
+     model              TEXT NOT NULL,
+     tier               TEXT NOT NULL,
+     quality            TEXT NOT NULL,
+     approximate        INTEGER NOT NULL,
+     first_choice       TEXT,
+     backups            TEXT NOT NULL,
+     tiered_first_choice TEXT,
+     tiered_backups     TEXT NOT NULL,
+     differs            INTEGER NOT NULL,
+     reasons            TEXT NOT NULL,
+     candidates         TEXT NOT NULL,
+     recent_window_ms   INTEGER NOT NULL,
+     baseline_window_ms INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS selector_shadow_log_at ON selector_shadow_log (at)`,
   `CREATE TABLE IF NOT EXISTS burn_daily (
      day          INTEGER NOT NULL,
      github_id    INTEGER NOT NULL,
@@ -133,6 +170,9 @@ export const PROVIDER_SCHEMA = [
 
 /** Probes older than this go. */
 export const PROBES_KEEP_MS = 15 * DAY_MS;
+
+/** ENG-815: shadow selector log rows older than this are pruned. */
+export const SELECTOR_SHADOW_KEEP_MS = 2 * DAY_MS;
 
 /** One spend on a registry provider's credit. */
 export interface ProviderCharge {
@@ -644,6 +684,106 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
     recentFailures: 0,
     failing: false,
   };
+}
+
+/**
+ * ENG-815: approximate selector metrics from the SQL tables: requests and probes over the
+ * baseline window, plus provider-billed cost over the last day. Everything is labelled
+ * "approximate" (response-wide timings, not per-attempt attribution).
+ */
+export function selectorMetricsApproximate(sql: Sql, now: number, rules: SelectorRules): SelectorMetricsView {
+  const since = now - rules.baselineWindowMs;
+  const requestRows = sql
+    .exec<{ at: number; model: string; upstream: string; status: string; upstream_error: number; ttft_ms: number | null; latency_ms: number | null; completion_tokens: number }>(
+      "SELECT at, model, upstream, status, upstream_error, ttft_ms, latency_ms, completion_tokens FROM requests WHERE at >= ? AND status != 'abandoned' ORDER BY at DESC LIMIT 5000",
+      since,
+    )
+    .toArray();
+  const requests: SelectorRequestRow[] = requestRows.map((row) => ({
+    at: row.at,
+    model: row.model,
+    upstream: row.upstream,
+    status: row.status,
+    upstreamError: row.upstream_error === 1,
+    ttftMs: row.ttft_ms,
+    latencyMs: row.latency_ms,
+    completionTokens: row.completion_tokens,
+  }));
+  const { probes, costs } = selectorProbesAndCosts(sql, now, rules);
+  return buildApproximateSelectorMetrics({ now, rules, requests, probes, costs });
+}
+
+function selectorProbesAndCosts(sql: Sql, now: number, rules: SelectorRules): { probes: SelectorProbeRow[]; costs: Record<string, SelectorCost> } {
+  const since = now - rules.baselineWindowMs;
+  const probeRows = sql
+    .exec<{ at: number; provider: string; model: string; ok: number; ttft_ms: number | null; tokens_per_second: number | null }>(
+      "SELECT at, provider, model, ok, ttft_ms, tokens_per_second FROM provider_probes WHERE at >= ? ORDER BY at DESC LIMIT 1000",
+      since,
+    )
+    .toArray();
+  const probes: SelectorProbeRow[] = probeRows.map((row) => ({
+    at: row.at,
+    provider: row.provider,
+    model: row.model,
+    ok: row.ok === 1,
+    ttftMs: row.ttft_ms,
+    tokensPerSecond: row.tokens_per_second,
+  }));
+  const costRows = sql
+    .exec<{ provider: string; model: string; billed_real: number | null; billed: number | null; real: number | null; list: number | null }>(
+      `SELECT provider, model,
+              SUM(CASE WHEN reported_usd IS NOT NULL THEN prompt_tokens + completion_tokens ELSE 0 END) AS billed_real,
+              SUM(reported_usd) AS billed,
+              SUM(prompt_tokens + completion_tokens) AS real,
+              SUM(actual_usd) AS list
+         FROM provider_attempts WHERE at >= ? AND at < ? GROUP BY provider, model`,
+      now - DAY_MS,
+      now,
+    )
+    .toArray();
+  const costInputs: SelectorCostInput[] = costRows.map((row) => {
+    const billedReal = row.billed_real ?? 0;
+    const billed = row.billed ?? null;
+    return {
+      provider: row.provider,
+      model: row.model,
+      billedUsd: billedReal > 0 && billed !== null ? billed : null,
+      billedRealTokens: billedReal,
+      listUsd: row.list ?? null,
+      realTokens: row.real ?? 0,
+    };
+  });
+  const costs = buildSelectorCosts({ now, windowMs: DAY_MS, rows: costInputs });
+  return { probes, costs };
+}
+
+/**
+ * ENG-815 Tuesday adapter: per-attempt upstream-only selector metrics (#973 columns:
+ * attempt_start_ms / headers_ms / first_content_ms / last_content_ms). Rows without per-attempt
+ * timings are skipped; quality is "per_attempt".
+ */
+export function selectorMetricsPerAttempt(sql: Sql, now: number, rules: SelectorRules): SelectorMetricsView {
+  const since = now - rules.baselineWindowMs;
+  const rows = sql
+    .exec<{ at: number; model: string; upstream: string; status: string; upstream_error: number; completion_tokens: number; attempt_start_ms: number | null; headers_ms: number | null; first_content_ms: number | null; last_content_ms: number | null }>(
+      "SELECT at, model, upstream, status, upstream_error, completion_tokens, attempt_start_ms, headers_ms, first_content_ms, last_content_ms FROM requests WHERE at >= ? AND status != 'abandoned' AND attempt_start_ms IS NOT NULL ORDER BY at DESC LIMIT 5000",
+      since,
+    )
+    .toArray();
+  const attempts: SelectorAttemptRow[] = rows.map((row) => ({
+    at: row.at,
+    model: row.model,
+    upstream: row.upstream,
+    status: row.status,
+    upstreamError: row.upstream_error === 1,
+    completionTokens: row.completion_tokens,
+    attemptStartMs: row.attempt_start_ms,
+    headersMs: row.headers_ms,
+    firstContentMs: row.first_content_ms,
+    lastContentMs: row.last_content_ms,
+  }));
+  const { probes, costs } = selectorProbesAndCosts(sql, now, rules);
+  return buildPerAttemptSelectorMetrics({ now, rules, attempts, probes, costs });
 }
 
 /** ENG-914: observed Standard DeepSeek 1214 speed per caller speed tier. */
