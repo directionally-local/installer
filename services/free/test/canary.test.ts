@@ -377,6 +377,8 @@ describe("parsing helpers", () => {
     assert.equal(config.probeIntervalSeconds, 30);
     assert.equal(config.trafficIntervalSeconds, 120);
     assert.equal(config.minRequests, 200);
+    assert.equal(config.skewGraceSeconds, 90);
+    assert.equal(config.warmupIntervalSeconds, 10);
     assert.equal(config.migrationsChanged, false);
     assert.equal(config.bootstrap, false);
     assert.equal(parseArgs(["--bootstrap"]).bootstrap, true);
@@ -391,6 +393,10 @@ describe("parsing helpers", () => {
     assert.equal(flagged.noSlack, true);
     assert.equal(flagged.skipSmoke, true);
     assert.equal(parseArgs(["--migrations-changed"]).migrationsChanged, true);
+    const skewFlagged = parseArgs([`--config=${PROD_CONFIG}`, "--skew-grace-seconds=5"]);
+    assert.equal(skewFlagged.skewGraceSeconds, "5");
+    assert.equal(readConfig(BASE_ENV, skewFlagged).skewGraceSeconds, 5);
+    assert.equal(readConfig({ ...BASE_ENV, CANARY_SKEW_GRACE_SECONDS: "7" }, parseArgs([`--config=${PROD_CONFIG}`])).skewGraceSeconds, 7);
     assert.throws(() => parseArgs(["--nope"]), /unknown argument/);
 
     const cleanup = parseArgs([`--config=${PROD_CONFIG}`, "--cleanup", "--state-file=/tmp/canary-state.json"]);
@@ -400,6 +406,13 @@ describe("parsing helpers", () => {
     assert.equal(cleanupConfig.cleanup, true);
     assert.equal(cleanupConfig.stateFile, "/tmp/canary-state.json");
     assert.equal(readConfig({ ...BASE_ENV, CANARY_STATE_FILE: "/tmp/env-state.json" }, parseArgs([`--config=${PROD_CONFIG}`])).stateFile, "/tmp/env-state.json");
+  });
+
+  it("sets durable_objects.code_update_strategy to immediate and staging inherits it", () => {
+    const prod = JSON.parse(readFileSync(PROD_CONFIG, "utf8"));
+    assert.deepEqual(prod.durable_objects.code_update_strategy, { mode: "immediate" });
+    const staging = stagingConfig(prod);
+    assert.deepEqual(staging.durable_objects.code_update_strategy, { mode: "immediate" });
   });
 
   it("builds the version override header and the rollback command", () => {
@@ -883,11 +896,12 @@ function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput
   return { exec, calls };
 }
 
-function makeFetch(options: { plansStatus?: number; chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; workflowRuns?: unknown[]; workflowRunsUnfiltered?: unknown[]; runById?: Record<string, unknown>; jobsByRunId?: Record<string, unknown[]>; runStatus?: number; jobsStatus?: number; githubStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void; onGithub?: (url: string, init: any) => void } = {}) {
+function makeFetch(options: { plansStatus?: number | ((call: number) => number); chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; workflowRuns?: unknown[]; workflowRunsUnfiltered?: unknown[]; runById?: Record<string, unknown>; jobsByRunId?: Record<string, unknown[]>; runStatus?: number; jobsStatus?: number; githubStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void; onGithub?: (url: string, init: any) => void } = {}) {
   const trafficRows = options.trafficRows ?? [
     { dimensions: { scriptVersion: NEW, status: "success", httpResponseStatus: 200 }, sum: { requests: 100, errors: 0 } },
     { dimensions: { scriptVersion: OLD, status: "success", httpResponseStatus: 200 }, sum: { requests: 500, errors: 0 } },
   ];
+  let plansCalls = 0;
   return async (url: string | URL, init: any = {}) => {
     const href = String(url);
     if (href.startsWith("https://hooks.slack.test/")) {
@@ -896,7 +910,8 @@ function makeFetch(options: { plansStatus?: number; chatStatus?: number; traffic
     }
     if (href === "https://free.directionallylocal.com/health") return new Response(JSON.stringify({ ok: true, service: "free", version: "0.1.0" }), { status: 200 });
     if (href === "https://api.dl.new/v1/plans") {
-      const status = options.plansStatus ?? 200;
+      plansCalls += 1;
+      const status = typeof options.plansStatus === "function" ? options.plansStatus(plansCalls) : (options.plansStatus ?? 200);
       return status === 200 ? new Response(JSON.stringify(plansBody()), { status }) : new Response("exploded", { status });
     }
     if (href === "https://api.dl.new/v1/chat/completions") {
@@ -1003,6 +1018,55 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     assert.ok(slack[0]!.includes(NEW) && slack[0]!.includes(OLD));
     assert.match(slack[0]!, /probe:plans/);
     assert.match(slack[0]!, /new 100 req, 0 exceptions, 0 5xx; current 500 req, 0 exceptions, 0 5xx/);
+  });
+
+  it("probe failures inside the skew grace window are forgiven and the deploy promotes", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--skew-grace-seconds=5", "--warmup-interval-seconds=1", "--probe-interval-seconds=1", "--gate-seconds=2", "--traffic-interval-seconds=1", "--min-requests=1"]));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const slack: string[] = [];
+    let smokeCalls = 0;
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ plansStatus: (call) => (call <= 2 ? 500 : 200), onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { smokeCalls += 1; return { ok: true, detail: "smoke passed" }; },
+      log: () => {},
+      sha: "skew1",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.stage, "done");
+    assert.equal(result.gate!.warmupPassed, true);
+    assert.ok(result.gate!.warmupRounds >= 3, `warmupRounds ${result.gate!.warmupRounds}`);
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.equal(deploys.some((args) => args.includes(`${OLD}@100%`)), false, "no rollback deploy");
+    assert.ok(deploys.some((args) => args.includes(`${NEW}@100%`)), "promote NEW@100%");
+    assert.equal(smokeCalls, 1);
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+  });
+
+  it("failures persisting past the skew grace window still fail and roll back", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--skew-grace-seconds=2", "--warmup-interval-seconds=1", "--probe-interval-seconds=1", "--gate-seconds=2", "--traffic-interval-seconds=1", "--min-requests=1"]));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ plansStatus: 500, onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a failed gate"); },
+      log: () => {},
+      sha: "skew2",
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "gate");
+    assert.equal(result.failures!.some((f) => f.check === "probe:plans"), true);
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.ok(deploys.at(-1)!.includes(`${OLD}@100%`), "rollback OLD@100%");
+    assert.equal(result.gate!.warmupPassed, false);
   });
 
   it("exception on the new version while current has none: rolled back on the traffic check", async () => {

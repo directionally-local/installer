@@ -47,6 +47,13 @@
 //      for any state phase short of `done` where the live version is not the old id recorded in
 //      `--state-file` (including a split, or the new version alone at 100% after an interrupted
 //      full or promoted run), puts the old id back at 100%. An unreadable status fails (exit 1).
+//   8. Durable Object version skew (ENG-958): services/free sets
+//      `durable_objects.code_update_strategy: { mode: "immediate" }` so a deploy resets DO code
+//      immediately instead of deferring up to 300s. The canary also runs a skew warm-up before the
+//      gate (CANARY_SKEW_GRACE_SECONDS, 90; CANARY_WARMUP_INTERVAL_SECONDS, 10): forced probes
+//      repeat until every probe passes or the grace window ends, and failures inside that window
+//      are not counted. After a split promote it runs the same warm-up once before the smoke suite
+//      so smoke does not race the DO reset.
 //
 // Credentials (never printed):
 //   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID   wrangler + Workers analytics (GraphQL)
@@ -133,6 +140,8 @@ export function parseArgs(argv) {
     fullGateSeconds: undefined,
     probeIntervalSeconds: undefined,
     trafficIntervalSeconds: undefined,
+    skewGraceSeconds: undefined,
+    warmupIntervalSeconds: undefined,
     minRequests: undefined,
     skipSmoke: false,
     noSlack: false,
@@ -159,6 +168,8 @@ export function parseArgs(argv) {
     else if (arg.startsWith("--full-gate-seconds=")) args.fullGateSeconds = arg.slice("--full-gate-seconds=".length);
     else if (arg.startsWith("--probe-interval-seconds=")) args.probeIntervalSeconds = arg.slice("--probe-interval-seconds=".length);
     else if (arg.startsWith("--traffic-interval-seconds=")) args.trafficIntervalSeconds = arg.slice("--traffic-interval-seconds=".length);
+    else if (arg.startsWith("--skew-grace-seconds=")) args.skewGraceSeconds = arg.slice("--skew-grace-seconds=".length);
+    else if (arg.startsWith("--warmup-interval-seconds=")) args.warmupIntervalSeconds = arg.slice("--warmup-interval-seconds=".length);
     else if (arg.startsWith("--min-requests=")) args.minRequests = arg.slice("--min-requests=".length);
     else throw new Error(`unknown argument: ${arg}`);
   }
@@ -235,6 +246,8 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     fullGateSeconds: numberOption(args.fullGateSeconds ?? env.CANARY_FULL_GATE_SECONDS, 300),
     probeIntervalSeconds: numberOption(args.probeIntervalSeconds ?? env.CANARY_PROBE_INTERVAL_SECONDS, 30),
     trafficIntervalSeconds: numberOption(args.trafficIntervalSeconds ?? env.CANARY_TRAFFIC_INTERVAL_SECONDS, 120),
+    skewGraceSeconds: numberOption(args.skewGraceSeconds ?? env.CANARY_SKEW_GRACE_SECONDS, 90),
+    warmupIntervalSeconds: numberOption(args.warmupIntervalSeconds ?? env.CANARY_WARMUP_INTERVAL_SECONDS, 10),
     minRequests: numberOption(args.minRequests ?? env.CANARY_MIN_REQUESTS, DEFAULT_MIN_REQUESTS),
     probeTimeoutMs: numberOption(env.CANARY_PROBE_TIMEOUT_MS, 30_000),
     skipSmoke: args.skipSmoke || boolOption(env.CANARY_SKIP_SMOKE),
@@ -840,6 +853,48 @@ export async function runProbeRound({ config, versionId, modelList = [], fetchIm
   return { results, modelList: models, notes };
 }
 
+/**
+ * ENG-958: skew warm-up. Runs forced-probe rounds against the new version immediately, then
+ * sleeps intervalMs between rounds, until a round has ALL probes ok (passed=true) or graceMs has
+ * elapsed since the first round (passed=false). Failures during the warm-up are never counted and
+ * never fail the gate. Returns { passed, rounds, modelList, lastRound, elapsedMs, cancelled }.
+ */
+export async function runSkewWarmup({ config, versionId, modelList = [], deps, log = () => {}, label = "warmup", graceMs, intervalMs }) {
+  const d = deps && typeof deps === "object" ? deps : {};
+  const now = typeof d.now === "function" ? d.now : () => Date.now();
+  const sleep = typeof d.sleep === "function" ? d.sleep : defaultSleep;
+  const fetchImpl = d.fetchImpl ?? fetch;
+  const isCancelled = () => typeof d.isCancelled === "function" && d.isCancelled();
+  const grace = Number(graceMs);
+  if (!(grace > 0)) return { passed: false, rounds: 0, modelList, skipped: true };
+  const interval = Number.isFinite(Number(intervalMs)) && Number(intervalMs) >= 0 ? Number(intervalMs) : 0;
+  const startedAt = now();
+  let rounds = 0;
+  let currentModelList = modelList;
+  let lastRound = null;
+  const loggedNotes = new Set();
+  for (;;) {
+    if (isCancelled()) return { passed: false, cancelled: true, rounds, modelList: currentModelList, lastRound };
+    const { results, modelList: nextModels, notes = [] } = await runProbeRound({ config, versionId, modelList: currentModelList, fetchImpl });
+    currentModelList = nextModels;
+    rounds += 1;
+    lastRound = results;
+    const elapsed = now() - startedAt;
+    for (const note of notes) {
+      if (loggedNotes.has(note)) continue;
+      loggedNotes.add(note);
+      log(`[${label} t=${Math.round(elapsed / 1000)}s] ${note}`);
+    }
+    const failed = results.filter((result) => !result.ok);
+    log(`[${label} t=${Math.round(elapsed / 1000)}s] ${results.length - failed.length}/${results.length} ok${failed.length ? `; failed: ${failed.map((r) => `${r.name} (${r.detail})`).join("; ")} (skew grace: failures during the first ${grace / 1000}s after deploy are not counted)` : ""}`);
+    if (failed.length === 0) return { passed: true, rounds, modelList: currentModelList, lastRound, elapsedMs: elapsed, cancelled: false };
+    if (isCancelled()) return { passed: false, cancelled: true, rounds, modelList: currentModelList, lastRound };
+    if (elapsed >= grace) return { passed: false, rounds, modelList: currentModelList, lastRound, elapsedMs: elapsed, cancelled: false };
+    await sleep(interval);
+    if (isCancelled()) return { passed: false, cancelled: true, rounds, modelList: currentModelList, lastRound };
+  }
+}
+
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -966,7 +1021,8 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
   const gateMs = (mode === "split" ? config.gateSeconds : config.fullGateSeconds) * 1000;
   const probeMs = config.probeIntervalSeconds * 1000;
   const trafficMs = config.trafficIntervalSeconds * 1000;
-  const startedAt = now();
+  const deployStartedAt = now();
+  let startedAt = deployStartedAt;
   const probeState = new Map();
   let modelList = [];
   let newTraffic = { requests: 0, exceptions: 0, serverErrors: 0 };
@@ -979,6 +1035,8 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
   let probeRounds = 0;
   let probeOkRequests = 0;
   let probeRequestsSent = 0;
+  let warmupRounds = 0;
+  let warmupPassed = false;
   const loggedProbeNotes = new Set();
 
   const record = (name, ok, detail) => {
@@ -1050,6 +1108,8 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
       trafficPollFailures,
       probeOkRequests,
       probeRequestsSent,
+      warmupRounds,
+      warmupPassed,
       elapsedMs: elapsed,
     };
   };
@@ -1068,18 +1128,47 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
       trafficPollFailures,
       probeOkRequests,
       probeRequestsSent,
+      warmupRounds,
+      warmupPassed,
       elapsedMs: elapsed,
     };
   };
 
   let round = 0;
+  if (config.skewGraceSeconds > 0) {
+    const warmup = await runSkewWarmup({
+      config,
+      versionId: newVersionId,
+      modelList,
+      deps,
+      log,
+      label: "warmup",
+      graceMs: config.skewGraceSeconds * 1000,
+      intervalMs: config.warmupIntervalSeconds * 1000,
+    });
+    warmupRounds = warmup.rounds;
+    warmupPassed = Boolean(warmup.passed);
+    if (warmup.cancelled) return cancelledResult(now() - deployStartedAt);
+    modelList = warmup.modelList ?? modelList;
+    log(`[warmup] ${warmup.passed ? "passed" : "did not pass"} after ${warmup.rounds} round(s) in ${Math.round((warmup.elapsedMs ?? 0) / 1000)}s; starting the gate`);
+    if (warmup.passed && Array.isArray(warmup.lastRound)) {
+      for (const result of warmup.lastRound) record(result.name, result.ok, result.detail);
+      probeRounds = 1;
+      probeRequestsSent += warmup.lastRound.length;
+      probeOkRequests += warmup.lastRound.filter((result) => result.ok).length;
+      const failedNow = warmup.lastRound.filter((result) => !result.ok);
+      log(`[probe t=0s] ${warmup.lastRound.length - failedNow.length}/${warmup.lastRound.length} ok${failedNow.length ? `; failed: ${failedNow.map((r) => `${r.name} (${r.detail})`).join("; ")}` : ""}`);
+      round = 1;
+    }
+  }
+  startedAt = now();
   for (;;) {
-    if (isCancelled()) return cancelledResult(now() - startedAt);
+    if (isCancelled()) return cancelledResult(now() - deployStartedAt);
     const target = startedAt + round * probeMs;
     if (target - startedAt >= gateMs) break;
     const wait = target - now();
     if (wait > 0) await deps.sleep(wait);
-    if (isCancelled()) return cancelledResult(now() - startedAt);
+    if (isCancelled()) return cancelledResult(now() - deployStartedAt);
 
     const { results, modelList: nextModels, notes: probeNotes = [] } = await runProbeRound({ config, versionId: newVersionId, modelList, fetchImpl: deps.fetchImpl });
     modelList = nextModels;
@@ -1087,7 +1176,7 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
     probeRounds += 1;
     probeRequestsSent += results.length;
     probeOkRequests += results.filter((result) => result.ok).length;
-    if (isCancelled()) return cancelledResult(now() - startedAt);
+    if (isCancelled()) return cancelledResult(now() - deployStartedAt);
     const elapsed = now() - startedAt;
     for (const note of probeNotes) {
       if (loggedProbeNotes.has(note)) continue;
@@ -1100,21 +1189,21 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
     if (mode === "split" && elapsed >= nextTrafficAt) {
       await refreshTraffic(elapsed);
       nextTrafficAt += trafficMs;
-      if (isCancelled()) return cancelledResult(now() - startedAt);
+      if (isCancelled()) return cancelledResult(now() - deployStartedAt);
     }
 
     const decision = decide(false);
-    if (!decision.ok) return resultFor(decision, now() - startedAt);
+    if (!decision.ok) return resultFor(decision, now() - deployStartedAt);
     round += 1;
   }
 
   const remaining = startedAt + gateMs - now();
   if (remaining > 0) await deps.sleep(remaining);
-  if (isCancelled()) return cancelledResult(now() - startedAt);
+  if (isCancelled()) return cancelledResult(now() - deployStartedAt);
   const elapsed = now() - startedAt;
   if (mode === "split") await refreshTraffic(elapsed);
-  if (isCancelled()) return cancelledResult(now() - startedAt);
-  return resultFor(decide(true), elapsed);
+  if (isCancelled()) return cancelledResult(now() - deployStartedAt);
+  return resultFor(decide(true), now() - deployStartedAt);
 }
 
 function runUrlFromEnv(env = process.env) {
@@ -1492,6 +1581,19 @@ export async function runCanary(config, deps = {}) {
     }
   } else {
     saveState({ phase: "promoted" });
+  }
+  if (mode === "split" && config.skewGraceSeconds > 0) {
+    const warmup = await runSkewWarmup({
+      config,
+      versionId: newVersionId,
+      modelList: [],
+      deps: d,
+      log,
+      label: "promote warmup",
+      graceMs: config.skewGraceSeconds * 1000,
+      intervalMs: config.warmupIntervalSeconds * 1000,
+    });
+    log(`canary: promote warm-up ${warmup.cancelled ? "cancelled" : warmup.passed ? "passed" : "did not pass"} after ${warmup.rounds} round(s) in ${Math.round((warmup.elapsedMs ?? 0) / 1000)}s`);
   }
   if (cancel.requested) {
     await cancelRun(cancel.signal);
