@@ -411,7 +411,7 @@ export function evaluateSelectorTier(input: {
     dwell.via = "no_incumbent";
   } else if (previous.first === rawFirst) {
     dwell.via = "same";
-  } else if (!qualifyingSet.has(previous.first)) {
+  } else if (!qualifyingSet.has(previous.first as ProviderId)) {
     // Demoted by the existing hysteresis streak, or no longer usable/reliable/measured: switch at once.
     dwell.switched = true;
     dwell.via = "demoted";
