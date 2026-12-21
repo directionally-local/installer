@@ -103,10 +103,14 @@ describe("the Free plan: settings, math and copy", () => {
       referralRewardRealTokens: 0,
       referralRewardMax: 10,
       referralMonthsMax: 3,
+      referralInviterOnPromoPath: false,
     });
     // ENG-695: the cap of paid referrals that earn free months is a runtime setting.
     assert.deepEqual(parseSettingsUpdate({ referralMonthsMax: 5 }), { changes: [{ key: "referralMonthsMax", value: 5 }] });
     assert.ok("error" in parseSettingsUpdate({ referralMonthsMax: -1 }));
+    // ENG-932: whether the inviter earns on the 50%-off promo path is a boolean runtime setting.
+    assert.deepEqual(parseSettingsUpdate({ referralInviterOnPromoPath: true }), { changes: [{ key: "referralInviterOnPromoPath", value: true }] });
+    assert.ok("error" in parseSettingsUpdate({ referralInviterOnPromoPath: "yes" }));
     assert.equal(config.freePlan, "off");
     assert.equal(readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", FREE_PLAN: "on" }).freePlan, "on");
     assert.throws(() => readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s", FREE_PLAN: "yes" }));

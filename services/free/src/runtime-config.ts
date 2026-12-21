@@ -572,6 +572,8 @@ export const RUNTIME_SETTINGS = {
   referralRewardMax: { kind: "count", env: "REFERRAL_REWARD_MAX" },
   /** Referral free months (ENG-695): a referred person's first paid invoice gives them their 2nd month and the inviter 1 month free, at most this many paid referrals per inviter (default 3). */
   referralMonthsMax: { kind: "count", env: "REFERRAL_MONTHS_MAX" },
+  /** Whether the inviter earns a free month when a referred buyer takes the 50%-off promo path (ENG-932; default false). */
+  referralInviterOnPromoPath: { kind: "flag", env: "REFERRAL_INVITER_ON_PROMO_PATH" },
   /** Try dl with no sign-in (ENG-706): POST /v1/try-keys issues unclaimed keys and try keys serve; default off. */
   tryKeyOn: { kind: "flag", env: "TRY_KEY_ON" },
   /** Real tokens (95.5% caching applied) one unclaimed try key may use in total (default 1M; enforced as counted too). */

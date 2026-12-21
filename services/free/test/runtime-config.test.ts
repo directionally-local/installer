@@ -281,6 +281,7 @@ describe("runtime settings (units)", () => {
       referralRewardRealTokens: 0,
       referralRewardMax: 10,
       referralMonthsMax: 3,
+      referralInviterOnPromoPath: false,
       tryKeyOn: false,
       tryKeyRealTokens: 1_000_000,
       tryKeyHours: 24,
