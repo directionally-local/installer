@@ -694,7 +694,11 @@ export function buildSelectorCosts(input: {
 }
 
 export const PER_ATTEMPT_QUALITY_NOTE =
-  "per_attempt: upstream TTFB = headers_ms - attempt_start_ms, TTFT = first_content_ms - attempt_start_ms, generation-only speed = completion_tokens/(last_content_ms - first_content_ms); Worker queue and route overhead excluded";
+  "per_attempt: upstream TTFB = headers_ms - attempt_start_ms, TTFT = first_content_ms - attempt_start_ms, generation-only speed = completion_tokens/(last_content_ms - first_content_ms) for attempts of at least 100 completion tokens; Worker queue and route overhead excluded";
+
+/** ENG-815: per-attempt generation-only speed needs at least this many completion tokens (short
+ * outputs make the first-to-last-content span a burst, not a steady decode rate). */
+export const PER_ATTEMPT_SPEED_MIN_TOKENS = 100;
 
 /** ENG-815 Tuesday adapter input: one request-attempt row with per-attempt timings (ENG-862 #973). */
 export interface SelectorAttemptRow {
@@ -726,7 +730,7 @@ function attemptWindowStats(attempts: readonly SelectorAttemptRow[], probes: rea
     if (row.headersMs !== null && row.headersMs >= row.attemptStartMs) ttfbs.push(row.headersMs - row.attemptStartMs);
     if (row.firstContentMs !== null && row.firstContentMs >= row.attemptStartMs) ttfts.push(row.firstContentMs - row.attemptStartMs);
     if (
-      row.completionTokens >= 20 &&
+      row.completionTokens >= PER_ATTEMPT_SPEED_MIN_TOKENS &&
       row.firstContentMs !== null &&
       row.lastContentMs !== null &&
       row.lastContentMs > row.firstContentMs
