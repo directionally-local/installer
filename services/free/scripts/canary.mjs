@@ -1243,6 +1243,11 @@ async function checkDeploymentProvenance({ config, currentVersionId, raw, deps, 
         log(`canary: deploy-free.yml run ${runId} head_sha ${runHeadSha || "(none)"}${differs ? ` (differs from source sha ${sha}; workflow_run metadata sha)` : ""}`);
         if (String(run.id ?? "") !== String(runId)) {
           reason = `deploy-free.yml run ${runId} lookup returned run ${run.id ?? "(unknown)"}`;
+        } else if (
+          !String(run.path || "").endsWith(".github/workflows/deploy-free.yml") ||
+          String(run.repository?.full_name || "").toLowerCase() !== String(config.githubRepository || "").toLowerCase()
+        ) {
+          reason = `deploy-free.yml run ${runId} is not a deploy-free.yml run for ${config.githubRepository} (path ${run.path || "(none)"}, repository ${run.repository?.full_name || "(none)"})`;
         } else {
           const jobsResult = await fetchRunJobs(config, runId, deps.fetchImpl);
           if (!jobsResult.ok) {
@@ -1270,6 +1275,7 @@ async function checkDeploymentProvenance({ config, currentVersionId, raw, deps, 
           log(`canary: current deployment matches deploy-free.yml run ${match.id ?? "(unknown id)"}${match.html_url ? ` (${match.html_url})` : ""} for sha ${sha}`);
           return;
         }
+        // Legacy fallback: only handles messages without a run id; can be removed once the live version carries a run id.
         const unfiltered = await fetchDeployFreeRuns(config, null, deps.fetchImpl);
         if (!unfiltered.ok) {
           reason = `no deploy-free.yml run for sha ${sha} covers deployment created_on ${provenance.createdOn || "(unknown)"}; unfiltered run list failed: ${unfiltered.error}`;

@@ -1478,6 +1478,8 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     const run = {
       id: 50599794263,
       head_sha: metadataSha,
+      path: ".github/workflows/deploy-free.yml",
+      repository: { full_name: "directionally-local/installer" },
       html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263",
       event: "workflow_run",
     };
@@ -1523,7 +1525,7 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     const { exec } = makeExec({ status, listOutput });
     const clock = makeClock();
     const slack: string[] = [];
-    const run = { id: 50599794263, head_sha: "0b9126e", html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263" };
+    const run = { id: 50599794263, head_sha: "0b9126e", path: ".github/workflows/deploy-free.yml", repository: { full_name: "directionally-local/installer" }, html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263" };
     const job = {
       id: 1,
       name: "Canary deploy to prod",
@@ -1551,6 +1553,100 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     assert.ok(alert, "provenance alert posted");
     assert.match(alert, /no job execution window covers deployment created_on/);
     assert.match(alert, /queue time is not counted/);
+  });
+
+  it("prod Unknown (deployment) with a run-id message pointing at another workflow's run: posts an alert and still promotes", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const status = { ...LIVE_DEPLOYMENT, created_on: "2026-12-20T08:17:59.470154Z", versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": "canary 02d9a91 run=50599794263 attempt=1 2026-12-20T08:17:59.000Z", "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const githubUrls: string[] = [];
+    const run = {
+      id: 50599794263,
+      head_sha: "0b9126e",
+      path: ".github/workflows/ci.yml",
+      repository: { full_name: "directionally-local/installer" },
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263",
+    };
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-20T08:16:50Z",
+      completed_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263/job/1",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({
+        runById: { "50599794263": run },
+        jobsByRunId: { "50599794263": [job] },
+        onSlack: (text) => slack.push(text),
+        onGithub: (url) => { githubUrls.push(url); },
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 2, "provenance alert plus the normal promoted post");
+    const alert = slack.find((text) => text.includes(ASH_MENTION));
+    assert.ok(alert, "provenance alert posted");
+    assert.match(alert, /is not a deploy-free\.yml run/);
+    assert.match(alert, /path \.github\/workflows\/ci\.yml/);
+    assert.match(slack.find((text) => !text.includes(ASH_MENTION))!, /canary promoted \(prod\)/);
+    assert.equal(githubUrls.length, 1, "jobs endpoint is not queried for another workflow's run");
+  });
+
+  it("prod Unknown (deployment) with a run-id message pointing at another repository's run: posts an alert and still promotes", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const status = { ...LIVE_DEPLOYMENT, created_on: "2026-12-20T08:17:59.470154Z", versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": "canary 02d9a91 run=50599794263 attempt=1 2026-12-20T08:17:59.000Z", "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const githubUrls: string[] = [];
+    const run = {
+      id: 50599794263,
+      head_sha: "0b9126e",
+      path: ".github/workflows/deploy-free.yml",
+      repository: { full_name: "other/repo" },
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263",
+    };
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-20T08:16:50Z",
+      completed_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263/job/1",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({
+        runById: { "50599794263": run },
+        jobsByRunId: { "50599794263": [job] },
+        onSlack: (text) => slack.push(text),
+        onGithub: (url) => { githubUrls.push(url); },
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 2, "provenance alert plus the normal promoted post");
+    const alert = slack.find((text) => text.includes(ASH_MENTION));
+    assert.ok(alert, "provenance alert posted");
+    assert.match(alert, /is not a deploy-free\.yml run/);
+    assert.match(alert, /repository other\/repo/);
+    assert.match(slack.find((text) => !text.includes(ASH_MENTION))!, /canary promoted \(prod\)/);
+    assert.equal(githubUrls.length, 1, "jobs endpoint is not queried for another repository's run");
   });
 
   it("prod Unknown (deployment) with a run-id lookup 404: posts an alert", async () => {
