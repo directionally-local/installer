@@ -34,6 +34,7 @@ import {
   planAccountFor,
   planCatalogFor,
   planUsageFor,
+  publicSpeedFloors,
   rateLimited,
   readCookie,
   readJson,
@@ -255,7 +256,7 @@ async function webPlans(c: Ctx): Promise<Response> {
     // Which optional sign-ins are on: the pages show "Continue with Google" only when `google` is true.
     signIn: { google: c.config.google !== undefined },
     // ENG-940: the typical tok/s per plan tier, from observed traffic (the same as GET /v1/speed).
-    speed: await directory(c).publicSpeed(c.now(), policyOf(config)),
+    speed: await publicSpeedFloors(c, policyOf(config)),
   });
 }
 
