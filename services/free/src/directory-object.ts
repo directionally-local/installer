@@ -6278,6 +6278,15 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * Read-only check for a guard alert: true when there is no guard_alerts row for `key` within
+   * `windowMs`, without writing. Lets a caller post first and claim the slot only on success.
+   */
+  async guardAlertAllowed(key: string, now: number, windowMs: number): Promise<boolean> {
+    const last = this.ctx.storage.sql.exec<{ at: number }>("SELECT at FROM guard_alerts WHERE key = ?", key).toArray()[0];
+    return !last || now - last.at >= windowMs;
+  }
+
+  /**
    * Claims a guard alert for `key`, at most once per `windowMs` (ENG-588): true when this call may
    * send it. One row per key, so a failure that lasts is one alert per window, not per minute.
    */

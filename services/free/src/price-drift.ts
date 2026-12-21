@@ -1,10 +1,11 @@
 /**
  * ENG-912: price-drift alarm. Every 10 minutes (the PROBE_CRON tick), per upstream and model over
- * the trailing hour, compare what we recorded as billed (requests.credit_usd: provider-reported
- * where the provider reports one, models.ts estimate otherwise) with what models.ts
- * attemptListPrices says the same fresh/cached/output tokens cost. A ratio above 1.25 with enough
- * sample posts one Slack line to #product-eng mentioning Mateo, with a one-hour cooldown per
- * upstream+model.
+ * the trailing hour, compare provider-reported billed cost (provider_attempts.reported_usd; today
+ * only OpenRouter and Open Relay report one) with what models.ts attemptListPrices says the same
+ * fresh/cached/output tokens cost. Attempts without a provider-reported cost (other providers, or
+ * missing cost) are skipped, not read as 0; aborted/no-usage estimated charges are excluded. A
+ * ratio above 1.25 with enough sample posts one Slack line to #product-eng mentioning Mateo, with
+ * a one-day cooldown per upstream+model.
  */
 
 import type { Sql } from "./dashboard-data.js";
@@ -14,7 +15,7 @@ export const PRICE_DRIFT_WINDOW_MS = 60 * 60_000;
 export const PRICE_DRIFT_THRESHOLD = 0.25;
 export const PRICE_DRIFT_MIN_REQUESTS = 10;
 export const PRICE_DRIFT_MIN_REAL_TOKENS = 1_000_000;
-export const PRICE_DRIFT_ALERT_WINDOW_MS = 60 * 60_000;
+export const PRICE_DRIFT_ALERT_WINDOW_MS = 24 * 60 * 60_000;
 export const PRICE_DRIFT_TYPICAL_MIX = { fresh: 0.038, cached: 0.955, output: 0.007 } as const;
 export const MATEO_MENTION = "<@U0CU6TC4JMP>";
 
@@ -30,8 +31,8 @@ export interface PriceDriftRow {
   reportedAttempts: number;
 }
 
-interface RequestAggregate {
-  upstream: string;
+interface AttemptAggregate {
+  provider: string;
   model: string;
   requests: number;
   fresh_tokens: number | null;
@@ -40,7 +41,7 @@ interface RequestAggregate {
   billed_usd: number | null;
 }
 
-interface AttemptAggregate {
+interface CoverageAggregate {
   provider: string;
   model: string;
   attempts: number;
@@ -48,21 +49,22 @@ interface AttemptAggregate {
 }
 
 export function priceDriftRows(sql: Sql, since: number, until: number): PriceDriftRow[] {
-  const requests = sql
-    .exec<RequestAggregate>(
-      `SELECT upstream, model, COUNT(*) AS requests,
+  const rows = sql
+    .exec<AttemptAggregate>(
+      `SELECT provider, model, COUNT(*) AS requests,
         SUM(CASE WHEN prompt_tokens > cached_tokens THEN prompt_tokens - cached_tokens ELSE 0 END) AS fresh_tokens,
         SUM(cached_tokens) AS cached_tokens,
         SUM(completion_tokens) AS output_tokens,
-        SUM(credit_usd) AS billed_usd
-      FROM requests WHERE at >= ? AND at < ? AND upstream NOT LIKE 'model:%'
-      GROUP BY upstream, model`,
+        SUM(reported_usd) AS billed_usd
+      FROM provider_attempts
+      WHERE at >= ? AND at < ? AND reported_usd IS NOT NULL AND (prompt_tokens + completion_tokens) > 0
+      GROUP BY provider, model`,
       since,
       until,
     )
     .toArray();
   const attempts = sql
-    .exec<AttemptAggregate>(
+    .exec<CoverageAggregate>(
       `SELECT provider, model, COUNT(*) AS attempts,
         SUM(CASE WHEN reported_usd IS NOT NULL THEN 1 ELSE 0 END) AS reported
       FROM provider_attempts WHERE at >= ? AND at < ? GROUP BY provider, model`,
@@ -74,10 +76,10 @@ export function priceDriftRows(sql: Sql, since: number, until: number): PriceDri
   for (const row of attempts) {
     coverage.set(`${row.provider}\u0000${row.model}`, { attempts: Number(row.attempts) || 0, reportedAttempts: Number(row.reported) || 0 });
   }
-  return requests.map((row) => {
-    const extra = coverage.get(`${row.upstream}\u0000${row.model}`);
+  return rows.map((row) => {
+    const extra = coverage.get(`${row.provider}\u0000${row.model}`);
     return {
-      upstream: row.upstream,
+      upstream: row.provider,
       model: row.model,
       requests: Number(row.requests) || 0,
       freshTokens: Number(row.fresh_tokens) || 0,

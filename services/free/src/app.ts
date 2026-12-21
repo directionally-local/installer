@@ -620,7 +620,7 @@ export function createHandler(options: HandlerOptions = {}): {
         } catch (error) {
           console.error("provider low balance: run failed", error instanceof Error ? error.name : "error");
         }
-        // ENG-912: the price-drift alarm, at most one post an hour per upstream+model.
+        // ENG-912: the price-drift alarm, at most one post a day per upstream+model.
         try {
           await runPriceDrift(env, fetcher, now);
         } catch (error) {
@@ -4055,11 +4055,11 @@ export async function runProviderLowBalance(env: Env, fetcher: Fetch, now: () =>
 }
 
 /**
- * ENG-912: the price-drift alarm. Compares each upstream+model's recorded billed cost over the
- * trailing hour with models.ts creditPrices for the same token mix; posts one Slack line to
- * #product-eng mentioning Mateo when billed is more than 25% above table with enough sample,
- * with a one-hour cooldown per upstream+model. Never throws for a missing Directory; the caller
- * wraps it.
+ * ENG-912: the price-drift alarm. Compares each upstream+model's provider-reported billed cost
+ * over the trailing hour with models.ts creditPrices for the same token mix; posts one Slack line
+ * to #product-eng mentioning Mateo when billed is more than 25% above table with enough sample,
+ * with a one-day cooldown per upstream+model (once a day). Never throws for a missing Directory;
+ * the caller wraps it.
  */
 export async function runPriceDrift(env: Env, fetcher: Fetch, now: () => number): Promise<PriceDriftCheck[]> {
   if (!env.DIRECTORY) return [];
@@ -4070,8 +4070,11 @@ export async function runPriceDrift(env: Env, fetcher: Fetch, now: () => number)
   if (slack) {
     for (const check of checks) {
       if (!check.flagged) continue;
-      if (!(await directoryStub.claimGuardAlert(`price-drift:${check.upstream}:${check.model}`, at, PRICE_DRIFT_ALERT_WINDOW_MS))) continue;
-      await postSlackText(slack, priceDriftMessage(check), fetcher, 5000, "price drift");
+      const key = `price-drift:${check.upstream}:${check.model}`;
+      if (!(await directoryStub.guardAlertAllowed(key, at, PRICE_DRIFT_ALERT_WINDOW_MS))) continue;
+      const sent = await postSlackText(slack, priceDriftMessage(check), fetcher, 5000, "price drift");
+      if (!sent) continue;
+      await directoryStub.claimGuardAlert(key, at, PRICE_DRIFT_ALERT_WINDOW_MS);
       check.posted = true;
     }
   }

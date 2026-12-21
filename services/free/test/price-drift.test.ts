@@ -4,9 +4,13 @@ import { createService, MODEL, NOW, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 import { policyOf, type Policy } from "../src/queue.js";
 import { readFreeConfig } from "../src/config.js";
+import type { ProviderAttempt } from "../src/provider-ledger.js";
+import { RATE_VERSION } from "../src/models.js";
+import { weekStart } from "../src/week.js";
 const { runPriceDrift } = await import("../src/app.js");
 import {
   MATEO_MENTION,
+  PRICE_DRIFT_ALERT_WINDOW_MS,
   PRICE_DRIFT_MIN_REAL_TOKENS,
   PRICE_DRIFT_MIN_REQUESTS,
   priceDriftChecks,
@@ -15,8 +19,9 @@ import {
 } from "../src/price-drift.js";
 
 /**
- * ENG-912: the price-drift alarm compares recorded billed cost (requests.credit_usd) with
- * models.ts creditPrices for the same token mix, per upstream+model over the trailing hour.
+ * ENG-912: the price-drift alarm compares provider-reported billed cost
+ * (provider_attempts.reported_usd) with models.ts creditPrices for the same token mix, per
+ * upstream+model over the trailing hour.
  */
 
 const HOOK = "https://hooks.slack.com/services/eng";
@@ -41,13 +46,34 @@ function policy(service: Service): Policy {
   return policyOf(readFreeConfig(service.env as unknown as Record<string, unknown>));
 }
 
-async function recordDrift(service: Service, creditUsd: number, count = 10): Promise<void> {
+async function recordDrift(service: Service, creditUsd: number, count = 10, at = NOW - 60_000): Promise<void> {
   for (let i = 0; i < count; i += 1) {
+    const providerAttempt: ProviderAttempt = {
+      at,
+      githubId: 500,
+      isAdmin: false,
+      plan: "free",
+      model: MODEL,
+      provider: "openrelay",
+      promptTokens: 1_000_000,
+      cachedTokens: 1_000_000,
+      completionTokens: 1000,
+      rateVersion: RATE_VERSION,
+      actualUsd: creditUsd,
+      reportedUsd: creditUsd,
+      shadowUsd: 0,
+      incrementalUsd: 0,
+      status: "ok",
+      estimated: 0,
+      uncapped: 0,
+      internal: 0,
+      weekStart: weekStart(NOW),
+    };
     await service.directory().recordRequest(
       {
         githubId: 500,
         isAdmin: false,
-        at: NOW - 60_000,
+        at,
         model: MODEL,
         promptTokens: 1_000_000,
         completionTokens: 1000,
@@ -58,6 +84,52 @@ async function recordDrift(service: Service, creditUsd: number, count = 10): Pro
         latencyMs: 1,
         upstream: "openrelay",
         creditUsd,
+        providerAttempt,
+      },
+      policy(service),
+    );
+  }
+}
+
+async function recordAborted(service: Service, upstream: string, creditUsd: number, count = 10): Promise<void> {
+  for (let i = 0; i < count; i += 1) {
+    const providerAttempt: ProviderAttempt = {
+      at: NOW - 60_000,
+      githubId: 500,
+      isAdmin: false,
+      plan: "free",
+      model: MODEL,
+      provider: upstream,
+      promptTokens: 150000,
+      cachedTokens: 0,
+      completionTokens: 0,
+      rateVersion: RATE_VERSION,
+      actualUsd: 0,
+      reportedUsd: null,
+      shadowUsd: 0,
+      incrementalUsd: 0,
+      status: "abandoned",
+      estimated: 1,
+      uncapped: 0,
+      internal: 0,
+      weekStart: weekStart(NOW),
+    };
+    await service.directory().recordRequest(
+      {
+        githubId: 500,
+        isAdmin: false,
+        at: NOW - 60_000,
+        model: MODEL,
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        chargedTokens: 0,
+        costUsd: 0,
+        status: "abandoned",
+        latencyMs: null,
+        upstream,
+        creditUsd,
+        providerAttempt,
       },
       policy(service),
     );
@@ -123,7 +195,8 @@ describe("price drift checks", () => {
 });
 
 describe("price drift service", () => {
-  it("posts one Slack line to #product-eng at 1.3x table and respects the one-hour cooldown", async () => {
+  it("posts one Slack line to #product-eng at 1.3x table and respects the one-day cooldown", async () => {
+    assert.equal(PRICE_DRIFT_ALERT_WINDOW_MS, 24 * 60 * 60_000);
     const service = await createService({ PRODUCT_ENG_WEBHOOK_URL: HOOK });
     await recordDrift(service, OPENRELAY_TABLE_PER_REQUEST * 1.3);
     const fetcher = async (url: string, init?: RequestInit): Promise<Response> => {
@@ -142,8 +215,109 @@ describe("price drift service", () => {
     assert.match(text, /price-drift: openrelay deepseek\/deepseek-v4\.1-flash-1214/);
     assert.ok(text.includes("+30.0%"));
 
-    await runPriceDrift(service.env as never, fetcher, () => service.clock.now + 60_000);
-    assert.equal(service.calls.webhooks.length, 1, "cooldown suppresses a second post within the hour");
+    await runPriceDrift(service.env as never, fetcher, () => service.clock.now + 1000);
+    assert.equal(service.calls.webhooks.length, 1, "cooldown suppresses a second post within the day");
+
+    await recordDrift(service, OPENRELAY_TABLE_PER_REQUEST * 1.3, 10, service.clock.now + 23 * 60 * 60_000 - 60_000);
+    const stillCooling = await runPriceDrift(service.env as never, fetcher, () => service.clock.now + 23 * 60 * 60_000);
+    assert.equal(stillCooling[0]!.posted, undefined);
+    assert.equal(service.calls.webhooks.length, 1, "cooldown still suppresses at 23h");
+
+    await recordDrift(service, OPENRELAY_TABLE_PER_REQUEST * 1.3, 10, service.clock.now + 24 * 60 * 60_000 - 60_000);
+    const afterDay = await runPriceDrift(service.env as never, fetcher, () => service.clock.now + 24 * 60 * 60_000);
+    assert.equal(afterDay[0]!.posted, true);
+    assert.equal(service.calls.webhooks.length, 2, "re-alerts after the one-day cooldown");
+  });
+
+  it("does not claim the cooldown slot when the Slack post fails, and retries on the next tick", async () => {
+    const service = await createService({ PRODUCT_ENG_WEBHOOK_URL: HOOK });
+    await recordDrift(service, OPENRELAY_TABLE_PER_REQUEST * 1.3);
+    let fail = true;
+    const fetcher = async (url: string, init?: RequestInit): Promise<Response> => {
+      service.calls.webhooks.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return fail ? new Response("fail", { status: 500 }) : new Response("ok");
+    };
+    const first = await runPriceDrift(service.env as never, fetcher, () => service.clock.now);
+    assert.equal(first.length, 1);
+    assert.equal(first[0]!.flagged, true);
+    assert.equal(first[0]!.posted, undefined);
+    assert.equal(service.calls.webhooks.length, 1);
+
+    fail = false;
+    const second = await runPriceDrift(service.env as never, fetcher, () => service.clock.now + 1000);
+    assert.equal(second.length, 1);
+    assert.equal(second[0]!.posted, true);
+    assert.equal(service.calls.webhooks.length, 2, "retries on the next tick after a failed post");
+  });
+
+  it("does not flag aborted/no-usage estimated charges mixed with normal usage", async () => {
+    const service = await createService({ PRODUCT_ENG_WEBHOOK_URL: HOOK });
+    await recordDrift(service, OPENRELAY_TABLE_PER_REQUEST);
+    await recordAborted(service, "openrelay", 1.5);
+    const fetcher = async (url: string, init?: RequestInit): Promise<Response> => {
+      service.calls.webhooks.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return new Response("ok");
+    };
+    const checks = await runPriceDrift(service.env as never, fetcher, () => service.clock.now);
+    assert.equal(checks.length, 1);
+    assert.equal(checks[0]!.flagged, false);
+    assert.ok(Math.abs(checks[0]!.ratio - 1) < 1e-9);
+    assert.equal(checks[0]!.requests, 10);
+    assert.equal(service.calls.webhooks.length, 0);
+  });
+
+  it("does not flag a non-reporting provider whose credit_usd includes estimated charges", async () => {
+    const service = await createService({ PRODUCT_ENG_WEBHOOK_URL: HOOK });
+    for (let i = 0; i < 10; i += 1) {
+      const providerAttempt: ProviderAttempt = {
+        at: NOW - 60_000,
+        githubId: 500,
+        isAdmin: false,
+        plan: "free",
+        model: MODEL,
+        provider: "deepinfra",
+        promptTokens: 1_000_000,
+        cachedTokens: 1_000_000,
+        completionTokens: 1000,
+        rateVersion: RATE_VERSION,
+        actualUsd: OPENRELAY_TABLE_PER_REQUEST,
+        reportedUsd: null,
+        shadowUsd: 0,
+        incrementalUsd: 0,
+        status: "ok",
+        estimated: 0,
+        uncapped: 0,
+        internal: 0,
+        weekStart: weekStart(NOW),
+      };
+      await service.directory().recordRequest(
+        {
+          githubId: 500,
+          isAdmin: false,
+          at: NOW - 60_000,
+          model: MODEL,
+          promptTokens: 1_000_000,
+          completionTokens: 1000,
+          cachedTokens: 1_000_000,
+          chargedTokens: 1_001_000,
+          costUsd: 0,
+          status: "ok",
+          latencyMs: 1,
+          upstream: "deepinfra",
+          creditUsd: OPENRELAY_TABLE_PER_REQUEST,
+          providerAttempt,
+        },
+        policy(service),
+      );
+    }
+    await recordAborted(service, "deepinfra", 1.5);
+    const fetcher = async (url: string, init?: RequestInit): Promise<Response> => {
+      service.calls.webhooks.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return new Response("ok");
+    };
+    const checks = await runPriceDrift(service.env as never, fetcher, () => service.clock.now);
+    assert.equal(checks.length, 0);
+    assert.equal(service.calls.webhooks.length, 0);
   });
 
   it("does not post when billed is only 1.2x table", async () => {
