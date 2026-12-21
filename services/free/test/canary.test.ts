@@ -7,16 +7,19 @@ import { fileURLToPath } from "node:url";
 import {
   ASH_MENTION,
   PROBE_USER_AGENT,
+  buildCanaryUploadMessage,
   buildSlackText,
   deploymentSourceLabel,
   deriveApiBase,
   deriveHealthBase,
   evaluateGate,
   isExceptionStatus,
+  matchesDeployFreeJob,
   matchesDeployFreeRun,
   modelProbesFromPlans,
   parseArgs,
   parseCanaryUploadMessage,
+  parseCanaryUploadProvenance,
   parseDeploymentProvenance,
   parseDeploymentStatus,
   parseDeploymentVersions,
@@ -25,6 +28,7 @@ import {
   pickNewVersionId,
   readConfig,
   readStateFile,
+  resolveCanarySourceSha,
   rollbackCommand,
   runCanary,
   runCleanup,
@@ -494,6 +498,7 @@ describe("deployment provenance helpers (ENG-909)", () => {
       id: 50594983037,
       head_sha: sha,
       created_at: "2026-12-20T07:10:49Z",
+      run_started_at: "2026-12-20T07:10:49Z",
       updated_at: "2026-12-20T07:35:26Z",
       html_url: "https://github.com/directionally-local/installer/actions/runs/50594983037",
       event: "workflow_run",
@@ -506,8 +511,102 @@ describe("deployment provenance helpers (ENG-909)", () => {
     assert.equal(matchesDeployFreeRun(run, sha, "2026-12-20T07:10:48Z"), false);
     assert.equal(matchesDeployFreeRun({ ...run, head_sha: "bcafab4aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, sha, "2026-12-20T07:34:43.938502Z"), false);
     assert.equal(matchesDeployFreeRun({ ...run, head_sha: sha.toUpperCase() }, sha, "2026-12-20T07:34:43.938502Z"), true);
-    assert.equal(matchesDeployFreeRun({ ...run, created_at: "not-a-time" }, sha, "2026-12-20T07:34:43.938502Z"), false);
+    assert.equal(matchesDeployFreeRun({ ...run, run_started_at: "not-a-time" }, sha, "2026-12-20T07:34:43.938502Z"), false);
+    assert.equal(matchesDeployFreeRun({ ...run, run_started_at: undefined }, sha, "2026-12-20T07:34:43.938502Z"), false);
     assert.equal(matchesDeployFreeRun({ ...run, updated_at: "" }, sha, "2026-12-20T07:34:43.938502Z"), false);
+  });
+
+  it("does not match a queued workflow_run run whose created_at overlaps an earlier deployment", () => {
+    const sha = "5106cc8ea96b4d8961742f4a4b9342f69d273e11";
+    const createdOn = "2026-12-20T07:34:43.938502Z";
+    const queued = {
+      id: 50600027918,
+      head_sha: sha,
+      created_at: "2026-12-20T07:10:49Z",
+      run_started_at: "2026-12-20T08:16:50Z",
+      updated_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50600027918",
+      event: "workflow_run",
+    };
+    const earlier = {
+      id: 50594983037,
+      head_sha: sha,
+      created_at: "2026-12-20T07:10:49Z",
+      run_started_at: "2026-12-20T07:10:49Z",
+      updated_at: "2026-12-20T07:35:26Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50594983037",
+      event: "workflow_run",
+    };
+    assert.equal(matchesDeployFreeRun(queued, sha, createdOn), false, "queue time must not count");
+    assert.equal(matchesDeployFreeRun(earlier, sha, createdOn), true);
+  });
+
+  it("matches a deploy-free.yml job only when its execution window covers createdOn and run_attempt matches", () => {
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-20T08:16:50Z",
+      completed_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263/job/1",
+    };
+    assert.equal(matchesDeployFreeJob(job, "2026-12-20T08:17:59.470154Z"), true);
+    assert.equal(matchesDeployFreeJob(job, "2026-12-20T08:16:50Z"), true, "inclusive start");
+    assert.equal(matchesDeployFreeJob(job, "2026-12-20T08:18:27Z"), true, "inclusive end");
+    assert.equal(matchesDeployFreeJob(job, "2026-12-20T08:18:28Z"), false);
+    assert.equal(matchesDeployFreeJob(job, "2026-12-20T08:16:49Z"), false);
+    assert.equal(matchesDeployFreeJob(job, "2026-12-20T08:17:59.470154Z", 1), true);
+    assert.equal(matchesDeployFreeJob(job, "2026-12-20T08:17:59.470154Z", 2), false);
+    assert.equal(matchesDeployFreeJob({ ...job, completed_at: null }, "2026-12-20T09:00:00Z"), true, "null completed_at has no upper bound");
+    assert.equal(matchesDeployFreeJob({ ...job, started_at: null }, "2026-12-20T08:17:59.470154Z"), false);
+    assert.equal(matchesDeployFreeJob({ ...job, started_at: "not-a-time" }, "2026-12-20T08:17:59.470154Z"), false);
+    assert.equal(matchesDeployFreeJob({ ...job, completed_at: "not-a-time" }, "2026-12-20T08:17:59.470154Z"), false);
+  });
+
+  it("builds and parses canary upload messages within 100 characters", () => {
+    const sha = "5106cc8ea96b4d8961742f4a4b9342f69d273e11";
+    const now = Date.parse("2026-12-20T08:17:59.000Z");
+    const message = buildCanaryUploadMessage({ sha, runId: "50599794263", runAttempt: "1", now });
+    assert.equal(message, "canary 5106cc8ea96b4d8961742f4a4b9342f69d273e11 run=50599794263 attempt=1 2026-12-20T08:17:59.000Z");
+    assert.ok(message.length <= 100, `message length ${message.length}`);
+    assert.deepEqual(parseCanaryUploadProvenance(message), { sha, runId: "50599794263", runAttempt: 1 });
+    assert.equal(parseCanaryUploadMessage(message), sha);
+    const noAttempt = buildCanaryUploadMessage({ sha, runId: "50599794263", now });
+    assert.equal(noAttempt, "canary 5106cc8ea96b4d8961742f4a4b9342f69d273e11 run=50599794263 2026-12-20T08:17:59.000Z");
+    assert.deepEqual(parseCanaryUploadProvenance(noAttempt), { sha, runId: "50599794263", runAttempt: null });
+    const legacy = buildCanaryUploadMessage({ sha, now });
+    assert.equal(legacy, "canary 5106cc8ea96b4d8961742f4a4b9342f69d273e11 2026-12-20T08:17:59.000Z");
+    assert.deepEqual(parseCanaryUploadProvenance(legacy), { sha, runId: null, runAttempt: null });
+    const long = buildCanaryUploadMessage({ sha: "a".repeat(40), runId: "9".repeat(20), runAttempt: "9".repeat(10), now });
+    assert.ok(long.length <= 100, `long message length ${long.length}`);
+    assert.equal(parseCanaryUploadProvenance(long)?.runId, "9".repeat(20));
+    assert.equal(parseCanaryUploadProvenance("canary promote 100%"), null);
+    assert.equal(parseCanaryUploadProvenance(undefined), null);
+  });
+
+  it("resolves the canary source sha without falling back to GITHUB_SHA for workflow_run events", () => {
+    assert.equal(resolveCanarySourceSha({ sha: "deps123" }, { CANARY_SOURCE_SHA: "env1234", GITHUB_SHA: "meta123" }), "deps123");
+    assert.equal(resolveCanarySourceSha({}, { CANARY_SOURCE_SHA: "env1234", GITHUB_SHA: "meta123" }), "env1234");
+    assert.equal(resolveCanarySourceSha({}, { GITHUB_SHA: "meta123" }), "meta123");
+    assert.equal(resolveCanarySourceSha({}, {}), "");
+    const dir = mkdtempSync(join(tmpdir(), "canary-event-"));
+    const eventPath = join(dir, "event.json");
+    writeFileSync(eventPath, JSON.stringify({ workflow_run: { head_sha: "02d9a91" } }));
+    assert.equal(
+      resolveCanarySourceSha({}, { GITHUB_EVENT_NAME: "workflow_run", GITHUB_EVENT_PATH: eventPath, GITHUB_SHA: "0b9126e" }),
+      "02d9a91",
+    );
+    assert.equal(
+      resolveCanarySourceSha({}, { GITHUB_EVENT_NAME: "workflow_run", GITHUB_EVENT_PATH: join(dir, "missing.json"), GITHUB_SHA: "0b9126e" }),
+      "",
+      "workflow_run with no event file must not fall back to GITHUB_SHA",
+    );
+    const noHeadPath = join(dir, "no-head.json");
+    writeFileSync(noHeadPath, JSON.stringify({ workflow_run: {} }));
+    assert.equal(
+      resolveCanarySourceSha({}, { GITHUB_EVENT_NAME: "workflow_run", GITHUB_EVENT_PATH: noHeadPath, GITHUB_SHA: "0b9126e" }),
+      "",
+    );
   });
 });
 
@@ -784,7 +883,7 @@ function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput
   return { exec, calls };
 }
 
-function makeFetch(options: { plansStatus?: number; chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; workflowRuns?: unknown[]; githubStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void; onGithub?: (url: string, init: any) => void } = {}) {
+function makeFetch(options: { plansStatus?: number; chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; workflowRuns?: unknown[]; workflowRunsUnfiltered?: unknown[]; runById?: Record<string, unknown>; jobsByRunId?: Record<string, unknown[]>; runStatus?: number; jobsStatus?: number; githubStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void; onGithub?: (url: string, init: any) => void } = {}) {
   const trafficRows = options.trafficRows ?? [
     { dimensions: { scriptVersion: NEW, status: "success", httpResponseStatus: 200 }, sum: { requests: 100, errors: 0 } },
     { dimensions: { scriptVersion: OLD, status: "success", httpResponseStatus: 200 }, sum: { requests: 500, errors: 0 } },
@@ -813,7 +912,23 @@ function makeFetch(options: { plansStatus?: number; chatStatus?: number; traffic
     if (href.startsWith("https://api.github.com/repos/")) {
       options.onGithub?.(href, init);
       if (options.githubStatus && options.githubStatus !== 200) return new Response("forbidden", { status: options.githubStatus });
-      return new Response(JSON.stringify({ workflow_runs: options.workflowRuns ?? [] }), { status: 200 });
+      const jobsMatch = /\/actions\/runs\/(\d+)\/jobs(?:\?|$)/.exec(href);
+      if (jobsMatch) {
+        const status = options.jobsStatus ?? 200;
+        if (status !== 200) return new Response("not found", { status });
+        const jobs = options.jobsByRunId?.[jobsMatch[1]!] ?? [];
+        return new Response(JSON.stringify({ total_count: jobs.length, jobs }), { status: 200 });
+      }
+      const runMatch = /\/actions\/runs\/(\d+)(?:\?|$)/.exec(href);
+      if (runMatch) {
+        const status = options.runStatus ?? 200;
+        if (status !== 200) return new Response("not found", { status });
+        const run = options.runById?.[runMatch[1]!];
+        if (!run) return new Response("not found", { status: 404 });
+        return new Response(JSON.stringify(run), { status: 200 });
+      }
+      const runs = href.includes("head_sha=") ? (options.workflowRuns ?? []) : (options.workflowRunsUnfiltered ?? options.workflowRuns ?? []);
+      return new Response(JSON.stringify({ workflow_runs: runs }), { status: 200 });
     }
     throw new Error(`unexpected fetch ${href}`);
   };
@@ -1258,6 +1373,7 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
       id: 50594983037,
       head_sha: sha,
       created_at: "2026-12-20T07:10:49Z",
+      run_started_at: "2026-12-20T07:10:49Z",
       updated_at: "2026-12-20T07:35:26Z",
       html_url: "https://github.com/directionally-local/installer/actions/runs/50594983037",
       event: "workflow_run",
@@ -1305,6 +1421,383 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     assert.ok(alert.includes(LIVE_DEPLOYMENT.created_on));
     assert.ok(alert.includes(LIVE_DEPLOYMENT.id));
     assert.match(slack.find((text) => !text.includes(ASH_MENTION))!, /canary promoted \(prod\)/);
+  });
+
+  it("prod Unknown (deployment) with a queued overlapping run and an earlier matching run: matches the earlier run", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const sha = "5106cc8ea96b4d8961742f4a4b9342f69d273e11";
+    const status = { ...LIVE_DEPLOYMENT, versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": `canary ${sha} 2026-12-20T07:24:31.950Z`, "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    const queued = {
+      id: 50600027918,
+      head_sha: sha,
+      created_at: "2026-12-20T07:10:49Z",
+      run_started_at: "2026-12-20T08:16:50Z",
+      updated_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50600027918",
+      event: "workflow_run",
+    };
+    const earlier = {
+      id: 50594983037,
+      head_sha: sha,
+      created_at: "2026-12-20T07:10:49Z",
+      run_started_at: "2026-12-20T07:10:49Z",
+      updated_at: "2026-12-20T07:35:26Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50594983037",
+      event: "workflow_run",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ workflowRuns: [queued, earlier], onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.match(logs.join("\n"), /matches deploy-free\.yml run 50594983037/);
+    assert.equal(slack.length, 1, "only the normal promoted post");
+  });
+
+  it("prod Unknown (deployment) with a run-id message and differing metadata sha: matches the job execution window, no alert", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const sourceSha = "02d9a91";
+    const metadataSha = "0b9126e";
+    const status = { ...LIVE_DEPLOYMENT, created_on: "2026-12-20T08:17:59.470154Z", versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": `canary ${sourceSha} run=50599794263 attempt=1 2026-12-20T08:17:59.000Z`, "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    const githubUrls: string[] = [];
+    const run = {
+      id: 50599794263,
+      head_sha: metadataSha,
+      path: ".github/workflows/deploy-free.yml",
+      repository: { full_name: "directionally-local/installer" },
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263",
+      event: "workflow_run",
+    };
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-20T08:16:50Z",
+      completed_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263/job/1",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({
+        runById: { "50599794263": run },
+        jobsByRunId: { "50599794263": [job] },
+        onSlack: (text) => slack.push(text),
+        onGithub: (url) => { githubUrls.push(url); },
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const joined = logs.join("\n");
+    assert.match(joined, /matches deploy-free\.yml run 50599794263 job Canary deploy to prod/);
+    assert.match(joined, /source sha 02d9a91/);
+    assert.match(joined, /head_sha 0b9126e/);
+    assert.match(joined, /differs from source sha 02d9a91/);
+    assert.equal(slack.length, 1, "only the normal promoted post");
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+    assert.equal(githubUrls.length, 2, "only the run and jobs endpoints");
+    assert.match(githubUrls[0]!, /\/actions\/runs\/50599794263$/);
+    assert.match(githubUrls[1]!, /\/actions\/runs\/50599794263\/jobs\?per_page=100&filter=all$/);
+  });
+
+  it("prod Unknown (deployment) with a run-id message whose job window does not cover created_on: posts an alert", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const status = { ...LIVE_DEPLOYMENT, created_on: "2026-12-20T08:17:59.470154Z", versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": "canary 02d9a91 run=50599794263 attempt=1 2026-12-20T08:17:59.000Z", "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const run = { id: 50599794263, head_sha: "0b9126e", path: ".github/workflows/deploy-free.yml", repository: { full_name: "directionally-local/installer" }, html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263" };
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-20T08:20:00Z",
+      completed_at: null,
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263/job/1",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({
+        runById: { "50599794263": run },
+        jobsByRunId: { "50599794263": [job] },
+        onSlack: (text) => slack.push(text),
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 2, "provenance alert plus the normal promoted post");
+    const alert = slack.find((text) => text.includes(ASH_MENTION));
+    assert.ok(alert, "provenance alert posted");
+    assert.match(alert, /no job execution window covers deployment created_on/);
+    assert.match(alert, /queue time is not counted/);
+  });
+
+  it("prod Unknown (deployment) with a run-id message pointing at another workflow's run: posts an alert and still promotes", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const status = { ...LIVE_DEPLOYMENT, created_on: "2026-12-20T08:17:59.470154Z", versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": "canary 02d9a91 run=50599794263 attempt=1 2026-12-20T08:17:59.000Z", "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const githubUrls: string[] = [];
+    const run = {
+      id: 50599794263,
+      head_sha: "0b9126e",
+      path: ".github/workflows/ci.yml",
+      repository: { full_name: "directionally-local/installer" },
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263",
+    };
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-20T08:16:50Z",
+      completed_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263/job/1",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({
+        runById: { "50599794263": run },
+        jobsByRunId: { "50599794263": [job] },
+        onSlack: (text) => slack.push(text),
+        onGithub: (url) => { githubUrls.push(url); },
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 2, "provenance alert plus the normal promoted post");
+    const alert = slack.find((text) => text.includes(ASH_MENTION));
+    assert.ok(alert, "provenance alert posted");
+    assert.match(alert, /is not a deploy-free\.yml run/);
+    assert.match(alert, /path \.github\/workflows\/ci\.yml/);
+    assert.match(slack.find((text) => !text.includes(ASH_MENTION))!, /canary promoted \(prod\)/);
+    assert.equal(githubUrls.length, 1, "jobs endpoint is not queried for another workflow's run");
+  });
+
+  it("prod Unknown (deployment) with a run-id message pointing at another repository's run: posts an alert and still promotes", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const status = { ...LIVE_DEPLOYMENT, created_on: "2026-12-20T08:17:59.470154Z", versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": "canary 02d9a91 run=50599794263 attempt=1 2026-12-20T08:17:59.000Z", "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const githubUrls: string[] = [];
+    const run = {
+      id: 50599794263,
+      head_sha: "0b9126e",
+      path: ".github/workflows/deploy-free.yml",
+      repository: { full_name: "other/repo" },
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263",
+    };
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-20T08:16:50Z",
+      completed_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263/job/1",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({
+        runById: { "50599794263": run },
+        jobsByRunId: { "50599794263": [job] },
+        onSlack: (text) => slack.push(text),
+        onGithub: (url) => { githubUrls.push(url); },
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 2, "provenance alert plus the normal promoted post");
+    const alert = slack.find((text) => text.includes(ASH_MENTION));
+    assert.ok(alert, "provenance alert posted");
+    assert.match(alert, /is not a deploy-free\.yml run/);
+    assert.match(alert, /repository other\/repo/);
+    assert.match(slack.find((text) => !text.includes(ASH_MENTION))!, /canary promoted \(prod\)/);
+    assert.equal(githubUrls.length, 1, "jobs endpoint is not queried for another repository's run");
+  });
+
+  it("prod Unknown (deployment) with a run-id lookup 404: posts an alert", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const status = { ...LIVE_DEPLOYMENT, created_on: "2026-12-20T08:17:59.470154Z", versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": "canary 02d9a91 run=50599794263 attempt=1 2026-12-20T08:17:59.000Z", "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ runStatus: 404, onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 2, "provenance alert plus the normal promoted post");
+    const alert = slack.find((text) => text.includes(ASH_MENTION));
+    assert.ok(alert, "provenance alert posted");
+    assert.match(alert, /could not query deploy-free\.yml run 50599794263/);
+    assert.match(alert, /404/);
+  });
+
+  it("prod Unknown (deployment) with a legacy message and differing metadata sha: matches the earlier run by execution window, no alert", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const metadataSha = "0b9126e";
+    const status = { ...LIVE_DEPLOYMENT, created_on: "2026-12-20T08:17:59.470154Z", versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": `canary ${metadataSha} 2026-12-20T08:17:59.000Z`, "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    const queued = {
+      id: 50600027918,
+      head_sha: metadataSha,
+      created_at: "2026-12-20T08:05:00Z",
+      run_started_at: "2026-12-20T08:18:40Z",
+      updated_at: "2026-12-20T08:20:30Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50600027918",
+      event: "workflow_run",
+    };
+    const earlier = {
+      id: 50599794263,
+      head_sha: "02d9a91",
+      created_at: "2026-12-20T08:04:00Z",
+      run_started_at: "2026-12-20T08:05:00Z",
+      updated_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263",
+      event: "workflow_run",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ workflowRuns: [queued], workflowRunsUnfiltered: [queued, earlier], onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const joined = logs.join("\n");
+    assert.match(joined, /matches deploy-free\.yml run 50599794263/);
+    assert.match(joined, /by execution window/);
+    assert.match(joined, /head_sha 02d9a91 differs from source sha 0b9126e/);
+    assert.equal(slack.length, 1, "only the normal promoted post");
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+  });
+
+  it("prod Unknown (deployment) with a legacy message and two runs covering created_on: posts one alert naming 2 runs", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const metadataSha = "0b9126e";
+    const status = { ...LIVE_DEPLOYMENT, created_on: "2026-12-20T08:17:59.470154Z", versions: [{ version_id: OLD, percentage: 100 }] };
+    const listOutput = [{ ...LIVE_VERSION, id: OLD, annotations: { "workers/message": `canary ${metadataSha} 2026-12-20T08:17:59.000Z`, "workers/triggered_by": "version_upload" } }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const queued = {
+      id: 50600027918,
+      head_sha: metadataSha,
+      created_at: "2026-12-20T08:05:00Z",
+      run_started_at: "2026-12-20T08:18:40Z",
+      updated_at: "2026-12-20T08:20:30Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50600027918",
+      event: "workflow_run",
+    };
+    const earlier = {
+      id: 50599794263,
+      head_sha: "02d9a91",
+      created_at: "2026-12-20T08:04:00Z",
+      run_started_at: "2026-12-20T08:05:00Z",
+      updated_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794263",
+      event: "workflow_run",
+    };
+    const earlier2 = {
+      id: 50599794264,
+      head_sha: "02d9a91",
+      created_at: "2026-12-20T08:04:00Z",
+      run_started_at: "2026-12-20T08:06:00Z",
+      updated_at: "2026-12-20T08:18:27Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50599794264",
+      event: "workflow_run",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ workflowRuns: [queued], workflowRunsUnfiltered: [queued, earlier, earlier2], onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 2, "provenance alert plus the normal promoted post");
+    const alert = slack.find((text) => text.includes(ASH_MENTION));
+    assert.ok(alert, "provenance alert posted");
+    assert.match(alert, /Reason: .*2 runs matched by execution window/);
+  });
+
+  it("upload message uses the checked-out source sha, run id and attempt, not the workflow metadata sha", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const logs: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      env: {
+        GITHUB_RUN_ID: "50599794263",
+        GITHUB_RUN_ATTEMPT: "1",
+        CANARY_SOURCE_SHA: "02d9a91",
+        GITHUB_SHA: "0b9126e",
+      },
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const upload = calls.find((args) => args.includes("versions") && args.includes("upload"));
+    assert.ok(upload, "upload ran");
+    const message = upload[upload.indexOf("--message") + 1]!;
+    assert.match(message, /^canary 02d9a91 run=50599794263 attempt=1 \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    assert.equal(message.includes("0b9126e"), false, "metadata sha must not be in the upload message");
+    const joined = logs.join("\n");
+    assert.match(joined, /source sha 02d9a91/);
+    assert.match(joined, /workflow metadata sha 0b9126e/);
+    assert.match(joined, /differs from source sha/);
   });
 });
 

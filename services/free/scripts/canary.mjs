@@ -383,22 +383,107 @@ export function parseDeploymentProvenance(json) {
   };
 }
 
-/** The sha from a canary upload message (`canary <sha> <iso>`), or null. */
-export function parseCanaryUploadMessage(message) {
-  if (typeof message !== "string") return null;
-  const match = /^canary\s+([0-9a-f]{7,40})(?:\s|$)/.exec(message.trim());
-  return match ? match[1] : null;
+/**
+ * Build the `wrangler versions upload --message` string. New messages carry the workflow run id
+ * and attempt so provenance can look up the exact run and job execution window; legacy messages
+ * stay `canary <sha> <iso>`. Total length is kept within 100 characters.
+ */
+export function buildCanaryUploadMessage({ sha, runId, runAttempt, now } = {}) {
+  const iso = new Date(now).toISOString();
+  const shaText = String(sha ?? "");
+  const runIdText = runId === undefined || runId === null ? "" : String(runId).trim();
+  const attemptText = runAttempt === undefined || runAttempt === null ? "" : String(runAttempt).trim();
+  const runPart = runIdText ? ` run=${runIdText}${attemptText ? ` attempt=${attemptText}` : ""}` : "";
+  const tail = `${runPart} ${iso}`;
+  let message = `canary ${shaText}${tail}`;
+  if (message.length > 100) {
+    const maxSha = Math.max(0, 100 - "canary ".length - tail.length);
+    message = `canary ${shaText.slice(0, maxSha)}${tail}`;
+    if (message.length > 100) message = message.slice(0, 100);
+  }
+  return message;
 }
 
-/** True when a deploy-free.yml run's head_sha matches and its window covers createdOn. */
+/**
+ * Resolve the checked-out source sha for the canary upload message. Never falls back to
+ * GITHUB_SHA for workflow_run events: there GITHUB_SHA is the workflow metadata sha (the
+ * default-branch tip), not the ref actions/checkout checked out.
+ */
+export function resolveCanarySourceSha(deps, env) {
+  const d = deps && typeof deps === "object" ? deps : {};
+  const e = env && typeof env === "object" ? env : {};
+  if (present(d.sha)) return String(d.sha).trim();
+  if (present(e.CANARY_SOURCE_SHA)) return String(e.CANARY_SOURCE_SHA).trim();
+  if (e.GITHUB_EVENT_NAME === "workflow_run") {
+    if (!present(e.GITHUB_EVENT_PATH)) return "";
+    try {
+      const event = JSON.parse(readFileSync(e.GITHUB_EVENT_PATH, "utf8"));
+      const headSha = event?.workflow_run?.head_sha;
+      return present(headSha) ? String(headSha).trim() : "";
+    } catch {
+      return "";
+    }
+  }
+  return present(e.GITHUB_SHA) ? String(e.GITHUB_SHA).trim() : "";
+}
+
+/** Parse a canary upload message into { sha, runId, runAttempt }, or null. */
+export function parseCanaryUploadProvenance(message) {
+  if (typeof message !== "string") return null;
+  const trimmed = message.trim();
+  const match = /^canary\s+([0-9a-f]{7,40})(?:\s|$)/.exec(trimmed);
+  if (!match) return null;
+  const rest = trimmed.slice(match[0].length);
+  const runMatch = /(?:^|\s)run=(\d+)(?=\s|$)/.exec(rest);
+  const attemptMatch = /(?:^|\s)attempt=(\d+)(?=\s|$)/.exec(rest);
+  return {
+    sha: match[1],
+    runId: runMatch ? runMatch[1] : null,
+    runAttempt: attemptMatch ? Number(attemptMatch[1]) : null,
+  };
+}
+
+/** The sha from a canary upload message (`canary <sha> ...`), or null. */
+export function parseCanaryUploadMessage(message) {
+  return parseCanaryUploadProvenance(message)?.sha ?? null;
+}
+
+/**
+ * True when a deploy-free.yml run's head_sha matches and its execution window covers createdOn.
+ * The window starts at run_started_at, not created_at: created_at includes queue time, so a later
+ * queued run must not match an earlier deployment.
+ */
 export function matchesDeployFreeRun(run, sha, createdOn) {
   if (!run || typeof run !== "object") return false;
   if (!present(sha) || !present(run.head_sha)) return false;
   if (String(run.head_sha).toLowerCase() !== String(sha).toLowerCase()) return false;
+  if (!present(run.run_started_at)) return false;
   const created = Date.parse(String(createdOn ?? ""));
-  const start = Date.parse(String(run.created_at ?? ""));
+  const start = Date.parse(String(run.run_started_at ?? ""));
   const end = Date.parse(String(run.updated_at ?? ""));
   if (!Number.isFinite(created) || !Number.isFinite(start) || !Number.isFinite(end)) return false;
+  return created >= start && created <= end;
+}
+
+/**
+ * True when a deploy-free.yml job's execution window covers createdOn. A null completed_at means
+ * the job is still running (no upper bound). When runAttempt is given the job's run_attempt must
+ * match it.
+ */
+export function matchesDeployFreeJob(job, createdOn, runAttempt = null) {
+  if (!job || typeof job !== "object") return false;
+  if (runAttempt !== null && runAttempt !== undefined) {
+    if (Number(job.run_attempt) !== Number(runAttempt)) return false;
+  }
+  if (!present(job.started_at)) return false;
+  const created = Date.parse(String(createdOn ?? ""));
+  const start = Date.parse(String(job.started_at ?? ""));
+  if (!Number.isFinite(created) || !Number.isFinite(start)) return false;
+  let end = Infinity;
+  if (job.completed_at !== null && job.completed_at !== undefined) {
+    end = Date.parse(String(job.completed_at));
+    if (!Number.isFinite(end)) return false;
+  }
   return created >= start && created <= end;
 }
 
@@ -833,7 +918,14 @@ async function readCurrentVersion(config, deps, log) {
 }
 
 async function uploadVersion(config, currentVersionId, deps, log) {
-  const message = `canary ${deps.sha ?? process.env.GITHUB_SHA ?? ""} ${new Date(deps.now()).toISOString()}`.trim();
+  const env = deps.env ?? process.env;
+  const sourceSha = resolveCanarySourceSha(deps, env);
+  const metadataSha = present(env.GITHUB_SHA) ? String(env.GITHUB_SHA).trim() : "";
+  const runId = present(env.GITHUB_RUN_ID) ? String(env.GITHUB_RUN_ID).trim() : "";
+  const runAttempt = present(env.GITHUB_RUN_ATTEMPT) ? String(env.GITHUB_RUN_ATTEMPT).trim() : "";
+  const message = buildCanaryUploadMessage({ sha: sourceSha, runId, runAttempt, now: deps.now() });
+  const differs = sourceSha && metadataSha && sourceSha.toLowerCase() !== metadataSha.toLowerCase();
+  log(`canary: uploading version with message "${message}" (source sha ${sourceSha || "(none)"}, workflow metadata sha ${metadataSha || "(none)"}, run ${runId || "(none)"}, attempt ${runAttempt || "(none)"}${differs ? "; workflow metadata sha differs from source sha" : ""})`);
   const result = await runWrangler(config, ["versions", "upload", "--message", message], deps, "wrangler versions upload");
   let newId = parseUploadedVersionId(`${result.stdout}\n${result.stderr}`);
   if (!newId) {
@@ -1025,9 +1117,9 @@ export async function runGate({ config, mode, currentVersionId, newVersionId, de
   return resultFor(decide(true), elapsed);
 }
 
-function runUrlFromEnv() {
-  return process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
-    ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+function runUrlFromEnv(env = process.env) {
+  return env.GITHUB_SERVER_URL && env.GITHUB_REPOSITORY && env.GITHUB_RUN_ID
+    ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`
     : undefined;
 }
 
@@ -1060,18 +1152,51 @@ async function readVersionListForProvenance(config, deps) {
   }
 }
 
-async function fetchDeployFreeRuns(config, sha, fetchImpl) {
-  if (!present(config.githubRepository)) return { ok: false, error: "GITHUB_REPOSITORY is not set" };
-  const base = String(config.githubApiUrl || "https://api.github.com").replace(/\/+$/, "");
-  const url = `${base}/repos/${config.githubRepository}/actions/workflows/deploy-free.yml/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`;
+function githubHeaders(config) {
   const headers = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
   if (present(config.githubToken)) headers.Authorization = `Bearer ${config.githubToken}`;
-  const response = await fetchJson(fetchImpl, url, { headers }, 20_000);
+  return headers;
+}
+
+function githubBase(config) {
+  return String(config.githubApiUrl || "https://api.github.com").replace(/\/+$/, "");
+}
+
+async function fetchDeployFreeRuns(config, sha, fetchImpl) {
+  if (!present(config.githubRepository)) return { ok: false, error: "GITHUB_REPOSITORY is not set" };
+  const base = githubBase(config);
+  const filter = present(sha) ? `head_sha=${encodeURIComponent(sha)}&` : "";
+  const url = `${base}/repos/${config.githubRepository}/actions/workflows/deploy-free.yml/runs?${filter}per_page=100`;
+  const response = await fetchJson(fetchImpl, url, { headers: githubHeaders(config) }, 20_000);
   if (response.error) return { ok: false, error: `GitHub Actions request failed: ${response.error}` };
   if (response.status !== 200) return { ok: false, error: `GitHub Actions answered ${response.status}${response.text ? `: ${firstLine(response.text, 120)}` : ""}` };
   const runs = response.body?.workflow_runs;
   if (!Array.isArray(runs)) return { ok: false, error: "GitHub Actions answer has no workflow_runs" };
   return { ok: true, runs };
+}
+
+async function fetchRunById(config, runId, fetchImpl) {
+  if (!present(config.githubRepository)) return { ok: false, error: "GITHUB_REPOSITORY is not set" };
+  const base = githubBase(config);
+  const url = `${base}/repos/${config.githubRepository}/actions/runs/${encodeURIComponent(String(runId))}`;
+  const response = await fetchJson(fetchImpl, url, { headers: githubHeaders(config) }, 20_000);
+  if (response.error) return { ok: false, error: `GitHub Actions request failed: ${response.error}` };
+  if (response.status !== 200) return { ok: false, error: `GitHub Actions answered ${response.status}${response.text ? `: ${firstLine(response.text, 120)}` : ""}` };
+  const run = response.body;
+  if (!run || typeof run !== "object" || Array.isArray(run)) return { ok: false, error: "GitHub Actions answer is not a run object" };
+  return { ok: true, run };
+}
+
+async function fetchRunJobs(config, runId, fetchImpl) {
+  if (!present(config.githubRepository)) return { ok: false, error: "GITHUB_REPOSITORY is not set" };
+  const base = githubBase(config);
+  const url = `${base}/repos/${config.githubRepository}/actions/runs/${encodeURIComponent(String(runId))}/jobs?per_page=100&filter=all`;
+  const response = await fetchJson(fetchImpl, url, { headers: githubHeaders(config) }, 20_000);
+  if (response.error) return { ok: false, error: `GitHub Actions request failed: ${response.error}` };
+  if (response.status !== 200) return { ok: false, error: `GitHub Actions answered ${response.status}${response.text ? `: ${firstLine(response.text, 120)}` : ""}` };
+  const jobs = response.body?.jobs;
+  if (!Array.isArray(jobs)) return { ok: false, error: "GitHub Actions answer has no jobs" };
+  return { ok: true, jobs };
 }
 
 /**
@@ -1100,24 +1225,70 @@ async function checkDeploymentProvenance({ config, currentVersionId, raw, deps, 
   } else {
     const entry = listed.entries.find((candidate) => candidate.id === currentVersionId);
     const message = entry?.message ?? "";
-    sha = parseCanaryUploadMessage(message);
+    const parsed = parseCanaryUploadProvenance(message);
+    sha = parsed?.sha ?? null;
     if (!entry) reason = `version ${currentVersionId} was not found in wrangler versions list`;
     else if (!sha) reason = `the current version's upload message is not a canary message: ${firstLine(message, 120) || "(empty)"}`;
-  }
-  if (sha) {
-    const gh = await fetchDeployFreeRuns(config, sha, deps.fetchImpl);
-    if (!gh.ok) {
-      reason = `could not query deploy-free.yml runs: ${gh.error}`;
-    } else {
-      runUrls = gh.runs
-        .filter((run) => present(run?.head_sha) && String(run.head_sha).toLowerCase() === sha.toLowerCase() && present(run?.html_url))
-        .map((run) => run.html_url);
-      const match = gh.runs.find((run) => matchesDeployFreeRun(run, sha, provenance.createdOn));
-      if (match) {
-        log(`canary: current deployment matches deploy-free.yml run ${match.id ?? "(unknown id)"}${match.html_url ? ` (${match.html_url})` : ""} for sha ${sha}`);
-        return;
+    else if (parsed.runId) {
+      const runId = parsed.runId;
+      const runAttempt = parsed.runAttempt;
+      const runResult = await fetchRunById(config, runId, deps.fetchImpl);
+      if (!runResult.ok) {
+        reason = `could not query deploy-free.yml run ${runId}: ${runResult.error}`;
+      } else {
+        const run = runResult.run;
+        if (present(run.html_url)) runUrls = [run.html_url];
+        const runHeadSha = present(run.head_sha) ? String(run.head_sha) : "";
+        const differs = runHeadSha && runHeadSha.toLowerCase() !== sha.toLowerCase();
+        log(`canary: deploy-free.yml run ${runId} head_sha ${runHeadSha || "(none)"}${differs ? ` (differs from source sha ${sha}; workflow_run metadata sha)` : ""}`);
+        if (String(run.id ?? "") !== String(runId)) {
+          reason = `deploy-free.yml run ${runId} lookup returned run ${run.id ?? "(unknown)"}`;
+        } else if (
+          !String(run.path || "").endsWith(".github/workflows/deploy-free.yml") ||
+          String(run.repository?.full_name || "").toLowerCase() !== String(config.githubRepository || "").toLowerCase()
+        ) {
+          reason = `deploy-free.yml run ${runId} is not a deploy-free.yml run for ${config.githubRepository} (path ${run.path || "(none)"}, repository ${run.repository?.full_name || "(none)"})`;
+        } else {
+          const jobsResult = await fetchRunJobs(config, runId, deps.fetchImpl);
+          if (!jobsResult.ok) {
+            reason = `could not query deploy-free.yml run ${runId} jobs: ${jobsResult.error}`;
+          } else {
+            const job = jobsResult.jobs.find((candidate) => matchesDeployFreeJob(candidate, provenance.createdOn, runAttempt));
+            if (job) {
+              log(`canary: current deployment matches deploy-free.yml run ${run.id ?? runId} job ${job.name ?? "(unknown)"}${job.html_url ? ` (${job.html_url})` : ""} for source sha ${sha}`);
+              return;
+            }
+            reason = `no job execution window covers deployment created_on ${provenance.createdOn || "(unknown)"} for deploy-free.yml run ${runId} (queue time is not counted)`;
+          }
+        }
       }
-      reason = `no deploy-free.yml run for sha ${sha} covers deployment created_on ${provenance.createdOn || "(unknown)"}`;
+    } else {
+      const gh = await fetchDeployFreeRuns(config, sha, deps.fetchImpl);
+      if (!gh.ok) {
+        reason = `could not query deploy-free.yml runs: ${gh.error}`;
+      } else {
+        runUrls = gh.runs
+          .filter((run) => present(run?.head_sha) && String(run.head_sha).toLowerCase() === sha.toLowerCase() && present(run?.html_url))
+          .map((run) => run.html_url);
+        const match = gh.runs.find((run) => matchesDeployFreeRun(run, sha, provenance.createdOn));
+        if (match) {
+          log(`canary: current deployment matches deploy-free.yml run ${match.id ?? "(unknown id)"}${match.html_url ? ` (${match.html_url})` : ""} for sha ${sha}`);
+          return;
+        }
+        // Legacy fallback: only handles messages without a run id; can be removed once the live version carries a run id.
+        const unfiltered = await fetchDeployFreeRuns(config, null, deps.fetchImpl);
+        if (!unfiltered.ok) {
+          reason = `no deploy-free.yml run for sha ${sha} covers deployment created_on ${provenance.createdOn || "(unknown)"}; unfiltered run list failed: ${unfiltered.error}`;
+        } else {
+          const windowMatches = unfiltered.runs.filter((run) => matchesDeployFreeRun(run, run?.head_sha, provenance.createdOn));
+          if (windowMatches.length === 1) {
+            const windowMatch = windowMatches[0];
+            log(`canary: current deployment matches deploy-free.yml run ${windowMatch.id ?? "(unknown id)"}${windowMatch.html_url ? ` (${windowMatch.html_url})` : ""} by execution window (head_sha ${windowMatch.head_sha} differs from source sha ${sha})`);
+            return;
+          }
+          reason = `no deploy-free.yml run for sha ${sha} covers deployment created_on ${provenance.createdOn || "(unknown)"}${windowMatches.length > 1 ? ` (${windowMatches.length} runs matched by execution window)` : ""}`;
+        }
+      }
     }
   }
 
@@ -1163,8 +1334,9 @@ export async function runCanary(config, deps = {}) {
     now,
     runSmoke: deps.runSmoke,
     sha: deps.sha,
+    env: deps.env ?? process.env,
   };
-  const runUrl = runUrlFromEnv();
+  const runUrl = runUrlFromEnv(d.env);
   const state = { currentVersionId: null, newVersionId: null, phase: "starting", updatedAt: new Date(now()).toISOString() };
   const saveState = (patch) => {
     Object.assign(state, patch, { updatedAt: new Date(now()).toISOString() });
