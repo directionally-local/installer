@@ -2604,8 +2604,8 @@ value outside the lists, `413` over 1 KB, `429` when rate-limited.
   account until a sign-in links one); a malformed one is dropped and the count still lands.
 - **Terminal funnel join (ENG-889).** `GET /admin/funnel` returns a `terminal` block:
   `{installs, loginsStarted, linked, accounts: {new, returning}, steps: {installed, cliStarted,
-  accountCreated, keyCreated, firstRequest}, conversion: {cliStarted, accountCreated, keyCreated,
-  firstRequest}}`. `installs`/`loginsStarted` count distinct install ids in the window's
+  accountCreated, keyCreated, firstRequest, firstOk}, conversion: {cliStarted, accountCreated,
+  keyCreated, firstRequest, firstOk}}`. `installs`/`loginsStarted` count distinct install ids in the window's
   `install_finished` / `cli_started` rows; when a `dl` sign-in (or a device sign-in carrying
   `install_id`) is approved, the account is written onto the `cli_started` row and every
   `install_finished` row with that install id (`funnel_events.account`). `linked` is the distinct
@@ -2613,7 +2613,7 @@ value outside the lists, `413` over 1 KB, `429` when rate-limited.
   `account_created` row at or after the install) and returning ones (the account existed before
   it). `steps` covers only the new accounts, each step counted when its row is at or after that
   account's install, so a returning account's earlier rows never count as a new sign-up;
-  `conversion` chains the new-account steps. Internal accounts are left out.
+  `conversion` chains the new-account steps. Internal accounts are left out. `firstRequest` counts a first recorded attempt (`first_request`, which can be a failed or abandoned request); `firstOk` counts the first successful (status ok) request (`first_ok_request`, ENG-890) and its conversion is `firstOk / firstRequest`.
 
 **GPU first run.** Before sign-in, Autopilot's GPU-aware first run counts its steps the same way:
 `POST /v1/telemetry/gpu {"event", "gpuVendor"?, "gpuModel"?, "gpuVramGb"?, "gpuCount"?, "answer"?,

@@ -195,10 +195,10 @@ export interface FunnelTerminalReport {
   linked: number;
   /** The linked accounts: new ones (an account_created row at or after the install) and returning ones. */
   accounts: { new: number; returning: number };
-  /** The new accounts, by step (each step's row at or after that account's install): installed, started a login, were created, got a key, made a first request. */
-  steps: { installed: number; cliStarted: number; accountCreated: number; keyCreated: number; firstRequest: number };
-  /** Each step's new accounts / the previous step's; null when the previous step has none. */
-  conversion: { cliStarted: number | null; accountCreated: number | null; keyCreated: number | null; firstRequest: number | null };
+  /** The new accounts, by step (each step's row at or after that account's install): installed, started a login, were created, got a key, made a first request, and had a first successful (status ok) request. */
+  steps: { installed: number; cliStarted: number; accountCreated: number; keyCreated: number; firstRequest: number; firstOk: number };
+  /** Each step's new accounts / the previous step's; `firstOk` is firstOk / firstRequest (the success share of the accounts that made a first attempt); null when the previous step has none. */
+  conversion: { cliStarted: number | null; accountCreated: number | null; keyCreated: number | null; firstRequest: number | null; firstOk: number | null };
 }
 
 /**
@@ -210,7 +210,7 @@ export interface FunnelTerminalReport {
  * sign-up, and is left out of the steps. For the new accounts, a step counts only when its row
  * happened at or after that account's install (so nothing an account did earlier counts), and
  * `steps` follows them through the later steps whenever they happened. Internal accounts are
- * left out, as everywhere in the funnel.
+ * left out, as everywhere in the funnel. `firstRequest` stays the first recorded attempt; `firstOk` is the accounts whose first successful (status ok) request (`first_ok_request`) is also after the install.
  */
 function terminalReport(sql: Sql, window: { since: number; until: number }): FunnelTerminalReport {
   const distinct = (event: string): number =>
@@ -228,7 +228,7 @@ function terminalReport(sql: Sql, window: { since: number; until: number }): Fun
       )
       .toArray()[0]?.n ?? 0;
   const row = sql
-    .exec<{ linked_accounts: number; installed: number; cli_started: number; account_created: number; key_created: number; first_request: number }>(
+    .exec<{ linked_accounts: number; installed: number; cli_started: number; account_created: number; key_created: number; first_request: number; first_ok: number }>(
       `WITH linked(account, installed_at) AS (
          SELECT f.account, MIN(f.at) FROM funnel_events f
           WHERE f.event = 'install_finished' AND f.install IS NOT NULL AND f.account IS NOT NULL
@@ -246,12 +246,13 @@ function terminalReport(sql: Sql, window: { since: number; until: number }): Fun
          (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'cli_started' AND e.account = c.account AND e.at >= c.installed_at)) AS cli_started,
          (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'account_created' AND e.account = c.account AND e.at >= c.installed_at)) AS account_created,
          (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'key_created' AND e.account = c.account AND e.at >= c.installed_at)) AS key_created,
-         (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'first_request' AND e.account = c.account AND e.at >= c.installed_at)) AS first_request`,
+         (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'first_request' AND e.account = c.account AND e.at >= c.installed_at)) AS first_request,
+         (SELECT COUNT(*) FROM cohort c WHERE EXISTS (SELECT 1 FROM funnel_events e WHERE e.event = 'first_ok_request' AND e.account = c.account AND e.at >= c.installed_at)) AS first_ok`,
       window.since,
       window.until,
     )
     .toArray()[0];
-  const steps = { installed: row?.installed ?? 0, cliStarted: row?.cli_started ?? 0, accountCreated: row?.account_created ?? 0, keyCreated: row?.key_created ?? 0, firstRequest: row?.first_request ?? 0 };
+  const steps = { installed: row?.installed ?? 0, cliStarted: row?.cli_started ?? 0, accountCreated: row?.account_created ?? 0, keyCreated: row?.key_created ?? 0, firstRequest: row?.first_request ?? 0, firstOk: row?.first_ok ?? 0 };
   const returning = Math.max(0, (row?.linked_accounts ?? 0) - steps.installed);
   const rate = (part: number, whole: number): number | null => (whole === 0 ? null : Math.round((part / whole) * 10_000) / 10_000);
   return {
@@ -265,6 +266,7 @@ function terminalReport(sql: Sql, window: { since: number; until: number }): Fun
       accountCreated: rate(steps.accountCreated, steps.cliStarted),
       keyCreated: rate(steps.keyCreated, steps.accountCreated),
       firstRequest: rate(steps.firstRequest, steps.keyCreated),
+      firstOk: rate(steps.firstOk, steps.firstRequest),
     },
   };
 }
