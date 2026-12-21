@@ -454,6 +454,18 @@ describe("referral months: no coupon stacking", () => {
     assert.equal(promo.get("subscription_data[metadata][referralPath]"), null);
   });
 
+  it("uses the configured coupon id on the promo path and none on the referral path", async () => {
+    const { service, stripe } = await world({ CARD_TRIAL: "false", PROMO_COUPON_ID: "dlnew-first-month-50" });
+    stripe.coupons.set("dlnew-first-month-50", 50);
+    service.clock.now = NOW;
+    const promo = await checkoutForm(service, stripe, { firstTouch: touch("invite", "referral"), lastTouch: touch("invite", "referral"), referralOffer: "promo" });
+    assert.equal(promo.get("discounts[0][coupon]"), "dlnew-first-month-50");
+    assert.equal(promo.get("metadata[referralPath]"), null);
+    const referral = await checkoutForm(service, stripe, { firstTouch: touch("invite", "referral"), lastTouch: touch("invite", "referral"), referralOffer: "month2" });
+    assert.equal(referral.get("discounts[0][coupon]"), null);
+    assert.equal(referral.get("metadata[referralPath]"), "month2");
+  });
+
   it("a non-referral visit sending referralOffer month2 keeps the normal promo path and no marker", async () => {
     const { service, stripe } = await world({ CARD_TRIAL: "false" });
     service.clock.now = NOW;
@@ -478,6 +490,43 @@ describe("referral months: no coupon stacking", () => {
     const outside = await checkoutForm(late, lateStripe, { firstTouch: touch("invite", "referral"), lastTouch: touch("invite", "referral"), referralOffer: "promo" });
     assert.equal(outside.get("discounts[0][coupon]"), null);
     assert.equal(outside.get("metadata[referralPath]"), "month2");
+  });
+
+  it("when free months are off, invite visits keep the configured promo and no referral marker", async () => {
+    const { service, stripe } = await world({ CARD_TRIAL: "false", REFERRAL_MONTHS_MAX: "0", PROMO_COUPON_ID: "dlnew-first-month-50" });
+    stripe.coupons.set("dlnew-first-month-50", 50);
+    service.clock.now = NOW;
+    for (const referralOffer of [undefined, "month2", "promo"]) {
+      const form = await checkoutForm(service, stripe, {
+        firstTouch: touch("invite", "referral"),
+        lastTouch: touch("invite", "referral"),
+        ...(referralOffer ? { referralOffer } : {}),
+      });
+      assert.equal(form.get("discounts[0][coupon]"), "dlnew-first-month-50", String(referralOffer));
+      assert.equal(form.get("metadata[promo]"), "dlnew-first-month-50");
+      assert.equal(form.get("metadata[referralPath]"), null);
+      assert.equal(form.get("subscription_data[metadata][referralPath]"), null);
+    }
+    const plans = await service.request("GET", "/web/plans", { headers: DL });
+    assert.equal(plans.status, 200);
+    assert.deepEqual(((await plans.json()) as { referralMonths: unknown }).referralMonths, { available: false });
+    // A refused coupon must not quietly re-enable the disabled free-month offer.
+    stripe.coupons.clear();
+    const refused = await checkoutForm(service, stripe, { firstTouch: touch("invite", "referral"), referralOffer: "promo" });
+    assert.equal(refused.get("discounts[0][coupon]"), null);
+    assert.equal(refused.get("metadata[referralPath]"), null);
+    assert.equal(refused.get("subscription_data[metadata][referralPath]"), null);
+  });
+
+  it("advertises free-month availability only while the runtime switch is on", async () => {
+    const { service } = await world();
+    const plans = await service.request("GET", "/web/plans", { headers: DL });
+    assert.equal(plans.status, 200);
+    assert.deepEqual(((await plans.json()) as { referralMonths: unknown }).referralMonths, { available: true });
+    const changed = await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { referralMonthsMax: 0 } });
+    assert.equal(changed.status, 200);
+    const off = await service.request("GET", "/web/plans", { headers: DL });
+    assert.deepEqual(((await off.json()) as { referralMonths: unknown }).referralMonths, { available: false });
   });
 
   it("refuses an unknown referralOffer with 400 invalid_request", async () => {
@@ -534,6 +583,19 @@ describe("referral months: no stacking on the promo path (ENG-932)", () => {
     // A redelivery credits nothing more either.
     await friendPays(service, stripe, session, 1000);
     assert.equal(credits(service).length, 1);
+  });
+
+  it("with referralInviterOnPromoPath on, the cap still applies to promo-path invites", async () => {
+    const { service, stripe } = await world({ CARD_TRIAL: "false", REFERRAL_INVITER_ON_PROMO_PATH: "true", REFERRAL_MONTHS_MAX: "1" });
+    service.clock.now = NOW;
+    const inviterCustomer = await payingInviter(service, stripe);
+    const first = await promoPathFriend(service, stripe, GH.buyer, GH.friend, "plus");
+    assert.deepEqual(credits(service).map(credit), [
+      { customer: inviterCustomer, amount: -700, key: `ref-month-inviter-${stripe.subscriptions.get(first.session.subscription!)!.latest_invoice}` },
+    ]);
+    const second = await promoPathFriend(service, stripe, GH.buyer, GH.short, "plus");
+    assert.equal((await friendPays(service, stripe, second.session, 1000)).status, 200);
+    assert.equal(credits(service).length, 1, "the second promo-path invite is capped");
   });
 
   it("with referralInviterOnPromoPath on, the referral path still credits both sides", async () => {

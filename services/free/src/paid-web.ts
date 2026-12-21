@@ -247,6 +247,8 @@ async function webPlans(c: Ctx): Promise<Response> {
       promo: promoView(config, c.now()),
     }),
     trials: trialsOffer(config, budgets),
+    // ENG-932: pages must not offer a free month while the runtime switch is off.
+    referralMonths: { available: config.referralMonthsMax > 0 },
     // dl.new's Free plan (free-plan.ts), only while its switch is on: the plan step's one no-card option.
     ...(freePlanOn(config) ? { freePlan: freePlanOffer(config, capacityFull((await directory(c).freePlanWeek(c.now())).usd, config)) } : {}),
     // Which optional sign-ins are on: the pages show "Continue with Google" only when `google` is true.
@@ -363,7 +365,8 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   // ENG-753: an account already paying for a plan gets list price on an additional subscription.
   const promoCoupon = isFastPlan(plan) || isLitePlan(plan) || (plan === "max" && seatsFlow) || signedInActive ? undefined : activePromoCoupon(config, c.now());
   const referralOffer = body.referralOffer === "promo" || body.referralOffer === "month2" ? body.referralOffer : undefined;
-  const promoPath = referral ? referralOffer === "promo" && promoCoupon !== undefined : true;
+  const referralMonthsOn = config.referralMonthsMax > 0;
+  const promoPath = !referral || !referralMonthsOn || (referralOffer === "promo" && promoCoupon !== undefined);
   let referralMarker = referral && !promoPath ? REFERRAL_PATH_MARKER : undefined;
   let coupon = promoPath ? promoCoupon : undefined;
   // A card trial (trials.ts) while its budget has room: $0 now, and the offer's coupon goes on the
@@ -406,7 +409,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       const refused = coupon;
       coupon = undefined;
       // ENG-932: a referral visit whose promo coupon Stripe refused falls back to the referral path.
-      if (referral) referralMarker = REFERRAL_PATH_MARKER;
+      if (referral && referralMonthsOn) referralMarker = REFERRAL_PATH_MARKER;
       await promoRefused(c, refused, error);
       return create(termsConsent, undefined);
     }

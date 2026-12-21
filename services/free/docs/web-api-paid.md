@@ -60,6 +60,7 @@ No auth. What the plan cards show.
 ```
 
 - `signIn.google`: "Continue with Google" is on (§ 2, Google); the pages hide its button when false.
+- `referralMonths.available`: whether paid referral free months are enabled (`referralMonthsMax > 0`). Pages show the invite-offer picker only when true; missing means unavailable (older service). This is availability, not an individual buyer's reward eligibility.
 
 - `tokensPerWeek` is **real** tokens at the assumed caching mix (what the page shows, always with
   `caching.label`); `countedTokensPerWeek` is what is enforced. Both come from part B's
@@ -125,7 +126,9 @@ error (treated as signed out).
   other value). `"promo"` = the 50%-off launch-offer coupon on the session, no referral marker.
   `"month2"` (or omitted, as older pages send) = the referral path: no launch-offer coupon, and
   `metadata[referralPath]=month2` on both the Session and `subscription_data.metadata`. Exactly
-  one applies: a referred buyer never gets both. If `"promo"` is asked for when no coupon is
+  one applies: a referred buyer never gets both. When `referralMonthsMax <= 0`, invite visits
+  always use normal promo eligibility (even with `"month2"` or no selection), and never receive a
+  referral marker, including after a coupon refusal. If `"promo"` is asked for when no coupon is
   available on this Checkout (offer off, Fast or Lite plan, Max teams flow, account already
   paying, or Stripe refuses the coupon), the referral path is used. Non-referred buyers are
   unchanged: the promo coupon as above and no marker. The invitee's month-2-free credit (paid
