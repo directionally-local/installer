@@ -244,6 +244,8 @@ export type RegistrySettingsConfig = {
   tierEvaluationIntervalMs: number;
   /** ENG-904: consecutive evaluations above/below the floor needed to recover or demote a provider. */
   tierSwitchEvaluations: number;
+  /** ENG-815: percent tok/s a challenger must beat the tier's current first choice by before the first choice moves (default 25; 0 = no margin). */
+  tierSwitchSpeedMarginPercent: number;
   /** ENG-904: the recent-traffic window (ms) for the tier speed measure (30 to 60 minutes; default 45). */
   tierMeasureWindowMs: number;
   /** ENG-904: Ultra Fast measured median target (tok/s); monitoring only in this slice. */
@@ -427,6 +429,8 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "tierExcludeFromFirst.free": ["inferact", "relace", "fireworks"],
   tierEvaluationIntervalMs: 5 * 60_000,
   tierSwitchEvaluations: 2,
+  // ENG-815 cache-aware routing: the tier first choice only moves when the challenger is 25% faster.
+  tierSwitchSpeedMarginPercent: 25,
   tierMeasureWindowMs: 45 * 60_000,
   ultraTargetTps: 1200,
   ultraFloorTps: 800,

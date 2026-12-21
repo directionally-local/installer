@@ -237,6 +237,8 @@ export const RUNTIME_SETTINGS = {
   tierEvaluationIntervalMs: { kind: "count", env: "TIER_EVALUATION_INTERVAL_MS" },
   /** ENG-904: consecutive evaluations above/below the floor needed to recover or demote a provider (default 2). */
   tierSwitchEvaluations: { kind: "count", env: "TIER_SWITCH_EVALUATIONS" },
+  /** ENG-815: percent tok/s a challenger must beat the tier's current first choice by before the first choice moves (default 25; 0 disables the margin). */
+  tierSwitchSpeedMarginPercent: { kind: "count", env: "TIER_SWITCH_SPEED_MARGIN_PERCENT" },
   /** ENG-904: recent-traffic window (ms) for the tier speed measure, 30 to 60 minutes (default 2700000); clamped to that range. */
   tierMeasureWindowMs: { kind: "count", env: "TIER_MEASURE_WINDOW_MS" },
   /** ENG-904: Ultra Fast measured speed target (tok/s, default 1200); monitoring only in this slice. */

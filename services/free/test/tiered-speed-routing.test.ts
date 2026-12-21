@@ -529,10 +529,23 @@ const advance = (service: Service) => {
 };
 
 let ips = 0;
-const chat = async (service: Service, githubId: number, login: string) => {
+const chat = async (service: Service, githubId: number, login: string, content = "hello") => {
   const token = (await service.signIn({ id: githubId, login })).access_token;
-  return service.request("POST", "/v1/chat/completions", { token, ip: `10.94.${Math.floor(++ips / 250) % 250}.${ips % 250}`, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } });
+  return service.request("POST", "/v1/chat/completions", { token, ip: `10.94.${Math.floor(++ips / 250) % 250}.${ips % 250}`, body: { model: MODEL, messages: [{ role: "user", content }] } });
 };
+
+// ENG-815 cache-aware routing: tiers default to a 25% switch-speed margin so small speed gains
+// never move the tier's first choice. Set the margin to 0 to keep the ENG-904 floor behaviour.
+const PAID_ENV_NO_MARGIN = { OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", TIERED_SPEED_ROUTING: "true", ...ALL_ON, LUMINAL_CREDIT_USD: "0", TIER_SWITCH_SPEED_MARGIN_PERCENT: "0" };
+
+async function worldNoMargin(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
+  const service = await createService({ ...PAID_ENV_NO_MARGIN, ...vars });
+  const admin = await adminCookie(service);
+  return { service, admin };
+}
+
+let newChats = 0;
+const newChat = (service: Service, githubId: number, login: string) => chat(service, githubId, login, `conversation-${++newChats}`);
 
 const PAID_ENV = { OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", TIERED_SPEED_ROUTING: "true", ...ALL_ON, LUMINAL_CREDIT_USD: "0" };
 
@@ -644,26 +657,26 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
   });
 
   it("hysteresis end to end: one slow evaluation does not flip the first choice; demote after 2, recover after 2; traffic in the window overrides probes", async () => {
-    const { service } = await tieredWorld();
+    const { service } = await worldNoMargin();
     await subscribe(service, "plus", 100);
     // Inferact fast (350), Relace just under the internal 300 floor (280), paid: both qualify.
     const start = service.clock.now;
     setProbes(service, [...probeSet({ inferact: 350, relace: 280, deepinfra: 140, openrelay: 75 }, start)]);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.equal(lastUpstream(service), "inferact");
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 0 });
 
     // One slow evaluation for Inferact (120 tok/s): not demoted yet (streak 1), still first choice.
     advance(service);
     setProbes(service, probeSet({ inferact: 120, relace: 280, deepinfra: 140, openrelay: 75 }, service.clock.now));
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 1 });
     assert.equal(lastUpstream(service), "inferact");
     assert.equal(orderRow(service, "paid").first_choice, "inferact");
 
     // Second consecutive slow evaluation: Inferact is demoted; Relace (280, above the paid floor) takes over.
     advance(service);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 0 });
     assert.equal(lastUpstream(service), "relace");
     assert.equal(orderRow(service, "paid").first_choice, "relace");
@@ -671,11 +684,11 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
     // Inferact recovers (350): one good evaluation is not enough; it returns after the second.
     advance(service);
     setProbes(service, probeSet({ inferact: 350, relace: 280, deepinfra: 140, openrelay: 75 }, service.clock.now));
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 1 });
     assert.equal(lastUpstream(service), "relace");
     advance(service);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 0 });
     assert.equal(lastUpstream(service), "inferact");
 
@@ -685,7 +698,7 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
     insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: now - 30_000 + i * 100, provider: "inferact", completion: 320, ttft: 200, latency: 1200 })));
     // 320 tokens in 1000 ms = 320 tok/s.
     advance(service);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     const row = tierRow(service, "paid", "inferact");
     assert.equal(row.source, "traffic");
     assert.equal(row.samples, 10);
@@ -693,10 +706,10 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
   });
 
   it("ENG-939: all failing in the window plus good 24h probes = demoted after 2 evaluations", async () => {
-    const { service } = await tieredWorld();
+    const { service } = await worldNoMargin();
     await subscribe(service, "plus", 100);
     setProbes(service, probeSet({ inferact: 395, relace: 260 }, service.clock.now));
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.equal(lastUpstream(service), "inferact");
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 0 });
 
@@ -710,22 +723,22 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
     insertRequest(db, Array.from({ length: 12 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "inferact", error: 1, status: "upstream_error", completion: 0 })));
 
     advance(service);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 1 });
     assert.equal(lastUpstream(service), "relace");
 
     advance(service);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 0 });
     assert.equal(lastUpstream(service), "relace");
     assert.equal(orderRow(service, "paid").first_choice, "relace");
   });
 
   it("ENG-939: a failing provider with plenty of completed traffic is demoted after 2 evaluations and recovers after 2 good checks", async () => {
-    const { service } = await tieredWorld();
+    const { service } = await worldNoMargin();
     await subscribe(service, "plus", 100);
     setProbes(service, probeSet({ inferact: 395, relace: 260 }, service.clock.now));
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.equal(lastUpstream(service), "inferact");
 
     const db = dbOf(service);
@@ -734,12 +747,12 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
     insertRequest(db, Array.from({ length: 5 }, (_, i) => ({ at: now - 50_000 + i * 1000, provider: "inferact", error: 1, status: "upstream_error", completion: 0 })));
 
     advance(service);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 1 });
     assert.equal(lastUpstream(service), "inferact");
 
     advance(service);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 0 });
     assert.equal(lastUpstream(service), "relace");
     assert.equal(orderRow(service, "paid").first_choice, "relace");
@@ -749,11 +762,11 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
     const recoveryNow = service.clock.now;
     insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: recoveryNow - 60_000 + i * 1000, provider: "inferact", completion: 350, ttft: 200, latency: 1200 })));
     advance(service);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 1 });
     assert.equal(lastUpstream(service), "relace");
     advance(service);
-    assert.equal((await chat(service, 100, "alice")).status, 200);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 0 });
     assert.equal(lastUpstream(service), "inferact");
   });
