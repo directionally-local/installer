@@ -440,6 +440,8 @@ describe("upstream telemetry, dashboard and alerts", () => {
     assert.equal(timing.ttfb_ms, 1000);
     assert.equal(timing.ttft_ms, 1000);
 
+    const { refreshDashboardCsvCache } = await import("../src/app.js");
+    await refreshDashboardCsvCache(service.env as never, () => service.clock.now);
     const csv = await (await service.request("GET", "/admin/dashboard/upstreams.csv", { headers: { cookie: await adminCookie(service) } })).text();
     const lines = csv.trim().split("\r\n").map((line) => line.split(","));
     const header = lines[0]!;

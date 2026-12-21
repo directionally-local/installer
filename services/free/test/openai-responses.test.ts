@@ -232,6 +232,8 @@ describe("GPT-6 through OpenAI's Responses API", () => {
     const { service, token, adminToken } = await member();
     service.setOpenAI(() => openaiResponse(responsesUsage(1_000_000, 1_000_000, 500_000, 400_000)));
     assert.equal((await chat(service, token, { model: "gpt-6-luna" })).status, 200);
+    const { refreshDashboardCsvCache } = await import("../src/app.js");
+    await refreshDashboardCsvCache(service.env as never, () => service.clock.now);
     const csv = await (await service.request("GET", "/admin/dashboard/upstreams.csv", { headers: { cookie: await adminCookie(service) } })).text();
     const lines = csv.trim().split("\n").map((line) => line.split(","));
     const creditUsd = lines[0]!.indexOf("credit_usd");

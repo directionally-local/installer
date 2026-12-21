@@ -48,6 +48,10 @@ function parseCsv(text: string): Array<Record<string, string>> {
 }
 
 async function csv(service: Service, cookie: string, table: string, query = ""): Promise<Array<Record<string, string>>> {
+  if (table === "referrals" || table === "upstreams") {
+    const { refreshDashboardCsvCache } = await import("../src/app.js");
+    await refreshDashboardCsvCache(service.env as never, () => service.clock.now);
+  }
   const response = await service.request("GET", `/admin/dashboard/${table}.csv${query}`, { headers: { cookie } });
   assert.equal(response.status, 200, table);
   assert.match(response.headers.get("content-type")!, /^text\/csv/);
@@ -611,7 +615,7 @@ describe("admin dashboard install funnel", () => {
 describe("admin dashboard privacy", () => {
   // Columns that hold anything but counts, tokens, cost, time or who: never read by the dashboard.
   const FORBIDDEN = ["props", "session_id", "type", "model", "status", "received_at", "latency_ms", "note", "code_hash", "device_id", "old_value", "new_value", "changed_by_login"];
-  const TABLES = new Set(["daily_activity", "people", "grants", "spend_weeks", "settings", "json_each", "queue", "queue_runs", "referrals", "subscriptions", "payments", "upstream_daily", "upstream_people", "upstream_timings", "download_daily", "install_daily", "refused_days", "provider_credit_weeks", "share_weeks"]);
+  const TABLES = new Set(["daily_activity", "people", "grants", "spend_weeks", "settings", "json_each", "queue", "queue_runs", "referrals", "subscriptions", "payments", "upstream_daily", "upstream_people", "upstream_timings", "download_daily", "install_daily", "refused_days", "provider_credit_weeks", "share_weeks", "dashboard_csv_cache"]);
 
   it("reads only allowed tables and columns", async () => {
     const { DASHBOARD_COLUMNS } = await import("../src/dashboard-data.js");
@@ -663,7 +667,7 @@ describe("admin dashboard privacy", () => {
       const allowedIn = (columns: Readonly<Record<string, readonly string[]>>) =>
         new Set(Object.entries({ ...columns, json_each: ["value"] }).flatMap(([table, list]) => [...list, ""].map((column) => `${table}.${column}`)));
       // The gate's table is read too, so its columns are held to a list: upstream, model and at.
-      const allowed = allowedIn({ ...DASHBOARD_COLUMNS, upstream_last_ok: ["upstream", "model", "at"] });
+      const allowed = allowedIn({ ...DASHBOARD_COLUMNS, upstream_last_ok: ["upstream", "model", "at"], dashboard_csv_cache: ["name", "body", "built_at"] });
       for (const read of new Set(reads)) {
         const [table] = read.split(".");
         if (table === "null" || table === "undefined") continue; // subquery and CTE columns

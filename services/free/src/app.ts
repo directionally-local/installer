@@ -41,7 +41,7 @@ import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
 import { liveDashboard } from "./live-dashboard.js";
-import { dashboardCsv, deniedPage, earlyAccessCsv, healthCsv, isCsvTable, isHealthCsvTable, noGithubCsv, signedInPage, signInPage, toolsPage, type SpendView, type ToolsState } from "./dashboard-page.js";
+import { dashboardCsv, dashboardHeaders, deniedPage, earlyAccessCsv, healthCsv, isCsvTable, isHealthCsvTable, noGithubCsv, signedInPage, signInPage, toolsPage, type SpendView, type ToolsState } from "./dashboard-page.js";
 import { AGENT_PICK_MAX_BYTES, AGENT_PICK_PATH, parseAgentPick, requestAgent } from "./agent-picks.js";
 import { parseSelfTestReport, SELFTEST_MAX_BYTES, SELFTEST_PATH, SELFTEST_PER_HOUR } from "./selftest-report.js";
 import { AGENT_REQUEST_MAX_BYTES, AGENT_REQUEST_PATH, agentRequestEmail, agentRequestsJson, parseAgentRequest, type AgentRequestAccount } from "./agent-request.js";
@@ -633,6 +633,12 @@ export function createHandler(options: HandlerOptions = {}): {
           await backfillRequestFinance(env);
         } catch (error) {
           console.error("request finance backfill: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-926: refresh the cached admin dashboard CSVs (referrals, upstreams) once per tick.
+        try {
+          await refreshDashboardCsvCache(env, now);
+        } catch (error) {
+          console.error("dashboard csv cache: run failed", error instanceof Error ? error.name : "error");
         }
         // Mondays from 01:30 UTC through Tuesday, it carries on the weekly_reset email where the
         // daily run stopped (nothing on other days, without touching the Directory).
@@ -4268,6 +4274,51 @@ async function pruneRawLogs(env: Env, now: () => number): Promise<void> {
 async function backfillRequestFinance(env: Env): Promise<void> {
   const directoryStub = env.DIRECTORY.getByName("directory");
   await directoryStub.backfillRequestFinance(REQUEST_FINANCE_BACKFILL_ROWS);
+}
+
+/** ENG-926: builds the cached admin dashboard CSVs (referrals, upstreams) from one dashboard() read. */
+async function buildDashboardCsvBodies(
+  directoryStub: ReturnType<typeof directory>,
+  envConfig: FreeConfig,
+  config: FreeConfig,
+  paused: boolean,
+  now: number,
+  topWeek?: number,
+): Promise<Record<"referrals" | "upstreams", string>> {
+  const [data, spend] = await Promise.all([
+    directoryStub.dashboard({
+      now,
+      adminIds: [...envConfig.adminGithubIds],
+      limits: {
+        weeklyTokens: config.weeklyTokens,
+        weeklyUsd: config.perPersonWeeklyUsdCap ?? null,
+        levels: { basicTokens: config.basicWeeklyTokens, basicUsd: config.basicWeeklyUsdCap ?? null, starterTokens: config.starterWeeklyTokens, starterUsd: config.starterWeeklyUsdCap ?? null },
+      },
+      policy: policyOf(envConfig),
+      ...(topWeek !== undefined && Number.isFinite(topWeek) ? { topWeek } : {}),
+    }),
+    directoryStub.spend(now),
+  ]);
+  const view = spendView(envConfig, config, paused, spend);
+  return {
+    referrals: await dashboardCsv("referrals", data, view).text(),
+    upstreams: await dashboardCsv("upstreams", data, view).text(),
+  };
+}
+
+/** ENG-926: refreshes the cached admin dashboard CSVs from the 10-minute tick. */
+export async function refreshDashboardCsvCache(env: Env, now: () => number): Promise<void> {
+  const envConfig = readFreeConfig(env as unknown as Record<string, unknown>);
+  const directoryStub = env.DIRECTORY.getByName("directory");
+  const at = now();
+  const gate = await directoryStub.gate(at);
+  const config = applyOverrides(envConfig, gate.overrides);
+  const paused = envConfig.paused || gate.paused;
+  const bodies = await buildDashboardCsvBodies(directoryStub, envConfig, config, paused, at);
+  await Promise.all([
+    directoryStub.saveDashboardCsv("referrals", bodies.referrals, at),
+    directoryStub.saveDashboardCsv("upstreams", bodies.upstreams, at),
+  ]);
 }
 
 async function runProbes(env: Env, fetcher: Fetch, now: () => number, at: number): Promise<void> {
@@ -10648,6 +10699,21 @@ async function adminWeb(c: Ctx, path: string, method: string): Promise<Response>
   // Any other view (the old Simple, Full and Health ones included) is the home page.
   if (csv === undefined) return adminHomeResponse(c, config, paused, now, identity.login, viaCookie);
   if (!isCsvTable(csv)) return apiError(404, "not_found", `GET ${c.url.pathname} isn't a route.`);
+  if (csv === "referrals" || csv === "upstreams") {
+    const cached = await directory(c).dashboardCsv(csv);
+    if (!cached || cached.body.length === 0) {
+      return apiError(503, "cache_building", "The dashboard CSV cache is still building. Retry shortly.", {}, { "retry-after": "120" });
+    }
+    return new Response(cached.body, {
+      status: 200,
+      headers: {
+        "content-type": "text/csv; charset=utf-8",
+        "content-disposition": `attachment; filename="free-${csv}-${isoDay(now)}.csv"`,
+        "x-dashboard-csv-built-at": String(cached.builtAt),
+        ...dashboardHeaders(),
+      },
+    });
+  }
   if (csv === "early-access") return earlyAccessCsv(await directory(c).earlyAccessLeads(), now);
   if (csv === "no-github" || csv === "no-github-clicks") return noGithubCsv(csv, await directory(c).noGithub({ from: 0, until: Math.floor(now / DAY_MS) * DAY_MS + DAY_MS }), now);
   if (csv === "web-signup") return webFunnelCsvResponse(c);
@@ -10672,7 +10738,7 @@ async function adminWeb(c: Ctx, path: string, method: string): Promise<Response>
     }),
     directory(c).spend(now),
   ]);
-  return dashboardCsv(csv, data, spendView(c, config, paused, spend));
+  return dashboardCsv(csv, data, spendView(c.config, config, paused, spend));
 }
 
 /** GET /admin: the home page, from the Directory's admin-home reads and the spend counters. */
@@ -10685,7 +10751,7 @@ async function adminHomeResponse(c: Ctx, config: FreeConfig, paused: boolean, no
     directory(c).refusals(Math.floor(now / DAY_MS) - 29),
     directory(c).agentsReport({ now, days: 30, adminIds: [...c.config.adminGithubIds] }),
   ]);
-  const view = spendView(c, config, paused, spend);
+  const view = spendView(c.config, config, paused, spend);
   return adminHomePage({
     data,
     spend: view,
@@ -10716,7 +10782,7 @@ async function adminHomeResponse(c: Ctx, config: FreeConfig, paused: boolean, no
 }
 
 /** The dashboard's spend, caps and settings, from the effective config and the spend counters. */
-function spendView(c: Ctx, config: FreeConfig, paused: boolean, spend: SpendSummary): SpendView {
+function spendView(envConfig: FreeConfig, config: FreeConfig, paused: boolean, spend: SpendSummary): SpendView {
   return {
     weekUsd: spend.spentUsd,
     totalUsd: spend.totalSpentUsd,
@@ -10726,7 +10792,7 @@ function spendView(c: Ctx, config: FreeConfig, paused: boolean, spend: SpendSumm
     totalCapUsd: config.globalTotalUsdCap ?? null,
     resetsAt: spend.resetsAt,
     paused,
-    pausedByEnv: c.config.paused,
+    pausedByEnv: envConfig.paused,
     openAdmission: config.openAdmission,
     requireGithubActivity: config.requireGithubActivity,
     maxActiveUsers: config.maxActiveUsers,
@@ -10735,10 +10801,10 @@ function spendView(c: Ctx, config: FreeConfig, paused: boolean, spend: SpendSumm
     deepseekWeeklyUsd: config.deepseekWeeklyUsdCap ?? null,
     queueThreshold: config.queueThreshold,
     primaryUpstream: config.primaryUpstream,
-    luminalConfigured: c.config.luminalApiKey !== undefined,
-    serving: chooseUpstream(config.primaryUpstream, c.config) ?? "none",
-    openRouterConfigured: c.config.openRouterApiKey !== undefined,
-    openaiConfigured: c.config.openaiApiKey !== undefined,
+    luminalConfigured: envConfig.luminalApiKey !== undefined,
+    serving: chooseUpstream(config.primaryUpstream, envConfig) ?? "none",
+    openRouterConfigured: envConfig.openRouterApiKey !== undefined,
+    openaiConfigured: envConfig.openaiApiKey !== undefined,
     creditUsd: config.luminalCreditUsd,
     creditUsedUsd: spend.creditUsedUsd,
     creditWeekUsd: spend.creditWeekUsd,

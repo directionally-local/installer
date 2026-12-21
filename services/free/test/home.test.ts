@@ -338,6 +338,8 @@ describe("home: the page", () => {
     const strip = (html: string) => html.replace(/[0-9a-f]{32}/g, "");
     const home = strip(await page(service, cookie));
     for (const view of ["simple", "full", "health", "nope"]) assert.equal(strip(await page(service, cookie, `/admin?view=${view}`)), home, view);
+    const { refreshDashboardCsvCache } = await import("../src/app.js");
+    await refreshDashboardCsvCache(service.env as never, () => service.clock.now);
     for (const table of CSV_TABLES) {
       const response = await service.request("GET", `/admin/dashboard/${table}.csv`, { headers: { cookie } });
       assert.equal(response.status, 200, table);
