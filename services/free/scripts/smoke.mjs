@@ -537,7 +537,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
           const detailBase = () => `${model} route=${route} status=${status} latency=${latency}ms`;
           const result = (ok, suffix = "") => ({ ok, detail: suffix ? `${detailBase()} ${suffix}` : detailBase(), model, route, status, latency_ms: latency });
           if (!key) {
-            latency = Math.max(0, Math.round(clock() - started));
+            // ENG-954: no request is made, so the latency is 0 (never a clock-dependent rounding).
             return result(false, `missing ${fast ? "SMOKE_FAST_API_KEY" : "SMOKE_API_KEY"}`);
           }
           try {
@@ -581,7 +581,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     const detailBase = () => `${DEEPSEEK} route=anthropic status=${status} latency=${latency}ms`;
     const result = (ok, suffix = "") => ({ ok, detail: suffix ? `${detailBase()} ${suffix}` : detailBase(), model: DEEPSEEK, route: "anthropic", status, latency_ms: latency });
     if (!config.apiKey) {
-      latency = Math.max(0, Math.round(clock() - started));
+      // ENG-954: no request is made, so the latency is 0 (never a clock-dependent rounding).
       return result(false, "missing SMOKE_API_KEY (or SMOKE_API_KEY_FILE)");
     }
     try {
