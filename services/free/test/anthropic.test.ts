@@ -331,8 +331,9 @@ describe("chat completion streams → Anthropic's event sequence", () => {
     const cut = await events(toAnthropicStream(chunkStream([delta({ content: "a" })], { done: false }), options));
     assert.deepEqual(cut.at(-1), ["error", { type: "error", error: { type: "api_error", message: "The model provider's answer ended early. Try again." } }]);
     assert.ok(!cut.some(([name]) => name === "message_stop"));
-    const failed = await events(toAnthropicStream(chunkStream([delta({ content: "a" }), { error: { message: "boom" } }]), options));
-    assert.equal(failed.at(-1)![1].error.message, "boom");
+    const failed = await events(toAnthropicStream(chunkStream([delta({ content: "a" }), { error: { message: "Provider said: org-abc secret prompt", code: "invalid_request_error" } }]), options));
+    assert.equal(failed.at(-1)![1].error.message, "The model provider couldn't take this request. Send your message again; if it keeps happening, run `dl update`.");
+    assert.ok(!JSON.stringify(failed).includes("org-abc") && !JSON.stringify(failed).includes("secret prompt"), "never the provider's message");
   });
 });
 

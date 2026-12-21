@@ -305,6 +305,8 @@ describe("GPT-6 through OpenAI's Responses API", () => {
     );
     const data = await chunks(await chat(service, token, { stream: true }));
     assert.notEqual(data.at(-1), "[DONE]");
-    assert.deepEqual((data.at(-1) as { error: unknown }).error, { message: "Something broke", code: "server_error" });
+    // ENG-887: the upstream's message is replaced by dl's own; the code stays.
+    assert.deepEqual((data.at(-1) as { error: unknown }).error, { message: "The model provider couldn't take this request. Send your message again; if it keeps happening, run `dl update`.", code: "server_error" });
+    assert.ok(!JSON.stringify(data).includes("Something broke"), "never the provider's message");
   });
 });

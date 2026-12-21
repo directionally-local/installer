@@ -81,7 +81,11 @@ describe("chat completions", () => {
     const invalid: Array<Record<string, string>> = [{ OPENROUTER_PROVIDER_ORDER: "not a slug" }, { OPENROUTER_QUANTIZATIONS: "fp8,fp5" }, { OPENROUTER_DATA_COLLECTION: "maybe" }];
     for (const vars of invalid) {
       const broken = await createService(vars);
-      assert.equal(await errorCode(await broken.request("POST", "/v1/device/code", { body: {} })), "misconfigured", JSON.stringify(vars));
+      const response = await broken.request("POST", "/v1/device/code", { body: {} });
+      const body = (await response.json()) as { error?: { code?: string; message?: string } };
+      assert.equal(body.error?.code, "misconfigured", JSON.stringify(vars));
+      assert.equal(body.error?.message, "The service isn't configured correctly. Try again later.", JSON.stringify(vars));
+      assert.doesNotMatch(JSON.stringify(body), /OPENROUTER_|got "/, "the setting name and expected format stay in the Worker log");
     }
   });
 

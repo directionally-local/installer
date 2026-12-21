@@ -196,8 +196,10 @@ class SseText {
 
 /** The SSE event a cut stream ends with: an OpenAI-style error, then `[DONE]`. */
 export const DEGENERATE_ERROR_MESSAGE = "The model started repeating junk instead of answering, so the response was stopped. Try again.";
+/** The code of dl's own stream error chunk (the degeneracy cut); its message is dl's, not an upstream's. */
+export const DEGENERATE_ERROR_CODE = "degenerate_stream";
 const cutEvent = (): Uint8Array =>
-  new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: DEGENERATE_ERROR_MESSAGE, type: "upstream_error", code: "degenerate_stream" } })}\n\ndata: [DONE]\n\n`);
+  new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: DEGENERATE_ERROR_MESSAGE, type: "upstream_error", code: DEGENERATE_ERROR_CODE } })}\n\ndata: [DONE]\n\n`);
 const timeoutEvent = (reason: StreamTimeoutReason): Uint8Array =>
   new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: STREAM_TIMEOUT_ERROR_MESSAGE, type: "upstream_error", code: "stream_timeout", reason } })}\n\ndata: [DONE]\n\n`);
 

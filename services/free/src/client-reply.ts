@@ -5,7 +5,12 @@
  * `metadata`), and headers about any of it. The service reads all of that before this
  * runs (sse.ts meterStream, the non-streamed settle) and keeps it in its own records; the client
  * gets the answer, the `model` and the standard `usage` token counts, which agents rely on.
+ * An error from the upstream (a stream chunk or a 2xx body) keeps its shape but its message is
+ * replaced by dl's own words (upstream-errors.ts, ENG-887); dl's own refusals pass unchanged.
  */
+
+import { DEGENERATE_ERROR_CODE } from "./degenerate.js";
+import { upstreamRefusal } from "./upstream-errors.js";
 
 /** Top-level fields of a completion or chunk that are the upstream's own, removed whole. */
 const UPSTREAM_FIELDS = new Set(["cost", "openrelay", "provider"]);
@@ -52,7 +57,7 @@ function withoutMoney(value: Record<string, unknown>): boolean {
  * completion or chunk keeps only OpenAI's top-level fields (COMPLETION_FIELDS). True when anything
  * was removed.
  */
-export function scrubUpstream(parsed: unknown): boolean {
+export function scrubUpstream(parsed: unknown, upstreamError = false): boolean {
   if (!isObject(parsed)) return false;
   let changed = false;
   const completion = isCompletion(parsed);
@@ -64,12 +69,20 @@ export function scrubUpstream(parsed: unknown): boolean {
   }
   if (isObject(parsed.usage) && withoutMoney(parsed.usage)) changed = true;
   // An upstream's error in a stream or a 200 body: OpenRouter's `metadata` names the host and
-  // carries its raw answer. dl's own refusals keep their fields: a plan's price is dl's, and
-  // `provider` there is the limit's name (provider_limit), which Autopilot reads.
+  // carries its raw answer; its `message` is the provider's own text. dl's own refusals keep
+  // their fields: a plan's price is dl's, and `provider` there is the limit's name
+  // (provider_limit), which Autopilot reads. The degeneracy cut is dl's own stream error too.
   if (isObject(parsed.error)) {
     for (const key of ["metadata", "cost", "openrelay"]) {
       if (key in parsed.error) {
         delete parsed.error[key];
+        changed = true;
+      }
+    }
+    if (upstreamError && parsed.error.code !== DEGENERATE_ERROR_CODE) {
+      const message = upstreamRefusal(JSON.stringify(parsed)).message;
+      if (parsed.error.message !== message) {
+        parsed.error.message = message;
         changed = true;
       }
     }
@@ -84,7 +97,7 @@ function scrubLine(line: string): string {
   if (!data || data === "[DONE]" || data[0] !== "{") return line;
   try {
     const parsed = JSON.parse(data) as unknown;
-    return scrubUpstream(parsed) ? `data: ${JSON.stringify(parsed)}${line.endsWith("\r") ? "\r" : ""}` : line;
+    return scrubUpstream(parsed, true) ? `data: ${JSON.stringify(parsed)}${line.endsWith("\r") ? "\r" : ""}` : line;
   } catch {
     return line;
   }
@@ -145,7 +158,8 @@ export async function clientReply(response: Response): Promise<Response> {
     let out = text;
     try {
       const parsed = JSON.parse(text) as unknown;
-      if (scrubUpstream(parsed)) out = JSON.stringify(parsed);
+      // A 2xx body's error is the upstream's (ENG-887); an error status is dl's own refusal.
+      if (scrubUpstream(parsed, response.status < 400)) out = JSON.stringify(parsed);
     } catch {
       // Not JSON after all: passed as it is.
     }

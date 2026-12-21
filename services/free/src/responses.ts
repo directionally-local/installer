@@ -27,6 +27,8 @@
  * Nothing here keeps content: it only reshapes what passes through.
  */
 
+import { upstreamRefusal } from "./upstream-errors.js";
+
 type Json = Record<string, unknown>;
 
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -678,7 +680,8 @@ export function toResponsesStream(upstream: ReadableStream<Uint8Array>, options:
 
   const handle = (chunk: Json, out: string[]) => {
     if (isObject(chunk.error)) {
-      failure = str(chunk.error.message) ?? "The model provider failed the request.";
+      // ENG-887: dl's own words for the provider's error, never its message (upstream-errors.ts).
+      failure = upstreamRefusal(JSON.stringify(chunk)).message;
       return;
     }
     if (chunk.usage) usage = responsesUsage(chunk.usage);
