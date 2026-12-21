@@ -731,6 +731,8 @@ describe("dashboard additions", () => {
     await signUp(service, { id: 200, login: "waiting", ip: "198.51.100.3" });
     void referrer;
 
+    const { refreshDashboardCsvCache } = await import("../src/app.js");
+    await refreshDashboardCsvCache(service.env as never, () => service.clock.now);
     const referrals = (await (await service.request("GET", "/admin/dashboard/referrals.csv", { headers: { cookie } })).text()).trim().split("\r\n");
     assert.equal(referrals[0], "links_used,signups,blocked,became_active,became_paid,became_paid_subscription,became_paid_topup,referrer_paid,bonus_tokens_this_week,people_with_bonus");
     assert.equal(referrals[1], "1,1,0,1,0,0,0,0,20000000,2");

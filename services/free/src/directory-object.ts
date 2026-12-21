@@ -1626,6 +1626,12 @@ const SCHEMA = [
      schema_version      INTEGER NOT NULL DEFAULT 1
    )`,
   `CREATE INDEX IF NOT EXISTS request_finance_at ON request_finance (at)`,
+  // ENG-926: cached admin dashboard CSVs (referrals, upstreams), refreshed by the 10-minute tick.
+  `CREATE TABLE IF NOT EXISTS dashboard_csv_cache (
+     name     TEXT PRIMARY KEY,
+     body     TEXT NOT NULL,
+     built_at INTEGER NOT NULL
+   )`,
 ];
 
 /** Columns added after their table first shipped: added in place on start. */
@@ -2190,6 +2196,17 @@ export class DirectoryObject extends DurableObject {
       if (done) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", REQUEST_FINANCE_READY);
       return { done, copied };
     });
+  }
+
+  /** ENG-926: one cached admin dashboard CSV body, or null when it hasn't been built yet. */
+  async dashboardCsv(name: string): Promise<{ body: string; builtAt: number } | null> {
+    const row = this.ctx.storage.sql.exec<{ body: string; built_at: number }>("SELECT body, built_at FROM dashboard_csv_cache WHERE name = ?", name).toArray()[0];
+    return row ? { body: row.body, builtAt: row.built_at } : null;
+  }
+
+  /** ENG-926: stores one cached admin dashboard CSV body. */
+  async saveDashboardCsv(name: string, body: string, builtAt: number): Promise<void> {
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO dashboard_csv_cache (name, body, built_at) VALUES (?, ?, ?)", name, body, builtAt);
   }
 
   /**
