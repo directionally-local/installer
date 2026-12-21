@@ -169,6 +169,19 @@ describe("ENG-821 review: optional timeout reporting", () => {
     assert.equal(posts.filter((p) => p.url === PRODUCT && p.text.includes("our first-byte timeouts: 1")).length, 1);
   });
 
+  it("sends timeout-only observations to product-eng Slack only, not email or legacy alerts", async () => {
+    const service = await createService({ ...ENV, ALERT_EMAIL_TO: "owner@example.com" }, { email: true });
+    const dir = service.directory();
+    await dir.recordRequest(request("openrelay", "timeout"));
+    const { posts, fetcher } = capture();
+    await runUpstreamSafety(service.env as never, fetcher, () => NOW);
+    const product = posts.filter((p) => p.url === PRODUCT);
+    assert.equal(product.length, 1);
+    assert.ok(product[0]!.text.includes("our first-byte timeouts: 1"));
+    assert.equal(service.calls.emails.length, 0, "observational timeout notice must not email ALERT_EMAIL_TO");
+    assert.equal(service.calls.webhooks.filter((w) => JSON.stringify(w.body).includes("first-byte timeouts")).length, 0, "observational timeout notice must not hit ALERT_WEBHOOK_URL");
+  });
+
   it("pages timeout-only observations without auto-pause, dedupes, and rearms", async () => {
     const service = await createService(ENV);
     const dir = service.directory();

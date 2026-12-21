@@ -4574,8 +4574,9 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
       // Mark covered pairs too, avoiding an extra timeout-only page on the next tick.
       const claimed = await directoryStub.claimGuardAlert("first-byte-timeout:" + row.upstream + ":" + row.model, at, GUARD_ALERT_WINDOW_MS);
       if (covered.length === 0 && claimed) {
+        // Observational only, so Slack-only on purpose: Sina's inbox should only get alerts that
+        // need a human. Do not add deliver(target, [alert]) here.
         const alert: Alert = { subject: "dl router: upstream timeout observations on " + row.upstream + " / " + row.model, text: line + " Observational only; no routing settings were changed." };
-        await deliver(target, [alert]);
         if (env.PRODUCT_ENG_WEBHOOK_URL) await postSlackText(env.PRODUCT_ENG_WEBHOOK_URL, PRODUCT_ENG_OWNER_MENTION + " " + alert.subject + "\n" + alert.text, fetcher, 5000, "first-byte timeouts");
       }
     }
