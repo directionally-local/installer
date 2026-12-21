@@ -81,6 +81,7 @@ import { METER_KEEP_DAYS } from "./plan-meter.js";
 import { planExtraView } from "./plan-usage.js";
 import { deepseekCapStateView, deepseekTestEffective } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
+import { policyOf } from "./queue.js";
 
 /** A dl.new web session lives this long (the old GitHub one: an hour). */
 export const PAID_WEB_SESSION_TTL_S = 7 * 86_400;
@@ -253,6 +254,8 @@ async function webPlans(c: Ctx): Promise<Response> {
     ...(freePlanOn(config) ? { freePlan: freePlanOffer(config, capacityFull((await directory(c).freePlanWeek(c.now())).usd, config)) } : {}),
     // Which optional sign-ins are on: the pages show "Continue with Google" only when `google` is true.
     signIn: { google: c.config.google !== undefined },
+    // ENG-940: the typical tok/s per plan tier, from observed traffic (the same as GET /v1/speed).
+    speed: await directory(c).publicSpeed(c.now(), policyOf(config)),
   });
 }
 

@@ -55,12 +55,27 @@ No auth. What the plan cards show.
                 "line": "$2/week of GPT-6.1 Sol usage in dl", "weeklyUsd": 2, "fullyClaimed": false,
                 "fullyClaimedText": "GPT-6 launch bonus: fully claimed", "endsAt": "2027-02-01T00:00:00.000Z"},
   "signIn": {"google": true},
-  "available": true
+  "available": true,
+  "speed": {"basis": "routing-floor", "min": {"free": 60, "paid": 200},
+            "target": {"paid": 300}, "ultraTargetTps": 1200}
 }
 ```
 
 - `signIn.google`: "Continue with Google" is on (§ 2, Google); the pages hide its button when false.
 - `referralMonths.available`: whether paid referral free months are enabled (`referralMonthsMax > 0`). Pages show the invite-offer picker only when true; missing means unavailable (older service). This is availability, not an individual buyer's reward eligibility.
+- `speed` (ENG-940): the **speed floors** shown on `/pricing`, read from the live tiered-routing
+  settings (`tierMinTokensPerSecond.free`, `tierMinTokensPerSecond.paid`,
+  `tierTargetTokensPerSecond.paid`, `ultraTargetTps`; see `routing.tiered.rules` on
+  `/admin/providers`): `min.free` and `min.paid` are the minimum tok/s the router keeps per plan
+  tier, `target.paid` is the paid tier's target above its floor, `ultraTargetTps` is Ultra Fast's
+  target. Never a measured median: speeds fluctuate and routing enforces a floor per plan.
+  `basis: "routing-floor"` lets a cached copy be told apart from the earlier measured payload.
+  Free and Paid are **both null** unless both are positive and Paid > Free; Paid's target is null
+  with its floor; a missing Ultra Fast target is null. Nothing is exposed for internal accounts.
+  The object is cached in memory for 10 minutes (a backwards clock invalidates it).
+  `GET /v1/speed` returns it alone with `Cache-Control: public, max-age=600`;
+  `/v1/plans` and `/web/plans` carry the same `speed` field but retain their HTTP cache policy.
+  (`routing.tiered.observedSpeed` and `observedUltraFast` remain the admin-only measured medians.)
 
 - `tokensPerWeek` is **real** tokens at the assumed caching mix (what the page shows, always with
   `caching.label`); `countedTokensPerWeek` is what is enforced. Both come from part B's

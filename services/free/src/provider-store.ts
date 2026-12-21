@@ -657,29 +657,37 @@ export interface TierSpeedStat {
 }
 
 /**
+ * Completed-request two-middle median in [since, until), shared by Standard and Ultra Fast.
+ * A named tier preserves Standard's caller-tier semantics; non-internal excludes admins and
+ * internal-tier requests while including legacy NULL tiers. Never falls back to probes.
+ */
+export function observedSpeedMedian(sql: Sql, input: { since: number; until: number; modelId: string; audience: SpeedTier | "non-internal"; upstream?: string }): { samples: number; medianToksPerSec: number | null } {
+  const audienceFilter = input.audience === "non-internal" ? "is_admin = 0 AND speed_tier IS NOT 'internal'" : "speed_tier = ?";
+  const upstreamFilter = input.upstream === undefined ? "" : " AND upstream = ?";
+  const params = [input.since, input.until, input.modelId, ...(input.audience === "non-internal" ? [] : [input.audience]), ...(input.upstream === undefined ? [] : [input.upstream])];
+  const row = sql
+    .exec<{ samples: number | null; median_toks_per_sec: number | null }>(
+      `SELECT MAX(n) AS samples, AVG(speed) AS median_toks_per_sec FROM (
+         SELECT completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0) AS speed,
+           ROW_NUMBER() OVER (ORDER BY completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0)) AS rn,
+           COUNT(*) OVER () AS n
+         FROM requests
+         WHERE at >= ? AND at < ? AND model = ? AND ${audienceFilter} AND status = 'ok' AND completion_tokens >= 100
+           AND latency_ms IS NOT NULL AND ttft_ms IS NOT NULL AND latency_ms > ttft_ms${upstreamFilter}
+       ) WHERE rn IN ((n + 1) / 2, (n + 2) / 2)`,
+      ...params,
+    )
+    .toArray()[0];
+  return { samples: Number(row?.samples ?? 0), medianToksPerSec: roundTo(row?.median_toks_per_sec ?? null, 1) };
+}
+
+/**
  * ENG-914: observed speed per caller speed tier (internal, paid, free) for one model in
  * [since, until). Speed and TTFT use the same definitions as speedExposure in directory-object.ts.
  */
 export function observedTierSpeed(sql: Sql, input: { since: number; until: number; modelId: string }): TierSpeedStat[] {
   const tiers: SpeedTier[] = ["internal", "paid", "free"];
-  const speedMedian = (tier: SpeedTier, upstream?: string): { samples: number; medianToksPerSec: number | null } => {
-    const upstreamFilter = upstream === undefined ? "" : " AND upstream = ?";
-    const params = [input.since, input.until, input.modelId, tier, ...(upstream === undefined ? [] : [upstream])];
-    const row = sql
-      .exec<{ samples: number | null; median_toks_per_sec: number | null }>(
-        `SELECT MAX(n) AS samples, AVG(speed) AS median_toks_per_sec FROM (
-           SELECT completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0) AS speed,
-             ROW_NUMBER() OVER (ORDER BY completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0)) AS rn,
-             COUNT(*) OVER () AS n
-           FROM requests
-           WHERE at >= ? AND at < ? AND model = ? AND speed_tier = ? AND status = 'ok' AND completion_tokens >= 100
-             AND latency_ms IS NOT NULL AND ttft_ms IS NOT NULL AND latency_ms > ttft_ms${upstreamFilter}
-         ) WHERE rn IN ((n + 1) / 2, (n + 2) / 2)`,
-        ...params,
-      )
-      .toArray()[0];
-    return { samples: Number(row?.samples ?? 0), medianToksPerSec: roundTo(row?.median_toks_per_sec ?? null, 1) };
-  };
+  const speedMedian = (tier: SpeedTier, upstream?: string) => observedSpeedMedian(sql, { ...input, audience: tier, upstream });
   const ttftP50 = (tier: SpeedTier, upstream?: string): number | null => {
     const upstreamFilter = upstream === undefined ? "" : " AND upstream = ?";
     const params = [input.since, input.until, input.modelId, tier, ...(upstream === undefined ? [] : [upstream])];
