@@ -252,7 +252,7 @@ describe("the Free plan: settings, math and copy", () => {
       "Free plan: 80% of this week used (10.7M of ~16.2M real tokens, 98% cached), ~5.5M left until Mon 00:00 UTC.",
     );
     assert.ok(Math.abs(realCeilingAtShare(641_000, 0.96, 0.02) - 10_827_703) < 1, "641K counted at 96% cached is ~11M real");
-    assert.equal(freeCapacityFullMessage(config), `Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $7/mo: Upgrade at https://dl.new: ${STARTER}.`);
+    assert.equal(freeCapacityFullMessage(config), "Free capacity is full this week. It opens again Mon 00:00 UTC. Upgrade at https://dl.new: Starter $7/mo, ~62M tokens/week (95.5% caching applied).");
     // ENG-940: the Free speed line is in both branches, before the referral line when there is one.
     assert.ok(lowCache.includes(FREE_SPEED_LINE), lowCache);
     assert.ok(highCache.includes(FREE_SPEED_LINE), highCache);
@@ -869,7 +869,7 @@ describe("the Free plan: switched on", () => {
     assert.equal(refused.status, 402);
     const error = ((await refused.json()) as any).error;
     assert.equal(error.code, "free_capacity_full");
-    assert.match(error.message, /^Free capacity is full this week\. .*Starter is \$7\/mo/);
+    assert.match(error.message, /^Free capacity is full this week\. .*Starter \$7\/mo, ~62M tokens\/week \(95\.5% caching applied\)\.$/);
     assert.equal((await plans(service)).freePlan.capacityFull, true);
     // A new week opens it again.
     service.clock.now = NOW + WEEK;

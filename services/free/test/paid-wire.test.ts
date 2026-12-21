@@ -147,7 +147,7 @@ describe("parts A and B: one plan", () => {
     assert.equal(refused.status, 402);
     const error = ((await refused.json()) as any).error;
     assert.equal(error.code, "plan_required");
-    assert.equal(error.message, "dl.new is paid now. Pick a plan at dl.new to keep going.");
+    assert.equal(error.message, "You don't have an active plan. Pick a plan at dl.new/pricing to keep going.");
     // Free tokens haven't ended (FREE_ENDS_AT none): a free-tier GitHub account still works.
     const free = (await service.signIn({ id: 300, login: "carol" })).access_token;
     assert.equal((await chat(service, free, MODEL)).status, 200);
