@@ -786,6 +786,22 @@ describe("runSmoke: staging-only admin read and prod Fast skip (ENG-802)", () =>
       assert.match(check.detail, /missing SMOKE_FAST_API_KEY/);
     }
   });
+
+  it("ENG-954: missing-key checks report latency_ms 0 even when the clock moves", async () => {
+    const { fetchImpl, cfg } = fakeSite({ fastPlan: "plus" });
+    const stagingCfg = { ...cfg, staging: true, fastApiKey: "", apiKey: "" };
+    let tick = 1000;
+    const result = await runSmoke(stagingCfg, { fetchImpl, now: NOW, clock: () => (tick += 7) });
+    assert.equal(result.ok, false);
+    for (const route of ["openai", "anthropic"]) {
+      const check = result.checks.find((c) => c.name === `models:plan:${route}:${ULTRAFAST}`)!;
+      assert.equal(check.latency_ms, 0, `models:plan:${route} missing-key latency`);
+      assert.match(check.detail, /missing SMOKE_FAST_API_KEY/);
+    }
+    const content = result.checks.find((c) => c.name === "models:anthropic:content")!;
+    assert.equal(content.latency_ms, 0, "models:anthropic:content missing-key latency");
+    assert.match(content.detail, /missing SMOKE_API_KEY/);
+  });
 });
 
 describe("runSmoke: staging-only disposable sign-in email capture and CLI login (ENG-908)", () => {
