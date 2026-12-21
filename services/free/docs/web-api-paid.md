@@ -60,6 +60,7 @@ No auth. What the plan cards show.
 ```
 
 - `signIn.google`: "Continue with Google" is on (§ 2, Google); the pages hide its button when false.
+- `referralMonths.available`: whether paid referral free months are enabled (`referralMonthsMax > 0`). Pages show the invite-offer picker only when true; missing means unavailable (older service). This is availability, not an individual buyer's reward eligibility.
 
 - `tokensPerWeek` is **real** tokens at the assumed caching mix (what the page shows, always with
   `caching.label`); `countedTokensPerWeek` is what is enforced. Both come from part B's
@@ -80,7 +81,7 @@ No auth. What the plan cards show.
 - `available: false` while STRIPE_SECRET_KEY or a plan's price id is missing: show the cards but
   disable the button.
 
-### POST /web/checkout/plan {plan, quantity?, seats?, campaign?}
+### POST /web/checkout/plan {plan, quantity?, seats?, campaign?, referralOffer?}
 
 No auth needed. Starts Stripe Checkout for a plan. → `200 {"url": "https://checkout.stripe.com/...", "sessionId": "cs_...", "trial": false, "seats": 1}`; the page sets `location = url`.
 Optionally `Authorization: Bearer <web token>` when the person is signed in: an account that had
@@ -119,6 +120,22 @@ error (treated as signed out).
   the offer), and the owner turns it back on with `POST /admin/config {"promoCouponId": "dlnew-bf-2026"}`.
   The completed session's discount (`total_details.amount_discount`, the coupon) is kept on the
   paid checkout (`promo` in the admin list) and drives the welcome email's offer line.
+- **Invite-link checkout: one offer only (ENG-932)**: a referral visit (the invite link's
+  `utm_source=invite` / `utm_medium=referral` first touch, or the flat `campaign`) chooses one of
+  the two offers with the optional body field `referralOffer` (400 `invalid_request` for any
+  other value). `"promo"` = the 50%-off launch-offer coupon on the session, no referral marker.
+  `"month2"` (or omitted, as older pages send) = the referral path: no launch-offer coupon, and
+  `metadata[referralPath]=month2` on both the Session and `subscription_data.metadata`. Exactly
+  one applies: a referred buyer never gets both. When `referralMonthsMax <= 0`, invite visits
+  always use normal promo eligibility (even with `"month2"` or no selection), and never receive a
+  referral marker, including after a coupon refusal. If `"promo"` is asked for when no coupon is
+  available on this Checkout (offer off, Fast or Lite plan, Max teams flow, account already
+  paying, or Stripe refuses the coupon), the referral path is used. Non-referred buyers are
+  unchanged: the promo coupon as above and no marker. The invitee's month-2-free credit (paid
+  referral, ENG-695) is granted only to a subscription carrying `referralPath=month2` whose
+  first paid invoice was not discounted; the inviter's free month follows the same path, and
+  the runtime setting `referralInviterOnPromoPath` (default off) turns the inviter's month on
+  for the 50%-off promo path too (the invitee still never gets month 2 free there).
 - `success_url = https://dl.new/account?session_id={CHECKOUT_SESSION_ID}`,
   `cancel_url = https://dl.new/?plan=<plan>` (back to the plan step with the card selected).
 - `campaign` (optional): the first-touch link tags, as `/v1/telemetry/web` takes them. They go on the Session and subscription metadata (`campaign`, `utm_source`, `utm_medium`, `utm_ref`) and count as the campaign's `checkout_started`; the webhook counts `trial_started` and `paid` (README, Link campaigns). Attribution only: nothing else about the Checkout changes.

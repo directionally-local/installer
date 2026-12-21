@@ -65,7 +65,7 @@ import { capacityFull, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
-import { inviteeFreeMonth, inviterSkip, referralVisit } from "./referral-months.js";
+import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "./referral-months.js";
 import { cleanInstallId, type FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { cancelPlanLine } from "./user-emails.js";
@@ -247,6 +247,8 @@ async function webPlans(c: Ctx): Promise<Response> {
       promo: promoView(config, c.now()),
     }),
     trials: trialsOffer(config, budgets),
+    // ENG-932: pages must not offer a free month while the runtime switch is off.
+    referralMonths: { available: config.referralMonthsMax > 0 },
     // dl.new's Free plan (free-plan.ts), only while its switch is on: the plan step's one no-card option.
     ...(freePlanOn(config) ? { freePlan: freePlanOffer(config, capacityFull((await directory(c).freePlanWeek(c.now())).usd, config)) } : {}),
     // Which optional sign-ins are on: the pages show "Continue with Google" only when `google` is true.
@@ -307,6 +309,9 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   if (!isPlanOnSale(body.plan)) return apiError(400, "plan_retired", `${PLANS[body.plan].name} is no longer sold. Pick Ultra Fast $60, $129 or $500 at dl.new.`);
   // ENG-745: seats: quantity N on one subscription (default 1). Only Starter, Plus and Max.
   if (body.seats !== undefined && typeof body.seats !== "boolean") return apiError(400, "invalid_request", "Send seats as true or false.");
+  // ENG-932: on an invite-link visit the buyer picks one offer: "promo" (50% off month 1) or
+  // "month2" (month 2 free via the referral). Anything else is refused.
+  if (body.referralOffer !== undefined && body.referralOffer !== "promo" && body.referralOffer !== "month2") return apiError(400, "invalid_request", 'Send referralOffer as "promo" or "month2".');
   const quantity = body.quantity === undefined || body.quantity === null ? 1 : parseSeatQuantity(body.quantity);
   if (quantity === undefined) return apiError(400, "invalid_quantity", `Send quantity as a whole number of teams from 1 to ${MAX_SEATS}.`);
   if (quantity > 1 && !planHasSeats(body.plan)) return apiError(400, "seats_not_available", `${PLANS[body.plan].name} doesn't have teams. Teams are for Starter, Plus and Max.`);
@@ -332,7 +337,9 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const hasAttribution = Object.keys(attribution).length > 0;
   const plan = body.plan;
   const { config } = await runtime(c);
-  // ENG-695: a referral visit already gets a free month, so the launch offer doesn't stack on it.
+  // ENG-932: a referral visit chooses ONE offer, never both. The promo path puts the launch
+  // offer's coupon on the Checkout with no marker; the referral path carries no coupon and marks
+  // the session and subscription metadata with referralPath=month2.
   const referral = referralVisit(firstTouch ?? campaign);
   const signedIn = await optionalAccount(c);
   let signedInCustomer: string | undefined;
@@ -356,7 +363,12 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   // ENG-745: Max seats never get the 50% launch offer (guard the seats flow to skip promo when
   // plan=max); Starter and Plus keep it at any N (the whole first invoice). Fast and Lite never had it.
   // ENG-753: an account already paying for a plan gets list price on an additional subscription.
-  let coupon = isFastPlan(plan) || isLitePlan(plan) || referral || (plan === "max" && seatsFlow) || signedInActive ? undefined : activePromoCoupon(config, c.now());
+  const promoCoupon = isFastPlan(plan) || isLitePlan(plan) || (plan === "max" && seatsFlow) || signedInActive ? undefined : activePromoCoupon(config, c.now());
+  const referralOffer = body.referralOffer === "promo" || body.referralOffer === "month2" ? body.referralOffer : undefined;
+  const referralMonthsOn = config.referralMonthsMax > 0;
+  const promoPath = !referral || !referralMonthsOn || (referralOffer === "promo" && promoCoupon !== undefined);
+  let referralMarker = referral && !promoPath ? REFERRAL_PATH_MARKER : undefined;
+  let coupon = promoPath ? promoCoupon : undefined;
   // A card trial (trials.ts) while its budget has room: $0 now, and the offer's coupon goes on the
   // Checkout too (shown there, kept for the first paid invoice) and is recorded as promo_eligible
   // so trial end re-applies it if it's gone. Seat purchases (quantity above 1) take no card trial:
@@ -378,6 +390,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       successUrl: `${site}/account?session_id={CHECKOUT_SESSION_ID}`,
       cancelUrl: `${site}/?plan=${plan}`,
       ...(hasAttribution ? { attribution } : {}),
+      ...(referralMarker ? { referralPath: referralMarker } : {}),
       ...(termsConsent ? { termsConsent } : {}),
       ...(withCoupon ? { coupon: withCoupon } : {}),
       ...(trial ? { trial } : {}),
@@ -395,6 +408,8 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       // the owner is told how to turn it back on.
       const refused = coupon;
       coupon = undefined;
+      // ENG-932: a referral visit whose promo coupon Stripe refused falls back to the referral path.
+      if (referral && referralMonthsOn) referralMarker = REFERRAL_PATH_MARKER;
       await promoRefused(c, refused, error);
       return create(termsConsent, undefined);
     }
@@ -520,6 +535,8 @@ interface VerifiedCheckout {
   termsAcceptedAt: number | null;
   /** The launch offer's discount on the first payment, or null. */
   promo: CheckoutPromo | null;
+  /** ENG-932: the subscription carries the referralPath marker (the referral path, not the promo path). */
+  referralPath: boolean;
   /** ENG-745: the seat quantity bought (the subscription's item quantity; 1 for a single membership). */
   seats: number;
   /** A card trial (trials.ts): nothing paid yet; the coupon the first real charge gets, if any. */
@@ -581,6 +598,7 @@ async function verifyCheckout(c: Ctx, sessionId: unknown): Promise<VerifiedCheck
     claimedBy: row?.claimed_by ?? null,
     termsAcceptedAt: termsAccepted(session) ? paidAt : null,
     promo: checkoutPromo(session),
+    referralPath: referralPathChosen(subscription?.metadata) || referralPathChosen(session.metadata),
     seats: subscription ? subscriptionQuantity(subscription) : (parseSeatQuantity(Number(session.metadata?.seats)) ?? 1),
     trial: trialCheckout ? { promoEligible: promoEligible(session) } : null,
     firstTouch: firstTouch ?? null,
@@ -753,7 +771,7 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
       await dir.recordPayment({ id: invoiceId, githubId: accountNumber, kind: "pro", amountCents: checkout.amountCents, at: checkout.paidAt, product: PLANS[checkout.plan].name });
       // ENG-695: a signed-out Checkout whose invoice.paid arrived before the claim was credited
       // nowhere then; the ledger makes this a no-op when the webhook got there first.
-      await referralFreeMonth(c, invoiceId, accountNumber, checkout.plan, checkout.amountCents);
+      await referralFreeMonth(c, invoiceId, accountNumber, checkout.plan, checkout.amountCents, checkout.referralPath, checkout.promo !== null);
     }
   }
   // Stripe's customer gets the verified email; the subscription and customer carry the account id.
@@ -3052,18 +3070,23 @@ async function sendCancelEmail(c: Ctx, owner: number, subscription: Record<strin
 }
 
 /**
- * ENG-695 (GROWTH-265): a referred person's first paid plan invoice takes their second month and
- * the inviter's next month off the next invoices, as Stripe customer balance credits (never a
- * coupon). Paid means an amount above zero: a $0 invoice and a card trial never start it. The
- * plan must be Starter, Plus or Max, the inviter a paying, renewing Standard-plan subscriber and
- * not internal, and the inviter's credits at most `referralMonthsMax` in all (a referral they
+ * ENG-695 (GROWTH-265) + ENG-932: a referred person's first paid plan invoice takes their second
+ * month and the inviter's next month off the next invoices, as Stripe customer balance credits
+ * (never a coupon). Paid means an amount above zero: a $0 invoice and a card trial never start it.
+ * The plan must be Starter, Plus or Max, the inviter a paying, renewing Standard-plan subscriber
+ * and not internal, and the inviter's credits at most `referralMonthsMax` in all (a referral they
  * already credited never pays twice, whatever the webhook delivers again).
+ *
+ * No stacking (ENG-932): the invitee's free month is granted only when the subscription carries
+ * the referralPath marker and the first invoice was not discounted. On the 50%-off promo path
+ * (no marker) the invitee never earns month 2; the inviter earns their month only when
+ * `referralInviterOnPromoPath` is on (default off).
  *
  * Runs after the account's billing state is applied, so an inviter renewing in the same event
  * reads as active. Never throws and never blocks the last step of the handler that records the
  * payment: a Stripe failure here is logged (counts and ids only) and the invoice stands unspent.
  */
-async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: number, tier: PlanId | undefined, amount: number): Promise<boolean> {
+async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: number, tier: PlanId | undefined, amount: number, referralPath: boolean, discounted: boolean): Promise<boolean> {
   try {
     const { config } = await runtime(c);
     const key = c.config.stripe.secretKey;
@@ -3074,8 +3097,13 @@ async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: n
     // and the webhook can each call this for the same invoice, so the current one is left out.
     // A card trial's $0 start is not a payment (its first real charge still counts).
     const earlierPayment = (await dir.paidPlanPayments(owner, [invoiceId ?? "", (await account(c, owner).billing()).firstInvoiceId ?? ""])) > 0;
-    const decision = inviteeFreeMonth({ amountCents: amount, invoiceId, tier, earlierPayment }, config.referralMonthsMax);
-    if (!decision.credit) return false;
+    const decision = inviteeFreeMonth({ amountCents: amount, invoiceId, tier, earlierPayment, referralPath, discounted }, config.referralMonthsMax);
+    const invitee = decision.credit;
+    const inviterOnPromoPath = !invitee && !referralPath && decision.reason === "not_referral_path" && config.referralInviterOnPromoPath;
+    if (!invitee && !inviterOnPromoPath) return false;
+    const ledgerInvoiceId = decision.credit ? decision.invoiceId : invoiceId;
+    const ledgerTier = decision.credit ? decision.tier : tier;
+    if (ledgerInvoiceId === undefined || ledgerTier === undefined) return false;
     // The inviter must still count as an `ok` referral (not later turned same_network), as for ENG-99.
     const inviter = await dir.referralInviter(owner);
     if (!inviter) return false;
@@ -3097,27 +3125,30 @@ async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: n
       if (skip === undefined) skip = candidateSkip;
     }
     if (current === undefined) {
-      console.log(`referral months: invoice ${decision.invoiceId} for ${owner}: inviter ${inviter.referrerId} skipped (${skip ?? "not_paying"})`);
+      console.log(`referral months: invoice ${ledgerInvoiceId} for ${owner}: inviter ${inviter.referrerId} skipped (${skip ?? "not_paying"})`);
       return false;
     }
-    const inviteeCents = Math.round(PLANS[decision.tier].priceUsd * 100);
+    const inviteeCents = invitee ? Math.round(PLANS[decision.tier].priceUsd * 100) : 0;
     const inviterCents = Math.round(PLANS[current.tier!].priceUsd * 100);
     // No invitee credit without a customer: the promise would be half kept (the inviter's month
     // still given). A dl.new plan's Checkout always makes one, so this is a guard, not a path.
-    const inviteeCustomer = (await account(c, owner).billing()).customerId;
-    if (inviteeCents <= 0 || inviterCents <= 0 || inviteeCustomer === null) return false;
-    const outcome = await dir.referralMonthCredit({ referred: owner, referrer: inviter.referrerId, invoiceId: decision.invoiceId, tier: decision.tier, inviteeCents, inviterCents, max: config.referralMonthsMax, now: c.now() });
+    const inviteeCustomer = invitee ? (await account(c, owner).billing()).customerId : null;
+    if (inviterCents <= 0 || (invitee && (inviteeCents <= 0 || inviteeCustomer === null))) return false;
+    if (inviterOnPromoPath && current.customerId === null) return false;
+    const outcome = await dir.referralMonthCredit({ referred: owner, referrer: inviter.referrerId, invoiceId: ledgerInvoiceId, tier: ledgerTier, inviteeCents, inviterCents, max: config.referralMonthsMax, now: c.now() });
     if (outcome !== "credited") {
-      console.log(`referral months: invoice ${decision.invoiceId} for ${owner}: ${outcome}`);
+      console.log(`referral months: invoice ${ledgerInvoiceId} for ${owner}: ${outcome}`);
       return false;
     }
     // The ledger holds the claim; each Stripe call is idempotent on its own key. The customers are
     // the ones the claims write, under each account's AccountObject.
-    await creditCustomerBalance(c.fetch, key, { customerId: inviteeCustomer, amountCents: inviteeCents, description: `dl.new referral: your second month free`, idempotencyKey: `ref-month-invitee-${decision.invoiceId}` });
-    if (current.customerId !== null) {
-      await creditCustomerBalance(c.fetch, key, { customerId: current.customerId, amountCents: inviterCents, description: `dl.new referral: your next month free`, idempotencyKey: `ref-month-inviter-${decision.invoiceId}` });
+    if (invitee && inviteeCustomer !== null) {
+      await creditCustomerBalance(c.fetch, key, { customerId: inviteeCustomer, amountCents: inviteeCents, description: `dl.new referral: your second month free`, idempotencyKey: `ref-month-invitee-${ledgerInvoiceId}` });
     }
-    console.log(`referral months: invoice ${decision.invoiceId}: invitee ${owner} (${decision.tier}, ${inviteeCents}c), inviter ${inviter.referrerId} (${current.tier}, ${inviterCents}c)`);
+    if (current.customerId !== null) {
+      await creditCustomerBalance(c.fetch, key, { customerId: current.customerId, amountCents: inviterCents, description: `dl.new referral: your next month free`, idempotencyKey: `ref-month-inviter-${ledgerInvoiceId}` });
+    }
+    console.log(`referral months: invoice ${ledgerInvoiceId}: ${invitee ? `invitee ${owner} (${decision.tier}, ${inviteeCents}c), ` : ""}inviter ${inviter.referrerId} (${current.tier}, ${inviterCents}c)${inviterOnPromoPath ? " (inviter only, promo path)" : ""}`);
     return true;
   } catch (error) {
     console.error("referral months: could not credit", error instanceof StripeError ? `stripe ${error.status}` : "error");
@@ -3212,7 +3243,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
     }
     case "invoice.paid":
     case "invoice.payment_failed": {
-      const { subscriptionId } = invoiceSubscription(object);
+      const { subscriptionId, metadata: invoiceMetadata } = invoiceSubscription(object);
       if (!subscriptionId) return "ignored";
       // Money taken on a subscription whose Checkout can't be claimed any more (a renewal, or a
       // card trial's first charge): refunded, and the subscription cancelled.
@@ -3279,7 +3310,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         const summary = await person.subscriptionSummary();
         await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
       }
-      const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount);
+      const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount, referralPathChosen(invoiceMetadata), invoiceDiscountPercent(object) > 0);
       return applied ? (freeMonthly ? "plan_active_referral_month" : "plan_active") : "stale";
     }
     case "customer.subscription.trial_will_end":

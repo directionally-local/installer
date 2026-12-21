@@ -82,6 +82,12 @@ export type FreePlanSettingsConfig = {
    * next invoice one month of their own plan; at most this many per inviter. 0 = off.
    */
   referralMonthsMax: number;
+  /**
+   * Whether the inviter still earns their free month when a referred buyer takes the 50%-off
+   * launch offer instead of the referral path (ENG-932; default false). The invitee never gets
+   * month 2 free on the promo path; this only decides the inviter's side.
+   */
+  referralInviterOnPromoPath: boolean;
 };
 
 export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
@@ -100,6 +106,7 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   referralRewardRealTokens: 0,
   referralRewardMax: 10,
   referralMonthsMax: 3,
+  referralInviterOnPromoPath: false,
 };
 
 export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig, string>> = {
@@ -117,6 +124,7 @@ export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig
   referralRewardRealTokens: "REFERRAL_REWARD_REAL_TOKENS",
   referralRewardMax: "REFERRAL_REWARD_MAX",
   referralMonthsMax: "REFERRAL_MONTHS_MAX",
+  referralInviterOnPromoPath: "REFERRAL_INVITER_ON_PROMO_PATH",
 };
 
 /** The share of the week's cap that sends the 80% notice and email. */

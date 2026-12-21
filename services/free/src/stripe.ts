@@ -353,13 +353,13 @@ export async function stripeRequest(
  * (trial-web.ts) puts it back if the subscription has no discount left by then.
  * `trial.offerText`: Checkout's line above the button (`custom_text.submit`) explaining when.
  */
-export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; customer?: string }): Record<string, unknown> {
+export function planCheckoutParams(input: { plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; customer?: string; referralPath?: string }): Record<string, unknown> {
   // ENG-745: seats: the subscription's line item carries `quantity` (default 1) and the metadata
   // records it when above 1, so the claim and the webhooks know the seat count.
   const quantity = typeof input.quantity === "number" && Number.isSafeInteger(input.quantity) && input.quantity >= 1 ? input.quantity : 1;
   // `attribution`: the link campaign's tags (web-signup.ts campaignMetadata), metadata only. It
   // goes first so it can never stand in for `product` or `plan`.
-  const metadata: Record<string, string> = { ...(input.attribution ?? {}), product: "plan", plan: input.plan, ...(quantity > 1 ? { seats: String(quantity) } : {}) };
+  const metadata: Record<string, string> = { ...(input.attribution ?? {}), product: "plan", plan: input.plan, ...(quantity > 1 ? { seats: String(quantity) } : {}), ...(input.referralPath ? { referralPath: input.referralPath } : {}) };
   if (input.trial) {
     const trialMeta = { ...metadata, trial: "card", ...(input.trial.promoEligible ? { promo_eligible: input.trial.promoEligible } : {}) };
     return {
@@ -445,7 +445,7 @@ export function termsAccepted(session: Record<string, any>): boolean {
   return session.consent?.terms_of_service === "accepted";
 }
 
-export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; customer?: string; idempotencyKey: string }): Promise<{ id: string; url: string }> {
+export async function createPlanCheckout(fetcher: Fetch, input: { secretKey: string; plan: string; price: string; successUrl: string; cancelUrl: string; attribution?: Record<string, string>; termsConsent?: string; coupon?: string; trial?: { days: number; promoEligible?: string; offerText?: string }; quantity?: number; customer?: string; referralPath?: string; idempotencyKey: string }): Promise<{ id: string; url: string }> {
   const session = await stripeRequest(fetcher, input.secretKey, "POST", "/v1/checkout/sessions", planCheckoutParams(input), input.idempotencyKey);
   if (typeof session.url !== "string" || typeof session.id !== "string") throw new StripeError("Stripe didn't return a Checkout URL.", 502);
   return { id: session.id, url: session.url };

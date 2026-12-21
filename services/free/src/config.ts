@@ -985,6 +985,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     referralRewardRealTokens: whole(env.REFERRAL_REWARD_REAL_TOKENS, FREE_PLAN_DEFAULTS.referralRewardRealTokens, "REFERRAL_REWARD_REAL_TOKENS"),
     referralRewardMax: whole(env.REFERRAL_REWARD_MAX, FREE_PLAN_DEFAULTS.referralRewardMax, "REFERRAL_REWARD_MAX"),
     referralMonthsMax: whole(env.REFERRAL_MONTHS_MAX, FREE_PLAN_DEFAULTS.referralMonthsMax, "REFERRAL_MONTHS_MAX"),
+    referralInviterOnPromoPath: flag(env.REFERRAL_INVITER_ON_PROMO_PATH, FREE_PLAN_DEFAULTS.referralInviterOnPromoPath, "REFERRAL_INVITER_ON_PROMO_PATH"),
     // Try dl with no sign-in (ENG-706): off until the owner flips tryKeyOn.
     tryKeyOn: flag(env.TRY_KEY_ON, TRY_KEY_DEFAULTS.tryKeyOn, "TRY_KEY_ON"),
     tryKeyRealTokens: whole(env.TRY_KEY_REAL_TOKENS, TRY_KEY_DEFAULTS.tryKeyRealTokens, "TRY_KEY_REAL_TOKENS"),

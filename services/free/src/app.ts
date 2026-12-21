@@ -395,6 +395,7 @@ export interface Env {
   REFERRAL_REWARD_REAL_TOKENS?: string;
   REFERRAL_REWARD_MAX?: string;
   REFERRAL_MONTHS_MAX?: string;
+  REFERRAL_INVITER_ON_PROMO_PATH?: string;
   REFERRAL_LINK_BASE?: string;
   PRO_PRICE_USD_MONTHLY?: string;
   PRO_TOKENS_PER_WEEK?: string;
