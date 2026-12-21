@@ -37,6 +37,7 @@ import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { networkOf, rateLimitNetwork } from "./network.js";
 import { feedbackEmail, MAX_FEEDBACK_BYTES, parseFeedback, publicGithubEmail, type Sender } from "./feedback.js";
 import { postSlackText, queueSlackFeedback } from "./slack-feedback.js";
+import { priceDriftChecks, priceDriftMessage, PRICE_DRIFT_ALERT_WINDOW_MS, PRICE_DRIFT_THRESHOLD, PRICE_DRIFT_WINDOW_MS, type PriceDriftCheck } from "./price-drift.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
@@ -621,6 +622,12 @@ export function createHandler(options: HandlerOptions = {}): {
           await runProviderLowBalance(env, fetcher, now);
         } catch (error) {
           console.error("provider low balance: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-912: the price-drift alarm, at most one post a day per upstream+model.
+        try {
+          await runPriceDrift(env, fetcher, now);
+        } catch (error) {
+          console.error("price drift: run failed", error instanceof Error ? error.name : "error");
         }
         // The same 10-minute tick prunes the raw log in small steps.
         try {
@@ -4089,6 +4096,33 @@ export async function runProviderLowBalance(env: Env, fetcher: Fetch, now: () =>
   }
   check.posted = true;
   return [check];
+}
+
+/**
+ * ENG-912: the price-drift alarm. Compares each upstream+model's provider-reported billed cost
+ * over the trailing hour with models.ts creditPrices for the same token mix; posts one Slack line
+ * to #product-eng mentioning Mateo when billed is more than 25% above table with enough sample,
+ * with a one-day cooldown per upstream+model (once a day). Never throws for a missing Directory;
+ * the caller wraps it.
+ */
+export async function runPriceDrift(env: Env, fetcher: Fetch, now: () => number): Promise<PriceDriftCheck[]> {
+  if (!env.DIRECTORY) return [];
+  const at = now();
+  const directoryStub = env.DIRECTORY.getByName("directory");
+  const checks = priceDriftChecks(await directoryStub.priceDrift(at - PRICE_DRIFT_WINDOW_MS, at));
+  const slack = env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL;
+  if (slack) {
+    for (const check of checks) {
+      if (!check.flagged) continue;
+      const key = `price-drift:${check.upstream}:${check.model}`;
+      if (!(await directoryStub.guardAlertAllowed(key, at, PRICE_DRIFT_ALERT_WINDOW_MS))) continue;
+      const sent = await postSlackText(slack, priceDriftMessage(check), fetcher, 5000, "price drift");
+      if (!sent) continue;
+      await directoryStub.claimGuardAlert(key, at, PRICE_DRIFT_ALERT_WINDOW_MS);
+      check.posted = true;
+    }
+  }
+  return checks;
 }
 
 /** ENG-588: how often each guard alert repeats while the condition lasts. */
@@ -9140,6 +9174,15 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const by = c.url.searchParams.get("by");
     if (by !== null && by !== "account") return apiError(400, "invalid_request", "Use ?by=account for per-account rows.");
     return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}) }));
+  }
+  if (method === "GET" && rest === "price-drift") {
+    // ENG-912: per upstream+model billed vs models.ts creditPrices over the last ?minutes= (1 to 1440, default 60).
+    const minutesRaw = c.url.searchParams.get("minutes");
+    const minutes = minutesRaw === null ? 60 : Number(minutesRaw);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) return apiError(400, "invalid_request", "Use ?minutes=1 to 1440.");
+    const since = now - minutes * 60_000;
+    const checks = priceDriftChecks(await directory(c).priceDrift(since, now));
+    return json({ minutes, since: new Date(since).toISOString(), until: new Date(now).toISOString(), threshold: PRICE_DRIFT_THRESHOLD, checks });
   }
   if (method === "GET" && rest === "provider-report.json") {
     // Per-upstream, per-week aggregates for a provider report. ?since= and ?until= are epoch ms,

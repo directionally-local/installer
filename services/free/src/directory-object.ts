@@ -5,6 +5,7 @@ import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessi
 import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
 import { r1Arm } from "./experiments.js";
 import { customerSupplierCost as readCustomerSupplierCost } from "./customer-supplier-cost.js";
+import { priceDriftRows, type PriceDriftRow } from "./price-drift.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, dlVersionWeek, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport, type DlVersionShare } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
 import { SLACK_FEEDBACK_SCHEMA, takeSlackPost as takeSlackPostRow } from "./slack-feedback.js";
@@ -5867,6 +5868,10 @@ export class DirectoryObject extends DurableObject {
     return { ...report, coverage: { ...report.coverage, rawLogKeepDays: this.#keepDays(input.rawLogKeepDays), pruned: this.#pruned() } };
   }
 
+  async priceDrift(since: number, until: number): Promise<PriceDriftRow[]> {
+    return priceDriftRows(this.ctx.storage.sql, since, until);
+  }
+
   async personProviderWeek(githubId: number, now: number): Promise<Partial<Record<string, number>>> {
     return personProviderWeek(this.ctx.storage.sql, githubId, now);
   }
@@ -6784,6 +6789,15 @@ export class DirectoryObject extends DurableObject {
    */
   async dropAutoPause(upstream: string, model: string, queueId: number): Promise<boolean> {
     return this.ctx.storage.sql.exec("DELETE FROM auto_pause WHERE upstream = ? AND model = ? AND queue_id = ? RETURNING upstream", upstream, model, queueId).toArray().length > 0;
+  }
+
+  /**
+   * Read-only check for a guard alert: true when there is no guard_alerts row for `key` within
+   * `windowMs`, without writing. Lets a caller post first and claim the slot only on success.
+   */
+  async guardAlertAllowed(key: string, now: number, windowMs: number): Promise<boolean> {
+    const last = this.ctx.storage.sql.exec<{ at: number }>("SELECT at FROM guard_alerts WHERE key = ?", key).toArray()[0];
+    return !last || now - last.at >= windowMs;
   }
 
   /**
