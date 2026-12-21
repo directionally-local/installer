@@ -630,7 +630,7 @@ describe("funnel-events: the terminal sign-up funnel (ENG-889)", () => {
     const service = await world();
     await setConfig(service, { freePlan: "on" });
     let report = await funnel(service, "?since=0");
-    assert.deepEqual(report.terminal, { installs: 0, loginsStarted: 0, linked: 0, accounts: { new: 0, returning: 0 }, steps: { installed: 0, cliStarted: 0, accountCreated: 0, keyCreated: 0, firstRequest: 0 }, conversion: { cliStarted: null, accountCreated: null, keyCreated: null, firstRequest: null } });
+    assert.deepEqual(report.terminal, { installs: 0, loginsStarted: 0, linked: 0, accounts: { new: 0, returning: 0 }, steps: { installed: 0, cliStarted: 0, accountCreated: 0, keyCreated: 0, firstRequest: 0, firstOk: 0 }, conversion: { cliStarted: null, accountCreated: null, keyCreated: null, firstRequest: null, firstOk: null } });
     // install.sh's count with its install id, then dl's sign-in start with the same id.
     const installBody = { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.92.0", result: "ok", via: "run", installId: INSTALL_ID };
     assert.equal((await service.request("POST", "/v1/telemetry/install", { body: installBody, ip: "192.0.2.10" })).status, 204);
@@ -668,8 +668,8 @@ describe("funnel-events: the terminal sign-up funnel (ENG-889)", () => {
     assert.equal(report.terminal.installs, 1);
     assert.equal(report.terminal.loginsStarted, 1);
     assert.equal(report.terminal.linked, 1);
-    assert.deepEqual(report.terminal.steps, { installed: 1, cliStarted: 1, accountCreated: 1, keyCreated: 1, firstRequest: 1 });
-    assert.deepEqual(report.terminal.conversion, { cliStarted: 1, accountCreated: 1, keyCreated: 1, firstRequest: 1 });
+    assert.deepEqual(report.terminal.steps, { installed: 1, cliStarted: 1, accountCreated: 1, keyCreated: 1, firstRequest: 1, firstOk: 1 });
+    assert.deepEqual(report.terminal.conversion, { cliStarted: 1, accountCreated: 1, keyCreated: 1, firstRequest: 1, firstOk: 1 });
     assert.deepEqual(report.terminal.accounts, { new: 1, returning: 0 });
   });
 
@@ -698,13 +698,48 @@ describe("funnel-events: the terminal sign-up funnel (ENG-889)", () => {
     const got = (await poll.json()) as any;
     const chat = await service.request("POST", "/v1/chat/completions", { token: got.key, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] }, headers: { "user-agent": "claude-cli/2.1 (external, cli)" } });
     assert.equal(chat.status, 200, await chat.clone().text());
+    assert.ok(directoryDb(service).prepare("SELECT 1 AS n FROM funnel_events WHERE event = 'first_ok_request' AND account = ?").get(account), "a returning account's ok request has its own first_ok_request row");
     const report = await funnel(service, "?since=0");
     assert.equal(report.terminal.installs, 1);
     assert.equal(report.terminal.loginsStarted, 1);
     assert.equal(report.terminal.linked, 1, "the install is linked to the account");
     assert.deepEqual(report.terminal.accounts, { new: 0, returning: 1 }, "the account existed before the install");
-    assert.deepEqual(report.terminal.steps, { installed: 0, cliStarted: 0, accountCreated: 0, keyCreated: 0, firstRequest: 0 }, "a returning account's sign-up, key and request are not a new sign-up");
-    assert.deepEqual(report.terminal.conversion, { cliStarted: null, accountCreated: null, keyCreated: null, firstRequest: null });
+    assert.deepEqual(report.terminal.steps, { installed: 0, cliStarted: 0, accountCreated: 0, keyCreated: 0, firstRequest: 0, firstOk: 0 }, "a returning account's sign-up, key and request are not a new sign-up");
+    assert.deepEqual(report.terminal.conversion, { cliStarted: null, accountCreated: null, keyCreated: null, firstRequest: null, firstOk: null });
+  });
+
+  it("counts firstOk only for a successful request after the install: a failed first attempt is firstRequest, not firstOk, and a pre-install ok is excluded", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    const installId = "00112233445566778899aabbccddeeff";
+    assert.equal((await service.request("POST", "/v1/telemetry/install", { body: { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.94.0", result: "ok", via: "run", installId }, ip: "192.0.2.15" })).status, 204);
+    const started = (await (await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", deviceName: "laptop", installId } })).json()) as any;
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    const joined = await github(service, { id: 8085, login: "firstokterm", email: "firstokterm@example.com", createdAt });
+    assert.equal(joined.status, 200, await joined.clone().text());
+    const signup = (await joined.json()) as any;
+    const account = parseAccountId(signup.account.accountId);
+    assert.ok(account, signup.account.accountId);
+    assert.equal((await service.request("POST", `/web/cli-login/${started.userCode}/approve`, { token: signup.token, headers: DL })).status, 200);
+    const poll = await service.request("POST", "/v1/cli-login/poll", { body: { loginId: started.loginId } });
+    assert.equal(poll.status, 200, await poll.clone().text());
+    // An ok request before the install (same account) does not count: below the install-time boundary.
+    await service.directory().funnelEvent({ id: `pre-ok:${account}`, at: NOW - 60_000, event: "first_ok_request", account });
+    const until = NOW + 1_000_000;
+    const record = (at: number, status: string) =>
+      service.directory().recordRequest({ githubId: account, isAdmin: false, at, model: MODEL, promptTokens: 100, completionTokens: 10, cachedTokens: 0, chargedTokens: 110, costUsd: 0.001, status, latencyMs: 100 });
+    // A failed first attempt after the install: firstRequest, but no firstOk.
+    await record(NOW + 60_000, "abandoned");
+    let report = await funnel(service, `?since=0&until=${until}`);
+    assert.equal(report.terminal.steps.firstRequest, 1);
+    assert.equal(report.terminal.steps.firstOk, 0, "a failed attempt is not a success, and the pre-install ok row is left out");
+    assert.equal(report.terminal.conversion.firstOk, 0);
+    // The first ok request after the install counts once; a second ok adds nothing.
+    await record(NOW + 120_000, "ok");
+    await record(NOW + 180_000, "ok");
+    report = await funnel(service, `?since=0&until=${until}`);
+    assert.deepEqual(report.terminal.steps, { installed: 1, cliStarted: 1, accountCreated: 1, keyCreated: 1, firstRequest: 1, firstOk: 1 });
+    assert.equal(report.terminal.conversion.firstOk, 1);
   });
 
   it("drops a malformed install id without refusing the count or the sign-in", async () => {
