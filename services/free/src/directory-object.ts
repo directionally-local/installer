@@ -1854,6 +1854,15 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   // ENG-706 follow-up: when a claimed try key's usage was moved into the account's week
   // (NULL until then, so a carry that failed after the claim is retried).
   ["try_keys", "carried_at", "INTEGER"],
+  // ENG-935: where a try key came from (page referrer, UTM first-touch, coarse client family, country).
+  ["try_keys", "utm_source", "TEXT"],
+  ["try_keys", "utm_medium", "TEXT"],
+  ["try_keys", "utm_campaign", "TEXT"],
+  ["try_keys", "utm_content", "TEXT"],
+  ["try_keys", "referrer", "TEXT"],
+  ["try_keys", "dl_version", "TEXT"],
+  ["try_keys", "os", "TEXT"],
+  ["try_keys", "country", "TEXT"],
   // ENG-890: when the account's first successful (status ok) request happened; NULL until one.
   ["people", "first_ok_at", "INTEGER"],
   // ENG-889: the install script's random id on funnel rows (install_finished, cli_started).
