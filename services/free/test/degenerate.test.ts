@@ -226,6 +226,277 @@ describe("empty-completion guard timeout (ENG-378)", () => {
   });
 });
 
+describe("stream stall timeouts (ENG-896)", () => {
+  const encoder = new TextEncoder();
+  const line = (delta: Record<string, unknown>) => encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`);
+
+  it("cuts a reasoning-only stream that never becomes visible with a visible-content timeout", async () => {
+    let cancelled = "";
+    let n = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (cancelled) return;
+        n += 1;
+        controller.enqueue(line({ reasoning_content: `thinking ${n}; ` }));
+      },
+      cancel(reason) {
+        cancelled = String(reason);
+      },
+    });
+    let timeout: { reason: string; outputChars: number } | undefined;
+    const started = Date.now();
+    const guarded = await guardStream(body, {
+      headWaitMs: 30,
+      emptyOnTruncated: "no-visible",
+      idleTimeoutMs: 1_000,
+      visibleWaitMs: 60,
+      onTimeout: (info) => (timeout = info),
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    const text = await new Response(guarded.stream).text();
+    assert.ok(Date.now() - started < 1_000, "bounded");
+    assert.ok(text.includes('"code":"stream_timeout"'));
+    assert.ok(text.includes('"reason":"no_visible_content"'));
+    assert.ok(text.trimEnd().endsWith("data: [DONE]"));
+    assert.equal(cancelled, "visible-timeout");
+    assert.equal(timeout?.reason, "no_visible_content");
+    assert.ok(timeout!.outputChars > 0);
+  });
+
+  it("cuts a stream that stalls after one content chunk with an idle timeout", async () => {
+    let cancelled = "";
+    let release: () => void = () => undefined;
+    const stall = new Promise<void>((resolve) => (release = resolve));
+    let reads = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        reads += 1;
+        if (reads === 1) {
+          controller.enqueue(line({ content: "partial answer" }));
+          return;
+        }
+        await stall;
+      },
+      cancel(reason) {
+        cancelled = String(reason);
+        release();
+      },
+    });
+    let timeout: { reason: string; outputChars: number } | undefined;
+    const started = Date.now();
+    const guarded = await guardStream(body, {
+      headWaitMs: 1_000,
+      emptyOnTruncated: "no-visible",
+      idleTimeoutMs: 50,
+      visibleWaitMs: 1_000,
+      onTimeout: (info) => (timeout = info),
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    const text = await new Response(guarded.stream).text();
+    assert.ok(Date.now() - started < 1_000, "bounded");
+    assert.ok(text.includes("partial answer"));
+    assert.ok(text.includes('"code":"stream_timeout"'));
+    assert.ok(text.includes('"reason":"idle"'));
+    assert.ok(text.trimEnd().endsWith("data: [DONE]"));
+    assert.equal(cancelled, "idle-timeout");
+    assert.equal(timeout?.reason, "idle");
+  });
+
+  it("leaves normal and reasoning-then-content streams unchanged when they make progress in time", async () => {
+    const parts = [
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "one " } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "two" } }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ];
+    const expected = parts.join("");
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = parts.shift();
+        if (!next) {
+          controller.close();
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        controller.enqueue(encoder.encode(next));
+      },
+    });
+    let timedOut = false;
+    const guarded = await guardStream(body, {
+      headWaitMs: 1_000,
+      emptyOnTruncated: "no-visible",
+      idleTimeoutMs: 100,
+      visibleWaitMs: 100,
+      onTimeout: () => (timedOut = true),
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    assert.equal(await new Response(guarded.stream).text(), expected);
+    assert.equal(timedOut, false);
+
+    const reasoningParts = [
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "thinking" } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: " more" } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "answer" } }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ];
+    const reasoningExpected = reasoningParts.join("");
+    const reasoningBody = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = reasoningParts.shift();
+        if (!next) {
+          controller.close();
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        controller.enqueue(encoder.encode(next));
+      },
+    });
+    let reasoningTimedOut = false;
+    const reasoningGuarded = await guardStream(reasoningBody, {
+      headWaitMs: 1_000,
+      emptyOnTruncated: "no-visible",
+      idleTimeoutMs: 100,
+      visibleWaitMs: 200,
+      onTimeout: () => (reasoningTimedOut = true),
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in reasoningGuarded);
+    assert.equal(await new Response(reasoningGuarded.stream).text(), reasoningExpected);
+    assert.equal(reasoningTimedOut, false);
+  });
+
+  it("cuts a reasoning stream that outlasts the visible-content deadline with no_visible_content", async () => {
+    let cancelled = "";
+    let n = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        if (cancelled) return;
+        n += 1;
+        controller.enqueue(line({ reasoning_content: `thinking ${n}; ` }));
+      },
+      cancel(reason) {
+        cancelled = String(reason);
+      },
+    });
+    let timeout: { reason: string; outputChars: number } | undefined;
+    const started = Date.now();
+    const guarded = await guardStream(body, {
+      headWaitMs: 30,
+      emptyOnTruncated: "no-visible",
+      idleTimeoutMs: 1_000,
+      visibleWaitMs: 100,
+      onTimeout: (info) => (timeout = info),
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    const text = await new Response(guarded.stream).text();
+    assert.ok(Date.now() - started < 1_000, "bounded");
+    assert.ok(text.includes('"code":"stream_timeout"'));
+    assert.ok(text.includes('"reason":"no_visible_content"'));
+    assert.ok(text.trimEnd().endsWith("data: [DONE]"));
+    assert.equal(cancelled, "visible-timeout");
+    assert.equal(timeout?.reason, "no_visible_content");
+  });
+
+  it("does not cut a long reasoning stream when the visible-content deadline is off", async () => {
+    const parts: string[] = [];
+    for (let index = 0; index < 15; index += 1) {
+      parts.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: `thinking ${index}; ` } }] })}\n\n`);
+    }
+    parts.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "answer" } }] })}\n\n`);
+    parts.push("data: [DONE]\n\n");
+    const expected = parts.join("");
+    let step = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = parts[step];
+        step += 1;
+        if (!next) {
+          controller.close();
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        controller.enqueue(encoder.encode(next));
+      },
+    });
+    let timeout: { reason: string } | undefined;
+    const guarded = await guardStream(body, {
+      headWaitMs: 150,
+      emptyOnTruncated: "no-visible",
+      idleTimeoutMs: 100,
+      onTimeout: (info) => (timeout = info),
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    assert.equal(await new Response(guarded.stream).text(), expected);
+    assert.equal(timeout, undefined);
+  });
+
+  it("cuts a keepalive-only stream at the idle timeout", async () => {
+    let cancelled = "";
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (cancelled) return;
+        controller.enqueue(encoder.encode(": ping\n\n"));
+      },
+      cancel(reason) {
+        cancelled = String(reason);
+      },
+    });
+    let timeout: { reason: string } | undefined;
+    const started = Date.now();
+    const guarded = await guardStream(body, {
+      headWaitMs: 30,
+      emptyOnTruncated: "no-visible",
+      idleTimeoutMs: 80,
+      onTimeout: (info) => (timeout = info),
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    const text = await new Response(guarded.stream).text();
+    assert.ok(Date.now() - started < 1_000, "bounded");
+    assert.ok(text.includes('"code":"stream_timeout"'));
+    assert.ok(text.includes('"reason":"idle"'));
+    assert.equal(cancelled, "idle-timeout");
+    assert.equal(timeout?.reason, "idle");
+  });
+
+  it("does not reset the idle timer on role-only deltas", async () => {
+    let cancelled = "";
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (cancelled) return;
+        controller.enqueue(line({ role: "assistant" }));
+      },
+      cancel(reason) {
+        cancelled = String(reason);
+      },
+    });
+    let timeout: { reason: string } | undefined;
+    const started = Date.now();
+    const guarded = await guardStream(body, {
+      headWaitMs: 30,
+      emptyOnTruncated: "no-visible",
+      idleTimeoutMs: 80,
+      onTimeout: (info) => (timeout = info),
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    const text = await new Response(guarded.stream).text();
+    assert.ok(Date.now() - started < 1_000, "bounded");
+    assert.ok(text.includes('"code":"stream_timeout"'));
+    assert.ok(text.includes('"reason":"idle"'));
+    assert.equal(cancelled, "idle-timeout");
+    assert.equal(timeout?.reason, "idle");
+  });
+});
+
 describe("degenerate output: the service", () => {
   it("drops a junk stream from Open Relay, charges nothing for it, and Luminal answers the turn", async () => {
     const { service, token } = await member(FIRST);
