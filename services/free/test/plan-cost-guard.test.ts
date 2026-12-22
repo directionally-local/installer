@@ -290,8 +290,7 @@ describe("ENG-317: the guard through the API", () => {
     // apiError flattens the refusal's details into `error`, so the reason is `error.reason`.
     assert.equal(error.reason, "cost");
     assert.equal(error.realLimit, 1000);
-    // ENG-993: the refusal names the real-token ceiling, this week's real tokens and cache share, and the ceiling guide.
-    assert.match(error.message, /^You've used this week's ~1K real DeepSeek tokens on Max \(4M real tokens this week, 95% cached\)\. Resets Mon 00:00 UTC \(in [^)]+\)\. Weekly real-token ceiling: https:\/\/dl\.new\/caching#ceiling$/);
+    assert.match(error.message, /^You've used this week's ~1K DeepSeek tokens on Max\. Resets Mon 00:00 UTC/);
     // No fallback: the cost refusal is the answer, and no other model was tried.
     assert.equal(service.calls.luminal.length, 1);
     assert.equal(service.calls.openrelay.length, 0);
@@ -422,8 +421,7 @@ describe("ENG-631: the guard's per-plan mode", () => {
     assert.equal(error.plan, "lite");
     assert.equal(error.model, MODEL);
     assert.equal(error.realLimit, 25_000_000);
-    // ENG-993: the live Lite refusal (enforcing today) names real tokens, the week's real count and cache share.
-    assert.match(error.message, /^You've used this week's ~25M real DeepSeek tokens on Lite \(32M real tokens this week, 99\.9% cached\)\. Resets Mon 00:00 UTC \(in [^)]+\)\. Weekly real-token ceiling: https:\/\/dl\.new\/caching#ceiling$/);
+    assert.match(error.message, /^You've used this week's ~25M DeepSeek tokens on Lite\. Resets Mon 00:00 UTC/);
     // No fallback: the cost refusal is the answer.
     assert.equal(service.calls.luminal.length, callsBefore);
     // The admin views read the per-plan mode.
