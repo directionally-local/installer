@@ -13,6 +13,8 @@ export function parseArgs(argv: string[]): {
   fullGateSeconds?: string;
   probeIntervalSeconds?: string;
   trafficIntervalSeconds?: string;
+  skewGraceSeconds?: string;
+  warmupIntervalSeconds?: string;
   minRequests?: string;
   skipSmoke: boolean;
   noSlack: boolean;
@@ -38,6 +40,8 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   fullGateSeconds: number;
   probeIntervalSeconds: number;
   trafficIntervalSeconds: number;
+  skewGraceSeconds: number;
+  warmupIntervalSeconds: number;
   minRequests: number;
   probeTimeoutMs: number;
   skipSmoke: boolean;
@@ -108,6 +112,24 @@ export function runProbeRound(options: {
   modelList?: Array<{ model: string; keyKind: "standard" | "fast" }>;
   fetchImpl?: typeof fetch;
 }): Promise<{ results: Array<{ name: string; ok: boolean; detail: string }>; modelList: Array<{ model: string; keyKind: "standard" | "fast" }>; notes: string[] }>;
+export function runSkewWarmup(options: {
+  config: ReturnType<typeof readConfig>;
+  versionId: string;
+  modelList?: Array<{ model: string; keyKind: "standard" | "fast" }>;
+  deps?: Record<string, any>;
+  log?: (line: string) => void;
+  label?: string;
+  graceMs: number;
+  intervalMs: number;
+}): Promise<{
+  passed: boolean;
+  rounds: number;
+  modelList: Array<{ model: string; keyKind: "standard" | "fast" }>;
+  lastRound?: Array<{ name: string; ok: boolean; detail: string }> | null;
+  elapsedMs?: number;
+  cancelled?: boolean;
+  skipped?: boolean;
+}>;
 export function runGate(options: {
   config: ReturnType<typeof readConfig>;
   mode: "split" | "full";
@@ -128,6 +150,8 @@ export function runGate(options: {
   trafficPollFailures: number;
   probeOkRequests: number;
   probeRequestsSent: number;
+  warmupRounds: number;
+  warmupPassed: boolean;
   elapsedMs: number;
 }>;
 export function runCanary(
@@ -154,6 +178,8 @@ export function runCanary(
     trafficPollFailures: number;
     probeOkRequests: number;
     probeRequestsSent: number;
+    warmupRounds: number;
+    warmupPassed: boolean;
     elapsedMs: number;
   };
 }>;
