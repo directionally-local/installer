@@ -835,9 +835,50 @@ describe("funnel-events: the end-to-end all-visitor join (ENG-988)", () => {
     assert.equal(row.firstRequest, 1);
     assert.equal(row.firstOk, 1);
     assert.equal(row.paid, 0);
+    assert.equal(row.path, "/pricing");
+    const pathRow = report.joined.byPath.find((entry: any) => entry.path === "/pricing");
+    assert.ok(pathRow, JSON.stringify(report.joined.byPath));
+    assert.equal(pathRow.signUps, 1);
+    assert.equal(pathRow.firstOk, 1);
+    assert.equal(pathRow.visits, 1);
+    assert.equal(pathRow.installCopied, 1);
     assert.deepEqual(report.joined.coverage, { signUps: 1, withVisitor: 1, withInstall: 0, withSource: 1, unknownSource: 0, visitorShare: 1, installShare: 0, unknownSourceShare: 0 });
     assert.equal(report.newAccounts[0].visitor, VID);
     assert.equal(report.newAccounts[0].install, null);
+  });
+
+  it("keeps the landing path for the new public pages and drops private ones (ENG-988)", async () => {
+    const service = await world();
+    const publicPaths = ["/free", "/vs/openrouter", "/caching", "/teams", "/install", "/start", "/bill", "/support"];
+    for (let i = 0; i < publicPaths.length; i += 1) {
+      const path = publicPaths[i];
+      const visitorId = `3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2e${String(i).padStart(2, "0")}`;
+      const res = await service.request("POST", "/v1/telemetry/visit", { body: { visitorId, path }, ip: "192.0.2.31" });
+      assert.equal(res.status, 204, `${path}: ${await res.clone().text()}`);
+    }
+    await service.settle();
+    for (let i = 0; i < publicPaths.length; i += 1) {
+      const path = publicPaths[i];
+      const visitorId = `3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2e${String(i).padStart(2, "0")}`;
+      const stored = rowOf(service, "event = 'web_visit' AND visitor = ?", visitorId);
+      assert.ok(stored, `web_visit row for ${path}`);
+      assert.ok(String(stored.props).includes(`"path":"${path}"`), `${path} in ${stored.props}`);
+    }
+    const privatePaths = ["/account", "/signin", "/claim/abc"];
+    for (let i = 0; i < privatePaths.length; i += 1) {
+      const path = privatePaths[i];
+      const visitorId = `3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2f${String(i).padStart(2, "0")}`;
+      const res = await service.request("POST", "/v1/telemetry/visit", { body: { visitorId, path }, ip: "192.0.2.32" });
+      assert.equal(res.status, 204, `${path}: ${await res.clone().text()}`);
+    }
+    await service.settle();
+    for (let i = 0; i < privatePaths.length; i += 1) {
+      const path = privatePaths[i];
+      const visitorId = `3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2f${String(i).padStart(2, "0")}`;
+      const stored = rowOf(service, "event = 'web_visit' AND visitor = ?", visitorId);
+      assert.ok(stored, `web_visit row for ${path}`);
+      assert.equal(stored.props, null, `${path} must not be kept: ${stored.props}`);
+    }
   });
 
   it("joins a paid checkout by visitor id: checkout_started and paid carry it from the page's checkout body", async () => {

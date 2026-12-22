@@ -132,8 +132,12 @@ export function cleanInstall(input: unknown): InstallCount | string {
 export const VISIT_VARIANTS = ["a", "b", "c", "d"] as const;
 /** The install command the copy button copied: the curl one-liner or the npm one. */
 export const INSTALL_METHODS = ["curl", "npm"] as const;
-/** A page the beacon runs on: the public marketing pages (never /account, /signin or /claim/<token>). */
-const VISIT_PATH = /^\/(?:pricing|plan|continue|providers|trial|blog\/[a-z0-9][a-z0-9-]{0,80})?$/;
+/**
+ * A page the beacon runs on: the beacon runs on every public marketing/landing page (never
+ * /account, /signin, /welcome or /claim/<token>); this is the allowlist of those paths. Query
+ * strings are never sent: the site sends location.pathname.
+ */
+const VISIT_PATH = /^\/(?:pricing|plan|continue|providers|trial|teams|free|caching|install|start|bill|support|claude|t3|cursor|zed|vs\/[a-z0-9][a-z0-9-]{0,80}|blog\/[a-z0-9][a-z0-9-]{0,80})?$/;
 /** A utm tag, the same shape the site's campaign counter keeps: lowercase and plain. */
 const CAMPAIGN_TAG = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const REFERRER_HOST = /^[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?$/;

@@ -184,6 +184,8 @@ function propsJson(props: FunnelProps | undefined): string | null {
 export interface JoinedFunnelRow {
   source: string;
   campaign: string;
+  /** The most common first-visit landing path among this row's visits/sign-ups (ties: alphabetical; "" when none). */
+  path: string;
   /** Distinct visitors with a web_visit row in the window for this source/campaign. */
   visits: number;
   /** Distinct visitors with an install_copied row in the window (counted under the visitor's source/campaign). */
@@ -198,6 +200,21 @@ export interface JoinedFunnelRow {
   checkoutStarted: number;
   paid: number;
   /** List price of the plans the cohort paid for (Stripe list prices, not cash). */
+  mrrListUsd: number;
+}
+
+/** One landing-path row of the joined funnel (ENG-988): the same counts as JoinedFunnelRow, grouped by path. */
+export interface JoinedPathRow {
+  path: string;
+  visits: number;
+  installCopied: number;
+  installs: number;
+  signUps: number;
+  keyCreated: number;
+  firstRequest: number;
+  firstOk: number;
+  checkoutStarted: number;
+  paid: number;
   mrrListUsd: number;
 }
 
@@ -216,7 +233,8 @@ export interface JoinedFunnelCoverage {
 export interface JoinedFunnelReport {
   coverage: JoinedFunnelCoverage;
   bySource: JoinedFunnelRow[];
-  totals: Omit<JoinedFunnelRow, "source" | "campaign">;
+  byPath: JoinedPathRow[];
+  totals: Omit<JoinedFunnelRow, "source" | "campaign" | "path">;
 }
 
 const UNKNOWN_SOURCE = "unknown";
@@ -256,7 +274,11 @@ function tableColumns(sql: Sql, table: string): Set<string> {
 }
 
 function emptyJoinedRow(source: string, campaign: string): JoinedFunnelRow {
-  return { source, campaign, visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 };
+  return { source, campaign, path: "", visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 };
+}
+
+function emptyPathRow(path: string): JoinedPathRow {
+  return { path, visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 };
 }
 
 /** The source/campaign of a visit row's tags: utm_source, else the referring host, else "direct"; its utm_campaign or "". */
@@ -284,6 +306,8 @@ function visitTags(props: string | null): { source: string; campaign: string } {
 export function joinedFunnel(sql: Sql, window: { since: number; until: number; excludeAccounts?: readonly number[]; excludeLogins?: readonly string[] }): JoinedFunnelReport {
   // Every visitor's first visit's tags (up to `until`), and the visitors that copied a command.
   const firstVisit = new Map<string, { source: string; campaign: string }>();
+  // ENG-988: every visitor's first visit's landing path ("" when the row has none).
+  const firstVisitPath = new Map<string, string>();
   const beaconVisits: Array<{ visitor: string; at: number; tags: { source: string; campaign: string }; first: boolean }> = [];
   const copiedInWindow = new Set<string>();
   if (hasTable(sql, "funnel_events")) {
@@ -298,7 +322,10 @@ export function joinedFunnel(sql: Sql, window: { since: number; until: number; e
       }
       const first = !firstVisit.has(visitor);
       const tags = first ? visitTags(row.props) : firstVisit.get(visitor)!;
-      if (first) firstVisit.set(visitor, tags);
+      if (first) {
+        firstVisit.set(visitor, tags);
+        firstVisitPath.set(visitor, nonEmpty(parseProps(row.props).path));
+      }
       if (row.at >= window.since) beaconVisits.push({ visitor, at: row.at, tags, first });
     }
   }
@@ -308,6 +335,20 @@ export function joinedFunnel(sql: Sql, window: { since: number; until: number; e
     const key = `${source}\u0000${campaign}`;
     let row = rows.get(key);
     if (!row) rows.set(key, (row = emptyJoinedRow(source, campaign)));
+    return row;
+  };
+  // ENG-988: per bySource row, the tally of first-visit landing paths among its visits/sign-ups.
+  const pathTallies = new Map<string, Map<string, number>>();
+  const tallyPath = (source: string, campaign: string, path: string): void => {
+    const key = `${source}\u0000${campaign}`;
+    let tally = pathTallies.get(key);
+    if (!tally) pathTallies.set(key, (tally = new Map()));
+    tally.set(path, (tally.get(path) ?? 0) + 1);
+  };
+  const paths = new Map<string, JoinedPathRow>();
+  const pathRowOf = (path: string): JoinedPathRow => {
+    let row = paths.get(path);
+    if (!row) paths.set(path, (row = emptyPathRow(path)));
     return row;
   };
 
@@ -401,20 +442,41 @@ export function joinedFunnel(sql: Sql, window: { since: number; until: number; e
     const campaign = nonEmpty(touch.campaign) || nonEmpty(person.signup_campaign) || visit?.campaign || "";
     const key = `${source}\u0000${campaign}`;
     const row = rowOf(source, campaign);
+    const landingPath = visitor ? (firstVisitPath.get(visitor) ?? "") : "";
+    tallyPath(source, campaign, landingPath);
+    const pathRow = pathRowOf(landingPath);
     row.signUps += 1;
+    pathRow.signUps += 1;
     const steps = accountSteps.get(person.account);
-    if (steps?.has("key_created")) row.keyCreated += 1;
-    if (steps?.has("first_request")) row.firstRequest += 1;
-    if (steps?.has("first_ok_request")) row.firstOk += 1;
-    if (steps?.has("checkout_started")) row.checkoutStarted += 1;
+    if (steps?.has("key_created")) {
+      row.keyCreated += 1;
+      pathRow.keyCreated += 1;
+    }
+    if (steps?.has("first_request")) {
+      row.firstRequest += 1;
+      pathRow.firstRequest += 1;
+    }
+    if (steps?.has("first_ok_request")) {
+      row.firstOk += 1;
+      pathRow.firstOk += 1;
+    }
+    if (steps?.has("checkout_started")) {
+      row.checkoutStarted += 1;
+      pathRow.checkoutStarted += 1;
+    }
     if (steps?.has("paid")) {
       row.paid += 1;
+      pathRow.paid += 1;
       const plan = paidPlan.get(person.account);
-      if (plan && plan in PLANS) row.mrrListUsd += PLANS[plan as keyof typeof PLANS].priceUsd;
+      if (plan && plan in PLANS) {
+        row.mrrListUsd += PLANS[plan as keyof typeof PLANS].priceUsd;
+        pathRow.mrrListUsd += PLANS[plan as keyof typeof PLANS].priceUsd;
+      }
     }
     const installs = accountInstalls.get(person.account);
     if (installs) {
       row.installs += installs.size;
+      pathRow.installs += installs.size;
       withInstall += 1;
     }
     if (visitor) withVisitor += 1;
@@ -431,16 +493,36 @@ export function joinedFunnel(sql: Sql, window: { since: number; until: number; e
     if (countedVisits.has(visit.visitor)) continue;
     countedVisits.add(visit.visitor);
     row.visits += 1;
+    const landingPath = firstVisitPath.get(visit.visitor) ?? "";
+    tallyPath(visit.tags.source, visit.tags.campaign, landingPath);
+    pathRowOf(landingPath).visits += 1;
   }
   for (const visitor of copiedInWindow) {
     if (countedCopies.has(visitor)) continue;
     countedCopies.add(visitor);
     const tags = firstVisit.get(visitor) ?? { source: UNKNOWN_SOURCE, campaign: "" };
     rowOf(tags.source, tags.campaign).installCopied += 1;
+    pathRowOf(firstVisitPath.get(visitor) ?? "").installCopied += 1;
   }
   for (const row of rows.values()) row.mrrListUsd = Math.round(row.mrrListUsd * 100) / 100;
+  for (const row of paths.values()) row.mrrListUsd = Math.round(row.mrrListUsd * 100) / 100;
+  // ENG-988: each bySource row's path is its most common first-visit landing path (ties: alphabetical; "" when none).
+  for (const [key, row] of rows) {
+    const tally = pathTallies.get(key);
+    if (!tally || tally.size === 0) continue;
+    let best = "";
+    let bestCount = -1;
+    for (const [path, count] of tally) {
+      if (count > bestCount || (count === bestCount && path.localeCompare(best) < 0)) {
+        best = path;
+        bestCount = count;
+      }
+    }
+    row.path = best;
+  }
 
   const bySource = [...rows.values()].sort((a, b) => b.signUps - a.signUps || b.visits - a.visits || a.source.localeCompare(b.source) || a.campaign.localeCompare(b.campaign));
+  const byPath = [...paths.values()].sort((a, b) => b.signUps - a.signUps || b.visits - a.visits || a.path.localeCompare(b.path));
   const totals = bySource.reduce(
     (sum, row) => ({
       visits: sum.visits + row.visits,
@@ -470,6 +552,7 @@ export function joinedFunnel(sql: Sql, window: { since: number; until: number; e
       unknownSourceShare: share(unknownSource, signUps),
     },
     bySource,
+    byPath,
     totals,
   };
 }
