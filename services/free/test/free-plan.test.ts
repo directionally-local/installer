@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ADMIN_ID, completion, createInvite, createService, luminalUsage, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, authorize, completion, createInvite, createService, finishGitHub, luminalUsage, MODEL, type Service } from "./harness.js";
 import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
@@ -874,6 +874,86 @@ describe("the Free plan: switched on", () => {
     // A new week opens it again.
     service.clock.now = NOW + WEEK;
     assert.equal((await chat(service, key)).status, 200);
+  });
+
+  it("refuses a new Free sign-in while the week's pool is full: no account, no key, the 402 copy (ENG-983)", async () => {
+    // A cap below one request's cost on a fresh world: the first account and its request come
+    // before the pool is full; after it, a new sign-in must make nothing.
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" });
+    await setConfig(service, { freePlan: "on" });
+    const { key } = await freeAccount(service, { id: 8060, login: "poolfirst", email: "poolfirst@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const refusedMessage = freeCapacityFullMessage(config);
+    assert.match(refusedMessage, /^Free capacity is full this week\. /);
+    // /web/plans says so before any sign-up.
+    const plansNow = await plans(service);
+    assert.equal(plansNow.freePlan.available, false);
+    assert.equal(plansNow.freePlan.capacityFull, true);
+    const dir = service.directory().ctx.storage.sql;
+    const peopleCount = () => (dir.exec("SELECT COUNT(*) AS n FROM people").toArray()[0] as { n: number }).n;
+    const freePlanCount = () => (dir.exec("SELECT COUNT(*) AS n FROM free_plans").toArray()[0] as { n: number }).n;
+    const peopleBefore = peopleCount();
+    const freeBefore = freePlanCount();
+    // The GitHub sign-in on dl.new/trial: 403 free_plan_unavailable with reason capacity_full and
+    // the same copy as the 402 an existing Free key gets; no account row, no Free-plan row.
+    const refused = await github(service, { id: 8061, login: "poolfull", email: "poolfull@example.com" }, "/trial", { trial: true });
+    assert.equal(refused.status, 403, await refused.clone().text());
+    const error = ((await refused.json()) as any).error;
+    assert.equal(error.code, "free_plan_unavailable");
+    assert.equal(error.reason, "capacity_full");
+    assert.equal(error.message, refusedMessage);
+    assert.equal(error.plansUrl, "https://dl.new");
+    assert.equal(peopleCount(), peopleBefore, "no people row");
+    assert.equal(freePlanCount(), freeBefore, "no free_plans row");
+    assert.equal(await service.directory().resolveIdentity("github", "8061", service.clock.now), undefined, "no account identity");
+    const refusals = dir.exec("SELECT reason, client, n FROM refusals_daily WHERE reason = 'free_capacity_signin'").toArray();
+    assert.equal(refusals.length, 1, JSON.stringify(refusals));
+    assert.equal(refusals[0].n, 1);
+    assert.equal(refusals[0].client, "web");
+    // The plain /signin page (no trial flag) holds the sign-in for a plan, as for any refused Free sign-in.
+    const held = await github(service, { id: 8062, login: "poolheld", email: "poolheld@example.com" });
+    assert.equal(held.status, 403, await held.clone().text());
+    assert.equal(((await held.json()) as any).error.code, "no_account");
+    assert.equal(peopleCount(), peopleBefore, "still no people row");
+    assert.equal(freePlanCount(), freeBefore, "still no free_plans row");
+    // An existing Free account still signs in as usual: no new account either way.
+    const again = await github(service, { id: 8060, login: "poolfirst", email: "poolfirst@example.com" });
+    assert.equal(again.status, 200, await again.clone().text());
+    assert.equal(((await again.json()) as any).created, false);
+    // Its existing key still gets the 402 free_capacity_full: unchanged.
+    const capped = await chat(service, key);
+    assert.equal(capped.status, 402);
+    assert.equal(((await capped.json()) as any).error.code, "free_capacity_full");
+    // A new week opens the pool again.
+    service.clock.now += WEEK;
+    const nextWeek = await github(service, { id: 8063, login: "poolnext", email: "poolnext@example.com" }, "/trial", { trial: true });
+    assert.equal(nextWeek.status, 200, await nextWeek.clone().text());
+  });
+
+  it("refuses the terminal device sign-in while the pool is full too, and decides the code denied (ENG-983)", async () => {
+    const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN: "on", FREE_PLAN_DEVICE_SIGN_IN: "true", FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" }, { userEmail: true, email: true });
+    service.clock.now = NOW;
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    await setConfig(service, { freePlan: "on", freePlanDeviceSignIn: true });
+    const { key } = await freeAccount(service, { id: 8070, login: "devfirst", email: "devfirst@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    assert.equal((await plans(service)).freePlan.capacityFull, true);
+    const ip = "198.51.100.77";
+    const request: Service["request"] = (method, path, options = {}) => service.request(method, path, { ...options, ip });
+    const issued = (await (await request("POST", "/v1/device/code", { body: {} })).json()) as { device_code: string; user_code: string };
+    const { state, cookie } = await authorize(request, issued.user_code);
+    const old = new Date(NOW - 400 * 86_400_000).toISOString();
+    const done = await finishGitHub(request, { id: 8071, login: "devfull", email: "devfull@example.com", createdAt: old }, state, cookie);
+    assert.equal(done.status, 403, done.page);
+    assert.match(done.page, /Can&#39;t start on the Free plan/);
+    assert.ok(done.page.includes("Free capacity is full this week. It opens again Mon 00:00 UTC."), done.page);
+    const poll = await request("POST", "/v1/device/token", { body: { device_code: issued.device_code } });
+    assert.notEqual(poll.status, 200, "the terminal gets no token");
+    assert.equal(await service.directory().resolveIdentity("github", "8071", service.clock.now), undefined, "no account");
+    const free = service.directory().ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM free_plans").toArray()[0] as { n: number };
+    assert.equal(free.n, 1, "only the first account's free_plans row");
   });
 
   it("keeps a sign-up link's campaign on a Free account and counts its steps (ENG-477)", async () => {

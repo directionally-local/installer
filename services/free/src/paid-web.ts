@@ -62,7 +62,7 @@ import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from ".
 import { normalizeUserCode } from "./codes.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
-import { capacityFull, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
+import { capacityFull, freeCapacityFullMessage, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
@@ -1023,6 +1023,9 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
       if (!state || !pilotAllowed(state.config, identity.email)) return noAccount(c, identity);
       const config = state.config;
       const norm = normalizeEmail(identity.email);
+      // ENG-983: the pilot sign-up makes a Free account, so it respects the Free plan's weekly pool
+      // too: full, refused with the same copy as the 402 free_capacity_full, no account or key.
+      if (capacityFull((await dir.freePlanWeek(c.now())).usd, config)) return apiError(403, "free_plan_unavailable", freeCapacityFullMessage(config), { reason: "capacity_full", plansUrl: "https://dl.new" });
       // The Free plan's email checks (free-plan.ts): a blocked or disposable address is refused.
       if (isDisposableDomain(emailDomain(norm)) || emailBlocked(norm, config.blockedEmails)) return noAccount(c, identity);
       // The address may already have an account from a verified email identity (an email-code

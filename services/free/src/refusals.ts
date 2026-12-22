@@ -45,6 +45,7 @@ export const REFUSAL_REASONS = {
   disposable_email: "Sign-in: disposable email address",
   email_domain_daily_cap: "Sign-in: email domain daily cap (refused, domainLimitRefuse)",
   signin_paused: "Sign-in: free tier paused",
+  free_capacity_signin: "Sign-in: Free weekly pool full (no account or key made; ENG-983)",
   // ── Requests (chat, Anthropic Messages, Responses) ──
   dl_only: "Request: free tokens outside dl",
   harness_not_allowed: "Request: other coding agents off",
