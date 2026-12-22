@@ -782,20 +782,36 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       if (typeof loginId !== "string" || !loginId || typeof userCode !== "string" || !userCode) {
         return { ok: false, detail: "POST /v1/cli-login/start 200 but loginId/userCode missing" };
       }
-      const approve = await fetchJson(
-        fetchImpl,
-        joinUrl(config.apiBase, `/web/cli-login/${encodeURIComponent(userCode)}/approve`),
-        { method: "POST", headers: { authorization: `Bearer ${disposableSession.token}` } },
-        config.timeoutMs,
+      // ENG-958-style skew: right after a deploy the single AuthObject or AccountObject can still
+      // serve the previous version for a few seconds, and a new RPC then answers 503
+      // login_upgrading { retryable: true } until the object restarts. Retry those (up to 60 s)
+      // instead of failing the smoke; any other answer is final.
+      const retryWhileUpgrading = async (call) => {
+        const deadline = clock() + 60_000;
+        for (;;) {
+          const result = await call();
+          if (!(result.response.status === 503 && result.body?.error?.code === "login_upgrading") || clock() >= deadline) return result;
+          await sleepFn(2000);
+        }
+      };
+      const approve = await retryWhileUpgrading(() =>
+        fetchJson(
+          fetchImpl,
+          joinUrl(config.apiBase, `/web/cli-login/${encodeURIComponent(userCode)}/approve`),
+          { method: "POST", headers: { authorization: `Bearer ${disposableSession.token}` } },
+          config.timeoutMs,
+        ),
       );
       if (approve.response.status !== 200) {
         return { ok: false, detail: `POST /web/cli-login/:userCode/approve ${statusLine(approve.response.status)} ${firstLine(approve.body?.error?.message || "", 100)}`.trim() };
       }
-      const poll = await fetchJson(
-        fetchImpl,
-        joinUrl(config.apiBase, "/v1/cli-login/poll"),
-        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ loginId }) },
-        config.timeoutMs,
+      const poll = await retryWhileUpgrading(() =>
+        fetchJson(
+          fetchImpl,
+          joinUrl(config.apiBase, "/v1/cli-login/poll"),
+          { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ loginId }) },
+          config.timeoutMs,
+        ),
       );
       if (poll.response.status !== 200) {
         const error = poll.body?.error?.message ? `${poll.body.error.code || "error"}: ${firstLine(poll.body.error.message, 100)}` : "";

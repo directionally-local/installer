@@ -81,13 +81,15 @@ interface Recorded {
 }
 
 /** A fake dl.new whose endpoints pass the smoke suite, recording each request. */
-function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; failPlanStatus?: number; transientPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number; revokeStatus?: number; missingStatusTarget?: string; emptyProviderTarget?: string; statusUptimeStatus?: number } = {}) {
+function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; failPlanStatus?: number; transientPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number; revokeStatus?: number; missingStatusTarget?: string; emptyProviderTarget?: string; statusUptimeStatus?: number; loginUpgradingPolls?: number; loginUpgradingApproves?: number } = {}) {
   const calls: Recorded[] = [];
   const transientSeen = new Set<string>();
   const issuedKey = "dl_sk_test_000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const webSessionToken = "web-session-token-789";
   const isAdmin = (h: Record<string, string>) => h.authorization === "Bearer admin-jwt-123" || h.authorization === "Bearer direct-admin-456";
   let startedEmail = "";
+  let upgradingPolls = 0;
+  let upgradingApproves = 0;
   let cfg: ReturnType<typeof readConfig>;
   const fetchImpl = async (input: any, init: any = {}) => {
     const url = new URL(String(input));
@@ -205,9 +207,17 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
     }
     if (url.pathname === "/web/cli-login/SMOK-1234/approve") {
       if (headers.authorization !== `Bearer ${webSessionToken}`) return json({ error: { code: "unauthorized", message: "Sign in first." } }, 401);
+      if (overrides.loginUpgradingApproves !== undefined && upgradingApproves < overrides.loginUpgradingApproves) {
+        upgradingApproves += 1;
+        return json({ error: { code: "login_upgrading", message: "Sign-in is temporarily unavailable while the service updates. Try again shortly.", retryable: true } }, 503);
+      }
       return json({ status: "approved" });
     }
     if (url.pathname === "/v1/cli-login/poll") {
+      if (overrides.loginUpgradingPolls !== undefined && upgradingPolls < overrides.loginUpgradingPolls) {
+        upgradingPolls += 1;
+        return json({ error: { code: "login_upgrading", message: "Sign-in is temporarily unavailable while the service updates. Try again shortly.", retryable: true } }, 503);
+      }
       if (overrides.pollStatus !== undefined) return json({ error: { code: "login_failed", message: "login was not approved" } }, overrides.pollStatus);
       return json({ key: issuedKey, keyId: ISSUED_KEY_ID, accountId: "acct_test", plan: "starter", baseUrl: "https://api.smoke.test", anthropicBaseUrl: "https://api.smoke.test/anthropic" });
     }
@@ -988,6 +998,33 @@ describe("runSmoke: staging-only disposable sign-in email capture and CLI login 
     assert.match(cli.detail, /login_failed/);
     const serialized = JSON.stringify(result);
     for (const secret of [WEB_TOKEN, "123456", ISSUED_KEY, LOGIN_ID]) assert.equal(serialized.includes(secret), false, secret);
+  });
+
+  it("retries cli-login-issue while a Durable Object answers 503 login_upgrading after a deploy", async () => {
+    // approve fails twice on the Auth object, poll once on the Account object, then both pass.
+    const site = fakeSite({ loginUpgradingApproves: 2, loginUpgradingPolls: 1 });
+    const slept: number[] = [];
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: site.fetchImpl, now: NOW, sleep: async (ms: number) => { slept.push(ms); } });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    const cli = result.checks.find((c) => c.name === "cli-login-issue")!;
+    assert.equal(cli.ok, true);
+    assert.equal(site.calls.filter((c) => c.url === "/web/cli-login/SMOK-1234/approve").length, 3);
+    assert.equal(site.calls.filter((c) => c.url === "/v1/cli-login/poll").length, 2);
+    assert.deepEqual(slept, [2000, 2000, 2000]);
+  });
+
+  it("gives up on login_upgrading after 60 seconds and fails with status and error only", async () => {
+    const site = fakeSite({ loginUpgradingPolls: 1000 });
+    let t = NOW;
+    const result = await runSmoke(
+      { ...site.cfg, staging: true },
+      { fetchImpl: site.fetchImpl, now: NOW, clock: () => t, sleep: async (ms: number) => { t += ms; } },
+    );
+    assert.equal(result.ok, false);
+    const cli = result.checks.find((c) => c.name === "cli-login-issue")!;
+    assert.equal(cli.ok, false);
+    assert.match(cli.detail, /^POST \/v1\/cli-login\/poll 503 login_upgrading/);
+    assert.equal(site.calls.filter((c) => c.url === "/v1/cli-login/poll").length, 31, "first try plus 30 two-second retries (60 s)");
   });
 
   it("fails cli-login-issue with status and error only when revoke fails", async () => {
