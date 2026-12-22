@@ -432,8 +432,11 @@ describe("Tiered speed routing: TTFT floor gates (ENG-966)", () => {
 
   it("reads the TTFT thresholds from env: TIER_MAX_TTFT_MS_PAID and TIER_TTFT_BASELINE_RATIO_PERCENT", () => {
     const rulesFromEnv = tieredSpeedRules(readFreeConfig({ ...BASE_ENV, TIER_MAX_TTFT_MS_PAID: "5000", TIER_TTFT_BASELINE_RATIO_PERCENT: "200" }));
-    assert.deepEqual(rulesFromEnv.maxTtftMs, { internal: 0, paid: 5000, free: 0 });
+    assert.deepEqual(rulesFromEnv.maxTtftMs, { internal: 4000, paid: 5000, free: 10000 });
     assert.equal(rulesFromEnv.ttftBaselineRatioPercent, 200);
+    const plainDefaults = tieredSpeedRules(readFreeConfig(BASE_ENV));
+    assert.deepEqual(plainDefaults.maxTtftMs, { internal: 4000, paid: 6000, free: 10000 });
+    assert.equal(plainDefaults.ttftBaselineRatioPercent, 200);
     assert.equal(tierTtftQualifies("paid", rulesFromEnv, measure({ ttftMs: 5001 })), false);
     assert.equal(tierTtftQualifies("paid", rulesFromEnv, measure({ ttftMs: 4001, baselineTtftMs: 2000, baselineTtftSamples: 20 })), false);
   });
