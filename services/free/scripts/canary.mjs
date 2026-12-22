@@ -1227,7 +1227,7 @@ async function checkDeploymentProvenance({ config, currentVersionId, raw, deps, 
     const message = entry?.message ?? "";
     const parsed = parseCanaryUploadProvenance(message);
     sha = parsed?.sha ?? null;
-    const isCanaryRollback = /^canary rollback\b/.test(provenance.message.trim());
+    const isCanaryRollback = /^canary (?:cleanup )?rollback\b/.test(provenance.message.trim());
     const entryCreatedOn = typeof entry?.createdOn === "string" ? entry.createdOn.trim() : "";
     const matchCreatedOn = isCanaryRollback && entryCreatedOn ? entryCreatedOn : provenance.createdOn;
     if (!entry) reason = `version ${currentVersionId} was not found in wrangler versions list`;
