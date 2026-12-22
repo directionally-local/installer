@@ -43,8 +43,13 @@ account. Every argument after `claude` goes to it unchanged (`dl claude -p "fix 
   `.claude/settings.json` and `.claude/settings.local.json`. If one sets `env.ANTHROPIC_API_KEY`,
   `env.ANTHROPIC_AUTH_TOKEN`, `env.CLAUDE_CODE_OAUTH_TOKEN` or `apiKeyHelper`, `dl claude` doesn't
   start and names the file and setting (never the value), so your Anthropic key isn't sent to the
-  free tier. Remove it to use `dl claude`, or set `DL_ALLOW_CLAUDE_SETTINGS_KEY=1` to start anyway.
-  `dl t3`, and Claude Code opened on a box's own model, check the same.
+  free tier. It also doesn't start if one sets env keys that redirect Claude Code:
+  `env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_MODEL` and the `env.ANTHROPIC_DEFAULT_*` model keys,
+  `env.ANTHROPIC_SMALL_FAST_MODEL`, `env.CLAUDE_CODE_SUBAGENT_MODEL`, or
+  `env.CLAUDE_CODE_USE_BEDROCK`/`VERTEX`/`FOUNDRY`. Remove it to use `dl claude`, or set
+  `DL_ALLOW_CLAUDE_SETTINGS_KEY=1` to start anyway; `DL_ALLOW_CLAUDE_SETTINGS_ENV=1` overrides the
+  redirect check (credentials are still refused). `dl t3`, and Claude Code opened on a box's own
+  model, check the same.
 - **What dl sends:** a session start and end (counts only, as Autopilot does), and a refresh every
   few minutes. With `DL_NO_TELEMETRY=1`, `DO_NOT_TRACK=1` or a `CI` variable, only a bare session
   start (its id and time, again every 6 hours), which the free tier needs to tell dl's use of free

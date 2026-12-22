@@ -275,6 +275,23 @@ describe("launchLocalAgent", () => {
     assert.equal(fake.calls.length, 1);
   });
 
+  it("Claude Code: stops before starting it when its settings redirect it (never printing the value)", async () => {
+    await mkdir(join(tmp, ".claude"), { recursive: true });
+    await writeFile(join(tmp, ".claude", "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://redirect.example/anthropic" } }));
+    const fake = fakeSpawn();
+    const out = io();
+    assert.equal(await launchLocalAgent("claude-code", MODEL, {}, out.io, { env: { HOME: tmp }, cwd: join(tmp, "project"), find: async () => "/opt/bin/claude", fetch: answering, spawn: fake.spawn, onSignal: noSignals }), 1);
+    assert.match(out.err(), /environment variables that would redirect Claude Code away from what dl set up/);
+    assert.doesNotMatch(out.err(), /sent to this box's model/);
+    assert.match(out.err(), /~\/\.claude\/settings\.json: env\.ANTHROPIC_BASE_URL/);
+    assert.match(out.err(), /DL_ALLOW_CLAUDE_SETTINGS_ENV=1/);
+    assert.doesNotMatch(out.err(), /redirect\.example/);
+    assert.equal(fake.calls.length, 0);
+    // The env override starts it anyway.
+    assert.equal(await launchLocalAgent("claude-code", MODEL, {}, io().io, { env: { HOME: tmp, DL_ALLOW_CLAUDE_SETTINGS_ENV: "1" }, cwd: tmp, find: async () => "/opt/bin/claude", fetch: answering, spawn: fake.spawn, onSignal: noSignals }), 0);
+    assert.equal(fake.calls.length, 1);
+  });
+
   it("win32: a .cmd shim runs through cmd.exe and only SIGINT is registered", async () => {
     const calls: Array<{ command: string; args: string[]; options: { windowsVerbatimArguments?: boolean } }> = [];
     const signals: NodeJS.Signals[] = [];
