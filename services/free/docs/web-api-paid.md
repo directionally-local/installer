@@ -82,6 +82,12 @@ No auth. What the plan cards show.
   `planCatalog()` (`plans.ts` `planLimits()`), so they follow the runtime settings
   `planTokens.<plan>.<model>` and the live `cachedTokenWeight`; prices and names are
   `plan-prices.ts`'s.
+- `holidayBoost` (ENG-1012): present only while the `holidayBoost` runtime setting
+  (`{startAt, endAt, multiplier}`, Unix ms, start inclusive, end exclusive) is active:
+  `{"multiplier": 2, "endsAt": "<ISO>"}`. While active, every paid plan's `budget`, per-model
+  `realTokensPerWeek` / `countedTokensPerWeek` and text lines are multiplied by `multiplier` (the
+  same helper the meter and refusals use); Free and top-up packs are unchanged. It disappears
+  outside the window and after `multiplier` returns to 1.
 - `gpt6Bonus`: the launch bonus offer (`plan-usage.ts` `bonusOffer`); `fullyClaimed: true` → the
   card shows `fullyClaimedText`.
 - `promo`: the launch offer (Black Friday 2026). `active: true` only while plan Checkouts get the

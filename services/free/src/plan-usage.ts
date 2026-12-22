@@ -10,11 +10,11 @@ import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6
 import type { MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, BUDGET_MODELS, allowanceTokens, approxTokens, capacityBudgetMeter, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planBudgetUsed, planCostCeiling, planSharesBudget, planLimits, planName, rateDisplay, rateText, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, BUDGET_MODELS, allowanceTokens, approxTokens, capacityBudgetMeter, capacityGrants, capacityLimits, countedFactor, holidayBoostAt, isBudgetModel, isFastPlan, isLitePlan, planBudget, planBudgetUsed, planCostCeiling, planSharesBudget, planLimits, planName, rateDisplay, rateText, standardPlanOf, withSeats, type HolidayBoostConfig, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
 import type { CostGuardMode } from "./config.js";
 import { isoDay, weekEnd } from "./week.js";
 
-type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean; planCostGuard?: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>>; planBudgetOn?: boolean };
+type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean; planCostGuard?: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>>; planBudgetOn?: boolean; holidayBoost?: HolidayBoostConfig | null };
 
 /** How the numbers are converted, for "how we get ~62M" and the real-to-counted line. */
 export function mixView(cachedTokenWeight: number) {
@@ -56,8 +56,8 @@ function modelText(plan: PaidPlan, limit: { model: string; name: string; realTok
 
 export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, now: number) {
   const entry = (plan: PaidPlan) => {
-    const budget = planBudget(plan, config);
-    const limits = planLimits(plan, config);
+    const budget = planBudget(plan, config, undefined, now);
+    const limits = planLimits(plan, config, undefined, now);
     // Rates only for the budget models this plan actually includes: Lite (ENG-454) and the Fast
     // line are DeepSeek only, so listing Hy4/GLM rates there would advertise models it doesn't serve.
     const rates = Object.fromEntries(
@@ -82,6 +82,7 @@ export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, no
       })),
     };
   };
+  const boost = holidayBoostAt(config, now);
   return {
     plans: STANDARD_PLANS.map(entry),
     // The Fast line (ENG-274), a separate set of cards behind the site's toggle.
@@ -89,6 +90,7 @@ export function planCatalog(config: Config, bonus: { fullyClaimed: boolean }, no
     mix: mixView(config.cachedTokenWeight),
     resets: "Mon 00:00 UTC",
     bonus: bonusOffer(config, bonus.fullyClaimed, now),
+    ...(boost ? { holidayBoost: { multiplier: boost.multiplier, endsAt: new Date(boost.endsAt).toISOString() } } : {}),
   };
 }
 
@@ -146,7 +148,7 @@ export function planUsageView(input: {
   // ENG-751/ENG-753: every plan's models across the account's grants (one bar per model, summed).
   // ENG-985: an account whose plan is only kept (the active one is Fast or none) still gets its
   // kept Standard grant's bars: capacityLimits reads grants, so `tier: none` was dropping them.
-  const limits = capacityLimits(state, config, state.extra);
+  const limits = capacityLimits(state, config, state.extra, now);
   const rowOf = (model: string) => meters.models.find((row) => row.model === model);
   // ENG-751 transition week: a Fast-only account's earlier usage was counted under the Standard
   // DeepSeek id; it is shown on the Ultra Fast bar too (and its own row is left out).
@@ -176,7 +178,7 @@ export function planUsageView(input: {
     // fields as the dashboard bar's `costGuard` (planLimitsView), plus `cacheShare` (0..1, null
     // with no prompt tokens). Absent on a plan with no guard: Free, Fast, team, the uncapped test.
     const guardCeiling = !noCap && model === DEEPSEEK_MODEL && state.tier !== "none"
-      ? planCostCeiling(state.tier, { ...config, planCostGuard: config.planCostGuard ?? "off" })
+      ? planCostCeiling(state.tier, { ...config, planCostGuard: config.planCostGuard ?? "off" }, now)
       : undefined;
     const costGuard = guardCeiling
       ? { limitRealTokens: guardCeiling.limitRealTokens, usedRealTokens: state.costTokensUsed, cacheShare: state.cacheShare ?? null, mode: guardCeiling.mode, binds: state.costTokensUsed >= guardCeiling.limitRealTokens }
@@ -262,7 +264,7 @@ export function planUsageView(input: {
     costGuard: (() => {
       // ENG-514: no guard while the test serves this account uncapped (there is no cap).
       const uncapped = input.deepseekTest?.uncapped === true;
-      const ceiling = plan !== "none" && !uncapped ? planCostCeiling(plan, { ...config, planCostGuard: config.planCostGuard ?? "off" }) : undefined;
+      const ceiling = plan !== "none" && !uncapped ? planCostCeiling(plan, { ...config, planCostGuard: config.planCostGuard ?? "off" }, now) : undefined;
       if (!ceiling) return null;
       return { plan, limitRealTokens: ceiling.limitRealTokens, usedRealTokens: state.costTokensUsed, cacheShare: state.cacheShare ?? null, mode: ceiling.mode, binds: state.costTokensUsed >= ceiling.limitRealTokens };
     })(),
@@ -320,7 +322,7 @@ export function planUsageView(input: {
     /** ENG-514: the effective uncapped state while the test applies, else null. */
     deepseekCapState: deepseekCapStateView(input.deepseekTest, now),
     /** ENG-882: the shared weekly budget for this week, or null when there is none to show. */
-    budget: planBudgetUsageView({ state, config, trial: input.trial === true, uncapped: input.deepseekTest?.uncapped === true, budgetOn: input.budgetOn ?? (config.planBudgetOn !== false) }),
+    budget: planBudgetUsageView({ state, config, trial: input.trial === true, uncapped: input.deepseekTest?.uncapped === true, budgetOn: input.budgetOn ?? (config.planBudgetOn !== false), now }),
     bonus,
   };
 }
@@ -349,7 +351,7 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
   const resetsAt = new Date(weekEnd(now)).toISOString();
   // ENG-751/ENG-753: both plans' bars when a kept plan holds (Standard models + Ultra Fast); for
   // a Fast-only account the transition week's earlier count under the old DeepSeek id is added.
-  return capacityLimits(state, config, state.extra).map((limit) => {
+  return capacityLimits(state, config, state.extra, now).map((limit) => {
     const row = meters.models.find((entry) => entry.model === limit.model);
     const legacy = limit.model === ULTRAFAST_MODEL && standardPlanOf(state) === undefined ? meters.models.find((entry) => entry.model === DEEPSEEK_MODEL) : undefined;
     const countedUsed = Math.max(0, (row?.counted ?? 0) + (legacy?.counted ?? 0) - (row?.trialCounted ?? 0));
@@ -359,7 +361,7 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
     // ENG-512: the ENG-317 real-token guard's week, next to the bar, so /usage can say why a bar
     // with room is refusing. `binds` is true once the week's real tokens reach the guard's cap.
     const ceiling = limit.model === DEEPSEEK_MODEL && state.tier !== "none"
-      ? planCostCeiling(state.tier, { ...config, planCostGuard: config.planCostGuard ?? "off" })
+      ? planCostCeiling(state.tier, { ...config, planCostGuard: config.planCostGuard ?? "off" }, now)
       : undefined;
     const costGuard = ceiling && !noCap
       ? { limitRealTokens: ceiling.limitRealTokens, usedRealTokens: state.costTokensUsed, mode: ceiling.mode, binds: state.costTokensUsed >= ceiling.limitRealTokens }
@@ -412,14 +414,16 @@ export function planBudgetView(input: {
   uncapped?: boolean;
   /** The shared budget is off for this account (planBudgetOn false, or planStackedUntil, ENG-331). */
   budgetOn?: boolean;
+  now?: number;
 }): { usedUnits: number; limitUnits: number; usedShare: number | null; spent: number } | null {
   const { state, config } = input;
+  const now = input.now ?? Date.now();
   if (input.budgetOn === false || input.trial === true || input.uncapped === true) return null;
   const plan = standardPlanOf(state);
   if (plan === undefined) return null;
   // ENG-882: a one-model plan (Lite) is not a shared budget; every endpoint showing `budget` agrees.
   if (!planSharesBudget(plan)) return null;
-  const meter = capacityBudgetMeter(state, config, state.extra);
+  const meter = capacityBudgetMeter(state, config, state.extra, now);
   if (meter === undefined || meter.units <= 0) return null;
   const usedUnits = Math.round(planBudgetUsed(plan, state.counted ?? {}, config, state.budgetDrawnUnits));
   return {
@@ -443,8 +447,9 @@ export function planBudgetUsageView(input: {
   trial?: boolean;
   uncapped?: boolean;
   budgetOn?: boolean;
+  now?: number;
 }): { usedUnits: number; limitUnits: number; left: number; sharePct: number; usedShare: number; spent: number } | null {
-  const base = planBudgetView(input);
+  const base = planBudgetView({ state: input.state, config: input.config, trial: input.trial, uncapped: input.uncapped, budgetOn: input.budgetOn, now: input.now });
   if (base === null) return null;
   const usedShare = base.usedShare ?? 0;
   return {

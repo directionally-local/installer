@@ -79,6 +79,8 @@ export const RUNTIME_SETTINGS = {
    * shared budget until their moment (Unix ms). Set here, not from env.
    */
   planStackedUntil: { kind: "accountInstants" },
+  /** ENG-1012: paid plans' weekly caps multiplied by `multiplier` inside [startAt, endAt) (Unix ms, start inclusive, end exclusive), e.g. {"startAt":"2026-12-24T16:00:00Z","endAt":"2027-01-01T16:00:00Z","multiplier":2}; null clears (off). */
+  holidayBoost: { kind: "holidayBoost" },
   /** Full access needs an account at least this many days old. */
   fullMinAccountAgeDays: { kind: "count", env: "FULL_MIN_ACCOUNT_AGE_DAYS" },
   /** ... and at least this many public repositories ... */
@@ -828,6 +830,20 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       }
       return out;
     }
+    case "holidayBoost": {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return "invalid";
+      const obj = value as Record<string, unknown>;
+      const keys = Object.keys(obj);
+      if (keys.length !== 3 || !keys.includes("startAt") || !keys.includes("endAt") || !keys.includes("multiplier")) return "invalid";
+      const startAt = parseInstant(obj.startAt);
+      const endAt = parseInstant(obj.endAt);
+      if (typeof startAt !== "number" || !Number.isFinite(startAt)) return "invalid";
+      if (typeof endAt !== "number" || !Number.isFinite(endAt)) return "invalid";
+      const multiplier = obj.multiplier;
+      if (typeof multiplier !== "number" || !Number.isFinite(multiplier) || multiplier < 1 || multiplier > 10) return "invalid";
+      if (!(endAt > startAt)) return "invalid";
+      return { startAt, endAt, multiplier };
+    }
   }
 }
 
@@ -873,6 +889,7 @@ const RULES: Record<Kind, string> = {
   label: 'a line of text, 1 to 80 characters',
   instant: 'an ISO time with its zone, e.g. "2026-11-20T00:00:00Z", Unix ms, or "none" to turn it off',
   accountInstants: 'an object of numeric account ids to an ISO time or Unix ms, e.g. {"1158749342438678": "2027-01-05T19:33:00Z"}',
+  holidayBoost: 'an object {"startAt": ISO time, "endAt": ISO time, "multiplier": 1-10}, e.g. {"startAt": "2026-12-24T16:00:00Z", "endAt": "2027-01-01T16:00:00Z", "multiplier": 2}, or null to clear',
 };
 
 /**
@@ -931,6 +948,9 @@ export function applyOverrides<T extends Partial<FreeConfig>>(config: T, overrid
       case "instant":
       case "couponId":
         (next as unknown as Record<string, unknown>)[key] = value === null ? undefined : value;
+        break;
+      case "holidayBoost":
+        (next as unknown as Record<string, unknown>)[key] = value;
         break;
       default:
         (next as unknown as Record<string, unknown>)[key] = value;

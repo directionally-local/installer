@@ -646,12 +646,12 @@ export interface TipsEmailValues {
  * caching label; Kimi K3.1 follows as its own weekly allowance (ENG-310). Built from the live
  * settings so it never drifts from the plans, and a paid account never reads the Free line.
  */
-export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cachedTokenWeight: number; freePlanWeeklyRealTokens: number }): string {
+export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cachedTokenWeight: number; freePlanWeeklyRealTokens: number }, now: number = Date.now()): string {
   if (plan === "free") return `your free plan has ${shortTokens(config.freePlanWeeklyRealTokens)} tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week.`;
-  const limits = planLimits(plan, config);
+  const limits = planLimits(plan, config, undefined, now);
   if (limits.length === 0) return `your ${plan} plan is active, and your weekly tokens reset every week.`;
   if (limits.length === 1) return `your ${plan} plan has ${approxTokens(limits[0]!.realTokens)} tokens of ${limits[0]!.name.toLowerCase()} a week (95.5% caching applied), and it resets every week.`;
-  return `your ${plan} plan has ${planAllowanceText(plan, config)} ${CACHING_LABEL}, and it resets every week.`;
+  return `your ${plan} plan has ${planAllowanceText(plan, config, undefined, now)} ${CACHING_LABEL}, and it resets every week.`;
 }
 
 /** cancel_why's values (paid-web.ts): the one line naming the plan that was cancelled. */

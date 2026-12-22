@@ -94,17 +94,18 @@ export function budgetWarning(
   warnShare = 0.8,
   extra?: PlanExtra,
   capacity?: PlanCapacity,
+  now = Date.now(),
 ): { text: string; values: { plan: Plan; share: string; allowances: string } } | undefined {
   if (isFastPlan(plan)) return undefined;
   const capacityValue: PlanCapacity = capacity ?? { tier: plan };
-  const budget = capacityBudget(capacityValue, config, extra);
+  const budget = capacityBudget(capacityValue, config, extra, now);
   if (budget === undefined) return undefined;
   const limit = budget.countedUnits;
   const used = planBudgetUsed(plan, counted, config, drawn);
   if (limit <= 0 || used < limit * warnShare || used >= limit) return undefined;
   const share = String(Math.min(99, Math.max(Math.floor(warnShare * 100), Math.floor((used / limit) * 100))));
   // ENG-753: the summed allowances across the account's grants, not one plan's.
-  const allowance = capacityAllowanceText(capacityValue, config, extra);
+  const allowance = capacityAllowanceText(capacityValue, config, extra, now);
   return {
     text: `Weekly budget: ${share}% used. ${allowance}. Resets Mon 00:00 UTC.`,
     values: { plan, share, allowances: allowance },
@@ -217,8 +218,8 @@ export function rateName(model: string): string {
  * "300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top" — identical to
  * planAllowanceText for a single plan; a Fast-only account keeps its single figure.
  */
-export function capacityAllowanceText(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): string {
-  const limits = capacityLimits(capacity, config, extra);
+export function capacityAllowanceText(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra, now = Date.now()): string {
+  const limits = capacityLimits(capacity, config, extra, now);
   const budgetLimits = limits.filter((limit) => inBudget(limit.model));
   const ownLimits = limits.filter((limit) => !inBudget(limit.model));
   if (budgetLimits.length === 0) return limits.map((limit) => `${limit.name} ${approxTokens(limit.realTokens)}/week`).join(", ");
@@ -227,8 +228,8 @@ export function capacityAllowanceText(capacity: PlanCapacity, config: PlanLimits
   return `${menu} a week${own}`;
 }
 
-export function planAllowanceText(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): string {
-  const limits = planLimits(plan, config, extra);
+export function planAllowanceText(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra, now = Date.now()): string {
+  const limits = planLimits(plan, config, extra, now);
   // ENG-751: the Fast line's one model is the Ultra Fast entry (not a budget-model id), so it
   // keeps its single figure, as planBudgetLines and planDescription do for a one-model plan.
   if (isFastPlan(plan)) {
@@ -259,12 +260,12 @@ export function planDescription(limits: readonly Pick<PlanModelLimit, "model" | 
  * A plan's allowances as the welcome and trial emails list them: the same sentence dl.new/pricing
  * writes (planAllowanceText), with the caching label. The Fast line keeps its single figure.
  */
-export function planBudgetLines(plan: Plan, config: PlanLimitsConfig): string {
+export function planBudgetLines(plan: Plan, config: PlanLimitsConfig, now = Date.now()): string {
   if (isFastPlan(plan)) {
-    const only = planLimits(plan, config)[0];
+    const only = planLimits(plan, config, undefined, now)[0];
     return only ? `- ${only.name} ${approxTokens(only.realTokens)}/week ${CACHING_LABEL}` : "";
   }
-  return `${planAllowanceText(plan, config)} ${CACHING_LABEL}`;
+  return `${planAllowanceText(plan, config, undefined, now)} ${CACHING_LABEL}`;
 }
 
 /** The plan a Stripe Price id is, from the configured prices; undefined for any other price. */

@@ -2885,8 +2885,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     if (state.tier !== "none") {
       const grants = state.plans.filter((grant) => grant.tier !== "none");
       const label = grants.length > 0 ? grants.map((grant) => `${planName(grant.tier as BillingPlan)}${grant.seats > 1 ? ` ×${grant.seats}` : ""}`).join(" + ") : planName(state.tier);
-      const standard = capacityBudget(state, config, state.extra)?.realUnits ?? 0;
-      const fast = capacityLimits(state, config, state.extra).find((limit) => limit.model === ULTRAFAST_MODEL)?.realTokens ?? 0;
+      const standard = capacityBudget(state, config, state.extra, now)?.realUnits ?? 0;
+      const fast = capacityLimits(state, config, state.extra, now).find((limit) => limit.model === ULTRAFAST_MODEL)?.realTokens ?? 0;
       return { plan: state.tier, label, weekRealTokens: week, weeklyBudgetTokens: standard + fast };
     }
     if (state.freePlan) return { plan: "free", label: "Free", weekRealTokens: week, weeklyBudgetTokens: config.freePlanWeeklyRealTokens };

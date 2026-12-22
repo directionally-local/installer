@@ -11,7 +11,7 @@ import { isFirstChoicePercent, isProviderId, isRegistryModelList, PROVIDER_PLANS
 import { canonicalModelId } from "./models.js";
 import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type DataCollection, type Quantization } from "./routing.js";
 
-import { PLAN_COST_DEFAULTS, PLAN_COST_ENV, PLAN_DEFAULTS, PLAN_SETTING_ENV, type PlanCostKey, type PlanSettingsConfig, type StandardPlan } from "./plans.js";
+import { PLAN_COST_DEFAULTS, PLAN_COST_ENV, PLAN_DEFAULTS, PLAN_SETTING_ENV, type HolidayBoostConfig, type PlanCostKey, type PlanSettingsConfig, type StandardPlan } from "./plans.js";
 import { GPT6_BONUS_DEFAULTS, type Gpt6BonusSettingsConfig } from "./gpt6-bonus.js";
 import { FREE_ENDS_AT } from "./plan-limits.js";
 import { PROMO_DEFAULTS, REFUND_WINDOW_HOURS, type PromoSettingsConfig } from "./plan-prices.js";
@@ -192,6 +192,8 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * allowances only (the ENG-287 launch behaviour) without a release.
    */
   planBudgetOn: boolean;
+  /** ENG-1012: time-boxed multiplier on paid plans' weekly caps (runtime setting, default off/null). */
+  holidayBoost: HolidayBoostConfig | null;
   /**
    * ENG-317: the weekly real-token guard on the standard plans. "off" (no guard), "observe" (serve
    * and count the requests it would have stopped; the default) or "enforce" (refuse them). The
@@ -723,6 +725,7 @@ export const DEFAULTS = {
   planCostGuardByPlan: {} as Partial<Record<StandardPlan, CostGuardMode>>,
   deepseekUncappedTest: false,
   planStackedUntil: {} as Record<string, number>,
+  holidayBoost: null as HolidayBoostConfig | null,
   requireGithubActivity: true,
   dlOnly: false,
   allowOtherHarnesses: true,
@@ -933,6 +936,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     planCostGuardByPlan: {} as Partial<Record<StandardPlan, CostGuardMode>>,
     deepseekUncappedTest: flag(env.DEEPSEEK_UNCAPPED_TEST, DEFAULTS.deepseekUncappedTest, "DEEPSEEK_UNCAPPED_TEST"),
     planStackedUntil: stackedUntil(env.PLAN_STACKED_UNTIL),
+    holidayBoost: null,
     requireGithubActivity: flag(env.REQUIRE_GITHUB_ACTIVITY, DEFAULTS.requireGithubActivity, "REQUIRE_GITHUB_ACTIVITY"),
     countCachedTokens: flag(env.COUNT_CACHED_TOKENS, DEFAULTS.countCachedTokens, "COUNT_CACHED_TOKENS"),
     cachedTokenWeight: cachedWeight(env),
