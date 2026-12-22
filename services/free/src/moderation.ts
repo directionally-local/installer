@@ -81,9 +81,10 @@ export type ModerationFailure = "unfinished" | "no_provider" | "timeout" | `http
  *   allowlisted      would have been blocked, but the person is in moderationAllowlist
  *   admin            would have been blocked, but the person is an admin
  *   already_blocked  would have been blocked, and already was
+ *   paid_review      would have been blocked, but the person has an active paid plan: not blocked, alert only so the owner reviews and contacts the customer by hand
  *   none             not a block verdict, or below moderationBlockConfidence
  */
-export type ModerationAction = "blocked" | "shadow" | "allowlisted" | "admin" | "already_blocked" | "none";
+export type ModerationAction = "blocked" | "shadow" | "allowlisted" | "admin" | "already_blocked" | "paid_review" | "none";
 
 /** The label that started a review (all of it already stored in use_descriptions). */
 export interface TriggerLabel {
@@ -233,10 +234,12 @@ export function moderationAction(input: {
   isAdmin: boolean;
   allowlisted: boolean;
   alreadyBlocked: boolean;
+  paid?: boolean;
 }): ModerationAction {
   if (input.answer.verdict !== "block" || input.answer.confidence < input.threshold) return "none";
   if (input.isAdmin) return "admin";
   if (input.allowlisted) return "allowlisted";
   if (input.alreadyBlocked) return "already_blocked";
+  if (input.paid) return "paid_review";
   return input.mode === "enforce" ? "blocked" : "shadow";
 }
