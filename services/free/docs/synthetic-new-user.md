@@ -72,7 +72,7 @@ values.
 - State and log directories under `/var/lib/dl-synthetic-new-user` (created on demand).
 - Optional: `SYNTHETIC_EXISTING_EMAIL` / `--existing-email` for the existing-account check.
 - Optional: `SYNTHETIC_API_BASE`, `SYNTHETIC_SITE_URL`, `SYNTHETIC_TIMEOUT_MS` (default
-  30000 ms). Defaults are `https://api.dl.new` and `https://dl.new`.
+  30000 ms). Defaults are `https://free.directionallylocal.com` (production serves `/web/*` and `/admin/*` on the free host; `api.dl.new` only proxies `/v1/*` and `/anthropic/*`) and `https://dl.new`.
 
 ## Running by hand
 

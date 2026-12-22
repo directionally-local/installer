@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   CHAT_MODEL,
   classifyPlans,
+  accountNumberFromToken,
   extractCode,
   generateEmail,
   nextState,
@@ -55,7 +56,9 @@ interface FakeOptions {
 function fakeApi(overrides: FakeOptions = {}) {
   const calls: Recorded[] = [];
   const issuedKey = "dl_sk_test_dummy_key_123";
-  const webToken = "web-session-token-dummy";
+  // A web session JWT whose `sub` is the numeric account number the admin people routes key on.
+  const accountNumber = 1125899906842625;
+  const webToken = `eyJhbGciOiJIUzI1NiJ9.${btoa(JSON.stringify({ typ: "web", sub: String(accountNumber) })).replace(/=+$/, "")}.sig`;
   const accountId = "acct_test_dummy";
   const code = "123456";
   const fetchImpl = async (input: any, init: any = {}) => {
@@ -101,14 +104,14 @@ function fakeApi(overrides: FakeOptions = {}) {
       if (overrides.revokeStatus !== undefined) return json({ error: { code: "boom", message: "revoke failed" } }, overrides.revokeStatus);
       return json({ revoked: true });
     }
-    if (url.pathname === `/admin/people/${accountId}/internal`) {
+    if (url.pathname === `/admin/people/${accountNumber}/internal`) {
       if (headers.authorization !== `Bearer ${ADMIN}`) return json({ error: { code: "unauthorized", message: "bad admin" } }, 401);
       if (overrides.internalStatus !== undefined) return json({ error: { code: "boom", message: "internal failed" } }, overrides.internalStatus);
       return json({ ok: true });
     }
     return json({ error: { code: "not_found", message: "no route" } }, 404);
   };
-  return { calls, fetchImpl, issuedKey, webToken, code, accountId, keyId: "key_test_dummy" };
+  return { calls, fetchImpl, issuedKey, webToken, code, accountId, accountNumber, keyId: "key_test_dummy" };
 }
 
 function baseOptions(fake: ReturnType<typeof fakeApi>, extra: Record<string, unknown> = {}) {
@@ -180,6 +183,19 @@ describe("ENG-981 synthetic new-user: pure helpers", () => {
     assert.ok(!detail.includes("abc.def"));
   });
 
+  it("accountNumberFromToken reads the numeric sub of a web session JWT and rejects junk", () => {
+    const payload = btoa(JSON.stringify({ typ: "web", sub: "1125899906842625" })).replace(/=+$/, "");
+    assert.equal(accountNumberFromToken(`h.${payload}.s`), 1125899906842625);
+    // base64url alphabet (no padding, - and _ instead of + and /)
+    const urlSafe = btoa(JSON.stringify({ typ: "web", sub: "42" })).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+    assert.equal(accountNumberFromToken(`h.${urlSafe}.s`), 42);
+    assert.equal(accountNumberFromToken("not-a-jwt"), null);
+    assert.equal(accountNumberFromToken("h.@@@.s"), null);
+    assert.equal(accountNumberFromToken(`h.${btoa(JSON.stringify({ sub: "abc" })).replace(/=+$/, "")}.s`), null);
+    assert.equal(accountNumberFromToken(`h.${btoa(JSON.stringify({ sub: "0" })).replace(/=+$/, "")}.s`), null);
+    assert.equal(accountNumberFromToken(undefined), null);
+  });
+
   it("nextState transitions only on a status change", () => {
     const green = { status: "green" as const, since: NOW - 1000, consecutiveFailures: 0 };
     const fail = nextState(green, { ok: false }, NOW);
@@ -221,7 +237,7 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
       "POST /web/api-keys",
       "POST /v1/chat/completions",
       `DELETE /web/api-keys/${fake.keyId}`,
-      `POST /admin/people/${fake.accountId}/internal`,
+      `POST /admin/people/${fake.accountNumber}/internal`,
     ]);
     assert.equal(fake.calls[0]!.headers.authorization, undefined);
     assert.equal(fake.calls[1]!.headers.authorization, `Bearer ${ADMIN}`);
@@ -496,6 +512,8 @@ describe("ENG-981 synthetic new-user: CLI", () => {
       assert.ok(!text.includes(WEBHOOK));
       assert.match(text, /webhook: configured/);
       assert.match(text, /adminCredential: configured/);
+      // Production serves /web/* and /admin/* on the free host; api.dl.new only proxies /v1/*.
+      assert.match(text, /apiBase: https:\/\/free\.directionallylocal\.com/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

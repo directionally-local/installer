@@ -15,7 +15,8 @@ import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, writeFi
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 
-export const DEFAULT_API_BASE = "https://api.dl.new";
+// Production routes /web/* and /admin/* on free.directionallylocal.com (api.dl.new only proxies /v1/* and /anthropic/*).
+export const DEFAULT_API_BASE = "https://free.directionallylocal.com";
 export const DEFAULT_SITE_URL = "https://dl.new";
 export const DEFAULT_EMAIL_DOMAIN = "synthetic.dl.new";
 export const DEFAULT_STATE_FILE = "/var/lib/dl-synthetic-new-user/state.json";
@@ -74,6 +75,22 @@ export function safeDetail(value, max = 200) {
     .replace(/dl_sk_[A-Za-z0-9_-]+/g, "dl_sk_***")
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer ***")
     .slice(0, max);
+}
+
+/**
+ * The numeric account number from a web session JWT's `sub` claim (the admin people routes key on
+ * it), or null when the token is not a JWT with a positive integer `sub`. Never logs the token.
+ */
+export function accountNumberFromToken(token) {
+  try {
+    const parts = String(token ?? "").split(".");
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
+    const sub = typeof payload?.sub === "string" || typeof payload?.sub === "number" ? Number(payload.sub) : NaN;
+    return Number.isSafeInteger(sub) && sub > 0 ? sub : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The sign-in code from a /admin/e2e/login-code response body, or "". */
@@ -309,10 +326,13 @@ export async function runCheck(options) {
             fresh = { ok: false, detail: keyed.detail, poolFull: false };
           } else {
             // 2e. Best-effort: mark the throwaway account internal so it is excluded from stats.
+            // The admin route keys on the numeric account number (the web session JWT's `sub`),
+            // not the acct_ public id.
+            const internalId = accountNumberFromToken(token) ?? accountId;
             try {
               const internal = await fetchJson(
                 fetchImpl,
-                joinUrl(apiBase, `/admin/people/${encodeURIComponent(accountId)}/internal`),
+                joinUrl(apiBase, `/admin/people/${encodeURIComponent(internalId)}/internal`),
                 {
                   method: "POST",
                   headers: { authorization: `Bearer ${adminToken}`, ...jsonHeaders },
