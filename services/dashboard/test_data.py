@@ -400,9 +400,9 @@ class JoinedTableTests(unittest.TestCase):
     def test_rows_in_order_with_source_campaign_and_labels(self):
         joined = {
             "bySource": [
-                {"source": "github", "campaign": "launch", "visits": 10, "installCopied": 4, "installs": 3,
-                 "signUps": 2, "keyCreated": 2, "firstRequest": 1, "firstOk": 1, "checkoutStarted": 1,
-                 "paid": 1, "mrrListUsd": 20.0},
+                {"source": "github", "campaign": "launch", "path": "/pricing", "visits": 10, "installCopied": 4,
+                 "installs": 3, "signUps": 2, "keyCreated": 2, "firstRequest": 1, "firstOk": 1,
+                 "checkoutStarted": 1, "paid": 1, "mrrListUsd": 20.0},
                 {"source": "x", "campaign": "", "visits": 5},
             ],
         }
@@ -410,6 +410,8 @@ class JoinedTableTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["Source"], "github")
         self.assertEqual(rows[0]["Campaign"], "launch")
+        self.assertEqual(rows[0]["Path"], "/pricing")
+        self.assertEqual(rows[1]["Path"], "—")
         self.assertEqual(rows[0]["Visits"], 10)
         self.assertEqual(rows[0]["Copied"], 4)
         self.assertEqual(rows[0]["Installs"], 3)
@@ -442,6 +444,7 @@ class JoinedTableTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[-1]["Source"], "Total")
         self.assertEqual(rows[-1]["Campaign"], "")
+        self.assertEqual(rows[-1]["Path"], "")
         self.assertEqual(rows[-1]["Visits"], 1)
         self.assertEqual(rows[-1]["Paid"], 2)
         self.assertEqual(rows[-1]["MRR (list)"], 5.5)
@@ -459,6 +462,61 @@ class JoinedTableTests(unittest.TestCase):
         row = data.joined_table(joined)[0]
         self.assertEqual(row["Visits"], 0)
         self.assertEqual(row["Paid"], 0)
+
+
+class JoinedPathTableTests(unittest.TestCase):
+    """data.joined_path_table builds the landing-path table from joined.byPath."""
+
+    def test_rows_in_order_with_path_and_labels(self):
+        joined = {
+            "byPath": [
+                {"path": "/blog", "visits": 40, "installCopied": 6, "installs": 4, "signUps": 3,
+                 "keyCreated": 2, "firstRequest": 2, "firstOk": 1, "checkoutStarted": 1, "paid": 1,
+                 "mrrListUsd": 7.0},
+                {"path": "", "visits": 2},
+            ],
+        }
+        rows = data.joined_path_table(joined)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["Path"], "/blog")
+        self.assertEqual(rows[0]["Visits"], 40)
+        self.assertEqual(rows[0]["Copied"], 6)
+        self.assertEqual(rows[0]["Installs"], 4)
+        self.assertEqual(rows[0]["Sign-ups"], 3)
+        self.assertEqual(rows[0]["Key made"], 2)
+        self.assertEqual(rows[0]["First request"], 2)
+        self.assertEqual(rows[0]["First ok"], 1)
+        self.assertEqual(rows[0]["Checkout started"], 1)
+        self.assertEqual(rows[0]["Paid"], 1)
+        self.assertEqual(rows[0]["MRR (list)"], 7.0)
+        self.assertEqual(rows[1]["Path"], "—")
+        self.assertEqual(rows[1]["Visits"], 2)
+        self.assertEqual(rows[1]["Paid"], 0)
+        self.assertNotIn("Source", rows[0])
+
+    def test_total_row_appended_from_totals(self):
+        joined = {
+            "byPath": [{"path": "/", "visits": 3}],
+            "totals": {"visits": 3, "paid": 2, "mrrListUsd": 60.0},
+        }
+        rows = data.joined_path_table(joined)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1]["Path"], "Total")
+        self.assertEqual(rows[-1]["Visits"], 3)
+        self.assertEqual(rows[-1]["Paid"], 2)
+        self.assertEqual(rows[-1]["MRR (list)"], 60.0)
+
+    def test_empty_and_missing_inputs_return_empty_list(self):
+        self.assertEqual(data.joined_path_table(None), [])
+        self.assertEqual(data.joined_path_table({}), [])
+        self.assertEqual(data.joined_path_table({"byPath": []}), [])
+        self.assertEqual(data.joined_path_table({"byPath": "nope"}), [])
+        self.assertEqual(data.joined_path_table({"byPath": ["bad"], "totals": {"visits": 1}}), [])
+
+    def test_non_numeric_cells_become_zero(self):
+        joined = {"byPath": [{"path": "/x", "visits": "many", "paid": None, "installs": True}]}
+        row = data.joined_path_table(joined)[0]
+        self.assertEqual((row["Visits"], row["Paid"], row["Installs"]), (0, 0, 0))
 
 
 class JoinedCoverageTests(unittest.TestCase):

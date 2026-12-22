@@ -20,6 +20,7 @@ __all__ = [
     "funnel",
     "JOINED_COLUMNS",
     "joined_table",
+    "joined_path_table",
     "joined_coverage",
     "web",
     "ga",
@@ -239,8 +240,13 @@ def _joined_number(value):
     return 0
 
 
+def _joined_counts(item):
+    """The step counts of one joined-funnel row, keyed by table label."""
+    return {label: _joined_number(item.get(key)) for key, label in JOINED_COLUMNS}
+
+
 def joined_table(joined):
-    """Rows for st.dataframe from the joined funnel block, in backend order plus a Total row."""
+    """Rows for st.dataframe from the joined funnel block by source/campaign (with typical landing path), plus a Total row."""
     if not isinstance(joined, dict):
         return []
     by_source = joined.get("bySource")
@@ -250,17 +256,43 @@ def joined_table(joined):
     for item in by_source:
         if not isinstance(item, dict):
             continue
-        row = {"Source": str(item.get("source") or "unknown"), "Campaign": str(item.get("campaign") or "")}
-        for key, label in JOINED_COLUMNS:
-            row[label] = _joined_number(item.get(key))
+        row = {
+            "Source": str(item.get("source") or "unknown"),
+            "Campaign": str(item.get("campaign") or ""),
+            "Path": str(item.get("path") or "—"),
+        }
+        row.update(_joined_counts(item))
         rows.append(row)
     if not rows:
         return rows
     totals = joined.get("totals")
     if isinstance(totals, dict):
-        row = {"Source": "Total", "Campaign": ""}
-        for key, label in JOINED_COLUMNS:
-            row[label] = _joined_number(totals.get(key))
+        row = {"Source": "Total", "Campaign": "", "Path": ""}
+        row.update(_joined_counts(totals))
+        rows.append(row)
+    return rows
+
+
+def joined_path_table(joined):
+    """Rows for st.dataframe from the joined funnel block by landing path, plus a Total row."""
+    if not isinstance(joined, dict):
+        return []
+    by_path = joined.get("byPath")
+    if not isinstance(by_path, list) or not by_path:
+        return []
+    rows = []
+    for item in by_path:
+        if not isinstance(item, dict):
+            continue
+        row = {"Path": str(item.get("path") or "—")}
+        row.update(_joined_counts(item))
+        rows.append(row)
+    if not rows:
+        return rows
+    totals = joined.get("totals")
+    if isinstance(totals, dict):
+        row = {"Path": "Total"}
+        row.update(_joined_counts(totals))
         rows.append(row)
     return rows
 

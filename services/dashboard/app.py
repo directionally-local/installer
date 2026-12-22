@@ -246,19 +246,27 @@ def dashboard(window, custom):
             )
         else:
             st.caption("Coverage: no sign-ups in this window.")
+        joined_config = {
+            label: st.column_config.NumberColumn(format="$%.2f" if label == "MRR (list)" else "%d")
+            for _, label in data.JOINED_COLUMNS
+        }
         if joined_rows:
-            joined_config = {
-                label: st.column_config.NumberColumn(format="$%.2f" if label == "MRR (list)" else "%d")
-                for _, label in data.JOINED_COLUMNS
-            }
             st.dataframe(joined_rows, hide_index=True, width="stretch", column_config=joined_config)
             st.caption(
-                "Accounts created in the window placed by first touch (stored touch, then signup source/campaign, "
-                "then the visitor first visit tags, then unknown). Visits and copied count distinct visitors; "
-                "install ids are per machine and can exceed one per account."
+                "Path is the row's most common first-visit landing path. Accounts created in the window placed by "
+                "first touch (stored touch, then signup source/campaign, then the visitor first visit tags, then "
+                "unknown). Visits and copied count distinct visitors; install ids are per machine and can exceed "
+                "one per account."
             )
         else:
             st.caption("No joined funnel rows in this window.")
+        st.markdown("**By landing path**")
+        path_rows = data.joined_path_table(joined)
+        if path_rows:
+            st.dataframe(path_rows, hide_index=True, width="stretch", column_config=joined_config)
+            st.caption("Same counts grouped by the visitor's first landing path in the window; — means no path recorded.")
+        else:
+            st.caption("No landing-path rows in this window.")
 
     # --- new accounts -------------------------------------------------------
     st.markdown("#### New accounts")
