@@ -28,6 +28,8 @@ export const STAGING_TEST_EMAIL_ALLOWLIST = "@staging.dl.new";
 export const STAGING_ROUTES = [
   { pattern: "api-staging.dl.new/v1/*", zone_name: "dl.new" },
   { pattern: "api-staging.dl.new/anthropic/*", zone_name: "dl.new" },
+  // ENG-970: the hosted MCP endpoint, mirroring prod's api.dl.new/mcp route.
+  { pattern: "api-staging.dl.new/mcp", zone_name: "dl.new" },
   { pattern: "api-staging.dl.new/health", zone_name: "dl.new" },
   // The seed timer and smoke bootstrap use the Worker's authenticated admin/web APIs.
   { pattern: "api-staging.dl.new/admin/*", zone_name: "dl.new" },

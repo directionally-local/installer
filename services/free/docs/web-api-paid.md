@@ -417,6 +417,40 @@ A `dl_sk_` key is the bearer (or `x-api-key`) on `https://api.dl.new/v1/chat/com
 While the account has a plan it works even with the free tier's `toolKeys` switch off. What it
 may use is the account's plan **[B]**. A bad or revoked key is 401 `invalid_key`.
 
+### Management keys (`dl_mk_`) and the MCP endpoint (ENG-970)
+
+A management key lets an agent or script manage this account's API keys programmatically. It has
+the shape `dl_mk_<account>_<id>_<secret>`, is shown once at creation, stored hashed, revocable,
+and has a last-used timestamp. At most 2 per account. It can **only** manage this account's API
+keys (create/list/revoke/update weekly limit); it never serves inference: on `/v1/*` and
+`/anthropic/*` it is refused like an unknown key (401 `invalid_key`). Serving keys (`dl_sk_`)
+cannot manage keys. Eligibility matches creating a `dl_sk_` key: paid accounts always; non-paid
+only while the `toolKeys` setting is on and the account passes the tool-key checks.
+
+- **GET /web/management-keys** (web token) → `{"keys": [{"id", "name", "kind": "management", "format": "dl_mk", "hint": "dl_mk_…a1b2", "createdAt", "lastUsedAt", "lastTool", "weeklyLimit"}], "max": 2}`. Never returns a secret.
+- **POST /web/management-keys {name?}** (web token) → `201 {"id", "name", "kind": "management", "format": "dl_mk", "key": "dl_mk_...", "hint", "createdAt", "lastUsedAt": null, "lastTool": null, "weeklyLimit": null}`. `name` defaults to `"management key N"`. Errors: 409 `key_limit_reached`, 409 `key_name_taken`, 400 `invalid_request`, 403 `suspended` / `blocked` / `tool_keys_off` / `tool_keys_unavailable`.
+- **DELETE /web/management-keys/:id** (web token) → `{"id", "revoked": true}`; 404 `key_not_found`.
+
+**POST https://api.dl.new/mcp** is a stateless Streamable HTTP JSON-RPC 2.0 endpoint with
+`Authorization: Bearer <management key>`. POST only (GET/DELETE → 405 with `Allow: POST`).
+Notifications (no `id`, e.g. `notifications/initialized`) get HTTP 202 with an empty body.
+Methods: `initialize`, `ping`, `tools/list`, `tools/call`. Tools:
+
+- `create_key {name, weeklyLimit?}` → `{id, name, key, weeklyLimit, createdAt}`; `key` (`dl_sk_...`) is shown only in this response. Same checks and limits as `POST /web/api-keys`.
+- `list_keys {}` → array of this account's API keys (kind `"tool"`): `{id, name, kind, weeklyLimit, weeklyUsed, lastUsedAt, createdAt}`. Never returns a secret.
+- `revoke_key {id}` → `{id, revoked: true}`, or tool error `key_not_found`.
+- `update_key_limit {id, weeklyLimit|null}` → the same key row shape as `list_keys`; `null` clears the limit.
+
+`weeklyLimit` is in real tokens with the same semantics as `/web/api-keys`: over the limit that
+key alone gets 402 `key_limit`; it resets Monday 00:00 UTC. Tool-level failures return
+`isError: true` with `structuredContent: {"error": {"code", "message"}}`.
+
+Example:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "create_key", "arguments": {"name": "client-1", "weeklyLimit": 1000}}}
+```
+
 ## 5. Billing
 
 - **POST /web/billing/portal** (web token) → `{"url"}`: Stripe's Customer Portal, returning to

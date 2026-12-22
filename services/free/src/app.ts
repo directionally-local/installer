@@ -13,15 +13,16 @@ import { hmacHex, subkey } from "../../shared/src/keys.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
 import { cleanInstallId, type FunnelEventInput } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
-import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
+import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_MANAGEMENT_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLabel, toolLimitMessage, toolName } from "./tool-keys.js";
 import type { AuthObject, Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
-import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, isPaidAccountNumber, parseAccountId, parseApiKey, parseAutopilotKey } from "./accounts.js";
+import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, MANAGEMENT_KEY_PREFIX, isPaidAccountNumber, parseAccountId, parseApiKey, parseAutopilotKey } from "./accounts.js";
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
 import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
+import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
@@ -810,6 +811,7 @@ async function route(c: Ctx): Promise<Response> {
     return new Response(null, { status: 302, headers: { location: "/admin", "cache-control": "no-store" } });
   }
   if (path === "/health") return json({ ok: true, service: "free", version: VERSION });
+  if (path === "/mcp") return mcpRoute(c, method);
   if (path === "/live") return liveDashboard(c, directory);
   if (path === EXPORT_PATH) return exportDurableObjects(c);
 
@@ -1259,10 +1261,12 @@ async function authenticate(
   // API-key wording; a dl or Autopilot access token keeps "Sign in again".
   const modelApi = /^\/(?:v1|anthropic)\//.test(c.url.pathname);
   const bearer = match?.[1] ?? "";
-  const apiKeyCaller = modelApi && (!match || bearer.startsWith(API_KEY_PREFIX) || bearer.startsWith(AUTOPILOT_KEY_PREFIX) || bearer.startsWith("dlk_"));
+  const apiKeyCaller = modelApi && (!match || bearer.startsWith(API_KEY_PREFIX) || bearer.startsWith(AUTOPILOT_KEY_PREFIX) || bearer.startsWith("dlk_") || bearer.startsWith(MANAGEMENT_KEY_PREFIX));
   const invalid = () =>
     apiError(401, "invalid_token", apiKeyCaller ? API_KEY_MISSING_MESSAGE : "Sign in again: the access token is missing, invalid or expired.", {}, { "www-authenticate": 'Bearer error="invalid_token"' });
   if (!match) return invalid();
+  // ENG-970: a management key only manages API keys over /mcp; it never authenticates here.
+  if (bearer.startsWith(MANAGEMENT_KEY_PREFIX)) return apiError(401, "invalid_key", API_KEY_MISSING_MESSAGE, {}, { "www-authenticate": 'Bearer error="invalid_token"' });
   if (bearer.startsWith(TRY_KEY_PREFIX)) {
     // ENG-706: an unclaimed try key from before sign-in. Only the routes that accept one ask for
     // it (chat, the Anthropic endpoint, Responses, /v1/models, /v1/me, and /v1/harness-keys only
@@ -3238,8 +3242,11 @@ async function keys(c: Ctx, rest: string, method: string): Promise<Response> {
  */
 export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind: KeyKind, revokeHint: string, format: KeyFormat = "dlk", rawWeeklyLimit?: unknown, cliIssuance?: { beforeCreate: () => void }): Promise<Response> {
   const name = typeof rawName === "string" ? rawName.trim() : "";
-  if (!KEY_NAME.test(name)) return apiError(400, "invalid_request", kind === "tool" ? "Send {name}: 1 to 64 printable characters, e.g. the tool's name." : "Send {name}: 1 to 64 printable characters, e.g. the server's hostname.");
+  if (!KEY_NAME.test(name)) return apiError(400, "invalid_request", kind === "tool" || kind === "management" ? "Send {name}: 1 to 64 printable characters, e.g. the tool's name." : "Send {name}: 1 to 64 printable characters, e.g. the server's hostname.");
   let weeklyLimit: number | null = null;
+  if (kind === "management" && rawWeeklyLimit !== undefined && rawWeeklyLimit !== null) {
+    return apiError(400, "invalid_request", "Management keys can't have a weekly limit; they never serve inference.");
+  }
   if (rawWeeklyLimit !== undefined && rawWeeklyLimit !== null) {
     if (typeof rawWeeklyLimit !== "number" || !Number.isSafeInteger(rawWeeklyLimit) || rawWeeklyLimit <= 0) {
       return apiError(400, "invalid_request", "Send {weeklyLimit}: a positive whole number of tokens, or null for no limit.");
@@ -3249,14 +3256,15 @@ export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind
   const person = account(c, githubId);
   const stored = await directory(c).getPerson(githubId);
   let max = MAX_SERVER_KEYS;
-  if (kind === "tool") {
+  if (kind === "tool" || kind === "management") {
     const { config } = await runtime(c);
     // A dl.new plan's keys (dl_sk_) aren't held to the free tier's tool key switch and checks.
-    // ... nor are an open no-card trial's (trials.ts).
-    const paid = format === "dl_sk" && ((await person.paidPlan(c.now())) !== null || (await person.trialAccess(c.now())));
+    // ... nor are an open no-card trial's (trials.ts). Management keys (ENG-970) follow the same
+    // eligibility as dl_sk_ tool keys.
+    const paid = (format === "dl_sk" || kind === "management") && ((await person.paidPlan(c.now())) !== null || (await person.trialAccess(c.now())));
     if (!paid && !config.toolKeys) return apiError(403, "tool_keys_off", TOOL_KEYS_OFF_MESSAGE);
     if (!paid && stored?.status === "active" && !(await toolKeysAllowed(c, githubId, stored))) return apiError(403, "tool_keys_unavailable", TOOL_KEYS_UNAVAILABLE_MESSAGE);
-    max = paid ? Math.max(config.toolKeysMax, PAID_KEYS_MAX) : config.toolKeysMax;
+    max = kind === "management" ? MAX_MANAGEMENT_KEYS : paid ? Math.max(config.toolKeysMax, PAID_KEYS_MAX) : config.toolKeysMax;
   } else if (stored?.status === "active" && !(await serverKeysAllowed(c, githubId, stored))) {
     return serverKeysUnavailable();
   }
@@ -3280,7 +3288,9 @@ export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind
   }
   switch (created.code) {
     case "key_limit_reached":
-      return kind === "tool"
+      return kind === "management"
+        ? apiError(409, "key_limit_reached", `This account already has ${MAX_MANAGEMENT_KEYS} management keys. Revoke one first.`, { max })
+        : kind === "tool"
         ? apiError(409, "key_limit_reached", `This account already has ${max} API keys for other tools. Revoke one first (${revokeHint}).`, { max })
         : apiError(409, "key_limit_reached", `This account already has ${MAX_SERVER_KEYS} server keys. Revoke one first.`, { max: MAX_SERVER_KEYS });
     case "key_name_taken":

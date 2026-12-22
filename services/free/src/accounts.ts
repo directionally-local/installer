@@ -77,6 +77,28 @@ export function parseApiKey(key: string): { account: number; id: string; secret:
   return Number.isSafeInteger(account) && account > 0 ? { account, id: match[2]!, secret: match[3]! } : undefined;
 }
 
+// ─── Management keys ────────────────────────────────────────────────────────
+
+/**
+ * `dl_mk_<account base36>_<id>_<secret>`: a management key (ENG-970) that manages this account's
+ * API keys over /mcp. Laid out like a dl key so the account routes to its Account object; only
+ * the secret's SHA-256 is stored, in `server_keys` with kind "management" and format "dl_mk".
+ * It never serves inference.
+ */
+const MANAGEMENT_KEY = /^dl_mk_([0-9a-z]{1,11})_([a-z0-9]{12})_([A-Za-z0-9_-]{43})$/;
+export const MANAGEMENT_KEY_PREFIX = "dl_mk_";
+
+export function formatManagementKey(account: number, id: string, secret: string): string {
+  return `${MANAGEMENT_KEY_PREFIX}${account.toString(36)}_${id}_${secret}`;
+}
+
+export function parseManagementKey(key: string): { account: number; id: string; secret: string } | undefined {
+  const match = MANAGEMENT_KEY.exec(key);
+  if (!match) return undefined;
+  const account = parseInt(match[1]!, 36);
+  return Number.isSafeInteger(account) && account > 0 ? { account, id: match[2]!, secret: match[3]! } : undefined;
+}
+
 // ─── Autopilot keys ─────────────────────────────────────────────────────────
 
 /**
