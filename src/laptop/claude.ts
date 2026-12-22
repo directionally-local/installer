@@ -262,7 +262,7 @@ export function claudeLaunch(deps: LaunchDeps = {}): HarnessLaunch {
     missing: `${CLAUDE_INSTALL}\n\n  or with npm: ${CLAUDE_INSTALL_NPM}`,
     binaries: BINARIES,
     stdoutDiagnostics: { prefix: UNRECOGNIZED_MODEL_PREFIX, when: claudePrintMode },
-    check: (_args, { env, cwd }) => claudeSettingsRefusal("dl claude", "dl's free tier", { env, cwd }),
+    check: (_args, { env, cwd }) => claudeSettingsRefusal("dl claude", "dl", { env, cwd }),
     prepare: async ({ env, args, origin, key, plan: planPromise, tryKey }) => {
       // A claude-code harness key (the old free tier sign-in) can't list models: DeepSeek only then.
       // /v1/me's plan is already in flight; wait for both together.

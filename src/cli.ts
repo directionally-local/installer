@@ -66,6 +66,7 @@ import { realSshExec } from "./laptop/ssh.js";
 import { update } from "./laptop/update.js";
 import { localCommand } from "./local/cli.js";
 import { localStatus, setUpOnThisComputer } from "./local/setup.js";
+import { unknownCommandText } from "./suggest.js";
 import { dlVersion, pinnedAutopilotVersion, pinnedHotcellVersion } from "./versions.js";
 import { TtyPrompter, type Prompter } from "./prompt.js";
 import { readState as readInstallState, type InstallState } from "./state.js";
@@ -1131,7 +1132,7 @@ export async function main(
         });
       }
       default:
-        io.err(`Unknown command "${command}".\n\n${HELP()}`);
+        io.err(unknownCommandText(command));
         return 2;
     }
   } catch (error) {

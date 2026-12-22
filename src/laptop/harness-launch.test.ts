@@ -33,14 +33,14 @@ const SPEC: HarnessLaunch = {
 const DL_KEY = { key: "dl_sk_test", baseUrl: "https://api.example", anthropicBaseUrl: "https://api.example/anthropic", savedAt: "" };
 
 /** Runs the shared flow on a fake agent, recording stdout and stderr. */
-async function run(weekStatus: ((key: typeof DL_KEY) => Promise<string | undefined>) | undefined, args: string[] = []) {
+async function run(weekStatus: ((key: typeof DL_KEY) => Promise<string | undefined>) | undefined, args: string[] = [], spec: HarnessLaunch = SPEC, dlKey: DlKey = DL_KEY) {
   let out = "";
   let err = "";
-  const code = await launchHarness(SPEC, args, { out: (text) => { out += text; }, err: (text) => { err += text; } }, {
+  const code = await launchHarness(spec, args, { out: (text) => { out += text; }, err: (text) => { err += text; } }, {
     env: { PATH: "/x" },
     platform: "linux",
     find: async () => "/bin/stub",
-    dlKey: async () => DL_KEY,
+    dlKey: async () => dlKey,
     fetch: async () => new Response(null, { status: 200 }),
     spawn: () => fakeChild(0),
     onSignal: () => () => {},
@@ -52,6 +52,20 @@ async function run(weekStatus: ((key: typeof DL_KEY) => Promise<string | undefin
   });
   return { code, out, err };
 }
+
+describe("launchHarness: variables left out", () => {
+  it("on a dl key it says the agent runs on your dl plan, never the free tier", async () => {
+    const { code, err } = await run(undefined, [], { ...SPEC, prepare: async () => ({ env: { PATH: "/x" }, args: [], removed: ["ANTHROPIC_BASE_URL"] }) });
+    assert.equal(code, 0);
+    assert.match(err, /not passing ANTHROPIC_BASE_URL to Claude Code for this session \(it runs on your dl plan\)/);
+    assert.doesNotMatch(err, /free tier/);
+  });
+
+  it("on an unclaimed try key it says dl free: there is no plan yet", async () => {
+    const { err } = await run(undefined, [], { ...SPEC, prepare: async () => ({ env: { PATH: "/x" }, args: [], removed: ["ANTHROPIC_BASE_URL"] }) }, { ...DL_KEY, unclaimed: true });
+    assert.match(err, /\(it runs on dl free\)/);
+  });
+});
 
 describe("launchHarness: experiment R1's line (ENG-478)", () => {
   const LINE = "~240M DeepSeek tokens left this week · resets Mon 00:00 UTC";
