@@ -152,15 +152,15 @@ describe("stream stall timeouts (ENG-896)", () => {
         await new Promise((resolve) => setTimeout(resolve, 20));
         if (cancelled) return;
         n += 1;
-        if (n <= 25) {
+        if (n <= 8) {
           controller.enqueue(line({ reasoning_content: `thinking ${n}; ` }));
           return;
         }
-        if (n === 26) {
+        if (n === 9) {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "final answer" }, finish_reason: "stop" }] })}\n\n`));
           return;
         }
-        if (n === 27) {
+        if (n === 10) {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [], usage: openRelayUsage(1_000, 20) })}\n\n`));
           return;
         }

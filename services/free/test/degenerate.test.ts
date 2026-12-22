@@ -73,6 +73,21 @@ async function captureErrors(run: () => Promise<void>): Promise<string[]> {
   return lines;
 }
 
+/** Rejects if `promise` does not settle within `ms`, so a stuck stream fails the test instead of hanging. */
+async function within<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out: ${label}`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 describe("degenerate output: the check", () => {
   it("knows repeated special tokens and repetition, and passes ordinary output", () => {
     assert.equal(degenerate(JUNK.repeat(8)), "special_tokens");
@@ -497,6 +512,60 @@ describe("stream stall timeouts (ENG-896)", () => {
   });
 });
 
+describe("reasoning hold (ENG-922)", () => {
+  const encoder = new TextEncoder();
+  const line = (delta: Record<string, unknown>) => encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`);
+
+  it("passes reasoning through after the reasoning hold instead of waiting for content", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let reads = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        reads += 1;
+        if (reads === 1) return controller.enqueue(line({ reasoning_content: "thinking one" }));
+        if (reads === 2) return controller.enqueue(line({ reasoning_content: "thinking two" }));
+        if (reads === 3) {
+          await gate;
+          return controller.enqueue(line({ content: "the answer" }));
+        }
+        if (reads === 4) return controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+    const started = Date.now();
+    const guarded = await guardStream(body, {
+      emptyOnTruncated: "no-visible",
+      headWaitMs: 2_000,
+      reasoningHoldMs: 40,
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded);
+    assert.ok(Date.now() - started < 500, "reasoning hold released the head well before the head wait");
+    const reader = guarded.stream.getReader();
+    const first = await reader.read();
+    assert.ok(!first.done);
+    assert.ok(new TextDecoder().decode(first.value).includes("thinking one"));
+    release();
+    let rest = "";
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      rest += new TextDecoder().decode(next.value);
+    }
+    assert.ok(rest.includes("the answer"));
+  });
+
+  it("still returns empty for a reasoning-only stream that finishes inside the hold", async () => {
+    const guarded = await guardStream(reasoningStream(["thinking...", "more thinking..."]).body!, {
+      emptyOnTruncated: "no-visible",
+      reasoningHoldMs: 2_000,
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.deepEqual(guarded, { empty: true });
+  });
+});
+
 describe("degenerate output: the service", () => {
   it("drops a junk stream from Open Relay, charges nothing for it, and Luminal answers the turn", async () => {
     const { service, token } = await member(FIRST);
@@ -605,6 +674,64 @@ describe("degenerate output: the service", () => {
       assert.equal(parsed.error.retryable, true);
     });
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status, row.charged_tokens]), [["luminal", "degenerate_stream", 0]]);
+  });
+
+  it("retries a reasoning-only Open Relay stream on Luminal as upstream_empty", async () => {
+    const { service, token } = await member(FIRST);
+    service.setOpenRelay(() => reasoningStream(["thinking...", "more thinking..."]));
+    service.setLuminal(() => sse([JSON.stringify({ choices: [{ index: 0, delta: { content: "Plan: verify the bundle." }, finish_reason: "stop" }] }), JSON.stringify({ choices: [], usage: luminalUsage(1_000, 20) })]));
+    let body = "";
+    await captureErrors(async () => {
+      const response = await chat(service, token, { stream: true });
+      assert.equal(response.status, 200);
+      body = await response.text();
+    });
+    assert.ok(body.includes("Plan: verify the bundle."));
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_empty"], ["luminal", "ok"]]);
+  });
+
+  it("passes reasoning to the client before content after the reasoning hold", async () => {
+    const { service, token } = await member(FIRST);
+    const encoder = new TextEncoder();
+    const line = (delta: Record<string, unknown>, finish_reason: string | null = null) =>
+      encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let reads = 0;
+    service.setOpenRelay(() => new Response(new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        reads += 1;
+        if (reads === 1) return controller.enqueue(line({ reasoning_content: "thinking one" }));
+        if (reads === 2) return controller.enqueue(line({ reasoning_content: "thinking two" }));
+        if (reads === 3) {
+          await gate;
+          return controller.enqueue(line({ content: "final answer" }, "stop"));
+        }
+        if (reads === 4) return controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [], usage: openRelayUsage(1_000, 20) })}\n\n`));
+        controller.close();
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+    try {
+      const response = await within(chat(service, token, { stream: true }), 5_000, "chat response");
+      assert.equal(response.status, 200);
+      const reader = response.body!.getReader();
+      const first = await within(reader.read(), 3_000, "first chunk");
+      assert.ok(!first.done);
+      const firstText = new TextDecoder().decode(first.value);
+      assert.ok(firstText.includes("reasoning_content"), "reasoning reached the client before content");
+      assert.ok(firstText.includes("thinking one"));
+      release();
+      let rest = "";
+      for (;;) {
+        const next = await within(reader.read(), 3_000, "next chunk");
+        if (next.done) break;
+        rest += new TextDecoder().decode(next.value);
+      }
+      assert.ok(rest.includes("final answer"));
+      assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "ok"]]);
+    } finally {
+      release();
+    }
   });
 
   it("passes an ordinary Open Relay stream through unchanged", async () => {
