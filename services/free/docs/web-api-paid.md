@@ -344,6 +344,7 @@ Ends this web session at once (the token stops working).
               "tokensPerWeek": 62000000, "countedTokensPerWeek": 3974200, "countedUsed": 1254000,
               "realUsed": 19600000, "usedAtPlanMix": 19564000, "cachingShare": 0.957, "percent": 31,
               "resetsAt": "2026-12-07T00:00:00.000Z", "state": "ok"}],
+  "budget": {"usedUnits": 1254000, "limitUnits": 4273333, "usedShare": 0.293, "spent": 19563183},
   "gpt6Bonus": null,
   "upgrade": [{"plan": "plus", "priceUsd": 20}, {"plan": "max", "priceUsd": 60}]
 }
@@ -362,6 +363,7 @@ Ends this web session at once (the token stops working).
   without a plan: `[{"model", "name", "tokensPerWeek", "countedTokensPerWeek", "countedUsed",
   "realUsed", "usedAtPlanMix", "cachingShare", "percent", "resetsAt", "state": "ok" | "warning" |
   "used_up"}]`. `usedAtPlanMix` is the bar in real tokens at the plan mix ("19.6M of ~62M").
+- `budget`: the shared weekly budget (ENG-444, `planBudgetView`), or null when there is none to show (no active paid plan, a trial or trialing plan, an uncapped DeepSeek week, the shared budget off, or a Fast-only plan): `{"usedUnits", "limitUnits", "usedShare", "spent"}`. `usedUnits` is this week's use in whole budget units (`planBudgetUsed`: the drawn budget_usage units at the requested model's rate, else the counted tokens per budget model at their rates), `limitUnits` the plan's counted budget (`planBudgetMeter`, across seats and extra copies), `usedShare` is `usedUnits / limitUnits` capped at 1, and `spent` is those used units as real tokens at the plan mix (`round(usedUnits / countedFactor)`). /usage displays these instead of recomputing the budget from `limits`.
 - `gpt6Bonus`: `{"usdPerWeek": 2, "usedUsd": 0.8, "leftUsd": 1.2, "resetsAt",
   "until": "2027-01-31", "label": "launch bonus, through 31 Jan 2027", "line"}` (part B's
   `bonusAccountView`) or null: the bonus is off, or the account doesn't hold it.
