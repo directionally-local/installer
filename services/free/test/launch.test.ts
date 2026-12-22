@@ -586,7 +586,8 @@ describe("402 quota_exceeded", () => {
 describe("spend alerts", () => {
   it("fires once per threshold per week for the weekly cap, and once ever for the all-time cap", async () => {
     const { service } = await openService({ PER_PERSON_WEEKLY_USD_CAP: "none", DEEPSEEK_WEEKLY_USD_CAP: "none" });
-    const texts = () => service.calls.webhooks.map((hook) => String(hook.body.text)).filter((t) => !/ spent so far| spent in total/.test(t));
+    // Key-safety alerts (ENG-883) are left out: spendLive uses a fresh address each call, so the spender's key changes network once.
+    const texts = () => service.calls.webhooks.map((hook) => String(hook.body.text)).filter((t) => !/ spent so far| spent in total/.test(t) && !t.includes("No automatic block was applied"));
     await spendLive(service, 100);
     await spendLive(service, 20); // 48%: nothing yet
     assert.deepEqual(texts(), []);

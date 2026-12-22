@@ -40,6 +40,7 @@ import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { networkOf, rateLimitNetwork } from "./network.js";
 import { feedbackEmail, MAX_FEEDBACK_BYTES, parseFeedback, publicGithubEmail, type Sender } from "./feedback.js";
 import { postSlackText, queueSlackFeedback } from "./slack-feedback.js";
+import { KEY_SAFETY_SUBJECT } from "./key-safety.js";
 import { priceDriftChecks, priceDriftMessage, PRICE_DRIFT_ALERT_WINDOW_MS, PRICE_DRIFT_THRESHOLD, PRICE_DRIFT_WINDOW_MS, type PriceDriftCheck } from "./price-drift.js";
 import { burnAlert, burnFlags, type BurnAccount, type BurnFlag, type BurnThresholds } from "./burn-alert.js";
 import { apiError, json } from "./errors.js";
@@ -1204,6 +1205,11 @@ async function hashNetwork(config: FreeConfig, label: string, network: string): 
   return hmacHex((await serviceKeys(config)).ipHash, `${label}:${network}`);
 }
 
+/** ENG-883: a keyed hash of the request's network, for the API-key new-network check (key-safety.ts). Never the raw IP. */
+async function keyNetworkHash(c: Ctx): Promise<string> {
+  return hashNetwork(c.config, "key-network", networkOf(c.ip) ?? c.ipNet);
+}
+
 /** `sid` is the refresh-token family: the sign-in session the access token belongs to. */
 async function tokenResponse(c: Ctx, identity: Identity, refreshToken: string, sid: string): Promise<Response> {
   return json(await tokenBody(c, identity, refreshToken, sid));
@@ -1239,6 +1245,8 @@ interface Caller extends Identity {
   /** With a `dlk_` key: its kind and id ("tool": a key for any tool, see tool-keys.ts). */
   keyKind?: KeyKind;
   keyId?: string;
+  /** ENG-883: this request came from a different network than the key's last (key-safety.ts). */
+  keyNetworkChanged?: boolean;
   /** The sign-in session, for access tokens issued since sessions were tracked. */
   sid?: string;
   /** ENG-706: an unclaimed try key (`dl_try_`), its id, row and state at authentication. */
@@ -1310,23 +1318,24 @@ async function authenticate(
       apiError(401, "invalid_key", modelApi ? API_KEY_MISSING_MESSAGE : "This server key is invalid or was revoked. Create a new one from a signed-in machine.", {}, { "www-authenticate": 'Bearer error="invalid_token"' });
     const parsed = parseServerKey(bearer);
     if (!options.keys || !parsed) return options.keys ? invalidKey() : invalid();
-    const found = await account(c, parsed.githubId).verifyKey(parsed.id, parsed.secret, c.now(), toolLabel(c.request.headers));
+    const found = await account(c, parsed.githubId).verifyKey(parsed.id, parsed.secret, c.now(), toolLabel(c.request.headers), { netHash: await keyNetworkHash(c) });
     if (!found) return invalidKey();
-    const { kind, paid: _paid, ...owner } = found;
+    const { kind, paid: _paid, networkChanged: _net, ...owner } = found;
+    const networkFlag = found.networkChanged ? { keyNetworkChanged: true as const } : {};
     // A tool key (tool-keys.ts) works only where `toolKeys` allows it, while the setting is on,
     // and needs no grant: who may make one is checked when it is made, and every request still
     // meets the blocks and refusals below it.
     if (kind === "tool") {
       if (!options.toolKeys) return apiError(403, "tool_key_not_allowed", TOOL_KEY_NOT_HERE_MESSAGE);
       if (!applyOverrides(c.config, await directory(c).overrides()).toolKeys) return apiError(403, "tool_keys_off", TOOL_KEYS_OFF_MESSAGE);
-      return { ...owner, via: "key", keyKind: "tool", keyId: parsed.id };
+      return { ...owner, via: "key", keyKind: "tool", keyId: parsed.id, ...networkFlag };
     }
-    if (options.ungrantedKeys) return { ...owner, via: "key", keyKind: "server", keyId: parsed.id };
+    if (options.ungrantedKeys) return { ...owner, via: "key", keyKind: "server", keyId: parsed.id, ...networkFlag };
     // A key kept from before keys needed a grant stops working until an admin grants them (it
     // isn't deleted). Blocked and suspended accounts are left to the refusals they get today.
     const stored = await directory(c).getPerson(owner.githubId);
     if ((!stored || stored.status === "active") && !(await serverKeysAllowed(c, owner.githubId, stored))) return serverKeysUnavailable();
-    return { ...owner, via: "key", keyKind: "server", keyId: parsed.id };
+    return { ...owner, via: "key", keyKind: "server", keyId: parsed.id, ...networkFlag };
   }
   if (bearer.startsWith(AUTOPILOT_KEY_PREFIX)) {
     // An Autopilot key: only where `autopilotKeys` allows it (the model APIs Autopilot uses and
@@ -1351,13 +1360,13 @@ async function authenticate(
     const parsed = parseApiKey(bearer);
     if (!options.keys || !parsed) return options.keys ? invalidKey() : invalid();
     if (!options.toolKeys) return apiError(403, "tool_key_not_allowed", TOOL_KEY_NOT_HERE_MESSAGE);
-    const found = await account(c, parsed.account).verifyKey(parsed.id, parsed.secret, c.now(), toolLabel(c.request.headers));
+    const found = await account(c, parsed.account).verifyKey(parsed.id, parsed.secret, c.now(), toolLabel(c.request.headers), { netHash: await keyNetworkHash(c) });
     if (!found || found.kind !== "tool") return invalidKey();
-    const { kind: _kind, paid, ...owner } = found;
+    const { kind: _kind, paid, networkChanged: _net, ...owner } = found;
     // The tool keys switch is for free accounts; a paying one's keys always work.
     // `ungrantedKeys` (counts and requests that spend nothing) isn't held to it either.
     if (!paid && !options.ungrantedKeys && !applyOverrides(c.config, await directory(c).overrides()).toolKeys) return apiError(403, "tool_keys_off", TOOL_KEYS_OFF_MESSAGE);
-    return { ...owner, via: "key", keyKind: "tool", keyId: parsed.id };
+    return { ...owner, via: "key", keyKind: "tool", keyId: parsed.id, ...(found.networkChanged ? { keyNetworkChanged: true } : {}) };
   }
   const claims = await verifyJwt(bearer, await jwtVerifyKeys(c.config), Math.floor(c.now() / 1000));
   if (!claims || claims.typ !== "access" || claims.iss !== ISSUER || typeof claims.login !== "string") return invalid();
@@ -1508,6 +1517,26 @@ export function runtime(c: Ctx): Promise<Runtime> {
 /** Sends alerts by email and/or webhook; never fails the request. */
 export async function alert(c: Ctx, alerts: readonly Alert[]): Promise<void> {
   await deliver(c, alerts);
+}
+
+/**
+ * ENG-883: posts each key-safety alert to #product-eng (PRODUCT_ENG_WEBHOOK_URL) with Ash's
+ * mention: one post per alert (the settle emits at most one a key a UTC day), in the background
+ * when the request has one, never delaying the response and never failing it. Alerts without
+ * the key-safety subject (Directory moderation etc.) are left alone.
+ */
+export function queueKeySafetySlack(c: Ctx, alerts: readonly Alert[]): void {
+  const url = c.env.PRODUCT_ENG_WEBHOOK_URL;
+  if (!url) return;
+  const posts = alerts.filter((alert) => alert.subject.startsWith(KEY_SAFETY_SUBJECT));
+  if (posts.length === 0) return;
+  for (const item of posts) {
+    const task = postSlackText(url, PRODUCT_ENG_OWNER_MENTION + " " + item.subject + "\n" + item.text, c.fetch, 5000, "key safety alerts").catch((error) => {
+      console.error("key safety alerts failed", error instanceof Error ? error.name : "error");
+    });
+    if (c.background) c.background(task);
+    else void task;
+  }
 }
 
 /** What the provider checks read from the request's runtime view. */
@@ -7927,9 +7956,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       record,
       policy: policyOf(gate.config),
       serving: servingContext(c, gate.config, model, gate.providerSpend),
+      ...(identity.keyNetworkChanged ? { keyNetworkChanged: true } : {}),
       credit: { ...(provider === "openrouter" && registryOpenRouterModel(model, gate.config) ? { cash: true } : {}), ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: attemptListPrices(model, provider) },
     })) as Awaited<ReturnType<AccountObject["settle"]>> & { ledger?: { actualUsd: number; shadowUsd: number; incrementalUsd: number; estimated: number; uncapped: number } };
-    if (settled.alerts !== undefined && settled.alerts.length > 0) await alert(c, settled.alerts);
+    if (settled.alerts !== undefined && settled.alerts.length > 0) {
+      await alert(c, settled.alerts);
+      // ENG-883: key-safety alerts also go to #product-eng (Ash), best-effort and never on the response path.
+      queueKeySafetySlack(c, settled.alerts);
+    }
     // ENG-615: a provider's refusal, counted per day, upstream, model, status and account. The
     // reason is the existing identifier only; the provider's message and the request never are.
     if (options.refusal) await countProviderRefusal(c, identity.githubId, { upstream: provider, model: model.id, ...options.refusal });
