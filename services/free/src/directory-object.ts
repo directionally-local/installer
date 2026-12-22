@@ -9418,6 +9418,9 @@ export class DirectoryObject extends DurableObject {
       from,
       until,
     ).toArray());
+    // ENG-892: external-only activity and sign-ups feed the headline daily/weekly/retention
+    // series below; the all-accounts maps (activeByDay, signupsByDay, weeklyActiveMap, ...) stay
+    // on the response as the *InclInternal siblings.
     const external = externalActivity(sql, { from, until, fromDay, untilDay, adminIds: input.adminIds ?? [] });
     const errorEventsByDay = countMap(sql.exec<{ k: number; n: number }>(
       `SELECT day AS k, SUM(error_events) AS n FROM daily_activity WHERE day >= ? AND day < ? AND error_events > 0 GROUP BY k`,
@@ -9771,6 +9774,12 @@ export class DirectoryObject extends DurableObject {
     return {
       from: isoDay(from),
       to: isoDay(until - DAY_MS),
+      // ENG-892: the headline active/sign-up/retention series are EXTERNAL-ONLY (admins and
+      // internal service accounts left out, the users.csv population). The old all-accounts series
+      // stays reachable under *InclInternal: daily[].activePeopleInclInternal / newSignupsInclInternal,
+      // weeklyActive[].activePeopleInclInternal / activePeopleInclInternalNotBlocked,
+      // retentionInclInternal / retentionInclInternalNotBlocked. Blocked accounts stay in `daily`
+      // and in the unsuffixed weekly/retention series; *NotBlocked excludes them.
       daily,
       hosts,
       githubChecks,
@@ -9779,6 +9788,8 @@ export class DirectoryObject extends DurableObject {
       retentionNotBlocked,
       retentionInclInternal,
       retentionInclInternalNotBlocked,
+      // retentionCuts: external-only too; `byPlan`/`bySource`/`byFirstAgent` keep blocked accounts
+      // in (like `retention`), the *NotBlocked siblings leave them out (like `retentionNotBlocked`).
       retentionCuts,
       // ENG-88, per sign-up week: time to the first request, the agent it came from (and where
       // that came from), and the sign-up link's first-touch source/campaign ("unknown" when the
