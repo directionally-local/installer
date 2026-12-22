@@ -45,10 +45,19 @@ export interface UsageDeps {
  */
 export interface UsageModel {
   name: string;
+  /** A model outside the shared budget (Kimi K3.1): its own weekly allowance on top of it. */
+  own?: boolean;
+  /** A model that draws on the shared weekly budget (DeepSeek, Hy4, GLM on a Standard plan). */
+  shared?: boolean;
   used: number | null;
   limit: number | null;
-  /** Left this week, only where the service states it (`/v1/me` `week.leftAtMix`); never derived. */
+  /**
+   * Left this week, only where the service states it: `/v1/me` `week.leftAtMix` for Free, and the
+   * shared budget's `left` on the shared-budget rows for a paid plan (ENG-985). Never derived.
+   */
   left: number | null;
+  /** ENG-993: the weekly real-token guard (ENG-317) on the DeepSeek row of a paid plan, when /v1/usage sends it. */
+  costGuard?: UsageCostGuard;
 }
 
 /** The shared Free pool being full: their own week is untouched but no request is served. */
@@ -90,6 +99,79 @@ export interface UsageView {
   capacityFull?: UsageCapacityFull;
   /** ENG-514: the service's line for the DeepSeek test state (no cap / guard hit), shown where the DeepSeek row would be. */
   notice?: string;
+  /** ENG-985: the shared weekly budget of a Standard paid plan, as /v1/usage sends it (ENG-882). */
+  budget?: UsageBudget;
+  /** ENG-985: what each budget model counts at in the shared budget ("1x" / "0.667x" / "3.33x"). */
+  rates?: UsageRate[];
+  /** ENG-745/753: the plans the account holds now (extra copies and kept plans), when /v1/usage lists them. */
+  plans?: UsagePlan[];
+  /** ENG-416: this week's pro-rata upgrade extra, when /v1/usage says one applies. */
+  planExtra?: UsagePlanExtra;
+  /** ENG-993: the weekly real-token guard on the plan (ENG-317), when /v1/usage sends it. */
+  costGuard?: UsageCostGuard;
+  /** ENG-993: the plan mix's cached share (0..1, /v1/usage `mix.cached`), when the service sends it. */
+  mixCached?: number;
+}
+
+/**
+ * ENG-993: the weekly real-token guard a paid plan's week is held to (ENG-317), as /v1/usage
+ * sends it: the cap in real DeepSeek tokens, this week's real tokens and cache share, the mode
+ * ("enforce" refuses at the cap; "observe" only counts) and whether the week has reached the cap.
+ */
+export interface UsageCostGuard {
+  plan?: string;
+  limitRealTokens: number;
+  usedRealTokens: number;
+  /** Cached prompt ÷ prompt this week, 0..1; absent when the service sent none (no prompt tokens). */
+  cacheShare?: number;
+  mode?: string;
+  binds?: boolean;
+}
+
+/**
+ * ENG-985: the shared weekly budget, exactly as /v1/usage sends it: used and limit in whole budget
+ * units, what is left in real tokens at the plan mix and the share used as a percentage. Every
+ * number is the service's: nothing here is subtracted or rounded again.
+ */
+export interface UsageBudget {
+  usedUnits?: number;
+  limitUnits?: number;
+  /** Real tokens left at the plan mix. */
+  left?: number;
+  /** Share of the budget used, 0..100 (what the page shows). */
+  sharePct?: number;
+  /** The same share as 0..1, the /web/account field's name (ENG-444), when the service sends that instead. */
+  usedShare?: number;
+  /** Real tokens spent at the plan mix (the /web/account field), when the service sends it. */
+  spent?: number;
+  /** The budget's size in real tokens at the plan mix (round(limitUnits / countedFactor)), when known. */
+  limitReal?: number;
+}
+
+/** A budget model's rate as /v1/usage sends it (`planCatalog` `budget.rates`: "1x", "0.667x", "3.33x"). */
+export interface UsageRate {
+  name: string;
+  rate: string;
+}
+
+/** One plan the account holds (one per subscription or kept plan; `seats` = copies of the plan, ENG-745/753). */
+export interface UsagePlan {
+  name: string;
+  tier: string;
+  /** Copies of this plan on the account (the plan itself + teams): the service's `seats`. */
+  copies: number;
+  /** Extra copies only (beyond the first), when the service sends them on the row itself (`extraCopies` / `teams`). */
+  extraCopies?: number;
+  kept?: boolean;
+  until?: string;
+}
+
+/** The week's pro-rata upgrade extra (ENG-416): the bigger plan's share unlocked. */
+export interface UsagePlanExtra {
+  plan?: string;
+  basePlan?: string;
+  /** 0..1 of the upgrade's week unlocked. */
+  fraction?: number;
 }
 
 export const USAGE_USAGE = `  Usage: dl usage [--json]
@@ -145,6 +227,21 @@ function planLabel(value: unknown): string | undefined {
     default:
       return undefined;
   }
+}
+
+/** The models that draw on a Standard plan's one weekly budget (ENG-310 / ENG-394); Kimi is its own allowance. */
+const BUDGET_MODELS = ["deepseek/deepseek-v4.1-flash-1017", "tencent/hy4-flash", "z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash-1214"] as const;
+
+/**
+ * Whether a model id draws on the shared weekly budget (DeepSeek, Hy4, GLM; never Kimi). When the
+ * service sends `budgetRates`, that list is the authority: it names exactly the budget models the
+ * account's Standard grants include (a Fast-only account's `budgetRates` is empty, so its single
+ * DeepSeek row is never labelled "shared budget", and a Lite-only DeepSeek row is its whole plan).
+ * Without the list, the known budget models are read from the id.
+ */
+function isBudgetModel(modelId: string, rates: Rec | undefined): boolean {
+  if (rates !== undefined) return Object.prototype.hasOwnProperty.call(rates, modelId);
+  return (BUDGET_MODELS as readonly string[]).includes(modelId);
 }
 
 /** The service's origin from a saved base URL: no trailing slash, no /v1. */
@@ -253,13 +350,35 @@ export function usageView(me: Rec, usage: Rec): UsageView {
 
   // A paid plan's bars, as /v1/usage sends them. A Free account's rows there carry no limit and no
   // bar (its allowance is /v1/me's), so rows with neither number are left out.
+  // ENG-985: a paid plan's shared-budget models (DeepSeek, Hy4, GLM) share ONE budget, so their
+  // per-model realLimit is only each model's own ceiling inside it. What is left of the shared
+  // budget is the budget object's `left` (real tokens at the plan mix, the same currency as these
+  // rows), stated on those rows and never computed here. Kimi is its own weekly allowance and is
+  // not part of the shared budget, so it is marked "(own weekly allowance)".
+  const budget = budgetOf(usage, freePlan);
+  const rawRates = freePlan ? undefined : budgetRatesOf(usage);
+  const rates = ratesOf(usage);
   const rows: UsageModel[] = [];
   for (const entry of Array.isArray(usage.models) ? usage.models : []) {
     const model = rec(entry);
+    const id = aliasModel(str(model.model) ?? "");
     const limit = num(model.realLimit);
     const used = num(model.usedAtPlanMix);
     if (limit === undefined && used === undefined) continue;
-    rows.push({ name: str(model.name) ?? str(model.model) ?? "model", used: used ?? null, limit: limit ?? null, left: null });
+    const shared = !freePlan && budget !== undefined && isBudgetModel(id, rawRates);
+    const own = !freePlan && id === "moonshotai/kimi-k3.1-pro";
+    const name = str(model.name) ?? str(model.model) ?? "model";
+    // ENG-993: the real-token guard on the DeepSeek row, when the service sends it there.
+    const rowGuard = !freePlan && id.startsWith("deepseek/") ? rowCostGuardOf(model.costGuard) : undefined;
+    rows.push({
+      name,
+      ...(own ? { own: true } : {}),
+      ...(shared ? { shared: true } : {}),
+      used: used ?? null,
+      limit: limit ?? null,
+      ...(shared && budget?.left !== undefined ? { left: budget.left } : { left: null }),
+      ...(rowGuard ? { costGuard: rowGuard } : {}),
+    });
   }
   // The Free plan's own week, from /v1/me: the service's used, limit and left, as they are.
   if (rows.length === 0 && (weekLimit !== undefined || weekUsed !== undefined || weekLeft !== undefined)) {
@@ -299,6 +418,15 @@ export function usageView(me: Rec, usage: Rec): UsageView {
   const resetsAt = resetsAtOf(usage, me);
   const notice = str(rec(usage.deepseekCapState).notice);
 
+  // ENG-985: the plans held and the pro-rata upgrade extra, only when the service lists them.
+  const plans = plansOf(usage);
+  const planExtra = planExtraOf(usage);
+  // ENG-993: the weekly real-token guard (ENG-317) as /v1/usage sends it (top-level `costGuard`,
+  // or the same object on the DeepSeek row of an older service), and the plan mix it assumes.
+  const costGuard = costGuardOf(usage, freePlan);
+  const mixCachedRaw = num(rec(usage.mix).cached);
+  const mixCached = mixCachedRaw !== undefined && mixCachedRaw > 0 && mixCachedRaw <= 1 ? mixCachedRaw : undefined;
+
   // The shared Free pool is full: the service says so with a queue place, or by reporting nothing
   // left in any of the shared pools while their own week still has room. A pool used up on its
   // own (one they were smashing) is not that: every pool must be empty for this to be the shared cap.
@@ -331,6 +459,212 @@ export function usageView(me: Rec, usage: Rec): UsageView {
     ...(resetsAt ? { resetsAt } : {}),
     ...(capacityFull ? { capacityFull } : {}),
     ...(notice ? { notice } : {}),
+    ...(budget ? { budget } : {}),
+    ...(rates ? { rates } : {}),
+    ...(plans ? { plans } : {}),
+    ...(planExtra ? { planExtra } : {}),
+    ...(costGuard ? { costGuard } : {}),
+    ...(mixCached !== undefined ? { mixCached } : {}),
+  };
+}
+
+/**
+ * ENG-993: `/v1/usage` `costGuard` (`{plan, limitRealTokens, usedRealTokens, cacheShare, mode,
+ * binds}`), or the same object on a model row's `costGuard`. Undefined when the service sends
+ * neither, or when the numbers are unusable (a cap <= 0 or a missing used count): never guessed.
+ */
+function costGuardOf(usage: Rec, freePlan: boolean): UsageCostGuard | undefined {
+  if (freePlan) return undefined;
+  const top = costGuardFrom(usage.costGuard);
+  if (top) return top;
+  // An older service that sends it on the DeepSeek row only: take the first usable one.
+  for (const entry of Array.isArray(usage.models) ? usage.models : []) {
+    const guard = costGuardFrom(rec(entry).costGuard);
+    if (guard) return guard;
+  }
+  return undefined;
+}
+
+function costGuardFrom(value: unknown): UsageCostGuard | undefined {
+  const body = rec(value);
+  const limit = num(body.limitRealTokens);
+  const used = num(body.usedRealTokens);
+  if (limit === undefined || limit <= 0 || used === undefined) return undefined;
+  const shareRaw = num(body.cacheShare);
+  const cacheShare = shareRaw !== undefined && shareRaw <= 1 ? shareRaw : undefined;
+  const mode = str(body.mode);
+  const plan = planLabel(body.plan) ?? str(body.plan);
+  return {
+    ...(plan ? { plan } : {}),
+    limitRealTokens: limit,
+    usedRealTokens: used,
+    ...(cacheShare !== undefined ? { cacheShare } : {}),
+    ...(mode ? { mode } : {}),
+    ...(body.binds === true ? { binds: true } : {}),
+  };
+}
+
+/** A `costGuard` as a model row may carry it (same fields, no plan): undefined when absent or unusable. */
+function rowCostGuardOf(value: unknown): UsageCostGuard | undefined {
+  return value === undefined || value === null ? undefined : costGuardFrom(value);
+}
+
+/**
+ * ENG-993: the weekly real-token guard's row, next to the model rows, in the service's numbers:
+ *
+ *   deepseek real   212M of 343M ceiling · cache share 97%
+ *   deepseek real   275M of 343M ceiling · cache share 96% (the plan assumes 95.5%)
+ *   deepseek real   343M of 343M ceiling · cache share 97% · at the ceiling: DeepSeek pauses until the week resets Mon 00:00 UTC
+ *
+ * The ceiling only binds in a well cached week, so a cache share under the plan's mix is not
+ * called out as the cause; it is printed beside the ceiling (and the assumed mix once the week is
+ * within 80% of the ceiling) so the two numbers can be read together. The guard counts real
+ * tokens (cached input at 2%, fresh input and output at 100%); "pauses" is claimed only when the
+ * service says it enforces (`mode: "enforce"`), otherwise the row names the ceiling alone.
+ */
+function costGuardRow(guard: UsageCostGuard, mixCached: number | undefined, resetsAt: string | undefined, options: { now?: number; timeZone?: string }): string {
+  const label = "deepseek real".length < LABEL_WIDTH ? "deepseek real".padEnd(LABEL_WIDTH) : "deepseek real ";
+  const parts = [`${formatRealTokens(guard.usedRealTokens)} of ${formatRealTokens(guard.limitRealTokens)} ceiling`];
+  const assumed = mixCached !== undefined ? mixCached * 100 : 95.5;
+  const atCap = guard.binds === true || guard.usedRealTokens >= guard.limitRealTokens;
+  if (guard.cacheShare !== undefined) {
+    const share = `cache share ${pctText(guard.cacheShare * 100)}%`;
+    // The assumed mix is named only where it could matter: within 80% of the ceiling, where a very
+    // well cached week is what would run into it.
+    const near = guard.limitRealTokens > 0 && guard.usedRealTokens >= guard.limitRealTokens * 0.8;
+    parts.push(atCap || near ? `${share} (the plan assumes ${pctText(assumed)}%)` : share);
+  }
+  if (atCap && guard.mode === "enforce") {
+    const resets = resetsAt ? ` until the week resets ${formatLocalTime(Date.parse(resetsAt), options)} (your time)` : " until the week resets";
+    parts.push(`at the ceiling: DeepSeek pauses${resets}`);
+  } else if (atCap) {
+    parts.push("at the ceiling");
+  }
+  return `  ${label}${parts.join(" · ")}`;
+}
+
+/** A share as the page writes it: 31.4 -> "31.4", 31 -> "31", 31.47 -> "31.5". */
+function pctText(pct: number): string {
+  const one = Math.round(pct * 10) / 10;
+  return Number.isInteger(one) ? String(one) : one.toFixed(1);
+}
+
+/** A share 0..1 as a percentage floored to a tenth (the page's `min(100, floor(1000 * share) / 10)`). */
+function sharePctOf(share: number): number {
+  return Math.min(100, Math.floor(1000 * share) / 10);
+}
+
+/**
+ * ENG-985: `/v1/usage` `budget` as sent (`{usedUnits, limitUnits, left, sharePct}`; ENG-882), or the
+ * `/web/account` field's shape (`{usedUnits, limitUnits, usedShare, spent}`; ENG-444) when the
+ * service sends that instead. Undefined when absent, not an object, or missing every number; a
+ * Free account's is ignored (its allowance is /v1/me's week).
+ */
+function budgetOf(usage: Rec, freePlan: boolean): UsageBudget | undefined {
+  if (freePlan) return undefined;
+  const body = rec(usage.budget);
+  if (!Object.keys(body).length) return undefined;
+  const usedUnits = num(body.usedUnits);
+  const limitUnits = num(body.limitUnits);
+  const left = num(body.left);
+  const sharePct = num(body.sharePct);
+  const usedShare = num(body.usedShare);
+  // Real tokens at the plan mix: budget units are counted tokens, and the service's own `mix`
+  // says how many counted tokens one real token is (`countedFactor`, 0.0641 at 95.5% caching).
+  // Only used when the service didn't send the real figure itself; never invents a factor.
+  const factor = num(rec(usage.mix).countedFactor);
+  const realOf = (units: number | undefined) => (units !== undefined && factor !== undefined && factor > 0 ? Math.round(units / factor) : undefined);
+  const spent = num(body.spent) ?? realOf(usedUnits);
+  const limitReal = num(body.limitReal) ?? num(body.limit) ?? realOf(limitUnits);
+  const share = sharePct !== undefined ? Math.min(100, sharePct) : usedShare !== undefined ? sharePctOf(usedShare) : undefined;
+  if (usedUnits === undefined && limitUnits === undefined && left === undefined && share === undefined && spent === undefined) return undefined;
+  return {
+    ...(usedUnits !== undefined ? { usedUnits } : {}),
+    ...(limitUnits !== undefined && limitUnits > 0 ? { limitUnits } : {}),
+    ...(left !== undefined ? { left } : {}),
+    ...(share !== undefined ? { sharePct: share } : {}),
+    ...(spent !== undefined ? { spent } : {}),
+    ...(limitReal !== undefined ? { limitReal } : {}),
+  };
+}
+
+/** `/v1/usage` `budgetRates` (ENG-985: "{model id: '0.667x'}", as planCatalog's `budget.rates` write them), or undefined when none. */
+function ratesOf(usage: Rec): UsageRate[] | undefined {
+  const raw = budgetRatesOf(usage);
+  if (raw === undefined) return undefined;
+  const rows: UsageRate[] = [];
+  for (const [model, value] of Object.entries(raw)) {
+    const rate = typeof value === "string" ? value.trim() : typeof value === "number" && Number.isFinite(value) ? rateText(value) : undefined;
+    if (rate) rows.push({ name: modelName(model), rate });
+  }
+  return rows.length ? rows : undefined;
+}
+
+/** The raw `budgetRates` object (`{model id: "1x"}`) when the service sends one, else undefined. */
+function budgetRatesOf(usage: Rec): Rec | undefined {
+  const raw = usage.budgetRates;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  return raw as Rec;
+}
+
+/** A rate as copy writes it: 1 -> "1x", 0.6666.. -> "0.667x", 3.333.. -> "3.33x". */
+function rateText(rate: number): string {
+  return `${Number(rate.toPrecision(3))}x`;
+}
+
+/**
+ * ENG-785: DeepSeek's old Standard id (…-1017) is a hidden accepted alias of the current one
+ * (…-1214); both are the same budget model, so the row matches the service's `budgetRates` key.
+ */
+function aliasModel(modelId: string): string {
+  return modelId === "deepseek/deepseek-v4.1-flash-1017" ? "deepseek/deepseek-v4.1-flash-1214" : modelId;
+}
+
+/** A model id as people know it ("tencent/hy4-flash" -> "Hy4 Flash"); an unknown id as sent. */
+function modelName(modelId: string): string {
+  if (modelId === "deepseek/deepseek-v4.1-flash-1017" || modelId.startsWith("deepseek/deepseek-v4.1-flash-")) return "DeepSeek V4.1 Flash";
+  if (modelId === "tencent/hy4-flash") return "Hy4 Flash";
+  if (modelId === "z-ai/glm-5.3-flash") return "GLM 5.3 Flash";
+  if (modelId === "moonshotai/kimi-k3.1-pro") return "Kimi K3.1";
+  return modelId;
+}
+
+/** `/v1/usage` `plans[]` (ENG-753): the grants the account holds now, one per subscription or kept plan. */
+function plansOf(usage: Rec): UsagePlan[] | undefined {
+  if (!Array.isArray(usage.plans)) return undefined;
+  const rows: UsagePlan[] = [];
+  for (const entry of usage.plans) {
+    const row = rec(entry);
+    const name = str(row.name) ?? planLabel(row.plan) ?? str(row.plan);
+    const tier = str(row.plan) ?? str(row.tier) ?? "";
+    if (!name) continue;
+    const seats = num(row.seats);
+    const extraCopies = num(row.extraCopies) ?? num(row.teams);
+    const until = typeof row.until === "string" && Number.isFinite(Date.parse(row.until)) ? row.until : undefined;
+    rows.push({
+      name,
+      tier,
+      copies: seats !== undefined && seats >= 1 ? Math.floor(seats) : extraCopies !== undefined ? 1 + Math.floor(extraCopies) : 1,
+      ...(extraCopies !== undefined ? { extraCopies: Math.floor(extraCopies) } : {}),
+      ...(row.kept === true ? { kept: true } : {}),
+      ...(until ? { until } : {}),
+    });
+  }
+  return rows.length ? rows : undefined;
+}
+
+/** `/v1/usage` `planExtra` (ENG-416): the pro-rata upgrade extra, when one applies this week. */
+function planExtraOf(usage: Rec): UsagePlanExtra | undefined {
+  const row = rec(usage.planExtra);
+  if (!Object.keys(row).length) return undefined;
+  const fraction = num(row.fraction);
+  const plan = planLabel(row.plan) ?? str(row.plan);
+  const basePlan = planLabel(row.basePlan) ?? str(row.basePlan);
+  if (fraction === undefined && plan === undefined) return undefined;
+  return {
+    ...(plan ? { plan } : {}),
+    ...(basePlan ? { basePlan } : {}),
+    ...(fraction !== undefined ? { fraction: Math.min(1, fraction) } : {}),
   };
 }
 
@@ -358,18 +692,27 @@ function resetsAtOf(usage: Rec, me: Rec): string | undefined {
 }
 
 /**
- * What `dl usage` prints:
+ * What `dl usage` prints (ENG-985: with the shared weekly budget `/v1/usage` sends, the rows'
+ * per-model ceilings are parts of it, Kimi its own allowance, and the plan's copies when it has
+ * more than one or a kept plan):
  *
  *   @sina · Plus
  *
- *   DeepSeek  295M of 300M used
- *   Kimi      300k of 1.5M used
- *   GPT-6 bonus  $7.60 of $10 left this week
+ *   Weekly budget: 90% used · 270M of 300M spent · 30M left this week
+ *   Budget meter:  17,307,000 of 19,230,000 units (counted)
+ *   One weekly budget; each model counts at its rate: DeepSeek V4.1 Flash 1x, Hy4 Flash 0.667x, GLM 5.3 Flash 3.33x
+ *
+ *   DeepSeek    270M of 300M used · shared budget, 30M left
+ *   Hy4 Flash   0 of 450M used · shared budget, 30M left
+ *   GLM 5.3 Flash 0 of 90M used · shared budget, 30M left
+ *   Kimi        (own weekly allowance) 300k of 1.5M used
+ *   GPT-6 bonus $7.60 of $10 left this week
+ *   Your plan: Plus ×2 (1 extra copy)
  *
  *   resets Mon 09:00 (your time)
  *   Real tokens at the plan mix (95.5% caching applied) · https://dl.new/account
  *
- * A Free week, while the shared pool is full:
+ * A Free week, while the shared pool is full (unchanged):
  *
  *   @sina · Free
  *
@@ -384,17 +727,58 @@ export function usageText(view: UsageView, options: { now?: number; timeZone?: s
   // One label column, wide enough for "GPT-6 bonus"; a longer model name ("DeepSeek V4.1 Flash 1214")
   // runs on with a single space rather than pushing its numbers out of line.
   const label = (name: string) => (name.length < LABEL_WIDTH ? name.padEnd(LABEL_WIDTH) : `${name} `);
+  // ENG-985: a paid plan's shared weekly budget leads the block, the same figures and share the
+  // /usage page shows: the share used, spent of the budget and what is left in real tokens at the
+  // plan mix, then the counted units meter and the models' rates.
+  if (view.budget) {
+    const budget = view.budget;
+    // "Weekly budget: 90% used · 270M of 300M spent · 30M left this week" — the share and the
+    // figures as the service states them, at the plan mix. A missing figure is left out, never
+    // guessed; the units meter (what is enforced) goes on its own line beside the rates.
+    const parts: string[] = [];
+    if (budget.sharePct !== undefined) parts.push(`${pctText(budget.sharePct)}% used`);
+    if (budget.spent !== undefined && budget.limitReal !== undefined) parts.push(`${formatRealTokens(budget.spent)} of ${formatRealTokens(budget.limitReal)} spent`);
+    else if (budget.spent !== undefined) parts.push(`${formatRealTokens(budget.spent)} spent`);
+    if (budget.left !== undefined) parts.push(budget.left > 0 ? `${formatRealTokens(budget.left)} left this week` : "used up this week");
+    if (parts.length) lines.push(`  Weekly budget: ${parts.join(" · ")}`);
+    if (budget.usedUnits !== undefined && budget.limitUnits !== undefined) lines.push(`  Budget meter:  ${budget.usedUnits.toLocaleString("en-US")} of ${budget.limitUnits.toLocaleString("en-US")} units (counted)`);
+    if (view.rates && view.rates.length) lines.push(`  One weekly budget; each model counts at its rate: ${view.rates.map((rate) => `${rate.name} ${rate.rate}`).join(", ")}`);
+    lines.push("");
+  } else if (view.costGuard) {
+    // ENG-993: the real-token ceiling can exist on a plan whose budget block is absent (trial
+    // week, older service); it rides beside the rows below, after the block's blank line.
+    lines.push("");
+  }
+  // ENG-993: the weekly real-token guard (ENG-317) on the plan's DeepSeek row, when /v1/usage
+  // sends it: the ceiling, the week's real tokens and cache share, and when the week pauses.
+  // Top-level `costGuard` for the plan's ceiling; a guard only on the DeepSeek row is used when
+  // the top-level one is absent.
+  const rowGuard = view.models.find((model) => model.costGuard)?.costGuard;
+  const guard = view.costGuard ?? rowGuard;
+  const guardResets = view.resetsAt;
+  if (guard) {
+    lines.push(costGuardRow(guard, view.mixCached, guardResets, { now: options.now, timeZone: options.timeZone }));
+  }
   for (const model of view.models) {
+    const rowLabel = `${label(model.name)}${model.own ? "(own weekly allowance) " : ""}`;
     if (model.limit === null) {
       // No weekly cap (the service sent none): the used figure alone, or nothing known.
-      lines.push(`  ${label(model.name)}${model.used === null ? "used unknown" : `${formatTokens(model.used)} used this week`}`);
+      lines.push(`  ${rowLabel}${model.used === null ? "used unknown" : `${formatTokens(model.used)} used this week`}`);
       continue;
     }
     const used = model.used === null ? `${formatTokens(model.limit)} limit · used unknown` : `${formatTokens(model.used)} of ${formatTokens(model.limit)} used`;
     // Left is printed only where the service states it, and not while a full shared pool is the
     // thing blocking: the capacity line below says what is left of their own week instead.
-    const tail = view.capacityFull || model.left === null ? "" : model.left > 0 ? ` · ${formatTokens(model.left)} left this week` : " · used up";
-    lines.push(`  ${label(model.name)}${used}${tail}`);
+    // ENG-985: a shared-budget model's left is the shared budget's `left` (the same figure on
+    // each shared row), labelled as the shared budget so it is never read as a per-model cap.
+    const tail = view.capacityFull
+      ? ""
+      : model.shared
+        ? model.left === null
+          ? view.budget?.sharePct !== undefined && view.budget.sharePct >= 100 ? " · shared budget, used up" : " · shared budget"
+          : model.left > 0 ? ` · shared budget, ${formatRealTokens(model.left)} left` : " · shared budget, used up"
+        : model.left === null ? "" : model.left > 0 ? ` · ${formatTokens(model.left)} left this week` : " · used up";
+    lines.push(`  ${rowLabel}${used}${tail}`);
   }
   if (view.bonus) lines.push(`  ${label("GPT-6 bonus")}${formatUsd(view.bonus.leftUsd)} of ${formatUsd(view.bonus.weeklyUsd)} left this week`);
   if (view.bonuses !== undefined) {
@@ -407,6 +791,27 @@ export function usageText(view: UsageView, options: { now?: number; timeZone?: s
     lines.push(`  ${label("Top-up")}${formatTokens(view.topupTokensLeft)} tokens left`);
   }
   if (view.topupUsdLeft !== undefined) lines.push(`  ${label("Top-up")}${formatUsd(view.topupUsdLeft)} credit left`);
+  // ENG-745/753: the plans held (extra copies and a kept plan) and this week's pro-rata upgrade
+  // extra, when /v1/usage lists them. The plan line names each copy, the way the page lists them
+  // ("2 × Plus").
+  if (view.plans && view.plans.length) {
+    const copies = view.plans.reduce((total, plan) => total + plan.copies, 0);
+    const hasKept = view.plans.some((plan) => plan.kept);
+    // One plan with one copy is the common case and says nothing new: the line is for the copies
+    // beyond the first (teams) and a kept plan, never noise on a plain subscription.
+    if (copies > 1 || hasKept || view.plans.length > 1) {
+      const names = view.plans.map((plan) => `${plan.name}${plan.copies > 1 ? ` ×${plan.copies}` : ""}${plan.kept ? ` (kept${plan.until ? ` until ${formatBonusDate(plan.until)}` : ""})` : ""}`);
+      const extras = view.plans.reduce((total, plan) => total + Math.max(0, plan.copies - 1), 0);
+      const suffix = extras > 0 ? ` (${extras} extra ${extras === 1 ? "copy" : "copies"})` : "";
+      lines.push(`  Your plan: ${names.join(" + ")}${suffix}`);
+    }
+  }
+  if (view.planExtra && (view.planExtra.plan || view.planExtra.fraction !== undefined)) {
+    const pct = view.planExtra.fraction !== undefined ? ` ${Math.round(view.planExtra.fraction * 100)}%` : "";
+    const what = view.planExtra.plan ? `${view.planExtra.plan} budget active` : "upgrade budget active";
+    const from = view.planExtra.basePlan ? ` (upgrade from ${view.planExtra.basePlan})` : "";
+    lines.push(`  Pro-rata upgrade:${pct} of ${what} this week${from}`);
+  }
   if (view.capacityFull) {
     const full = view.capacityFull;
     const opens = full.reopensAt ? ` It opens again ${formatLocalTime(Date.parse(full.reopensAt), { now: options.now, timeZone: options.timeZone })} (your time).` : "";

@@ -10,7 +10,7 @@ import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6
 import type { MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityBudgetMeter, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planBudgetUsed, planCostCeiling, planLimits, planName, rateDisplay, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, BUDGET_MODELS, allowanceTokens, approxTokens, capacityBudgetMeter, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planBudgetUsed, planCostCeiling, planSharesBudget, planLimits, planName, rateDisplay, rateText, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
 import type { CostGuardMode } from "./config.js";
 import { isoDay, weekEnd } from "./week.js";
 
@@ -97,6 +97,28 @@ function pct(part: number, whole: number): number | null {
 }
 
 /**
+ * ENG-985: the shared-budget rates of the account's Standard grants, keyed by model id, as the
+ * catalogue's `budget.rates` write them ("1x", "0.667x", "3.33x"): only the budget models a
+ * Standard grant actually includes (DeepSeek on every Standard plan; Hy4/GLM, and DeepSeek 1214 on
+ * new plans, where included). `{}` when the account has no Standard grant (Fast-only, Lite, Free):
+ * there is no shared budget to label. Same derivation as planCatalog's `budget.rates`, per grant.
+ */
+export function planBudgetRates(state: Pick<PlanState, "tier" | "seats" | "kept" | "plans">, config: Config): Record<string, string> {
+  const rates: Record<string, string> = {};
+  for (const grant of capacityGrants(state)) {
+    // ENG-993 (Ash review): a one-model plan never shares a budget (Lite, the Fast line), so it
+    // sends no rates: a rate would label its only model "shared budget" on dl usage.
+    if (isFastPlan(grant.tier) || !planSharesBudget(grant.tier)) continue;
+    const included = new Set(planLimits(grant.tier, withSeats(config, grant.seats)).map((limit) => limit.model));
+    for (const key of BUDGET_MODELS) {
+      const model = PLAN_MODEL_KEYS[key];
+      if (included.has(model)) rates[model] = rateText(PLAN_MODEL_RATES[key]);
+    }
+  }
+  return rates;
+}
+
+/**
  * One account's usage this week. Each plan model gets its bar: counted used against the counted
  * limit, and the same as real tokens at the plan mix (`usedAtPlanMix` of `realLimit`), plus the
  * person's own caching rate. Models used outside the plan (free usage before it, GLM) are listed
@@ -118,7 +140,9 @@ export function planUsageView(input: {
   const config = input.config;
   const plan: PlanTier = state.tier;
   // ENG-751/ENG-753: every plan's models across the account's grants (one bar per model, summed).
-  const limits = plan === "none" ? [] : capacityLimits(state, config, state.extra);
+  // ENG-985: an account whose plan is only kept (the active one is Fast or none) still gets its
+  // kept Standard grant's bars: capacityLimits reads grants, so `tier: none` was dropping them.
+  const limits = capacityLimits(state, config, state.extra);
   const rowOf = (model: string) => meters.models.find((row) => row.model === model);
   // ENG-751 transition week: a Fast-only account's earlier usage was counted under the Standard
   // DeepSeek id; it is shown on the Ultra Fast bar too (and its own row is left out).
@@ -142,9 +166,21 @@ export function planUsageView(input: {
     const output = (row?.output ?? 0) + (legacy?.output ?? 0) + (topupRow?.output ?? 0);
     // ENG-514: while the test serves this account uncapped, DeepSeek has no bar (there is no cap).
     const noCap = input.deepseekTest?.uncapped === true && model === DEEPSEEK_MODEL;
+    // ENG-993: the weekly real-token guard (ENG-317) on the standard plans' DeepSeek row: the cap
+    // in real DeepSeek tokens, this week's real tokens and cache share (the numbers the guard
+    // counts and its refusal names), the mode and whether the week has reached the cap. Same
+    // fields as the dashboard bar's `costGuard` (planLimitsView), plus `cacheShare` (0..1, null
+    // with no prompt tokens). Absent on a plan with no guard: Free, Fast, team, the uncapped test.
+    const guardCeiling = !noCap && model === DEEPSEEK_MODEL && state.tier !== "none"
+      ? planCostCeiling(state.tier, { ...config, planCostGuard: config.planCostGuard ?? "off" })
+      : undefined;
+    const costGuard = guardCeiling
+      ? { limitRealTokens: guardCeiling.limitRealTokens, usedRealTokens: state.costTokensUsed, cacheShare: state.cacheShare ?? null, mode: guardCeiling.mode, binds: state.costTokensUsed >= guardCeiling.limitRealTokens }
+      : undefined;
     return {
       model,
       name,
+      ...(costGuard ? { costGuard } : {}),
       realLimit: noCap ? null : (limit?.realTokens ?? null),
       countedLimit: noCap ? null : (limit?.countedTokens ?? null),
       countedUsed: counted,
@@ -209,7 +245,23 @@ export function planUsageView(input: {
     weekStart: new Date(meters.weekStart).toISOString(),
     resetsAt: new Date(weekEnd(now)).toISOString(),
     mix: mixView(config.cachedTokenWeight),
+    /** ENG-985: what each budget model counts at in the shared budget ("1x", "0.667x", "3.33x"), keyed by model id; {} without a Standard plan. */
+    budgetRates: planBudgetRates(state, config),
     models,
+    /**
+     * ENG-993: this week's real-token guard (ENG-317) on the account's active standard plan, for
+     * `dl usage`: `{ plan, limitRealTokens, usedRealTokens, cacheShare, mode, binds }`, or null when
+     * no guard applies (Free, Fast, team, the uncapped test). `cacheShare` is cached prompt ÷
+     * prompt over the week (0..1, null with no prompt tokens); `binds` once real tokens reach the
+     * cap. The same numbers as each DeepSeek row's `costGuard`.
+     */
+    costGuard: (() => {
+      // ENG-514: no guard while the test serves this account uncapped (there is no cap).
+      const uncapped = input.deepseekTest?.uncapped === true;
+      const ceiling = plan !== "none" && !uncapped ? planCostCeiling(plan, { ...config, planCostGuard: config.planCostGuard ?? "off" }) : undefined;
+      if (!ceiling) return null;
+      return { plan, limitRealTokens: ceiling.limitRealTokens, usedRealTokens: state.costTokensUsed, cacheShare: state.cacheShare ?? null, mode: ceiling.mode, binds: state.costTokensUsed >= ceiling.limitRealTokens };
+    })(),
     totals: {
       realTokens: real,
       countedTokens: counted,

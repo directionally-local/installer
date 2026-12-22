@@ -176,8 +176,10 @@ On your laptop:
   dl new                  the same as bare dl
   dl status               where your agents run, their provider, model and versions, and what they're doing
                           (on a GPU box, first: models, coding agent, team chat, agent server and Tailscale)
-  dl usage                this week's tokens used and left for each model, your plan, the
-                          GPT-6 bonus and when the week resets (dl usage --json: as JSON)
+  dl usage                this week's shared budget and each model's tokens used and left,
+                          your plan, the weekly real-token ceiling and cache share,
+                          the GPT-6 bonus and when the week resets
+                          (dl usage --json: as JSON)
   dl invite               your personal invite link (dl.new/r/<code>) and what a friend gets
                           (dl invite --json: as JSON)
   dl connect URL          connect to a server someone else set up (approve the code it shows)

@@ -4771,6 +4771,11 @@ export async function planCatalogFor(c: Ctx) {
   return planCatalog(gate.config, status, c.now());
 }
 
+/** ENG-993: this week's real-token count and cache share for the guard's refusal (costRefusal), when there is a plan week. */
+function costGuardWeek(state: PlanState | undefined): { realUsed: number; share: number | null } | undefined {
+  return state ? { realUsed: state.costTokensUsed, share: state.cacheShare ?? null } : undefined;
+}
+
 /**
  * One account's plan usage this week (plan-usage.ts planUsageView): what the dashboard shows. `at`:
  * a time in an earlier week to read that week's meters instead (this week and the four before it
@@ -7555,7 +7560,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // draws on the same plan week, so the cost refusal is the answer. The guard is on the standard
     // plans only (planCostCeiling), never a team tier: a team's caps are its own per-model meters.
     if (failed.cost && paidPlan && isPaidPlan(paidPlan)) {
-      const refusal = costRefusal(standardTier !== undefined && isPaidPlan(standardTier) ? standardTier : paidPlan, gate.config, c.now());
+      const refusal = costRefusal(standardTier !== undefined && isPaidPlan(standardTier) ? standardTier : paidPlan, gate.config, c.now(), costGuardWeek(planState));
       await countLimitHit("plan_limit:cost");
       return planRefusalResponse(refusal, quota);
     }
@@ -7601,7 +7606,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // Every model draws on the same plan week, so there is no fallback to try. Standard plans only:
   // a team tier's caps are its own per-model meters, not this guard.
   if (!reservation.ok && reservation.code === "plan_limit" && reservation.cost && paidPlan && isPaidPlan(paidPlan)) {
-    const refusal = costRefusal(paidPlan, gate.config, c.now());
+    const refusal = costRefusal(paidPlan, gate.config, c.now(), costGuardWeek(planState));
     await countLimitHit("plan_limit:cost");
     return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
   }
@@ -7630,7 +7635,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     if (!reservation.ok && reservation.code === "plan_limit") {
       // Standard plans only (ENG-317): a team tier never carries the cost guard.
       if (reservation.cost && isPaidPlan(paidPlan)) {
-        const refusal = costRefusal(standardTier !== undefined && isPaidPlan(standardTier) ? standardTier : paidPlan, gate.config, c.now());
+        const refusal = costRefusal(standardTier !== undefined && isPaidPlan(standardTier) ? standardTier : paidPlan, gate.config, c.now(), costGuardWeek(planState));
         await countLimitHit("plan_limit:cost");
         return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
       }

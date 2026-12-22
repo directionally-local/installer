@@ -100,7 +100,8 @@ describe("the cap-hit pack line: a paid plan's 402", () => {
       String(error.message).endsWith(`Need more now? $20 of DeepSeek, 1B tokens (95.5% caching applied), good until ${untilText(service.clock.now)}: https://dl.new/usage?buy=ds-1b`),
       String(error.message),
     );
-    assert.match(String(error.message), /^You've used this week's ~1K DeepSeek tokens on Plus\. Resets Mon 00:00 UTC/);
+    // ENG-993: the refusal names real tokens, the week's real count and cache share, and the ceiling guide.
+    assert.match(String(error.message), /^You've used this week's ~1K real DeepSeek tokens on Plus \(2\.01K real tokens this week, 0% cached\)\. Resets Mon 00:00 UTC \(in [^)]+\)\. Weekly real-token ceiling: https:\/\/dl\.new\/caching#ceiling Need more now\? /);
     assert.equal(error.topup.pack, "ds-1b");
     const emails = capEmails(service);
     assert.equal(emails.length, 1, "one plan_cap email");

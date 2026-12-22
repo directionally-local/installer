@@ -54,8 +54,8 @@ describe("dl usage", () => {
     const usage = {
       plan: "plus",
       models: [
-        { model: "deepseek/x", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 295_000_000, countedUsed: 20_000_000 },
-        { model: "moonshotai/kimi-k3.1-pro", name: "Kimi", realLimit: 1_500_000, usedAtPlanMix: 300_000, countedUsed: 20_000 },
+        { model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 295_000_000, countedUsed: 20_000_000, countedLimit: 19_230_000, countedTokensPerWeek: 19_230_000, countingUnit: "budget" },
+        { model: "moonshotai/kimi-k3.1-pro", name: "Kimi", realLimit: 1_500_000, usedAtPlanMix: 300_000, countedUsed: 20_000, countedLimit: 96_150, countedTokensPerWeek: 96_150, countingUnit: "tokens" },
       ],
       bonus: { enabled: true, granted: true, weeklyUsd: 10, leftUsd: 7.6 },
       resetsAt: RESET,
@@ -65,9 +65,196 @@ describe("dl usage", () => {
     assert.equal(result.code, 0, result.err);
     assert.match(result.out, /@sina · Plus/);
     assert.match(result.out, /DeepSeek {4}295M of 300M used\n/);
-    assert.match(result.out, /Kimi {8}300k of 1\.5M used\n/);
+    assert.match(result.out, /Kimi {8}\(own weekly allowance\) 300k of 1\.5M used\n/);
     assert.match(result.out, /GPT-6 bonus \$7\.60 of \$10 left this week/);
     assert.doesNotMatch(result.out, /(DeepSeek|Kimi) [^\n]* left this week/, "no left figure is computed for a paid bar");
+    // ENG-985: with no budget object, neither the 300M row nor the 1.5M Kimi row can tell what is left
+    assert.doesNotMatch(result.out, /shared budget|Weekly budget/);
+  });
+
+  it("ENG-985: shows the shared weekly budget as /v1/usage sends it, the shared models' left and Kimi as separate", async () => {
+    const usage = {
+      plan: "plus",
+      models: [
+        { model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 270_000_000 },
+        { model: "tencent/hy4-flash", name: "Hy4 Flash", realLimit: 450_000_000, usedAtPlanMix: 0 },
+        { model: "z-ai/glm-5.3-flash", name: "GLM 5.3 Flash", realLimit: 90_000_000, usedAtPlanMix: 0 },
+        { model: "moonshotai/kimi-k3.1-pro", name: "Kimi", realLimit: 1_500_000, usedAtPlanMix: 300_000 },
+      ],
+      budget: { usedUnits: 17_307_000, limitUnits: 19_230_000, left: 30_000_000, sharePct: 90 },
+      budgetRates: { "deepseek/deepseek-v4.1-flash-1214": "1x", "tencent/hy4-flash": "0.667x", "z-ai/glm-5.3-flash": "3.33x" },
+      resetsAt: RESET,
+    };
+    const fake = fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: usage } });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    // ENG-882, per Ash (22 Dec): /v1/usage sends {usedUnits, limitUnits, left, sharePct}, and its mix
+    // says how many counted tokens one real token is (countedFactor 0.0641 at 95.5% caching). No
+    // spent/limitReal is sent: the printer derives them from the units and that factor.
+    const usage882 = {
+      plan: "plus",
+      models: usage.models,
+      budget: { usedUnits: 17_307_000, limitUnits: 19_230_000, left: 30_000_000, sharePct: 90 },
+      budgetRates: usage.budgetRates,
+      mix: { cached: 0.955, fresh: 0.038, output: 0.007, label: "95.5% caching applied", cachedTokenWeight: 0.02, countedFactor: 0.0641 },
+      resetsAt: RESET,
+    };
+    const result882 = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: usage882 } }).fetch });
+    assert.equal(result882.code, 0, result882.err);
+    assert.match(result882.out, /Weekly budget: 90% used · 270M of 300M spent · 30M left this week/);
+    assert.match(result882.out, /DeepSeek {4}270M of 300M used · shared budget, 30M left/);
+    assert.match(result.out, /@sina · Plus/);
+    assert.match(result.out, /Weekly budget: 90% used · 30M left this week/);
+    assert.match(result.out, /Budget meter:  17,307,000 of 19,230,000 units \(counted\)/);
+    assert.match(result.out, /One weekly budget; each model counts at its rate: DeepSeek V4\.1 Flash 1x, Hy4 Flash 0\.667x, GLM 5\.3 Flash 3\.33x/);
+    assert.match(result.out, /DeepSeek {4}270M of 300M used · shared budget, 30M left/);
+    assert.match(result.out, /Hy4 Flash {3}0 of 450M used · shared budget, 30M left/);
+    assert.match(result.out, /GLM 5\.3 Flash 0 of 90M used · shared budget, 30M left/);
+    assert.match(result.out, /Kimi {8}\(own weekly allowance\) 300k of 1\.5M used\n/);
+    assert.doesNotMatch(result.out, /Kimi [^\n]* shared budget/);
+    // the left is the service's figure on the budget line and on each shared row, never on Kimi
+    assert.equal((result.out.match(/30M left/g) ?? []).length, 4);
+    // no spent/limit was sent, and no mix.countedFactor: spent and limit are left out, not guessed
+    assert.doesNotMatch(result.out, /spent/);
+  });
+
+  it("ENG-985: a used-up shared budget says used up, and the /web/account field shape reads the same way", async () => {
+    const usage = {
+      plan: "starter",
+      models: [
+        { model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 62_000_000, usedAtPlanMix: 66_670_000 },
+        { model: "tencent/hy4-flash", name: "Hy4 Flash", realLimit: 100_000_000, usedAtPlanMix: 0 },
+      ],
+      // ENG-444's /web/account shape: share 0..1 and spent real tokens
+      budget: { usedUnits: 4_273_333, limitUnits: 4_273_333, usedShare: 1, spent: 66_670_000 },
+    };
+    const view = usageView({ login: "sina" }, usage);
+    assert.deepEqual(view.budget, { usedUnits: 4_273_333, limitUnits: 4_273_333, sharePct: 100, spent: 66_670_000 });
+    const text = usageText(view);
+    assert.match(text, /Weekly budget: 100% used · 66\.6M spent/);
+    // no left is sent: no left is shown, no row claims left, and the rows say the budget is used up
+    assert.doesNotMatch(text, /left this week/);
+    assert.match(text, /DeepSeek {4}66\.6M of 62M used · shared budget, used up/);
+    // the /web/account shape's spend is real tokens at the plan mix (66.67M -> 66.6M), the page's figure
+    assert.match(text, /Budget meter:  4,273,333 of 4,273,333 units \(counted\)/);
+  });
+
+  it("ENG-985: a budget sent in the service's /web/account shape uses its own spent as the limit when nothing else says", () => {
+    const view = usageView({ login: "sina" }, { plan: "plus", budget: { usedUnits: 9_615_000, limitUnits: 19_230_000, left: 150_000_000, spent: 150_000_000, usedShare: 0.5 }, models: [] });
+    assert.deepEqual(view.budget, { usedUnits: 9_615_000, limitUnits: 19_230_000, left: 150_000_000, sharePct: 50, spent: 150_000_000 });
+    assert.match(usageText(view), /Weekly budget: 50% used · 150M spent · 150M left this week/);
+  });
+
+  it("ENG-985: spent and limit in real tokens are the /v1/usage mix's, derived from the units (never invented)", () => {
+    const usage = {
+      plan: "starter",
+      models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 62_000_000, usedAtPlanMix: 19_563_183 }],
+      // units from planBudgetUsed / planBudgetMeter; mix.countedFactor is the service's 0.0641 at 95.5% caching
+      budget: { usedUnits: 1_254_000, limitUnits: 4_273_333, left: 47_106_450, sharePct: 29.3 },
+      mix: { cached: 0.955, fresh: 0.038, output: 0.007, label: "95.5% caching applied", cachedTokenWeight: 0.02, countedFactor: 0.0641 },
+    };
+    const view = usageView({ login: "sina" }, usage);
+    assert.equal(view.budget!.spent, Math.round(1_254_000 / 0.0641));
+    assert.equal(view.budget!.limitReal, Math.round(4_273_333 / 0.0641));
+    const text = usageText(view);
+    assert.match(text, /Weekly budget: 29\.3% used · 19\.5M of 66\.6M spent · 47\.1M left this week/);
+    // a mix without countedFactor leaves the derivation out
+    const noMix = usageView({ login: "sina" }, { ...usage, mix: { label: "95.5% caching applied" } });
+    assert.equal(noMix.budget!.spent, undefined);
+    assert.doesNotMatch(usageText(noMix), /spent/);
+  });
+
+  it("ENG-985: the budget line's left is shown on the shared rows in --json, never on Kimi", async () => {
+    const usage = {
+      plan: "plus",
+      models: [
+        { model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 1_000_000 },
+        { model: "moonshotai/kimi-k3.1-pro", name: "Kimi", realLimit: 1_500_000, usedAtPlanMix: 0 },
+      ],
+      budget: { usedUnits: 1_000_000, limitUnits: 19_230_000, left: 299_000_000, sharePct: 5.2 },
+    };
+    const view = usageView({ login: "sina" }, usage);
+    assert.deepEqual(view.models, [
+      { name: "DeepSeek", shared: true, used: 1_000_000, limit: 300_000_000, left: 299_000_000 },
+      { name: "Kimi", own: true, used: 0, limit: 1_500_000, left: null },
+    ]);
+    assert.deepEqual(view.budget, { usedUnits: 1_000_000, limitUnits: 19_230_000, left: 299_000_000, sharePct: 5.2 });
+  });
+
+  it("ENG-985: no budget field on /v1/usage (older service): the rows stay as they were", () => {
+    const view = usageView({ login: "sina" }, { plan: "plus", models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 295_000_000 }] });
+    assert.equal(view.budget, undefined);
+    assert.equal(view.rates, undefined);
+    const text = usageText(view);
+    assert.doesNotMatch(text, /Weekly budget/);
+    assert.match(text, /295M of 300M used\n/);
+    assert.doesNotMatch(text, /shared budget/);
+  });
+
+  it("ENG-985: ignores a budget on a Free account and a malformed budget object", () => {
+    const free = usageView(freeMe, { ...freeUsage, budget: { usedUnits: 1, limitUnits: 2, left: 3, sharePct: 50 } });
+    assert.equal(free.budget, undefined);
+    const broken = usageView({ login: "sina" }, { plan: "plus", budget: { usedUnits: "x", left: -5, sharePct: null }, models: [] });
+    assert.equal(broken.budget, undefined);
+    // a budget with only a left and a share still prints both, never a guessed units figure
+    const partial = usageView({ login: "sina" }, { plan: "plus", budget: { left: 12_000_000, sharePct: 140 }, models: [] });
+    assert.deepEqual(partial.budget, { left: 12_000_000, sharePct: 100 });
+  });
+
+  it("ENG-985: a plain extra-copy (teams) account prints one plan line with the extra copies, no kept text", async () => {
+    const usage = {
+      plan: "plus",
+      models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 600_000_000, usedAtPlanMix: 1_000_000 }],
+      budget: { usedUnits: 1_000_000, limitUnits: 38_460_000, left: 599_000_000, sharePct: 2.6 },
+      budgetRates: { "deepseek/deepseek-v4.1-flash-1214": "1x", "tencent/hy4-flash": "0.667x", "z-ai/glm-5.3-flash": "3.33x" },
+      plans: [{ plan: "plus", name: "Plus", seats: 2 }],
+      resetsAt: RESET,
+    };
+    const view = usageView({ login: "sina" }, usage);
+    assert.deepEqual(view.plans, [{ name: "Plus", tier: "plus", copies: 2 }]);
+    const text = usageText(view);
+    assert.match(text, /Your plan: Plus ×2 \(1 extra copy\)/);
+  });
+
+  it("ENG-985: lists the plans held with extra copies and a kept plan, and a pro-rata upgrade extra", () => {
+    const view = usageView({ login: "sina" }, {
+      plan: "plus",
+      models: [],
+      plans: [
+        { plan: "plus", name: "Plus", seats: 3, kept: false },
+        { plan: "fast20", name: "Fast", seats: 1, kept: true, until: "2026-12-29T00:00:00.000Z" },
+      ],
+      planExtra: { plan: "plus", basePlan: "starter", fraction: 0.5, budgetRealTokens: 178_000_000 },
+    });
+    assert.deepEqual(view.plans, [
+      { name: "Plus", tier: "plus", copies: 3 },
+      { name: "Fast", tier: "fast20", copies: 1, kept: true, until: "2026-12-29T00:00:00.000Z" },
+    ]);
+    assert.deepEqual(view.planExtra, { plan: "Plus", basePlan: "Starter", fraction: 0.5 });
+    const text = usageText(view);
+    assert.match(text, /Your plan: Plus ×3 \+ Fast \(kept until 29 Dec\) \(2 extra copies\)/);
+    assert.match(text, /Pro-rata upgrade: 50% of Plus budget active this week \(upgrade from Starter\)/);
+    // a plain single subscription says nothing new (no copies, no kept plan); no plans field either
+    assert.doesNotMatch(usageText({ login: "sina", plan: "Plus", models: [], plans: [{ name: "Plus", tier: "plus", copies: 1 }] }), /Your plan/);
+    assert.doesNotMatch(usageText({ login: "sina", plan: "Plus", models: [] }), /Your plan/);
+  });
+
+  it("ENG-985: a Lite account (budget sent, budgetRates {}) prints the Weekly budget line but never a shared-budget label or rates line", () => {
+    const view = usageView({ login: "sina" }, {
+      plan: "lite",
+      models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 25_000_000, usedAtPlanMix: 5_000_000, countedLimit: 1_602_500, countedUsed: 320_500 }],
+      budget: { usedUnits: 320_500, limitUnits: 1_602_500, left: 20_000_000, sharePct: 20 },
+      budgetRates: {},
+      mix: { cached: 0.955, fresh: 0.038, output: 0.007, countedFactor: 0.0641 },
+      resetsAt: RESET,
+    });
+    assert.ok(view.budget, "the budget line is shown");
+    assert.equal(view.models[0]?.shared, undefined, "Lite's only model is not a shared-budget model");
+    const text = usageText(view);
+    assert.match(text, /Weekly budget: 20% used · 5M of 25M spent · 20M left this week/);
+    assert.doesNotMatch(text, /shared budget/);
+    assert.doesNotMatch(text, /One weekly budget; each model counts at its rate/);
+    assert.match(text, /DeepSeek {4}5M of 25M used\n/);
   });
 
   it("shows a near-limit week as the service sends it, without clamping", async () => {
@@ -378,6 +565,89 @@ describe("dl usage", () => {
     const text = usageText(view);
     assert.match(text, /3\.2M used this week/);
     assert.doesNotMatch(text, / of /, "no bar while the service sends no limit (0.82.x behaves the same)");
+  });
+
+  it("ENG-993: prints the weekly real-token ceiling row with the week's real tokens and cache share, under the plan block", async () => {
+    const usage = {
+      plan: "plus",
+      models: [
+        { model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 270_000_000 },
+        { model: "tencent/hy4-flash", name: "Hy4 Flash", realLimit: 450_000_000, usedAtPlanMix: 0 },
+      ],
+      budget: { usedUnits: 17_307_000, limitUnits: 19_230_000, left: 30_000_000, sharePct: 90 },
+      budgetRates: { "deepseek/deepseek-v4.1-flash-1214": "1x", "tencent/hy4-flash": "0.667x" },
+      mix: { cached: 0.955, fresh: 0.038, output: 0.007, cachedTokenWeight: 0.02, countedFactor: 0.0641 },
+      costGuard: { plan: "plus", limitRealTokens: 343_000_000, usedRealTokens: 212_000_000, cacheShare: 0.97, mode: "observe", binds: false },
+      resetsAt: RESET,
+    };
+    const fake = fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: usage } });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    // the row sits after the budget block, before the model rows
+    assert.match(result.out, /One weekly budget[^\n]*\n\n  deepseek real 212M of 343M ceiling · cache share 97%\n  DeepSeek {4}/);
+    // under 80% of the ceiling the plan's assumed mix is not stated beside it
+    assert.doesNotMatch(result.out, /the plan assumes/);
+    // observe mode never claims the week pauses
+    assert.doesNotMatch(result.out, /pauses/);
+  });
+
+  it("ENG-993: a week within 80% of the ceiling names the assumed mix; an enforcing cap stop says DeepSeek pauses until the reset", async () => {
+    const usage = {
+      plan: "lite",
+      models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 25_000_000, usedAtPlanMix: 20_000_000 }],
+      budget: { usedUnits: 1_602_500, limitUnits: 1_602_500, left: 0, sharePct: 100 },
+      costGuard: { plan: "lite", limitRealTokens: 25_000_000, usedRealTokens: 25_000_000, cacheShare: 0.98, mode: "enforce", binds: true },
+      resetsAt: RESET,
+    };
+    const result = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: usage } }).fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /deepseek real 25M of 25M ceiling · cache share 98% \(the plan assumes 95\.5%\) · at the ceiling: DeepSeek pauses until the week resets/);
+    assert.match(result.out, /\(your time\)/);
+    // a near-cap week (80% or more) also names the assumed mix, inside a budget that still has room
+    const near = { ...usage, plan: "starter", budget: undefined, costGuard: { plan: "starter", limitRealTokens: 120_000_000, usedRealTokens: 100_000_000, cacheShare: 0.958, mode: "enforce", binds: false } };
+    const nearResult = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: near } }).fetch });
+    assert.equal(nearResult.code, 0, nearResult.err);
+    assert.match(nearResult.out, /deepseek real 100M of 120M ceiling · cache share 95\.8% \(the plan assumes 95\.5%\)\n/);
+    assert.doesNotMatch(nearResult.out, /pauses/);
+    // observe mode at the cap says the ceiling is reached, never that requests pause
+    const observed = { ...near, costGuard: { plan: "starter", limitRealTokens: 120_000_000, usedRealTokens: 120_000_000, cacheShare: 0.96, mode: "observe", binds: true } };
+    const observedResult = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: observed } }).fetch });
+    assert.match(observedResult.out, /120M of 120M ceiling[^\n]* · at the ceiling\n/);
+    assert.doesNotMatch(observedResult.out, /pauses/);
+  });
+
+  it("ENG-993: an older service that sends the guard only on the DeepSeek row still gets the row; no guard means no row; --json carries it", async () => {
+    const rowOnly = {
+      plan: "plus",
+      models: [
+        { model: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 10_000_000, costGuard: { limitRealTokens: 343_000_000, usedRealTokens: 150_000_000, cacheShare: 0.955, binds: false } },
+        { model: "tencent/hy4-flash", name: "Hy4 Flash", realLimit: 450_000_000, usedAtPlanMix: 0, costGuard: { limitRealTokens: 1, usedRealTokens: 0 } },
+      ],
+      budget: { usedUnits: 600_000, limitUnits: 19_230_000, left: 290_000_000, sharePct: 3 },
+      budgetRates: { "deepseek/deepseek-v4.1-flash-1214": "1x", "tencent/hy4-flash": "0.667x" },
+      resetsAt: RESET,
+    };
+    const result = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: rowOnly } }).fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /deepseek real 150M of 343M ceiling · cache share 95\.5%\n/);
+    assert.doesNotMatch(result.out, /DeepSeek V4\.1 Flash .*costGuard/i);
+    // JSON carries the top-level guard (from the DeepSeek row here), the row's guard, and the mix
+    const asJson = await run(["--json"], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: rowOnly } }).fetch });
+    const parsed = JSON.parse(asJson.out);
+    assert.equal(parsed.costGuard.limitRealTokens, 343_000_000);
+    assert.equal(parsed.costGuard.usedRealTokens, 150_000_000);
+    assert.equal(parsed.costGuard.cacheShare, 0.955);
+    assert.equal(parsed.models[0].costGuard.limitRealTokens, 343_000_000);
+    assert.equal(parsed.models[1].costGuard, undefined, "another model's guard is not read as the DeepSeek row's");
+    // no guard sent (Free plan / older service): no row, output unchanged
+    const free = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: freeMe }, "GET /v1/usage": { status: 200, body: freeUsage } }).fetch });
+    assert.doesNotMatch(free.out, /deepseek real/);
+    const plain = { plan: "plus", models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 10_000_000 }], resetsAt: RESET };
+    const noGuard = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: plain } }).fetch });
+    assert.doesNotMatch(noGuard.out, /deepseek real|ceiling/);
+    // a Free account's /v1/usage is never given a guard row, even when a guard object is present
+    const freeWithGuard = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: freeMe }, "GET /v1/usage": { status: 200, body: { ...freeUsage, costGuard: { limitRealTokens: 25_000_000, usedRealTokens: 1_000_000, cacheShare: 0.9 } } } }).fetch });
+    assert.doesNotMatch(freeWithGuard.out, /deepseek real|ceiling/);
   });
 
 });
