@@ -210,6 +210,17 @@ describe("ENG-883 key-safety: through the service", () => {
     assert.equal(sql.exec("SELECT COUNT(*) AS n FROM key_safety_alerts WHERE alert_key LIKE ?", `key-alert:${keyId}:%`).toArray()[0]!.n, 0);
   });
 
+  it("posts to the product-eng alert webhook when PRODUCT_ENG_WEBHOOK_URL is unset", async () => {
+    const { service, key } = await world({ SLACK_ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/alerts" });
+    service.setLuminal(() => completion(luminalUsage(100, 10)));
+    assert.equal((await chat(service, key, "203.0.113.7")).status, 200);
+    assert.equal((await chat(service, key, "198.51.100.9")).status, 200);
+    await service.settle();
+    const slack = safetyWebhooks(service).filter((call) => call.url === "https://hooks.slack.com/services/alerts");
+    assert.equal(slack.length, 1, "falls back to SLACK_ALERT_WEBHOOK_URL (#product-eng)");
+    assert.match(String(slack[0]!.body.text), /^<@U0CM8BFKG85> dl key safety: new network/);
+  });
+
   it("no alert for repeated use on the same network", async () => {
     const { service, key } = await world({ PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/product-eng" });
     service.setLuminal(() => completion(luminalUsage(100, 10)));
