@@ -1044,6 +1044,8 @@ export function listedUpstream(config: ProviderConfig & ProviderKeys, model: Fre
  * derived from the routing inputs only. A hidden provider (Fireworks) is never named.
  * `ownUnready` says the model's own legacy provider (Luminal or OpenAI) is out of credit: it is
  * left out while a first-choice upstream can serve, and still listed when nothing else can.
+ * ENG-783: with performanceRouting or tieredSpeedRouting on, the order is neutral (configured
+ * order of the ready upstreams, own provider last), never the firstChoicePercent split.
  */
 export function publicUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, ownUnready = false): ProviderId[] {
   const named = (provider: ProviderId): boolean =>
@@ -1062,6 +1064,15 @@ export function publicUpstreams(config: ProviderConfig & ProviderKeys, model: Fr
   const firsts = model.firstChoice
     .map((upstream) => upstream.provider)
     .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && named(provider) && upstreamBlock(config, model, provider, spend) === undefined);
+  // ENG-783: under performanceRouting / tieredSpeedRouting the first choice is picked live from
+  // measured performance (per caller tier for tiered), not from the firstChoicePercent split, so
+  // the public order stays neutral (ENG-777: no provider order is promised): every ready
+  // first-choice upstream in its configured order, then the model's own provider, never reordered
+  // by firstChoicePercent. With both flags off, the order is unchanged.
+  if (config.performanceRouting === true || config.tieredSpeedRouting === true) {
+    if (firsts.length > 0) return [...firsts, ...(own && !ownUnready ? [own] : [])];
+    return own ? [own] : [];
+  }
   const chosen = firsts.filter((provider) => firstChoicePercent(config, model, provider) > 0);
   if (chosen.length > 0) return [...chosen, ...firsts.filter((provider) => !chosen.includes(provider)), ...(own && !ownUnready ? [own] : [])];
   if (firsts.length > 0 && ownUnready) return firsts;
