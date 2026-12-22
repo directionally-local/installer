@@ -28,7 +28,7 @@
  */
 
 import { formatTokens } from "./admission.js";
-import { recordFunnelEvent, type FunnelProps } from "./funnel-events.js";
+import { cleanVisitorId, recordFunnelEvent, type FunnelProps } from "./funnel-events.js";
 import { DEEPSEEK_MODEL } from "./models.js";
 import { expectedCounted } from "./plan-meter.js";
 import { PLAN_CACHED_SHARE, countedLimit } from "./plans.js";
@@ -451,7 +451,8 @@ export const TRY_KEY_SCHEMA = [
      referrer        TEXT,
      dl_version      TEXT,
      os              TEXT,
-     country         TEXT
+     country         TEXT,
+     visitor_id      TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS try_keys_ip ON try_keys (ip_net, created_at)`,
   `CREATE INDEX IF NOT EXISTS try_keys_device ON try_keys (device_id, created_at)`,
@@ -521,6 +522,7 @@ export interface TryKeyRow {
   dl_version: string | null;
   os: string | null;
   country: string | null;
+  visitor_id: string | null;
 }
 
 export type TryKeyState = "live" | "spent" | "expired" | "claimed";
@@ -568,6 +570,8 @@ export interface TryKeySource {
   dlVersion: string | null;
   os: string | null;
   country: string | null;
+  /** ENG-988: the first-party visitor id the install command carried (source.visitorId), or null. */
+  visitorId?: string | null;
 }
 
 const TRY_UTM_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -618,6 +622,7 @@ export function cleanTrySource(raw: unknown, cf: { country?: string } | undefine
     dlVersion,
     os,
     country,
+    visitorId: cleanVisitorId(body.visitorId) ?? null,
   };
 }
 
@@ -693,7 +698,7 @@ export function tryIssueKey(sql: TryKeySql, input: TryIssueInput): TryIssueResul
     country: null,
   };
   sql.exec(
-    `INSERT INTO try_keys (id, key_hash, hint, device_id, device_name, tool, ip_net, created_at, expires_at, utm_source, utm_medium, utm_campaign, utm_content, referrer, dl_version, os, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO try_keys (id, key_hash, hint, device_id, device_name, tool, ip_net, created_at, expires_at, utm_source, utm_medium, utm_campaign, utm_content, referrer, dl_version, os, country, visitor_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     input.id,
     input.keyHash,
     input.hint,
@@ -711,6 +716,7 @@ export function tryIssueKey(sql: TryKeySql, input: TryIssueInput): TryIssueResul
     source.dlVersion,
     source.os,
     source.country,
+    source.visitorId ?? null,
   );
   const props: FunnelProps = { tool: input.tool };
   if (source.utmSource !== null) props.utm_source = source.utmSource;
@@ -719,7 +725,7 @@ export function tryIssueKey(sql: TryKeySql, input: TryIssueInput): TryIssueResul
   if (source.dlVersion !== null) props.dl_version = source.dlVersion;
   if (source.os !== null) props.os = source.os;
   if (source.country !== null) props.country = source.country;
-  recordFunnelEvent(sql, { id: `try_issue:${input.id}`, at: now, event: "try_issued", props });
+  recordFunnelEvent(sql, { id: `try_issue:${input.id}`, at: now, event: "try_issued", props, ...(source.visitorId ? { visitor: source.visitorId } : {}) });
   return { ok: true, expiresAt };
 }
 
@@ -868,7 +874,7 @@ export function trySettle(sql: TryKeySql, input: TrySettleInput): TrySettleResul
   if (usd > 0) {
     sql.exec("INSERT INTO try_spend (day, key_id, usd) VALUES (?, ?, ?) ON CONFLICT(day, key_id) DO UPDATE SET usd = usd + excluded.usd", dayStart(now), keyId, usd);
   }
-  if (first) recordFunnelEvent(sql, { id: `try_first:${keyId}`, at: now, event: "try_first_request", props: { tool: row.tool } as FunnelProps });
+  if (first) recordFunnelEvent(sql, { id: `try_first:${keyId}`, at: now, event: "try_first_request", ...(row.visitor_id ? { visitor: row.visitor_id } : {}), props: { tool: row.tool } as FunnelProps });
   noteTryCap(sql, keyId, row.tool, newCounted, newReal, settings, cachedTokenWeight, now);
   return { counted: newCounted, real: newReal, usd: row.usd + usd, countedLimit: countedMax, remainingCounted: Math.max(0, countedMax - newCounted), expiresAt: row.expires_at };
 }
@@ -908,7 +914,7 @@ export function tryClaimKey(sql: TryKeySql, input: { keyHash: string; account: n
     row.output,
     row.id,
   );
-  recordFunnelEvent(sql, { id: `try_claim:${row.id}`, at: input.now, event: "try_claimed", props: { tool: row.tool } as FunnelProps });
+  recordFunnelEvent(sql, { id: `try_claim:${row.id}`, at: input.now, event: "try_claimed", account: input.account, ...(row.visitor_id ? { visitor: row.visitor_id } : {}), props: { tool: row.tool } as FunnelProps });
   return { claimed: true, account: input.account, counted, prompt: row.prompt, cached: row.cached, output: row.output, week };
 }
 

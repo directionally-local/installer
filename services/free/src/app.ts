@@ -11,7 +11,7 @@ import { githubSignals } from "../../shared/src/github-signals.js";
 import { hmacKey, signJwt, verifyJwt } from "../../shared/src/jwt.js";
 import { hmacHex, subkey } from "../../shared/src/keys.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
-import { cleanInstallId, type FunnelEventInput } from "./funnel-events.js";
+import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
 import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_MANAGEMENT_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLabel, toolLimitMessage, toolName } from "./tool-keys.js";
@@ -3038,7 +3038,9 @@ async function deviceCode(c: Ctx): Promise<Response> {
   const referralCode = normalizeReferralCode(body.referral_code) ?? null;
   // ENG-889: the install script's id, which joins this sign-in to the install (from DL_INSTALL_ID).
   const installId = cleanInstallId(body.install_id) ?? null;
-  const issued = await auth(c).issueDeviceCode({ clientDeviceId: deviceId, referralCode, installId, now: c.now() });
+  // ENG-988: the first-party visitor id the install command carried (DL_VISITOR_ID), kept on the code.
+  const visitorId = cleanVisitorId(body.visitor_id) ?? undefined;
+  const issued = await auth(c).issueDeviceCode({ clientDeviceId: deviceId, referralCode, installId, ...(visitorId ? { visitorId } : {}), now: c.now() });
   const verificationUri = `${c.base}/device`;
   return json({
     device_code: issued.deviceCode,
@@ -3480,6 +3482,8 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
     const accountAgeDays = level.signals?.accountAgeDays;
     // ENG-607: the link's first-touch campaign, kept as the account's touch too.
     const signupCampaign = await auth(c).webCampaign(target.deviceRef);
+    // ENG-988: the first-party visitor id the web sign-in came with (/web/signin?...&vid=), kept on the account.
+    const visitorId = (await auth(c).webVisitor(target.deviceRef)) ?? undefined;
     const started = await freePlanSignIn(c, {
       githubId: identity.githubId,
       login: identity.login,
@@ -3494,6 +3498,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
         ...(level.signals ? { signals: level.signals } : {}),
       },
       ...(signupCampaign ? { signupCampaign } : {}),
+      ...(visitorId ? { visitorId } : {}),
     });
     if (started instanceof Response) {
       // freePlanSignIn already counted this refusal under the gate that fired (batch, network,
@@ -3508,7 +3513,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
     // Attribution only: a touch write never fails the sign-in.
     if (!started.created) {
       try {
-        await directory(c).noteTouches({ account: started.account, lastTouch: touchFromCampaign(signupCampaign, c.now()), now: c.now() });
+        await directory(c).noteTouches({ account: started.account, lastTouch: touchFromCampaign(signupCampaign, c.now()), ...(visitorId ? { visitorId } : {}), now: c.now() });
       } catch (error) {
         console.error("touches: device sign-in", error instanceof Error ? error.name : "error");
       }
@@ -3890,6 +3895,9 @@ async function admitAndFinish(
   // A dl.new sign-up link's first-touch tags (utm_*), kept on a new account (ENG-88). A CLI
   // sign-in and a paid web checkout carry none: the account's source stays NULL there.
   const signupCampaign = await auth(c).webCampaign(deviceRef);
+  // ENG-988: the first-party visitor id the sign-in carried (the web sign-in's ?vid=, or the device
+  // code's visitor_id), kept on the account, its account_created row and its signin_finished row.
+  const visitorId = (await auth(c).webVisitor(deviceRef)) ?? undefined;
   const signupKey = await rateKey(c, `signup:ip:${c.ipNet}`);
   const openEligible = config.openAdmission && inviteCode === undefined;
   // An event code's group signs up from one network: the network limit neither applies nor counts them.
@@ -3915,6 +3923,7 @@ async function admitAndFinish(
     maxActive: config.maxActiveUsers,
     referralCode,
     ...(signupCampaign ? { signupCampaign } : {}),
+    ...(visitorId ? { visitorId } : {}),
     // ENG-607: the link's first-touch campaign as the new account's touch.
     touch: touchFromCampaign(signupCampaign, c.now()),
     networkHash: await networkHash(c),
@@ -3938,7 +3947,7 @@ async function admitAndFinish(
     if (result.grantUsdPerWeek !== undefined) await raiseGrantCap(c, identity.githubId, result.grantUsdPerWeek);
     await auth(c).decide(deviceRef, "approved", identity, c.now());
     const installId = await linkDeviceInstall(c, deviceRef, identity.githubId);
-    await recordFunnel(c, { id: `signin:${deviceRef}`, at: c.now(), event: "signin_finished", account: identity.githubId, ...(installId ? { install: installId } : {}), props: { via: result.via } });
+    await recordFunnel(c, { id: `signin:${deviceRef}`, at: c.now(), event: "signin_finished", account: identity.githubId, ...(installId ? { install: installId } : {}), ...(visitorId ? { visitor: visitorId } : {}), props: { via: result.via } });
     if (result.queueStarted) await alert(c, [await directory(c).queueStartedAlert(c.now(), policyOf(c.config))]);
     if (result.firstSignup) await alert(c, [result.firstSignup]);
     // A dl.new web sign-up: back to the page with a one-time code instead of "return to your terminal".
@@ -6445,7 +6454,7 @@ async function telemetry(c: Ctx, kind: "download" | "install" | "gpu"): Promise<
     // The funnel's first step: each report gets its own random row id (a retried send counts
     // twice; that is accepted); a report from the install script also carries its install id
     // (ENG-889), which joins it to the sign-in and account later.
-    await recordFunnel(c, { id: `install:${crypto.randomUUID()}`, at: c.now(), event: "install_finished", ...(count.installId ? { install: count.installId } : {}), props: { os: count.os, result: count.result } });
+    await recordFunnel(c, { id: `install:${crypto.randomUUID()}`, at: c.now(), event: "install_finished", ...(count.installId ? { install: count.installId } : {}), ...(count.visitorId ? { visitor: count.visitorId } : {}), props: { os: count.os, result: count.result } });
   }
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
@@ -6474,6 +6483,7 @@ async function websiteTelemetry(c: Ctx, kind: "visit" | "copy"): Promise<Respons
     id: `${kind}:${visitorId}:${day}`,
     at: c.now(),
     event: kind === "visit" ? "web_visit" : "install_copied",
+    visitor: visitorId,
     props,
   });
   if (c.background) c.background(write);
@@ -6500,12 +6510,13 @@ async function checkoutTelemetry(c: Ctx): Promise<Response> {
   if (text.length > MAX_TELEMETRY_BYTES) return apiError(413, "too_large", "A telemetry body is under 1 KB.");
   const event = cleanCheckoutEvent(parseJson(text));
   if (typeof event === "string") return apiError(400, "invalid_request", event);
-  const { phase, plan, signedIn, referrer, ua, session } = event;
+  const { phase, plan, signedIn, referrer, ua, session, visitorId } = event;
   // The row is the point of the request, so it is awaited rather than left to c.background.
   await recordFunnel(c, {
     id: `checkout-${phase}:${crypto.randomUUID()}`,
     at: c.now(),
     event: phase === "clicked" ? "checkout_clicked" : "checkout_redirected",
+    ...(visitorId ? { visitor: visitorId } : {}),
     props: { plan, signedIn, ...(referrer ? { referrer } : {}), ...(ua ? { ua } : {}), ...(session ? { session } : {}) },
   });
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
@@ -9815,6 +9826,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return adminCampaigns(c, rest === "campaigns" ? undefined : rest.slice("campaigns/".length));
   }
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
+  if (method === "GET" && rest === "funnel/trace") return adminFunnelTrace(c);
   if (method === "GET" && rest === "experiments/outcomes") return adminExperimentOutcomes(c);
   if (method === "GET" && rest === "try-keys") return adminTryKeys(c);
   if (method === "GET" && rest === "referrals") {
@@ -11278,6 +11290,25 @@ async function adminExperimentOutcomes(c: Ctx): Promise<Response> {
   });
 }
 
+/**
+ * GET /admin/funnel/trace?visitor=<dl_vid> or ?account=<id>[&limit=200] (ENG-988): every funnel
+ * row of one visitor id and the account it became (or one account with its linked install ids
+ * and visitor), oldest first, so one sign-up can be traced from web_visit to paid by id.
+ */
+async function adminFunnelTrace(c: Ctx): Promise<Response> {
+  const visitorRaw = c.url.searchParams.get("visitor");
+  const accountRaw = c.url.searchParams.get("account");
+  const limitRaw = c.url.searchParams.get("limit");
+  const limit = limitRaw === null ? 200 : Number(limitRaw);
+  const account = accountRaw === null ? undefined : Number(accountRaw);
+  if (visitorRaw === null && accountRaw === null) return apiError(400, "invalid_request", "Send visitor=<dl_vid> or account=<id>.");
+  if (visitorRaw !== null && cleanVisitorId(visitorRaw) === undefined) return apiError(400, "invalid_request", "visitor must be a visitor id of 8 to 64 letters, digits, - or _.");
+  if (account !== undefined && !Number.isSafeInteger(account)) return apiError(400, "invalid_request", "account must be an account number (an integer).");
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) return apiError(400, "invalid_request", "limit must be a whole number from 1 to 1000.");
+  const trace = await directory(c).funnelTrace({ ...(visitorRaw !== null ? { visitor: visitorRaw } : {}), ...(account !== undefined ? { account } : {}), limit });
+  return json({ since: "0", ...trace });
+}
+
 /** GET /admin/funnel?since=<ms>&until=<ms>: the funnel's counts per event and the accounts created in the window. since defaults to 24h ago, until to now. */
 async function adminFunnel(c: Ctx): Promise<Response> {
   const now = c.now();
@@ -12277,7 +12308,9 @@ async function webSignIn(c: Ctx): Promise<Response> {
   const ref = normalizeReferralCode(c.url.searchParams.get("ref") ?? undefined) ?? null;
   // The link campaign the page's visit came from (first touch), if any: counted when the sign-in finishes.
   const campaign = campaignFromParams(c.url.searchParams);
-  const issued = await auth(c).issueDeviceCode({ clientDeviceId: null, referralCode: ref, now: c.now(), web: { returnUrl: signupUrl, state, ...(campaign ? { campaign } : {}) } });
+  // ENG-988: the page's first-party visitor id (dl_vid), sent as ?vid=, kept on the device code and the account.
+  const visitorId = cleanVisitorId(c.url.searchParams.get("vid")) ?? undefined;
+  const issued = await auth(c).issueDeviceCode({ clientDeviceId: null, referralCode: ref, now: c.now(), web: { returnUrl: signupUrl, state, ...(campaign ? { campaign } : {}), ...(visitorId ? { visitorId } : {}) } });
   // No confirm page here (this service issued the code itself), so no grant: see beginOAuthFromServer.
   const begun = await auth(c).beginOAuthFromServer(issued.userCode, c.now());
   if (!begun) return webSignInProblem(c, "Sign-in didn't start", "Something went wrong starting the sign-in.", 500);

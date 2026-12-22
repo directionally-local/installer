@@ -148,7 +148,7 @@ describe("funnel-events: the rows", () => {
     assert.deepEqual(report.events.first_request, { count: 1, accounts: 1 });
     assert.deepEqual(report.events.signin_finished, { count: 1, accounts: 1 });
     assert.deepEqual(report.events.free_refused, { count: 0, accounts: 0 });
-    assert.deepEqual(report.newAccounts, [{ account: 42, createdAt: 1100, via: "free_plan", keys: 1, firstRequestAt: 1300, firstOkAt: null, tool: "claude-code" }]);
+    assert.deepEqual(report.newAccounts, [{ account: 42, createdAt: 1100, via: "free_plan", keys: 1, firstRequestAt: 1300, firstOkAt: null, tool: "claude-code", visitor: null, install: null }]);
   });
 
   it("leaves internal service accounts out of every count and the new accounts, and deletes nothing", () => {
@@ -772,5 +772,158 @@ describe("funnel-events: the terminal sign-up funnel (ENG-889)", () => {
     const report = await funnel(service, "?since=0");
     assert.equal(report.terminal.linked, 1);
     assert.equal(report.terminal.steps.installed, 1);
+  });
+});
+
+describe("funnel-events: the end-to-end all-visitor join (ENG-988)", () => {
+  const VID = "3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2e11";
+  const INSTALL = "0123456789abcdef0123456789abcdef";
+  const rowOf = (service: Service, where: string, ...args: unknown[]) => directoryDb(service).prepare(`SELECT * FROM funnel_events WHERE ${where}`).get(...args);
+
+  it("joins one visitor from web_visit → account_created → key → first_ok → paid by visitor id, and reports it in the joined funnel", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    // The page's beacon: a tagged visit, then a copied install command.
+    const visit = { visitorId: VID, path: "/pricing", utm_source: "producthunt", utm_campaign: "launch", referrer: "https://www.producthunt.com/posts/x", variant: "a" };
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: visit, ip: "192.0.2.30" })).status, 204);
+    assert.equal((await service.request("POST", "/v1/telemetry/install-copied", { body: { visitorId: VID, path: "/pricing", method: "curl" }, ip: "192.0.2.30" })).status, 204);
+    await service.settle();
+
+    // A GitHub sign-up from that page: the page's sesh body carries the visitor id and the first touch.
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    const joined = await github(service, { id: 8100, login: "visitor", email: "visitor@example.com", createdAt }, "/signin", {
+      visitorId: VID,
+      firstTouch: { source: "producthunt", medium: "social", campaign: "launch", ref: "www.producthunt.com", path: "/pricing", at: NOW - 60_000 },
+    });
+    assert.equal(joined.status, 200, await joined.clone().text());
+    const signup = (await joined.json()) as any;
+    const account = parseAccountId(signup.account.accountId);
+    assert.ok(account, signup.account.accountId);
+
+    // The account's key and first successful request carry the same visitor id.
+    const made = await service.request("POST", "/web/api-keys", { token: signup.token, body: { name: "cc" }, headers: DL });
+    assert.equal(made.status, 201, await made.clone().text());
+    const key = ((await made.json()) as { key: string }).key;
+    const first = await service.request("POST", "/v1/chat/completions", { token: key, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] }, headers: { "user-agent": "claude-cli/2.1 (external, cli)" } });
+    assert.equal(first.status, 200, await first.clone().text());
+
+    // The anonymous beacon rows and the account's rows all carry the visitor id.
+    assert.equal(rowOf(service, "event = 'account_created' AND account = ?", account)!.visitor, VID);
+    assert.equal(rowOf(service, "event = 'key_created' AND account = ?", account)!.visitor, VID);
+    assert.equal(rowOf(service, "event = 'first_ok_request' AND account = ?", account)!.visitor, VID);
+    assert.equal(rowOf(service, "event = 'web_visit'")!.visitor, VID);
+    assert.equal(rowOf(service, "event = 'install_copied'")!.visitor, VID);
+
+    // Trace by visitor id: every step of this sign-up, oldest first.
+    const traceRes = await service.request("GET", `/admin/funnel/trace?visitor=${VID}`, { headers: { cookie: await adminCookie(service) } });
+    assert.equal(traceRes.status, 200, await traceRes.clone().text());
+    const trace = (await traceRes.json()) as any;
+    assert.equal(trace.account, account);
+    const events = trace.rows.map((row: any) => row.event);
+    for (const step of ["web_visit", "install_copied", "account_created", "key_created", "first_request", "first_ok_request"]) assert.ok(events.includes(step), `${step} in ${JSON.stringify(events)}`);
+    assert.ok(trace.rows.every((row: any) => row.visitor === VID));
+    assert.ok(trace.rows[0].at <= trace.rows[trace.rows.length - 1].at, "oldest first");
+
+    // The joined report: one source/campaign row with the whole path, and coverage at 1.
+    const report = await funnel(service, "?since=0");
+    const row = report.joined.bySource.find((entry: any) => entry.source === "producthunt" && entry.campaign === "launch");
+    assert.ok(row, JSON.stringify(report.joined.bySource));
+    assert.equal(row.visits, 1);
+    assert.equal(row.installCopied, 1);
+    assert.equal(row.signUps, 1);
+    assert.equal(row.keyCreated, 1);
+    assert.equal(row.firstRequest, 1);
+    assert.equal(row.firstOk, 1);
+    assert.equal(row.paid, 0);
+    assert.deepEqual(report.joined.coverage, { signUps: 1, withVisitor: 1, withInstall: 0, withSource: 1, unknownSource: 0, visitorShare: 1, installShare: 0, unknownSourceShare: 0 });
+    assert.equal(report.newAccounts[0].visitor, VID);
+    assert.equal(report.newAccounts[0].install, null);
+  });
+
+  it("joins a paid checkout by visitor id: checkout_started and paid carry it from the page's checkout body", async () => {
+    const service = await world({ CARD_TRIAL: "false" });
+    await setConfig(service, { freePlan: "on" });
+    const stripe = new FakeStripe(service);
+    // A sign-up that came from this visitor's page, then its plan Checkout on the same page.
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    const joined = await github(service, { id: 8110, login: "payer988", email: "payer988@example.com", createdAt }, "/signin", { visitorId: VID });
+    assert.equal(joined.status, 200, await joined.clone().text());
+    const signup = (await joined.json()) as any;
+    const account = parseAccountId(signup.account.accountId);
+    assert.ok(account, signup.account.accountId);
+    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "starter", visitorId: VID }, token: signup.token, headers: DL });
+    assert.equal(response.status, 200, await response.clone().text());
+    const { sessionId } = (await response.json()) as { sessionId: string };
+    const session = stripe.pay(sessionId, "payer988@example.com");
+    // The Checkout Session's metadata carries the visitor id (and the client reference id).
+    const form = stripe.sessions.get(session.id)!.form;
+    assert.equal(form.get("metadata[visitor_id]"), VID);
+    assert.equal(form.get("client_reference_id"), VID);
+    assert.equal(rowOf(service, "id = ?", `checkout:${session.id}`)!.visitor, VID);
+    await webhook(service, "checkout.session.completed", stripe.sessionObject(session, false), "evt_988_paid");
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    const paidRow = rowOf(service, "id = ?", `paid:${subscription.id}`);
+    assert.equal(paidRow!.visitor, VID);
+    // The webhook's paid row may have no account yet (the claim sets it on its own write); the account's claim gives it.
+    const claimed = await service.request("POST", "/web/checkout/claim", { body: { sessionId: session.id }, token: signup.token, headers: DL });
+    assert.equal(claimed.status, 200, await claimed.clone().text());
+    assert.equal(rowOf(service, "id = ?", `paid:${subscription.id}`)!.account, account);
+    assert.equal(rowOf(service, "id = ?", `paid:${subscription.id}`)!.visitor, VID);
+    const report = await funnel(service, "?since=0");
+    assert.equal(report.joined.totals.paid, 1, "the paid row joins by its visitor id");
+    const row = report.joined.bySource.find((entry: any) => entry.signUps > 0);
+    assert.ok(row, JSON.stringify(report.joined.bySource));
+    assert.equal(row.paid, 1, "a paid row whose account is set later (at claim) counts once for that account");
+    assert.equal(row.mrrListUsd, 7);
+    assert.ok(report.joined.coverage.withVisitor >= 1);
+  });
+
+  it("links the install id and the visitor id from a terminal install + browser sign-in, and the unknown-source share for sign-ups with no id", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    // The landing page's beacon: a visit whose tags say where the visitor came from.
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: VID, path: "/", utm_source: "home" }, ip: "192.0.2.39" })).status, 204);
+    await service.settle();
+    // install.sh's count carries both ids; dl's sign-in start carries both too.
+    assert.equal((await service.request("POST", "/v1/telemetry/install", { body: { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.99.0", result: "ok", via: "home", installId: INSTALL, visitorId: VID }, ip: "192.0.2.40" })).status, 204);
+    const started = (await (await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", installId: INSTALL, visitorId: VID } })).json()) as any;
+    assert.equal(rowOf(service, "id = ?", `cli:${started.userCode}`)!.visitor, VID);
+    // A sign-up with no touches and no visitor id at all: unknown source.
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    const anon = await github(service, { id: 8101, login: "anon988", email: "anon988@example.com", createdAt });
+    assert.equal(anon.status, 200, await anon.clone().text());
+    // The approving account with the install id gets both ids on its rows.
+    const v = await github(service, { id: 8102, login: "term988", email: "term988@example.com", createdAt });
+    const signup = (await v.json()) as any;
+    const account = parseAccountId(signup.account.accountId);
+    assert.equal((await service.request("POST", `/web/cli-login/${started.userCode}/approve`, { token: signup.token, headers: DL })).status, 200);
+    assert.equal(rowOf(service, "id = ?", `cli:${started.userCode}`)!.account, account);
+    assert.equal(rowOf(service, "event = 'install_finished'")!.account, account);
+    const report = await funnel(service, "?since=0");
+    assert.equal(report.joined.coverage.signUps, 2);
+    assert.equal(report.joined.coverage.withVisitor, 1);
+    assert.equal(report.joined.coverage.withInstall, 1);
+    assert.equal(report.joined.coverage.unknownSource, 1);
+    assert.equal(report.joined.coverage.unknownSourceShare, 0.5);
+    const unknown = report.joined.bySource.find((row: any) => row.source === "unknown");
+    assert.ok(unknown);
+    assert.equal(unknown.signUps, 1);
+    const byVisitor = report.joined.bySource.find((row: any) => row.source === "home");
+    assert.ok(byVisitor, "a sign-up with a visitor id and no touch takes its source from the visitor's first visit");
+    assert.equal(byVisitor.signUps, 1);
+    assert.equal(byVisitor.installs, 1);
+  });
+
+  it("keeps a malformed visitor id out of every row without refusing the request", async () => {
+    const service = await world();
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: "not valid!", path: "/" } })).status, 400);
+    assert.equal((await service.request("POST", "/v1/telemetry/install", { body: { os: "linux", arch: "x64", mode: "laptop", dlVersion: "0.99.0", result: "ok", via: "run", visitorId: "<script>" }, ip: "192.0.2.41" })).status, 204);
+    await service.settle();
+    assert.equal(rowOf(service, "event = 'install_finished'")!.visitor, null);
+    assert.equal(rowOf(service, "event = 'install_finished'")!.install, null);
+    const started = await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", visitorId: "../../etc/passwd" } });
+    assert.equal(started.status, 200, await started.clone().text());
+    const { userCode } = (await started.json()) as any;
+    assert.equal(rowOf(service, "id = ?", `cli:${userCode}`)!.visitor, null);
   });
 });

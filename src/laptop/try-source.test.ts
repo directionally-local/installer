@@ -32,6 +32,17 @@ test("parsePendingSource keeps the known keys and ignores anything else", () => 
   assert.deepEqual(parsePendingSource(undefined), {});
 });
 
+test("resolveTrySource keeps the visitor id (DL_VISITOR_ID, then pending-source) in its exact case and drops a bad one (ENG-988)", async () => {
+  const VID = "3f2b9C1E-7a4d-4e2a-9b6c-1d8f5a0c2e11";
+  const dir = await mkdtemp(join(tmpdir(), "dl-source-"));
+  assert.deepEqual(await resolveTrySource({ env: { XDG_CONFIG_HOME: dir, DL_VISITOR_ID: VID, DL_UTM_SOURCE: "blog" } }), { utmSource: "blog", visitorId: VID });
+  const kept = await homeWithSource(`utm_campaign=launch\nvisitor_id=${VID}\n`);
+  assert.deepEqual(await resolveTrySource({ env: { XDG_CONFIG_HOME: kept.dir } }), { utmCampaign: "launch", visitorId: VID });
+  // The environment wins over the kept file, and a bad value is dropped (not replaced by the file).
+  assert.deepEqual(await resolveTrySource({ env: { XDG_CONFIG_HOME: kept.dir, DL_VISITOR_ID: "not valid!" } }), { utmCampaign: "launch" });
+  assert.deepEqual(await resolveTrySource({ env: { XDG_CONFIG_HOME: dir, DL_VISITOR_ID: "abc" } }), {});
+});
+
 test("resolveTrySource returns the validated first-touch campaign from the environment", async () => {
   const env = {
     XDG_CONFIG_HOME: await mkdtemp(join(tmpdir(), "dl-source-")),

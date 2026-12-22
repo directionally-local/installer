@@ -8,6 +8,8 @@
  * random install id, so a terminal install's rows can be joined to the account that signed in.
  */
 
+import { PLANS } from "./plan-prices.js";
+
 /**
  * The funnel, in path order: each step can follow the one before it. The branch events go after
  * the path (a refusal, churn, a refund): `cancelled` and `refunded` follow `paid`, and
@@ -103,6 +105,18 @@ export function cleanInstallId(raw: unknown): string | undefined {
 }
 
 /**
+ * ENG-988: the first-party visitor id dl.new's pages send (the dl_vid cookie): random, 8 to 64
+ * letters, digits, "-" or "_" (a UUID fits). Opaque, never a person. It is the one id carried
+ * from a landing page through sign-in, checkout, the install command and the CLI's sign-in, so
+ * the funnel's rows can be joined end to end.
+ */
+export const VISITOR_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
+/** A visitor id from a request body, query or header, or undefined when it isn't one. */
+export function cleanVisitorId(raw: unknown): string | undefined {
+  return typeof raw === "string" && VISITOR_ID_RE.test(raw) ? raw : undefined;
+}
+
+/**
  * The only prop keys a row may carry. `path`, `utm_source`, `utm_campaign`, `referrer`,
  * `variant` and `method` are the website steps' (ENG-151): the page, the link's tags, the
  * referring host, the hero variant (?v=a|b|c|d) and the install method the copy button used
@@ -125,10 +139,12 @@ export const FUNNEL_EVENT_SCHEMA = [
      event   TEXT NOT NULL,
      account INTEGER,
      install TEXT,
+     visitor TEXT,
      props   TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS funnel_events_at ON funnel_events (at)`,
   `CREATE INDEX IF NOT EXISTS funnel_events_event_at ON funnel_events (event, at)`,
+  `CREATE INDEX IF NOT EXISTS funnel_events_visitor ON funnel_events (visitor)`,
 ];
 
 /** The part of Durable Object SQL storage used here. */
@@ -146,6 +162,8 @@ export interface FunnelEventInput {
   props?: FunnelProps;
   /** ENG-889: the install script's random id this row belongs to (install_finished, cli_started); never a person. */
   install?: string;
+  /** ENG-988: the first-party visitor id (dl_vid) this row belongs to; never a person. */
+  visitor?: string;
 }
 
 function propsJson(props: FunnelProps | undefined): string | null {
@@ -162,6 +180,383 @@ function propsJson(props: FunnelProps | undefined): string | null {
   return new TextEncoder().encode(json).length <= FUNNEL_PROPS_MAX_BYTES ? json : null;
 }
 
+/** One source/campaign row of the joined funnel (ENG-988). Counts only; never a login, email or visitor id. */
+export interface JoinedFunnelRow {
+  source: string;
+  campaign: string;
+  /** Distinct visitors with a web_visit row in the window for this source/campaign. */
+  visits: number;
+  /** Distinct visitors with an install_copied row in the window (counted under the visitor's source/campaign). */
+  installCopied: number;
+  /** Install ids linked to cohort accounts (an install id is one computer's install; two accounts
+   *  on the same computer both count it, so this can exceed the computer count). */
+  installs: number;
+  signUps: number;
+  keyCreated: number;
+  firstRequest: number;
+  firstOk: number;
+  checkoutStarted: number;
+  paid: number;
+  /** List price of the plans the cohort paid for (Stripe list prices, not cash). */
+  mrrListUsd: number;
+}
+
+/** How much of the window's cohort carries the joining ids and a named source (ENG-988). Shares are 0..1. */
+export interface JoinedFunnelCoverage {
+  signUps: number;
+  withVisitor: number;
+  withInstall: number;
+  withSource: number;
+  unknownSource: number;
+  visitorShare: number;
+  installShare: number;
+  unknownSourceShare: number;
+}
+
+export interface JoinedFunnelReport {
+  coverage: JoinedFunnelCoverage;
+  bySource: JoinedFunnelRow[];
+  totals: Omit<JoinedFunnelRow, "source" | "campaign">;
+}
+
+const UNKNOWN_SOURCE = "unknown";
+const DIRECT_SOURCE = "direct";
+/** "visit:<visitorId>:<utc-day>", written before the visitor column existed (ENG-151). */
+const VISIT_ROW = /^visit:([A-Za-z0-9][A-Za-z0-9_-]{7,63}):\d+$/;
+const COPY_ROW = /^copy:([A-Za-z0-9][A-Za-z0-9_-]{7,63}):\d+$/;
+
+function nonEmpty(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function share(part: number, whole: number): number {
+  return whole === 0 ? 0 : Math.round((part / whole) * 10_000) / 10_000;
+}
+
+function parseProps(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string" || raw === "") return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function hasTable(sql: Sql, name: string): boolean {
+  return sql.exec<{ n: number }>("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = ?", name).toArray().length > 0;
+}
+
+function tableColumns(sql: Sql, table: string): Set<string> {
+  try {
+    return new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((row) => row.name));
+  } catch {
+    return new Set();
+  }
+}
+
+function emptyJoinedRow(source: string, campaign: string): JoinedFunnelRow {
+  return { source, campaign, visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 };
+}
+
+/** The source/campaign of a visit row's tags: utm_source, else the referring host, else "direct"; its utm_campaign or "". */
+function visitTags(props: string | null): { source: string; campaign: string } {
+  const parsed = parseProps(props);
+  return {
+    source: nonEmpty(parsed.utm_source) || nonEmpty(parsed.referrer) || DIRECT_SOURCE,
+    campaign: nonEmpty(parsed.utm_campaign),
+  };
+}
+
+/**
+ * ENG-988: the end-to-end joined funnel for the accounts created in [since, until]. Each account
+ * is placed under one (source, campaign): its stored first touch, else its flat signup_source and
+ * signup_campaign, else its visitor's first web_visit tags, else "unknown". The account's own
+ * funnel rows give the step counts (key_created, first_request, first_ok_request,
+ * checkout_started, paid, any time up to `until`), its linked install ids the installs, and its
+ * visitor id joins the beacon rows: `visits` and `installCopied` count distinct visitors in the
+ * window whose first visit has those tags. Internal accounts are left out as everywhere in the
+ * funnel. Counts only: nothing here returns a login, email or visitor id.
+ *
+ * `coverage` says how many of the window's sign-ups carry a visitor id, an install id and a named
+ * source; the old beacon rows (id visit:<id>:<day> / copy:<id>:<day>, no visitor column) still join.
+ */
+export function joinedFunnel(sql: Sql, window: { since: number; until: number; excludeAccounts?: readonly number[]; excludeLogins?: readonly string[] }): JoinedFunnelReport {
+  // Every visitor's first visit's tags (up to `until`), and the visitors that copied a command.
+  const firstVisit = new Map<string, { source: string; campaign: string }>();
+  const beaconVisits: Array<{ visitor: string; at: number; tags: { source: string; campaign: string }; first: boolean }> = [];
+  const copiedInWindow = new Set<string>();
+  if (hasTable(sql, "funnel_events")) {
+    for (const row of sql.exec<{ id: string; at: number; event: string; visitor: string | null; props: string | null }>("SELECT id, at, event, visitor, props FROM funnel_events WHERE event IN ('web_visit','install_copied') AND at <= ? ORDER BY at, id", window.until).toArray()) {
+      const visit = row.event === "web_visit" ? VISIT_ROW.exec(row.id) : null;
+      const copy = row.event === "install_copied" ? COPY_ROW.exec(row.id) : null;
+      const visitor = row.visitor ?? visit?.[1] ?? copy?.[1] ?? null;
+      if (!visitor) continue;
+      if (row.event === "install_copied") {
+        if (row.at >= window.since) copiedInWindow.add(visitor);
+        continue;
+      }
+      const first = !firstVisit.has(visitor);
+      const tags = first ? visitTags(row.props) : firstVisit.get(visitor)!;
+      if (first) firstVisit.set(visitor, tags);
+      if (row.at >= window.since) beaconVisits.push({ visitor, at: row.at, tags, first });
+    }
+  }
+
+  const rows = new Map<string, JoinedFunnelRow>();
+  const rowOf = (source: string, campaign: string): JoinedFunnelRow => {
+    const key = `${source}\u0000${campaign}`;
+    let row = rows.get(key);
+    if (!row) rows.set(key, (row = emptyJoinedRow(source, campaign)));
+    return row;
+  };
+
+  const hasPeople = hasTable(sql, "people");
+  const peopleColumns = hasPeople ? tableColumns(sql, "people") : new Set<string>();
+  const skipInternal = hasTable(sql, "internal_accounts");
+  const people = hasPeople
+    ? sql
+        .exec<{ account: number; visitor_id: string | null; first_touch: string | null; signup_source: string | null; signup_campaign: string | null }>(
+          `SELECT p.github_id AS account, ${peopleColumns.has("visitor_id") ? "p.visitor_id" : "NULL"} AS visitor_id, ${peopleColumns.has("first_touch") ? "p.first_touch" : "NULL"} AS first_touch, ${peopleColumns.has("signup_source") ? "p.signup_source" : "NULL"} AS signup_source, ${peopleColumns.has("signup_campaign") ? "p.signup_campaign" : "NULL"} AS signup_campaign
+             FROM funnel_events c JOIN people p ON p.github_id = c.account
+            WHERE c.event = 'account_created' AND c.at >= ? AND c.at <= ? AND c.account IS NOT NULL
+              ${skipInternal ? "AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = c.account)" : ""}
+            ORDER BY c.at, c.account`,
+          window.since,
+          window.until,
+        )
+        .toArray()
+    : [];
+
+  // First visitor id on any row of each cohort account (a fallback when people.visitor_id is NULL).
+  const accountVisitor = new Map<number, string>();
+  // The steps each cohort account reached, and the install ids linked to it.
+  const accountSteps = new Map<number, Set<string>>();
+  const accountInstalls = new Map<number, Set<string>>();
+  const paidPlan = new Map<number, string>();
+  // Each cohort account's sign-up time: an install id linked only before it (a pre-install
+  // download on the same computer, then a reinstall that signed in) is not this sign-up's install.
+  const accountStart = new Map<number, number>();
+  for (const row of sql.exec<{ account: number; at: number }>("SELECT account, MIN(at) AS at FROM funnel_events WHERE event = 'account_created' AND account IS NOT NULL AND at >= ? AND at <= ? GROUP BY account", window.since, window.until).toArray()) {
+    accountStart.set(row.account, row.at);
+  }
+  if (people.length > 0) {
+    const want = new Set(people.map((person) => person.account));
+    for (const row of sql.exec<{ id: string; at: number; event: string; account: number; install: string | null; visitor: string | null; props: string | null }>("SELECT id, at, event, account, install, visitor, props FROM funnel_events WHERE account IS NOT NULL AND at <= ? ORDER BY at, id", window.until).toArray()) {
+      if (!want.has(row.account)) continue;
+      const visitor = row.visitor ?? VISIT_ROW.exec(row.id)?.[1] ?? COPY_ROW.exec(row.id)?.[1] ?? null;
+      if (visitor && !accountVisitor.has(row.account)) accountVisitor.set(row.account, visitor);
+      if (row.install && row.at >= (accountStart.get(row.account) ?? 0)) {
+        let set = accountInstalls.get(row.account);
+        if (!set) accountInstalls.set(row.account, (set = new Set()));
+        set.add(row.install);
+      }
+      if (row.event === "key_created" || row.event === "first_request" || row.event === "first_ok_request" || row.event === "checkout_started" || row.event === "paid") {
+        let set = accountSteps.get(row.account);
+        if (!set) accountSteps.set(row.account, (set = new Set()));
+        set.add(row.event);
+      }
+      if (row.event === "paid") {
+        const plan = nonEmpty(parseProps(row.props).plan);
+        if (plan) paidPlan.set(row.account, plan);
+      }
+    }
+    // A payment written before the account was claimed (id paid:<subscription>, claimed at Checkout
+    // before its first real payment, e.g. a card trial's first charge): the row is the account's,
+    // one per account in the window.
+    for (const row of sql.exec<{ account: number; props: string | null }>("SELECT account, props FROM funnel_events WHERE event = 'paid' AND account IS NOT NULL AND at >= ? AND at <= ? ORDER BY at, id", window.since, window.until).toArray()) {
+      if (!want.has(row.account)) continue;
+      let set = accountSteps.get(row.account);
+      if (!set) accountSteps.set(row.account, (set = new Set()));
+      set.add("paid");
+      const plan = nonEmpty(parseProps(row.props).plan);
+      if (plan) paidPlan.set(row.account, plan);
+    }
+  }
+
+  // ENG-720: extra accounts and logins to leave out (the live dashboard's explicit exclusions).
+  const excludeAccounts = new Set(window.excludeAccounts ?? []);
+  const excludeLogins = new Set((window.excludeLogins ?? []).map((login) => login.toLowerCase()));
+  const excluded = new Set<number>();
+  if (excludeAccounts.size > 0 || excludeLogins.size > 0) {
+    for (const person of people) if (excludeAccounts.has(person.account)) excluded.add(person.account);
+    if (excludeLogins.size > 0) {
+      for (const p of sql.exec<{ github_id: number; login: string | null }>("SELECT github_id, login FROM people").toArray()) {
+        if (p.login && excludeLogins.has(p.login.toLowerCase())) excluded.add(p.github_id);
+      }
+    }
+  }
+
+  let withVisitor = 0;
+  let withInstall = 0;
+  let withSource = 0;
+  let cohort = 0;
+  for (const person of people) {
+    if (excluded.has(person.account)) continue;
+    cohort += 1;
+    const visitor = person.visitor_id ?? accountVisitor.get(person.account) ?? null;
+    const touch = parseProps(person.first_touch);
+    const visit = visitor ? firstVisit.get(visitor) : undefined;
+    const source = nonEmpty(touch.source) || nonEmpty(touch.ref) || nonEmpty(person.signup_source) || visit?.source || UNKNOWN_SOURCE;
+    const campaign = nonEmpty(touch.campaign) || nonEmpty(person.signup_campaign) || visit?.campaign || "";
+    const key = `${source}\u0000${campaign}`;
+    const row = rowOf(source, campaign);
+    row.signUps += 1;
+    const steps = accountSteps.get(person.account);
+    if (steps?.has("key_created")) row.keyCreated += 1;
+    if (steps?.has("first_request")) row.firstRequest += 1;
+    if (steps?.has("first_ok_request")) row.firstOk += 1;
+    if (steps?.has("checkout_started")) row.checkoutStarted += 1;
+    if (steps?.has("paid")) {
+      row.paid += 1;
+      const plan = paidPlan.get(person.account);
+      if (plan && plan in PLANS) row.mrrListUsd += PLANS[plan as keyof typeof PLANS].priceUsd;
+    }
+    const installs = accountInstalls.get(person.account);
+    if (installs) {
+      row.installs += installs.size;
+      withInstall += 1;
+    }
+    if (visitor) withVisitor += 1;
+    if (source !== UNKNOWN_SOURCE) withSource += 1;
+  }
+
+  // Beacon rows in the window: visits are distinct visitors of the window (first-visit tags for
+  // the whole count, a repeat day's row falls under the visitor's first visit's tags), copies are
+  // distinct visitors by their first visit's tags (else unknown).
+  const countedVisits = new Set<string>();
+  const countedCopies = new Set<string>();
+  for (const visit of beaconVisits) {
+    const row = rowOf(visit.tags.source, visit.tags.campaign);
+    if (countedVisits.has(visit.visitor)) continue;
+    countedVisits.add(visit.visitor);
+    row.visits += 1;
+  }
+  for (const visitor of copiedInWindow) {
+    if (countedCopies.has(visitor)) continue;
+    countedCopies.add(visitor);
+    const tags = firstVisit.get(visitor) ?? { source: UNKNOWN_SOURCE, campaign: "" };
+    rowOf(tags.source, tags.campaign).installCopied += 1;
+  }
+  for (const row of rows.values()) row.mrrListUsd = Math.round(row.mrrListUsd * 100) / 100;
+
+  const bySource = [...rows.values()].sort((a, b) => b.signUps - a.signUps || b.visits - a.visits || a.source.localeCompare(b.source) || a.campaign.localeCompare(b.campaign));
+  const totals = bySource.reduce(
+    (sum, row) => ({
+      visits: sum.visits + row.visits,
+      installCopied: sum.installCopied + row.installCopied,
+      installs: sum.installs + row.installs,
+      signUps: sum.signUps + row.signUps,
+      keyCreated: sum.keyCreated + row.keyCreated,
+      firstRequest: sum.firstRequest + row.firstRequest,
+      firstOk: sum.firstOk + row.firstOk,
+      checkoutStarted: sum.checkoutStarted + row.checkoutStarted,
+      paid: sum.paid + row.paid,
+      mrrListUsd: Math.round((sum.mrrListUsd + row.mrrListUsd) * 100) / 100,
+    }),
+    { visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 },
+  );
+  const signUps = cohort;
+  const unknownSource = signUps - withSource;
+  return {
+    coverage: {
+      signUps,
+      withVisitor,
+      withInstall,
+      withSource,
+      unknownSource,
+      visitorShare: share(withVisitor, signUps),
+      installShare: share(withInstall, signUps),
+      unknownSourceShare: share(unknownSource, signUps),
+    },
+    bySource,
+    totals,
+  };
+}
+
+/** One funnel row as the trace readout returns it (ENG-988). */
+export interface FunnelTraceRow {
+  id: string;
+  at: number;
+  event: string;
+  account: number | null;
+  install: string | null;
+  visitor: string | null;
+  props: Record<string, unknown> | null;
+}
+
+export interface FunnelTrace {
+  visitor: string | null;
+  account: number | null;
+  rows: FunnelTraceRow[];
+}
+
+/**
+ * ENG-988: every funnel row for one visitor id (and the account it became, when one carries
+ * that visitor id, or an account given directly with its linked install ids), oldest first, so
+ * one sign-up can be traced from web_visit through sign-up, install, key, first request,
+ * checkout and paid by id. Admin only. `account` is looked up from the visitor id when none is
+ * given (people.visitor_id first, then any funnel row's account).
+ */
+export function traceRows(sql: Sql, input: { visitor?: string; account?: number; limit?: number }, limit = 200): FunnelTrace {
+  const max = Math.min(1000, Math.max(1, input.limit ?? limit));
+  const visitor = cleanVisitorId(input.visitor) ?? null;
+  let account: number | null = input.account !== undefined && Number.isSafeInteger(input.account) ? input.account : null;
+  const peopleVisitor = hasTable(sql, "people") && tableColumns(sql, "people").has("visitor_id");
+  if (visitor !== null && account === null) {
+    if (peopleVisitor) {
+      const found = sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE visitor_id = ? ORDER BY admitted_at LIMIT 1", visitor).toArray()[0];
+      if (found) account = found.github_id;
+    }
+    if (account === null) {
+      const found = sql
+        .exec<{ account: number }>("SELECT account FROM funnel_events WHERE account IS NOT NULL AND (visitor = ? OR id LIKE ? OR id LIKE ?) ORDER BY at LIMIT 1", visitor, `visit:${visitor}:%`, `copy:${visitor}:%`)
+        .toArray()[0];
+      if (found) account = found.account;
+    }
+  }
+  // An account with no visitor id given: use the visitor id it is stored under, when it has one.
+  if (visitor === null && account !== null) {
+    const stored = peopleVisitor ? (sql.exec<{ visitor_id: string | null }>("SELECT visitor_id FROM people WHERE github_id = ?", account).toArray()[0]?.visitor_id ?? null) : null;
+    const fromRow = stored ?? sql.exec<{ visitor: string | null }>("SELECT visitor FROM funnel_events WHERE account = ? AND visitor IS NOT NULL ORDER BY at LIMIT 1", account).toArray()[0]?.visitor ?? null;
+    if (fromRow) return traceRows(sql, { visitor: fromRow, account }, max);
+  }
+  const installs: string[] =
+    account === null ? [] : sql.exec<{ install: string }>("SELECT DISTINCT install FROM funnel_events WHERE account = ? AND install IS NOT NULL", account).toArray().map((row) => row.install);
+  const marks: string[] = [];
+  const bindings: unknown[] = [];
+  if (visitor !== null) {
+    marks.push("visitor = ?", "id LIKE ?", "id LIKE ?");
+    bindings.push(visitor, `visit:${visitor}:%`, `copy:${visitor}:%`);
+  }
+  if (account !== null) {
+    marks.push("account = ?");
+    bindings.push(account);
+  }
+  for (const install of installs) {
+    marks.push("install = ?");
+    bindings.push(install);
+  }
+  if (marks.length === 0) return { visitor, account, rows: [] };
+  const rows = sql
+    .exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null }>(
+      `SELECT id, at, event, account, install, visitor, props FROM funnel_events WHERE (${marks.join(" OR ")}) ORDER BY at, id LIMIT ?`,
+      ...bindings,
+      max,
+    )
+    .toArray()
+    .map((row) => ({
+      id: row.id,
+      at: row.at,
+      event: row.event,
+      account: row.account,
+      install: row.install,
+      visitor: row.visitor ?? VISIT_ROW.exec(row.id)?.[1] ?? COPY_ROW.exec(row.id)?.[1] ?? visitor,
+      props: row.props ? parseProps(row.props) : null,
+    }));
+  return { visitor, account, rows };
+}
+
 /**
  * Writes one funnel row; false when the id was already there (a retry). A later call that knows
  * the account a first one couldn't (a Checkout claimed after its webhook) fills it in on the same
@@ -170,8 +565,12 @@ function propsJson(props: FunnelProps | undefined): string | null {
 export function recordFunnelEvent(sql: Sql, input: FunnelEventInput): boolean {
   const account = input.account !== undefined && Number.isSafeInteger(input.account) ? input.account : null;
   const install = cleanInstallId(input.install) ?? null;
-  const inserted = sql.exec("INSERT OR IGNORE INTO funnel_events (id, at, event, account, props, install) VALUES (?, ?, ?, ?, ?, ?) RETURNING id", input.id, input.at, input.event, account, propsJson(input.props), install).toArray().length > 0;
+  const visitor = cleanVisitorId(input.visitor) ?? null;
+  const inserted = sql.exec("INSERT OR IGNORE INTO funnel_events (id, at, event, account, props, install, visitor) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id", input.id, input.at, input.event, account, propsJson(input.props), install, visitor).toArray().length > 0;
   if (!inserted && account !== null) sql.exec("UPDATE funnel_events SET account = ? WHERE id = ? AND account IS NULL", account, input.id);
+  // ENG-988: a later write that knows the row's visitor id (the claim, the sign-in) fills it in on
+  // the same row; an existing visitor id is never replaced.
+  if (!inserted && visitor !== null) sql.exec("UPDATE funnel_events SET visitor = ? WHERE id = ? AND visitor IS NULL", visitor, input.id);
   return inserted;
 }
 
@@ -190,6 +589,10 @@ export interface FunnelNewAccount {
   /** ENG-890: when the account's first successful (status ok) request happened (its `first_ok_request` row); null until one. */
   firstOkAt: number | null;
   tool: string | null;
+  /** ENG-988: the first-party visitor id (people.visitor_id, else the account's earliest funnel row with one); null when none was carried. */
+  visitor: string | null;
+  /** ENG-889/988: an install id linked to the account (install_finished, cli_started), when one was; null otherwise. */
+  install: string | null;
 }
 
 export interface FunnelTerminalReport {
@@ -283,6 +686,8 @@ export interface FunnelReport {
   conversion: Record<FunnelEvent, number | null>;
   newAccounts: FunnelNewAccount[];
   terminal: FunnelTerminalReport;
+  /** ENG-988: the joined visit → install → sign-up → key → first request → checkout → paid funnel by source/campaign, with visitor/install/source coverage. */
+  joined: JoinedFunnelReport;
 }
 
 function prop(props: string | null, key: FunnelPropKey): string | null {
@@ -301,7 +706,7 @@ function prop(props: string | null, key: FunnelPropKey): string | null {
  * read: their rows stay, but no count, distinct-account figure or new account includes them. Rows
  * with no account (web_visit, install_copied) are unaffected.
  */
-export function funnelReport(sql: Sql, window: { since: number; until: number }): FunnelReport {
+export function funnelReport(sql: Sql, window: { since: number; until: number; excludeAccounts?: readonly number[]; excludeLogins?: readonly string[] }): FunnelReport {
   const events = Object.fromEntries(FUNNEL_EVENTS.map((event) => [event, { count: 0, accounts: 0 }])) as Record<FunnelEvent, FunnelEventCount>;
   for (const row of sql.exec<{ event: string; n: number; accounts: number }>("SELECT event, COUNT(*) AS n, COUNT(DISTINCT account) AS accounts FROM funnel_events WHERE at >= ? AND at <= ? AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account) GROUP BY event", window.since, window.until).toArray()) {
     if (row.event in events) events[row.event as FunnelEvent] = { count: row.n, accounts: row.accounts };
@@ -316,13 +721,17 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
     conversion[event] = previous === null || before === 0 ? null : Math.round((events[event].accounts / before) * 10_000) / 10_000;
     previous = event;
   }
+  const peopleVisitorCol = hasTable(sql, "people") && tableColumns(sql, "people").has("visitor_id");
   const newAccounts = sql
-    .exec<{ account: number; at: number; props: string | null; keys: number; first_at: number | null; first_ok_at: number | null; first_props: string | null }>(
+    .exec<{ account: number; at: number; props: string | null; keys: number; first_at: number | null; first_ok_at: number | null; first_props: string | null; visitor_col: string | null; visitor_row: string | null; install: string | null }>(
       `SELECT c.account AS account, c.at AS at, c.props AS props,
               (SELECT COUNT(*) FROM funnel_events k WHERE k.event = 'key_created' AND k.account = c.account) AS keys,
               (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_request' AND f.account = c.account) AS first_at,
               (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_ok_request' AND f.account = c.account) AS first_ok_at,
-              (SELECT f.props FROM funnel_events f WHERE f.event = 'first_request' AND f.account = c.account ORDER BY f.at, f.id LIMIT 1) AS first_props
+              (SELECT f.props FROM funnel_events f WHERE f.event = 'first_request' AND f.account = c.account ORDER BY f.at, f.id LIMIT 1) AS first_props,
+              ${peopleVisitorCol ? "(SELECT p.visitor_id FROM people p WHERE p.github_id = c.account) AS visitor_col," : "NULL AS visitor_col,"}
+              (SELECT f.visitor FROM funnel_events f WHERE f.account = c.account AND f.visitor IS NOT NULL ORDER BY f.at, f.id LIMIT 1) AS visitor_row,
+              (SELECT f.install FROM funnel_events f WHERE f.account = c.account AND f.install IS NOT NULL ORDER BY f.at, f.id LIMIT 1) AS install
          FROM funnel_events c
         WHERE c.event = 'account_created' AND c.at >= ? AND c.at <= ? AND c.account IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = c.account)
@@ -339,8 +748,10 @@ export function funnelReport(sql: Sql, window: { since: number; until: number })
       firstRequestAt: row.first_at,
       firstOkAt: row.first_ok_at,
       tool: prop(row.first_props, "tool"),
+      visitor: row.visitor_col ?? row.visitor_row ?? null,
+      install: row.install,
     }));
-  return { events, conversion, newAccounts, terminal: terminalReport(sql, window) };
+  return { events, conversion, newAccounts, terminal: terminalReport(sql, window), joined: joinedFunnel(sql, window) };
 }
 
 /**

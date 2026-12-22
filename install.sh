@@ -99,6 +99,7 @@ REASON=""
 COUNT_MODE=""
 COUNT_VERSION=""
 COUNT_INSTALL_ID=""
+COUNT_VISITOR_ID=""
 COUNTED=""
 
 # Sends the one count, in the background: never waits, prints nothing, never fails the install.
@@ -124,6 +125,12 @@ count_install() {
     *[!0-9a-f]*) ;;
     *) if [ "${#COUNT_INSTALL_ID}" -eq 32 ]; then c_id=",\"installId\":\"$COUNT_INSTALL_ID\""; fi ;;
   esac
+  # ENG-988: the first-party visitor id (DL_VISITOR_ID, from a tagged dl.new page's install command), when valid.
+  c_visitor=""
+  case "${COUNT_VISITOR_ID:-}" in
+    "") ;;
+    *) c_visitor=",\"visitorId\":\"$COUNT_VISITOR_ID\"" ;;
+  esac
   c_body=$(printf '{"os":"%s","arch":"%s","mode":"%s","dlVersion":"%s","result":"%s",' "$c_os" "$c_arch" "$COUNT_MODE" "$c_version" "$1")
   if [ "$1" = failed ]; then
     c_body="$c_body\"failedStep\":\"$STAGE\","
@@ -131,7 +138,7 @@ count_install() {
       termux|arm32|musl|tools|glibc|fetch|download|checksum|unpack|run|unpatched) c_body="$c_body\"failedReason\":\"$REASON\"," ;;
     esac
   fi
-  c_body="$c_body\"via\":\"$c_via\"$c_id}"
+  c_body="$c_body\"via\":\"$c_via\"$c_id$c_visitor}"
   (curl -fsS --proto '=https' --tlsv1.2 -m 3 -X POST -H 'Content-Type: application/json' -d "$c_body" https://free.directionallylocal.com/v1/telemetry/install >/dev/null 2>&1 &) 2>/dev/null || true
 }
 # What root's commands keep from this environment when this runs through sudo (which starts
@@ -670,6 +677,15 @@ source_tag() {
   printf '%s' "$tag"
 }
 
+# ENG-988: a valid first-party visitor id (dl_vid): 8 to 64 letters, digits, "-" or "_", starting alnum, or nothing.
+source_visitor() {
+  visitor=$(printf '%s' "$1" | tr -d '[:space:]')
+  case $visitor in ""|*[!A-Za-z0-9_-]*) return 1 ;; esac
+  case $visitor in [A-Za-z0-9]*) ;; *) return 1 ;; esac
+  [ "${#visitor}" -ge 8 ] && [ "${#visitor}" -le 64 ] || return 1
+  printf '%s' "$visitor"
+}
+
 # A referring host as the service takes it (lowercase, no www., no scheme or path), or nothing.
 source_host() {
   host=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
@@ -710,6 +726,11 @@ keep_source() {
   value=$(normalize_referral "${DL_REFERRAL:-}") || value=""
   if [ -n "$value" ]; then body="${body}referral=$value
 "; fi
+  # ENG-988: the first-party visitor id (dl_vid) the install command carried, kept for dl's
+  # try-key and sign-in requests; also reported on the install count.
+  value=$(source_visitor "${DL_VISITOR_ID:-}") || value=""
+  if [ -n "$value" ]; then body="${body}visitor_id=$value
+"; COUNT_VISITOR_ID=$value; fi
   if [ -z "$body" ]; then return 0; fi
   (umask 077 && mkdir -p "$config/directionallylocal" && printf '%s' "$body" >"$file") 2>/dev/null || true
   return 0

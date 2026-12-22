@@ -77,6 +77,38 @@ describe("dl's own sign-in", () => {
     assert.deepEqual(calls[0], { url: "https://api.dl.new/v1/cli-login/start", body: { tool: "dl", deviceName: "mac", installId: "0123456789abcdef0123456789abcdef" } });
   });
 
+  it("sends the first-party visitor id from DL_VISITOR_ID or pending-source with the sign-in start (ENG-988)", async () => {
+    const VID = "3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2e11";
+    const run = async (env: Record<string, string>, pending: string) => {
+      const dir = await mkdtemp(join(tmpdir(), "dl-key-"));
+      const path = join(dir, "directionallylocal", "dl-key.json");
+      await mkdir(join(dir, "directionallylocal"), { recursive: true });
+      await writeFile(join(dir, "directionallylocal", "pending-source"), pending);
+      const calls: Array<{ url: string; body: any }> = [];
+      const answers = [
+        json(200, { loginId: "L".repeat(32), userCode: "WXYZ-2345", verificationUri: "https://dl.new/cli-login?code=WXYZ-2345", interval: 2, expiresIn: 600 }),
+        json(200, { key: KEY.key, keyId: "k1", accountId: "a1", plan: null, baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic" }),
+      ];
+      const io = capture();
+      const key = await browserSignIn(io, {
+        env: { XDG_CONFIG_HOME: dir, ...env }, path, deviceName: "mac", headless: false, image: null,
+        fetch: async (url, init) => (calls.push({ url, body: JSON.parse(String(init.body)) }), answers.shift()!),
+        open: () => true, sleep: async () => {}, now: () => 0,
+      });
+      assert.equal(key?.key, KEY.key);
+      return calls[0]!;
+    };
+    // The env var wins and is kept in its exact case.
+    const fromEnv = await run({ DL_VISITOR_ID: VID }, "");
+    assert.deepEqual(fromEnv.body, { tool: "dl", deviceName: "mac", visitorId: VID });
+    // The pending-source file the install script keeps (ENG-963/988).
+    const fromFile = await run({}, `utm_source=blog\nvisitor_id=${VID}\n`);
+    assert.deepEqual(fromFile.body, { tool: "dl", deviceName: "mac", visitorId: VID });
+    // A malformed value is left out; telemetry off sends neither id.
+    assert.deepEqual((await run({ DL_VISITOR_ID: "not valid!" }, "")).body, { tool: "dl", deviceName: "mac" });
+    assert.deepEqual((await run({ DL_VISITOR_ID: VID, DL_NO_TELEMETRY: "1" }, "")).body, { tool: "dl", deviceName: "mac" });
+  });
+
   it("does not send the saved install id when telemetry is off (DL_NO_TELEMETRY, DO_NOT_TRACK, CI)", async () => {
     for (const env of [{ DL_NO_TELEMETRY: "1" }, { DO_NOT_TRACK: "1" }, { CI: "true" }] as Array<Record<string, string>>) {
       const dir = await mkdtemp(join(tmpdir(), "dl-key-"));

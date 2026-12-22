@@ -27,10 +27,14 @@ export interface TrySourceFields {
   utmCampaign?: string;
   utmContent?: string;
   referrer?: string;
+  /** ENG-988: the first-party visitor id (dl_vid) the install command carried. */
+  visitorId?: string;
 }
 
 const TAG = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const HOST = /^[a-z0-9]([a-z0-9.-]{0,98}[a-z0-9])?$/;
+/** ENG-988: the first-party visitor id (dl_vid): 8 to 64 letters, digits, "-" or "_", starting alnum. */
+const VISITOR = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
 const VIA = new Set(["home", "invite", "continue"]);
 /** pending-source keys (what the install script writes) and the environment names dl also reads. */
 const FILE_KEYS: Readonly<Record<string, string>> = {
@@ -41,6 +45,7 @@ const FILE_KEYS: Readonly<Record<string, string>> = {
   referrer: "DL_REFERRER",
   via: "DL_INSTALL_VIA",
   referral: "DL_REFERRAL",
+  visitor_id: "DL_VISITOR_ID",
 };
 
 /** The kept first-touch file the install script writes: next to dl's config. */
@@ -63,6 +68,12 @@ function hostValue(raw: string | undefined): string | undefined {
 function viaValue(raw: string | undefined): string | undefined {
   const value = raw?.trim().toLowerCase();
   return value && VIA.has(value) ? value : undefined;
+}
+
+/** ENG-988: the visitor id, kept in its exact case and only when it has the dl_vid shape. */
+function visitorValue(raw: string | undefined): string | undefined {
+  const value = raw?.trim();
+  return value && VISITOR.test(value) ? value : undefined;
 }
 
 /** The key=value lines kept in pending-source, as environment names. Unknown keys are ignored. */
@@ -97,6 +108,7 @@ export async function resolveTrySource(options: { env?: Env; path?: string } = {
   const referrer = hostValue(pick("DL_REFERRER"));
   const via = viaValue(pick("DL_INSTALL_VIA"));
   const referral = normalizeReferral(pick("DL_REFERRAL"));
+  const visitorId = visitorValue(pick("DL_VISITOR_ID"));
   const source: TrySourceFields = {};
   const finalSource = utmSource ?? via ?? (referral ? "invite" : undefined);
   if (finalSource) source.utmSource = finalSource;
@@ -106,5 +118,6 @@ export async function resolveTrySource(options: { env?: Env; path?: string } = {
   if (finalCampaign) source.utmCampaign = finalCampaign;
   if (utmContent) source.utmContent = utmContent;
   if (referrer) source.referrer = referrer;
+  if (visitorId) source.visitorId = visitorId;
   return source;
 }
